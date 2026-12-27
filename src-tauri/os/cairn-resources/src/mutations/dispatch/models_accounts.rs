@@ -4,6 +4,7 @@ use super::super::{
     authorize_account_change, authorize_sign_in, build_failure, parse_models_account_change,
     ModelAccountChange,
 };
+use cairn_common::security::sanitize::clean_failure_text;
 use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
 use cairn_core::internal::orchestrator::usage_refresh::{
     UsageMeasurement, UsageRefresh, UsageRefreshTarget,
@@ -39,7 +40,11 @@ fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, Stri
         })
 }
 
-fn started(provider: RoutedProvider, re_auth: Option<&str>, start: SignInStart) -> String {
+pub(super) fn started(
+    provider: RoutedProvider,
+    re_auth: Option<&str>,
+    start: SignInStart,
+) -> String {
     match start {
         SignInStart::Connected { account } => format!(
             "Signed in: account `{}` was already signed in and is connected. Read {}.",
@@ -51,6 +56,13 @@ fn started(provider: RoutedProvider, re_auth: Option<&str>, start: SignInStart) 
             open_url,
             ..
         } => {
+            let watch = re_auth.map_or_else(
+                || format!("cairn://models/accounts?provider={}", provider.backend()),
+                account_uri,
+            );
+            let result = format!(
+                "Read {watch} for the result: the account when the sign-in completes, or why it failed."
+            );
             if provider == RoutedProvider::Agy {
                 let cancel = account_id.as_deref().map_or_else(String::new, |id| {
                     format!(
@@ -59,24 +71,15 @@ fn started(provider: RoutedProvider, re_auth: Option<&str>, start: SignInStart) 
                     )
                 });
                 return format!(
-                    "Started Antigravity sign-in. Finish in the browser on this machine. Watch cairn://models/accounts?provider=agy for the result.{cancel}"
+                    "Started an Antigravity sign-in. Cairn is preparing its profile and has not opened a page yet; when it does, the user finishes in a browser on this machine. {result}{cancel}"
                 );
             }
             let mut out = format!(
-                "Started a {} sign-in. A browser opened on this machine; the sign-in finishes there.",
+                "Started a {} sign-in, which the user finishes in a browser on this machine. {result}",
                 provider_name(provider)
             );
-            let watch = match (&account_id, re_auth) {
-                (Some(id), _) => account_uri(id),
-                (None, Some(id)) => account_uri(id),
-                (None, None) => format!("cairn://models/accounts?provider={}", provider.backend()),
-            };
-            let _ = write!(
-                out,
-                " Watch {watch}: the account reads signed in when it completes."
-            );
             if let Some(url) = open_url {
-                let _ = write!(out, " If the browser did not open, open {url}");
+                let _ = write!(out, " If no page opened there, open {url}");
                 out.push('.');
             }
             if let (RoutedProvider::Claude, Some(id)) = (provider, &account_id) {
@@ -180,7 +183,7 @@ pub(super) async fn dispatch(
             let authority = authority.expect("a sign-in start crosses the accounts boundary");
             if dry_run {
                 return Ok(Some(format!(
-                    "Would {} (scope {}); a browser would open on this machine.",
+                    "Would {} (scope {}); the user would finish it in a browser on this machine.",
                     authority.summary,
                     authority.scope.shorthand()
                 )));
@@ -194,7 +197,7 @@ pub(super) async fn dispatch(
             let start = orch
                 .start_provider_sign_in(provider, target, None, initiator)
                 .await
-                .map_err(|error| fail(error.to_string()))?;
+                .map_err(|error| fail(clean_failure_text(error.recordable())))?;
             started(provider, re_auth.as_deref(), start)
         }
         ModelAccountChange::SubmitCode { account_id, code } => {
@@ -208,16 +211,16 @@ pub(super) async fn dispatch(
                 .subscriptions()
                 .submit_sign_in_code(std::sync::Arc::new(orch.clone()), sign_in_ref, code)
                 .await
-                .map_err(|error| fail(error.to_string()))?
+                .map_err(|error| fail(clean_failure_text(error.recordable())))?
             {
                 SubmitCodeResult::Connected { account } => format!(
                     "Signed in: account `{}` is connected. Read {}.",
                     account.id,
                     account_uri(&account.id)
                 ),
-                SubmitCodeResult::InvalidCode { message } => format!(
-                    "The code was refused and the sign-in is still waiting: {message} Paste the full code#state again with submit_code."
-                ),
+                SubmitCodeResult::InvalidCode { .. } => {
+                    "The code was refused and the sign-in is still waiting. Paste the full code#state again with submit_code.".to_string()
+                }
             }
         }
         ModelAccountChange::CancelSignIn { account_id } => {

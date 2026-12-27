@@ -157,14 +157,99 @@ pub enum SubmitCodeResult {
 pub enum SignInError {
     BadRequest(String),
     Failed(String),
+    Provider {
+        message: String,
+        reason: SignInReason,
+    },
 }
 
 impl SignInError {
     pub fn message(&self) -> &str {
         match self {
-            Self::BadRequest(message) | Self::Failed(message) => message,
+            Self::BadRequest(message) | Self::Failed(message) | Self::Provider { message, .. } => {
+                message
+            }
         }
     }
+
+    // WHY: `message` can hold a provider's own output, which only the person signing in may see.
+    pub fn recordable(&self) -> &str {
+        match self {
+            Self::BadRequest(message) | Self::Failed(message) => message,
+            Self::Provider { reason, .. } => reason.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInReason(String);
+
+impl SignInReason {
+    pub fn cairn(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    // WHY: no filter recognises every code a provider may print, so none of its text is kept:
+    // only which of these known conditions it named, and an HTTP status.
+    pub fn from_provider(what_failed: &str, output: &str) -> Self {
+        const CONDITIONS: &[(&str, &[&str])] = &[
+            (
+                "access denied",
+                &["access denied", "access_denied", "forbidden"],
+            ),
+            ("the code was not valid", &["invalid code", "invalid_grant"]),
+            ("expired", &["expired"]),
+            ("timed out", &["timed out", "timeout"]),
+            ("rate limited", &["rate limit", "too many requests"]),
+            (
+                "network error",
+                &[
+                    "network",
+                    "econn",
+                    "enotfound",
+                    "connection refused",
+                    "connection reset",
+                ],
+            ),
+            ("certificate error", &["certificate"]),
+        ];
+        let output = output.to_ascii_lowercase();
+        let mut known: Vec<String> = CONDITIONS
+            .iter()
+            .filter(|(_, phrases)| phrases.iter().any(|phrase| output.contains(phrase)))
+            .map(|(condition, _)| condition.to_string())
+            .collect();
+        known.extend(http_status(&output).map(|status| format!("HTTP {status}")));
+        Self(if known.is_empty() {
+            format!("{what_failed}. It gave an error Cairn does not recognise.")
+        } else {
+            format!("{what_failed}: {}.", known.join(", "))
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn http_status(output: &str) -> Option<u16> {
+    let words: Vec<&str> = output
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().find_map(|(at, word)| {
+        let next = match *word {
+            "http" => at + 1,
+            "status" if words.get(at + 1) == Some(&"code") => at + 2,
+            "status" => at + 1,
+            _ => return None,
+        };
+        words
+            .get(next)?
+            .parse()
+            .ok()
+            .filter(|status| (400..600).contains(status))
+    })
 }
 
 impl std::fmt::Display for SignInError {
@@ -229,6 +314,7 @@ pub enum SignInOutcome {
     Failed {
         kind: SignInFailureKind,
         account_id: Option<String>,
+        reason: SignInReason,
     },
     Cancelled {
         account_id: Option<String>,
@@ -238,6 +324,33 @@ pub enum SignInOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_from_a_provider_holds_none_of_its_text() {
+        for (output, kept) in [
+            (
+                "Login failed: code: maplefern",
+                "Claude refused the sign-in. It gave an error Cairn does not recognise.",
+            ),
+            (
+                "Login failed: Request failed with status code 403 for maplefern",
+                "Claude refused the sign-in: HTTP 403.",
+            ),
+            (
+                "access_denied: maplefern expired",
+                "Claude refused the sign-in: access denied, expired.",
+            ),
+            (
+                "status code 123456, http maplefern",
+                "Claude refused the sign-in. It gave an error Cairn does not recognise.",
+            ),
+        ] {
+            assert_eq!(
+                SignInReason::from_provider("Claude refused the sign-in", output).as_str(),
+                kept
+            );
+        }
+    }
 
     #[test]
     fn serializes_the_contract_the_frontend_switches_on() {

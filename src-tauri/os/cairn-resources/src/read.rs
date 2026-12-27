@@ -3075,9 +3075,15 @@ async fn render_resource_body(
                 ),
             )?,
         },
-        CairnResource::ModelsAccounts => {
-            crate::models::render_accounts(orch, &params, &orch.pending_provider_sign_ins())?
-        }
+        CairnResource::ModelsAccounts => off_frame(|| async move {
+            let failed = orch.recent_failed_sign_ins().await;
+            crate::models::render_accounts(
+                orch,
+                &params,
+                &orch.pending_provider_sign_ins(),
+                &failed,
+            )
+        }).await?,
         CairnResource::ModelsAccount { id } => off_frame(|| async move {
             match reject_query_params("cairn://models/accounts/{id}", &params) {
                 Some(error) => Err(error),

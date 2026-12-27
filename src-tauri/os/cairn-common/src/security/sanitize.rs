@@ -301,6 +301,116 @@ fn redact_unstructured(text: &str, found: &mut Detections) -> Option<String> {
     changed.then(|| out.into_owned())
 }
 
+pub const MAX_FAILURE_TEXT_CHARS: usize = 300;
+
+const REMOVED: &str = "[removed]";
+const LINK_REMOVED: &str = "[link removed]";
+const EMAIL_REMOVED: &str = "[email removed]";
+
+// WHY: the result may be kept in a row that can never be edited or deleted, so a string that only
+// looks like a credential is dropped too.
+pub fn clean_failure_text(text: &str) -> String {
+    clean_failure_text_with(
+        text,
+        &mut Sanitizer::structural(&RedactionPolicy::default()),
+    )
+}
+
+fn clean_failure_text_with(text: &str, sanitizer: &mut Sanitizer<'_>) -> String {
+    static TERMINAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x1b]\[[0-?]*[ -/]*[@-~]?|\x1b[^\[\]]?|[\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2069}\u{feff}]",
+        )
+        .expect("valid regex")
+    });
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://\S+|[^\s?]*\?[^\s=]+=\S*").expect("valid regex")
+    });
+    static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+").expect("valid regex")
+    });
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(code|state|verifier|challenge)(\s*[=:]\s*["']?)([^\s"',;&]+)"#)
+            .expect("valid regex")
+    });
+    static RUN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9_\-+/=.~#%]+").expect("valid regex"));
+
+    let text = TERMINAL.replace_all(text, "");
+    let line = text
+        .split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = sanitizer.text(&line);
+    let line = LINK.replace_all(&line, LINK_REMOVED);
+    let line = EMAIL.replace_all(&line, EMAIL_REMOVED);
+    let line = CODE.replace_all(&line, |found: &regex::Captures<'_>| {
+        if looks_like_a_code(&found[3]) {
+            format!("{}{}{REMOVED}", &found[1], &found[2])
+        } else {
+            found[0].to_string()
+        }
+    });
+    let mut line = RUN
+        .replace_all(&line, |found: &regex::Captures<'_>| {
+            remove_token_like(&found[0])
+        })
+        .into_owned();
+    if line.chars().count() > MAX_FAILURE_TEXT_CHARS {
+        truncate_string(&mut line, MAX_FAILURE_TEXT_CHARS - 1);
+        line.push('…');
+    }
+    if line.is_empty() {
+        "No reason was given.".to_string()
+    } else {
+        line
+    }
+}
+
+fn looks_like_a_code(value: &str) -> bool {
+    let digits = value.chars().filter(char::is_ascii_digit).count();
+    value.contains('#') || digits >= 6 || (digits > 0 && value.chars().any(char::is_alphabetic))
+}
+
+fn token_like(run: &str) -> bool {
+    let has = |test: fn(&char) -> bool| run.chars().any(|ch| test(&ch));
+    run.len() >= 40
+        || (run.len() >= 8 && run.contains('#'))
+        || (run.len() >= 20 && has(char::is_ascii_digit) && has(char::is_ascii_alphabetic))
+}
+
+fn mixed_like_a_token(part: &str) -> bool {
+    part.len() >= 6
+        && part.chars().any(|ch| ch.is_ascii_digit())
+        && part.chars().any(|ch| ch.is_ascii_lowercase())
+        && part.chars().any(|ch| ch.is_ascii_uppercase())
+}
+
+// WHY: a file path is judged one component at a time, so an ordinary long path survives while a
+// token with slashes in it does not. A path with a space in it reaches here in pieces, and only
+// the first starts with a slash.
+fn remove_token_like(run: &str) -> String {
+    if run.starts_with('/') || run.starts_with("~/") {
+        return run
+            .split('/')
+            .map(|part| if token_like(part) { REMOVED } else { part })
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    let removed = if run.contains('/') {
+        run.split('/')
+            .any(|part| token_like(part) || mixed_like_a_token(part))
+    } else {
+        token_like(run)
+    };
+    if removed {
+        REMOVED.to_string()
+    } else {
+        run.to_string()
+    }
+}
+
 // WHY: Callers bound only after sanitizing; truncating first would leave a partial credential in
 // the kept prefix and hide the rest from the scrubber.
 pub fn truncate_string(value: &mut String, max_chars: usize) {
@@ -384,6 +494,67 @@ mod tests {
         assert!(!rendered.contains(SECRET));
         assert!(rendered.contains("9f1c2b8e4d6a0f3b5c7e9a1d2f4b6c8e"));
         assert!(sanitizer.detections().has_exact());
+    }
+
+    #[test]
+    fn failure_text_keeps_the_reason() {
+        for reason in [
+            "Could not unlock the Antigravity Keychain (OSStatus -25293)",
+            "Another Antigravity account operation is in progress",
+            "Invalid code. Please make sure the full code was copied.",
+            "Codex login failed: access denied (status code: 403)",
+            "Failed to read Codex auth.json: No such file or directory (os error 2)",
+            "Failed to spawn Claude login: /Users/someone/Library/Application Support/Cairn/tools/claude/2.1.204/claude: Permission denied (os error 13)",
+        ] {
+            assert_eq!(clean_failure_text(reason), reason);
+        }
+        assert_eq!(
+            clean_failure_text(
+                "Sign in as owner@example.test; a different Antigravity identity was not accepted"
+            ),
+            "Sign in as [email removed]; a different Antigravity identity was not accepted"
+        );
+        assert_eq!(clean_failure_text(" \n\t"), "No reason was given.");
+    }
+
+    #[test]
+    fn failure_text_drops_credentials_links_and_terminal_codes() {
+        let registry = with_secret();
+        let policy = RedactionPolicy::default();
+        let clean = |text: &str| {
+            clean_failure_text_with(
+                text,
+                &mut Sanitizer::with_snapshot(registry.snapshot(), Some(&policy)),
+            )
+        };
+        for (text, planted) in [
+            (
+                "login failed: \u{1b}[31msk-live-\u{1b}[0mQa9Zm2Xp7Lr4 refused",
+                SECRET,
+            ),
+            (
+                "open https://claude.example/oauth?code=true&state=abcXYZ now",
+                "abcXYZ",
+            ),
+            ("callback localhost:5123/cb?code=short1 failed", "short1"),
+            ("open cairn://settings/accounts first", "cairn://"),
+            ("rejected abc123DEF#state9 as malformed", "abc123DEF"),
+            ("code: 4XY7Q2 was refused", "4XY7Q2"),
+            ("grant 4/0AVMBsJiQh7Zk2LmNpQrStUvWx was refused", "0AVMBsJi"),
+            ("grant aB3/xY9kQ2/pL0/mN4vR8 refused", "xY9kQ2"),
+            ("api_key=rt-9 expired", "rt-9"),
+            (
+                "\u{1b}]8;;https://x.example/\u{7}link\u{1b}]8;;\u{7}",
+                "x.example",
+            ),
+            ("not owner@example.test", "owner@"),
+        ] {
+            let cleaned = clean(text);
+            assert!(!cleaned.contains(planted), "{text:?} became {cleaned:?}");
+            assert!(!cleaned.contains('\u{1b}'), "{cleaned:?}");
+        }
+        let long = clean(&"no luck ".repeat(100));
+        assert_eq!(long.chars().count(), MAX_FAILURE_TEXT_CHARS);
     }
 
     #[test]

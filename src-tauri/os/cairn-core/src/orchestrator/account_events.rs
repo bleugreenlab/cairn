@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use cairn_common::identity::{AppearanceSnapshot, PrincipalPosition, PrincipalRef};
+use cairn_common::security::sanitize::clean_failure_text;
 use cairn_db::turso::params;
 use cairn_models::accounts::RoutedProvider;
 use cairn_models::subscription::{
@@ -85,10 +86,25 @@ pub struct CredentialEvent {
     pub account_id: Option<String>,
     pub initiator: Option<PrincipalRef>,
     pub failure_kind: Option<SignInFailureKind>,
+    pub failure_reason: Option<String>,
     pub email: Option<String>,
     pub plan: Option<String>,
     pub occurred_at: i64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSignIn {
+    pub provider: RoutedProvider,
+    pub account_id: Option<String>,
+    pub initiator: Option<PrincipalRef>,
+    pub started_at: i64,
+    pub failed_at: i64,
+    pub kind: Option<SignInFailureKind>,
+    pub reason: Option<String>,
+}
+
+const RECENT_FAILURE_SECS: i64 = 7 * 24 * 60 * 60;
+const RECENT_FAILURES_PER_PROVIDER: i64 = 5;
 
 fn encode(value: &impl serde::Serialize, what: &str) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| format!("{what} is not serializable: {error}"))
@@ -137,7 +153,7 @@ pub(crate) async fn append_settled(
     outcome: &SignInOutcome,
     at: i64,
 ) -> Result<(), String> {
-    let (kind, account_id, failure_kind, email, plan) = match outcome {
+    let (kind, account_id, failure_kind, failure_reason, email, plan) = match outcome {
         SignInOutcome::Completed {
             account_id,
             email,
@@ -146,19 +162,34 @@ pub(crate) async fn append_settled(
             CredentialEventKind::Completed,
             Some(account_id.clone()),
             None,
+            None,
             email.clone(),
             plan.clone(),
         ),
-        SignInOutcome::Failed { kind, account_id } => (
-            CredentialEventKind::Failed,
-            account_id.clone(),
-            Some(kind.as_str()),
-            None,
-            None,
-        ),
+        SignInOutcome::Failed {
+            kind,
+            account_id,
+            reason,
+        } => {
+            let reason = clean_failure_text(reason.as_str());
+            log::warn!(
+                "{} sign-in failed ({}): {reason:?}",
+                provider.backend(),
+                kind.as_str()
+            );
+            (
+                CredentialEventKind::Failed,
+                account_id.clone(),
+                Some(kind.as_str()),
+                Some(reason),
+                None,
+                None,
+            )
+        }
         SignInOutcome::Cancelled { account_id } => (
             CredentialEventKind::Cancelled,
             account_id.clone(),
+            None,
             None,
             None,
             None,
@@ -166,8 +197,9 @@ pub(crate) async fn append_settled(
     };
     db.execute(
         "INSERT INTO account_credential_events \
-         (id, sign_in_ref, provider, account_id, kind, failure_kind, email, plan, occurred_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (id, sign_in_ref, provider, account_id, kind, failure_kind, email, plan, occurred_at, \
+          failure_reason) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             uuid::Uuid::new_v4().to_string(),
             sign_in_ref,
@@ -177,7 +209,8 @@ pub(crate) async fn append_settled(
             failure_kind.map(ToString::to_string),
             email,
             plan,
-            at
+            at,
+            failure_reason
         ],
     )
     .await
@@ -190,7 +223,8 @@ pub(crate) async fn history_for_account(
     account_id: &str,
 ) -> Result<Vec<CredentialEvent>, String> {
     db.query_all(
-        "SELECT kind, provider, account_id, initiator_json, failure_kind, email, plan, occurred_at \
+        "SELECT kind, provider, account_id, initiator_json, failure_kind, email, plan, occurred_at, \
+                failure_reason \
          FROM account_credential_events \
          WHERE sign_in_ref IN (SELECT sign_in_ref FROM account_credential_events WHERE account_id = ?1) \
          ORDER BY occurred_at, rowid",
@@ -205,6 +239,7 @@ pub(crate) async fn history_for_account(
                 row.opt_text(5)?,
                 row.opt_text(6)?,
                 row.i64(7)?,
+                row.opt_text(8)?,
             ))
         },
     )
@@ -212,20 +247,82 @@ pub(crate) async fn history_for_account(
     .map_err(|error| format!("could not read sign-in history: {error}"))?
     .into_iter()
     .map(
-        |(kind, provider, account_id, initiator, failure_kind, email, plan, occurred_at)| {
+        |(
+            kind,
+            provider,
+            account_id,
+            initiator,
+            failure_kind,
+            email,
+            plan,
+            occurred_at,
+            failure_reason,
+        )| {
             Ok(CredentialEvent {
                 kind: CredentialEventKind::parse(&kind)
                     .ok_or_else(|| format!("unknown sign-in event kind '{kind}'"))?,
                 provider,
                 account_id,
-                initiator: initiator
-                    .map(|json| serde_json::from_str::<PrincipalRef>(&json))
-                    .transpose()
-                    .map_err(|error| format!("unreadable sign-in initiator: {error}"))?,
+                initiator: decode_initiator(initiator)?,
                 failure_kind: failure_kind.as_deref().and_then(SignInFailureKind::parse),
+                failure_reason,
                 email,
                 plan,
                 occurred_at,
+            })
+        },
+    )
+    .collect()
+}
+
+fn decode_initiator(json: Option<String>) -> Result<Option<PrincipalRef>, String> {
+    json.map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|error| format!("unreadable sign-in initiator: {error}"))
+}
+
+async fn recent_failures(
+    db: &LocalDb,
+    provider: RoutedProvider,
+    now: i64,
+) -> Result<Vec<FailedSignIn>, String> {
+    db.query_all(
+        "SELECT failed.account_id, started.initiator_json, started.occurred_at, \
+                failed.occurred_at, failed.failure_kind, failed.failure_reason \
+         FROM account_credential_events failed \
+         JOIN account_credential_events started \
+           ON started.sign_in_ref = failed.sign_in_ref AND started.kind = 'sign_in_started' \
+         WHERE failed.kind = 'sign_in_failed' AND failed.provider = ?1 AND failed.occurred_at >= ?2 \
+         ORDER BY failed.occurred_at DESC, failed.rowid DESC LIMIT ?3",
+        (
+            provider.backend().to_string(),
+            now - RECENT_FAILURE_SECS,
+            RECENT_FAILURES_PER_PROVIDER,
+        ),
+        |row| {
+            Ok((
+                row.opt_text(0)?,
+                row.opt_text(1)?,
+                row.i64(2)?,
+                row.i64(3)?,
+                row.opt_text(4)?,
+                row.opt_text(5)?,
+            ))
+        },
+    )
+    .await
+    .map_err(|error| format!("could not read failed sign-ins: {error}"))?
+    .into_iter()
+    .map(
+        |(account_id, initiator, started_at, failed_at, kind, reason)| {
+            Ok(FailedSignIn {
+                provider,
+                account_id,
+                initiator: decode_initiator(initiator)?,
+                started_at,
+                failed_at,
+                kind: kind.as_deref().and_then(SignInFailureKind::parse),
+                reason,
             })
         },
     )
@@ -240,7 +337,7 @@ pub(crate) async fn request_sign_in_settlement(
 ) -> Result<Option<Result<String, String>>, String> {
     let events = db
         .query_all(
-            "SELECT settled.kind, settled.account_id
+            "SELECT settled.kind, settled.account_id, settled.failure_reason
              FROM account_credential_events started
              JOIN account_credential_events settled ON settled.sign_in_ref = started.sign_in_ref
              WHERE started.sign_in_ref = ?1 AND started.authorization_event_id = ?2
@@ -251,20 +348,19 @@ pub(crate) async fn request_sign_in_settlement(
                 authorization_event_id.to_owned(),
                 provider.backend().to_owned(),
             ),
-            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
         )
         .await
         .map_err(|_| "Could not read the provider sign-in result")?;
-    Ok(events
-        .into_iter()
-        .next()
-        .map(|(kind, id)| match (CredentialEventKind::parse(&kind), id) {
+    Ok(events.into_iter().next().map(|(kind, id, reason)| {
+        match (CredentialEventKind::parse(&kind), id) {
             (Some(CredentialEventKind::Completed), Some(id)) => Ok(id),
             (Some(CredentialEventKind::Cancelled), _) => {
                 Err("Provider sign-in was cancelled".into())
             }
-            _ => Err("Provider sign-in did not complete".into()),
-        }))
+            _ => Err(reason.unwrap_or_else(|| "Provider sign-in did not complete".into())),
+        }
+    }))
 }
 
 impl Orchestrator {
@@ -296,7 +392,8 @@ impl Orchestrator {
         if provider == RoutedProvider::Agy {
             return self
                 .start_agy_sign_in(sign_in_ref, target, project_id, initiator)
-                .await;
+                .await
+                .inspect_err(|error| log_not_started(provider, error));
         }
         append_started(
             &self.db.local,
@@ -307,7 +404,8 @@ impl Orchestrator {
             chrono::Utc::now().timestamp(),
         )
         .await
-        .map_err(|error| SignInError::Failed(format!("{error}. Nothing was started.")))?;
+        .map_err(|error| SignInError::Failed(format!("{error}. Nothing was started.")))
+        .inspect_err(|error| log_not_started(provider, error))?;
         self.subscriptions
             .start_sign_in(
                 Arc::new(self.clone()),
@@ -350,11 +448,33 @@ impl Orchestrator {
     ) -> Result<Vec<CredentialEvent>, String> {
         history_for_account(&self.db.local, account_id).await
     }
+
+    pub async fn recent_failed_sign_ins(&self) -> Result<Vec<FailedSignIn>, String> {
+        let now = chrono::Utc::now().timestamp();
+        let mut failures = Vec::new();
+        for provider in [
+            RoutedProvider::Claude,
+            RoutedProvider::Codex,
+            RoutedProvider::Agy,
+        ] {
+            failures.extend(recent_failures(&self.db.local, provider, now).await?);
+        }
+        Ok(failures)
+    }
+}
+
+fn log_not_started(provider: RoutedProvider, error: &SignInError) {
+    log::warn!(
+        "{} sign-in was not started: {:?}",
+        provider.backend(),
+        clean_failure_text(error.recordable())
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_models::subscription::SignInReason;
 
     fn agent() -> (PrincipalRef, AppearanceSnapshot) {
         cairn_core_base::run_context::AuthenticatedAgent {
@@ -428,6 +548,99 @@ mod tests {
                 None,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_logged_once_and_kept_without_its_secrets() {
+        crate::log_capture::capture_log("cairn_core::orchestrator::account_events");
+        let db = cairn_core_base::storage::migrated_test_db("account-events-reason.db").await;
+        let (principal, appearance) = agent();
+        let initiator =
+            SignInInitiator::attributed(principal.clone(), appearance, Some("authz-1".into()))
+                .unwrap();
+        append_started(&db, "ref-1", RoutedProvider::Codex, None, &initiator, 10)
+            .await
+            .unwrap();
+        let failed = SignInOutcome::Failed {
+            kind: SignInFailureKind::ProviderRejected,
+            account_id: None,
+            reason: SignInReason::cairn(
+                "marker-kestrel denied owner@example.test at https://x.example/cb?code=q1",
+            ),
+        };
+        append_settled(&db, "ref-1", RoutedProvider::Codex, &failed, 20)
+            .await
+            .unwrap();
+
+        let kept = "marker-kestrel denied [email removed] at [link removed]";
+        let mut logged =
+            crate::log_capture::captured_log("cairn_core::orchestrator::account_events");
+        logged.retain(|line| line.contains("marker-kestrel"));
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains("codex sign-in failed (provider_rejected)")
+                && logged[0].contains(kept),
+            "{logged:?}"
+        );
+        assert_eq!(
+            request_sign_in_settlement(&db, "ref-1", "authz-1", RoutedProvider::Codex)
+                .await
+                .unwrap(),
+            Some(Err(kept.into())),
+        );
+        assert_eq!(
+            recent_failures(&db, RoutedProvider::Codex, 30)
+                .await
+                .unwrap(),
+            [FailedSignIn {
+                provider: RoutedProvider::Codex,
+                account_id: None,
+                initiator: Some(principal),
+                started_at: 10,
+                failed_at: 20,
+                kind: Some(SignInFailureKind::ProviderRejected),
+                reason: Some(kept.into()),
+            }]
+        );
+        assert!(recent_failures(&db, RoutedProvider::Claude, 30)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(
+            recent_failures(&db, RoutedProvider::Codex, 21 + RECENT_FAILURE_SECS)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_code_a_provider_printed_reaches_neither_the_log_nor_the_journal() {
+        crate::log_capture::capture_log("cairn_core::orchestrator::account_events");
+        let db = cairn_core_base::storage::migrated_test_db("account-events-provider.db").await;
+        let initiator = SignInInitiator::unattributed();
+        append_started(&db, "ref-1", RoutedProvider::Claude, None, &initiator, 10)
+            .await
+            .unwrap();
+        let failed = SignInOutcome::Failed {
+            kind: SignInFailureKind::ProviderRejected,
+            account_id: None,
+            reason: SignInReason::from_provider(
+                "Claude refused the marker-osprey sign-in",
+                "Login failed: code: maplefern (status code 403)",
+            ),
+        };
+        append_settled(&db, "ref-1", RoutedProvider::Claude, &failed, 20)
+            .await
+            .unwrap();
+        let kept = "Claude refused the marker-osprey sign-in: HTTP 403.";
+        let recorded = recent_failures(&db, RoutedProvider::Claude, 30)
+            .await
+            .unwrap();
+        assert_eq!(recorded[0].reason.as_deref(), Some(kept));
+        let logged = crate::log_capture::captured_log("cairn_core::orchestrator::account_events");
+        assert!(logged.iter().any(|line| line.contains(kept)));
+        assert!(!logged.iter().any(|line| line.contains("maplefern")));
     }
 
     #[tokio::test]

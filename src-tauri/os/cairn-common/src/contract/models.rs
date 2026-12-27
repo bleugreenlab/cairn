@@ -8,10 +8,21 @@ const MODELS_SESSION_ACTION: KeySpec = KeySpec::new(
     "stop — interrupts the session's active turn and parks it warm (resumable, not a kill; cascades to child runs), exactly as stopping its node does",
 );
 
+macro_rules! sign_in_providers {
+    () => {
+        "claude | codex | agy"
+    };
+}
+
+pub const SIGN_IN_PROVIDERS: &str = sign_in_providers!();
+
 const MODELS_SIGN_IN_PROVIDER: KeySpec = KeySpec::new(
     "provider",
     KeyType::Str,
-    "claude | codex — the subscription to sign a new account in to",
+    concat!(
+        sign_in_providers!(),
+        " — the subscription to sign a new account in to"
+    ),
 );
 
 const MODELS_ACCOUNTS_ACTION: KeySpec = KeySpec::new(
@@ -65,7 +76,7 @@ const MODELS_USAGE_PROVIDER: KeySpec = KeySpec::new(
 const MODELS_ACCOUNT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "sign_in (re-authenticate a Claude or Codex subscription account; needs the workspace/default/settings/accounts:write grant) | submit_code (finish its pending Claude sign-in with the pasted code#state) | cancel_sign_in (end its pending sign-in) | refresh_usage (re-measure it now)",
+    "sign_in (re-authenticate a subscription account; needs the workspace/default/settings/accounts:write grant) | submit_code (finish its pending Claude sign-in with the pasted code#state) | cancel_sign_in (end its pending sign-in) | refresh_usage (re-measure it now)",
 );
 
 const MODELS_SIGN_IN_CODE: KeySpec = KeySpec::new(
@@ -452,7 +463,7 @@ pub(crate) const MODELS_ACCOUNTS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsAccounts,
     uri_template: "cairn://models/accounts",
     name: "Model accounts",
-    description: "Every provider account visible to the workspace, grouped by provider in priority order: label, the kind of credential it holds (a Cairn-managed Claude sign-in, a ChatGPT sign-in, an API key, a host, a custom endpoint) but never the credential itself, email, the subscription plan and its monthly list price (or no price) where the account is a subscription, with the candidate plans when the provider cannot say which it is, and its usage windows (remaining percent and reset time) with when they were measured and any block still in force, including a hold no clock lifts (usage credits exhausted, or provider terms the account's owner must accept) with what lifts it. A window whose reset has passed since it was measured is shown as expired history, not as remaining capacity. A sign-in still in the user's hands shows under its provider. Append {provider: claude|codex} to start a sign-in for a new subscription account: a browser opens on this machine, the result names the page to open if it did not, and the account appears here when the user finishes. Starting a standalone sign-in needs the `workspace/default/settings/accounts:write` grant: an Ask run is prompted for it and a Deny run is refused. Accounts drafts at `cairn://settings/accounts` use desktop confirmation. Patch {action:\"refresh_usage\", provider} to re-measure one provider's accounts now, {action:\"set_plan\", account, plan} to name which candidate plan an account is on, as Settings → Providers' plan toggle does, or {action:\"use_reset\", provider:\"codex\", account} to spend one of a Codex account's usage resets, as its row's Use does; a reset cannot be refunded, so spending one needs that account's `account/codex/<id>:write` grant, and an Ask run is prompted for it. Each account lists the usage resets it holds. People sign in through Settings → Providers or `cairn auth login claude`; all three doors run the same sign-in.",
+    description: concat!("Every provider account visible to the workspace, grouped by provider in priority order: label, the kind of credential it holds (a Cairn-managed Claude sign-in, a ChatGPT sign-in, an API key, a host, a custom endpoint) but never the credential itself, email, the subscription plan and its monthly list price (or no price) where the account is a subscription, with the candidate plans when the provider cannot say which it is, and its usage windows (remaining percent and reset time) with when they were measured and any block still in force, including a hold no clock lifts (usage credits exhausted, or provider terms the account's owner must accept) with what lifts it. A window whose reset has passed since it was measured is shown as expired history, not as remaining capacity. A sign-in still in the user's hands shows under its provider, and so do its latest sign-ins that failed in the last seven days, each with its reason. Append {provider: ", sign_in_providers!(), "} to start a sign-in for a new subscription account. The user finishes it in a browser on this machine; the account then appears here, or the failure does. Starting a standalone sign-in needs the `workspace/default/settings/accounts:write` grant: an Ask run is prompted for it and a Deny run is refused. Accounts drafts at `cairn://settings/accounts` use desktop confirmation. Patch {action:\"refresh_usage\", provider} to re-measure one provider's accounts now, {action:\"set_plan\", account, plan} to name which candidate plan an account is on, as Settings → Providers' plan toggle does, or {action:\"use_reset\", provider:\"codex\", account} to spend one of a Codex account's usage resets, as its row's Use does; a reset cannot be refunded, so spending one needs that account's `account/codex/<id>:write` grant, and an Ask run is prompted for it. Each account lists the usage resets it holds. People sign in through Settings → Providers or `cairn auth login claude`; all three doors run the same sign-in."),
     read_projections: &[ProjectionSpec { key: "provider", values: "KEY — one provider's accounts, e.g. claude, codex, ollama" }],
     related: &[RelatedSpec { label: "pooled capacity per provider", kind: ResourceKind::ModelsUsage, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,
@@ -502,7 +513,7 @@ pub(crate) const MODELS_ACCOUNT_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsAccount,
     uri_template: "cairn://models/accounts/{id}",
     name: "Model account",
-    description: "One provider account: its credential kind (never the credential), the providers it serves, email, plan, scope, priority, when it was last used, and every usage window it has reported, a sign-in still pending on it, and its sign-in history (who started each sign-in and how it ended). Patch it with action sign_in to re-authenticate a Claude or Codex subscription account (needs the `workspace/default/settings/accounts:write` grant; an Ask run is prompted for it and a Deny run is refused; a browser opens on this machine), submit_code with the pasted code#state to finish a pending Claude sign-in on its manual path, cancel_sign_in to end a pending one, or refresh_usage to re-measure it now. An API key, host, or custom endpoint changes through `cairn://settings` `accounts`. People re-authenticate in Settings → Providers or with `cairn auth login claude --account <id>`; every door runs the same sign-in.",
+    description: "One provider account: its credential kind (never the credential), the providers it serves, email, plan, scope, priority, when it was last used, and every usage window it has reported, a sign-in still pending on it, and its sign-in history (who started each sign-in and how it ended, with the reason for a failed one). An account that is no longer here still shows that history. Patch it with action sign_in to re-authenticate a subscription account (needs the `workspace/default/settings/accounts:write` grant; an Ask run is prompted for it and a Deny run is refused; the user finishes in a browser on this machine), submit_code with the pasted code#state to finish a pending Claude sign-in on its manual path, cancel_sign_in to end a pending one, or refresh_usage to re-measure it now. An API key, host, or custom endpoint changes through `cairn://settings` `accounts`. People re-authenticate in Settings → Providers or with `cairn auth login claude --account <id>`; every door runs the same sign-in.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

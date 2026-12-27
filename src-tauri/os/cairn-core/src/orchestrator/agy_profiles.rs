@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use cairn_common::identity::PrincipalRef;
+use cairn_common::security::sanitize::clean_failure_text;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_models::accounts::{AccountInfo, ProviderAccount, ProviderAuth, RoutedProvider};
 use cairn_models::session::agy::launch::{login_identity, status_email};
 use cairn_models::subscription::{
-    PendingSignIn, SignInError, SignInFailureKind, SignInOutcome, SignInStart, SignInStatus,
-    SignInTarget,
+    PendingSignIn, SignInError, SignInFailureKind, SignInOutcome, SignInReason, SignInStart,
+    SignInStatus, SignInTarget,
 };
 use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -364,7 +365,11 @@ impl Orchestrator {
                     Err(SignInError::Failed("Antigravity sign-in cancelled".into())),
                 ),
                 Err(Failure::Failed(kind, message)) => (
-                    SignInOutcome::Failed { kind, account_id },
+                    SignInOutcome::Failed {
+                        kind,
+                        account_id,
+                        reason: SignInReason::cairn(message.clone()),
+                    },
                     Err(SignInError::Failed(message)),
                 ),
             };
@@ -503,12 +508,20 @@ impl Orchestrator {
                 Ok(account)
             }
             other => {
-                let phase = self
-                    .agy_phase(id)
-                    .await?
-                    .ok_or("Missing staging operation".to_string())?;
-                self.agy_cleanup(cli, id, Some(reference), &phase).await?;
-                let existing = other?.expect_err("a registered profile returned above");
+                let cleaned = self.agy_discard_staging(cli, id, reference).await;
+                let existing = match (other, cleaned) {
+                    (Err(failure), cleaned) => {
+                        if let Err(error) = cleaned {
+                            log::warn!(
+                                "Antigravity cleanup after a failed sign-in is still pending: {:?}",
+                                clean_failure_text(&error)
+                            );
+                        }
+                        return Err(failure);
+                    }
+                    (Ok(_), Err(error)) => return Err(error.into()),
+                    (Ok(found), Ok(())) => found.expect_err("a registered profile returned above"),
+                };
                 let email = self
                     .agy_account(&existing)
                     .and_then(|account| account.email)
@@ -527,6 +540,19 @@ impl Orchestrator {
                     .await
             }
         }
+    }
+
+    async fn agy_discard_staging(
+        &self,
+        cli: &dyn ProfileCli,
+        id: &str,
+        reference: &str,
+    ) -> Result<(), String> {
+        let phase = self
+            .agy_phase(id)
+            .await?
+            .ok_or("Missing staging operation")?;
+        self.agy_cleanup(cli, id, Some(reference), &phase).await
     }
 
     async fn agy_login(
@@ -732,6 +758,7 @@ impl Orchestrator {
                 SignInOutcome::Failed {
                     kind: SignInFailureKind::Abandoned,
                     account_id,
+                    reason: SignInReason::cairn("Cairn stopped before the sign-in finished."),
                 },
             )
             .await?;
@@ -894,9 +921,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const EMAIL: &str = "owner@example.invalid";
+    const KEYCHAIN_LOCKED: &str = "Could not unlock the Antigravity Keychain (OSStatus -25293)";
 
     struct FakeCli {
         calls: Mutex<Vec<(String, &'static str)>>,
+        fail_initialize: AtomicBool,
         fail_purge: AtomicBool,
         wrong_status: AtomicBool,
         pause_login: AtomicBool,
@@ -906,6 +935,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::default(),
+                fail_initialize: AtomicBool::new(false),
                 fail_purge: AtomicBool::new(false),
                 wrong_status: AtomicBool::new(false),
                 pause_login: AtomicBool::new(false),
@@ -935,6 +965,9 @@ mod tests {
 
         async fn initialize(&self, id: &str, _: PrincipalRef) -> Result<(), String> {
             self.record(id, "initialize");
+            if self.fail_initialize.load(Ordering::Relaxed) {
+                return Err(KEYCHAIN_LOCKED.into());
+            }
             Ok(())
         }
 
@@ -1066,6 +1099,39 @@ mod tests {
                 .kind,
             AccountHoldKind::SignInExpired
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_keeps_its_own_reason_whether_or_not_cleanup_or_recording_works() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        cli.fail_initialize.store(true, Ordering::Relaxed);
+        for fail_purge in [false, true] {
+            cli.fail_purge.store(fail_purge, Ordering::Relaxed);
+            let (reference, id) = begin(&orch, cli.clone(), SignInTarget::New).await;
+            let error = finish(&orch, &reference).await.unwrap_err();
+            assert_eq!(error.message(), KEYCHAIN_LOCKED);
+            assert!(orch.agy_account(&id).is_none());
+            let history = orch.account_sign_in_history(&id).await.unwrap();
+            assert_eq!(
+                history.last().unwrap().failure_reason.as_deref(),
+                Some(KEYCHAIN_LOCKED)
+            );
+        }
+
+        cli.fail_purge.store(false, Ordering::Relaxed);
+        orch.db
+            .local
+            .execute_batch(
+                "CREATE TRIGGER refuse_failures BEFORE INSERT ON account_credential_events
+                 WHEN NEW.kind = 'sign_in_failed' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .await
+            .unwrap();
+        let (reference, id) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        let error = finish(&orch, &reference).await.unwrap_err();
+        assert_eq!(error.message(), KEYCHAIN_LOCKED);
+        assert!(orch.account_sign_in_history(&id).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 // WHY: Accounts are rendered from their serialized form, the same projection the settings UI
 // receives, so no credential value can reach a page.
 
+use cairn_common::contract::SIGN_IN_PROVIDERS;
 use cairn_common::query::QueryParam;
 use cairn_config::allotment::model_ref;
 use cairn_config::models::{Model, ModelSelection};
@@ -24,9 +25,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use cairn_common::identity::PrincipalRef;
-use cairn_core::internal::orchestrator::account_events::{CredentialEvent, CredentialEventKind};
+use cairn_core::internal::orchestrator::account_events::{
+    CredentialEvent, CredentialEventKind, FailedSignIn,
+};
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_models::subscription::PendingSignIn;
+use cairn_models::subscription::{PendingSignIn, SignInFailureKind};
 
 const INDEX: &[(&str, &str)] = &[
     (
@@ -1519,6 +1522,7 @@ pub(crate) fn render_accounts(
     facet: &dyn Models,
     params: &[QueryParam],
     pending: &[PendingSignIn],
+    failed: &Result<Vec<FailedSignIn>, String>,
 ) -> Result<String, String> {
     const URI: &str = "cairn://models/accounts";
     if let Some(error) = unsupported(URI, params, &["provider"]) {
@@ -1538,9 +1542,13 @@ pub(crate) fn render_accounts(
     if let Some(headline) = reconnect_headline(&accounts, now) {
         let _ = writeln!(out, "{headline}\n");
     }
-    out.push_str(
-        "Grouped by installed provider, in priority order. A credential is described, never shown. Append {provider: claude|codex|agy} here to start a subscription sign-in, or use Settings → Providers, or `cairn auth login claude` for a managed Claude account.\n",
+    let _ = writeln!(
+        out,
+        "Grouped by installed provider, in priority order. A credential is described, never shown. Append {{provider: {SIGN_IN_PROVIDERS}}} here to start a subscription sign-in, or use Settings → Providers, or `cairn auth login claude` for a managed Claude account."
     );
+    if let Err(error) = failed {
+        let _ = writeln!(out, "\nRecent failed sign-ins are unavailable: {error}");
+    }
     let mut placed = vec![false; accounts.len()];
     let mut shown = 0;
     for provider in catalog.installed() {
@@ -1563,18 +1571,25 @@ pub(crate) fn render_accounts(
         for index in mine {
             account_block(&accounts[index], now, pending, &resets, &mut out);
         }
-        for sign_in in pending.iter().filter(|sign_in| {
-            sign_in.provider.backend() == provider.descriptor.key
-                && sign_in.account_id.as_ref().is_none_or(|id| {
-                    !accounts
-                        .iter()
-                        .any(|account| account["id"].as_str() == Some(id.as_str()))
-                })
-        }) {
-            let _ = writeln!(
+        out.push_str(&open_sign_ins(
+            &provider.descriptor.key,
+            &accounts,
+            pending,
+            failed,
+        ));
+    }
+    for key in SIGN_IN_PROVIDERS.split(" | ").filter(|key| {
+        only.is_none_or(|only| only == *key)
+            && !catalog
+                .installed()
+                .any(|provider| provider.descriptor.key == *key)
+    }) {
+        let sign_ins = open_sign_ins(key, &accounts, pending, failed);
+        if !sign_ins.is_empty() {
+            shown += 1;
+            let _ = write!(
                 out,
-                "- Sign-in in progress since {}; the account appears here when it completes.",
-                when(sign_in.started_at)
+                "\n## {key}\nNot an installed provider. Add it in Settings → Providers.\n{sign_ins}"
             );
         }
     }
@@ -1599,6 +1614,37 @@ pub(crate) fn render_accounts(
     Ok(out)
 }
 
+fn open_sign_ins(
+    provider: &str,
+    accounts: &[Value],
+    pending: &[PendingSignIn],
+    failed: &Result<Vec<FailedSignIn>, String>,
+) -> String {
+    let mut out = String::new();
+    for sign_in in pending.iter().filter(|sign_in| {
+        sign_in.provider.backend() == provider
+            && sign_in.account_id.as_ref().is_none_or(|id| {
+                !accounts
+                    .iter()
+                    .any(|account| account["id"].as_str() == Some(id.as_str()))
+            })
+    }) {
+        let _ = writeln!(
+            out,
+            "- Sign-in in progress since {}; the account appears here when it completes.",
+            when(sign_in.started_at)
+        );
+    }
+    for sign_in in failed
+        .iter()
+        .flatten()
+        .filter(|sign_in| sign_in.provider.backend() == provider)
+    {
+        let _ = writeln!(out, "- {}", failed_sign_in_line(sign_in));
+    }
+    out
+}
+
 fn initiator_line(initiator: Option<&PrincipalRef>) -> String {
     match initiator {
         Some(PrincipalRef::Agent { node, .. }) => node.clone(),
@@ -1607,6 +1653,31 @@ fn initiator_line(initiator: Option<&PrincipalRef>) -> String {
         Some(PrincipalRef::External { .. }) => "external principal".to_string(),
         None => "unattributed".to_string(),
     }
+}
+
+fn failure_text(kind: Option<SignInFailureKind>, reason: Option<&str>) -> String {
+    let kind = kind
+        .unwrap_or(SignInFailureKind::Other)
+        .as_str()
+        .replace('_', " ");
+    match reason {
+        Some(reason) => format!("failed ({kind}): \"{}\"", reason.replace('"', "'")),
+        None => format!("failed: {kind}"),
+    }
+}
+
+fn failed_sign_in_line(sign_in: &FailedSignIn) -> String {
+    let account = sign_in
+        .account_id
+        .as_ref()
+        .map_or_else(String::new, |id| format!(" for account `{id}`"));
+    format!(
+        "{} — sign-in{account}, started {} by {}, {}",
+        when(sign_in.failed_at),
+        when(sign_in.started_at),
+        initiator_line(sign_in.initiator.as_ref()),
+        failure_text(sign_in.kind, sign_in.reason.as_deref())
+    )
 }
 
 fn history_line(event: &CredentialEvent) -> String {
@@ -1626,11 +1697,8 @@ fn history_line(event: &CredentialEvent) -> String {
             line
         }
         CredentialEventKind::Failed => format!(
-            "{at} — failed: {}",
-            event
-                .failure_kind
-                .map(|kind| kind.as_str().replace('_', " "))
-                .unwrap_or_else(|| "other".to_string())
+            "{at} — {}",
+            failure_text(event.failure_kind, event.failure_reason.as_deref())
         ),
         CredentialEventKind::Cancelled => format!("{at} — cancelled"),
     }
@@ -1655,9 +1723,7 @@ pub(crate) fn render_account(
         .iter()
         .find(|account| account["id"].as_str() == Some(id))
     else {
-        return Err(format!(
-            "No account `{id}` in this workspace. Accounts are listed at cairn://models/accounts."
-        ));
+        return render_absent_account(id, sign_ins);
     };
     let now = chrono::Utc::now().timestamp();
     let mut out = format!(
@@ -1676,6 +1742,42 @@ pub(crate) fn render_account(
         let _ = writeln!(out, "\nServes: {}", serves.join(", "));
     }
 
+    sign_in_section(id, sign_ins, &mut out);
+    if account["authType"].as_str() == Some("agy_profile") {
+        out.push_str("\nReconnect in Settings → Providers or patch {action:\"sign_in\"} with the `workspace/default/settings/accounts:write` grant.\n");
+    } else if matches!(
+        account["authType"].as_str(),
+        Some("claude_profile" | "oauth_token")
+    ) {
+        out.push_str("\nRe-authenticate with patch {action:\"sign_in\"} (needs the `workspace/default/settings/accounts:write` grant), in Settings → Providers, or with `cairn auth login claude --account <id>` for a managed Claude account.\n");
+    } else {
+        out.push_str("\nThis credential is not a subscription sign-in; change it through `cairn://settings` `accounts` or Settings → Providers.\n");
+    }
+    Ok(out)
+}
+
+fn render_absent_account(id: &str, sign_ins: &AccountSignIns) -> Result<String, String> {
+    let pending = sign_ins
+        .pending
+        .iter()
+        .any(|sign_in| sign_in.account_id.as_deref() == Some(id));
+    let standing = match &sign_ins.history {
+        _ if pending => "This account is not in the workspace until its sign-in completes.",
+        Ok(history) if !history.is_empty() => {
+            "This account is not in the workspace: its sign-in never completed, or it was removed."
+        }
+        _ => {
+            return Err(format!(
+                "No account `{id}` in this workspace. Accounts and recent failed sign-ins are listed at cairn://models/accounts."
+            ))
+        }
+    };
+    let mut out = format!("# Model account {id}\n\n{standing}\n");
+    sign_in_section(id, sign_ins, &mut out);
+    Ok(out)
+}
+
+fn sign_in_section(id: &str, sign_ins: &AccountSignIns, out: &mut String) {
     out.push_str("\n## Sign-in\n");
     if let Some(sign_in) = sign_ins
         .pending
@@ -1701,17 +1803,6 @@ pub(crate) fn render_account(
             let _ = writeln!(out, "Sign-in history unavailable: {error}");
         }
     }
-    if account["authType"].as_str() == Some("agy_profile") {
-        out.push_str("\nReconnect in Settings → Providers or patch {action:\"sign_in\"} with the `workspace/default/settings/accounts:write` grant.\n");
-    } else if matches!(
-        account["authType"].as_str(),
-        Some("claude_profile" | "oauth_token")
-    ) {
-        out.push_str("\nRe-authenticate with patch {action:\"sign_in\"} (needs the `workspace/default/settings/accounts:write` grant), in Settings → Providers, or with `cairn auth login claude --account <id>` for a managed Claude account.\n");
-    } else {
-        out.push_str("\nThis credential is not a subscription sign-in; change it through `cairn://settings` `accounts` or Settings → Providers.\n");
-    }
-    Ok(out)
 }
 
 fn pool_block(pool: &ProviderPoolSnapshot, label: &str, out: &mut String) {

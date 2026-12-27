@@ -1,4 +1,5 @@
 use cairn_common::authorization::{AuthorityDecision, AuthorityRequest};
+use cairn_common::contract::SIGN_IN_PROVIDERS;
 use cairn_models::accounts::{AccountInfo, ApiProvider, RoutedProvider};
 use cairn_models::interface::{ModelScope, Models};
 use cairn_uri::{parse_uri, CairnResource};
@@ -7,8 +8,6 @@ use serde_json::Value;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::account_events::SignInInitiator;
 use cairn_core::internal::orchestrator::Orchestrator;
-
-pub(crate) const SIGN_IN_PROVIDERS: &str = "claude | codex | agy";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelAccountChange {
@@ -71,14 +70,11 @@ impl ModelAccountChange {
 }
 
 fn sign_in_provider(value: &str) -> Result<RoutedProvider, String> {
-    match value {
-        "claude" => Ok(RoutedProvider::Claude),
-        "codex" => Ok(RoutedProvider::Codex),
-        "agy" => Ok(RoutedProvider::Agy),
-        other => Err(format!(
-            "payload.provider '{other}' cannot be signed in here; a sign-in is for a subscription: {SIGN_IN_PROVIDERS}. Add an API key, host, or custom endpoint through cairn://settings `accounts` or Settings → Providers."
-        )),
-    }
+    RoutedProvider::for_backend(value).ok_or_else(|| {
+        format!(
+            "payload.provider '{value}' cannot be signed in here; a sign-in is for a subscription: {SIGN_IN_PROVIDERS}. Add an API key, host, or custom endpoint through cairn://settings `accounts` or Settings → Providers."
+        )
+    })
 }
 
 fn payload_text<'a>(payload: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -128,7 +124,7 @@ fn workspace_account(orch: &Orchestrator, id: &str) -> Result<AccountInfo, Strin
         .find(|account| account.id == id)
         .ok_or_else(|| {
             format!(
-                "No account `{id}` in this workspace. Accounts are listed at cairn://models/accounts."
+                "No account `{id}` in this workspace. Accounts and recent failed sign-ins are listed at cairn://models/accounts."
             )
         })
 }

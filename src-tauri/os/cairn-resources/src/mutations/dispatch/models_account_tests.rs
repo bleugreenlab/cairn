@@ -400,6 +400,123 @@ async fn a_codex_sign_in_is_watched_on_the_provider_list() {
     .unwrap();
 }
 
+fn watch_address(reply: &str) -> &str {
+    reply
+        .split_once("Read ")
+        .and_then(|(_, rest)| rest.split_once(" for the result"))
+        .map(|(address, _)| address)
+        .unwrap_or_else(|| panic!("the reply names where to read the result: {reply}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_new_sign_in_is_explained_where_the_reply_said_to_look() {
+    const OUTPUT: &str = "Login failed: code: maplefern (status code 403)";
+    let homes = TempHomes::new(tempfile::tempdir().unwrap().keep());
+    let f = fixture_on(seeded_orchestrator_with(Arc::new(homes.clone())).await).await;
+    grant_new_sign_ins(&f, AuthorityLifetimeKind::Standing).await;
+    for provider in ["claude", "codex"] {
+        let before = f.orch.list_accounts(None).len();
+        let reply = act(
+            &f,
+            "cairn://models/accounts",
+            ChangeMode::Append,
+            json!({"provider": provider}),
+        )
+        .await
+        .unwrap();
+        assert!(!reply.contains("browser opened"), "{reply}");
+        homes.fail_pending(&f.orch, OUTPUT);
+        assert_eq!(
+            f.orch.list_accounts(None).len(),
+            before,
+            "the account is gone"
+        );
+
+        let page = read(&f, watch_address(&reply)).await;
+        assert!(
+            page.contains(
+                "failed (provider rejected): \"The provider refused the sign-in: HTTP 403.\""
+            ),
+            "{page}"
+        );
+        assert!(page.contains(&f.node), "{page}");
+        assert!(!page.contains("maplefern"), "{page}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_antigravity_failure_is_explained_after_its_account_is_cleaned_up() {
+    let f = fixture().await;
+    let id = "acc_00000000-0000-4000-8000-000000000000";
+    let now = chrono::Utc::now().timestamp();
+    f.orch
+        .db
+        .local
+        .execute_batch(&format!(
+            "INSERT INTO account_credential_events (id, sign_in_ref, provider, kind, occurred_at)
+             VALUES ('a', 'ref-agy', 'agy', 'sign_in_started', {now});
+             INSERT INTO account_credential_events
+                 (id, sign_in_ref, provider, account_id, kind, failure_kind, failure_reason, occurred_at)
+             VALUES ('b', 'ref-agy', 'agy', '{id}', 'sign_in_failed', 'other',
+                 'Could not unlock the Antigravity Keychain (OSStatus -25293)', {now});"
+        ))
+        .await
+        .unwrap();
+    let reply = super::models_accounts::started(
+        RoutedProvider::Agy,
+        None,
+        cairn_models::subscription::SignInStart::Pending {
+            sign_in_ref: "ref-agy".into(),
+            account_id: Some(id.into()),
+            open_url: None,
+        },
+    );
+    assert!(reply.contains("has not opened a page yet"), "{reply}");
+    let failed = f.orch.recent_failed_sign_ins().await;
+    assert_eq!(failed.as_ref().unwrap().len(), 1);
+    use cairn_models::interface::{ModelScope, Models};
+    assert!(
+        !f.orch
+            .catalog(&ModelScope::workspace())
+            .unwrap()
+            .installed()
+            .any(|provider| provider.descriptor.key == "agy"),
+        "the provider is not installed, and its failure is still readable"
+    );
+    let page = read(&f, watch_address(&reply)).await;
+    assert!(page.contains("OSStatus -25293"), "{page}");
+    let page = read(&f, &format!("cairn://models/accounts/{id}")).await;
+    assert!(page.contains("OSStatus -25293"), "{page}");
+    assert!(page.contains("not in the workspace"), "{page}");
+    let unknown = read(&f, "cairn://models/accounts/acc_unknown").await;
+    assert!(unknown.contains("No account `acc_unknown`"), "{unknown}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_surface_names_the_providers_a_sign_in_accepts() {
+    use cairn_common::contract::SIGN_IN_PROVIDERS;
+    let named: Vec<_> = SIGN_IN_PROVIDERS
+        .split(" | ")
+        .map(|name| RoutedProvider::for_backend(name).expect(name))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            RoutedProvider::Claude,
+            RoutedProvider::Codex,
+            RoutedProvider::Agy
+        ]
+    );
+    let f = fixture().await;
+    for uri in [
+        "cairn://models/accounts",
+        "cairn://help?kind=models-accounts",
+    ] {
+        let page = read(&f, uri).await;
+        assert!(page.contains(SIGN_IN_PROVIDERS), "{uri}: {page}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn malformed_writes_are_refused_with_the_door_that_fits() {
     let f = fixture().await;

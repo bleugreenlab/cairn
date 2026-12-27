@@ -10,8 +10,8 @@ use crate::codex::tokens::{CodexAccountRef, CodexRefreshFailure, CodexRefreshReq
 use crate::interface::session::{Secret, SecretEnv};
 pub use crate::sign_in::{
     store_codex_sign_in, PendingSignIn, SignInError, SignInFailureKind, SignInFuture,
-    SignInOutcome, SignInRecordError, SignInRequest, SignInStart, SignInStatus, SignInTarget,
-    SubmitCodeResult,
+    SignInOutcome, SignInReason, SignInRecordError, SignInRequest, SignInStart, SignInStatus,
+    SignInTarget, SubmitCodeResult,
 };
 use crate::types::usage::{ProviderUsageResetResult, ProviderUsageSnapshot};
 use serde_json::Value;
@@ -245,17 +245,18 @@ impl Subscriptions for Unsubscribed {
         request: SignInRequest,
     ) -> SignInFuture<Result<SignInStart, SignInError>> {
         Box::pin(async move {
+            let message =
+                format!("Subscription sign-in is unavailable: {NO_SUBSCRIPTION_SUPPORT}.");
             host.sign_in_settled(
                 &request.sign_in_ref,
                 request.provider,
                 SignInOutcome::Failed {
                     kind: SignInFailureKind::Other,
                     account_id: request.target.account_id().map(ToString::to_string),
+                    reason: SignInReason::cairn(message.clone()),
                 },
             );
-            Err(SignInError::Failed(format!(
-                "Subscription sign-in is unavailable: {NO_SUBSCRIPTION_SUPPORT}."
-            )))
+            Err(SignInError::Failed(message))
         })
     }
 
@@ -740,6 +741,29 @@ pub mod testing {
             self.probes.load(std::sync::atomic::Ordering::SeqCst)
         }
 
+        pub fn fail_pending(&self, host: &dyn ModelHost, output: &str) {
+            let failed = std::mem::take(&mut *self.sign_ins.lock().unwrap());
+            for (sign_in_ref, entry) in failed {
+                if entry.provisional {
+                    if let Some(id) = &entry.account_id {
+                        host.remove_account(id);
+                    }
+                }
+                host.sign_in_settled(
+                    &sign_in_ref,
+                    entry.provider,
+                    SignInOutcome::Failed {
+                        kind: SignInFailureKind::ProviderRejected,
+                        account_id: entry.account_id.filter(|_| !entry.provisional),
+                        reason: SignInReason::from_provider(
+                            "The provider refused the sign-in",
+                            output,
+                        ),
+                    },
+                );
+            }
+        }
+
         pub fn complete_codex(
             &self,
             host: &dyn ModelHost,
@@ -762,6 +786,7 @@ pub mod testing {
                             SignInOutcome::Failed {
                                 kind: error.kind,
                                 account_id: entry.target.account_id().map(ToString::to_string),
+                                reason: SignInReason::cairn(error.message.clone()),
                             },
                         );
                         return Err(error.message);
@@ -929,6 +954,7 @@ pub mod testing {
                         SignInOutcome::Failed {
                             kind: SignInFailureKind::Other,
                             account_id: request.target.account_id().map(ToString::to_string),
+                            reason: SignInReason::cairn(message.clone()),
                         },
                     );
                     Err(SignInError::Failed(message))

@@ -902,7 +902,9 @@ async fn sign_in_account(
             initiator,
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            cairn_common::security::sanitize::clean_failure_text(error.recordable())
+        })?;
     let pending = match started {
         SignInStart::Connected { account } if account.api_provider == add.api_provider => {
             return Ok(account.id);

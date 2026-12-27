@@ -29,6 +29,7 @@ mod types;
 mod vcs;
 mod workspace;
 
+pub use models::SIGN_IN_PROVIDERS;
 pub use nodes::ARTIFACT_PATCH_LABEL;
 pub use previews::{PREVIEW_LIVE_RETIRED, PREVIEW_RETIRED_KEYS};
 pub use search::{AuthoredSearch, SEARCH_KIND_VALUES};
