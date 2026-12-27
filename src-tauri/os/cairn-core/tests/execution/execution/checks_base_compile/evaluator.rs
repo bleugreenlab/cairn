@@ -1196,7 +1196,7 @@ note: function defined here
             )
             .await
             .unwrap(),
-            [demand.successor.attempt_id.clone()],
+            std::slice::from_ref(&demand.successor.attempt_id),
             "exactly one successor wave is launched"
         );
     }

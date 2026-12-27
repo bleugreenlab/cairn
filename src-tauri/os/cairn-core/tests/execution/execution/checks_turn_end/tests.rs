@@ -510,6 +510,7 @@ async fn compile_hold_settlement_reservation_survives_a_busy_review_slot() {
     let orch = launchability_orchestrator("active", "complete").await;
     let db = &orch.db.local;
     let job = "j-1";
+    let earlier = request_turn_end_attempt(&orch, job).unwrap();
     let prior = request_turn_end_attempt(&orch, job).unwrap();
     let busy = orch.try_begin_turn_end_checks(job, &prior).ok().unwrap();
     transition_turn_end_attempt(&orch, job, &prior, "claimed", None).unwrap();
@@ -517,7 +518,7 @@ async fn compile_hold_settlement_reservation_survives_a_busy_review_slot() {
     let hold = store::HoldKey {
         job_id: job.into(),
         sealed_commit: "old-head".into(),
-        attempt_id: prior.clone(),
+        attempt_id: earlier,
         check_name: "rust-tests".into(),
     };
     let evidence = store::HoldEvidence {
@@ -563,6 +564,7 @@ async fn compile_hold_settlement_reservation_survives_a_busy_review_slot() {
     .unwrap();
     let current = store::HoldKey {
         sealed_commit: "new-head".into(),
+        attempt_id: prior.clone(),
         check_name: "rust-lint".into(),
         ..hold
     };
