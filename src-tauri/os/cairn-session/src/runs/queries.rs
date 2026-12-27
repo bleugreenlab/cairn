@@ -2443,8 +2443,8 @@ async fn reconcile_stale_runs_db(
                            AND NOT (CASE WHEN {} THEN 1 ELSE 0 END)
                            AND j.started_at IS NOT NULL
                            AND j.started_at < ?1
-                           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id)
-                           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id)
+                           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND NOT {})
+                           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id AND NOT {})
                            AND NOT EXISTS (
                                SELECT 1 FROM provider_limit_holds h
                                WHERE h.job_id = j.id AND h.state = 'active'
@@ -2456,6 +2456,8 @@ async fn reconcile_stale_runs_db(
                                  AND {}
                            )",
                         cairn_db::lineage::SESSION_JOB_SHAPE,
+                        cairn_db::primer_run_sql!("r"),
+                        cairn_db::primer_turn_sql!("t"),
                         cairn_db::live_execution_sql!()
                     ),
                     params![boot_at],

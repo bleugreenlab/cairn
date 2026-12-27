@@ -549,7 +549,14 @@ pub async fn prepare_session(
                     .await?
                     .ok_or_else(|| DbError::Row(format!("session not found: {session_id}")))?;
                 let session_start =
-                    resolve_prepare_session_start_conn(conn, &job, &session, &backend).await;
+                    match crate::execution::primer::primed_start_conn(conn, &session.id, &backend)
+                        .await?
+                    {
+                        Some(primed) => primed,
+                        None => {
+                            resolve_prepare_session_start_conn(conn, &job, &session, &backend).await
+                        }
+                    };
                 let run_start_mode = run_start_mode(&session_start).to_string();
                 Ok((session_id, session_start, run_start_mode))
             })

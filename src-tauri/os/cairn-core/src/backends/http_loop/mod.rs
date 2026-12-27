@@ -234,10 +234,14 @@ where
         }
     };
 
-    if matches!(
-        config.session_start,
-        SessionStart::New { .. } | SessionStart::Fork { .. }
-    ) {
+    let records_system_prompt = match config.session_start {
+        SessionStart::New { .. } | SessionStart::Fork { .. } => true,
+        SessionStart::Resume { .. } => {
+            crate::execution::primer::awaits_first_system_prompt(&run_db, &session_id)
+        }
+        SessionStart::Rewind { .. } | SessionStart::Snapshot { .. } => false,
+    };
+    if records_system_prompt {
         persist_system_prompt_event(
             orch,
             &config.run_id,

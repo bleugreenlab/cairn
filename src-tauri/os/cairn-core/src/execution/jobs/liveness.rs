@@ -194,13 +194,17 @@ impl WorkObserver {
     ) -> cairn_core_base::storage::DbResult<Liveness> {
         let mut rows = conn
             .query(
-                "SELECT j.current_session_id, j.status, j.started_at, j.execution_id,
+                concat!(
+                    "SELECT j.current_session_id, j.status, j.started_at, j.execution_id,
                         j.created_at,
-                        EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id),
+                        EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id AND NOT ",
+                    cairn_db::primer_turn_sql!("t"),
+                    "),
                         NOT EXISTS (SELECT 1 FROM jobs started_job
                           WHERE started_job.execution_id = j.execution_id
                             AND started_job.current_turn_id IS NOT NULL)
-                 FROM jobs j WHERE j.id = ?1",
+                 FROM jobs j WHERE j.id = ?1"
+                ),
                 (job_id,),
             )
             .await?;

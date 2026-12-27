@@ -4630,9 +4630,16 @@ fn continue_job_launch_locked_inner(
                             (new_id, session_start, run_start_mode)
                         }
                         ContinueAction::RetryStart => {
-                            let mut session_start = crate::backends::SessionStart::New {
+                            let mut session_start = run_db(
+                                crate::execution::primer::primed_start(
+                                    owning_db.clone(),
+                                    session.id.clone(),
+                                    session.backend.clone(),
+                                ),
+                            )?
+                            .unwrap_or_else(|| crate::backends::SessionStart::New {
                                 session_id: session.id.clone(),
-                            };
+                            });
                             if let Some(parent_id) = session.parent_session_id.as_deref() {
                                 let db = owning_db.clone();
                                 let parent_id = parent_id.to_string();

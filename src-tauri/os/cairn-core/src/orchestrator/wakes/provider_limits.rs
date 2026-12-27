@@ -500,12 +500,17 @@ pub async fn arm_queue_hold(
 ) -> Result<ProviderLimitHold, String> {
     let (backend, run_id, turn_id) = db
         .query_opt(
-            "SELECT COALESCE(s.backend, 'claude'),
+            concat!(
+                "SELECT COALESCE(s.backend, 'claude'),
                     COALESCE((SELECT run_id FROM turns WHERE id = j.current_turn_id),
-                             (SELECT id FROM runs WHERE job_id = j.id ORDER BY created_at DESC LIMIT 1)),
+                             (SELECT r.id FROM runs r WHERE r.job_id = j.id AND NOT ",
+                cairn_db::primer_run_sql!("r"),
+                "
+                               ORDER BY r.created_at DESC LIMIT 1)),
                     j.current_turn_id
                FROM jobs j LEFT JOIN sessions s ON s.id = j.current_session_id
-              WHERE j.id = ?1",
+              WHERE j.id = ?1"
+            ),
             (job_id.to_string(),),
             |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
         )
@@ -1037,7 +1042,11 @@ pub(crate) async fn record_supply_held_start_conn(
         None => {
             let mut rows = conn
                 .query(
-                    "SELECT id FROM runs WHERE job_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    concat!(
+                        "SELECT r.id FROM runs r WHERE r.job_id=?1 AND NOT ",
+                        cairn_db::primer_run_sql!("r"),
+                        " ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
+                    ),
                     (job,),
                 )
                 .await?;

@@ -52,6 +52,7 @@ pub mod operator_command_handoff;
 pub mod operator_compact;
 pub mod pacing;
 pub mod placement;
+pub mod primer;
 pub use cairn_checks::platform_gaps;
 pub mod provider_change;
 pub mod queries;

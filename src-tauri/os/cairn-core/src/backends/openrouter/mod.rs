@@ -326,6 +326,10 @@ impl AgentBackend for OpenRouterBackend {
         true
     }
 
+    fn replays_stored_transcript(&self) -> bool {
+        true
+    }
+
     fn supports_warm_processes(&self) -> bool {
         false
     }

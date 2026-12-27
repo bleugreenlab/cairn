@@ -582,8 +582,9 @@ pub async fn prepare_composer_round(
     };
     if seeded {
         return Err(format!(
-            "Seeded nodes cannot start a stewardship round: the round waits for its adoption to \
-             be accepted before any node runs. Start it without seeded nodes. {NOTHING_FILED}"
+            "Seeded nodes or a primer cannot start a stewardship round: the round waits for its \
+             adoption to be accepted before any node runs. Start it without `seeds` or `primer`. \
+             {NOTHING_FILED}"
         )
         .into());
     }

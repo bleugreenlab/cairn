@@ -1053,6 +1053,14 @@ const SITES: &[Site] = &[
         function: "record_supply_held_start_conn",
         noted: Noted::Never(CRASHED_RUN),
     },
+    Site {
+        file: "cairn-core/src/execution/primer.rs",
+        function: "store_conn",
+        noted: Noted::Never(
+            "the run is inserted already `exited`: it holds a primer's stored conversation, \
+             and no process ever runs under it",
+        ),
+    },
 ];
 
 const CRASHED_RUN: &str = "the run is inserted already `crashed`: it records a start that was \

@@ -213,17 +213,21 @@ impl TurnFacts {
 const UNSERVED_LAUNCH: &str =
     "(state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')";
 
-const TURN_FACTS_SQL: &str = "SELECT o.state,
+const TURN_FACTS_SQL: &str = concat!(
+    "SELECT o.state,
            EXISTS (
              SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
              WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
            )
          FROM (SELECT 1) AS anchor
          LEFT JOIN (
-           SELECT state FROM turns
-           WHERE job_id = ?1 AND state IN ('complete', 'failed')
-           ORDER BY created_at DESC, sequence DESC LIMIT 1
-         ) AS o ON 1 = 1";
+           SELECT t.state FROM turns t
+           WHERE t.job_id = ?1 AND t.state IN ('complete', 'failed') AND NOT ",
+    cairn_db::primer_turn_sql!("t"),
+    "
+           ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1
+         ) AS o ON 1 = 1"
+);
 
 pub async fn turn_facts(
     conn: &cairn_db::storage::TrackedConnection,
@@ -530,10 +534,14 @@ async fn node_job_facts(
     let run_failed_without_turn = if turn.work_state.is_none() {
         cache
             .first(
-                "SELECT status IN ('failed', 'crashed')
+                concat!(
+                    "SELECT status IN ('failed', 'crashed')
                     AND COALESCE(exit_reason, '') NOT IN ('user_stop', 'supply_held', 'reservation_held')
-                    AND NOT EXISTS (SELECT 1 FROM turns WHERE job_id = ?1)
-             FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id = ?1 AND NOT ",
+                    cairn_db::primer_turn_sql!("t"),
+                    ")
+             FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                ),
                 (job_id,),
             )
             .await?

@@ -425,19 +425,23 @@ pub async fn get_head_turn_conn(
 ) -> DbResult<Option<TurnHead>> {
     let mut rows = conn
         .query(
-            "SELECT t.id, t.state
+            concat!(
+                "SELECT t.id, t.state
              FROM jobs j
              LEFT JOIN turns current ON current.id = j.current_turn_id
              JOIN turns t ON t.id = COALESCE(
                  current.id,
                  (SELECT fallback.id
                     FROM turns fallback
-                   WHERE fallback.job_id = j.id
+                   WHERE fallback.job_id = j.id AND NOT ",
+                cairn_db::primer_turn_sql!("fallback"),
+                "
                    ORDER BY fallback.created_at DESC, fallback.sequence DESC
                    LIMIT 1)
              )
              WHERE j.id = ?1
-             LIMIT 1",
+             LIMIT 1"
+            ),
             (job_id,),
         )
         .await?;

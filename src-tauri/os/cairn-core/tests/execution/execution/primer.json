@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "events": [
+    { "eventType": "user", "isError": false, "content": "PRIMER-QUESTION" },
+    {
+      "eventType": "assistant",
+      "isError": false,
+      "content": "PRIMER-LOOKING",
+      "toolUses": [
+        { "id": "call_a", "name": "read", "input": { "paths": ["file:a.rs"] } },
+        { "id": "call_b", "name": "read", "input": { "paths": ["file:b.rs"] } }
+      ],
+      "thinkingMs": 12,
+      "raw": { "model": "PRIMER-MODEL", "usage": { "output_tokens": 9000 }, "cost": 3.5 }
+    },
+    { "eventType": "tool_result", "isError": false, "toolUseId": "call_b", "toolResult": "PRIMER-RESULT-B" },
+    { "eventType": "tool_result", "isError": false, "toolUseId": "call_a", "toolResult": "PRIMER-RESULT-A" },
+    { "eventType": "assistant", "isError": false, "content": "PRIMER-ANSWER" }
+  ]
+}

@@ -124,7 +124,11 @@ pub async fn latest_run_id_for_job(db: &LocalDb, job_id: &str) -> Option<String>
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                    concat!(
+                        "SELECT r.id FROM runs r WHERE r.job_id = ?1 AND NOT ",
+                        cairn_db::primer_run_sql!("r"),
+                        " ORDER BY r.created_at DESC LIMIT 1"
+                    ),
                     cairn_db::turso::params![job_id.as_str()],
                 )
                 .await?;

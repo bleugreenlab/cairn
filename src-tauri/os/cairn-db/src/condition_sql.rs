@@ -180,6 +180,28 @@ macro_rules! live_turn_sql {
     };
 }
 
+// WHY: a primer's turn and run are history stored before the job's first launch, so no reader may
+// take them for work the job did. A seeded node output's turn has no run and does stand for work.
+#[macro_export]
+macro_rules! primer_turn_sql {
+    ($turn:literal) => {
+        concat!(
+            "(",
+            $turn,
+            ".start_reason = 'seeded' AND ",
+            $turn,
+            ".run_id IS NOT NULL)"
+        )
+    };
+}
+
+#[macro_export]
+macro_rules! primer_run_sql {
+    ($run:literal) => {
+        concat!("(COALESCE(", $run, ".start_mode, '') = 'seeded')")
+    };
+}
+
 // WHY: Turso runs the fallback subquery even when COALESCE has its first argument, so without
 // the null test every read of a job's head sorts the job's whole turn history. The query plan
 // reads the same either way.
@@ -188,9 +210,14 @@ macro_rules! live_turn_sql {
 #[macro_export]
 macro_rules! job_head_turn_id_sql {
     () => {
-        "COALESCE(j.current_turn_id,
+        concat!(
+            "COALESCE(j.current_turn_id,
             (SELECT t.id FROM turns t WHERE t.job_id = j.id AND j.current_turn_id IS NULL
+                AND NOT ",
+            $crate::primer_turn_sql!("t"),
+            "
               ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1))"
+        )
     };
 }
 

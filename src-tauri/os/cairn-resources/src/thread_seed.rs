@@ -2498,7 +2498,8 @@ const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, c
 
 const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.uri_segment),
             CASE WHEN j.status = 'running'
-                       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id)
+                       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id
+                                         AND NOT ", cairn_db::primer_run_sql!("r"), ")
                  THEN 'not_launched' ELSE j.status END,
             j.id
        FROM issues child INDEXED BY idx_issues_parent_thread_id

@@ -265,10 +265,15 @@ async fn newest_unrefused_turn(
 ) -> DbResult<Option<WorkHead>> {
     let Some(row) = cache
         .first(
-            "SELECT id, state, end_reason, COALESCE(ended_at, updated_at) FROM turns
-              WHERE job_id = ?1
-                AND NOT (state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')
-              ORDER BY created_at DESC, sequence DESC LIMIT 1",
+            concat!(
+                "SELECT t.id, t.state, t.end_reason, COALESCE(t.ended_at, t.updated_at) FROM turns t
+              WHERE t.job_id = ?1
+                AND NOT (t.state = 'cancelled' AND COALESCE(t.end_reason, '') = 'launch_refused')
+                AND NOT ",
+                crate::primer_turn_sql!("t"),
+                "
+              ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1"
+            ),
             params![job_id],
         )
         .await?

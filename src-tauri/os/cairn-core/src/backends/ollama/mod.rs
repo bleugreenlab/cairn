@@ -194,6 +194,9 @@ impl AgentBackend for OllamaBackend {
     fn supports_resume(&self) -> bool {
         true
     }
+    fn replays_stored_transcript(&self) -> bool {
+        true
+    }
     fn supports_warm_processes(&self) -> bool {
         false
     }

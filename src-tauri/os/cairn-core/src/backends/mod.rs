@@ -329,6 +329,10 @@ pub trait AgentBackend: Send + Sync {
         false
     }
 
+    fn replays_stored_transcript(&self) -> bool {
+        false
+    }
+
     fn supports_warm_processes(&self) -> bool;
 
     fn takes_input_only_between_turns(&self) -> bool {

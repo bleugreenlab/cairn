@@ -421,7 +421,10 @@ async fn hold_state_conn(
                                  WHERE launched_job.execution_id = ?1
                                    AND (launched_job.status <> 'pending'
                                         OR EXISTS (SELECT 1 FROM runs launched_run
-                                                    WHERE launched_run.job_id = launched_job.id)))
+                                                    WHERE launched_run.job_id = launched_job.id
+                                                      AND NOT ",
+                cairn_db::primer_run_sql!("launched_run"),
+                ")))
                    FROM executions e WHERE e.id = ?1"
             ),
             cairn_db::turso::params![execution_id],

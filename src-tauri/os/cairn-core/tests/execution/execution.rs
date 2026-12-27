@@ -21,6 +21,7 @@ mod operator_command_handoff;
 mod operator_compact;
 mod pacing;
 mod placement;
+mod primer;
 mod queue;
 mod recipe;
 mod report_resolution;

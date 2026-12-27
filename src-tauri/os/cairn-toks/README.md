@@ -8,6 +8,14 @@
 - `NATIVE` reports whether the build links toks. On unsupported targets, the stub reports `LoadError::UnsupportedTarget`; selection of a fallback belongs to the caller.
 - `cairn-session` uses this interface for token metering. It selects the meter; model tokenizer retrieval belongs to `cairn-models`, which is only a dev-dependency here. This crate has no Cairn runtime dependencies.
 
+## Counting files
+
+From `src-tauri/`, this prints each file's token count and the SHA-256 of the tokenizer that counted it, as one JSON object. Without `--tokenizer` it uses the embedded o200k tokenizer. Special-token strings in a file count as ordinary text.
+
+```sh
+cargo run -q -p cairn-toks --example count_tokens -- [--tokenizer tokenizer.json] FILE...
+```
+
 ## Where to start
 
 Read [the public interface](src/lib.rs), [the native implementation](src/native.rs), and [the build script](build.rs), which selects and verifies the pinned bundle. `docs/token-counting.md` in the private repository describes meter selection and budgeting.
