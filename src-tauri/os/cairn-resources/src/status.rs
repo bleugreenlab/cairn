@@ -1782,6 +1782,7 @@ mod tests {
             ))
             .await
             .unwrap();
+        viewer.origin = Some(DispatchOrigin::DesktopOperator);
         let rendered =
             crate::read::produce_cairn_resource(&orch, &viewer, "cairn://db/pointer_test/1").await;
         let (_, suffix) = rendered
