@@ -238,13 +238,19 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
     };
     let raw = "failed to read configuration: open /Users/tester/.config/gh/config.yml: operation not permitted\ngh_exit=1\nfenced_command";
     let command = "gh pr view 2>&1; echo gh_exit=$?";
-    let legacy_note = format!("signed out\nExit code: 1\n\n{refusal}");
+    let legacy_note = "signed out\nExit code: 1\n\nThe operator's GitHub login (`gh` signed in as the operator, from `~/.config/gh` and `~/.git-credentials`) is not available to fenced runs, and no fence answer opens it. For your own pull request's state, read your node's PR artifact. To run this command as the operator, file the run request below.";
+    let legacy_offer =
+        cairn_core::authorization::fence::withheld_login_offer(&orch, "executor-1", "gh pr view")
+            .text;
+    let legacy_offered = format!("{legacy_note}\n\n{legacy_offer}");
     let mut items = [
         fixture("first output", 0, None),
         fixture(raw, 0, Some("github")),
         fixture("sibling failure", 17, None),
         fixture(&legacy, 1, None),
-        fixture(&legacy_note, 1, None),
+        fixture(legacy_note, 1, None),
+        fixture(&legacy_offered, 1, None),
+        fixture(legacy_note, 1, None),
     ];
     let typed = [
         None,
@@ -252,6 +258,8 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
         None,
         Some("gh pr view".into()),
         Some("gh pr view".into()),
+        Some("gh pr view".into()),
+        None,
     ];
     cairn_core::runs::batches::settlement::append_executor_withheld_logins(
         &orch,
@@ -264,18 +272,50 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
     assert_eq!(items[2].body, "sibling failure");
     assert_eq!(items[2].exit_code, Some(17));
     assert_eq!(items[3].body, legacy);
-    let legacy_offer =
-        cairn_core::authorization::fence::withheld_login_offer(&orch, "executor-1", "gh pr view");
-    assert_eq!(items[4].body, format!("{legacy_note}\n\n{legacy_offer}"));
+    let normalized = format!("signed out\nExit code: 1\n\n{refusal}");
+    assert_eq!(items[4].body, format!("{normalized}\n\n{legacy_offer}"));
+    assert_eq!(items[5].body, items[4].body);
+    assert_eq!(
+        items[6].body,
+        format!("{normalized}\n\nA signed-in fenced_command run request is unavailable for this item: it has no original shell command.")
+    );
     let item = &items[1];
     assert!(item.succeeded);
     assert_eq!(item.exit_code, Some(0));
     assert!(item.body.starts_with(raw));
     let offer =
-        cairn_core::authorization::fence::withheld_login_offer(&orch, "executor-1", command);
+        cairn_core::authorization::fence::withheld_login_offer(&orch, "executor-1", command).text;
     assert_eq!(item.body, format!("{raw}\n\n{refusal}\n\n{offer}"));
     assert!(item.body.contains("read your node's PR artifact"));
     assert!(offer.contains("not available here:"));
+
+    let hint = |held, sentence: &str| cairn_core::standing_grants::GrantHint {
+        held,
+        sentence: sentence.into(),
+    };
+    let rerun =
+        "Your project holds `gh-mac`; rerun with run({grants:[\"gh-mac\"], commands:[...]}).";
+    let ask = "If your project will need `gh` again, ask once for a standing grant.";
+    let no_command = "A signed-in fenced_command run request is unavailable for this item: it has no original shell command.";
+    for (typed, grant, tail) in [
+        (Some(command), hint(true, rerun), rerun.to_string()),
+        (None, hint(true, rerun), rerun.to_string()),
+        (Some(command), hint(false, ask), format!("{offer}\n\n{ask}")),
+        (None, hint(false, ask), format!("{no_command}\n\n{ask}")),
+    ] {
+        let mut items = [fixture(raw, 1, Some("github"))];
+        cairn_core::runs::batches::settlement::append_executor_withheld_logins(
+            &orch,
+            "executor-1",
+            &[typed.map(str::to_string)],
+            Some(&grant),
+            &mut items,
+        );
+        let body = &items[0].body;
+        assert_eq!(*body, format!("{raw}\n\n{refusal}\n\n{tail}"));
+        assert!(body.contains(cairn_sandbox::withheld_login::WITHHELD_LOGIN_MARK));
+        assert!(!body.contains("file the run request below"), "{body}");
+    }
     assert_eq!(permission_rows(&orch).await, 0);
     assert!(orch.permission_waiters.is_empty());
     assert!(!orch.park_slots.armed(RUN));

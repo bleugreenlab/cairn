@@ -291,13 +291,7 @@ impl Crossing {
         }
         let offer = self.offer.as_ref()?;
         let command = self.command.as_deref()?;
-        Some(request_offer_on(
-            orch,
-            &offer.executor,
-            command,
-            offer.declared_check,
-            false,
-        ))
+        Some(request_offer_on(orch, &offer.executor, command, offer.declared_check, false).text)
     }
 
     pub(crate) fn unattributed_denial(label: &str, command: &str, reported: Option<&str>) -> Self {
@@ -534,13 +528,18 @@ fn response_is_allow(response_json: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub struct CommandRequestOffer {
+    pub ready: bool,
+    pub text: String,
+}
+
 fn request_offer_on(
     orch: &Orchestrator,
     executor: &str,
     command: &str,
     declared_check: bool,
     unsandboxed: bool,
-) -> String {
+) -> CommandRequestOffer {
     let (name, on_desktop, floor) =
         match crate::fleet::management::resolve_executor_reference(orch, executor) {
             Ok(id) => (
@@ -550,21 +549,28 @@ fn request_offer_on(
             ),
             Err(error) => (executor.to_string(), false, Err(error)),
         };
-    crate::operator_requests::fenced_command::offer_for(
-        command,
-        Some(&name),
-        on_desktop,
-        floor,
-        declared_check,
-        unsandboxed,
-    )
+    CommandRequestOffer {
+        ready: floor.is_ok(),
+        text: crate::operator_requests::fenced_command::offer_for(
+            command,
+            Some(&name),
+            on_desktop,
+            floor,
+            declared_check,
+            unsandboxed,
+        ),
+    }
 }
 
 pub fn profile_refusal_offer(orch: &Orchestrator, executor: &str, command: &str) -> String {
-    request_offer_on(orch, executor, command, false, true)
+    request_offer_on(orch, executor, command, false, true).text
 }
 
-pub fn withheld_login_offer(orch: &Orchestrator, executor: &str, command: &str) -> String {
+pub fn withheld_login_offer(
+    orch: &Orchestrator,
+    executor: &str,
+    command: &str,
+) -> CommandRequestOffer {
     request_offer_on(orch, executor, command, false, false)
 }
 

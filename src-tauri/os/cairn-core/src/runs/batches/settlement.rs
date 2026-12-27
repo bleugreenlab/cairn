@@ -1679,9 +1679,15 @@ pub fn append_executor_withheld_logins(
         };
         if let Some(provider) = item.withheld_login_provider.as_deref() {
             if let Some(tool) = tools.iter().copied().find(|tool| tool.provider == provider) {
-                let held = grant_hint.is_some_and(|hint| hint.held);
-                append_withheld_login(&mut item.body, tool, if held { None } else { offer() });
-                if let Some(hint) = grant_hint {
+                let route = match grant_hint {
+                    Some(hint) if hint.held => WithheldLoginRoute::StandingGrant(&hint.sentence),
+                    _ => offer().map_or(
+                        WithheldLoginRoute::NoShellCommand,
+                        WithheldLoginRoute::RunRequest,
+                    ),
+                };
+                append_withheld_login(&mut item.body, tool, route);
+                if let Some(hint) = grant_hint.filter(|hint| !hint.held) {
                     item.body.push_str("\n\n");
                     item.body.push_str(&hint.sentence);
                 }
@@ -1689,32 +1695,62 @@ pub fn append_executor_withheld_logins(
             continue;
         }
 
-        let legacy_note_without_offer = tools.iter().any(|tool| {
+        let Some(refusal_end) = tools.iter().find_map(|tool| {
             let refusal = cairn_sandbox::withheld_login_refusal(tool);
+            Some(item.body.rfind(&refusal)? + refusal.len())
+        }) else {
+            continue;
+        };
+        let offer = offer();
+        let tail = &item.body[refusal_end..];
+        let already_offered = tail.contains("fenced_command");
+        let false_lead_in = !offer.as_ref().is_some_and(|offer| offer.ready)
+            && tail
+                .strip_prefix(RUN_REQUEST_LEAD_IN)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'));
+        if false_lead_in {
             item.body
-                .rsplit_once(refusal.as_str())
-                .is_some_and(|(_, tail)| !tail.contains("fenced_command"))
-        });
-        if legacy_note_without_offer {
-            if let Some(offer) = offer() {
-                item.body.push_str("\n\n");
-                item.body.push_str(&offer);
-            }
+                .replace_range(refusal_end..refusal_end + RUN_REQUEST_LEAD_IN.len(), "");
         }
+        if already_offered {
+            continue;
+        }
+        let note = match &offer {
+            Some(offer) => offer.text.as_str(),
+            None if false_lead_in => NO_SHELL_COMMAND_TO_REQUEST,
+            None => continue,
+        };
+        item.body.push_str("\n\n");
+        item.body.push_str(note);
     }
+}
+
+const RUN_REQUEST_LEAD_IN: &str =
+    " To run this command as the operator, file the run request below.";
+const NO_SHELL_COMMAND_TO_REQUEST: &str = "A signed-in fenced_command run request is unavailable for this item: it has no original shell command.";
+
+pub enum WithheldLoginRoute<'a> {
+    StandingGrant(&'a str),
+    RunRequest(crate::authorization::fence::CommandRequestOffer),
+    NoShellCommand,
 }
 
 pub fn append_withheld_login(
     body: &mut String,
     tool: &cairn_common::signed_in_tool::SignedInTool,
-    offer: Option<String>,
+    route: WithheldLoginRoute<'_>,
 ) {
     body.push_str("\n\n");
     body.push_str(&cairn_sandbox::withheld_login_refusal(tool));
+    if matches!(&route, WithheldLoginRoute::RunRequest(offer) if offer.ready) {
+        body.push_str(RUN_REQUEST_LEAD_IN);
+    }
     body.push_str("\n\n");
-    body.push_str(offer.as_deref().unwrap_or(
-        "A signed-in fenced_command run request is unavailable for this item: it has no original shell command.",
-    ));
+    body.push_str(match &route {
+        WithheldLoginRoute::StandingGrant(rerun) => rerun,
+        WithheldLoginRoute::RunRequest(offer) => &offer.text,
+        WithheldLoginRoute::NoShellCommand => NO_SHELL_COMMAND_TO_REQUEST,
+    });
 }
 
 pub const RUN_BATCH_SUSPENDED_MARKER: &str =

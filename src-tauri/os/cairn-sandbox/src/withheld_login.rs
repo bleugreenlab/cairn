@@ -18,7 +18,7 @@ pub fn withheld_login_refusal(tool: &SignedInTool) -> String {
         .collect::<Vec<_>>()
         .join(" and ");
     format!(
-        "The operator's {label} login (`{program}` signed in as the operator, from {paths}) {WITHHELD_LOGIN_MARK} For your own pull request's state, read your node's PR artifact. To run this command as the operator, file the run request below.",
+        "The operator's {label} login (`{program}` signed in as the operator, from {paths}) {WITHHELD_LOGIN_MARK} For your own pull request's state, read your node's PR artifact.",
         label = tool.label,
         program = tool.tool,
     )
@@ -403,5 +403,6 @@ mod tests {
         assert!(refusal.starts_with("The operator's GitHub login (`gh`"));
         assert!(refusal.contains("`~/.config/gh` and `~/.git-credentials`"));
         assert!(refusal.contains(WITHHELD_LOGIN_MARK));
+        assert!(!refusal.contains("run request"), "{refusal}");
     }
 }

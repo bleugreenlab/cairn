@@ -71,7 +71,8 @@ mod discard_report_tests {
 }
 
 mod withheld_login_tests {
-    use cairn_core::runs::batches::settlement::append_withheld_login;
+    use cairn_core::authorization::fence::CommandRequestOffer;
+    use cairn_core::runs::batches::settlement::{append_withheld_login, WithheldLoginRoute};
 
     #[test]
     fn withheld_login_ready_offer_names_the_exact_command_and_executor() {
@@ -91,11 +92,18 @@ mod withheld_login_tests {
         assert_eq!(request["changes"][0]["payload"]["command"], command);
         assert_eq!(request["changes"][0]["payload"]["executor"], "test-mac");
         let mut body = "raw output mentioning fenced_command".to_string();
-        append_withheld_login(&mut body, tool, Some(offer.clone()));
+        append_withheld_login(
+            &mut body,
+            tool,
+            WithheldLoginRoute::RunRequest(CommandRequestOffer {
+                ready: true,
+                text: offer.clone(),
+            }),
+        );
         assert_eq!(
             body,
             format!(
-                "raw output mentioning fenced_command\n\n{}\n\n{offer}",
+                "raw output mentioning fenced_command\n\n{} To run this command as the operator, file the run request below.\n\n{offer}",
                 cairn_sandbox::withheld_login_refusal(tool),
             )
         );
