@@ -3156,7 +3156,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
             &["src-tauri/os/cairn-common/benches/fanout.rs"],
             &["src-tauri/Cargo.lock"],
             &["src-tauri/tauri.conf.json"],
-            &["src-tauri/os/cairn-workspace-hack/src/lib.rs"],
+            &["src-tauri/os/cairn-workspace-hack/benches/feature_universe.rs"],
             &["docs/checks.md"],
             &[],
         ] {
