@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 
+use crate::address_read::SearchSnapshot;
 use crate::callback::{
     dispatch_types::DispatchOutput, port::CallbackPort, types::McpCallbackRequest,
 };
@@ -14,6 +15,7 @@ use crate::merge_requests::{
 use crate::models::{ActionRun, PrCache};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::testing::ResourceTripwire;
+use crate::search_port::{IssueMatches, SearchPort};
 use crate::security::ObservedSafe;
 use crate::surface_ports::SurfacePorts;
 use crate::transitions::Resolution;
@@ -37,6 +39,7 @@ pub fn tripwires() -> SurfacePorts {
         resources: Arc::new(ResourceTripwire),
         callbacks: Arc::new(CallbackTripwire),
         pr: Arc::new(PrTripwire),
+        search: Arc::new(SearchTripwire),
     }
 }
 
@@ -66,6 +69,37 @@ pub(crate) fn tripped(surface: &str, method: &str) -> ! {
 
 struct CallbackTripwire;
 struct PrTripwire;
+struct SearchTripwire;
+
+impl SearchPort for SearchTripwire {
+    fn reserve_records(&self, _: &Orchestrator) {}
+
+    fn start<'a>(&'a self, _: &'a Orchestrator) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn note_base_advance(&self, _: &Orchestrator, _: &str, _: &str, _: &str) {}
+
+    fn issue_matches(
+        &self,
+        _: &cairn_db::storage::SearchIndex,
+        _: &str,
+        _: &[String],
+        _: Option<i64>,
+        _: Vec<String>,
+        _: usize,
+    ) -> Result<IssueMatches, String> {
+        tripped("search", "issue_matches")
+    }
+
+    fn stored_snapshot<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: i64,
+    ) -> BoxFuture<'a, Result<Option<SearchSnapshot>, String>> {
+        tripped("search", "stored_snapshot")
+    }
+}
 
 impl CallbackPort for CallbackTripwire {
     fn dispatch_tool<'a>(

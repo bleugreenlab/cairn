@@ -9,7 +9,7 @@ use cairn_common::search_call::{
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
-use cairn_core::search::{Answer, Carrier, SearchCall, SearchPlace, TreeEngine, TreeSearch};
+use cairn_search::{Answer, Carrier, SearchCall, SearchPlace, TreeEngine, TreeSearch};
 use cairn_uri::legacy::Legacy;
 use cairn_uri::CairnResource;
 use futures_util::StreamExt;
@@ -49,7 +49,7 @@ pub async fn handle_search(orch: &Orchestrator, request: &McpCallbackRequest) ->
             cairn_platform::stack::off_frame(move || async move {
                 match item {
                     Ok(item) => {
-                        cairn_core::search::with_call(call, search_one(orch, request, item)).await
+                        cairn_search::with_call(call, search_one(orch, request, item)).await
                     }
                     Err(refusal) => {
                         Produced::Segment(error_segment(format!("items[{index}]"), refusal))
@@ -93,10 +93,10 @@ pub(crate) async fn redirected(
 ) -> Produced {
     let call = item.to_json();
     let search = cairn_platform::stack::off_frame(|| search_one(orch, request, item));
-    let mut answer = if cairn_core::search::redirecting() {
+    let mut answer = if cairn_search::redirecting() {
         search.await
     } else {
-        cairn_core::search::with_redirect(orch, request, from, search).await
+        cairn_search::with_redirect(orch, request, from, search).await
     };
     if let Produced::Segment(segment) = &mut answer {
         segment.meta.adjustments.insert(
@@ -157,7 +157,7 @@ pub(crate) fn address_discovery(
     resource: &CairnResource,
     params: &[QueryParam],
 ) -> Option<(SearchItem, Legacy)> {
-    let mut item = cairn_core::search::address::item_for(resource, params)?;
+    let mut item = cairn_search::address::item_for(resource, params)?;
     match resource {
         CairnResource::ProjectSearch { .. } if requested.starts_with("cairn:@") => {
             item.place = Place::Project;
@@ -397,11 +397,10 @@ async fn ranked_in(
         SearchPlace::Workspace | SearchPlace::Web => "Try other words.",
     };
     let started = Instant::now();
-    let Answer { mut page, kept } =
-        match cairn_core::search::run(orch, request, place, params).await {
-            Ok(answer) => answer,
-            Err(error) => return error_segment(label, error),
-        };
+    let Answer { mut page, kept } = match cairn_search::run(orch, request, place, params).await {
+        Ok(answer) => answer,
+        Err(error) => return error_segment(label, error),
+    };
     if page.shown == 0 && page.offset == 0 {
         page.body = format!("{}\n{next_step}", page.body.trim_end());
     }
@@ -640,7 +639,7 @@ async fn exhaustive(
         });
     }
     let revision = found.commit.clone();
-    let kept = cairn_core::search::keep_tree_search(
+    let kept = cairn_search::keep_tree_search(
         orch,
         request,
         TreeSearch {

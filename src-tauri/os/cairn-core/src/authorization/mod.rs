@@ -541,7 +541,7 @@ pub async fn journal_instrumented_write(
 
 // WHY: reads jobs.current_turn_id, not process_state: a durably suspended run's
 // successor turn moves only the row, so the process would refuse a Turn grant.
-pub(crate) async fn current_turn_for_run(
+pub async fn current_turn_for_run(
     orch: &Orchestrator,
     run_db: &LocalDb,
     run_id: &str,

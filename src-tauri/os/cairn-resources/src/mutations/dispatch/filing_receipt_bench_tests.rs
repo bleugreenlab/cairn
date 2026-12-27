@@ -91,7 +91,7 @@ async fn filing_receipt_bench() {
         .to_string();
     let mut visible = 0;
     for _ in 0..100 {
-        visible = cairn_core::search::resource::issue_matches(
+        visible = cairn_search::resource::issue_matches(
             &index,
             &probe,
             std::slice::from_ref(&project_id),

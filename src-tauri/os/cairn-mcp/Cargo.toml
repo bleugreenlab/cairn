@@ -12,6 +12,7 @@ cairn-core-base = { path = "../cairn-core-base" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-js-cell = { path = "../cairn-js-cell" }
 cairn-pr = { path = "../cairn-pr" }
+cairn-search = { path = "../cairn-search" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 futures-util = "0.3"
 async-trait = "0.1"

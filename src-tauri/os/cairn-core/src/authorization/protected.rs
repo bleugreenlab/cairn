@@ -161,6 +161,11 @@ pub fn read_refusal(config_dir: &Path, path: &Path) -> Option<&'static str> {
     is_operator_credential_path(path, config_dir).then_some(OPERATOR_CREDENTIAL_REFUSAL)
 }
 
+pub fn project_read_refused(config_dir: &Path, deny: &[PathBuf], repo: &Path, path: &str) -> bool {
+    let full = repo.join(path);
+    read_refusal(config_dir, &full).is_some() || cairn_common::paths::path_within_any(&full, deny)
+}
+
 fn change_item_paths(item: &crate::callback::types::ChangeItem, residence: &Path) -> Vec<PathBuf> {
     use cairn_core_base::git::file_targets::normalize_change_target;
 

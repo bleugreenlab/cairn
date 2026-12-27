@@ -72,7 +72,6 @@ mod rebuilds;
 mod routes;
 mod runs;
 mod runtime;
-mod search;
 mod secret_crossings;
 mod secret_crossings_fixtures;
 mod security;

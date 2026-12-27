@@ -21,7 +21,7 @@ async fn a_table_found_by_what_it_holds_opens_to_the_same_description() {
         cairn_core_base::storage::migrated_test_db("db-table-search.db").await,
     );
     let index = orch.db.search_index();
-    cairn_core::search::sources::register(&index);
+    cairn_search::sources::register(&index);
     index.rebuild(&orch.db.local).await.unwrap();
     let request = request();
 
@@ -35,7 +35,7 @@ async fn a_table_found_by_what_it_holds_opens_to_the_same_description() {
     assert!(found.content.contains(address), "{}", found.content);
 
     let detail = produce_cairn_resource(&orch, &request, address).await;
-    let (_, entry) = cairn_core::search::catalog::entry("search_reads").unwrap();
+    let (_, entry) = cairn_search::catalog::entry("search_reads").unwrap();
     let described: Vec<&str> = detail.content.lines().skip(1).take(2).collect();
     assert_eq!(described[0], format!("  {}", entry.about));
     assert!(described[1].starts_with("  times: "), "{}", detail.content);
@@ -80,7 +80,7 @@ async fn search_sql_lists_a_table_at_every_scope() {
         .await
         .unwrap();
     let index = orch.db.search_index();
-    cairn_core::search::sources::register(&index);
+    cairn_search::sources::register(&index);
     index.rebuild(&orch.db.local).await.unwrap();
     let request = McpCallbackRequest {
         run_id: Some("run-3".to_string()),

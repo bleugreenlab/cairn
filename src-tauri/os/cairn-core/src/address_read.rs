@@ -174,11 +174,11 @@ pub async fn read_address(
         .collect();
     let identity = target.split(['?', '#']).next().unwrap_or_default();
     let search_snapshot = match parse_uri(identity) {
-        Some(cairn_uri::CairnResource::StoredSearch { id }) if !failed => {
-            crate::search::stored::snapshot(orch, id)
-                .await
-                .map_err(AddressReadError::Failed)?
-        }
+        Some(cairn_uri::CairnResource::StoredSearch { id }) if !failed => orch
+            .search()
+            .stored_snapshot(orch, id)
+            .await
+            .map_err(AddressReadError::Failed)?,
         _ => None,
     };
     Ok(AddressRead {

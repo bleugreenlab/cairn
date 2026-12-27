@@ -160,7 +160,7 @@ pub async fn compose_read(
                 log::info!("read_error: run={} target={}", run_id, segment.meta.uri);
             }
         }
-        cairn_core::search::opened::mark_opened_results(orch, request, run_id, &segments).await;
+        cairn_search::opened::mark_opened_results(orch, request, run_id, &segments).await;
     }
 
     let caller = read_caller(orch, request, &segments).await;
@@ -409,7 +409,7 @@ async fn produce_segment(
     raw: Option<&mut super::file::RawFileCapture>,
 ) -> Produced {
     if let Some(redirect) = cairn_uri::legacy::translate(target) {
-        let mut reply = cairn_core::search::with_redirect(
+        let mut reply = cairn_search::with_redirect(
             orch,
             request,
             redirect.from,

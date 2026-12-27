@@ -165,7 +165,7 @@ pub fn read_target_refusal(request: &McpCallbackRequest, target: &str) -> Option
         .and_then(|origin| origin_read_target_refusal(origin, target))
 }
 
-pub(crate) fn origin_read_target_refusal(origin: &ApiClientOrigin, target: &str) -> Option<String> {
+pub fn origin_read_target_refusal(origin: &ApiClientOrigin, target: &str) -> Option<String> {
     use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
     if is_deictic(target) {
         return Some(deictic(origin, target, false));

@@ -1633,6 +1633,7 @@ dependencies = [
  "cairn-platform",
  "cairn-pr",
  "cairn-sandbox",
+ "cairn-search",
  "cairn-session",
  "cairn-symbols",
  "cairn-tls",
@@ -1861,6 +1862,7 @@ dependencies = [
  "cairn-pr",
  "cairn-procmem",
  "cairn-sandbox",
+ "cairn-search",
  "cairn-session",
  "cairn-symbols",
  "cairn-tls",
@@ -1912,6 +1914,42 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "cairn-search"
+version = "0.14.13"
+dependencies = [
+ "async-trait",
+ "cairn-checkenv",
+ "cairn-codec",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-packs",
+ "cairn-platform",
+ "cairn-sandbox",
+ "cairn-symbols",
+ "cairn-tls",
+ "cairn-uri",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "globset",
+ "ignore",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2232,6 +2270,7 @@ dependencies = [
  "cairn-pr",
  "cairn-procmem",
  "cairn-resources",
+ "cairn-search",
  "cairn-secret-store",
  "cairn-session",
  "cairn-storage",

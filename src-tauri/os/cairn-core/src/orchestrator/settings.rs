@@ -10,7 +10,7 @@ pub(crate) mod provider_enablement;
 // `sandboxDenyRead` replaces the default list wholesale, and an entry an operator can
 // remove by editing settings is one an agent could remove with one approved settings
 // write.
-pub(crate) fn sandbox_deny_read_paths(config_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub fn sandbox_deny_read_paths(config_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut paths = settings::load_sandbox_deny_read(config_dir);
     let credential = crate::authorization::protected::operator_credential_path(config_dir);
     if !paths.contains(&credential) {

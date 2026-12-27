@@ -2859,8 +2859,8 @@ pub(crate) async fn follow_base_advance(
         crate::projects::codemap::note_base_advance(orch, db, project_id, repo_path, base_branch)
             .await;
         crate::projects::impact::note_base_advance(orch, project_id, repo_path, base_branch);
-        crate::search::sources::files::note_base_advance(orch, project_id, repo_path, base_branch);
-        crate::search::sources::library::note_base_advance(orch, project_id);
+        let search = orch.search();
+        search.note_base_advance(orch, project_id, repo_path, base_branch);
     }
 
     if let Some(merged_branch) =
@@ -3182,13 +3182,8 @@ pub async fn reconcile_default_advance_with_budget(
         // import and reconcile races it against the previous commit.
         crate::publications::note_base_advance(orch, project_id);
         crate::projects::impact::note_base_advance(orch, project_id, &repo_path, default_branch);
-        crate::search::sources::files::note_base_advance(
-            orch,
-            project_id,
-            &repo_path,
-            default_branch,
-        );
-        crate::search::sources::library::note_base_advance(orch, project_id);
+        let search = orch.search();
+        search.note_base_advance(orch, project_id, &repo_path, default_branch);
     }
     bookmark
 }

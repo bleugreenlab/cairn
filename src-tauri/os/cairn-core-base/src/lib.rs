@@ -30,6 +30,7 @@ pub mod projects;
 pub mod repeat_report;
 pub mod routing;
 pub mod run_context;
+pub mod search_catalog;
 pub mod security;
 pub mod services;
 pub mod storage;

@@ -145,7 +145,19 @@ pub mod notify {
 }
 
 pub mod orchestrator {
+    pub use crate::orchestrator::settings::sandbox_deny_read_paths;
     pub use crate::orchestrator::*;
+}
+
+pub mod search_port {
+    pub use crate::search_port::*;
+}
+
+#[cfg(feature = "test-utils")]
+pub mod filing_receipt_testing {
+    pub use crate::issues::filing_receipt::{
+        query_text, select, Gate, QueryForm, DEPTH, MAX_SHOWN,
+    };
 }
 
 pub use crate::surface_ports::SurfacePorts;

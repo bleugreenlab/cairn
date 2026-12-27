@@ -44,7 +44,6 @@ pub mod rebuilds;
 pub mod runs;
 pub mod runtime;
 pub mod scratch;
-pub mod search;
 pub mod sessions;
 pub mod standing_grants;
 pub use cairn_symbols::symbols;
@@ -128,6 +127,7 @@ mod project_services;
 pub mod resource_notices;
 mod resource_support;
 mod resume_timing;
+mod search_port;
 mod surface_ports;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod surface_testing;

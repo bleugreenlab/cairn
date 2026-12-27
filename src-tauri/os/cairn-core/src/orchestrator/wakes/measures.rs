@@ -238,7 +238,7 @@ pub async fn validate_measure_sql(
     };
     let statement = sql.trim().trim_end_matches(';').trim().to_string();
     if source != APP_DB_SOURCE {
-        return crate::search::validate_sql(&statement).map_err(refused);
+        return crate::resource_support::search_sql::validate(&statement).map_err(refused);
     }
     crate::resource_support::sql_policy::validate_read_only_sql(&statement).map_err(refused)?;
     orch.db

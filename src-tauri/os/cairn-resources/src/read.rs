@@ -1646,10 +1646,8 @@ pub async fn produce_cairn_resource(
                 .collect();
             view_keys.push("char_offset");
             let params = strip_params(&split.params, &view_keys);
-            match off_frame(|| {
-                cairn_core::search::resource::page(orch, request, &resource, &params)
-            })
-            .await
+            match off_frame(|| cairn_search::resource::page(orch, request, &resource, &params))
+                .await
             {
                 Ok(page) => {
                     let body = page.body.clone();
@@ -1668,7 +1666,7 @@ pub async fn produce_cairn_resource(
                 .collect();
             view_keys.push("char_offset");
             let params = strip_params(&split.params, &view_keys);
-            match cairn_core::search::stored::page(orch, request, &resource, &params).await {
+            match cairn_search::stored::page(orch, request, &resource, &params).await {
                 Ok(page) => {
                     let body = page.body.clone();
                     search_page = Some(page);
@@ -4977,14 +4975,14 @@ async fn render_resource_body(
         | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
         | CairnResource::JobSearch { .. } => off_frame(|| async move {
-            cairn_core::search::resource::page(orch, request, resource, &params)
+            cairn_search::resource::page(orch, request, resource, &params)
                 .await
                 .map(|page| page.body)
         }).await?,
         CairnResource::StoredSearch { .. }
         | CairnResource::Searches
         | CairnResource::NodeSearches { .. } => off_frame(|| async move {
-            cairn_core::search::stored::page(orch, request, resource, &params)
+            cairn_search::stored::page(orch, request, resource, &params)
                 .await
                 .map(|page| page.body)
         }).await?,
@@ -6285,10 +6283,10 @@ mod tests {
     #[tokio::test]
     async fn authored_search_keeps_its_ranking_and_uses_the_same_sql_excerpt() {
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::search::{resource, stored};
         use cairn_core_base::db::DbState;
         use cairn_core_base::services::testing::TestServicesBuilder;
         use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use cairn_search::{resource, stored};
         use std::time::Duration;
 
         let request = |run_id: &str| McpCallbackRequest {
@@ -7036,7 +7034,7 @@ line2', X'0001020AFF', 2.5),
         let read = |query: &'static str| {
             let orch = &orch;
             async move {
-                cairn_core::search::resource::page(
+                cairn_search::resource::page(
                     orch,
                     &read_request(),
                     &CairnResource::WorkspaceSearch,

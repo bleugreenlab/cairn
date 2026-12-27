@@ -9,7 +9,6 @@ use tokio::time::Instant;
 
 use super::{query_text, select, DEPTH, FORM, GATE};
 use crate::orchestrator::Orchestrator;
-use crate::search::resource::issue_matches;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub const WAIT: Duration = Duration::from_millis(500);
@@ -218,9 +217,10 @@ async fn find(
         .chain(same_second_later)
         .map(|id| format!("issue:{id}"))
         .collect();
+    let search = Arc::clone(orch.search());
     let found = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        issue_matches(&index, &query, &projects, until, exclude, DEPTH)
+        search.issue_matches(&index, &query, &projects, until, exclude, DEPTH)
     })
     .await
     .map_err(|error| failed("run the lookup", error))?
@@ -378,6 +378,41 @@ mod tests {
         );
     }
 
+    struct EmptyIssueSearch;
+
+    impl crate::search_port::SearchPort for EmptyIssueSearch {
+        fn reserve_records(&self, _: &Orchestrator) {}
+
+        fn start<'a>(&'a self, _: &'a Orchestrator) -> futures_util::future::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn note_base_advance(&self, _: &Orchestrator, _: &str, _: &str, _: &str) {}
+
+        fn issue_matches(
+            &self,
+            _: &cairn_db::storage::SearchIndex,
+            _: &str,
+            _: &[String],
+            _: Option<i64>,
+            _: Vec<String>,
+            _: usize,
+        ) -> Result<crate::search_port::IssueMatches, String> {
+            Ok(crate::search_port::IssueMatches::default())
+        }
+
+        fn stored_snapshot<'a>(
+            &'a self,
+            _: &'a Orchestrator,
+            _: i64,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<Option<crate::address_read::SearchSnapshot>, String>,
+        > {
+            crate::surface_testing::tripped("search", "stored_snapshot")
+        }
+    }
+
     async fn orch_with_filings() -> Orchestrator {
         use crate::orchestrator::OrchestratorBuilder;
         use cairn_core_base::db::DbState;
@@ -401,7 +436,10 @@ mod tests {
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
-            crate::surface_testing::surface_ports(),
+            crate::surface_ports::SurfacePorts {
+                search: Arc::new(EmptyIssueSearch),
+                ..crate::surface_testing::surface_ports()
+            },
         )
         .build()
     }

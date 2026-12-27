@@ -728,7 +728,7 @@ pub fn resolve_job_rev(
         .unwrap_or_else(|| default_branch.to_string())
 }
 
-pub(crate) async fn read_default_base(
+pub async fn read_default_base(
     orch: &Orchestrator,
     store: &Path,
     branch: &str,

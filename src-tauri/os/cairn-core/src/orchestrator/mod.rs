@@ -1575,7 +1575,7 @@ pub struct Orchestrator {
     inference_availability: Arc<std::sync::Mutex<crate::backends::inference::AvailabilitySnapshot>>,
     embed_space: Arc<SpaceState>,
     semantic_search: Arc<SemanticSearch>,
-    search_records: Arc<crate::search::SearchRecords>,
+    search_records: Arc<crate::search_port::SearchRecords>,
 
     pub account_manager: Arc<AccountManager>,
 
@@ -2140,6 +2140,10 @@ impl Orchestrator {
         self.surfaces.pr.as_ref()
     }
 
+    pub fn search(&self) -> &Arc<dyn crate::search_port::SearchPort> {
+        &self.surfaces.search
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn config_dir_for_test(&self) -> &std::path::Path {
         &self.config_dir
@@ -2415,7 +2419,7 @@ impl Orchestrator {
         &self.semantic_search
     }
 
-    pub(crate) fn search_records(&self) -> &Arc<crate::search::SearchRecords> {
+    pub fn search_records(&self) -> &Arc<crate::search_port::SearchRecords> {
         &self.search_records
     }
 
@@ -2455,7 +2459,7 @@ impl Orchestrator {
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());
         crate::judgment::token_forecast::worker::spawn(self.clone());
-        self.search_records.reserve_ahead(&self.db.local);
+        self.search().reserve_records(self);
         let orch = self.clone();
         self.spawn_detached(async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -3553,7 +3557,7 @@ impl Orchestrator {
                 .await;
             // WHY: what follows waits for the catch-up so it reads the base tip the
             // runner just brought current.
-            crate::search::sources::start(&orch).await;
+            orch.search().start(&orch).await;
             crate::execution::checks_main::origin_observed(&orch).await;
             cairn_fleet::project_services::sources::start_project_launch_services(&orch).await;
             crate::orchestrator::base_branch_sync::spawn_base_branch_poll(&orch);

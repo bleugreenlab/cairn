@@ -229,7 +229,7 @@ pub async fn schema_projection(db: &dyn SqlSource) -> DbResult<Vec<TableProjecti
 }
 
 fn catalog_lines(table: &str, columns: &[String], detail: bool) -> Vec<String> {
-    let Some((_, entry)) = crate::search::catalog::entry(table) else {
+    let Some((_, entry)) = cairn_core_base::search_catalog::entry(table) else {
         return vec!["  (no catalog sentence for this table in this build)".to_string()];
     };
     let mut lines = vec![format!("  {}", entry.about)];
@@ -253,7 +253,7 @@ fn catalog_lines(table: &str, columns: &[String], detail: bool) -> Vec<String> {
 }
 
 fn catalog_fields(table: &str, columns: &[String]) -> serde_json::Value {
-    let Some((_, entry)) = crate::search::catalog::entry(table) else {
+    let Some((_, entry)) = cairn_core_base::search_catalog::entry(table) else {
         return serde_json::json!({});
     };
     let units: serde_json::Map<String, serde_json::Value> = columns

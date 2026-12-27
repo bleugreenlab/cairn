@@ -220,7 +220,9 @@ pub fn readable(orch: &Orchestrator, repo: &Path) -> impl Fn(&str) -> bool + Sen
     let config_dir = orch.config_dir.clone();
     let deny = crate::orchestrator::settings::sandbox_deny_read_paths(&config_dir);
     let repo = repo.to_path_buf();
-    move |path| !crate::search::sources::files::refused(&config_dir, &deny, &repo, path)
+    move |path| {
+        !crate::authorization::protected::project_read_refused(&config_dir, &deny, &repo, path)
+    }
 }
 
 pub async fn remember_exploration<'a>(

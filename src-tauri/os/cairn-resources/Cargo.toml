@@ -54,6 +54,7 @@ cairn-vcs = { path = "../cairn-vcs" }
 cairn-db = { path = "../cairn-db" }
 cairn-mcp = { path = "../cairn-mcp" }
 cairn-pr = { path = "../cairn-pr" }
+cairn-search = { path = "../cairn-search" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

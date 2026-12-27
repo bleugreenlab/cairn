@@ -113,6 +113,7 @@ ctor::declarative::ctor! {
         cairn_checkenv::install_test_identity();
         let mut ports = cairn_core::surface_testing::tripwires();
         ports.callbacks = std::sync::Arc::new(CallbackHost);
+        ports.search = std::sync::Arc::new(cairn_search::SearchHost);
         cairn_core::surface_testing::install_surface_ports(ports);
     }
 }

@@ -495,7 +495,7 @@ checks:
     - src-tauri/os/cairn-db/src/storage/migration_files.rs
     - src-tauri/os/cairn-db/src/storage/retention.rs
     - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
-    - src-tauri/os/cairn-core/src/search/catalog.rs
+    - src-tauri/os/cairn-core-base/src/search_catalog.rs
     - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
     - docs/search.md
     - scripts/check-migrations.ts
@@ -1167,7 +1167,7 @@ checks:
     - .cairn/services/echo/service.yaml
     - .cairn/services/judge/main.ts
     - .cairn/services/judge/service.yaml
-    # cairn-core's search catalog guard include_str!s it.
+    # cairn-search's catalog guard include_str!s it.
     - docs/search.md
     # Whole pack directories, not the files MIRROR_ASSETS names today: a new
     # include_str! of a pack file publishes it, and a per-file list misses it
@@ -2097,7 +2097,7 @@ extraInputs:
   - src-tauri/os/cairn-db/src/storage/migrations.rs
   - src-tauri/os/cairn-db/src/storage/retention.rs
   - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
-  - src-tauri/os/cairn-core/src/search/catalog.rs
+  - src-tauri/os/cairn-core-base/src/search_catalog.rs
   - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
   - docs/search.md
   - src-tauri/turso_migrations/**
@@ -2167,6 +2167,7 @@ extraInputs:
   - src-tauri/os/cairn-core/src/**
   - src-tauri/os/cairn-pr/src/**
   - src-tauri/os/cairn-resources/src/**
+  - src-tauri/os/cairn-search/src/**
   - src-tauri/cairn-transport/src/**
   rust:cairn-core:
   - src-tauri/os/cairn-checks/src/fixtures/**
@@ -2196,8 +2197,6 @@ extraInputs:
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
   - scripts/cache-wrapper.sh
-  # search/catalog.rs tests hold the coverage registry to its document.
-  - docs/search.md
   # runtime.rs embeds the Cairn runtime package file rule release staging reads,
   # and its tests run that staging script to hold the two file sets equal.
   - packages/runtime-files.json
@@ -2211,6 +2210,9 @@ extraInputs:
   - .cairn/services/judge/**
   - src-tauri/packs/axon/services/axon/service.yaml
   - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
+  rust:cairn-search:
+  # search/catalog.rs tests hold the coverage registry to its document.
+  - docs/search.md
   rust:cairn-core-base:
   # The text-template contract cases the frontend's renderer shares.
   - src/test/fixtures/text-template.json

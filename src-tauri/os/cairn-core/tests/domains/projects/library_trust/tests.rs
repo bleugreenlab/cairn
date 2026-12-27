@@ -6,70 +6,11 @@ use cairn_core::config::library::{test_support, ResolveError};
 use cairn_core::config::recipes::resolve_recipe;
 use cairn_core::projects::library_trust::*;
 use cairn_core_base::db::DbState;
-use cairn_core_base::storage::{LocalDb, RowExt};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tempfile::TempDir;
+use cairn_core_base::storage::RowExt;
 
-struct Fixture {
-    _temp: TempDir,
-    dbs: DbState,
-    workspace: PathBuf,
-    repo: PathBuf,
-}
-
-const PROJECT: &str = "local-trust-project";
-
-fn operator() -> PrincipalRef {
-    PrincipalRef::Machine {
-        device_id: "desk-1".to_string(),
-    }
-}
-
-fn agent(models: &str, prompt: &str) -> String {
-    format!("---\nname: helper\ndescription: d\nmodels: [{models}]\n---\n\n{prompt}")
-}
-
-async fn fixture() -> Fixture {
-    let temp = TempDir::new().unwrap();
-    let workspace = temp.path().join("home");
-    let repo = temp.path().join("repo");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::create_dir_all(&repo).unwrap();
-    let db = Arc::new(
-        LocalDb::open_migrated_for_test(temp.path().join("cairn.db"))
-            .await
-            .unwrap(),
-    );
-    db.execute(
-        "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-         VALUES (?1, 'default', 'Trust', 'trust', ?2, 'main', 1, 1)",
-        (PROJECT, repo.to_string_lossy().to_string()),
-    )
-    .await
-    .unwrap();
-    let index = Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(temp.path().join("index")).unwrap(),
-    );
-    let dbs = DbState::new(db, index);
-    Fixture {
-        _temp: temp,
-        dbs,
-        workspace,
-        repo,
-    }
-}
+use self::fixture::{agent, fixture, git, operator, Fixture, PROJECT};
 
 impl Fixture {
-    fn write_agent(&self, models: &str, prompt: &str) {
-        test_support::write_item(
-            &test_support::project_root(&self.repo),
-            LibraryKind::Agent,
-            "helper",
-            &agent(models, prompt),
-        );
-    }
-
     fn resolve(
         &self,
     ) -> Result<library::Resolved<cairn_core::config::agents::FileAgent>, ResolveError> {
@@ -269,22 +210,6 @@ async fn workspace_status_is_trusted_without_granting_checkout_trust() {
     );
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local.invalid",
-        ])
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "git {args:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
 #[tokio::test]
 async fn an_untrusted_checkouts_setup_command_and_check_run_only_once_it_is_trusted() {
     let fx = fixture().await;
@@ -410,4 +335,5 @@ async fn trust_for_test_holds_against_a_refresh_that_read_before_it() {
     assert!(library::trust::is_trusted(&fx.repo));
 }
 
+mod fixture;
 mod recorded;
