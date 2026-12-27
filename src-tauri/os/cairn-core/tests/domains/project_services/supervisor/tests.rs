@@ -553,19 +553,28 @@ async fn a_deadline_after_dispatch_cancels_the_call_and_revokes_its_bearer() {
     );
 }
 #[tokio::test]
-async fn a_live_call_s_bearer_holds_past_its_deadline_until_its_run_ends() {
+async fn a_long_call_and_its_bearer_survive_the_first_five_minutes() {
     let h = harness().await;
+    h.source.put(
+        "patient",
+        "name: Patient\nlimits:\n  callTimeoutSeconds: 600\n",
+        "serve({})",
+    );
     let orch = h.orch.clone();
     let mut caller =
         cairn_common::task::spawn(
-            async move { call(&orch, request("echo", "slow", agent())).await },
+            async move { call(&orch, request("patient", "slow", agent())).await },
         );
     let frame = dispatched(&h, "slow", &mut caller).await;
     let (run_id, token) = authority_of(&frame);
 
-    h.orch
-        .run_bearers
-        .advance_clock(Duration::from_secs(5 + 120));
+    tokio::time::pause();
+    let elapsed = Duration::from_secs(301);
+    tokio::time::sleep(elapsed).await;
+    tokio::time::resume();
+    assert!(!caller.is_finished(), "the call is still pending");
+
+    h.orch.run_bearers.advance_clock(elapsed + BEARER_BACKSTOP);
     let verified = h
         .orch
         .run_bearers

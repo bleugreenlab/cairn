@@ -12,7 +12,7 @@ pub const DEFAULT_ENTRY: &str = "main.ts";
 pub const DEFAULT_MEMORY_MB: u32 = 256;
 pub const DEFAULT_CONCURRENCY: u32 = 8;
 pub const DEFAULT_CALL_TIMEOUT_SECONDS: u32 = 30;
-pub const MAX_CALL_TIMEOUT_SECONDS: u32 = 300;
+pub const MAX_CALL_TIMEOUT_SECONDS: u32 = 3600;
 const MAX_CONCURRENCY: u32 = 64;
 const MAX_MEMORY_MB: u32 = 8 * 1024;
 
@@ -1471,10 +1471,20 @@ probe:
 
     #[test]
     fn limits_are_bounded() {
-        assert!(
-            parse_service_manifest("echo", "name: Echo\nlimits:\n  callTimeoutSeconds: 301\n")
-                .is_err()
+        let parse_timeout = |seconds| {
+            parse_service_manifest(
+                "echo",
+                &format!("name: Echo\nlimits:\n  callTimeoutSeconds: {seconds}\n"),
+            )
+        };
+        let default = parse_service_manifest("echo", "name: Echo\n").unwrap();
+        assert_eq!(default.limits.call_timeout_seconds, 30);
+        assert_eq!(
+            parse_timeout(3600).unwrap().limits.call_timeout_seconds,
+            3600
         );
+        assert!(parse_timeout(0).is_err());
+        assert!(parse_timeout(3601).is_err());
         assert!(parse_service_manifest("echo", "name: Echo\nlimits:\n  concurrency: 0\n").is_err());
     }
 

@@ -497,7 +497,7 @@ async fn pushes_are_held_to_their_budgets_and_refused_with_a_retry_time() {
     let id = insert(&db, new_metric("cloudflare.errors", SourceKind::Push))
         .await
         .unwrap();
-    let push = |at_ms: i64, value: f64| {
+    let push = |id, at_ms: i64, value: f64| {
         let db = &db;
         async move {
             db.exclusive(move |conn| {
@@ -516,46 +516,32 @@ async fn pushes_are_held_to_their_budgets_and_refused_with_a_retry_time() {
             .unwrap()
         }
     };
-    assert!(push(NOW, 700.0).await.is_ok());
-    let second = push(NOW + 10_000, 700.0).await.unwrap();
+    assert!(push(id, NOW, 700.0).await.is_ok());
+    let second = push(id, NOW + 10_000, 700.0).await.unwrap();
     assert_eq!(second.transition, Some(Transition::Onset));
-    let refused = push(NOW + 20_000, 1.0).await.unwrap_err();
+    let refused = push(id, NOW + 20_000, 1.0).await.unwrap_err();
     assert!(refused.contains("Retry in 40 s"), "{refused}");
     assert!(
-        push(NOW + BUDGET_WINDOW_MS + 1, 1.0).await.is_ok(),
+        push(id, NOW + BUDGET_WINDOW_MS + 1, 1.0).await.is_ok(),
         "the window moved"
     );
 
-    let mut ids = Vec::new();
-    for index in 0..6 {
-        ids.push(
-            insert(&db, new_metric(&format!("m{index}"), SourceKind::Push))
-                .await
-                .unwrap(),
-        );
-    }
     let at = NOW + 10 * BUDGET_WINDOW_MS;
-    let mut accepted = 0;
-    for metric_id in ids.iter().cycle().take(14) {
-        let metric_id = *metric_id;
-        let outcome = db
-            .exclusive(move |conn| {
-                Box::pin(async move {
-                    let metric = metric_by_id_conn(conn, metric_id).await?.unwrap();
-                    let push = Push {
-                        value: 1.0,
-                        n: Some(1),
-                        at_ms: Some(at - 5_000),
-                        revision: None,
-                    };
-                    accept_push_conn(conn, &metric, &push, at).await
-                })
-            })
+    for index in 0..=60 {
+        let id = insert(&db, new_metric(&format!("m{index}"), SourceKind::Push))
             .await
             .unwrap();
-        accepted += usize::from(outcome.is_ok());
+        let result = push(id, at, 1.0).await;
+        if index < 60 {
+            result.unwrap();
+        } else {
+            let refused = result.unwrap_err();
+            assert!(
+                refused.contains("this project's push metrics took 60 readings"),
+                "{refused}"
+            );
+        }
     }
-    assert_eq!(accepted as i64, MAX_PROJECT_PUSHES_PER_WINDOW);
 }
 
 #[tokio::test]
