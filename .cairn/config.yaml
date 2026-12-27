@@ -146,6 +146,7 @@ checks:
     - scripts/lib/rust-cfg-test.ts
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/rust-related.ts
+    - scripts/lib/source-audits.ts
     - scripts/lib/rust-test-scratch.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
@@ -383,6 +384,7 @@ checks:
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/workspace-hack.ts
     - scripts/lib/rust-related.ts
+    - scripts/lib/source-audits.ts
     - scripts/lib/check-base.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/findings.ts
@@ -1032,6 +1034,7 @@ checks:
     - scripts/lib/rust-lint-result.ts
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/rust-related.ts
+    - scripts/lib/source-audits.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
     - scripts/lib/whole-surface-guards.ts
@@ -1104,6 +1107,7 @@ checks:
     - scripts/lib/rust-lint-result.ts
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/rust-related.ts
+    - scripts/lib/source-audits.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
     - scripts/lib/whole-surface-guards.ts
@@ -1628,6 +1632,7 @@ checks:
     - scripts/lib/sidecar-download.ts
     - scripts/lib/sidecars.ts
     - scripts/lib/skip-ledger.ts
+    - scripts/lib/source-audits.ts
     - scripts/lib/source-scans.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
@@ -1793,7 +1798,9 @@ checks:
     - "**/*.ts"
     - "**/*.tsx"
     - src-tauri/**/Cargo.toml
-    - src-tauri/source-audits/Cargo.lock
+    # rust-tests selects nothing for this directory, so every file in it is this
+    # lane's to judge.
+    - src-tauri/source-audits/**
     - src-tauri/verification-specs/**
     - src-tauri/workflow-specs/**
     # The core-pack portability audit reads every bundled skill file.
@@ -2177,6 +2184,8 @@ extraInputs:
   - packages/ui/src/actions/types.ts
   # Approvals tests share the runner-route contract with the phone.
   - fixtures/approvals/runner-routes-v2.json
+  # Response tests render the text-template cases the frontend shares.
+  - src/test/fixtures/text-template.json
   # The iOS wire generator example embeds the companion protocol it renders.
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
@@ -2207,6 +2216,10 @@ extraInputs:
   # The PR integration binary shares the repository fixtures and forge key.
   - src-tauri/os/cairn-core/tests/main/common/repo.rs
   - src-tauri/os/cairn-core/tests/fixtures/test_rsa_key.pem
+  # pin_bump.rs parses the live config; human_approval_tests.rs shares the
+  # runner-route contract with the phone.
+  - .cairn/config.yaml
+  - fixtures/approvals/runner-routes-v2.json
   rust:cairn-resources:
   # Composition tests share the PR action fixtures.
   - src-tauri/os/cairn-pr/tests/main/pr_actions_fixtures.rs
@@ -2267,6 +2280,7 @@ extraInputs:
   # build.rs runs these to prepare the parakeet source.
   - scripts/lib/pinned-sources.ts
   - scripts/lib/pinned-download.ts
+  - scripts/lib/cache-home.ts
   - scripts/prepare-parakeet-source.ts
 landing:
   # Sequential identifiers a branch authors as NEXT and the store binds when
