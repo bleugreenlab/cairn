@@ -1415,6 +1415,9 @@ fn account_block(
     if let Some(line) = sign_in_line(account, now) {
         let _ = writeln!(out, "  - {line}");
     }
+    if let Some(advice) = account["reconnectAdvice"].as_str() {
+        let _ = writeln!(out, "  - {advice}");
+    }
     let health = &account["health"];
     if health.is_object() {
         let captured = health["capturedAt"].as_i64();

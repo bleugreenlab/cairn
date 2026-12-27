@@ -127,6 +127,12 @@ impl ProviderAccount {
         }
     }
 
+    pub fn reconnect_advice(&self) -> Option<&'static str> {
+        (matches!(self.auth, ProviderAuth::AgyProfile)
+            && cairn_common::paths::agy_profile_has_login_named_keychain(&self.id))
+        .then_some("Reconnect this account before you update macOS. It works now, but macOS versions after 26.4 will not open its keychain.")
+    }
+
     pub fn sign_in_lapsed(&self, now: i64) -> bool {
         self.sign_in_expiry()
             .is_some_and(|expiry| expiry.is_lapsed(now))

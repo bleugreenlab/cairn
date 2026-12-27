@@ -221,6 +221,13 @@ impl AgentBackend for AgyBackend {
         let launched = match runtime.agy.open(runtime.host.as_ref(), spec) {
             Ok(launched) => launched,
             Err(SessionError::ProviderRefused { refusal, evidence }) => {
+                if let Some(id) = config
+                    .account_id
+                    .as_deref()
+                    .filter(|_| evidence == KEYCHAIN_UNUSABLE)
+                {
+                    orch.hold_agy_profile_with_unusable_keychain(id);
+                }
                 // WHY: Admission must attach the placeholder before the refusal handler can yield the turn.
                 // Wait on the launch lock before settling the hold.
                 if let Err(error) = transition_run_to_live(AGY_BACKEND_NAME, orch, &run_db, &run_id)
@@ -892,6 +899,48 @@ async fn run_agy_command(
         .map_err(|error| format!("Could not run Antigravity CLI: {error}"))
 }
 
+pub(crate) const KEYCHAIN_UNUSABLE: &str = "macOS would not open this profile's keychain, so the account needs a new sign-in. Cairn could not sign the old login out; you can remove it from your Google account's page.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IsolatedFailure {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    KeychainUnusable,
+    Failed(String),
+}
+
+impl From<String> for IsolatedFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for IsolatedFailure {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_string())
+    }
+}
+
+impl From<IsolatedFailure> for SessionError {
+    fn from(failure: IsolatedFailure) -> Self {
+        match failure {
+            IsolatedFailure::KeychainUnusable => Self::ProviderRefused {
+                refusal: ProviderRefusal::AuthenticationRequired,
+                evidence: KEYCHAIN_UNUSABLE.to_string(),
+            },
+            IsolatedFailure::Failed(message) => Self::Setup(message),
+        }
+    }
+}
+
+impl std::fmt::Display for IsolatedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::KeychainUnusable => KEYCHAIN_UNUSABLE,
+            Self::Failed(message) => message,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum IsolatedOperation {
     Login,
@@ -904,7 +953,7 @@ pub(crate) async fn run_isolated_operation(
     orch: &Orchestrator,
     account_id: &str,
     operation: IsolatedOperation,
-) -> Result<std::process::Output, String> {
+) -> Result<std::process::Output, IsolatedFailure> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (orch, account_id, operation);
@@ -920,7 +969,7 @@ pub(crate) async fn run_isolated_operation(
         let program = tokio::task::spawn_blocking(move || {
             let path = host.resolve_agy().map_err(|error| error.to_string())?;
             unlock_isolated_home(&id)?;
-            Ok::<_, String>(path)
+            Ok::<_, IsolatedFailure>(path)
         })
         .await
         .map_err(|_| "Could not prepare isolated Antigravity command")??;
@@ -936,11 +985,45 @@ pub(crate) async fn run_isolated_operation(
                 crate::orchestrator::usage_refresh::USAGE_REFRESH_TIMEOUT,
             ),
         };
-        run_agy_command(&program, &home, args, timeout, true).await
+        run_agy_command(&program, &home, args, timeout, true)
+            .await
+            .map_err(IsolatedFailure::from)
     }
 }
 
-pub(crate) fn unlock_isolated_home(account_id: &str) -> Result<(), String> {
+pub(crate) fn unlock_for_session(account_id: &str) -> Result<(), SessionError> {
+    unlock_isolated_home(account_id).map_err(SessionError::from)
+}
+
+pub(crate) fn adopt_login_named_keychain(account_id: &str) -> Result<(), IsolatedFailure> {
+    #[cfg(target_os = "macos")]
+    {
+        keychain::adopt_login_named(account_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account_id;
+        Ok(())
+    }
+}
+
+pub(crate) fn renew_isolated_keychain(
+    account_id: &str,
+    writer: cairn_common::identity::PrincipalRef,
+    unusable: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        keychain::renew(account_id, writer, unusable)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (account_id, writer, unusable);
+        Ok(())
+    }
+}
+
+fn unlock_isolated_home(account_id: &str) -> Result<(), IsolatedFailure> {
     #[cfg(target_os = "macos")]
     {
         keychain::unlock(account_id)
@@ -966,7 +1049,7 @@ pub(crate) fn initialize_isolated_home(
         let id = cairn_common::paths::parse_agy_account_id(account_id)
             .ok_or("Invalid Antigravity profile ID")?;
         cairn_models::session::agy::launch::create_isolated_home(id)?;
-        keychain::initialize(account_id, writer)
+        keychain::install(account_id, writer)
     }
 }
 

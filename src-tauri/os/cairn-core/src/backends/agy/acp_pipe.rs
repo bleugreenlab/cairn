@@ -132,6 +132,7 @@ pub(crate) struct AcpPipeHost {
     pub spawned: Mutex<Vec<SpawnConfig>>,
     pub placed: Placed,
     pub homes_out_of_quota: Mutex<Vec<String>>,
+    pub unusable_keychains: Mutex<Vec<String>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -164,10 +165,18 @@ impl SessionHost for AcpPipeHost {
     }
     fn prepare_isolated_agy(
         &self,
-        _account_id: &str,
+        account_id: &str,
         home: &str,
         residence: &str,
     ) -> Result<(), SessionError> {
+        if self
+            .unusable_keychains
+            .lock()
+            .unwrap()
+            .contains(&account_id.to_string())
+        {
+            return Err(super::IsolatedFailure::KeychainUnusable.into());
+        }
         self.prepare_agy(home, residence)
     }
     fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {

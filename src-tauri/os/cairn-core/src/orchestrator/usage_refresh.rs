@@ -346,13 +346,17 @@ impl Orchestrator {
 
         if provider == RoutedProvider::Agy {
             use crate::backends::agy::{
-                parse_usage_output, run_isolated_operation, IsolatedOperation,
+                parse_usage_output, run_isolated_operation, IsolatedFailure, IsolatedOperation,
             };
 
             let probe = run_isolated_operation(self, &account_id, IsolatedOperation::Usage);
-            let mut snapshot = match tokio::time::timeout_at(deadline, probe).await {
+            let probed = tokio::time::timeout_at(deadline, probe).await;
+            let unusable = matches!(&probed, Ok(Err(IsolatedFailure::KeychainUnusable)));
+            let mut snapshot = match probed {
                 Ok(Ok(output)) => parse_usage_output(output, chrono::Utc::now().timestamp()),
-                Ok(Err(error)) => ProviderUsageSnapshot::error(backend, "agy_usage", error, None),
+                Ok(Err(error)) => {
+                    ProviderUsageSnapshot::error(backend, "agy_usage", error.to_string(), None)
+                }
                 Err(_) => timed_out(backend),
             };
             if snapshot.error_kind
@@ -376,6 +380,9 @@ impl Orchestrator {
             } else {
                 UsageMeasurement::Discarded
             };
+            if unusable {
+                self.hold_agy_profile_with_unusable_keychain(&account_id);
+            }
             drop(reservation);
             return UsageRefresh {
                 account_id: Some(account_id),

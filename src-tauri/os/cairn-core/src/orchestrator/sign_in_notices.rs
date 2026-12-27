@@ -59,6 +59,7 @@ fn provider_name(account: &ProviderAccount) -> &'static str {
     match account.api_provider {
         crate::credentials::ApiProvider::Anthropic => "Claude",
         crate::credentials::ApiProvider::OpenAI => "ChatGPT",
+        crate::credentials::ApiProvider::Agy => "Antigravity",
         _ => "subscription",
     }
 }
@@ -106,11 +107,25 @@ fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
     {
         return Some(hold(
             format!("{}:refused:{}", account.id, refused.since),
-            format!(
-                "Reconnect {who} ({provider}) from Settings → Providers: the provider will no longer renew its sign-in ({}). Nothing is routed to it until then.",
-                refused.detail
-            ),
+            if account.api_provider == crate::credentials::ApiProvider::Agy {
+                format!(
+                    "Reconnect {who} ({provider}) from Settings → Providers. {} Nothing is routed to it until then.",
+                    refused.detail
+                )
+            } else {
+                format!(
+                    "Reconnect {who} ({provider}) from Settings → Providers: the provider will no longer renew its sign-in ({}). Nothing is routed to it until then.",
+                    refused.detail
+                )
+            },
             refused.since,
+        ));
+    }
+    if let Some(advice) = account.reconnect_advice() {
+        return Some(hold(
+            format!("{}:login-named-keychain", account.id),
+            format!("{who} ({provider}): {advice}"),
+            account.created_at,
         ));
     }
     let expiry = account.sign_in_expiry()?;

@@ -281,6 +281,49 @@ async fn a_session_runs_in_its_pinned_accounts_home() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_keychain_holds_the_work_and_the_account_without_starting_agy() {
+    let (orch, host) = agy_job("agy-unusable-keychain.db").await;
+    let (pinned, _) = sign_in(&orch, "owner@example.test");
+    orch.db
+        .local
+        .execute(
+            "UPDATE sessions SET account_id=?1 WHERE id='s'",
+            (pinned.clone(),),
+        )
+        .await
+        .unwrap();
+    host.unusable_keychains.lock().unwrap().push(pinned.clone());
+
+    send(&orch, "begin").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT 1 FROM provider_limit_holds WHERE job_id='j' AND state='active' AND kind='yield'",
+            (),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "{}", launch_state(&orch).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(host.spawned_homes().is_empty());
+    let hold = orch
+        .get_credential_store()
+        .unwrap()
+        .accounts
+        .into_iter()
+        .find(|account| account.id == pinned)
+        .and_then(|account| account.health?.held)
+        .unwrap();
+    assert_eq!(hold.detail, super::KEYCHAIN_UNUSABLE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conversation_pinned_before_the_fix_moves_until_an_account_can_serve_it() {
     let (orch, host) = agy_job("agy-legacy-rollover.db").await;
     let legacy_home = cairn_common::paths::agy_home()

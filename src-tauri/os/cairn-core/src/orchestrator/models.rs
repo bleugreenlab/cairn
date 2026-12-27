@@ -88,7 +88,7 @@ impl ModelRuntime {
                     crate::backends::codex::cairn_codex_home(),
                     managed.clone(),
                 )
-                .with_agy_profile_unlock(crate::backends::agy::unlock_isolated_home),
+                .with_agy_profile_unlock(crate::backends::agy::unlock_for_session),
             ),
             managed,
             relay: Arc::new(HttpComplete),

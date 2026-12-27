@@ -1648,6 +1648,8 @@ pub struct AccountInfo {
     health: Option<ProviderAccountHealth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sign_in_expiry: Option<SignInExpiry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconnect_advice: Option<String>,
 }
 
 impl AccountInfo {
@@ -1737,6 +1739,7 @@ impl From<&ProviderAccount> for AccountInfo {
             subscription: account.account_plan(),
             health: account.health.clone(),
             sign_in_expiry: account.sign_in_expiry(),
+            reconnect_advice: account.reconnect_advice().map(str::to_string),
         }
     }
 }

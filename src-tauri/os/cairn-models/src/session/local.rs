@@ -9,7 +9,7 @@ use crate::interface::LOCAL_HOST;
 use crate::managed::{InstallProgress, ManagedTool, ManagedTools};
 use crate::session::codex::{home, models};
 
-type AgyProfileUnlock = fn(&str) -> Result<(), String>;
+type AgyProfileUnlock = fn(&str) -> Result<(), SessionError>;
 
 pub struct LocalSessionHost {
     process: Arc<dyn ProcessSpawner>,
@@ -118,7 +118,7 @@ impl SessionHost for LocalSessionHost {
                 "Antigravity profile home does not match its account".into(),
             ));
         }
-        unlock(account_id).map_err(SessionError::Setup)?;
+        unlock(account_id)?;
         crate::session::agy::launch::prepare_residence(Path::new(residence))
             .map_err(SessionError::Setup)
     }

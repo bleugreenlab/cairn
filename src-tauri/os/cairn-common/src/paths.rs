@@ -115,6 +115,20 @@ pub fn agy_profile_home(account_id: uuid::Uuid) -> PathBuf {
         .join(account_id.to_string())
 }
 
+pub const AGY_KEYCHAIN_FILE: &str = "cairn-agy.keychain-db";
+pub const AGY_LOGIN_NAMED_KEYCHAIN_FILE: &str = "login.keychain-db";
+
+pub fn agy_profile_has_login_named_keychain(account_id: &str) -> bool {
+    let keychains = |id| agy_profile_home(id).join("Library").join("Keychains");
+    cfg!(target_os = "macos")
+        && parse_agy_account_id(account_id)
+            .map(keychains)
+            .is_some_and(|dir| {
+                dir.join(AGY_LOGIN_NAMED_KEYCHAIN_FILE).exists()
+                    && !dir.join(AGY_KEYCHAIN_FILE).exists()
+            })
+}
+
 #[cfg(unix)]
 pub fn resolve_agy_profile_home(account_id: &str) -> Result<PathBuf, String> {
     let id = parse_agy_account_id(account_id).ok_or("Invalid Antigravity profile ID")?;
