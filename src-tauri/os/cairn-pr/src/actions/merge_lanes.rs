@@ -130,7 +130,7 @@ pub(super) fn merge_lanes_paragraph(
                 ),
                 (
                     earlier_main_red.len(),
-                    "red on an earlier head with the same patch only in tests red at its base",
+                    "red on an earlier head with the same patch only in failures main accounts for",
                 ),
             ]
             .into_iter()
@@ -195,7 +195,14 @@ Judged on `{}` (the patch stayed unchanged across {} recorded {carry} {base}):",
                     "; it failed {}",
                     red_at_base_words(base, observation, platform, commit)
                 ),
-                _ => String::new(),
+                Some(MainOwn::OpenIncidents {
+                    incidents,
+                    base_observation,
+                }) => format!(
+                    "; it failed {}",
+                    open_incident_words(incidents, base_observation)
+                ),
+                Some(MainOwn::BaseCompileHold { .. }) | None => String::new(),
             };
             out.push_str(&format!(
                 "
@@ -354,6 +361,23 @@ fn main_own_clause(name: &str, own: &MainOwn) -> String {
             "{name} failed {}",
             red_at_base_words(base, observation, platform, commit)
         ),
+        MainOwn::OpenIncidents {
+            incidents,
+            base_observation,
+        } => format!(
+            "{name} failed {}",
+            open_incident_words(incidents, base_observation)
+        ),
+    }
+}
+
+fn open_incident_words(incidents: &[String], base_observation: &Option<String>) -> String {
+    let cited = incidents.join(", ");
+    match base_observation {
+        Some(observation) => format!(
+            "only tests with an open main incident ({cited}) or red on main at the base ({observation})"
+        ),
+        None => format!("only tests with an open main incident ({cited})"),
     }
 }
 
@@ -539,7 +563,7 @@ mod tests {
         assert_eq!(
             merge_lanes_paragraph(Ok(&only_main), &AGENT),
             "Branch lanes on the merged head `060f1aee6d16`: 0 of 2 that apply to this change had no verdict, 1 had a verdict on this head, and 1 were judged on earlier heads with the same patch; \
-             1 was red on an earlier head with the same patch only in tests red at its base.\n\
+             1 was red on an earlier head with the same patch only in failures main accounts for.\n\
              Judged on `0123456789ab` (the patch stayed unchanged across 1 recorded carry from `old` onto `new`):\n\
              - frontend-tests: failed (40 passed, 5 failed) (cairn://p/cairn/check-observations/7); \
              it failed only tests red on main at the base `37b6d7351491` on linux (cairn://p/cairn/check-observations/9)"
@@ -554,7 +578,7 @@ mod tests {
             merge_lanes_paragraph(Ok(&own), &AGENT),
             "Branch lanes on the merged head `060f1aee6d16`: 0 of 3 that apply to this change had no verdict, 1 had a verdict on this head, and 2 were judged on earlier heads with the same patch; \
              1 was red on this head; 1 was red on an earlier head with the same patch; \
-             1 was red on an earlier head with the same patch only in tests red at its base.\n\
+             1 was red on an earlier head with the same patch only in failures main accounts for.\n\
              - lint: red (2 failed) (cairn://p/cairn/check-observations/8)\n\
              Judged on `0123456789ab` (the patch stayed unchanged across 1 recorded carry from `old` onto `new`):\n\
              - rust-tests: failed (40 passed, 5 failed) (cairn://p/cairn/check-observations/7)\n\
@@ -741,6 +765,29 @@ mod tests {
              Main's own: rust-lint is held by a main compile break (main does not compile at `abc`; repair cairn://p/cairn/9024); \
              rust-tests failed only tests red on main at the base `feedfacecafe` on linux (cairn://p/cairn/check-observations/7)."
         );
+    }
+
+    #[test]
+    fn a_red_covered_by_open_incidents_cites_them_on_this_head_and_an_earlier_one() {
+        let own = MainOwn::OpenIncidents {
+            incidents: vec![
+                "cairn://p/cairn/11130".to_string(),
+                "cairn://p/cairn/11135".to_string(),
+            ],
+            base_observation: None,
+        };
+        let words = "failed only tests with an open main incident (cairn://p/cairn/11130, cairn://p/cairn/11135)";
+        let mut red = lane("rust-tests", "review", "failed", None);
+        red.main_own = Some(own.clone());
+        let reply = merge_lanes_paragraph(Ok(&snapshot(vec![red])), &AGENT);
+        assert!(
+            reply.ends_with(&format!("\nMain's own: rust-tests {words}.")),
+            "{reply}"
+        );
+        let earlier = snapshot(vec![credited_red("rust-tests", Some(own))]);
+        let reply = merge_lanes_paragraph(Ok(&earlier), &AGENT);
+        assert!(reply.contains(&format!("; it {words}")), "{reply}");
+        assert!(!reply.contains("over reds"), "{reply}");
     }
 
     fn mac_gap() -> cairn_core::execution::platform_gaps::PlatformGap {

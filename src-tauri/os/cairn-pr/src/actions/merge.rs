@@ -192,35 +192,42 @@ fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HeadRefusal {
+    Refused(String),
+    Unread(String),
+}
+
 async fn submitted_landing_head(
     orch: &Orchestrator,
     db: &LocalDb,
     producer_job_id: &str,
+    project_id: &str,
     mr_id: &str,
-) -> Option<Result<String, String>> {
+) -> Option<Result<String, HeadRefusal>> {
     use cairn_db::storage::pr_submissions;
     match pr_submissions::job_is_gated(db, producer_job_id).await {
         Ok(true) => {}
         Ok(false) => return None,
         Err(error) => {
-            return Some(Err(format!(
+            return Some(Err(HeadRefusal::Unread(format!(
                 "whether this change has a submitted head could not be read ({error})"
-            )))
+            ))))
         }
     }
     let current = match pr_submissions::current_for_job(db, producer_job_id).await {
         Ok(Some(current)) => current,
         Ok(None) => {
-            return Some(Err(
+            return Some(Err(HeadRefusal::Refused(
                 "no head of this change has been submitted for review; the producer writes \
                  create-pr to submit its committed head"
                     .to_string(),
-            ))
+            )))
         }
         Err(error) => {
-            return Some(Err(format!(
+            return Some(Err(HeadRefusal::Unread(format!(
                 "the submitted head could not be read ({error})"
-            )))
+            ))))
         }
     };
     let head = current.head.head_oid;
@@ -233,13 +240,13 @@ async fn submitted_landing_head(
         .ok()
         .flatten();
     let unsubmitted = |what: &str, at: &str| {
-        Err(format!(
+        Err(HeadRefusal::Refused(format!(
             "{what} is `{}`, not the submitted head `{}` (generation {}); the producer writes \
              create-pr to submit the head it means to land",
             short_oid(at),
             short_oid(&head),
             current.head.generation
-        ))
+        )))
     };
     if let Some(cached) = cached.filter(|cached| *cached != head) {
         return Some(unsubmitted("the pull request's head", &cached));
@@ -248,9 +255,9 @@ async fn submitted_landing_head(
         Ok(logical) if logical != head => return Some(unsubmitted("the branch's head", &logical)),
         Ok(_) => {}
         Err(error) => {
-            return Some(Err(format!(
+            return Some(Err(HeadRefusal::Unread(format!(
                 "the branch's head could not be read to compare with the submitted head ({error})"
-            )))
+            ))))
         }
     }
     let lanes = match cairn_core::execution::checks_status::node_check_statuses(
@@ -261,18 +268,25 @@ async fn submitted_landing_head(
     {
         Some(lanes) => lanes,
         None => {
-            return Some(Err(
+            return Some(Err(HeadRefusal::Unread(
                 "the check ledger could not be read, so the submitted head's gate checks are \
                  unproven"
                     .to_string(),
-            ))
+            )))
         }
     };
-    let refusals = super::readiness::submitted_gate_refusals(&lanes, &head);
+    let incidents =
+        match cairn_core::merge_requests::lane_snapshot::incidents_for_reds(db, project_id, &lanes)
+            .await
+        {
+            Ok(incidents) => incidents,
+            Err(error) => return Some(Err(HeadRefusal::Unread(error))),
+        };
+    let refusals = super::readiness::submitted_gate_refusals(&lanes, &head, &incidents);
     Some(if refusals.is_empty() {
         Ok(head)
     } else {
-        Err(refusals.join("; "))
+        Err(HeadRefusal::Refused(refusals.join("; ")))
     })
 }
 
@@ -639,9 +653,14 @@ async fn merge_pr_for_job_past_barrier(
         .map(|evidence| evidence.head_commit.clone());
     let mut submitted_head = expected.map(|(_, head)| head.to_string());
     if replies_with_lanes || expected.is_some() {
-        if let Some(submitted) =
-            submitted_landing_head(orch, &db, &merge_context.mr.job_id, &merge_context.mr.mr_id)
-                .await
+        if let Some(submitted) = submitted_landing_head(
+            orch,
+            &db,
+            &merge_context.mr.job_id,
+            &merge_context.project_id,
+            &merge_context.mr.mr_id,
+        )
+        .await
         {
             let refusal = match submitted {
                 Err(refusal) => Some(refusal),
@@ -650,7 +669,9 @@ async fn merge_pr_for_job_past_barrier(
                         .as_ref()
                         .is_some_and(|expected| *expected != head) =>
                 {
-                    Some("the submitted head no longer matches the armed head".to_string())
+                    Some(HeadRefusal::Refused(
+                        "the submitted head no longer matches the armed head".to_string(),
+                    ))
                 }
                 Ok(head) => {
                     submitted_head = Some(head);
@@ -658,6 +679,15 @@ async fn merge_pr_for_job_past_barrier(
                 }
             };
             if let Some(refusal) = refusal {
+                let (journaled, refusal) = match refusal {
+                    HeadRefusal::Refused(refusal) => ("violation", refusal),
+                    HeadRefusal::Unread(unread) => {
+                        if let Some((mr_id, _)) = expected {
+                            crate::armed_merge::release_unjudged(&db, mr_id).await;
+                        }
+                        ("failed", unread)
+                    }
+                };
                 journal_merge_attempt_terminal(
                     &db,
                     MergeAttemptJournal {
@@ -669,7 +699,7 @@ async fn merge_pr_for_job_past_barrier(
                         source_ref: &merge_context.source_branch,
                         policy_json: &stored_policy,
                     },
-                    "violation",
+                    journaled,
                     Some(&format!("submission: {refusal}")),
                 )
                 .await?;
@@ -1666,14 +1696,14 @@ mod tests {
             let expected = if lands {
                 Ok(node.head.clone())
             } else {
-                Err(
+                Err(HeadRefusal::Unread(
                     "the check ledger could not be read, so the submitted head's gate checks are \
                      unproven"
                         .to_string(),
-                )
+                ))
             };
             assert_eq!(
-                submitted_landing_head(&node.orch, &node.db, "job-a", "mr-a").await,
+                submitted_landing_head(&node.orch, &node.db, "job-a", "project-a", "mr-a").await,
                 Some(expected)
             );
         }

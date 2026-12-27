@@ -998,6 +998,7 @@ mod tests {
             declared_unverified: None,
             progress: None,
             base_attribution: None,
+            failures_account_for_red: false,
             evidence: None,
             plan_audit_note: None,
         }

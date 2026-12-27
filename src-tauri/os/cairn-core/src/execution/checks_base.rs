@@ -373,6 +373,12 @@ impl BaseAttribution {
         self.green_at_base.is_empty() && self.unknown_at_base.is_empty()
     }
 
+    pub(crate) fn failed_at_base(&self, name: &str) -> bool {
+        self.base_row.found().is_some()
+            && (self.red_at_base.iter().any(|red| red == name)
+                || self.failing_differently.iter().any(|red| red.name == name))
+    }
+
     #[doc(hidden)]
     pub fn headline(&self) -> String {
         let unknown = format!("unknown at base ({})", self.unknown_reason());

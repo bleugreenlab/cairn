@@ -22,7 +22,9 @@ use crate::execution::checks_turn_end::{
 use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
+use crate::execution::main_incidents_store::OpenTestIncidents;
 use crate::execution::selection::plan_checks;
+use crate::merge_requests::lane_snapshot::{classify_lane, incidents_for_reds};
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
 pub use cairn_checks::verdict::*;
@@ -216,7 +218,18 @@ pub fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
     }
 }
 
-pub fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<String> {
+fn red_is_mains(lane: &NodeCheckStatus, incidents: &OpenTestIncidents) -> bool {
+    lane.verified_on.is_none()
+        && classify_lane(lane, false, incidents)
+            .1
+            .is_some_and(|own| own.is_red())
+}
+
+pub fn submitted_gate_refusals(
+    lanes: &[NodeCheckStatus],
+    head: &str,
+    incidents: &OpenTestIncidents,
+) -> Vec<String> {
     let head = &head[..head.len().min(12)];
     lanes
         .iter()
@@ -225,6 +238,7 @@ pub fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<Str
             let name = &lane.name;
             match gate_lane(lane) {
                 GateLane::Clear => None,
+                GateLane::Failed if red_is_mains(lane, incidents) => None,
                 GateLane::Failed => Some(format!("gate check '{name}' failed at {head}")),
                 GateLane::PassedEarlier => Some(format!(
                     "gate check '{name}' passed only at an earlier head, not at {head}"
@@ -243,7 +257,10 @@ pub struct ArmedMergeChecks {
     pub unverified: Vec<String>,
 }
 
-pub fn armed_merge_checks(lanes: &[NodeCheckStatus]) -> ArmedMergeChecks {
+pub fn armed_merge_checks(
+    lanes: &[NodeCheckStatus],
+    incidents: &OpenTestIncidents,
+) -> ArmedMergeChecks {
     let mut result = ArmedMergeChecks::default();
     for lane in lanes {
         if lane.when == CheckWhen::Main.as_str() {
@@ -251,6 +268,7 @@ pub fn armed_merge_checks(lanes: &[NodeCheckStatus]) -> ArmedMergeChecks {
         }
         match gate_lane(lane) {
             GateLane::Clear => {}
+            GateLane::Failed if red_is_mains(lane, incidents) => {}
             GateLane::Failed if lane.verified_on.is_none() => {
                 result.failed.push(lane.name.clone());
             }
@@ -282,7 +300,8 @@ pub async fn armed_merge_checks_at_head(
         .await
         .ok_or_else(|| format!("the check ledger at {head} is unavailable"))?;
     lanes.retain(|lane| lane.when != CheckWhen::Handoff.as_str());
-    let mut checks = armed_merge_checks(&lanes);
+    let incidents = incidents_for_reds(&db, &coords.project_id, &lanes).await?;
+    let mut checks = armed_merge_checks(&lanes, &incidents);
 
     let suites = handoff::handoff_suites(&declared, applicable.as_ref());
     if suites.is_empty() {
@@ -632,6 +651,7 @@ fn empty_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> 
         declared_unverified: None,
         progress: None,
         base_attribution: None,
+        failures_account_for_red: false,
         evidence: None,
         plan_audit_note: None,
     }
@@ -758,6 +778,9 @@ pub struct NodeCheckStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub base_attribution: Option<BaseAttribution>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub failures_account_for_red: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub evidence: Option<EvidenceReconciliation>,
@@ -877,6 +900,7 @@ fn unsupported_lanes<'a>(
             declared_unverified: None,
             progress: None,
             base_attribution: None,
+            failures_account_for_red: false,
             evidence: Some(crate::execution::check_evidence::unsupported_evidence()),
             plan_audit_note: None,
         }
@@ -2746,6 +2770,7 @@ pub fn assemble_statuses(
                 declared_unverified: None,
                 progress,
                 base_attribution: None,
+                failures_account_for_red: false,
                 evidence: None,
                 plan_audit_note: None,
             }
@@ -2881,6 +2906,12 @@ pub fn status_from_row(
             })
         })
         .flatten();
+    let failures_account_for_red = state == NodeCheckState::Failed
+        && row.failure_kind.is_none()
+        && !evidence.class.revokes_authority()
+        && parsed
+            .as_ref()
+            .is_some_and(ParsedCheckResult::failures_account_for_red);
     NodeCheckStatus {
         observation_id: row.source_observation_id.clone(),
         citation: None,
@@ -2927,6 +2958,7 @@ pub fn status_from_row(
         declared_unverified: parsed.and_then(|p| p.unverified),
         progress: None,
         base_attribution: None,
+        failures_account_for_red,
         evidence: Some(evidence),
     }
 }
@@ -4090,10 +4122,171 @@ mod armed_merge_check_tests {
             earlier,
         ];
         assert_eq!(
-            armed_merge_checks(&lanes),
+            armed_merge_checks(&lanes, &OpenTestIncidents::new()),
             ArmedMergeChecks {
                 failed: vec!["red".to_string()],
                 unverified: vec!["running".to_string(), "earlier".to_string()],
+            }
+        );
+    }
+
+    fn red_row(change: impl FnOnce(&mut ParsedCheckResult)) -> NodeCheckStatus {
+        let mut parsed: ParsedCheckResult = serde_json::from_value(serde_json::json!({
+            "parser": "nextest", "complete": true, "selection": "full",
+            "passed": 5, "failed": 1, "skipped": 0,
+            "failures": [{"name": "a::test", "message": null}],
+        }))
+        .unwrap();
+        change(&mut parsed);
+        let row = CheckResultCacheEntry {
+            source_observation_id: None,
+            source_observation_evicted: false,
+            project_id: "p".into(),
+            tree_hash: "tree".into(),
+            input_hash: "input".into(),
+            check_name: "rust-tests".into(),
+            exit_code: 100,
+            passed: false,
+            output_tail: String::new(),
+            duration_ms: 1,
+            ran_at: 1,
+            target_results_json: Some(serde_json::to_string(&parsed).unwrap()),
+            job_id: None,
+            cached: Some(false),
+            failure_kind: None,
+            infra_failure_streak: 0,
+            executor_id: None,
+            executor_device_id: None,
+            executor_connection_generation: None,
+            executor_cell_id: None,
+            executor_lease_epoch: None,
+            executor_started_at_unix_ms: None,
+            executor_finished_at_unix_ms: None,
+            toolchain_fingerprint: None,
+            defined_by_commit_sha: None,
+            governing_revision: None,
+        };
+        status_from_row(
+            "job",
+            None,
+            None,
+            CheckPolicy::Gate,
+            CheckWhen::Review,
+            &row,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn only_a_red_wholly_accounted_for_by_main_leaves_a_merge_armed() {
+        use crate::execution::checks_base::{
+            partition,
+            tests::{failures, main_row},
+        };
+        use crate::execution::checks_main::BaseMatch;
+
+        let none = OpenTestIncidents::new();
+        let open = OpenTestIncidents::from([(
+            "a::test".to_string(),
+            vec!["cairn://p/cairn/11130".to_string()],
+        )]);
+        let clears = |lane: &NodeCheckStatus, incidents: &OpenTestIncidents| {
+            let armed = armed_merge_checks(std::slice::from_ref(lane), incidents);
+            let refusals = submitted_gate_refusals(std::slice::from_ref(lane), "head", incidents);
+            assert_eq!(armed.failed.is_empty(), refusals.is_empty(), "{lane:?}");
+            assert!(armed.unverified.is_empty(), "{lane:?}");
+            assert_eq!(lane.state, NodeCheckState::Failed);
+            refusals.is_empty()
+        };
+        let at_base = |lane: &mut NodeCheckStatus| {
+            let row = main_row("base", &[("a::test", "failed")]);
+            let names = lane
+                .failure_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            lane.base_attribution = Some(partition(
+                "base",
+                "linux",
+                "rust-tests",
+                &failures(&names),
+                Ok(Some((&row, BaseMatch::Commit))),
+            ));
+        };
+
+        let covered = red_row(|_| {});
+        assert!(clears(&covered, &open));
+        assert!(!clears(&covered, &none), "no open incident");
+        let mut base_red = covered.clone();
+        at_base(&mut base_red);
+        assert!(clears(&base_red, &none));
+
+        let green = main_row("base", &[("a::test", "passed")]);
+        let mut intermittent = covered.clone();
+        intermittent.base_attribution = Some(
+            partition(
+                "base",
+                "linux",
+                "rust-tests",
+                &failures(&["a::test"]),
+                Ok(Some((&green, BaseMatch::Commit))),
+            )
+            .with_main_rates(Ok(HashMap::from([(
+                "a::test".to_string(),
+                crate::execution::checks_main::TestRate { red: 3, ran: 10 },
+            )]))),
+        );
+        assert!(
+            !clears(&intermittent, &none),
+            "green at base, red on main before"
+        );
+        assert!(clears(&intermittent, &open));
+        assert_eq!(
+            classify_lane(&intermittent, false, &open).1,
+            Some(
+                crate::merge_requests::lane_snapshot::MainOwn::OpenIncidents {
+                    incidents: vec!["cairn://p/cairn/11130".to_string()],
+                    base_observation: None,
+                }
+            ),
+            "a passing base observation is never cited"
+        );
+
+        type Change = fn(&mut ParsedCheckResult);
+        let hidden: [(&str, Change); 6] = [
+            ("one more failing test", |parsed| {
+                parsed.failed = 2;
+                parsed
+                    .failures
+                    .push(crate::execution::check_parsers::CheckFailure {
+                        name: "b::test".into(),
+                        message: None,
+                    });
+            }),
+            ("no named failure", |parsed| parsed.failures.clear()),
+            ("incomplete enumeration", |parsed| parsed.complete = false),
+            ("an unnamed failure", |parsed| parsed.failed = 2),
+            ("an undeclared skip", |parsed| parsed.undeclared_skips = 1),
+            ("not a test runner", |parsed| parsed.parser = "tsc".into()),
+        ];
+        for (why, change) in hidden {
+            let mut lane = red_row(change);
+            at_base(&mut lane);
+            assert!(!clears(&lane, &open), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_compile_held_lane_keeps_an_armed_merge_waiting() {
+        let mut held = red_row(|_| {});
+        held.state = NodeCheckState::Unverified;
+        held.failure_kind = Some(CheckFailureKind::BaseCompileHeld.as_str().into());
+        assert_eq!(
+            armed_merge_checks(&[held], &OpenTestIncidents::new()),
+            ArmedMergeChecks {
+                failed: Vec::new(),
+                unverified: vec!["rust-tests".to_string()],
             }
         );
     }

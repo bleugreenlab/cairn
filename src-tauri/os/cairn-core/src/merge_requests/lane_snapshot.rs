@@ -1,3 +1,4 @@
+use crate::execution::main_incidents_store::{open_test_incidents, OpenTestIncidents};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -55,6 +56,18 @@ pub enum MainOwn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    OpenIncidents {
+        incidents: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_observation: Option<String>,
+    },
+}
+
+impl MainOwn {
+    pub fn is_red(&self) -> bool {
+        !matches!(self, Self::BaseCompileHold { .. })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -307,7 +320,8 @@ pub async fn credit_from_identical_heads<Fut: std::future::Future<Output = LaneO
                 .map(|older| older.carried_onto.as_str()),
             carried_onto: &first.carried_onto,
         };
-        apply_carry_credit(lanes, &coordinate, &statuses);
+        let incidents = snapshot_incidents(db, Some(project_id), &statuses).await;
+        apply_carry_credit(lanes, &coordinate, &statuses, &incidents);
         for credit in lanes
             .iter_mut()
             .filter_map(|lane| lane.credited_from.as_mut())
@@ -337,6 +351,7 @@ pub fn apply_carry_credit(
     lanes: &mut [LaneAtResolution],
     coordinate: &CarryCoordinate<'_>,
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
+    incidents: &OpenTestIncidents,
 ) {
     use crate::execution::checks_status::NodeCheckState;
     for lane in lanes.iter_mut().filter(|lane| lane.seeks_carry_credit()) {
@@ -374,7 +389,7 @@ pub fn apply_carry_credit(
             continue;
         };
         let main_own = (state == "failed")
-            .then(|| classify_lane(status, false).1)
+            .then(|| classify_lane(status, false, incidents).1)
             .flatten();
         lane.earlier_reading = None;
         lane.credited_from = Some(CarryCredit {
@@ -483,9 +498,81 @@ impl LaneSnapshot {
     }
 }
 
+pub async fn incidents_for_reds(
+    db: &LocalDb,
+    project_id: &str,
+    statuses: &[crate::execution::checks_status::NodeCheckStatus],
+) -> Result<OpenTestIncidents, String> {
+    if !statuses
+        .iter()
+        .any(|status| status.failures_account_for_red)
+    {
+        return Ok(OpenTestIncidents::new());
+    }
+    open_test_incidents(db, project_id)
+        .await
+        .map_err(|error| format!("main's open incidents could not be read: {error}"))
+}
+
+async fn snapshot_incidents(
+    db: &LocalDb,
+    project_id: Option<&str>,
+    statuses: &[crate::execution::checks_status::NodeCheckStatus],
+) -> OpenTestIncidents {
+    let Some(project_id) = project_id else {
+        return OpenTestIncidents::new();
+    };
+    incidents_for_reds(db, project_id, statuses)
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("lane snapshot leaves reds unattributed to incidents: {error}");
+            OpenTestIncidents::new()
+        })
+}
+
+fn main_red(
+    status: &crate::execution::checks_status::NodeCheckStatus,
+    incidents: &OpenTestIncidents,
+) -> Option<MainOwn> {
+    if !status.failures_account_for_red || status.failure_names.is_empty() {
+        return None;
+    }
+    let at_base = status.base_attribution.as_ref();
+    let mut red_at_base = false;
+    let mut cited = Vec::<String>::new();
+    for name in &status.failure_names {
+        if at_base.is_some_and(|attribution| attribution.failed_at_base(name)) {
+            red_at_base = true;
+            continue;
+        }
+        for uri in incidents.get(name)? {
+            if !cited.contains(uri) {
+                cited.push(uri.clone());
+            }
+        }
+    }
+    let base = at_base
+        .filter(|_| red_at_base)
+        .and_then(|attribution| Some((attribution, attribution.base_row.found()?)));
+    if !cited.is_empty() {
+        return Some(MainOwn::OpenIncidents {
+            incidents: cited,
+            base_observation: base.map(|(_, row)| row.observation.clone()),
+        });
+    }
+    base.map(|(attribution, row)| MainOwn::RedAtBase {
+        base: attribution.base.clone(),
+        observation: Some(row.observation.clone()),
+        platform: Some(row.platform.clone()),
+        commit: (row.matched == crate::execution::checks_main::BaseMatch::Tree)
+            .then(|| row.commit.clone()),
+    })
+}
+
 pub fn classify_lane(
     status: &crate::execution::checks_status::NodeCheckStatus,
     planned: bool,
+    incidents: &OpenTestIncidents,
 ) -> (Option<NoVerdict>, Option<MainOwn>) {
     use crate::execution::checks_status::NodeCheckState;
     if status.is_compile_held() {
@@ -493,22 +580,7 @@ pub fn classify_lane(
         return (None, Some(MainOwn::BaseCompileHold { detail }));
     }
     if status.state == NodeCheckState::Failed {
-        let accounted = status.base_attribution.as_ref().and_then(|attribution| {
-            let row = attribution.base_row.found()?;
-            (attribution.accounted_by_base()
-                && !(attribution.red_at_base.is_empty()
-                    && attribution.failing_differently.is_empty()
-                    && attribution.intermittent_on_main.is_empty()))
-            .then_some((attribution, row))
-        });
-        if let Some((attribution, row)) = accounted {
-            let main_own = MainOwn::RedAtBase {
-                base: attribution.base.clone(),
-                observation: Some(row.observation.clone()),
-                platform: Some(row.platform.clone()),
-                commit: (row.matched == crate::execution::checks_main::BaseMatch::Tree)
-                    .then(|| row.commit.clone()),
-            };
+        if let Some(main_own) = main_red(status, incidents) {
             return (None, Some(main_own));
         }
     }
@@ -722,7 +794,18 @@ pub async fn lane_snapshot_for_job(
     let lanes = bounded_lane_read(
         LANE_SNAPSHOT_BOUND,
         head.as_deref(),
-        lanes_at_head(orch, db, job_id, head.as_deref(), wave),
+        lanes_at_head(
+            orch,
+            db,
+            job_id,
+            recorded
+                .as_ref()
+                .ok()
+                .and_then(|row| row.as_ref())
+                .map(|(_, project, _)| project.as_str()),
+            head.as_deref(),
+            wave,
+        ),
     )
     .await;
     let mut snapshot = match lanes {
@@ -844,6 +927,7 @@ async fn lanes_at_head(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
+    project_id: Option<&str>,
     head: Option<&str>,
     wave: Option<&ReviewWaveAtResolution>,
 ) -> Result<Vec<LaneAtResolution>, String> {
@@ -871,11 +955,16 @@ async fn lanes_at_head(
         }
         None => Vec::new(),
     };
+    let incidents = snapshot_incidents(db, project_id, &statuses).await;
     let mut systematic_checks = Vec::with_capacity(statuses.len());
     for status in &statuses {
-        let Some((mut lane, observed)) =
-            lane_on_merged_head(status, wave, wave_head.as_deref(), &wave_statuses)
-        else {
+        let Some((mut lane, observed)) = lane_on_merged_head(
+            status,
+            wave,
+            wave_head.as_deref(),
+            &wave_statuses,
+            &incidents,
+        ) else {
             continue;
         };
         lane.observation =
@@ -890,6 +979,7 @@ pub fn lane_on_merged_head<'a>(
     wave: Option<&ReviewWaveAtResolution>,
     wave_head: Option<&str>,
     wave_statuses: &'a [crate::execution::checks_status::NodeCheckStatus],
+    incidents: &OpenTestIncidents,
 ) -> Option<(
     LaneAtResolution,
     &'a crate::execution::checks_status::NodeCheckStatus,
@@ -903,7 +993,8 @@ pub fn lane_on_merged_head<'a>(
                 None => !named_only,
             })
     };
-    let (no_verdict, main_own) = classify_lane(status, wave_head.is_none() && in_wave(false));
+    let (no_verdict, main_own) =
+        classify_lane(status, wave_head.is_none() && in_wave(false), incidents);
     let mut observed = status;
     if !lane.has_verdict() && in_wave(true) {
         if let Some(earlier) = wave_statuses
@@ -971,7 +1062,7 @@ mod tests {
         use crate::execution::checks_main::BaseMatch;
         use crate::execution::checks_status::{test_status, NodeCheckState};
         let classify = |status: &crate::execution::checks_status::NodeCheckStatus, planned| {
-            classify_lane(status, planned)
+            classify_lane(status, planned, &OpenTestIncidents::new())
         };
         let pending = test_status("rust-tests", "advisory", "review", NodeCheckState::Pending);
         assert_eq!(classify(&pending, true), (Some(NoVerdict::Queued), None));
@@ -1018,6 +1109,8 @@ mod tests {
         );
 
         let mut red = test_status("rust-tests", "advisory", "review", NodeCheckState::Failed);
+        red.failures_account_for_red = true;
+        red.failure_names = vec!["a::test".to_string()];
         let mut row = main_row("base0123456789", &[]);
         row.reference = "cairn://p/cairn/check-observations/7".to_string();
         row.platform = "macos".to_string();
@@ -1067,11 +1160,42 @@ mod tests {
         red.base_attribution = Some(absent);
         assert_eq!(classify(&red, false), (None, None));
         attribution.green_at_base.push("b::test".to_string());
+        red.failure_names.push("b::test".to_string());
         red.base_attribution = Some(attribution);
         assert_eq!(
             classify(&red, false),
             (None, None),
             "a failure green at base is the branch's"
         );
+
+        let incident = "cairn://p/cairn/11130".to_string();
+        let incidents = OpenTestIncidents::from([("b::test".to_string(), vec![incident.clone()])]);
+        let mixed = MainOwn::OpenIncidents {
+            incidents: vec![incident.clone()],
+            base_observation: Some("cairn://p/cairn/check-observations/7".to_string()),
+        };
+        assert_eq!(
+            classify_lane(&red, false, &incidents),
+            (None, Some(mixed.clone()))
+        );
+        let (lane, _) = lane_on_merged_head(&red, None, None, &[], &incidents).unwrap();
+        assert_eq!(lane.state, "failed", "the recorded verdict stands");
+        let stored = serde_json::to_value(&lane).unwrap();
+        assert_eq!(
+            stored["mainOwn"],
+            serde_json::json!({
+                "kind": "openIncidents",
+                "incidents": [incident],
+                "baseObservation": "cairn://p/cairn/check-observations/7",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<LaneAtResolution>(stored)
+                .unwrap()
+                .main_own,
+            Some(mixed)
+        );
+        red.failures_account_for_red = false;
+        assert_eq!(classify_lane(&red, false, &incidents), (None, None));
     }
 }

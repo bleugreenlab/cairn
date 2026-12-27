@@ -201,6 +201,24 @@ impl Scenario {
     }
 
     async fn record_check(&self, passed: bool) {
+        self.record_verdict(passed, &[]).await;
+    }
+
+    async fn open_incident(&self, number: i64, test: &str) -> String {
+        let issue = create_issue(self.db(), &self.context.project_id, number).await;
+        self.db()
+            .execute(
+                "INSERT INTO main_incidents
+                   (project_id, fingerprint, generation, identity, signature, class, issue_id, created_at)
+                 VALUES (?1, ?2, 1, ?2, 'boom', 'test-failure', ?3, 1)",
+                params![self.context.project_id.as_str(), test, issue.as_str()],
+            )
+            .await
+            .unwrap();
+        issue
+    }
+
+    async fn record_verdict(&self, passed: bool, failing: &[&str]) {
         let lanes = node_check_statuses_at_head(&self.orch, &self.context.job_id, &self.head)
             .await
             .unwrap();
@@ -229,7 +247,30 @@ impl Scenario {
         result.cadence = "review".into();
         result.verdict_platform = Some(std::env::consts::OS.into());
         result.verdict_arch = Some(std::env::consts::ARCH.into());
-        result.tests.clear();
+        let template = result.tests[0].clone();
+        result.tests = failing
+            .iter()
+            .map(|name| {
+                let mut test = template.clone();
+                test.test_id = name.to_string();
+                test.status = "failed".into();
+                test
+            })
+            .collect();
+        if !failing.is_empty() {
+            let failures = failing
+                .iter()
+                .map(|name| serde_json::json!({"name": name, "message": null}))
+                .collect::<Vec<_>>();
+            result.target_results_json = Some(
+                serde_json::json!({
+                    "parser": "nextest", "complete": true, "selection": "full",
+                    "passed": 0, "failed": failing.len(), "skipped": 0,
+                    "failures": failures,
+                })
+                .to_string(),
+            );
+        }
         if !passed {
             result.exit_code = 1;
             result.verdict = "failed".into();
@@ -568,6 +609,145 @@ async fn review_approval_alone_cannot_land_and_a_red_check_disarms() {
     s.record_check(false).await;
     cairn_pr::PrHost.merge_inputs_changed(&s.orch, &s.context.job_id);
     s.assert_disarmed("test-lane").await;
+}
+
+#[tokio::test]
+async fn a_red_wholly_covered_by_open_main_incidents_lands_and_is_recorded_as_mains() {
+    let Some(s) = Scenario::new(true, false).await else {
+        return;
+    };
+    s.open_incident(41, "a::main_red").await;
+    s.arm().await;
+    s.record_verdict(false, &["a::main_red"]).await;
+    reconcile_affected(&s.orch, &s.context.job_id)
+        .await
+        .unwrap();
+    s.assert_waiting_for("review").await;
+    s.finish_review("approved").await;
+    cairn_pr::PrHost.merge_inputs_changed(&s.orch, &s.review);
+    s.assert_landed().await;
+    let stored = text_column(
+        s.db(),
+        "SELECT lane_snapshot FROM pr_resolution_attributions WHERE merge_request_id = ?1",
+        &s.context.mr_id,
+    )
+    .await
+    .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let lane = &snapshot["systematicChecks"][0];
+    assert_eq!(lane["state"], "failed", "{stored}");
+    assert_eq!(
+        lane["mainOwn"],
+        serde_json::json!({
+            "kind": "openIncidents",
+            "incidents": ["cairn://p/armed/41"],
+        }),
+        "{stored}"
+    );
+}
+
+#[tokio::test]
+async fn incidents_unreadable_after_the_claim_leave_the_merge_armed_to_land_later() {
+    for broken_at in [
+        "UPDATE OF state ON merge_intents WHEN NEW.state = 'landing'",
+        "INSERT ON merge_attempt_events",
+    ] {
+        let Some(s) = Scenario::new(true, false).await else {
+            return;
+        };
+        let incident = s.open_incident(41, "a::main_red").await;
+        s.db()
+            .execute(
+                "UPDATE jobs SET submission_gate = 1 WHERE id = ?1",
+                params![s.context.job_id.as_str()],
+            )
+            .await
+            .unwrap();
+        s.db()
+            .execute(
+                "INSERT INTO pr_submissions (id, project_id, issue_id, execution_id, job_id, node_id,
+                     merge_request_id, branch, head_oid, generation, artifact_id, artifact_version,
+                     submitted_at_ms)
+                 SELECT 'submission', project_id, issue_id, 'armed-execution', job_id, 'builder', id,
+                        source_branch, head_sha, 1, 'artifact', 1, 1
+                 FROM merge_requests WHERE id = ?1",
+                params![s.context.mr_id.as_str()],
+            )
+            .await
+            .unwrap();
+        s.arm().await;
+        s.record_verdict(false, &["a::main_red"]).await;
+        s.finish_review("approved").await;
+        s.db()
+            .execute_script(format!(
+                "CREATE TRIGGER unreadable_incident AFTER {broken_at} BEGIN
+                     UPDATE issues SET number = 'unreadable' WHERE id = '{incident}';
+                 END;"
+            ))
+            .await
+            .unwrap();
+        reconcile_affected(&s.orch, &s.review).await.unwrap();
+
+        let broken = text_column(
+            s.db(),
+            "SELECT CAST(number AS TEXT) FROM issues WHERE id = ?1",
+            &incident,
+        )
+        .await;
+        assert_eq!(broken.as_deref(), Some("unreadable"), "{broken_at}");
+        let intent = merge_intents::get(s.db(), &s.context.mr_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(intent.state, MergeIntentState::Armed, "{broken_at}");
+        assert_eq!(mr_status(s.db(), &s.context.mr_id).await, "open");
+        let violations = s
+            .db()
+            .query_opt(
+                "SELECT COUNT(*) FROM merge_attempt_events WHERE state = 'violation'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(violations, Some(0), "{broken_at}");
+
+        s.db()
+            .execute_script(format!(
+                "DROP TRIGGER unreadable_incident;
+                 UPDATE issues SET number = 41 WHERE id = '{incident}';"
+            ))
+            .await
+            .unwrap();
+        reconcile_affected(&s.orch, &s.review).await.unwrap();
+        s.assert_landed().await;
+    }
+}
+
+#[tokio::test]
+async fn a_red_with_an_uncovered_test_or_a_closed_incident_disarms() {
+    for (closed, failing) in [
+        (false, &["a::main_red", "b::own_red"][..]),
+        (true, &["a::main_red"][..]),
+    ] {
+        let Some(s) = Scenario::new(true, false).await else {
+            return;
+        };
+        let issue = s.open_incident(41, "a::main_red").await;
+        if closed {
+            s.db()
+                .execute(
+                    "UPDATE issues SET status = 'closed', closed_at = 2 WHERE id = ?1",
+                    params![issue.as_str()],
+                )
+                .await
+                .unwrap();
+        }
+        s.arm().await;
+        s.record_verdict(false, failing).await;
+        cairn_pr::PrHost.merge_inputs_changed(&s.orch, &s.context.job_id);
+        s.assert_disarmed("test-lane").await;
+    }
 }
 
 #[tokio::test]

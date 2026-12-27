@@ -284,7 +284,7 @@ pub(super) fn lane_reason(mut status: NodeCheckStatus, own_request: Option<&str>
     if status.state == NodeCheckState::NotApplicable {
         return NotApplicable;
     }
-    match classify_lane(&status, false) {
+    match classify_lane(&status, false, &Default::default()) {
         (_, Some(_)) | (None, _) => VerdictOnHead,
         (Some(NoVerdict::NeverRan | NoVerdict::Ended { .. }), None) => {
             MissingVerdictOnHandedOffHead

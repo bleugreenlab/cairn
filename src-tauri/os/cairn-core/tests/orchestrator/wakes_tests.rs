@@ -1367,6 +1367,7 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
             declared_unverified: None,
             progress: None,
             base_attribution: None,
+            failures_account_for_red: false,
             evidence: None,
             plan_audit_note: None,
         }];
@@ -1448,6 +1449,7 @@ fn handoff_lane(
         declared_unverified: None,
         progress: None,
         base_attribution: None,
+        failures_account_for_red: false,
         evidence: None,
         plan_audit_note: None,
     }
@@ -2125,6 +2127,7 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
         declared_unverified: None,
         progress: None,
         base_attribution: None,
+        failures_account_for_red: false,
         evidence: None,
         plan_audit_note: None,
     }];
@@ -2207,6 +2210,7 @@ fn a_verdictless_subscribe_time_reading_is_confirmed_rather_than_fired_on() {
         declared_unverified: None,
         progress: None,
         base_attribution: None,
+        failures_account_for_red: false,
         evidence: None,
         plan_audit_note: None,
     };
@@ -2267,6 +2271,7 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
         declared_unverified: None,
         progress: None,
         base_attribution: None,
+        failures_account_for_red: false,
         evidence: None,
         plan_audit_note: None,
     };
@@ -2453,6 +2458,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         declared_unverified: None,
         progress: None,
         base_attribution: None,
+        failures_account_for_red: false,
         evidence: None,
         plan_audit_note: None,
     };
@@ -5706,6 +5712,7 @@ mod settled_endings {
                 declared_unverified: None,
                 progress: None,
                 base_attribution: None,
+                failures_account_for_red: false,
                 evidence: None,
                 plan_audit_note: None,
             };

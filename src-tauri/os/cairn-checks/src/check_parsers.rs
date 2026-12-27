@@ -401,6 +401,20 @@ impl ParsedCheckResult {
         self.verdict_facts().is_incomplete_lint()
     }
 
+    pub fn failures_account_for_red(&self) -> bool {
+        let tests = self
+            .failures
+            .iter()
+            .filter(|failure| !failure.name.starts_with(PLAN_AUDIT_FAILURE_PREFIX))
+            .count();
+        self.is_test_runner()
+            && self.complete
+            && self.unverified.is_none()
+            && self.undeclared_skips == 0
+            && !self.failures.is_empty()
+            && tests == self.failed + self.suite_failures
+    }
+
     pub fn tests_run(&self) -> usize {
         self.verdict_facts().tests_run()
     }

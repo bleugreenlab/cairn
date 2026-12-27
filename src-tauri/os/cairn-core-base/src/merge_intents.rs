@@ -143,6 +143,17 @@ pub async fn claim(db: &LocalDb, merge_request_id: &str, intent_id: &str) -> Res
     .map_err(|e| e.to_string())
 }
 
+pub async fn release(db: &LocalDb, merge_request_id: &str) -> Result<bool, String> {
+    db.execute(
+        "UPDATE merge_intents SET state = 'armed'
+         WHERE merge_request_id = ?1 AND state = 'landing'",
+        params![merge_request_id],
+    )
+    .await
+    .map(|changed| changed == 1)
+    .map_err(|e| e.to_string())
+}
+
 pub async fn settle(
     db: &LocalDb,
     merge_request_id: &str,
@@ -252,6 +263,9 @@ mod tests {
         assert!(!mark_notified(&db, "mr", "first").await.unwrap());
         assert!(claim(&db, "mr", "first").await.unwrap());
         assert!(!claim(&db, "mr", "first").await.unwrap());
+        assert!(release(&db, "mr").await.unwrap());
+        assert!(!release(&db, "mr").await.unwrap());
+        assert!(claim(&db, "mr", "first").await.unwrap());
         assert!(
             !settle(&db, "mr", "first", MergeIntentState::Armed, "cancelled")
                 .await
@@ -274,6 +288,7 @@ mod tests {
         assert_eq!(page[0].state, MergeIntentState::Settled);
         assert_eq!(page[0].outcome.as_deref(), Some("landed"));
         assert!(page[0].settled_at.is_some_and(|seconds| seconds > 0));
+        assert!(!release(&db, "mr").await.unwrap());
         assert!(mark_notified(&db, "mr", "first").await.unwrap());
         assert!(!mark_notified(&db, "mr", "first").await.unwrap());
         assert_eq!(pending(&db, None, 1).await.unwrap()[0].request, other_mr);

@@ -502,6 +502,32 @@ pub fn open_identity_incident_sql() -> String {
     )
 }
 
+pub type OpenTestIncidents = std::collections::BTreeMap<String, Vec<String>>;
+
+pub async fn open_test_incidents(db: &LocalDb, project_id: &str) -> DbResult<OpenTestIncidents> {
+    let rows = db
+        .query_all(
+            format!(
+                "SELECT DISTINCT m.identity, p.key, i.number FROM main_incidents m
+                 JOIN issues i ON i.id=m.issue_id AND +i.project_id=m.project_id
+                 JOIN projects p ON p.id=m.project_id
+                 WHERE m.project_id=?1 AND m.class='test-failure' AND {OPEN_INCIDENT_ISSUE_SQL}
+                 ORDER BY i.number"
+            ),
+            params![project_id],
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
+        )
+        .await?;
+    let mut incidents = OpenTestIncidents::new();
+    for (identity, key, number) in rows {
+        incidents
+            .entry(identity)
+            .or_default()
+            .push(cairn_uri::build_issue_uri(&key, number as i32));
+    }
+    Ok(incidents)
+}
+
 pub(super) async fn open_identity_issue_uri(
     db: &LocalDb,
     project_id: &str,

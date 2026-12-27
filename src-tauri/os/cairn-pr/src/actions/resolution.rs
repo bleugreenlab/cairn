@@ -3697,9 +3697,15 @@ mod tests {
         let lanes = on_head
             .iter()
             .map(|status| {
-                lane_on_merged_head(status, Some(&wave), wave.head.as_deref(), &earlier)
-                    .unwrap()
-                    .0
+                lane_on_merged_head(
+                    status,
+                    Some(&wave),
+                    wave.head.as_deref(),
+                    &earlier,
+                    &Default::default(),
+                )
+                .unwrap()
+                .0
             })
             .collect::<Vec<_>>();
         assert_eq!(lanes[0].state, "passed", "the older reading is kept");
@@ -3888,6 +3894,7 @@ mod tests {
                     status("current", Passed),
                     status("main-own", Passed),
                 ],
+                &Default::default(),
             );
             apply_carry_credit(
                 &mut snapshot.systematic_checks,
@@ -3904,6 +3911,7 @@ mod tests {
                     status("unverified", Passed),
                     status("pending", Passed),
                 ],
+                &Default::default(),
             );
             std::future::pending().await
         })

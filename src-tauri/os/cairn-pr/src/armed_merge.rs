@@ -120,12 +120,22 @@ pub(crate) async fn require_ready(
         .await?
         .filter(|intent| intent.state == MergeIntentState::Landing)
         .ok_or_else(|| "No claimed merge intent for this pull request".to_owned())?;
-    match readiness(orch, db, &intent).await? {
-        Readiness::Ready => Ok(()),
-        Readiness::Waiting(waiting) => {
+    match readiness(orch, db, &intent).await {
+        Ok(Readiness::Ready) => Ok(()),
+        Ok(Readiness::Waiting(waiting)) => {
             Err(format!("The armed head now awaits {}", waiting.join(", ")))
         }
-        Readiness::Disarm(reason) => Err(reason),
+        Ok(Readiness::Disarm(reason)) => Err(reason),
+        Err(unread) => {
+            release_unjudged(db, mr_id).await;
+            Err(unread)
+        }
+    }
+}
+
+pub(crate) async fn release_unjudged(db: &LocalDb, mr_id: &str) {
+    if let Err(error) = merge_intents::release(db, mr_id).await {
+        log::warn!("Armed merge {mr_id}: the landing claim could not be released: {error}");
     }
 }
 
@@ -391,7 +401,15 @@ async fn reconcile_locked(
                 .await
                 {
                     Ok(reply) => reply,
-                    Err(error) => format!("Merge for `{}` disarmed: {error}", request.head_sha),
+                    Err(error) => {
+                        let released = merge_intents::get(db, mr_id)
+                            .await?
+                            .is_some_and(|current| current.state == MergeIntentState::Armed);
+                        if released {
+                            return Err(error);
+                        }
+                        format!("Merge for `{}` disarmed: {error}", request.head_sha)
+                    }
                 }
             }
         },
