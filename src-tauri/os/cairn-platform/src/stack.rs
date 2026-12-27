@@ -6,7 +6,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 // WHY: `#[inline(never)]` is the mechanism: inlined, this becomes
 // `Box::pin(child()).await`, which builds the child in the caller's frame. The
 // `dyn` return keeps child future types out of a dispatcher's borrow check
-// (docs/testing.md, docs/compile-time-map.md).
+// (docs/testing.md).
 #[inline(never)]
 pub fn off_frame<'a, Fut: Future + Send + 'a>(
     make: impl FnOnce() -> Fut,
