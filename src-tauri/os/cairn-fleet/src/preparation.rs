@@ -721,6 +721,9 @@ impl<H> FleetRuntime<H> {
     ) -> Result<PreparedExecution, CellOutcome> {
         let prepared = self.prepare_request(host, request).await?;
         self.record_preparation(request, &prepared);
+        if self.without_colocated_executor() && request.pinned_executor_id.is_none() {
+            request.placement_mobility = PlacementMobility::SpillEligible;
+        }
         Ok(prepared)
     }
 

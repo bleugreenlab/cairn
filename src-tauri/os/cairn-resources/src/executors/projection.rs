@@ -28,6 +28,11 @@ pub(crate) enum ExecutorEntry<'a> {
     ColocatedUnattached {
         name: &'a str,
     },
+    #[serde(rename_all = "camelCase")]
+    ColocatedOff {
+        name: &'a str,
+        earlier_executor_unproven: Option<String>,
+    },
 }
 
 impl<'a> ExecutorEntry<'a> {
@@ -48,7 +53,7 @@ impl<'a> ExecutorEntry<'a> {
             Self::Attached(executor) => executor.name,
             Self::Detached(remote) => remote.name,
             Self::Enrolling(operation) => operation.name,
-            Self::ColocatedUnattached { name } => name,
+            Self::ColocatedUnattached { name } | Self::ColocatedOff { name, .. } => name,
         }
     }
 
@@ -483,6 +488,7 @@ pub(crate) fn storage_json(entry: &ExecutorEntry<'_>, captured_at_unix_ms: u64) 
             ExecutorEntry::Detached(_) => "detached",
             ExecutorEntry::Enrolling(_) => "enrolling",
             ExecutorEntry::ColocatedUnattached { .. } => "colocatedUnattached",
+            ExecutorEntry::ColocatedOff { .. } => "colocatedOff",
         },
         storage: entry.storage(),
     })
@@ -494,9 +500,17 @@ struct FleetDocument<'a> {
     schema: &'static str,
     captured_at_unix_ms: u64,
     warming_up: bool,
+    colocated_executor: ColocatedExecutor,
     summary: FleetSummary,
     executors: Vec<ExecutorEntry<'a>>,
     publishers: Vec<Publisher<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ColocatedExecutor {
+    pub(crate) state: &'static str,
+    pub(crate) earlier_executor_unproven: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -524,6 +538,7 @@ pub(crate) fn fleet_json(
     publishers: &[FleetPublisher],
     captured_at_unix_ms: u64,
     warming_up: bool,
+    colocated_executor: ColocatedExecutor,
 ) -> String {
     let is_publisher = |executor_id: &str| {
         publishers
@@ -565,6 +580,7 @@ pub(crate) fn fleet_json(
         schema: FLEET_SCHEMA,
         captured_at_unix_ms,
         warming_up,
+        colocated_executor,
         summary,
         executors: entries,
         publishers: publishers
@@ -745,6 +761,10 @@ mod tests {
             &publishers,
             CAPTURED_AT,
             false,
+            ColocatedExecutor {
+                state: "supervised",
+                earlier_executor_unproven: None,
+            },
         ));
         assert_eq!(fleet["schema"], FLEET_SCHEMA);
         assert_eq!(fleet["summary"]["attached"], 1);

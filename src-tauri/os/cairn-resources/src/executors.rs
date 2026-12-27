@@ -671,6 +671,19 @@ pub(crate) fn render_executors(
     )
 }
 
+pub(crate) fn render_colocated_off(earlier: Option<&str>) -> String {
+    let mut sentence = cairn_fleet::connection::COLOCATED_EXECUTOR_OFF.to_string();
+    sentence[..1].make_ascii_uppercase();
+    let earlier = earlier
+        .map(|why| {
+            format!(
+                "\n**One started by an earlier boot is not proven stopped**: {why}. Commands it started may still run in this orchestrator's account. The orchestrator keeps trying to stop it.\n"
+            )
+        })
+        .unwrap_or_default();
+    format!("\n{sentence}.\n{earlier}")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_fleet(
     executors: &[ExecutorInspection],
@@ -727,7 +740,7 @@ pub(crate) fn render_fleet(
             )
         } else {
             String::from(
-                "# Executors\n\nNo executor is attached to this runner.\n\nThe runner supervises a colocated executor named `local`; if nothing is listed here it is not currently attached. Enrolled machines are added with `cairn executor add <user@host>`.\n",
+                "# Executors\n\nNo executor is attached to this runner.\n\nEnrolled machines are added with `cairn executor add <user@host>`.\n",
             )
         };
         empty.push_str(&runner_restart_section(

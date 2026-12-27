@@ -1368,6 +1368,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
     }
 
     pub async fn wait_for_first_colocated_attach(&self, bound: std::time::Duration) -> bool {
+        if self.without_colocated_executor() {
+            return false;
+        }
         self.colocated_attached_once
             .load(std::sync::atomic::Ordering::Acquire)
             || tokio::time::timeout(bound, self.wait_for_named_executor(LOCAL_EXECUTOR_NAME))

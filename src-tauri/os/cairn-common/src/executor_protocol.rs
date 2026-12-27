@@ -12254,6 +12254,11 @@ pub struct LearnedResourceEstimate {
 /// its existing `Quarantined` lifecycle, says so in the existing diagnostic, and
 /// reports a held Git lock with the existing `contended` flag. The runner reads
 /// each as it did before; an older executor still deletes such a home.
+///
+/// An orchestrator can run without a colocated executor. It then starts no
+/// executor of its own and refuses work that needs `local` before offering it.
+/// Enrolled executors attach and receive the same messages as before, so an
+/// older one cannot tell the difference.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

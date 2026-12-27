@@ -100,4 +100,5 @@ mod thread_db_resources;
 mod thread_db_rows;
 mod thread_record_lifecycle;
 mod thread_task_resources;
+mod without_colocated_executor;
 mod write_home_relative_batch;

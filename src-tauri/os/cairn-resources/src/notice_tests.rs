@@ -18,6 +18,54 @@ fn request() -> McpCallbackRequest {
 }
 
 #[tokio::test]
+async fn executor_pages_say_the_colocated_executor_is_off_by_configuration() {
+    let env = env("colocated-executor-off.db").await;
+    let request = request();
+    let read = |uri: &'static str| {
+        let (orch, request) = (&env.orch, &request);
+        async move {
+            let page = produce_cairn_resource(orch, request, uri).await;
+            assert!(!page.failed, "{uri}: {}", page.content);
+            page.content
+        }
+    };
+    const PAGES: [&str; 3] = [
+        "cairn://executors",
+        "cairn://executors/local",
+        "cairn://executors/local?view=storage",
+    ];
+    let configured = "configured to run without a colocated executor";
+    for uri in PAGES {
+        assert!(!read(uri).await.contains(configured), "{uri}");
+    }
+    env.orch.fleet.run_without_colocated_executor();
+    for uri in PAGES {
+        let page = read(uri).await;
+        assert!(page.contains(configured), "{uri}: {page}");
+        assert!(!page.contains("not attached"), "{uri}: {page}");
+    }
+    let json = |page: String| serde_json::from_str::<serde_json::Value>(&page).unwrap();
+    let local = json(read("cairn://executors/local?format=json").await);
+    assert!(local.to_string().contains("colocatedOff"), "{local}");
+    let fleet = json(read("cairn://executors?format=json").await);
+    assert_eq!(fleet["colocatedExecutor"]["state"], "off", "{fleet}");
+
+    env.orch
+        .fleet
+        .set_earlier_colocated_executor(Some("pid 41 is still running".into()));
+    for uri in PAGES {
+        let page = read(uri).await;
+        assert!(page.contains("pid 41 is still running"), "{uri}: {page}");
+    }
+    let fleet = json(read("cairn://executors?format=json").await);
+    assert_eq!(fleet["colocatedExecutor"]["state"], "stopping");
+    assert_eq!(
+        fleet["colocatedExecutor"]["earlierExecutorUnproven"],
+        "pid 41 is still running"
+    );
+}
+
+#[tokio::test]
 async fn live_notices_cross_resource_read_boundaries_and_expire() {
     let env = env("notice-resource-boundaries.db").await;
     env.db

@@ -512,7 +512,7 @@ pub(crate) async fn freeze(
                 target.declared
             ));
         }
-        super::executor_floor(orch, crate::fleet::desktop_executor())?
+        super::executor_floor(orch, &crate::fleet::default_operator_executor(&orch.fleet)?)?
     } else {
         let toolchains = spec
             .executor

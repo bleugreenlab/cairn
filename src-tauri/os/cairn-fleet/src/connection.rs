@@ -1455,6 +1455,9 @@ pub fn kernel_wait_diagnostic(
     }
 }
 
+pub const COLOCATED_EXECUTOR_OFF: &str =
+    "this orchestrator is configured to run without a colocated executor (`local`), so it places work only on enrolled machines";
+
 impl<H> crate::runtime::FleetRuntime<H> {
     pub fn declare_colocated_substrate(&self, state: ExecutorSubstrateState) {
         let now = unix_time_ms();
@@ -1531,6 +1534,48 @@ impl<H> crate::runtime::FleetRuntime<H> {
 
     pub fn colocated_supervision(&self) -> cairn_common::executor_protocol::ColocatedSupervision {
         self.colocated_supervision.lock().unwrap().clone()
+    }
+    pub fn run_without_colocated_executor(&self) {
+        self.without_colocated_executor
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn without_colocated_executor(&self) -> bool {
+        self.without_colocated_executor
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn set_earlier_colocated_executor(&self, unproven: Option<String>) {
+        *self.earlier_colocated_executor.lock().unwrap() = unproven;
+    }
+    pub fn earlier_colocated_executor(&self) -> Option<String> {
+        self.earlier_colocated_executor.lock().unwrap().clone()
+    }
+    pub fn colocated_executor_state(&self) -> &'static str {
+        if !self.without_colocated_executor() {
+            "supervised"
+        } else if self.earlier_colocated_executor().is_some() {
+            "stopping"
+        } else {
+            "off"
+        }
+    }
+    pub fn colocated_executor_off_refusal(&self) -> String {
+        let mut names: Vec<String> = self
+            .enrolled_remotes
+            .lock()
+            .unwrap()
+            .values()
+            .map(|record| record.name.clone())
+            .collect();
+        names.sort();
+        let machines = if names.is_empty() {
+            "No machine is enrolled; add one with `cairn executor add <user@host>`".to_string()
+        } else {
+            format!("Enrolled machines: {}", names.join(", "))
+        };
+        format!(
+            "{}: {COLOCATED_EXECUTOR_OFF}. Nothing was run. {machines}.",
+            crate::placement_dispatch::NO_COLOCATED_EXECUTOR
+        )
     }
     pub fn require_colocated_managed_custody(&self) {
         self.colocated_managed_custody
@@ -1630,6 +1675,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
     }
 
     pub fn link_restoration(&self) -> crate::placement::LinkRestoration {
+        if self.without_colocated_executor() {
+            return crate::placement::LinkRestoration::NotRestoring;
+        }
         let Some(evidence) = self.colocated_substrate() else {
             return crate::placement::LinkRestoration::NotRestoring;
         };

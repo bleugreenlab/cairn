@@ -68,6 +68,16 @@ pub use cairn_config::fleet::{
     COLOCATED_EXECUTOR_ID, INTERACTIVE_PLACEMENT_PROFILE,
 };
 
+pub(crate) fn default_operator_executor(fleet: &Fleet) -> Result<String, String> {
+    if fleet.without_colocated_executor() {
+        return Err(format!(
+            "{} Name the machine with `executor`.",
+            fleet.colocated_executor_off_refusal()
+        ));
+    }
+    Ok(desktop_executor().to_string())
+}
+
 pub const fn desktop_executor() -> &'static str {
     COLOCATED_EXECUTOR_ID
 }

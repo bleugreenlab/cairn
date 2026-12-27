@@ -165,7 +165,8 @@ impl SelectionFleetInternal for Fleet {
                     })
                     .map(|(id, _)| id.clone()),
             );
-            if !connections.values().any(|entry| entry.colocated)
+            if !self.without_colocated_executor()
+                && !connections.values().any(|entry| entry.colocated)
                 && admits(LOCAL_EXECUTOR_NAME, std::env::consts::OS)
                 && cairn_fleet::eligibility::native_verdict_platform(
                     verdict_platforms,

@@ -1976,8 +1976,14 @@ impl std::fmt::Display for UnplaceableReason {
 
 impl<H> crate::runtime::FleetRuntime<H> {
     pub fn unknown_executor_name(&self, requested: &str) -> Option<UnplaceableReason> {
-        if requested.is_empty() || executor_names_match(requested, LOCAL_EXECUTOR_NAME) {
+        if requested.is_empty() {
             return None;
+        }
+        let without_local = self.without_colocated_executor();
+        if executor_names_match(requested, LOCAL_EXECUTOR_NAME) {
+            return without_local.then(|| {
+                UnplaceableReason::NoCapableMachine(self.colocated_executor_off_refusal())
+            });
         }
         let enrolled = self.enrolled_remotes.lock().unwrap();
         if enrolled
@@ -1989,7 +1995,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         let names = enrolled
             .values()
             .filter_map(|record| cairn_uri::normalize_executor_name(&record.name))
-            .chain(std::iter::once(LOCAL_EXECUTOR_NAME.to_string()))
+            .chain((!without_local).then(|| LOCAL_EXECUTOR_NAME.to_string()))
             .collect::<std::collections::BTreeSet<_>>();
         let reporting = enrolled
             .values()
@@ -2055,7 +2061,8 @@ impl<H> crate::runtime::FleetRuntime<H> {
         }) {
             return None;
         }
-        if !connections.values().any(|entry| entry.colocated)
+        if !self.without_colocated_executor()
+            && !connections.values().any(|entry| entry.colocated)
             && admits_name(LOCAL_EXECUTOR_NAME)
             && admits_os(std::env::consts::OS)
         {

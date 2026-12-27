@@ -5021,6 +5021,10 @@ async fn executors_fleet_page(
                     &publishers,
                     captured_at,
                     warming_up,
+                    crate::executors::projection::ColocatedExecutor {
+                        state: orch.fleet.colocated_executor_state(),
+                        earlier_executor_unproven: orch.fleet.earlier_colocated_executor(),
+                    },
                 ));
             }
             let incidents = cairn_core::internal::fleet::absence::incident_lines(orch).await;
@@ -5037,6 +5041,11 @@ async fn executors_fleet_page(
             if let Err(error) = incidents {
                 rendered.push_str(&format!(
                     "\nAbsence incident history unavailable: {error}\n"
+                ));
+            }
+            if orch.fleet.without_colocated_executor() {
+                rendered.push_str(&crate::executors::render_colocated_off(
+                    orch.fleet.earlier_colocated_executor().as_deref(),
                 ));
             }
             rendered.push_str(&crate::executors::render_drain_initialization(
@@ -5410,11 +5419,35 @@ async fn executor_page(
                 && matches!(view, None | Some("storage"))
                 && json =>
             {
-                let entry = ExecutorEntry::ColocatedUnattached { name: &name };
+                let entry = if orch.fleet.without_colocated_executor() {
+                    ExecutorEntry::ColocatedOff {
+                        name: &name,
+                        earlier_executor_unproven: orch.fleet.earlier_colocated_executor(),
+                    }
+                } else {
+                    ExecutorEntry::ColocatedUnattached { name: &name }
+                };
                 match view {
                     Some(_) => storage_json(&entry, captured_at),
                     None => executor_json(entry, captured_at),
                 }
+            }
+            None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME
+                && matches!(view, None | Some("storage"))
+                && orch.fleet.without_colocated_executor() =>
+            {
+                format!(
+                    "# Executor {name}\n{}{}",
+                    crate::executors::render_colocated_off(
+                        orch.fleet.earlier_colocated_executor().as_deref(),
+                    ),
+                    crate::executors::render_colocated_supervision(
+                        orch.fleet.colocated_substrate().as_ref(),
+                        &orch.fleet.colocated_supervision(),
+                        false,
+                        captured_at,
+                    )
+                )
             }
             None if name == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME
                 && view == Some("storage") =>

@@ -86,7 +86,7 @@ pub async fn plan(
         Some(reference) => {
             crate::fleet::management::resolve_executor_reference(orch, reference).ok()?
         }
-        None => crate::fleet::desktop_executor().to_string(),
+        None => crate::fleet::default_operator_executor(&orch.fleet).ok()?,
     };
     let cwd = match normalize_cwd(target.cwd.as_deref()) {
         Ok(cwd) => cwd,

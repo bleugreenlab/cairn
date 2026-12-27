@@ -190,7 +190,7 @@ pub(crate) async fn freeze(
     let project_key = project_key(orch, &project_id).await?;
     let executor_id = match target.executor.as_deref() {
         Some(reference) => crate::fleet::management::resolve_executor_reference(orch, reference)?,
-        None => crate::fleet::desktop_executor().to_string(),
+        None => crate::fleet::default_operator_executor(&orch.fleet)?,
     };
     let live = live_executor(orch, &executor_id)?;
     if matches!(

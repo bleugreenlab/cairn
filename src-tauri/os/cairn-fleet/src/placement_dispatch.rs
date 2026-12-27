@@ -3475,6 +3475,20 @@ use cairn_common::executor_protocol::ExecutorSubstrateState;
 pub const NO_COLOCATED_EXECUTOR: &str =
     "no colocated executor is configured, enrolled, or being supervised";
 
+fn needs_colocated_executor(request: &CellRequest) -> bool {
+    request.pinned_executor_id.as_deref() == Some(cairn_config::fleet::COLOCATED_EXECUTOR_ID)
+        || request
+            .executor
+            .as_ref()
+            .and_then(|selector| selector.name.as_deref())
+            .is_some_and(|name| {
+                cairn_common::executor_protocol::executor_names_match(
+                    name,
+                    cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME,
+                )
+            })
+}
+
 impl<H> FleetRuntime<H> {
     pub fn refusal_at_join(
         &self,
@@ -3484,6 +3498,13 @@ impl<H> FleetRuntime<H> {
         policy: impl Fn() -> cairn_common::executor_protocol::PlacementPolicyEvidence,
         pipe_floor_refuses: impl FnOnce() -> bool,
     ) -> Option<(CellOutcome, Option<PlacementDecision>)> {
+        let without_colocated = self.without_colocated_executor();
+        if without_colocated && needs_colocated_executor(request) {
+            return Some((
+                executor_unavailable(self.colocated_executor_off_refusal()),
+                None,
+            ));
+        }
         // WHY: Enrollment takes the connection lock itself; read it before the survey acquires that lock.
         let unattached = self.unattached_enrolled_remotes();
         let (surveyed, outside) = {
@@ -3626,6 +3647,12 @@ impl<H> FleetRuntime<H> {
                     diagnostic: refused.diagnostic,
                 },
                 Some(refused.decision),
+            ));
+        }
+        if without_colocated {
+            return Some((
+                executor_unavailable(self.colocated_executor_off_refusal()),
+                None,
             ));
         }
         let colocated = self.colocated_substrate();

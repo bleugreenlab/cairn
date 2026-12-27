@@ -634,7 +634,7 @@ pub(crate) async fn freeze(
     };
     let floor = match target.executor.as_deref() {
         Some(reference) => crate::fleet::management::resolve_executor_reference(orch, reference),
-        None => Ok(crate::fleet::desktop_executor().to_string()),
+        None => crate::fleet::default_operator_executor(&orch.fleet),
     }
     .and_then(|executor_id| executor_floor(orch, &executor_id));
     let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;

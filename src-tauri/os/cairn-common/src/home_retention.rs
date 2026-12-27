@@ -943,6 +943,15 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "execution",
         Singleton("the runner's owner lock"),
     ),
+    file(
+        crate::colocated_executor::OFF_FILENAME,
+        "cairn-orch bootstrap and install",
+        "execution",
+        Authored(
+            "this host's choice to run no colocated executor: a fact about one machine, never \
+             copied into an export, backup, preview seed or migration to another host",
+        ),
+    ),
     dir(
         "executor-listener",
         "cairn-transport executor listener",

@@ -1543,6 +1543,105 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
     assert_eq!(placed.selected.executor_id, COLOCATED_EXECUTOR_ID);
 }
 
+#[tokio::test]
+async fn without_a_colocated_executor_home_bound_work_runs_on_an_enrolled_machine() {
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let pool = orch.fleet.clone();
+    pool.run_without_colocated_executor();
+    let now = unix_time_ms();
+    let (id, mut remote) = fleet_entry_at("dev-exec", "linux", 0, &[], now);
+    measured_at(&mut remote, 0.01, 8_000_000_000, 8_000_000_000, now);
+    pool.lock_connections().insert(id, remote);
+    announce_every_room(&pool);
+    let mut request = spillable_request();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
+    };
+    request.mutation_policy = MutationPolicy::AllowDelta;
+    request.placement_mobility = PlacementMobility::PinnedOrColocated;
+    request.wait_horizon_unix_ms = now + 60_000;
+    pool.prepare_execution(orch.residency_ports().as_ref(), &mut request)
+        .await
+        .expect("a scratch request prepares");
+    let placed = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_through_dispatcher(&pool, &request, None),
+    )
+    .await
+    .expect("placement does not wait for a colocated executor")
+    .unwrap_or_else(|refusal| panic!("refused: {refusal:?}"));
+    assert_eq!(placed.selected.executor_id, "dev-exec");
+}
+
+#[tokio::test]
+async fn without_a_colocated_executor_work_that_needs_it_is_refused_at_once() {
+    let pool = cairn_core::internal::fleet::open_test_fleet();
+    pool.run_without_colocated_executor();
+    let refused = |request: CellRequest| {
+        let pool = pool.clone();
+        async move {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                place_through_dispatcher(&pool, &request, None),
+            )
+            .await
+            .expect("the refusal does not wait");
+            match outcome {
+                Err(CellOutcome::Unavailable { diagnostic, .. }) => diagnostic,
+                Err(other) => panic!("unexpected outcome: {other:?}"),
+                Ok(placed) => panic!("placed on {}", placed.selected.executor_id),
+            }
+        }
+    };
+    let mut unpinned = spillable_request();
+    unpinned.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    let said = refused(unpinned.clone()).await;
+    assert!(said.contains("No machine is enrolled"), "{said}");
+    assert!(
+        said.contains(cairn_fleet::placement_dispatch::NO_COLOCATED_EXECUTOR),
+        "{said}"
+    );
+
+    pool.declare_enrolled_remote("dev-id", "dev-exec", "linux", "x86_64");
+    let mut pinned = unpinned.clone();
+    pinned.attempt_id = "pinned".into();
+    pinned.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+    let mut named = unpinned;
+    named.attempt_id = "named".into();
+    named.executor = Some(ExecutorSelector {
+        name: Some("local".into()),
+        ..Default::default()
+    });
+    for request in [pinned, named.clone()] {
+        let said = refused(request).await;
+        assert!(said.contains("Enrolled machines: dev-exec"), "{said}");
+    }
+    assert!(pool
+        .unplaceable_reason(named.executor.as_ref(), &[], &[])
+        .is_some());
+    let host = std::env::consts::OS.to_string();
+    let toolchain = ExecutorSelector {
+        required_toolchains: vec!["rust".into()],
+        ..Default::default()
+    };
+    let elsewhere = cairn_core::internal::fleet::open_test_fleet();
+    elsewhere.run_without_colocated_executor();
+    assert!(elsewhere
+        .unplaceable_reason(Some(&toolchain), &[host], &[])
+        .is_some());
+    assert!(!elsewhere
+        .unknown_executor_name_diagnostic("absent")
+        .unwrap()
+        .contains("local"));
+    assert!(!tokio::time::timeout(
+        Duration::from_secs(1),
+        elsewhere.wait_for_first_colocated_attach(Duration::from_secs(60)),
+    )
+    .await
+    .expect("an unnamed service launch does not wait"));
+}
+
 fn announce_every_room(pool: &Fleet) {
     let machines: Vec<(String, u64)> = pool
         .lock_connections()
