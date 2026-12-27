@@ -38,6 +38,7 @@ pub(crate) const POST_CONTRACT: ResourceContract = ResourceContract {
         presentation: Some(CrossActionPresentation {
             target: "cairn:~/wakes",
             keys: &["subscribe"],
+            warning: None,
             example: r#"write({changes:[{target:"cairn:~/wakes",mode:"append",payload:{subscribe:{kind:"post",ref:"{uri}"}}}]})"#,
         }),
     }],

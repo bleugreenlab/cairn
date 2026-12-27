@@ -260,6 +260,7 @@ pub(super) fn artifact_affordance_spec_with_schema(
         example: format!(
             "write({{changes:[{{target:\"{example_uri}\",mode:\"create\",payload:{payload}}}]}})"
         ),
+        warning: None,
         guidance: addressed_name.zip(borrowed_from).map(|(name, output)| {
             format!(
                 "; `{name}` is not an artifact this node declares: this creates a new artifact under that name, validated against the schema of the node's declared output artifact `{output}`. It does not end the turn or satisfy the output contract; that is `cairn:~/{output}`"

@@ -110,6 +110,7 @@ mod tests {
                     required: Vec::new(),
                     optional: Vec::new(),
                     example: String::new(),
+                    warning: None,
                     guidance: None,
                 })
                 .collect(),

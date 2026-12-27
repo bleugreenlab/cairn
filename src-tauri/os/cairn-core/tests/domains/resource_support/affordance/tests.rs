@@ -445,6 +445,79 @@ fn issue_links_and_issue_task_templates_keep_their_coordinates() {
 }
 
 #[test]
+fn an_issue_shows_how_to_start_work_on_it() {
+    let (short, full) = short_and_full(ResourceKind::Issue, &agent(None), None);
+    for block in [&short, &full] {
+        assert!(
+            block.contains("[executions](cairn://p/{project}/{number}/executions)"),
+            "{block}"
+        );
+        assert!(!block.to_lowercase().contains("recipe"), "{block}");
+    }
+    assert!(
+        short.contains("- start execution \u{b7} append cairn://p/{project}/{number}/executions \u{b7} optional deliver(any JSON value), addons(any JSON value), review(any JSON value); replaces the issue's current or queued execution\n"),
+        "{short}"
+    );
+    let action = full
+        .lines()
+        .find(|line| {
+            line.starts_with("- [start execution](cairn://p/{project}/{number}/executions): ")
+        })
+        .unwrap_or_else(|| panic!("{full}"));
+    for expected in [
+        "; replaces the issue's current or queued execution. e.g. ",
+        "payload:{}",
+        "payload:{deliver:\"report\"}",
+        "payload:{addons:[],review:false}",
+        "lifecycle:\"parallel\" to run beside work underway: cairn://help?kind=issue-executions",
+    ] {
+        assert!(action.contains(expected), "{action}");
+    }
+
+    let (block, spec) = rendered("cairn://p/cairn/42");
+    assert_eq!(
+        full_ref_for(&spec, &block, "cairn://p/cairn/42"),
+        "cairn://help?kind=issue"
+    );
+    let collection = Some("cairn://p/cairn/42/executions");
+    let link = spec.links.iter().find(|link| link.label == "executions");
+    assert_eq!(link.unwrap().uri.as_deref(), collection);
+    let start = spec
+        .actions
+        .iter()
+        .find(|action| action.label == "start execution");
+    assert_eq!(start.unwrap().uri.as_deref(), collection);
+}
+
+#[test]
+fn the_short_form_carries_an_actions_warning_but_not_its_guidance() {
+    let mut spec = affordance_spec_for_kind(ResourceKind::Issue, None).unwrap();
+    let action = &mut spec.actions[0];
+    action.warning = Some("; stops live work".to_string());
+    action.guidance = Some("; a detail for the full contract".to_string());
+    let short = render_affordance_short(&spec, &agent(None), "cairn://help?kind=issue");
+    assert!(short.contains("; stops live work\n"), "{short}");
+    assert!(!short.contains("a detail for the full contract"), "{short}");
+    let full = render_affordance(&spec);
+    assert!(
+        full.contains("; stops live work; a detail for the full contract. e.g. "),
+        "{full}"
+    );
+}
+
+#[test]
+fn a_posts_watch_action_is_addressed_to_the_callers_own_wakes() {
+    let (_, spec) = rendered("cairn://posts/7");
+    let watch = spec
+        .actions
+        .iter()
+        .find(|action| action.uri_template == "cairn:~/wakes")
+        .unwrap();
+    assert_eq!(watch.uri, None);
+    assert!(watch.example.contains("cairn://posts/7"));
+}
+
+#[test]
 fn thread_contract_links_skip_refusals_but_keep_issue_targets() {
     use cairn_common::contract::{contract_for, RelatedSpec};
     let contract = cairn_common::contract::ResourceContract {

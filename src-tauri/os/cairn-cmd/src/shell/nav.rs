@@ -235,7 +235,7 @@ impl Shell {
                         .collect::<Vec<_>>()
                         .join("; ");
                         out.push_str(&format!(
-                            "  :{:<24} {}{}{}\n",
+                            "  :{:<24} {}{}{}{}\n",
                             actions::verb_slug(&action.label),
                             action.mode,
                             if keys.is_empty() {
@@ -243,6 +243,7 @@ impl Shell {
                             } else {
                                 format!(" · {keys}")
                             },
+                            action.warning.as_deref().unwrap_or_default(),
                             actions::shorthand(spec, action, BUILTINS)
                                 .map(|short| format!(" · or :{short}"))
                                 .unwrap_or_default()
@@ -312,6 +313,7 @@ mod tests {
             required,
             optional: Vec::new(),
             example: String::new(),
+            warning: None,
             guidance: None,
         }
     }
@@ -494,6 +496,45 @@ mod tests {
                 payload: serde_json::json!({"content": "it's green now"}),
                 confirm: None,
             }
+        );
+    }
+
+    #[test]
+    fn start_execution_files_on_the_issue_and_help_says_what_it_replaces() {
+        let contract =
+            cairn_common::contract::contract_for(cairn_uri::ResourceKind::Issue).unwrap();
+        let cross = &contract.cross_actions[0];
+        let warning = cross.presentation.unwrap().warning.unwrap();
+        let mut start = action(
+            cross.label,
+            cross.mode.as_str(),
+            "cairn://p/cairn/4279/executions",
+            Vec::new(),
+        );
+        start.warning = Some(warning.to_string());
+        let mut spec = issue_spec();
+        spec.actions.push(start);
+
+        let mut shell = Shell::new();
+        navigate(&mut shell, "p/cairn");
+        navigate(&mut shell, "4279");
+        shell.record(String::new(), Some(spec));
+        assert_eq!(
+            shell.dispatch(":start-execution"),
+            Intent::Mutate {
+                target: "cairn://p/cairn/4279/executions".to_string(),
+                mode: "append".to_string(),
+                payload: serde_json::json!({}),
+                confirm: None,
+            }
+        );
+        let Intent::Print(help) = shell.dispatch("?") else {
+            panic!("expected help")
+        };
+        assert!(
+            help.lines()
+                .any(|line| line.contains(":start-execution") && line.contains(warning)),
+            "{help}"
         );
     }
 

@@ -1771,6 +1771,7 @@ pub(crate) fn table_affordance(
         example: format!(
             "read({{paths:[\"{collection_example}?where={first_filter}=...&format=json\"]}})"
         ),
+        warning: None,
         guidance: Some(match (pk, store.writable) {
             (Some(_), true) => "; each row's URI is the collection plus its primary key".to_string(),
             (Some(_), false) => "; each row's URI is the collection plus its primary key; this store is read-only, so every write mode is refused".to_string(),
@@ -1821,6 +1822,7 @@ pub(crate) fn table_affordance(
                 "write({{changes:[{{target:\"{collection_example}\",mode:\"append\",payload:{}}}]}})",
                 example_payload(example_columns.into_iter())
             ),
+            warning: None,
             guidance: Some(upsert_guidance),
         });
         if let Some(pk) = pk {
@@ -1849,6 +1851,7 @@ pub(crate) fn table_affordance(
                     "write({{changes:[{{target:\"{target}\",mode:\"patch\",payload:{}}}]}})",
                     example_payload(patchable.iter().copied().take(1))
                 ),
+                warning: None,
                 guidance: Some(
                     "; the primary key is the row's address and is not patchable".to_string(),
                 ),
@@ -1897,6 +1900,7 @@ pub(crate) fn table_affordance(
                     example: format!(
                         "write({{changes:[{{target:\"{target}\",mode:\"patch\",payload:{{old_string:\"old\",new_string:\"new\",field:{example_field}}}}}]}})"
                     ),
+                    warning: None,
                     guidance: Some(
                         "; other columns may ride beside it as whole values, but not the edited one"
                             .to_string(),
@@ -1912,6 +1916,7 @@ pub(crate) fn table_affordance(
                 required: Vec::new(),
                 optional: Vec::new(),
                 example: format!("write({{changes:[{{target:\"{target}\",mode:\"delete\"}}]}})"),
+                warning: None,
                 guidance: None,
             });
         }
@@ -1940,6 +1945,7 @@ pub(crate) fn table_affordance(
                 "write({{changes:[{{target:\"{scoped}\",mode:\"patch\",payload:{}}}]}})",
                 example_payload(filterable.iter().copied().take(1))
             ),
+            warning: None,
             guidance: Some(where_guidance.clone()),
         });
         actions.push(ActionSpec {
@@ -1951,6 +1957,7 @@ pub(crate) fn table_affordance(
             required: Vec::new(),
             optional: Vec::new(),
             example: format!("write({{changes:[{{target:\"{scoped}\",mode:\"delete\"}}]}})"),
+            warning: None,
             guidance: Some(where_guidance),
         });
     }

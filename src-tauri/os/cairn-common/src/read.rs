@@ -462,6 +462,8 @@ pub struct ActionSpec {
     pub optional: Vec<KeyInfo>,
     pub example: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<String>,
     #[serde(default, skip_serializing_if = "ActionAuthority::is_anyone")]
     pub authority: ActionAuthority,

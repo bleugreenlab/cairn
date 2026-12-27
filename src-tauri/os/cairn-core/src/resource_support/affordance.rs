@@ -73,14 +73,17 @@ pub fn affordance_spec_for_kind(
                     let uri = current
                         .map(CairnResource::to_uri)
                         .unwrap_or_else(|| contract.uri_template.to_string());
-                    action.uri_template = presentation.target.to_string();
-                    action.uri = None;
+                    if action.uri_template != presentation.target {
+                        action.uri_template = presentation.target.to_string();
+                        action.uri = None;
+                    }
                     action
                         .required
                         .retain(|key| presentation.keys.contains(&key.key.as_str()));
                     action
                         .optional
                         .retain(|key| presentation.keys.contains(&key.key.as_str()));
+                    action.warning = presentation.warning.map(str::to_string);
                     action.example = presentation.example.replace("{uri}", &uri);
                 }
                 actions.push(action);
@@ -99,6 +102,7 @@ pub fn affordance_spec_for_kind(
             uri: address.uri,
             required: run.required.iter().map(key_info).collect(),
             optional: run.optional.iter().map(key_info).collect(),
+            warning: None,
             guidance: None,
         });
     }
@@ -257,8 +261,11 @@ fn short_action_line(action: &ActionSpec) -> String {
         format!(" \u{b7} {}", keys.join("; "))
     };
     format!(
-        "- {}{tag} \u{b7} {} {}{keys}\n",
-        action.label, action.mode, action.uri_template
+        "- {}{tag} \u{b7} {} {}{keys}{}\n",
+        action.label,
+        action.mode,
+        action.uri_template,
+        action.warning.as_deref().unwrap_or_default()
     )
 }
 
@@ -370,6 +377,7 @@ pub fn action_spec(
         uri: address.uri,
         required: mutation.required.iter().map(key_info).collect(),
         optional: mutation.optional.iter().map(key_info).collect(),
+        warning: None,
         guidance: None,
     })
 }
@@ -423,8 +431,9 @@ pub fn action_summary_from_spec(spec: &ActionSpec) -> String {
         parts.join("; ")
     };
     format!(
-        "{}{}. e.g. {}",
+        "{}{}{}. e.g. {}",
         head,
+        spec.warning.as_deref().unwrap_or_default(),
         spec.guidance.as_deref().unwrap_or_default(),
         spec.example
     )

@@ -355,6 +355,7 @@ pub struct CrossActionSpec {
 pub struct CrossActionPresentation {
     pub target: &'static str,
     pub keys: &'static [&'static str],
+    pub warning: Option<&'static str>,
     pub example: &'static str,
 }
 

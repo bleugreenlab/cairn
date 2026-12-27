@@ -10,7 +10,17 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
         description: "Issue overview with comments, PR data, execution history, and literal branch/base heads with bounded ahead/behind counts (≥ means capped; unresolved ancestry is unknown). Reading never prepares a branch or acquires a checkout",
         read_projections: NO_PROJECTIONS,
         related: ISSUE_RELATED,
-        cross_actions: NO_CROSS_ACTIONS,
+        cross_actions: &[CrossActionSpec {
+            kind: ResourceKind::IssueExecutions,
+            mode: ChangeMode::Append,
+            label: "start execution",
+            presentation: Some(CrossActionPresentation {
+                target: "cairn://p/{project}/{number}/executions",
+                keys: &["deliver", "addons", "review"],
+                warning: Some("; replaces the issue's current or queued execution"),
+                example: "planned, reviewed PR: write({changes:[{target:\"cairn://p/PROJECT/NUMBER/executions\",mode:\"append\",payload:{}}]}) | report instead of a PR: write({changes:[{target:\"cairn://p/PROJECT/NUMBER/executions\",mode:\"append\",payload:{deliver:\"report\"}}]}) | mechanical work whose method is already given: write({changes:[{target:\"cairn://p/PROJECT/NUMBER/executions\",mode:\"append\",payload:{addons:[],review:false}}]}) | every key, including lifecycle:\"parallel\" to run beside work underway: cairn://help?kind=issue-executions",
+            }),
+        }],
         mutations: &[
             MutationSpec {
                 mode: ChangeMode::Patch,
@@ -24,7 +34,7 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                     KeySpec::new(
                         "status",
                         KeyType::Str,
-                        "record a resolution (merged | closed | done — done means the work succeeded without landing code, as a report-ending recipe does; on an issue whose report still waits on its gate, done confirms that report as you, and is refused naming who may confirm when you may not): work still live on the issue is stopped, work that never started is cancelled (reopening picks both back up), and the reply names that work and the branches retired; to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
+                        "record a resolution (merged | closed | done — done means the work succeeded without landing code, as a report-ending execution does; on an issue whose report still waits on its gate, done confirms that report as you, and is refused naming who may confirm when you may not): work still live on the issue is stopped, work that never started is cancelled (reopening picks both back up), and the reply names that work and the branches retired; to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
                     ),
                     KeySpec::with_aliases(
                         "duplicate_of",

@@ -346,6 +346,7 @@ mod tests {
             required,
             optional,
             example: String::new(),
+            warning: None,
             guidance: None,
         }
     }

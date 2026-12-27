@@ -585,6 +585,30 @@ mod tests {
     }
 
     #[test]
+    fn every_presented_cross_action_uses_keys_its_target_accepts() {
+        for contract in RESOURCE_CONTRACTS {
+            for cross in contract.cross_actions {
+                let Some(presentation) = cross.presentation else {
+                    continue;
+                };
+                let spec = mutation_spec(cross.kind, cross.mode).expect("a declared mutation");
+                for key in presentation.keys {
+                    assert!(spec.accepts_key(key), "{}: `{key}`", cross.label);
+                }
+                for example in presentation.example.split(" | ") {
+                    for key in first_payload_keys(example) {
+                        assert!(
+                            presentation.keys.contains(&key.as_str()),
+                            "{}: example uses unlisted `{key}`",
+                            cross.label
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn key_spec_satisfied_by_alias() {
         assert!(SUBAGENT_TYPE.satisfied_by(["subagent_type"].into_iter()));
         assert!(SUBAGENT_TYPE.satisfied_by(["subagentType"].into_iter()));

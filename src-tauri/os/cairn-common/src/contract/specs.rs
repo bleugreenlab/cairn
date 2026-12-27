@@ -999,6 +999,11 @@ pub(crate) const ISSUE_RELATED: &[RelatedSpec] = &[
         kind: ResourceKind::Changed,
         actions: false,
     },
+    RelatedSpec {
+        label: "executions",
+        kind: ResourceKind::IssueExecutions,
+        actions: false,
+    },
 ];
 pub(crate) const ISSUE_COMMENTS_RELATED: &[RelatedSpec] = &[
     RelatedSpec {
