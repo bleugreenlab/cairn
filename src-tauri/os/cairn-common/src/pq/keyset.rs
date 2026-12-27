@@ -9,13 +9,17 @@ pub enum Purpose {
     Release,
     ExecutorManifest,
     LibraryIndex,
+    CairnosOci,
+    CairnosIso,
 }
 
 impl Purpose {
-    pub const ALL: [Purpose; 3] = [
+    pub const ALL: [Purpose; 5] = [
         Purpose::Release,
         Purpose::ExecutorManifest,
         Purpose::LibraryIndex,
+        Purpose::CairnosOci,
+        Purpose::CairnosIso,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -23,6 +27,8 @@ impl Purpose {
             Purpose::Release => "release",
             Purpose::ExecutorManifest => "executor-manifest",
             Purpose::LibraryIndex => "library-index",
+            Purpose::CairnosOci => "cairnos-oci",
+            Purpose::CairnosIso => "cairnos-iso",
         }
     }
 
@@ -36,6 +42,8 @@ impl Purpose {
             Purpose::Release => b"cairn.release.v1\0",
             Purpose::ExecutorManifest => b"cairn.executor-manifest.v1\0",
             Purpose::LibraryIndex => b"cairn.library-index.v1\0",
+            Purpose::CairnosOci => b"cairn.cairnos-oci.v1\0",
+            Purpose::CairnosIso => b"cairn.cairnos-iso.v1\0",
         }
     }
 
@@ -43,9 +51,10 @@ impl Purpose {
     pub const fn required(self) -> &'static [SigAlg] {
         match self {
             Purpose::Release => &[SigAlg::MlDsa65],
-            Purpose::ExecutorManifest | Purpose::LibraryIndex => {
-                &[SigAlg::Ed25519, SigAlg::MlDsa65]
-            }
+            Purpose::ExecutorManifest
+            | Purpose::LibraryIndex
+            | Purpose::CairnosOci
+            | Purpose::CairnosIso => &[SigAlg::Ed25519, SigAlg::MlDsa65],
         }
     }
 }
@@ -361,6 +370,73 @@ pub(crate) mod tests {
                 Subject::for_artifact(target, version, b"").message(Purpose::Release),
                 Err(Refusal::MalformedSubject { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn cairnos_subjects_bind_distinct_domains() {
+        let subject = subject();
+        for (purpose, domain) in [
+            (Purpose::CairnosOci, b"cairn.cairnos-oci.v1\0".as_slice()),
+            (Purpose::CairnosIso, b"cairn.cairnos-iso.v1\0".as_slice()),
+        ] {
+            let message = subject.message(purpose).unwrap();
+            assert!(message.starts_with(domain));
+            for other in Purpose::ALL.into_iter().filter(|other| *other != purpose) {
+                assert_ne!(message, subject.message(other).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn cairnos_subjects_require_both_algorithms() {
+        for purpose in [Purpose::CairnosOci, Purpose::CairnosIso] {
+            let subject = subject();
+            let (ed, ed_key) = test_key("ed", SigAlg::Ed25519, purpose);
+            let (pq, pq_key) = test_key("pq", SigAlg::MlDsa65, purpose);
+            let keys = [ed_key, pq_key];
+            let entries = [
+                sign(&ed, "ed", purpose, &subject).unwrap(),
+                sign(&pq, "pq", purpose, &subject).unwrap(),
+            ];
+            verify(&keys, purpose, &subject, &entries).unwrap();
+            for (half, missing) in [
+                (&entries[..1], SigAlg::MlDsa65),
+                (&entries[1..], SigAlg::Ed25519),
+            ] {
+                assert!(matches!(
+                    verify(&keys, purpose, &subject, half),
+                    Err(Refusal::Missing { alg, .. }) if alg == missing
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cairnos_keys_cannot_cross_purposes() {
+        let subject = subject();
+        for origin in Purpose::ALL {
+            let (signing, key) = test_key("pq", SigAlg::MlDsa65, origin);
+            let entry = sign(&signing, key.kid, origin, &subject).unwrap();
+            for wanted in Purpose::ALL.into_iter().filter(|wanted| {
+                *wanted != origin
+                    && (matches!(origin, Purpose::CairnosOci | Purpose::CairnosIso)
+                        || matches!(wanted, Purpose::CairnosOci | Purpose::CairnosIso))
+            }) {
+                assert!(matches!(
+                    verify(&[key], wanted, &subject, std::slice::from_ref(&entry)),
+                    Err(Refusal::WrongPurpose { trusted, wanted: refused, .. })
+                        if trusted == origin && refused == wanted
+                ));
+                let relabeled = TrustedKey {
+                    purpose: wanted,
+                    ..key
+                };
+                assert!(matches!(
+                    verify(&[relabeled], wanted, &subject, std::slice::from_ref(&entry)),
+                    Err(Refusal::BadSignature { .. })
+                ));
+            }
         }
     }
 
