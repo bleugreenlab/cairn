@@ -23,8 +23,8 @@ and the [external MCP gateway](src/mcp_gateway.rs). The [channels module](src/ch
 exposes provider supervision and runtime status. The [host](src/channels/host.rs)
 starts providers, the [router](src/channels/router.rs) routes incoming messages,
 and the [iMessage adapter](src/channels/imessage.rs) implements `ChannelProvider`
-from `cairn-channels`. Private design references: `docs/mcp-server.md` and
-`docs/channels.md`.
+from `cairn-channels`. Private design references: `docs/mcp-server.md`,
+`docs/run-verb.md`, `docs/write-verb.md` and `docs/channels.md`.
 
 ## Workspace dependencies
 

@@ -6,7 +6,7 @@ description = "The cairn-models facet: HTTP protocols, provider vocabulary, acco
 license = "BUSL-1.1"
 
 # The facet's front door. Crates outside the facet import from here; the
-# member crates exist for dependency weight (see docs/backends.md).
+# member crates exist for dependency weight (see docs/models.md).
 [dependencies]
 cairn-llm-wire = { path = "../cairn-llm-wire" }
 cairn-image-wire = { path = "../cairn-image-wire" }

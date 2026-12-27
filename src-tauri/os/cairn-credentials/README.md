@@ -23,7 +23,7 @@ to the model and wire crates, and the underlying secret-store abstraction
 belongs to `cairn-secret-store`.
 [`tests/facet_boundary.rs`](tests/facet_boundary.rs) checks the dependency graph.
 
-The account design lives in `docs/backends.md` in Cairn's private repository.
+The account design lives in `docs/models.md` in Cairn's private repository.
 
 ## Testing
 

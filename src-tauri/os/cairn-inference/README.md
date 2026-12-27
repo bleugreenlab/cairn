@@ -10,7 +10,7 @@
 
 ## Where to start
 
-Read [the exports](src/lib.rs), [inventory validation](src/inventory.rs), and [profile records](src/profile.rs) before changing records. For lifecycle changes, start with [control](src/control.rs) and [rendering](src/render.rs). The “cairn-inference facet” section of `docs/backends.md` in the private repository owns the design.
+Read [the exports](src/lib.rs), [inventory validation](src/inventory.rs), and [profile records](src/profile.rs) before changing records. For lifecycle changes, start with [control](src/control.rs) and [rendering](src/render.rs). `docs/inference.md` in the private repository owns the design.
 
 ## Testing
 

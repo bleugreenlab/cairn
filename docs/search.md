@@ -325,7 +325,8 @@ Not indexed, outside the database:
 ## The search verb
 
 Read is to look at, search is to look out: `search` finds addresses and `read`
-opens them. A call carries `items`, which run together and answer in order. One
+opens them. A call carries `items`, which run together, eight at a time, and
+answer in input order under the read budget. One
 item looks for one thing in one place and keeps one record, so a failed item
 leaves its neighbours whole.
 

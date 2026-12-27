@@ -27,7 +27,7 @@ for live discovery or usage collection and in `cairn-credentials` for
 stored accounts and selection rather than adding those concerns here.
 [`tests/facet_boundary.rs`](tests/facet_boundary.rs) checks the leaf dependency rule, which permits shared TLS infrastructure.
 
-The design lives in `docs/backends.md` in Cairn's private repository.
+The design lives in `docs/models.md` in Cairn's private repository.
 
 ## Testing
 

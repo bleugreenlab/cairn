@@ -23,7 +23,7 @@ routing. The wire crate owns protocol framing, not voice selection policy
 or playback. [`tests/facet_boundary.rs`](tests/facet_boundary.rs) checks the
 dependency graph.
 
-The speech design lives in `docs/backends.md` in Cairn's private repository.
+The speech design lives in `docs/models.md` in Cairn's private repository.
 
 ## Testing
 

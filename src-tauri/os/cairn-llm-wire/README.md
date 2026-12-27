@@ -24,7 +24,7 @@ above this crate.
 Start with [replay types](src/replay.rs) and
 [the Chat Completions client](src/openai_compat/http.rs).
 [`tests/facet_boundary.rs`](tests/facet_boundary.rs) checks the dependency
-boundary. The design lives in `docs/backends.md` in Cairn's private repository.
+boundary. The design lives in `docs/models.md` in Cairn's private repository.
 
 ## Testing
 

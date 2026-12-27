@@ -39,7 +39,7 @@ orchestration belong to the host, not to this library.
 
 The integration test in [`tests/facet_boundary.rs`](tests/facet_boundary.rs)
 checks the model crates' dependency graph. The design lives in
-`docs/backends.md` in Cairn's private repository.
+`docs/models.md` in Cairn's private repository.
 
 ## Testing
 

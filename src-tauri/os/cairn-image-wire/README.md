@@ -23,7 +23,7 @@ types and model-facing image calls. Catalog capabilities and account routing
 belong outside the wire crate. [`tests/facet_boundary.rs`](tests/facet_boundary.rs)
 checks the dependency graph.
 
-The image design lives in `docs/backends.md` in Cairn's private repository.
+The image design lives in `docs/models.md` in Cairn's private repository.
 
 ## Testing
 

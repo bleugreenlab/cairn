@@ -19,7 +19,7 @@ shared async client. `load_report` describes the completed root load.
 they own their individual protocol requests and responses.
 [`facet_boundary.rs`](../cairn-models/tests/facet_boundary.rs) checks the
 models dependency graph, including the requirement that this crate remain a
-leaf. See `docs/backends.md` in the private repository for shared TLS trust.
+leaf. See `docs/models.md` in the private repository for shared TLS trust.
 
 ## Testing
 
