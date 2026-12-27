@@ -1475,8 +1475,10 @@ pub(crate) fn store_attention_push_event(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: Some(serde_json::json!({ "delivery_items": delivery_items,
-            "attention_push_ids": pushes.iter().map(|push| &push.id).collect::<Vec<_>>() })),
+        raw: Some(
+            serde_json::json!({ "attention_delivery_origin": "opening", "delivery_items": delivery_items,
+            "attention_push_ids": pushes.iter().map(|push| &push.id).collect::<Vec<_>>() }),
+        ),
     };
     store_transcript_event_with_turn(
         orch,

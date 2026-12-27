@@ -70,10 +70,11 @@ pub async fn insert_attention_push_events(
         thinking_ms: None,
         queued_message_id: None,
         raw: Some(if by_reference.is_empty() {
-            serde_json::json!({ "attention_push_ids": push_ids,
+            serde_json::json!({ "attention_delivery_origin": "tool_boundary", "attention_push_ids": push_ids,
                 "delivery_items": push_delivery_items(pushes, resolved_items) })
         } else {
             serde_json::json!({
+                "attention_delivery_origin": "tool_boundary",
                 "attention_push_ids": push_ids,
                 "delivery_items": push_delivery_items(pushes, resolved_items),
                 "delivered_by_reference": by_reference,

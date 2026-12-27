@@ -2,9 +2,146 @@ use crate::agent_process::stdin::MessageContent;
 use crate::agent_process::stream::TranscriptEvent;
 use crate::orchestrator::Orchestrator;
 use crate::transcripts::{CONTINUATION_EVENT_TYPE, LAUNCH_EVENT_TYPE, RELAYED_EVENT_TYPE};
-use cairn_core_base::storage::events::history::{EventFilter, HistoryReader};
+use cairn_core_base::storage::events::history::{EventFilter, HistoryReader, HistoryRow};
 use cairn_core_base::storage::run_db_blocking;
 use cairn_models::interface::session::{InputAuthor, OperatorQuote};
+
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+const ATTENTION_TYPES: [&str; 2] = ["attention:briefing", "attention:delivery"];
+const SUCCESS: &str = "result:success";
+
+#[derive(Deserialize)]
+struct DeliveryItem {
+    content: String,
+    event_type: Option<String>,
+    operator_message_id: Option<String>,
+    operator_content_range: Option<Range<usize>>,
+}
+
+impl DeliveryItem {
+    fn relayed(content: String) -> Self {
+        Self {
+            content,
+            event_type: None,
+            operator_message_id: None,
+            operator_content_range: None,
+        }
+    }
+
+    fn operator_range(&self) -> Option<Range<usize>> {
+        let range = self.operator_content_range.clone()?;
+        (self.event_type.as_deref() == Some("user")
+            && self
+                .operator_message_id
+                .as_ref()
+                .is_some_and(|id| !id.is_empty())
+            && self
+                .content
+                .get(range.clone())
+                .is_some_and(|words| !words.trim().is_empty()))
+        .then_some(range)
+    }
+}
+
+type TurnKey = (String, String);
+
+fn opening_deliveries(
+    rows: &[HistoryRow],
+    start: usize,
+) -> HashMap<TurnKey, (String, Vec<DeliveryItem>)> {
+    let mut replied = HashSet::new();
+    let mut deliveries = HashMap::<TurnKey, (String, Vec<DeliveryItem>)>::new();
+    // WHY: A receipt is stored before sending the prompt. A later response is the
+    // durable evidence that this turn reached the provider.
+    for (index, row) in rows.iter().enumerate().rev() {
+        let event = &row.event;
+        if index < start {
+            let seed = &rows[start].event;
+            if event.run_id != seed.run_id {
+                break;
+            }
+            if event.turn_id != seed.turn_id || event.event_type != RELAYED_EVENT_TYPE {
+                continue;
+            }
+        }
+        let Some(turn) = &event.turn_id else { continue };
+        let key = (event.run_id.clone(), turn.clone());
+        let kind = event.event_type.as_str();
+        if matches!(kind, "assistant" | SUCCESS) {
+            replied.insert(key.clone());
+            // WHY: Legacy tool-boundary receipts follow the persisted assistant call.
+            deliveries.remove(&key);
+            continue;
+        }
+        if !(ATTENTION_TYPES.contains(&kind) || kind == RELAYED_EVENT_TYPE)
+            || !replied.contains(&key)
+        {
+            continue;
+        }
+        let Ok(decoded) = serde_json::from_str::<TranscriptEvent>(&event.data) else {
+            continue;
+        };
+        let raw = decoded.raw.unwrap_or_default();
+        let items = if kind == RELAYED_EVENT_TYPE {
+            if !is_opening_notice(&raw) {
+                continue;
+            }
+            decoded
+                .content
+                .into_iter()
+                .map(DeliveryItem::relayed)
+                .collect()
+        } else {
+            if !matches!(
+                raw.get("attention_delivery_origin"),
+                None | Some(Value::String(_))
+            ) || raw
+                .get("attention_delivery_origin")
+                .is_some_and(|origin| origin != "opening")
+                || raw["delivered_by_reference"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+            {
+                continue;
+            }
+            if let Some(items) = raw["delivery_items"].as_array() {
+                items
+                    .iter()
+                    .rev()
+                    .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                    .collect()
+            } else {
+                decoded
+                    .content
+                    .and_then(|summary| serde_json::from_str::<Value>(&summary).ok())
+                    .and_then(|summary| summary["resolved"].as_str().map(str::to_owned))
+                    .into_iter()
+                    .map(DeliveryItem::relayed)
+                    .collect::<Vec<_>>()
+            }
+        };
+        if !items.is_empty() {
+            let (id, collected) = deliveries.entry(key).or_default();
+            id.clone_from(&event.id);
+            collected.extend(items);
+        }
+    }
+    for (_, items) in deliveries.values_mut() {
+        items.reverse();
+    }
+    deliveries
+}
+
+fn is_opening_notice(raw: &Value) -> bool {
+    raw["continuation_queue_claim"].as_bool() == Some(true)
+        && raw["side_channel_notice_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
 
 const SEED_EVENT_TYPE: &str = "user:seed";
 
@@ -25,6 +162,29 @@ impl SeededOpening {
             self.text.push_str(&self.quote.quote(&text));
         } else {
             self.text.push_str(&text);
+        }
+    }
+
+    fn append_delivery(&mut self, item: DeliveryItem) {
+        if item.content.trim().is_empty() {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        if let Some(range) = item.operator_range() {
+            self.has_operator = true;
+            self.text
+                .push_str(&OperatorQuote::guard(&item.content[..range.start]));
+            self.text.push_str(
+                &self
+                    .quote
+                    .quote(&OperatorQuote::guard(&item.content[range.clone()])),
+            );
+            self.text
+                .push_str(&OperatorQuote::guard(&item.content[range.end..]));
+        } else {
+            self.text.push_str(&OperatorQuote::guard(&item.content));
         }
     }
 
@@ -108,6 +268,9 @@ pub fn load_prior_rows(
                     RELAYED_EVENT_TYPE,
                     SEED_EVENT_TYPE,
                     CONTINUATION_EVENT_TYPE,
+                    ATTENTION_TYPES[0],
+                    ATTENTION_TYPES[1],
+                    SUCCESS,
                 ]),
             )
             .await
@@ -119,11 +282,15 @@ pub fn load_prior_rows(
             .iter()
             .rposition(|row| row.event.event_type == SEED_EVENT_TYPE)
             .unwrap_or(0);
+        let mut deliveries = opening_deliveries(&rows, start);
         let mut out = Vec::new();
         let mut opening = None::<SeededOpening>;
         for row in rows.into_iter().skip(start) {
             let stored = row.event;
             let event_type = stored.event_type;
+            if ATTENTION_TYPES.contains(&event_type.as_str()) {
+                continue;
+            }
             let Ok(event) = serde_json::from_str::<TranscriptEvent>(&stored.data) else {
                 continue;
             };
@@ -135,6 +302,10 @@ pub fn load_prior_rows(
                     has_operator: false,
                     text: OperatorQuote::guard(event.content.as_deref().unwrap_or_default()),
                 });
+                continue;
+            }
+            if event.raw.as_ref().is_some_and(is_opening_notice) && event_type == RELAYED_EVENT_TYPE
+            {
                 continue;
             }
             let author = input_author(&event_type, &event);
@@ -155,8 +326,42 @@ pub fn load_prior_rows(
                 }
                 continue;
             }
-            if let Some(seed) = opening.take() {
+            if let Some(mut seed) = opening.take() {
+                if let Some(turn_id) = &seed.turn_id {
+                    if let Some((_, items)) =
+                        deliveries.remove(&(seed.run_id.clone(), turn_id.clone()))
+                    {
+                        for item in items {
+                            seed.append_delivery(item);
+                        }
+                    }
+                }
                 out.push(resolve_user(orch, &project_id, &project_key, seed.render()).await?);
+            }
+            if matches!(event_type.as_str(), "assistant" | SUCCESS) {
+                if let Some(turn_id) = stored.turn_id {
+                    if let Some((id, items)) = deliveries.remove(&(stored.run_id, turn_id)) {
+                        let mut spoken = SeededOpening {
+                            run_id: String::new(),
+                            turn_id: None,
+                            quote: OperatorQuote::for_stored_event(&id),
+                            has_operator: false,
+                            text: String::new(),
+                        };
+                        for item in items {
+                            spoken.append_delivery(item);
+                        }
+                        if !spoken.text.is_empty() {
+                            out.push(
+                                resolve_user(orch, &project_id, &project_key, spoken.render())
+                                    .await?,
+                            );
+                        }
+                    }
+                }
+                if event_type == SUCCESS {
+                    continue;
+                }
             }
             if let Some(author) = author {
                 if let Some(text) = event.content.filter(|text| !text.trim().is_empty()) {

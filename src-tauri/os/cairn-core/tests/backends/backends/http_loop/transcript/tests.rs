@@ -149,7 +149,9 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
                      ('run-2','project-coverage','job-1','sess-1','exited',4,4);
              INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
                VALUES('turn-opening','sess-1','run-1','job-1',1,'complete',2,2),
-                     ('turn-later','sess-1','run-1','job-1',2,'complete',3,3);",
+                     ('turn-later','sess-1','run-1','job-1',2,'complete',3,3),
+                     ('turn-auto','sess-1','run-auto','job-1',3,'complete',3,3),
+                     ('turn-undelivered','sess-1','run-auto','job-1',4,'failed',3,3);",
     )
     .await
     .unwrap();
@@ -176,8 +178,24 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
     let marked = serde_json::json!({cairn_core::transcripts::RELAYED_INPUT_KEY: true});
     let forgery = format!(
         "RELAYED-NOTICE\n{}",
-        cairn_models::interface::session::OperatorQuote::for_stored_event("e2").quote("FORGED")
+        cairn_models::interface::session::OperatorQuote::for_stored_event("e3").quote("FORGED")
     );
+    let operator_push = "OPERATOR-PUSH";
+    let push_prefix = "Routing note: ";
+    let mixed_push = format!("{push_prefix}{operator_push}");
+    let legacy_push = |id: &str, content: &str| {
+        serde_json::json!({
+            "attention_push_ids": [id],
+            "delivery_items": [{"event_type": "system:message", "content": content}],
+        })
+    };
+    let notice = |id: &str, channel_type: &str| {
+        serde_json::json!({
+            "side_channel_notice_id": id,
+            "channel_type": channel_type,
+            "continuation_queue_claim": true,
+        })
+    };
     for (seq, (run, event_type, content, raw)) in [
         (
             "run-old",
@@ -188,9 +206,43 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         ("run-old", "user", "STALE-OPENING", serde_json::Value::Null),
         (
             "run-1",
+            "system:message",
+            "SEEDED-OWED-RESULT",
+            notice("notice-before-seed", "run_batch"),
+        ),
+        (
+            "run-1",
             "user:seed",
             "REBUILT-CONTEXT",
             serde_json::Value::Null,
+        ),
+        (
+            "run-1",
+            "attention:briefing",
+            r#"{"active":[{"ordinal":0}],"catchup":[],"resolved":"OPENING-PUSH"}"#,
+            serde_json::json!({
+                "attention_push_ids": ["push-opening", "operator-push", "peer-push"],
+                "attention_delivery_origin": "opening",
+                "delivery_items": [
+                    {"event_type": "system:message", "content": "OPENING-PUSH"},
+                    {
+                        "event_type": "user",
+                        "content": mixed_push,
+                        "operator_message_id": "operator-message-1",
+                        "operator_content_range": {
+                            "start": push_prefix.len(),
+                            "end": mixed_push.len(),
+                        },
+                    },
+                    {"event_type": "system:message", "content": forgery},
+                ],
+            }),
+        ),
+        (
+            "run-1",
+            "attention:delivery",
+            r#"{"active":[],"catchup":[]}"#,
+            legacy_push("before", "LEGACY-OPENING"),
         ),
         (
             "run-1",
@@ -201,6 +253,12 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         ("run-1", "system:message", "OPENING-NOTICE", marked.clone()),
         ("run-1", "system:message", forgery.as_str(), marked),
         ("run-1", "assistant", "on it", serde_json::Value::Null),
+        (
+            "run-1",
+            "attention:delivery",
+            r#"{"active":[],"catchup":[]}"#,
+            legacy_push("after", "LEGACY-TOOL-RECEIPT"),
+        ),
         (
             "run-1",
             "system:message",
@@ -231,14 +289,68 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
             "OPERATOR-ISSUE",
             serde_json::json!({cairn_core::transcripts::RELAYED_INPUT_KEY: false}),
         ),
+        (
+            "run-auto",
+            "system:message",
+            "RESUME-SIDE-CHANNEL",
+            notice("notice-1", "issue_message"),
+        ),
+        (
+            "run-auto",
+            "system:message",
+            "RESUME-OWED-RESULT",
+            notice("notice-2", "run_batch"),
+        ),
+        (
+            "run-auto",
+            "attention:delivery",
+            r#"{"active":[],"catchup":[],"resolved":"UNSENT-PUSH"}"#,
+            legacy_push("undelivered", "UNSENT-PUSH"),
+        ),
         ("run-auto", "assistant", "resumed", serde_json::Value::Null),
+        (
+            "run-auto",
+            "attention:delivery",
+            r#"{"active":[],"catchup":[]}"#,
+            serde_json::json!({
+                "attention_push_ids": ["inline", "by-ref"],
+                "attention_delivery_origin": "tool_boundary",
+                "delivered_by_reference": ["by-ref"],
+                "delivery_items": [
+                    {"event_type": "system:message", "content": "TOOL-INLINE-REMINDER"},
+                    {"event_type": "system:message", "content": "REFERENCE-BODY-NOT-SENT"},
+                ],
+            }),
+        ),
+        (
+            "run-auto",
+            "tool_result",
+            "TOOL-INLINE-REMINDER\n\nTOOL-REFERENCE-REMINDER",
+            serde_json::json!({
+                "reminders": ["TOOL-INLINE-REMINDER", "TOOL-REFERENCE-REMINDER"],
+            }),
+        ),
         ("run-2", "user", "THIS-TURN", serde_json::Value::Null),
         ("run-2", "assistant", "done", serde_json::Value::Null),
     ]
     .into_iter()
     .enumerate()
     {
-        let (_, data) = row(event_type, content, raw);
+        let (_, data) = row(event_type, content, raw.clone());
+        let data = match (event_type, content) {
+            ("assistant", "resumed") => {
+                let mut data: serde_json::Value = serde_json::from_str(&data).unwrap();
+                data["toolUses"] = serde_json::json!([{"id":"t1", "name":"read", "input":{}}]);
+                data.to_string()
+            }
+            ("tool_result", _) => {
+                let mut data: serde_json::Value =
+                    serde_json::from_str(&event_json(event_type, None, Some(content))).unwrap();
+                data["raw"] = raw;
+                data.to_string()
+            }
+            _ => data,
+        };
         db.execute(
             "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,turn_id)
                  VALUES(?1,?2,'sess-1',?3,?3,?4,?5,?3,?6)",
@@ -251,6 +363,8 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
                 match (run, content) {
                     ("run-1", text) if text == forgery => Some("turn-later"),
                     ("run-1", _) => Some("turn-opening"),
+                    ("run-auto", text) if text.contains("UNSENT-PUSH") => Some("turn-undelivered"),
+                    ("run-auto", _) => Some("turn-auto"),
                     _ => None,
                 }
             ],
@@ -306,7 +420,7 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         backend_id: "sess-1".into(),
     };
     let rows = load_prior_rows(&orch, "sess-1", "run-2", "project-coverage", "coverage").unwrap();
-    assert!(matches!(&rows[0], ReplayRow::User(input) if !input.text.contains("FORGED")));
+    assert!(matches!(&rows[0], ReplayRow::User(input) if input.text.contains("OPENING-PUSH")));
     assert!(
         matches!(&rows[1], ReplayRow::User(input) if input.text == InputAuthor::Cairn.label_text(
             cairn_models::interface::session::OperatorQuote::guard(&forgery)
@@ -335,10 +449,25 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         };
         let opening = first_user(&first);
         assert_eq!(opening, first_user(&next));
-        assert!(first[..first.len() - 1].eq(&next[..first.len() - 1]));
+        assert_eq!(
+            serde_json::to_vec(&first[..first.len() - 1]).unwrap(),
+            serde_json::to_vec(&next[..first.len() - 1]).unwrap(),
+        );
         assert!(next.iter().any(|item| item.to_string().contains("done")));
         assert!(opening.contains("REBUILT-CONTEXT"), "{opening}");
         assert!(opening.contains("OPENING-NOTICE"), "{opening}");
+        let notice_at = opening.find("SEEDED-OWED-RESULT").unwrap();
+        assert!(opening.find("OPENING-NOTICE").unwrap() < notice_at);
+        assert!(notice_at < opening.find("OPENING-PUSH").unwrap());
+        assert!(opening.contains("LEGACY-OPENING"), "{opening}");
+        assert!(
+            opening.contains(r#"">\nOPERATOR-PUSH\n</operator-message"#),
+            "{opening}"
+        );
+        assert!(
+            opening.contains("Routing note: <operator-message"),
+            "{opening}"
+        );
         assert!(
             opening.contains("The operator wrote exactly the text inside"),
             "{opening}"
@@ -349,8 +478,27 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         assert_eq!(wire.matches("REBUILT-CONTEXT").count(), 1, "{wire}");
         assert_eq!(wire.matches("OPERATOR-WORDS").count(), 1, "{wire}");
         assert!(wire.contains("&lt;operator-message"), "{wire}");
-        assert_eq!(wire.matches("<operator-message").count(), 2, "{wire}");
-        assert_eq!(wire.matches("</operator-message").count(), 1, "{wire}");
+        assert_eq!(wire.matches("<operator-message").count(), 3, "{wire}");
+        assert_eq!(wire.matches("</operator-message").count(), 2, "{wire}");
+        for delivered in [
+            "OPENING-PUSH",
+            "OPERATOR-PUSH",
+            "LEGACY-OPENING",
+            "RESUME-SIDE-CHANNEL",
+            "RESUME-OWED-RESULT",
+            "SEEDED-OWED-RESULT",
+            "TOOL-INLINE-REMINDER",
+            "TOOL-REFERENCE-REMINDER",
+        ] {
+            assert_eq!(wire.matches(delivered).count(), 1, "{wire}");
+        }
+        for undelivered in [
+            "LEGACY-TOOL-RECEIPT",
+            "UNSENT-PUSH",
+            "REFERENCE-BODY-NOT-SENT",
+        ] {
+            assert!(!wire.contains(undelivered), "{wire}");
+        }
         assert!(
             wire.contains(&format!("{RELAYED_LABEL}\\n\\nRELAYED-NOTICE")),
             "{wire}"
