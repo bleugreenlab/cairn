@@ -301,7 +301,12 @@ pub fn validate_prospective_skill(
         .project
         .as_ref()
         .and_then(|project| {
-            std::fs::read_to_string(project.definitions_root.join("config.yaml")).ok()
+            let config = if roots.recorded_project.is_some() {
+                cairn_config::project_source::live_config_path(&project.path)
+            } else {
+                project.definitions_root.join("config.yaml")
+            };
+            std::fs::read_to_string(config).ok()
         })
         .and_then(|text| cairn_config::project_settings::parse_project_settings(&text).ok())
         .and_then(|(settings, _)| settings.contextual_packages)

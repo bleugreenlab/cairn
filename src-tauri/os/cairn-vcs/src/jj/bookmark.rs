@@ -232,18 +232,24 @@ pub fn recorded_default_base(store: &Path, branch: &str) -> Result<RecordedDefau
             store.display()
         )
     };
-    let settled = futures::executor::block_on(crate::repo_cache::settled_view(store))
-        .map_err(|error| format!("{}: {error}", context()))?;
     let name = RefName::new(branch);
-    let target = match remote {
-        Some(remote) => {
-            &settled
-                .view
-                .get_remote_bookmark(name.to_remote_symbol(RemoteName::new(remote)))
-                .target
-        }
-        None => settled.view.get_local_bookmark(name),
+    let target_in = |view: &jj_lib::view::View| match remote {
+        Some(remote) => view
+            .get_remote_bookmark(name.to_remote_symbol(RemoteName::new(remote)))
+            .target
+            .clone(),
+        None => view.get_local_bookmark(name).clone(),
     };
+    let target = futures::executor::block_on(async {
+        match crate::repo_cache::settled_view(store).await {
+            Ok(settled) => Ok(target_in(&settled.view)),
+            Err(crate::CoordinateResolutionError::Unsettled { heads }) => {
+                crate::repo_cache::unsettled_target(store, &heads, target_in).await
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .map_err(|error| format!("{}: {error}", context()))?;
     let commit = match target.as_resolved() {
         Some(Some(id)) => id.hex(),
         Some(None) => return Err(format!("{}: bookmark is missing", context())),

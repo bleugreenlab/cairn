@@ -641,9 +641,9 @@ pub(super) async fn refuse_direct(
         .roots
         .project_origin()
         .and_then(|origin| scope.roots.layer_dir(kind, &origin));
-    let implicit = id
-        .zip(directory.as_ref())
-        .is_some_and(|(id, dir)| definition_exists(dir, kind, id));
+    let implicit = id.zip(directory.as_ref()).is_some_and(|(id, dir)| {
+        scope.roots.broken_definition(kind, id).is_some() || definition_exists(dir, kind, id)
+    });
     if layer == Some(RequestedLayer::Project)
         || (layer.is_none() && item.mode != ChangeMode::Create && implicit)
     {

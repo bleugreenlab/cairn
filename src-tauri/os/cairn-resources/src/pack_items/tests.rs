@@ -263,6 +263,7 @@ fn listings_disclose_project_provenance_without_hiding_farther_layers() {
         origin_authority: true,
         committed_root: config_dir.join("recorded"),
         ignored_files: Default::default(),
+        broken: Vec::new(),
     });
     let render = |roots: &LibraryRoots, project_only| {
         render_collection(

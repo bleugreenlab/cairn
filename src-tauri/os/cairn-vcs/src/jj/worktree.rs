@@ -151,6 +151,36 @@ pub struct SubtreeFile {
     pub executable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedKind {
+    Link,
+    Submodule,
+    Name,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedEntry {
+    pub path: String,
+    pub kind: UnsupportedKind,
+}
+
+impl UnsupportedEntry {
+    fn refusal(&self) -> String {
+        let what = match self.kind {
+            UnsupportedKind::Link => "unsupported Link entry",
+            UnsupportedKind::Submodule => "unsupported Commit entry",
+            UnsupportedKind::Name => "invalid or duplicate name",
+        };
+        format!("{what} at {:?}", self.path)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Subtree {
+    pub files: Vec<SubtreeFile>,
+    pub unsupported: Vec<UnsupportedEntry>,
+}
+
 pub struct ObjectReader {
     repo: gix::Repository,
 }
@@ -223,6 +253,28 @@ impl ObjectReader {
     }
 
     pub fn read_subtree_files(&self, tree_id: &str) -> Result<Vec<SubtreeFile>, String> {
+        self.walk_subtree(tree_id, |_| true, |entry| Err(entry.refusal()))
+    }
+
+    pub fn read_supported_subtree(
+        &self,
+        tree_id: &str,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Subtree, String> {
+        let mut unsupported = Vec::new();
+        let files = self.walk_subtree(tree_id, include, |entry| {
+            unsupported.push(entry);
+            Ok(())
+        })?;
+        Ok(Subtree { files, unsupported })
+    }
+
+    fn walk_subtree(
+        &self,
+        tree_id: &str,
+        include: impl Fn(&str) -> bool,
+        mut unsupported: impl FnMut(UnsupportedEntry) -> Result<(), String>,
+    ) -> Result<Vec<SubtreeFile>, String> {
         use gix::objs::tree::EntryKind;
 
         let id = gix::ObjectId::from_hex(tree_id.as_bytes())
@@ -234,19 +286,26 @@ impl ObjectReader {
             let mut names = std::collections::HashSet::new();
             for entry in tree.iter() {
                 let entry = entry.map_err(|error| format!("decode tree {id}: {error}"))?;
-                let name = std::str::from_utf8(entry.filename().as_ref())
-                    .map_err(|error| format!("non-UTF-8 name in tree {id}: {error}"))?;
-                if name.contains('/')
-                    || !cairn_common::executor_paths::is_portable_node_scratch_path(name)
-                    || !names.insert(name.to_owned())
-                {
-                    return Err(format!("invalid or duplicate name {name:?} in tree {id}"));
+                let name = String::from_utf8_lossy(entry.filename().as_ref());
+                if prefix.is_empty() && !include(&name) {
+                    continue;
                 }
                 let path = if prefix.is_empty() {
-                    name.to_owned()
+                    name.to_string()
                 } else {
                     format!("{prefix}/{name}")
                 };
+                if matches!(name, std::borrow::Cow::Owned(_))
+                    || name.contains('/')
+                    || !cairn_common::executor_paths::is_portable_node_scratch_path(&name)
+                    || !names.insert(name.to_string())
+                {
+                    unsupported(UnsupportedEntry {
+                        path,
+                        kind: UnsupportedKind::Name,
+                    })?;
+                    continue;
+                }
                 let kind = entry.mode().kind();
                 match kind {
                     EntryKind::Tree => pending.push((path, entry.id().detach())),
@@ -262,9 +321,14 @@ impl ObjectReader {
                             executable: kind == EntryKind::BlobExecutable,
                         });
                     }
-                    EntryKind::Link | EntryKind::Commit => {
-                        return Err(format!("unsupported {kind:?} entry at {path:?}"));
-                    }
+                    EntryKind::Link => unsupported(UnsupportedEntry {
+                        path,
+                        kind: UnsupportedKind::Link,
+                    })?,
+                    EntryKind::Commit => unsupported(UnsupportedEntry {
+                        path,
+                        kind: UnsupportedKind::Submodule,
+                    })?,
                 }
             }
         }
@@ -682,12 +746,13 @@ mod named_path_tests {
         git(repo, &["init", "-b", "main"]);
         std::fs::write(repo.join("target"), b"outside").unwrap();
         let blob = git(repo, &["hash-object", "-w", "target"]);
-        for (mode, id, kind) in [
-            ("120000", blob.as_str(), "Link"),
+        for (mode, id, kind, reported) in [
+            ("120000", blob.as_str(), "Link", UnsupportedKind::Link),
             (
                 "160000",
                 "1111111111111111111111111111111111111111",
                 "Commit",
+                UnsupportedKind::Submodule,
             ),
         ] {
             git(
@@ -700,11 +765,27 @@ mod named_path_tests {
                 ],
             );
             let tree = git(repo, &["write-tree"]);
-            let error = ObjectReader::open(repo)
-                .unwrap()
-                .read_subtree_files(&tree)
-                .unwrap_err();
-            assert_eq!(error, format!("unsupported {kind} entry at \"special\""));
+            let reader = ObjectReader::open(repo).unwrap();
+            assert_eq!(
+                reader.read_subtree_files(&tree).unwrap_err(),
+                format!("unsupported {kind} entry at \"special\"")
+            );
+            assert_eq!(
+                reader.read_supported_subtree(&tree, |_| true).unwrap(),
+                Subtree {
+                    files: Vec::new(),
+                    unsupported: vec![UnsupportedEntry {
+                        path: "special".into(),
+                        kind: reported,
+                    }],
+                }
+            );
+            assert_eq!(
+                reader
+                    .read_supported_subtree(&tree, |name| name != "special")
+                    .unwrap(),
+                Subtree::default()
+            );
         }
     }
 

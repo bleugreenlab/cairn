@@ -10,13 +10,28 @@ mod recorded;
 pub use recorded::{take_view_stats, LibraryViewStats};
 
 pub fn roots(config_dir: &Path, ctx: Option<&ProjectSourceContext>) -> LibraryRoots {
+    match ctx {
+        Some(ctx) => project_roots(config_dir, ctx, false),
+        None => LibraryRoots::workspace(config_dir),
+    }
+}
+
+pub(crate) fn trust_inspection_roots(
+    config_dir: &Path,
+    ctx: &ProjectSourceContext,
+) -> LibraryRoots {
+    project_roots(config_dir, ctx, true)
+}
+
+fn project_roots(
+    config_dir: &Path,
+    ctx: &ProjectSourceContext,
+    inspect_untrusted: bool,
+) -> LibraryRoots {
     let mut roots = LibraryRoots::workspace(config_dir);
-    let Some(ctx) = ctx else {
-        return roots;
-    };
     let mut layer =
         cairn_config::project_source::library_root(&ctx.source(), &ctx.project_key, &ctx.checkout);
-    if !ctx.is_workspace() && layer.trust.is_trusted() {
+    if !ctx.is_workspace() && (inspect_untrusted || layer.trust.is_trusted()) {
         match recorded::load(config_dir, ctx) {
             Ok(Some((recorded, definitions_root))) => {
                 roots.recorded_project = Some(recorded);

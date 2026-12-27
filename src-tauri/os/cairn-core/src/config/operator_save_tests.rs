@@ -322,6 +322,12 @@ async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate(
         origin_authority: true,
         committed_root: committed.path().into(),
         ignored_files: [ignored_path.clone()].into(),
+        broken: vec![cairn_config::library::BrokenDefinition {
+            kind: cairn_config::library::LibraryKind::Skill,
+            name: Some("linked".into()),
+            path: "skills/linked/guide.md".into(),
+            error: "`.cairn/skills/linked/guide.md` is a symbolic link".into(),
+        }],
     };
     let real_library = checkout.path().join(".cairn");
     std::fs::create_dir_all(real_library.join("agents")).unwrap();
@@ -369,6 +375,12 @@ async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate(
     check_local_provenance(&project, checkout.path(), &mut local).unwrap();
     assert_eq!(versioned.len(), 1);
     assert_eq!(versioned[0].base.as_deref(), Some(b"recorded".as_slice()));
+    let over_broken = vec![("skills/Linked/SKILL.md".to_string(), Some(b"new".to_vec()))];
+    let refusal = staged
+        .recorded_files(&recorded, checkout.path(), &over_broken)
+        .err()
+        .expect("a save must not write into a package it could not read");
+    assert!(refusal.contains("skills/linked/guide.md"), "{refusal}");
     git(checkout.path(), &["add", "-f", ".cairn/agents/local.md"]);
     assert!(
         check_local_provenance(&project, checkout.path(), &mut local)

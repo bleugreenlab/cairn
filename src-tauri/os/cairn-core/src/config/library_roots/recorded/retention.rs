@@ -232,13 +232,23 @@ fn view_name(path: &Path) -> Option<&str> {
 }
 
 fn published_name(name: &str) -> bool {
-    if let Some(id) = name.strip_prefix("tree-") {
+    if let Some(key) = name.strip_prefix("tree-") {
+        let id = match key.split_once('-') {
+            Some((version, id)) if is_export_version(version) => id,
+            _ => key,
+        };
         id == "empty" || matches!(id.len(), 40 | 64) && hex(id)
     } else if let Some(id) = name.strip_prefix("overlay-") {
         id.len() == 64 && hex(id)
     } else {
         false
     }
+}
+
+fn is_export_version(value: &str) -> bool {
+    value.strip_prefix('v').is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn hex(value: &str) -> bool {
@@ -253,7 +263,11 @@ mod tests {
     fn sweep_preserves_leases_and_restart_records_before_collecting_expired_views() {
         let home = tempfile::tempdir().unwrap();
         let root = super::super::views_root(home.path());
-        let committed = root.join("tree-empty");
+        let committed = root.join(format!(
+            "tree-{}-{}",
+            super::super::EXPORT_VERSION,
+            "b".repeat(40)
+        ));
         let overlay = root.join(format!("overlay-{}", "a".repeat(64)));
         let preparation = root.join("preparing-AbCd12");
         let package = overlay.join("workflows/publish");

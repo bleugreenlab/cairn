@@ -763,6 +763,12 @@ impl Staged {
             &self.before,
         )?) {
             let path = Path::new(path);
+            if let Some(broken) = source.broken_at(path) {
+                return Err(format!(
+                    "Not saved: {}. Replace it with a regular file, or remove it, on a branch and land that. Nothing was changed.",
+                    broken.error
+                ));
+            }
             let committed_package = path.ancestors().any(|part| {
                 part.components().count() == 2 && source.committed_root.join(part).is_dir()
             });

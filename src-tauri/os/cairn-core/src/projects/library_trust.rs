@@ -28,6 +28,8 @@ pub struct ProjectLibraryStatus {
     pub path: Option<String>,
     pub trusted: bool,
     pub trusted_at_ms: Option<i64>,
+    pub library_source: Option<String>,
+    pub library_error: Option<String>,
     pub definitions: Vec<ProjectDefinition>,
     pub configuration: Vec<DeclaredCommands>,
 }
@@ -335,18 +337,30 @@ pub async fn status(
             path: Some(context.checkout.to_string_lossy().into_owned()),
             trusted: true,
             trusted_at_ms: None,
+            library_source: None,
+            library_error: None,
             definitions: project_definitions(&roots),
             configuration: Vec::new(),
         });
     }
     let (key, path) = project_checkout(dbs, project_id).await?;
     let record = load(&dbs.local, project_id).await?;
+    let mut library_source = None;
+    let mut library_error = None;
     let (definitions, configuration) = if path.is_some() {
         let db = cairn_core_base::projects::crud::owning_db(dbs, project_id)
             .await
             .map_err(|e| e.to_string())?;
         let context = ProjectSourceContext::load_in(&db, config_dir, project_id).await?;
-        let roots = crate::config::library_roots::roots(config_dir, Some(&context));
+        let roots = crate::config::library_roots::trust_inspection_roots(config_dir, &context);
+        library_source = roots
+            .recorded_project
+            .as_ref()
+            .map(|recorded| recorded.source());
+        library_error = roots
+            .unavailable_project
+            .as_ref()
+            .map(|(_, error)| error.clone());
         (project_definitions(&roots), declared_commands(&context))
     } else {
         (Vec::new(), Vec::new())
@@ -363,6 +377,8 @@ pub async fn status(
         trusted_at_ms: record
             .filter(|_| trusted)
             .map(|record| record.trusted_at_ms),
+        library_source,
+        library_error,
         definitions,
         configuration,
     })

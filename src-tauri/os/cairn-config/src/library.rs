@@ -13,6 +13,8 @@ pub use cairn_uri::LibraryKind;
 pub trait LibraryKindLayout {
     fn pack_kind(self) -> PackItemKind;
     fn item_rel_path(self, name: &str) -> String;
+    fn package_file(self) -> Option<&'static str>;
+    fn file_definition_name(self, file_name: &str) -> Option<&str>;
 }
 
 impl LibraryKindLayout for LibraryKind {
@@ -37,6 +39,28 @@ impl LibraryKindLayout for LibraryKind {
             LibraryKind::Skill => format!("skills/{name}/SKILL.md"),
             LibraryKind::Workflow => format!("workflows/{name}/workflow.yaml"),
         }
+    }
+
+    fn package_file(self) -> Option<&'static str> {
+        match self {
+            LibraryKind::Skill => Some("SKILL.md"),
+            LibraryKind::Workflow => Some("workflow.yaml"),
+            _ => None,
+        }
+    }
+
+    fn file_definition_name(self, file_name: &str) -> Option<&str> {
+        let (stem, extension) = file_name.rsplit_once('.')?;
+        let defines = match self {
+            LibraryKind::Addon
+            | LibraryKind::Agent
+            | LibraryKind::Response
+            | LibraryKind::Skill => extension == "md",
+            LibraryKind::Recipe => matches!(extension, "yaml" | "yml"),
+            LibraryKind::Route => extension == "yaml",
+            LibraryKind::Workflow => false,
+        };
+        (defines && !stem.is_empty()).then_some(stem)
     }
 }
 
@@ -241,6 +265,37 @@ pub struct RecordedProjectLibrary {
     pub origin_authority: bool,
     pub committed_root: PathBuf,
     pub ignored_files: BTreeSet<PathBuf>,
+    pub broken: Vec<BrokenDefinition>,
+}
+
+impl RecordedProjectLibrary {
+    pub fn source(&self) -> String {
+        let remote = if self.origin_authority { "@origin" } else { "" };
+        format!("{}{remote}", self.branch)
+    }
+
+    pub fn broken_at(&self, relative: &Path) -> Option<&BrokenDefinition> {
+        self.broken.iter().find(|broken| broken.defines(relative))
+    }
+}
+
+impl BrokenDefinition {
+    pub fn defines(&self, relative: &Path) -> bool {
+        let dir = Path::new(self.kind.dir());
+        relative.starts_with(dir)
+            && self.name.as_deref().is_none_or(|name| {
+                definition_id(dir, self.kind, relative)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(name))
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenDefinition {
+    pub kind: LibraryKind,
+    pub name: Option<String>,
+    pub path: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -255,6 +310,7 @@ pub enum ListedStatus {
     Active,
     Untrusted,
     Collision { packs: Vec<String> },
+    Blocked { reason: String },
 }
 
 impl ListedStatus {
@@ -267,6 +323,7 @@ impl ListedStatus {
             ListedStatus::Active => "active",
             ListedStatus::Untrusted => "untrusted",
             ListedStatus::Collision { .. } => "collision",
+            ListedStatus::Blocked { .. } => "blocked",
         }
     }
 }
@@ -293,6 +350,7 @@ pub fn origin_label(origin: &Origin, shadows: &[Origin], status: &ListedStatus) 
                 .join(", ")
         ),
         ListedStatus::Untrusted => format!("{}, untrusted: skipped", origin.label()),
+        ListedStatus::Blocked { reason } => format!("{}, refused: {reason}", origin.label()),
         ListedStatus::Collision { packs } => format!(
             "refused: defined by {}",
             packs
@@ -565,6 +623,15 @@ pub fn remove_definition(
         .as_deref()
         .and_then(|dir| definition_id(dir, kind, path))
         .ok_or_else(|| format!("No exact {kind} definition to remove for `{name}`"))?;
+    if let Some(broken) = roots
+        .broken_definition(kind, canonical)
+        .filter(|_| origin.is_project())
+    {
+        return Err(format!(
+            "{}. Nothing was deleted: remove it on a branch and land that.",
+            broken.error
+        ));
+    }
     match origin {
         Origin::Pack { id } => pack::lock::record_removal_from(
             &cairn_platform::services::RealFileSystem,
@@ -650,15 +717,87 @@ impl LibraryRoots {
             return Some(error.clone());
         }
         let recorded = self.recorded_project.as_ref()?;
-        let remote = if recorded.origin_authority {
-            "@origin"
-        } else {
-            ""
-        };
         Some(format!(
-            "Project definitions use `{}{remote}` at `{}`. Checkout edits to tracked definitions and nonignored untracked definitions are not in force. Ignored local definitions can be used separately; ignored files inside committed packages are not used.",
-            recorded.branch, recorded.commit,
+            "Project definitions use `{}` at `{}`. {CHECKOUT_EDITS_NOT_IN_FORCE}",
+            recorded.source(),
+            recorded.commit,
         ))
+    }
+
+    pub fn project_boot_notice(&self) -> Option<String> {
+        if self.unavailable_project.is_some() {
+            return Some(
+                "This project's recorded default library could not be read, so definitions named without a layer are refused. The `cairn://agents` listing gives the reason."
+                    .into(),
+            );
+        }
+        let recorded = self.recorded_project.as_ref()?;
+        self.has_project_definitions().then(|| {
+            format!(
+                "Project definitions use `{}` as Cairn last recorded it. {CHECKOUT_EDITS_NOT_IN_FORCE}",
+                recorded.source()
+            )
+        })
+    }
+
+    fn has_project_definitions(&self) -> bool {
+        self.recorded_project
+            .as_ref()
+            .is_some_and(|recorded| !recorded.broken.is_empty())
+            || LibraryKind::ALL.into_iter().any(|kind| {
+                self.project_dir(kind).is_some_and(|dir| {
+                    sorted_entries(&dir).iter().any(|path| {
+                        kind.package_file()
+                            .is_some_and(|primary| path.join(primary).is_file())
+                            || path.is_file()
+                                && path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .and_then(|name| kind.file_definition_name(name))
+                                    .is_some()
+                    })
+                })
+            })
+    }
+
+    fn broken_definitions(&self, kind: LibraryKind) -> impl Iterator<Item = &BrokenDefinition> {
+        self.recorded_project
+            .iter()
+            .filter(|_| self.project.is_some())
+            .flat_map(|recorded| &recorded.broken)
+            .filter(move |broken| broken.kind == kind)
+    }
+
+    pub fn broken_definition(&self, kind: LibraryKind, name: &str) -> Option<&BrokenDefinition> {
+        self.broken_definitions(kind)
+            .find(|broken| broken.name.as_deref().is_none_or(|broken| broken == name))
+            .or_else(|| {
+                self.broken_definitions(kind).find(|broken| {
+                    broken
+                        .name
+                        .as_deref()
+                        .is_some_and(|broken| broken.eq_ignore_ascii_case(name))
+                })
+            })
+    }
+
+    fn project_entry<T: LibraryItem>(
+        &self,
+        kind: LibraryKind,
+        dir: &Path,
+        name: &str,
+        origin: &Origin,
+        load: impl Fn(&Path, &str, &Origin) -> Option<ConfigResult<T>>,
+    ) -> Option<ConfigResult<T>> {
+        let entry = load(dir, name, origin);
+        let Some(broken) = self.broken_definition(kind, name) else {
+            return entry;
+        };
+        let is_exact = broken.name.as_deref().is_none_or(|broken| broken == name);
+        match entry {
+            Some(entry) if !is_exact && entry_name(&entry, dir, kind, name) == name => Some(entry),
+            _ => Some(broken_entry(dir, broken)),
+        }
     }
 
     fn project_unavailable(&self) -> Option<ResolveError> {
@@ -800,7 +939,9 @@ impl LibraryRoots {
                 else {
                     return Err(not_found());
                 };
-                let entry = load(&dir, name, &origin).ok_or_else(not_found)?;
+                let entry = self
+                    .project_entry(kind, &dir, name, &origin, load)
+                    .ok_or_else(not_found)?;
                 if gated {
                     let canonical = entry_name(&entry, &dir, kind, name);
                     let path = entry_path(&entry, &dir, kind, &canonical);
@@ -886,7 +1027,7 @@ impl LibraryRoots {
         let mut untrusted: Option<String> = None;
 
         if let (Some(dir), Some(origin)) = (self.project_dir(kind), self.project_origin()) {
-            if let Some(entry) = load(&dir, name, &origin) {
+            if let Some(entry) = self.project_entry(kind, &dir, name, &origin, &load) {
                 let canonical = entry_name(&entry, &dir, kind, name);
                 let path = entry_path(&entry, &dir, kind, &canonical);
                 match self.project_gate(kind, &canonical, &path) {
@@ -980,33 +1121,46 @@ impl LibraryRoots {
                              origin: Origin,
                              removed: Option<&BTreeSet<(LibraryKind, String)>>|
          -> Result<(), String> {
+            let mut entries = Vec::new();
+            if origin.is_project() {
+                entries.extend(self.broken_definitions(kind).map(|broken| {
+                    let name = broken.name.as_deref().unwrap_or(kind.dir());
+                    (name.to_owned(), broken_entry(dir, broken))
+                }));
+            }
             if dir.is_dir() {
-                for (name, mut entry) in enumerate(dir, &origin)? {
-                    if let ConfigResult::Ok(item) = &mut entry {
-                        item.retain_recorded_view(self.recorded_lease(&origin));
-                    }
-                    if removed.is_some_and(|removed| removed.contains(&(kind, name.clone()))) {
-                        continue;
-                    }
-                    if origin.is_project()
-                        && !self.project.as_ref().is_some_and(|p| p.trust.is_trusted())
-                    {
-                        rows.push(Listed {
-                            name,
-                            entry,
-                            origin: origin.clone(),
-                            shadows: Vec::new(),
-                            status: ListedStatus::Untrusted,
-                        });
-                    } else {
-                        groups
-                            .entry(name.to_ascii_lowercase())
-                            .or_default()
-                            .entry(origin.clone())
-                            .or_default()
-                            .entry(name)
-                            .or_insert(entry);
-                    }
+                let broken: BTreeSet<_> = entries.iter().map(|(name, _)| name.clone()).collect();
+                entries.extend(
+                    enumerate(dir, &origin)?
+                        .into_iter()
+                        .filter(|(name, _)| !broken.contains(name)),
+                );
+            }
+            for (name, mut entry) in entries {
+                if let ConfigResult::Ok(item) = &mut entry {
+                    item.retain_recorded_view(self.recorded_lease(&origin));
+                }
+                if removed.is_some_and(|removed| removed.contains(&(kind, name.clone()))) {
+                    continue;
+                }
+                if origin.is_project()
+                    && !self.project.as_ref().is_some_and(|p| p.trust.is_trusted())
+                {
+                    rows.push(Listed {
+                        name,
+                        entry,
+                        origin: origin.clone(),
+                        shadows: Vec::new(),
+                        status: ListedStatus::Untrusted,
+                    });
+                } else {
+                    groups
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .entry(origin.clone())
+                        .or_default()
+                        .entry(name)
+                        .or_insert(entry);
                 }
             }
             Ok(())
@@ -1027,6 +1181,14 @@ impl LibraryRoots {
             )?;
         }
 
+        let blocked = self
+            .project
+            .as_ref()
+            .filter(|project| project.trust.is_trusted())
+            .and_then(|_| {
+                self.broken_definitions(kind)
+                    .find(|broken| broken.name.is_none())
+            });
         for layers in groups.into_values() {
             let mut layers = layers.into_iter();
             let Some((origin, entries)) = layers.next() else {
@@ -1037,7 +1199,11 @@ impl LibraryRoots {
                 .iter()
                 .filter_map(|origin| origin.pack_id().map(str::to_owned))
                 .collect();
-            let status = if let Some(pack) = origin.pack_id().filter(|_| !collisions.is_empty()) {
+            let status = if let Some(blocked) = blocked.filter(|_| !origin.is_project()) {
+                ListedStatus::Blocked {
+                    reason: blocked.error.clone(),
+                }
+            } else if let Some(pack) = origin.pack_id().filter(|_| !collisions.is_empty()) {
                 collisions.insert(0, pack.to_owned());
                 ListedStatus::Collision { packs: collisions }
             } else {
@@ -1059,6 +1225,15 @@ impl LibraryRoots {
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
+    }
+}
+
+const CHECKOUT_EDITS_NOT_IN_FORCE: &str = "Checkout edits to tracked definitions and nonignored untracked definitions are not in force. Ignored local definitions can be used separately; ignored files inside committed packages are not used.";
+
+fn broken_entry<T>(dir: &Path, broken: &BrokenDefinition) -> ConfigResult<T> {
+    ConfigResult::Err {
+        path: dir.parent().unwrap_or(dir).join(&broken.path),
+        error: broken.error.clone(),
     }
 }
 

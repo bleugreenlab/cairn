@@ -303,6 +303,7 @@ mod tests {
             origin_authority: true,
             committed_root: temp.path().join("recorded"),
             ignored_files: [PathBuf::from("skills/test-skill/SKILL.md")].into(),
+            broken: Vec::new(),
         });
 
         let error =

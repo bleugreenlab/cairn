@@ -1,16 +1,23 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use cairn_config::library::{LibraryKind, RecordedProjectLibrary};
-use cairn_core_base::jj::{self, ObjectReader, SubtreeFile};
+use cairn_config::library::{
+    BrokenDefinition, LibraryKind, LibraryKindLayout as _, RecordedProjectLibrary,
+};
+use cairn_core_base::jj::{
+    self, ObjectReader, Subtree, SubtreeFile, UnsupportedEntry, UnsupportedKind,
+};
 use sha2::{Digest, Sha256};
 
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::{checkout_fs, project_source};
 
 pub(crate) mod retention;
+
+const EXPORT_VERSION: &str = "v2";
+const BROKEN_FILE: &str = "broken.json";
 
 pub(super) fn views_root(config_dir: &Path) -> PathBuf {
     config_dir.join("project-library-views")
@@ -56,28 +63,33 @@ pub(super) fn load_from(
     let views = views_root(config_dir);
     let lease = retention::acquire(config_dir)?;
     let tree_key = tree.as_deref().unwrap_or("empty");
-    let committed_root = views.join(format!("tree-{tree_key}"));
+    let committed_root = views.join(format!("tree-{EXPORT_VERSION}-{tree_key}"));
     publish(&views, &committed_root, |staged| {
         if let Some(tree) = tree.as_deref() {
-            let files = objects.read_subtree_files(tree)?;
+            let subtree = objects
+                .read_supported_subtree(tree, |name| LibraryKind::from_dir(name).is_some())?;
             #[cfg(any(test, feature = "test-utils"))]
             count(&views, |stats| {
                 stats.committed_exports += 1;
-                stats.committed_files_written += files.len();
+                stats.committed_files_written += subtree.files.len();
             });
-            for file in files {
-                write_file(staged, &file)?;
+            let broken = export(staged, subtree)?;
+            if !broken.is_empty() {
+                let json = serde_json::to_vec(&broken).map_err(|e| e.to_string())?;
+                fs::write(staged.join(BROKEN_FILE), json).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     })?;
+    let broken = broken_definitions(&committed_root)?;
 
-    let local = ignored_files(checkout, &committed_root)?;
+    let local = ignored_files(checkout, &committed_root, &broken)?;
     let ignored_files = local.iter().map(|file| PathBuf::from(&file.path)).collect();
     let effective = if local.is_empty() {
         committed_root.clone()
     } else {
         let mut key = Sha256::new();
+        key.update(EXPORT_VERSION.as_bytes());
         key.update(tree_key.as_bytes());
         for file in &local {
             key.update(file.path.len().to_le_bytes());
@@ -92,7 +104,7 @@ pub(super) fn load_from(
             count(&views, |stats| stats.overlay_exports += 1);
             copy_tree(&committed_root, staged)?;
             for file in &local {
-                write_file(staged, file)?;
+                write_file(staged, file).map_err(|error| publish_error(file, error))?;
             }
             Ok(())
         })?;
@@ -108,9 +120,159 @@ pub(super) fn load_from(
             origin_authority: base.origin_authority,
             committed_root,
             ignored_files,
+            broken,
         },
         effective,
     ))
+}
+
+#[derive(Default)]
+struct CommittedEntry {
+    files: Vec<SubtreeFile>,
+    unsupported: Vec<UnsupportedEntry>,
+}
+
+type CommittedEntries = BTreeMap<(LibraryKind, String), CommittedEntry>;
+
+fn entry_key(path: &str) -> Option<(LibraryKind, String)> {
+    let (dir, rest) = path.split_once('/')?;
+    let entry = rest.split('/').next()?;
+    Some((LibraryKind::from_dir(dir)?, entry.to_owned()))
+}
+
+fn definition_name(entries: &CommittedEntries, kind: LibraryKind, entry: &str) -> Option<String> {
+    let committed = entries.get(&(kind, entry.to_owned()))?;
+    let root = format!("{}/{entry}", kind.dir());
+    let mut paths = committed.files.iter().map(|file| file.path.as_str()).chain(
+        committed
+            .unsupported
+            .iter()
+            .map(|entry| entry.path.as_str()),
+    );
+    let is_directory = paths.clone().any(|path| path.len() > root.len());
+    if is_directory {
+        let primary = format!("{root}/{}", kind.package_file()?);
+        return paths.any(|path| path == primary).then(|| entry.to_owned());
+    }
+    match kind.file_definition_name(entry) {
+        Some(name) if definition_name(entries, kind, name).is_some() => None,
+        Some(name) => Some(name.to_owned()),
+        None => (kind.package_file().is_some() && !committed.unsupported.is_empty())
+            .then(|| entry.to_owned()),
+    }
+}
+
+fn export(staged: &Path, subtree: Subtree) -> Result<Vec<BrokenDefinition>, String> {
+    let mut broken = Vec::new();
+    let mut entries = CommittedEntries::new();
+    for file in subtree.files {
+        if let Some(key) = entry_key(&file.path) {
+            entries.entry(key).or_default().files.push(file);
+        }
+    }
+    for entry in subtree.unsupported {
+        if let Some(key) = entry_key(&entry.path) {
+            entries.entry(key).or_default().unsupported.push(entry);
+        } else if let Some(kind) = LibraryKind::from_dir(&entry.path) {
+            broken.push(BrokenDefinition {
+                kind,
+                name: None,
+                error: unsupported_reason(&entry),
+                path: entry.path,
+            });
+        }
+    }
+    for ((kind, entry), committed) in &entries {
+        let name = definition_name(&entries, *kind, entry);
+        let unsupported = committed.unsupported.iter().min_by_key(|entry| &entry.path);
+        let problem = match (&name, unsupported) {
+            (Some(_), Some(entry)) => Some((entry.path.clone(), unsupported_reason(entry))),
+            _ => write_entry(staged, &format!("{}/{entry}", kind.dir()), &committed.files)?.map(
+                |path| {
+                    let error = format!(
+                        "`{}` differs only in letter case from another committed entry, and not every file system can hold both",
+                        project_source::tree_rel(&path)
+                    );
+                    (path, error)
+                },
+            ),
+        };
+        if let (Some(name), Some((path, error))) = (name, problem) {
+            broken.push(BrokenDefinition {
+                kind: *kind,
+                name: Some(name),
+                path,
+                error,
+            });
+        }
+    }
+    Ok(broken)
+}
+
+fn unsupported_reason(entry: &UnsupportedEntry) -> String {
+    let path = project_source::tree_rel(&entry.path);
+    match entry.kind {
+        UnsupportedKind::Link => {
+            format!("`{path}` is a symbolic link, which Cairn does not follow in a project library")
+        }
+        UnsupportedKind::Submodule => {
+            format!("`{path}` is a Git submodule, which a project library cannot contain")
+        }
+        UnsupportedKind::Name => {
+            format!(
+                "`{path}` has a name that is not valid on every operating system Cairn supports"
+            )
+        }
+    }
+}
+
+fn write_entry(staged: &Path, root: &str, files: &[SubtreeFile]) -> Result<Option<String>, String> {
+    let target = staged.join(root);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Ok(Some(root.to_owned()));
+    }
+    if let Some(alias) = case_alias(files) {
+        return Ok(Some(alias.to_owned()));
+    }
+    for file in files {
+        match write_file(staged, file) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+                return Ok(Some(file.path.clone()));
+            }
+            Err(error) => return Err(publish_error(file, error)),
+        }
+    }
+    Ok(None)
+}
+
+fn case_alias(files: &[SubtreeFile]) -> Option<&str> {
+    let mut spellings = BTreeMap::new();
+    files.iter().find_map(|file| {
+        let path = file.path.as_str();
+        path.match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .chain([path])
+            .find(|part| *spellings.entry(part.to_lowercase()).or_insert(*part) != *part)
+    })
+}
+
+fn broken_definitions(committed_root: &Path) -> Result<Vec<BrokenDefinition>, String> {
+    match fs::read(committed_root.join(BROKEN_FILE)) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| e.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn publish_error(file: &SubtreeFile, error: io::Error) -> String {
+    format!("Cannot publish library file {}: {error}", file.path)
 }
 
 fn publish(
@@ -146,20 +308,20 @@ fn real_dir(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn write_file(root: &Path, file: &SubtreeFile) -> Result<(), String> {
+fn write_file(root: &Path, file: &SubtreeFile) -> io::Result<()> {
     let path = root.join(&file.path);
-    fs::create_dir_all(path.parent().ok_or("missing library file parent")?)
-        .map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-        .and_then(|mut output| output.write_all(&file.data))
-        .map_err(|error| format!("Cannot publish library file {}: {error}", path.display()))?;
+        .open(&path)?
+        .write_all(&file.data)?;
     #[cfg(unix)]
     if file.executable {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
 }
@@ -219,7 +381,11 @@ fn walk_package(checkout: &Path, relative: &Path, out: &mut Vec<PathBuf>) -> Res
     Ok(())
 }
 
-fn ignored_files(checkout: &Path, committed: &Path) -> Result<Vec<SubtreeFile>, String> {
+fn ignored_files(
+    checkout: &Path,
+    committed: &Path,
+    broken: &[BrokenDefinition],
+) -> Result<Vec<SubtreeFile>, String> {
     let local = Path::new(project_source::PROJECT_DIR);
     if !directory_present(&checkout.join(local))? {
         return Ok(Vec::new());
@@ -230,20 +396,20 @@ fn ignored_files(checkout: &Path, committed: &Path) -> Result<Vec<SubtreeFile>, 
         let name = kind.dir();
         let local_kind = local.join(name);
         let local_entries = entries(&checkout.join(&local_kind))?;
-        if local_entries.is_empty() {
+        let broken = broken.iter().filter(|broken| broken.kind == kind);
+        if local_entries.is_empty() || broken.clone().any(|broken| broken.name.is_none()) {
             continue;
         }
         let sealed_names: BTreeSet<_> = entries(&committed.join(name))?
             .into_iter()
             .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
             .collect();
-        let primary = match kind {
-            LibraryKind::Skill => Some("SKILL.md"),
-            LibraryKind::Workflow => Some("workflow.yaml"),
-            _ => None,
-        };
+        let primary = kind.package_file();
         for entry in local_entries {
-            if sealed_names.contains(&entry.file_name().to_string_lossy().to_ascii_lowercase()) {
+            let relative = Path::new(name).join(entry.file_name());
+            if sealed_names.contains(&entry.file_name().to_string_lossy().to_ascii_lowercase())
+                || broken.clone().any(|broken| broken.defines(&relative))
+            {
                 continue;
             }
             let ty = entry.file_type().map_err(|e| e.to_string())?;
@@ -320,6 +486,57 @@ fn ignored_files(checkout: &Path, committed: &Path) -> Result<Vec<SubtreeFile>, 
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    fn export_files(paths: &[&str]) -> (tempfile::TempDir, Vec<BrokenDefinition>) {
+        let staged = tempfile::tempdir().unwrap();
+        let files = paths
+            .iter()
+            .map(|path| SubtreeFile {
+                path: (*path).to_owned(),
+                data: b"content".to_vec(),
+                executable: false,
+            })
+            .collect();
+        let broken = export(
+            staged.path(),
+            Subtree {
+                files,
+                unsupported: Vec::new(),
+            },
+        )
+        .unwrap();
+        (staged, broken)
+    }
+
+    #[test]
+    fn case_aliases_inside_a_package_break_it_on_every_file_system() {
+        for (first, second, alias) in [
+            ("references/A.md", "References/B.md", "References"),
+            ("references/a.md", "references/A.md", "references/A.md"),
+        ] {
+            let (staged, broken) = export_files(&[
+                "skills/aliased/SKILL.md",
+                &format!("skills/aliased/{first}"),
+                &format!("skills/aliased/{second}"),
+                "skills/healthy/SKILL.md",
+                "skills/healthy/references/A.md",
+                "skills/healthy/references/B.md",
+            ]);
+            assert_eq!(broken.len(), 1, "{broken:?}");
+            assert_eq!(broken[0].name.as_deref(), Some("aliased"));
+            assert_eq!(broken[0].path, format!("skills/aliased/{alias}"));
+            assert!(!staged.path().join("skills/aliased").exists());
+            assert!(staged
+                .path()
+                .join("skills/healthy/references/B.md")
+                .is_file());
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]

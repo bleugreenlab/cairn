@@ -3648,8 +3648,36 @@ mod tests {
     }
 
     #[test]
+    fn a_default_two_operations_moved_apart_is_refused_without_settling_the_store() {
+        let (_dir, store, local, git_side) = conflicted_bookmark_fixture();
+        runtime().block_on(async {
+            let repo = load_repo_at_head(&store).await.unwrap();
+            let mut sides = Vec::new();
+            for commit in [&local, &git_side] {
+                let mut tx = repo.start_transaction();
+                tx.repo_mut().set_local_bookmark_target(
+                    RefName::new("main"),
+                    RefTarget::normal(CommitId::try_from_hex(commit).unwrap()),
+                );
+                sides.push(tx);
+            }
+            for tx in sides {
+                tx.commit("concurrent default move").await.unwrap();
+            }
+        });
+        let split = op_heads(&store);
+        assert_eq!(split.len(), 2, "fixture must have concurrent operations");
+        let error = jj::recorded_default_base(&store, "main").unwrap_err();
+        assert!(error.contains("different commits"), "{error}");
+        for head in &split {
+            assert!(error.contains(head), "{error}");
+        }
+        assert_eq!(op_heads(&store), split, "the read settled nothing");
+    }
+
+    #[test]
     fn literal_reads_refuse_divergent_operations_without_publishing_a_merge() {
-        let (_dir, store, local, _) = conflicted_bookmark_fixture();
+        let (dir, store, local, _) = conflicted_bookmark_fixture();
         runtime().block_on(async {
             let repo = load_repo_at_head(&store).await.unwrap();
             let parent_id = CommitId::try_from_hex(&local).unwrap();
@@ -3685,10 +3713,16 @@ mod tests {
             assert_eq!(before.len(), 2, "fixture must have concurrent operations");
 
             let expected = before.iter().map(|head| head.hex()).collect::<Vec<_>>();
-            let error = jj::recorded_default_base(&store, "main").unwrap_err();
-            for head in &expected {
-                assert!(error.contains(head), "{error}");
-            }
+            assert_eq!(
+                jj::recorded_default_base(&store, "main").unwrap().commit,
+                git_rev(&dir.path().join("project"), "main"),
+                "both sides agree on main"
+            );
+            assert_eq!(
+                jj::recorded_default_base(&store, "left").unwrap().commit,
+                left_commit.id().hex(),
+                "only one side moved it"
+            );
             for coordinate in ["main", "agent/x"] {
                 let error = resolve_coordinate(&store, coordinate).await.unwrap_err();
                 assert_eq!(

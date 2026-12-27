@@ -128,7 +128,12 @@ pub(super) fn workspace_write_ack(
 ) -> String {
     let shadowing = roots.project.as_ref().filter(|project| {
         project.trust.is_trusted()
-            && library_plan::definition_exists(&project.definitions_root.join(kind.dir()), kind, id)
+            && (roots.broken_definition(kind, id).is_some()
+                || library_plan::definition_exists(
+                    &project.definitions_root.join(kind.dir()),
+                    kind,
+                    id,
+                ))
     });
     match shadowing {
         Some(project) => format!(

@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use jj_lib::git_backend::GitBackend;
+use jj_lib::op_store::{OperationId, RefTarget};
 use jj_lib::operation::Operation;
 use jj_lib::repo::{ReadonlyRepo, RepoLoader};
 use jj_lib::view::View;
@@ -62,6 +63,59 @@ pub(crate) async fn settled_repo(
     path: &Path,
 ) -> Result<Arc<ReadonlyRepo>, CoordinateResolutionError> {
     CACHE.settled_repo(path).await
+}
+
+// WHY: merging the heads would publish an operation from a read. One name's target follows from
+// the views alone unless two heads moved that name apart, which stays an error.
+pub(crate) async fn unsettled_target(
+    path: &Path,
+    heads: &[String],
+    target: impl Fn(&View) -> RefTarget,
+) -> Result<RefTarget, String> {
+    let store = store(path)?;
+    let target_at = async |operation: &Operation| {
+        operation
+            .view()
+            .await
+            .map(|view| target(&view))
+            .map_err(|error| error.to_string())
+    };
+    let mut operations = Vec::with_capacity(heads.len());
+    for head in heads {
+        let id = OperationId::try_from_hex(head)
+            .ok_or_else(|| format!("`{head}` is not a hexadecimal operation ID"))?;
+        operations.push(crate::load_operation(&store.loader, &id).await?);
+    }
+    let Some(first) = operations.first() else {
+        return Err("the store has no operation heads".into());
+    };
+    let mut merged = target_at(first).await?;
+    for index in 1..operations.len() {
+        let other = target_at(&operations[index]).await?;
+        if other == merged {
+            continue;
+        }
+        let ancestors = jj_lib::op_walk::closest_common_ancestors(
+            operations[..index].iter().cloned(),
+            [operations[index].clone()],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut unmoved = Vec::with_capacity(ancestors.len());
+        for ancestor in &ancestors {
+            unmoved.push(target_at(ancestor).await?);
+        }
+        if !unmoved.is_empty() && unmoved.iter().all(|base| *base == merged) {
+            merged = other;
+        } else if unmoved.is_empty() || unmoved.iter().any(|base| *base != other) {
+            return Err(format!(
+                "{} concurrent operations moved it to different commits ({})",
+                heads.len(),
+                heads.join(", ")
+            ));
+        }
+    }
+    Ok(merged)
 }
 
 pub fn forget_cached_store(repository_path: &Path) {
