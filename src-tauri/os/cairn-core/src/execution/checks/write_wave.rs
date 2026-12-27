@@ -184,6 +184,7 @@ pub fn split_write_check_batch_outcome(
             output,
             metadata,
             mutation_delta,
+            tracked_modifications,
             ..
         } => {
             let decoded = serde_json::from_str::<
@@ -195,17 +196,36 @@ pub fn split_write_check_batch_outcome(
                         .into_iter()
                         .map(|item| {
                             let provenance = metadata.for_batch_item(&item);
-                            if let Some(stop) = &item.stop {
-                                return Err(stopped_command_failure(
-                                    stop, &item.body, provenance, account,
-                                ));
-                            }
                             let mut output = item.body;
                             append_sandbox_denial_evidence(&mut output, &item.sandbox_denials);
                             append_tracked_modification_evidence(
                                 &mut output,
                                 item.tracked_modifications.as_ref(),
+                                provenance
+                                    .checkout_settlement
+                                    .as_ref()
+                                    .is_some_and(|settlement| settlement.cleanup_failure.is_some()),
                             );
+                            if provenance
+                                .checkout_settlement
+                                .as_ref()
+                                .is_some_and(|settlement| settlement.cleanup_failure.is_some())
+                            {
+                                cairn_checks::failure::append_unsettled_check_batch_evidence(
+                                    &mut output,
+                                    tracked_modifications.as_ref(),
+                                );
+                            }
+                            cairn_checks::failure::check_checkout_settlement(
+                                &mut output,
+                                item.exit_code,
+                                &provenance,
+                            )?;
+                            if let Some(stop) = &item.stop {
+                                return Err(stopped_command_failure(
+                                    stop, &output, provenance, account,
+                                ));
+                            }
                             Ok(CheckExecResult {
                                 unapplied_changes: item
                                     .tracked_modifications

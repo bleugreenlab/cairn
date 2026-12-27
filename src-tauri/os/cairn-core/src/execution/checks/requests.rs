@@ -3903,6 +3903,7 @@ pub mod testing {
                 checkout_commit: None,
                 test_phase: None,
                 build_job_processes: None,
+                checkout_settlement: None,
             },
             mutation_delta: None,
             sandbox_denials: Vec::new(),

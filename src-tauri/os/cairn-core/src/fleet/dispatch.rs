@@ -41,7 +41,21 @@ pub fn scrub_cell_outcome(outcome: &mut CellOutcome) {
         return;
     }
     match outcome {
-        CellOutcome::Completed { output, .. } => sanitizer.text_in_place(output),
+        CellOutcome::Completed {
+            output, metadata, ..
+        } => {
+            sanitizer.text_in_place(output);
+            if let Some(settlement) = &mut metadata.checkout_settlement {
+                for diagnostic in settlement
+                    .cleanup_failure
+                    .iter_mut()
+                    .chain(settlement.publication_failure.iter_mut())
+                    .chain(&mut settlement.excluded_nested_repositories)
+                {
+                    sanitizer.text_in_place(diagnostic);
+                }
+            }
+        }
         CellOutcome::Unavailable { diagnostic, .. }
         | CellOutcome::FailedAfterExecution { diagnostic, .. }
         | CellOutcome::StorageFailure { diagnostic, .. } => sanitizer.text_in_place(diagnostic),
@@ -661,59 +675,72 @@ impl DispatchFleetInternal for Fleet {
                         output,
                         metadata,
                         mutation_delta: None,
-                        tracked_modifications: None,
+                        tracked_modifications,
                         ..
-                    } => match serde_json::from_str::<
-                        Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>,
-                    >(output)
+                    } if tracked_modifications.is_none()
+                        || metadata
+                            .checkout_settlement
+                            .as_ref()
+                            .is_some_and(|settlement| settlement.cleanup_failure.is_some()) =>
                     {
-                        Ok(results) if results.len() == keys.len() => {
-                            for (key, result) in keys.iter().zip(results) {
-                                let item_meta = metadata.for_batch_item(&result);
-                                settle_at_end(
-                                    key,
-                                    settled(CellOutcome::Completed {
-                                        request_id: leader.0.clone(),
-                                        attempt_id: leader.1.clone(),
-                                        exit_code: result.exit_code,
-                                        output: result.body,
-                                        timed_out: result.timed_out,
-                                        metadata: item_meta,
-                                        mutation_delta: None,
-                                        sandbox_denials: result.sandbox_denials,
-                                        tracked_modifications: result.tracked_modifications,
-                                        node_scratch: None,
-                                    }),
-                                );
+                        match serde_json::from_str::<
+                            Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>,
+                        >(output)
+                        {
+                            Ok(results) if results.len() == keys.len() => {
+                                for (key, mut result) in keys.iter().zip(results) {
+                                    let item_meta = metadata.for_batch_item(&result);
+                                    cairn_checks::failure::append_unsettled_check_batch_evidence(
+                                        &mut result.body,
+                                        tracked_modifications.as_ref(),
+                                    );
+                                    settle_at_end(
+                                        key,
+                                        settled(CellOutcome::Completed {
+                                            request_id: leader.0.clone(),
+                                            attempt_id: leader.1.clone(),
+                                            exit_code: result.exit_code,
+                                            output: result.body,
+                                            timed_out: result.timed_out,
+                                            metadata: item_meta,
+                                            mutation_delta: None,
+                                            sandbox_denials: result.sandbox_denials,
+                                            tracked_modifications: result.tracked_modifications,
+                                            node_scratch: None,
+                                        }),
+                                    );
+                                }
+                            }
+                            Ok(results) => {
+                                let failure = CellOutcome::FailedAfterExecution {
+                                    request_id: leader.0.clone(),
+                                    attempt_id: leader.1.clone(),
+                                    diagnostic: format!(
+                                        "executor returned {} item outcomes for {} claimed checks",
+                                        results.len(),
+                                        keys.len()
+                                    ),
+                                    started_at_unix_ms: None,
+                                };
+                                for key in &keys {
+                                    settle_at_end(key, settled(failure.clone()));
+                                }
+                            }
+                            Err(error) => {
+                                let failure = CellOutcome::FailedAfterExecution {
+                                    request_id: leader.0.clone(),
+                                    attempt_id: leader.1.clone(),
+                                    diagnostic: format!(
+                                        "decode typed check batch outcomes: {error}"
+                                    ),
+                                    started_at_unix_ms: None,
+                                };
+                                for key in &keys {
+                                    settle_at_end(key, settled(failure.clone()));
+                                }
                             }
                         }
-                        Ok(results) => {
-                            let failure = CellOutcome::FailedAfterExecution {
-                                request_id: leader.0.clone(),
-                                attempt_id: leader.1.clone(),
-                                diagnostic: format!(
-                                    "executor returned {} item outcomes for {} claimed checks",
-                                    results.len(),
-                                    keys.len()
-                                ),
-                                started_at_unix_ms: None,
-                            };
-                            for key in &keys {
-                                settle_at_end(key, settled(failure.clone()));
-                            }
-                        }
-                        Err(error) => {
-                            let failure = CellOutcome::FailedAfterExecution {
-                                request_id: leader.0.clone(),
-                                attempt_id: leader.1.clone(),
-                                diagnostic: format!("decode typed check batch outcomes: {error}"),
-                                started_at_unix_ms: None,
-                            };
-                            for key in &keys {
-                                settle_at_end(key, settled(failure.clone()));
-                            }
-                        }
-                    },
+                    }
                     CellOutcome::Completed {
                         tracked_modifications: Some(_),
                         ..

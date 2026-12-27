@@ -1730,14 +1730,20 @@ pub fn append_sandbox_denial_evidence(
 pub fn append_tracked_modification_evidence(
     output: &mut String,
     evidence: Option<&cairn_common::executor_protocol::TrackedModificationEvidence>,
+    cleanup_failed: bool,
 ) {
     let Some(evidence) = evidence else { return };
     if !output.is_empty() {
         output.push_str("\n\n");
     }
 
+    let discard = if cleanup_failed || evidence.index_restore_failure.is_some() {
+        "checkout cleanup was not verified"
+    } else {
+        "changes were discarded"
+    };
     output.push_str(&format!(
-        "note: check modified tracked paths: {} ({} files, +{} -{}); changes were discarded",
+        "note: check modified tracked paths: {} ({} files, +{} -{}); {discard}",
         evidence.paths.join(", "),
         evidence.files_changed,
         evidence.lines_added,
@@ -1746,6 +1752,49 @@ pub fn append_tracked_modification_evidence(
     if let Some(failure) = &evidence.index_restore_failure {
         output.push_str(&format!("\nnote: {failure}"));
     }
+}
+
+pub fn append_unsettled_check_batch_evidence(
+    output: &mut String,
+    evidence: Option<&cairn_common::executor_protocol::TrackedModificationEvidence>,
+) {
+    let Some(evidence) = evidence else { return };
+    output.push_str(&format!(
+        "\n\nThe check batch modified tracked paths; checkout cleanup was not verified: {}",
+        evidence.paths.join(", ")
+    ));
+    if let Some(failure) = &evidence.index_restore_failure {
+        output.push_str(&format!("\n{failure}"));
+    }
+}
+
+pub fn check_checkout_settlement(
+    output: &mut String,
+    exit_code: Option<i32>,
+    metadata: &cairn_common::executor_protocol::CellExecutionMeta,
+) -> Result<(), CheckExecutionFailure> {
+    let Some(settlement) = &metadata.checkout_settlement else {
+        return Ok(());
+    };
+    let notes = settlement.notes().join("\n");
+    if settlement.has_failure() {
+        let exit = exit_code.map_or_else(
+            || "without an exit code".into(),
+            |code| format!("with exit code {code}"),
+        );
+        return Err(CheckExecutionFailure::Substrate(
+            SubstrateFailure::new(
+                SubstrateFailureShape::Result,
+                format!("Check command finished {exit}, but its checkout did not settle.\n\n{output}\n\n{notes}"),
+            )
+            .ran_as(metadata.clone()),
+        ));
+    }
+    if !notes.is_empty() {
+        output.push_str("\n\n");
+        output.push_str(&notes);
+    }
+    Ok(())
 }
 
 pub fn stopped_command_failure(
@@ -1836,19 +1885,11 @@ fn outcome_result(
     }
     match outcome {
         CellOutcome::Completed {
-            output, metadata, ..
-        } if metadata.stop.is_some() => Err(stopped_command_failure(
-            metadata.stop.as_ref().expect("guarded"),
-            &output,
-            metadata.clone(),
-            account,
-        )),
-        CellOutcome::Completed {
             exit_code,
             mut output,
             timed_out,
             metadata,
-            mutation_delta: None,
+            mutation_delta,
             sandbox_denials,
             tracked_modifications,
             ..
@@ -1857,7 +1898,27 @@ fn outcome_result(
                 .duration_ms
                 .map(|duration| i64::try_from(duration).unwrap_or(i64::MAX));
             append_sandbox_denial_evidence(&mut output, &sandbox_denials);
-            append_tracked_modification_evidence(&mut output, tracked_modifications.as_ref());
+            append_tracked_modification_evidence(
+                &mut output,
+                tracked_modifications.as_ref(),
+                metadata
+                    .checkout_settlement
+                    .as_ref()
+                    .is_some_and(|settlement| settlement.cleanup_failure.is_some()),
+            );
+            check_checkout_settlement(&mut output, exit_code, &metadata)?;
+            if let Some(stop) = metadata.stop.clone() {
+                return Err(stopped_command_failure(&stop, &output, metadata, account));
+            }
+            if let Some(delta) = mutation_delta {
+                return Err(CheckExecutionFailure::substrate(
+                    SubstrateFailureShape::Result,
+                    format!(
+                        "cell produced mutation delta {} based on {}",
+                        delta.delta_commit, delta.base_commit
+                    ),
+                ));
+            }
             Ok(CheckExecResult {
                 unapplied_changes: tracked_modifications
                     .map(|evidence| evidence.paths)
@@ -1869,16 +1930,6 @@ fn outcome_result(
                 provenance: Some(metadata),
             })
         }
-        CellOutcome::Completed {
-            mutation_delta: Some(delta),
-            ..
-        } => Err(CheckExecutionFailure::substrate(
-            SubstrateFailureShape::Result,
-            format!(
-                "cell produced mutation delta {} based on {}",
-                delta.delta_commit, delta.base_commit
-            ),
-        )),
         CellOutcome::FailedAfterExecution { diagnostic, .. } => {
             Err(CheckExecutionFailure::substrate(
                 SubstrateFailureShape::Result,

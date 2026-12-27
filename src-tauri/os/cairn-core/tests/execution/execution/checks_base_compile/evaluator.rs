@@ -905,6 +905,7 @@ note: function defined here
                                 checkout_commit: None,
                                 test_phase: None,
                                 build_job_processes: None,
+                                checkout_settlement: None,
                             }),
                             publication: Some(shared.clone()),
                             unapplied_changes: Vec::new(),
@@ -1333,6 +1334,7 @@ error: script \"test:rust:full\" exited with code 101
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         }
     }
 

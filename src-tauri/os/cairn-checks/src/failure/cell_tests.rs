@@ -1473,6 +1473,73 @@ fn lowercase_denial_in_lane_output_stays_an_ordinary_red() {
 }
 
 #[test]
+fn checkout_settlement_failure_is_not_a_check_verdict_in_either_wire_shape() {
+    let account = cairn_fleet::execution_lifetime::CellAccount::default();
+    let outcome = CellOutcome::Completed {
+        request_id: "request".into(),
+        attempt_id: "attempt".into(),
+        exit_code: Some(0),
+        output: "all tests passed".into(),
+        timed_out: false,
+        metadata: serde_json::from_value(serde_json::json!({
+            "slotId": "slot", "cellEpoch": 1, "startedAtUnixMs": 2, "finishedAtUnixMs": 3,
+            "checkoutSettlement": {"cleanupFailure": "index.lock exists"},
+        }))
+        .unwrap(),
+        mutation_delta: None,
+        sandbox_denials: Vec::new(),
+        tracked_modifications: Some(
+            cairn_common::executor_protocol::TrackedModificationEvidence {
+                paths: vec!["Cargo.lock".into()],
+                files_changed: 1,
+                lines_added: 1,
+                lines_deleted: 0,
+                index_restore_failure: None,
+            },
+        ),
+        node_scratch: None,
+    };
+    let Err(CheckExecutionFailure::Substrate(failure)) =
+        check_result_from_cell_outcome(outcome, &account, || 0)
+    else {
+        panic!("a zero exit with a dirty checkout must not become a check verdict");
+    };
+    assert_eq!(
+        substrate_failure_kind(&failure),
+        CheckFailureKind::Infrastructure
+    );
+    let diagnostic = failure.diagnostic();
+    for evidence in [
+        "exit code 0",
+        "all tests passed",
+        "Cargo.lock",
+        "index.lock exists",
+    ] {
+        assert!(diagnostic.contains(evidence), "{diagnostic}");
+    }
+    assert!(
+        !diagnostic.contains("changes were discarded"),
+        "{diagnostic}"
+    );
+
+    let legacy = CellOutcome::FailedAfterExecution {
+        request_id: "request".into(),
+        attempt_id: "attempt".into(),
+        diagnostic: "older executor could not restore the checkout".into(),
+        started_at_unix_ms: Some(2),
+    };
+    let Err(CheckExecutionFailure::Substrate(failure)) =
+        check_result_from_cell_outcome(legacy, &account, || 0)
+    else {
+        panic!("a legacy failure must not become a check verdict");
+    };
+    assert!(failure
+        .diagnostic()
+        .contains("older executor could not restore the checkout"));
+    assert!(failure.provenance().is_none());
+}
+
+#[test]
 fn tracked_modification_evidence_is_legible_without_overwriting_command_output() {
     let mut output = "cargo check failed with code 101".to_string();
     append_tracked_modification_evidence(
@@ -1486,6 +1553,7 @@ fn tracked_modification_evidence_is_legible_without_overwriting_command_output()
                 index_restore_failure: None,
             },
         ),
+        false,
     );
 
     assert!(output.starts_with("cargo check failed with code 101"));
@@ -1507,8 +1575,10 @@ fn an_index_restore_failure_is_named_beside_the_discard() {
                 ),
             },
         ),
+        false,
     );
 
+    assert!(output.contains("checkout cleanup was not verified"));
     assert!(output.ends_with("1 path(s) may still be staged"));
 }
 
@@ -1620,6 +1690,7 @@ fn a_macos_row_records_the_lanes_attested_nested_seatbelt_state() {
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         }
     };
     assert_eq!(

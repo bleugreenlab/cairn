@@ -3212,6 +3212,7 @@ pub fn oom_killed_for_test(
         checkout_commit: None,
         test_phase: None,
         build_job_processes: None,
+        checkout_settlement: None,
     }
 }
 
@@ -7345,6 +7346,7 @@ mod tests {
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         };
         for round in 0..20 {
             let identity = CommandResourceIdentity {
@@ -7433,6 +7435,7 @@ mod tests {
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         };
 
         observe_completed(
@@ -8108,6 +8111,7 @@ mod tests {
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         }
     }
 

@@ -12170,6 +12170,13 @@ pub struct LearnedResourceEstimate {
 /// to execute ordinary work; the runner refuses local enrollment while one can
 /// still run agent code on its machine.
 ///
+/// Checkout settlement is negotiated by the additive Ready flag, without a
+/// version bump so a new executor can still reach a legacy runner's Ready.
+/// Without the flag, a settlement failure is sent as the legacy
+/// FailedAfterExecution; exclusion notices ride in command output so the
+/// delta still reaches the legacy publisher. On a modern link the command
+/// outcome and settlement remain separate. A new runner receiving an old executor's failure cannot
+/// recover output or infer cleanup details the old executor did not send.
 /// Bucket projections can use the executor's verified warm-cache lookup before
 /// fetching a missing blob. The manifests, fetch authorization and results retain
 /// their existing wire forms, so an older executor receives the same requests.
@@ -17378,6 +17385,42 @@ pub struct CellExecutionMeta {
     pub test_phase: Option<TestPhaseMeasurement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_job_processes: Option<BuildJobProcesses>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_settlement: Option<CheckoutSettlement>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutSettlement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_nested_repositories: Vec<String>,
+}
+
+impl CheckoutSettlement {
+    pub fn has_failure(&self) -> bool {
+        self.cleanup_failure.is_some() || self.publication_failure.is_some()
+    }
+
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(failure) = &self.cleanup_failure {
+            notes.push(format!("Checkout cleanup failed: {failure}"));
+        }
+        if let Some(failure) = &self.publication_failure {
+            notes.push(format!("Checkout publication failed: {failure}"));
+        }
+        if !self.excluded_nested_repositories.is_empty() {
+            notes.push(format!(
+                "Excluded nested repositories from the commit; their files were not committed: {}",
+                self.excluded_nested_repositories.join(", ")
+            ));
+        }
+        notes
+    }
 }
 
 // WHY: Per-job memory is measured per process, not as a tree peak divided by jobs. One job tree
@@ -28358,6 +28401,8 @@ pub enum ExecutorMessage {
         listener: Option<ExecutorListenerAdvertisement>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         github_probe_repositories: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checkout_settlement: bool,
     },
     ObjectChannelUpdated {
         credential: ObjectChannelCredential,
@@ -29722,6 +29767,7 @@ mod tests {
                     cert_sha256: vec!["a".repeat(64)],
                 }),
                 github_probe_repositories: vec!["https://github.com/bleugreen/tm-cards".into()],
+                checkout_settlement: true,
             },
             ExecutorMessage::ObjectChannelUpdated {
                 credential: ObjectChannelCredential {
@@ -33218,6 +33264,7 @@ mod tests {
                         checkout_commit: None,
                         test_phase: None,
                         build_job_processes: None,
+                        checkout_settlement: None,
                     }),
                     cached: false,
                     subscriber_count: 1,
@@ -35654,6 +35701,7 @@ mod tests {
                 checkout_commit: None,
                 test_phase: None,
                 build_job_processes: None,
+                checkout_settlement: None,
             },
             mutation_delta: Some(Box::new(MutationDelta {
                 base_commit: "b".into(),

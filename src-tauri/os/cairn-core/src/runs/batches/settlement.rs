@@ -290,6 +290,19 @@ impl SettledRunBatch {
         }
     }
 
+    fn with_checkout_settlement(
+        mut self,
+        settlement: Option<&cairn_common::executor_protocol::CheckoutSettlement>,
+    ) -> Self {
+        if settlement.is_some_and(|settlement| settlement.has_failure()) {
+            self.verdict = "checkout settlement failed".into();
+            self.batch = Some(cairn_common::read::RunItemStatus::failed(
+                cairn_common::read::RunItemEnd::Exited,
+            ));
+        }
+        self
+    }
+
     fn with_over_ceiling(mut self, over_ceiling: Option<cairn_common::read::OverCeiling>) -> Self {
         self.over_ceiling = over_ceiling;
         self
@@ -1181,6 +1194,9 @@ pub async fn settle_run_batch(
         result.prepend(&format!("{line}\n\n"));
     }
     let residence_note = notes.and_then(PlacementNotes::executed);
+    let checkout_settlement = execution.and_then(|meta| meta.checkout_settlement.as_ref());
+    let cleanup_failed =
+        checkout_settlement.is_some_and(|settlement| settlement.cleanup_failure.is_some());
     let (modified_paths, index_restore_failures) = discarded_tracked_work(
         routed_tracked_modifications.iter().chain(
             outcomes
@@ -1189,15 +1205,39 @@ pub async fn settle_run_batch(
         ),
     );
 
+    if let Some(settlement) = checkout_settlement {
+        for note in settlement.notes() {
+            if !result.is_empty() {
+                result.push_str("\n\n");
+            }
+            result.push_str(&note);
+        }
+        if s.commit_msg.is_some()
+            && routed_delta.is_none()
+            && settlement.publication_failure.is_none()
+            && !settlement.excluded_nested_repositories.is_empty()
+        {
+            result.push_str("\n\nNo commit was made: there were no other changes to commit.");
+        }
+    }
     if s.discards_tracked_changes(residence) {
         if !modified_paths.is_empty() {
             if !result.is_empty() {
                 result.push_str("\n\n");
             }
+            let discard = if cleanup_failed {
+                "checkout cleanup was not verified"
+            } else {
+                "the mutation was discarded when the batch ended"
+            };
             result.push_str(&format!(
-                "Verdict-only run modified {} tracked path(s); the mutation was discarded when the batch ended: {}",
+                "Verdict-only run modified {} tracked path(s); {discard}: {}",
                 modified_paths.len(),
-                modified_paths.iter().cloned().collect::<Vec<_>>().join(", ")
+                modified_paths
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         for failure in &index_restore_failures {
@@ -1234,6 +1274,7 @@ pub async fn settle_run_batch(
             result.push_str("(no output)");
         }
         return SettledRunBatch::settled(result, outcomes, s.item_count)
+            .with_checkout_settlement(checkout_settlement)
             .with_over_ceiling(over_ceiling);
     }
 
@@ -1278,7 +1319,20 @@ pub async fn settle_run_batch(
                     message: if (routed_delta.is_some() || routed_tracked_modifications.is_some())
                         && s.commit_msg.is_none()
                     {
-                        home_discard_message(&modified_paths, &index_restore_failures)
+                        if cleanup_failed {
+                            let paths = modified_paths
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if paths.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Run modified tracked paths; checkout cleanup was not verified: {paths}")
+                            }
+                        } else {
+                            home_discard_message(&modified_paths, &index_restore_failures)
+                        }
                     } else {
                         String::new()
                     },
@@ -1586,7 +1640,9 @@ pub async fn settle_run_batch(
     if result.is_empty() {
         result.push_str("(no output)");
     }
-    SettledRunBatch::settled(result, outcomes, s.item_count).with_over_ceiling(over_ceiling)
+    SettledRunBatch::settled(result, outcomes, s.item_count)
+        .with_checkout_settlement(checkout_settlement)
+        .with_over_ceiling(over_ceiling)
 }
 
 #[doc(hidden)]

@@ -149,6 +149,71 @@ mod compile_footer_tests {
         }
     }
 
+    #[tokio::test]
+    async fn checkout_settlement_keeps_finished_items_and_unverified_discard_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, _) =
+            cairn_core::runs::batches::adopted::parked_cancel_testing::fixture(root.path()).await;
+        let mut record = PersistedSettlement::for_test(None, None, None);
+        record.verdict_only = true;
+        let item = ProcessBatchItemOutcome {
+            exit_code: Some(0),
+            succeeded: true,
+            ..failed_item("finished stdout and stderr")
+        };
+        let mut outcome = completed(&[item]);
+        let baseline =
+            testing::settle_routed_result(&orch, "compile-run", &record, 1, outcome.clone()).await;
+        let CellOutcome::Completed {
+            metadata,
+            tracked_modifications,
+            ..
+        } = &mut outcome
+        else {
+            unreachable!()
+        };
+        metadata.checkout_settlement = Some(cairn_common::executor_protocol::CheckoutSettlement {
+            cleanup_failure: Some("index.lock exists".into()),
+            ..Default::default()
+        });
+        *tracked_modifications = Some(
+            cairn_common::executor_protocol::TrackedModificationEvidence {
+                paths: vec!["tracked.txt".into()],
+                files_changed: 1,
+                lines_added: 1,
+                lines_deleted: 0,
+                index_restore_failure: None,
+            },
+        );
+        let result = testing::settle_routed_result(&orch, "compile-run", &record, 1, outcome).await;
+        assert_eq!(result.items, baseline.items);
+        assert_eq!(result.verdict, "checkout settlement failed");
+        assert!(
+            result.text.contains("finished stdout and stderr"),
+            "{}",
+            result.text
+        );
+        assert!(
+            result
+                .text
+                .contains("Checkout cleanup failed: index.lock exists"),
+            "{}",
+            result.text
+        );
+        assert!(
+            result
+                .text
+                .contains("checkout cleanup was not verified: tracked.txt"),
+            "{}",
+            result.text
+        );
+        assert!(
+            !result.text.contains("the mutation was discarded"),
+            "{}",
+            result.text
+        );
+    }
+
     #[test]
     fn only_a_failed_process_with_executor_platform_supplies_compile_evidence() {
         let baseline = failed_item(DIAGNOSTIC);

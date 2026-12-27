@@ -500,6 +500,7 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
             stop: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         },
         mutation_delta: None,
         sandbox_denials: Vec::new(),

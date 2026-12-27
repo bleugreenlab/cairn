@@ -3109,6 +3109,7 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         },
         mutation_delta: Some(Box::new(cairn_common::executor_protocol::MutationDelta {
             base_commit: "base".to_string(),
@@ -3678,6 +3679,7 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
         checkout_commit: None,
         test_phase: None,
         build_job_processes: None,
+        checkout_settlement: None,
     };
     let results = run_planned_checks(
         db.clone(),
@@ -4285,6 +4287,7 @@ fn exec_on_executor(
             checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
+            checkout_settlement: None,
         }),
         publication: None,
         unapplied_changes: Vec::new(),
