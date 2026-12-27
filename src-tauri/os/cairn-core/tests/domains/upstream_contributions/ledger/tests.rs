@@ -1,6 +1,6 @@
 use cairn_core::upstream_contributions::ledger::*;
 use cairn_core_base::storage::{LocalDb, RowExt};
-use cairn_db::storage::fork_ledger::{self as store, Mark, Method, NewMark, Source};
+use cairn_db::storage::fork_ledger::{self as store, Cursor, Mark, Method, NewMark, Source};
 use cairn_db::storage::upstream_contributions::{self as contributions, ContributionRow};
 use cairn_vcs::jj::StoreGit;
 use std::fs;
@@ -196,6 +196,154 @@ async fn mark_rows(db: &LocalDb) -> i64 {
     .unwrap()
 }
 
+async fn fork_reapplies_upstream_patch(
+    f: &Fixture,
+    db: &LocalDb,
+    padding: usize,
+) -> (String, String) {
+    git(&f.repo, &["checkout", "upstream"]);
+    let upstream_change = commit(&f.repo, "upstream-change", "upstream change\n");
+    for i in 0..padding {
+        commit(&f.repo, "padding", &format!("{i}\n"));
+    }
+    git(&f.repo, &["branch", "-f", "main", &f.base]);
+    git(&f.repo, &["checkout", "main"]);
+    git(&f.repo, &["merge", "--ff-only", "upstream"]);
+    git(&f.repo, &["revert", "--no-edit", &upstream_change]);
+    let reverted = git(&f.repo, &["rev-parse", "HEAD"]);
+    let landing = commit(&f.repo, "upstream-change", "upstream change\n");
+    let h = f.history();
+    assert_eq!(h.commits, [landing.as_str(), reverted.as_str()]);
+    assert!(store::mark_upstreamed(
+        db,
+        NewMark {
+            project_id: "p",
+            fork_commit: &reverted,
+            issue_id: None,
+            contribution_id: None,
+            upstream_full_name: "owner/repo",
+            upstream_sha: &upstream_change,
+            method: Method::Manual,
+            evidence: "Exclude the revert from patch comparison",
+            marked_by: "operator",
+            marked_at_ms: 1,
+        },
+    )
+    .await
+    .unwrap());
+    (landing, upstream_change)
+}
+
+#[tokio::test]
+async fn scan_matches_reapplied_patch_at_synced_upstream_tip() {
+    let f = Fixture::new();
+    let db = f.db().await;
+    let (landing, upstream_change) = fork_reapplies_upstream_patch(&f, &db, 0).await;
+    scan_fixture(&f, &db).await.unwrap();
+    assert_eq!(
+        evidence(&db, &landing).await,
+        (Method::PatchId.as_str().to_owned(), upstream_change)
+    );
+}
+
+#[tokio::test]
+async fn scan_matches_reapplied_patch_after_upstream_advances() {
+    let f = Fixture::new();
+    let db = f.db().await;
+    let (landing, upstream_change) = fork_reapplies_upstream_patch(&f, &db, 0).await;
+    git(&f.repo, &["checkout", "upstream"]);
+    let tip = commit(&f.repo, "unrelated", "unrelated upstream change\n");
+
+    scan_tips(&f, &db).await.unwrap();
+
+    assert_eq!(
+        evidence(&db, &landing).await,
+        (Method::PatchId.as_str().to_owned(), upstream_change)
+    );
+    assert_eq!(scanned_through(&db).await, tip);
+}
+
+#[tokio::test]
+async fn scan_retries_legacy_coverage_after_upstream_advances() {
+    let f = Fixture::new();
+    let db = f.db().await;
+    let (landing, upstream_change) = fork_reapplies_upstream_patch(&f, &db, 0).await;
+    store::advance_cursor(
+        &db,
+        "p",
+        &Cursor {
+            upstream_branch: "main".into(),
+            scanned_through: upstream_change.clone(),
+            scanned_at_ms: 1,
+        },
+        std::slice::from_ref(&landing),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    git(&f.repo, &["checkout", "upstream"]);
+    commit(&f.repo, "unrelated", "unrelated upstream change\n");
+    scan_tips(&f, &db).await.unwrap();
+
+    assert_eq!(
+        evidence(&db, &landing).await,
+        (Method::PatchId.as_str().to_owned(), upstream_change)
+    );
+    let coverage = store::coverage(&db, "p").await.unwrap();
+    assert!(!coverage.contains(&landing));
+    assert!(coverage.contains(&format!("v2:{landing}")));
+}
+
+#[tokio::test]
+async fn scan_caps_the_fallback_and_only_compares_covered_landings_with_new_commits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let f = Fixture::new();
+    let db = f.db().await;
+    let (landing, _) = fork_reapplies_upstream_patch(&f, &db, 256).await;
+    store::advance_cursor(
+        &db,
+        "p",
+        &Cursor {
+            upstream_branch: "main".into(),
+            scanned_through: f.base.clone(),
+            scanned_at_ms: 1,
+        },
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
+    let batches = Arc::new(AtomicUsize::new(0));
+    let scan = || {
+        let mut h = f.tips();
+        let batches = Arc::clone(&batches);
+        h.after_chunk = Some(Arc::new(move || {
+            batches.fetch_add(1, Ordering::Relaxed);
+        }));
+        scan_history(&db, "p", "owner/repo", "main".into(), h)
+    };
+
+    scan().await.unwrap();
+    assert!(live(&db, &landing).await.is_none());
+    assert_eq!(
+        batches.swap(0, Ordering::Relaxed),
+        1 + 256_usize.div_ceil(CHUNK_SIZE)
+    );
+
+    scan().await.unwrap();
+    assert_eq!(batches.swap(0, Ordering::Relaxed), 0);
+
+    git(&f.repo, &["checkout", "upstream"]);
+    let tip = commit(&f.repo, "upstream-change-two", "unrelated patch\n");
+    scan().await.unwrap();
+    assert_eq!(batches.load(Ordering::Relaxed), 2);
+    assert_eq!(scanned_through(&db).await, tip);
+    assert!(live(&db, &landing).await.is_none());
+}
+
 #[tokio::test]
 async fn record_marks_the_squash_sources_and_repeats_idempotently() {
     let f = Fixture::new();
@@ -284,8 +432,11 @@ async fn scan_after_sync_matches_combined_and_individual_patches_and_persists_cu
     );
     let marked = mark_rows(&db).await;
     let coverage = store::coverage(&db, "p").await.unwrap();
-    assert!(coverage.contains(&f.edited), "{coverage:?}");
-    assert!(coverage.contains(&format!("{}..{}", f.base, f.l2)));
+    assert!(
+        coverage.contains(&format!("v2:{}", f.edited)),
+        "{coverage:?}"
+    );
+    assert!(coverage.contains(&format!("v2:{}..{}", f.base, f.l2)));
 
     let db = f.reopen(db).await;
     scan_fixture(&f, &db).await.unwrap();
@@ -376,9 +527,9 @@ async fn landings_and_contributions_new_since_the_cursor_get_the_full_range() {
     );
     assert_eq!(scanned_through(&db).await, advanced);
     let coverage = store::coverage(&db, "p").await.unwrap();
-    assert!(coverage.contains(&f.edited));
+    assert!(coverage.contains(&format!("v2:{}", f.edited)));
     assert!(
-        !coverage.contains(&repeats_late),
+        !coverage.contains(&format!("v2:{repeats_late}")),
         "marked landings leave coverage"
     );
 }

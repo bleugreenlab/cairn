@@ -19,6 +19,12 @@ pub const CHUNK_SIZE: usize = 2000;
 #[doc(hidden)]
 pub const CHUNK_SIZE: usize = 2;
 
+const FIRST_SCAN_LOOKBACK: &str = "--max-count=256";
+
+fn coverage_key(comparison: &str) -> String {
+    format!("v2:{comparison}")
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -631,16 +637,12 @@ struct Group<'a> {
     upstream: Option<Vec<String>>,
 }
 
-fn upstream_range(
-    git: &StoreGit,
-    upstream: &str,
-    lower: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let exclude = lower.map(|sha| format!("^{sha}"));
-    let mut args = vec!["rev-list", "--no-merges", upstream];
-    args.extend(exclude.as_deref());
-    args.push("--");
-    Ok(git.output(&args)?.lines().map(str::to_owned).collect())
+fn upstream_range(git: &StoreGit, upstream: &str, bound: &str) -> Result<Vec<String>, String> {
+    Ok(git
+        .output(&["rev-list", "--no-merges", bound, upstream, "--"])?
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 fn first_scan_range(
@@ -656,7 +658,12 @@ fn first_scan_range(
         Some(parent) => git.merge_base(parent, upstream)?,
         None => None,
     };
-    upstream_range(git, upstream, lower.as_deref()).map(Some)
+    let Some(lower) = lower else {
+        return upstream_range(git, upstream, FIRST_SCAN_LOOKBACK).map(Some);
+    };
+    let mut range = upstream_range(git, upstream, &format!("^{lower}"))?;
+    range.extend(upstream_range(git, &lower, FIRST_SCAN_LOOKBACK)?);
+    Ok(Some(range))
 }
 
 fn compare(
@@ -671,7 +678,7 @@ fn compare(
         Some(prior) if git.has_commit(prior)? && git.is_ancestor(prior, upstream)? => Some(prior),
         _ => None,
     };
-    let is_covered = |key: &str| prior.is_some() && coverage.contains(key);
+    let is_covered = |key: &str| prior.is_some() && coverage.contains(&coverage_key(key));
     let mut ranged = Vec::new();
     for candidate in candidates {
         let Some(head) = candidate.row.last_known_head_sha.clone() else {
@@ -702,8 +709,11 @@ fn compare(
         landings.iter().partition(|landing| is_covered(landing));
     let (old_ranged, new_ranged): (Vec<_>, Vec<_>) =
         ranged.into_iter().partition(|r| is_covered(&r.key));
-    let incremental = match prior {
-        Some(prior) if prior != upstream => Some(upstream_range(git, upstream, Some(prior))?),
+    let advanced_from = prior.filter(|prior| *prior != upstream);
+    let incremental = match advanced_from {
+        Some(prior) if !old_landings.is_empty() || !old_ranged.is_empty() => {
+            Some(upstream_range(git, upstream, &format!("^{prior}"))?)
+        }
         _ => None,
     };
     let full = if new_landings.is_empty() && new_ranged.is_empty() {
@@ -711,7 +721,7 @@ fn compare(
     } else {
         first_scan_range(git, landings, upstream)?
     };
-    if incremental.is_none() && full.is_none() {
+    if advanced_from.is_none() && full.is_none() {
         return Ok(None);
     }
     tracing::debug!(
@@ -725,12 +735,12 @@ fn compare(
 
     let mut covered: Vec<String> = old_landings
         .iter()
-        .map(|landing| (*landing).clone())
-        .chain(old_ranged.iter().map(|r| r.key.clone()))
+        .map(|landing| coverage_key(landing))
+        .chain(old_ranged.iter().map(|r| coverage_key(&r.key)))
         .collect();
     if full.is_some() {
-        covered.extend(new_landings.iter().map(|landing| (*landing).clone()));
-        covered.extend(new_ranged.iter().map(|r| r.key.clone()));
+        covered.extend(new_landings.iter().map(|landing| coverage_key(landing)));
+        covered.extend(new_ranged.iter().map(|r| coverage_key(&r.key)));
     }
 
     let groups = [
@@ -762,7 +772,9 @@ fn compare(
                 combined_patches.push((patch, r.candidate));
             }
         }
-        compared.push((fork_patches, combined_patches, range));
+        if !fork_patches.is_empty() || !combined_patches.is_empty() {
+            compared.push((fork_patches, combined_patches, range));
+        }
     }
 
     let wanted: HashSet<_> = compared
