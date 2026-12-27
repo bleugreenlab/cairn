@@ -277,6 +277,91 @@ async fn work_a_reattached_machine_says_it_still_has_stays_held() {
 }
 
 #[tokio::test]
+async fn a_duplicate_offer_decline_keeps_the_claimed_result_wait_alive() {
+    const BOUND_MS: u64 = 40;
+    let pool = Arc::new(FleetRuntime::<()>::default());
+    pool.claimed_attempt_silence
+        .0
+        .store(BOUND_MS, Ordering::Relaxed);
+    let (sender, _executor) = mpsc::unbounded_channel();
+    let executor = COLOCATED_EXECUTOR_ID;
+    let generation = attach_colocated(&pool, sender);
+    let key = ("request".to_string(), "attempt".to_string());
+    let (entry, result_rx) = enqueue_entry(&pool, &key, None);
+    let granted_at = unix_time_ms();
+    assert!(pool
+        .queue
+        .offer(&entry, executor, executor, generation, granted_at - 13_000));
+    assert_eq!(
+        pool.queue.expire_offer(
+            &entry,
+            executor,
+            generation,
+            granted_at - 13_000,
+            "the machine did not answer the offer within 10s".into(),
+            granted_at - 3_000,
+        ),
+        queue::DeclineRecord::Recorded { repeat: false }
+    );
+    assert_eq!(
+        pool.claimed_attempt_account(&key, granted_at),
+        Some(ClaimedAttemptAccount::ClaimBindingMissing)
+    );
+    assert!(pool
+        .queue
+        .offer(&entry, executor, executor, generation, granted_at - 1_000));
+    let ingress = |message| {
+        pool.handle_executor_message_with_host(&TestHost, executor, generation, message);
+    };
+    ingress(ExecutorMessage::Claim {
+        entry_id: entry.clone(),
+    });
+    ingress(ExecutorMessage::Decline {
+        entry_id: entry,
+        reason: cairn_common::executor_protocol::DeclineReason::Capacity,
+        detail: Some("this machine already holds a claim for that entry".into()),
+        disk: None,
+    });
+
+    let mut executing = executing_fixture(&key.0);
+    executing.attempt_id.clone_from(&key.1);
+    ingress(ExecutorMessage::SnapshotUpdated {
+        snapshot: FleetSnapshot {
+            executing_requests: vec![executing],
+            ..FleetSnapshot::default()
+        },
+        health: ExecutorSubstrateReport::default(),
+    });
+    assert_eq!(
+        pool.claimed_attempt_account(&key, unix_time_ms()),
+        Some(ClaimedAttemptAccount::Executing)
+    );
+
+    let wait = pool.await_claimed_result(&key, granted_at, result_rx);
+    tokio::pin!(wait);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(3 * BOUND_MS), &mut wait)
+            .await
+            .is_err(),
+        "the wait must outlive the silence bound while the executor lists the attempt"
+    );
+
+    let finished = CellOutcome::Cancelled {
+        request_id: key.0.clone(),
+        attempt_id: key.1.clone(),
+    };
+    ingress(ExecutorMessage::Result {
+        request_id: key.0.clone(),
+        attempt_id: key.1.clone(),
+        outcome: finished.clone(),
+    });
+    match tokio::time::timeout(Duration::from_secs(1), wait).await {
+        Ok(ClaimedWait::Answered(outcome)) => assert_eq!(*outcome, finished),
+        _ => panic!("the executor's result must settle the wait"),
+    }
+}
+
+#[tokio::test]
 async fn a_machine_that_reattaches_without_the_work_resolves_it_at_once() {
     let pool = Arc::new(FleetRuntime::<()>::default());
     let (sender, _executor) = mpsc::unbounded_channel();

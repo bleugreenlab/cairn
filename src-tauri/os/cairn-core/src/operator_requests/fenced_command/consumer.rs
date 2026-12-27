@@ -434,6 +434,12 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
         Reason::BuildVolumeLost { path } => Observed::Unknown(format!(
             "the command started, and the build volume at {path} went away while it ran, so the executor stopped it; what it did before then is unknown ({diagnostic})"
         )),
+        Reason::ClaimedAttemptSilent { final_account, .. }
+            if *final_account
+                == cairn_common::executor_protocol::ClaimedAttemptAccount::ClaimBindingMissing =>
+        {
+            Observed::Unknown(diagnostic.into())
+        }
         Reason::ClaimedAttemptSilent {
             executor_name,
             quiet_ms,
