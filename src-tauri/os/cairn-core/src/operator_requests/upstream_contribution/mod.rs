@@ -479,13 +479,12 @@ pub(crate) async fn read_pr(repo: &Repo, filing: &Filing) -> Result<UpstreamPr, 
     github::read_pr(&upstream, filing.contribution.pr_number)
         .await
         .map_err(|error| match error {
-            ReadError::Unreachable(why) => format!(
-                "GitHub could not be read for {} ({why}); the card can be accepted once \
-                 GitHub answers",
-                filing.contribution.display()
-            ),
             ReadError::NotFound => format!(
                 "{} no longer exists on GitHub",
+                filing.contribution.display()
+            ),
+            why => format!(
+                "GitHub could not be read for {} ({why}); the card can be accepted once GitHub answers",
                 filing.contribution.display()
             ),
         })

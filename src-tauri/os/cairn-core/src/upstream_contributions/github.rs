@@ -1,4 +1,8 @@
+use std::cell::Cell;
+use std::future::Future;
 use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
 
 use serde::Deserialize;
 
@@ -27,16 +31,18 @@ pub(crate) struct UpstreamPr {
 pub(crate) enum ReadError {
     Unreachable(String),
     NotFound,
+    RateLimited,
+    Deferred,
 }
 
 impl ReadError {
     pub(crate) fn sentence(&self, upstream: &str, number: i64) -> String {
         match self {
-            ReadError::Unreachable(why) => format!(
+            ReadError::NotFound => format!("{upstream} has no pull request #{number}"),
+            why => format!(
                 "GitHub could not be read for {upstream}#{number} ({why}). This is not a fault in \
                  what you named; nothing was filed, and filing again is safe."
             ),
-            ReadError::NotFound => format!("{upstream} has no pull request #{number}"),
         }
     }
 }
@@ -111,7 +117,147 @@ pub(crate) fn parse(json: &str) -> Result<UpstreamPr, String> {
     })
 }
 
-async fn read(command: std::process::Command) -> Result<Vec<u8>, ReadError> {
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(why) => f.write_str(why),
+            Self::NotFound => f.write_str("not found"),
+            Self::RateLimited => f.write_str("GitHub rate-limited the host credential"),
+            Self::Deferred => f.write_str("GitHub reads are deferred for this poll pass"),
+        }
+    }
+}
+
+tokio::task_local! {
+    static POLL_RETRY_AT: Cell<Option<DateTime<Utc>>>;
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct PollReads {
+    retry_at: Option<DateTime<Utc>>,
+}
+
+impl PollReads {
+    pub async fn pass<T>(&mut self, work: impl Future<Output = T>) -> T {
+        self.pass_at(Utc::now(), work).await
+    }
+
+    async fn pass_at<T>(&mut self, now: DateTime<Utc>, work: impl Future<Output = T>) -> T {
+        let retry_at = self.retry_at.filter(|deadline| *deadline > now);
+        let (result, retry_at) = POLL_RETRY_AT
+            .scope(Cell::new(retry_at), async {
+                let result = work.await;
+                (result, POLL_RETRY_AT.with(Cell::get))
+            })
+            .await;
+        self.retry_at = retry_at;
+        result
+    }
+}
+
+pub(super) fn reads_deferred() -> bool {
+    POLL_RETRY_AT
+        .try_with(|deadline| deadline.get().is_some())
+        .unwrap_or(false)
+}
+
+fn rate_limit_deadline(
+    status: u16,
+    headers: &str,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let header = |name: &str| {
+        headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then(|| value.trim()))
+    };
+    let exhausted = header("x-ratelimit-remaining") == Some("0");
+    let retry_after = header("retry-after");
+    let message = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| json.get("message")?.as_str().map(str::to_ascii_lowercase));
+    let explicit = message.is_some_and(|message| {
+        message.contains("rate limit exceeded")
+            || message.contains("secondary rate limit")
+            || message.contains("abuse detection mechanism")
+    });
+    if !(status == 429 || exhausted || retry_after.is_some() || explicit) {
+        return None;
+    }
+    let retry_at = retry_after.and_then(|value| {
+        let seconds: i64 = value.parse().ok()?;
+        (seconds >= 0).then_some(())?;
+        now.checked_add_signed(TimeDelta::try_seconds(seconds)?)
+    });
+    let reset_at = exhausted
+        .then(|| DateTime::from_timestamp(header("x-ratelimit-reset")?.parse().ok()?, 0))
+        .flatten();
+    retry_at
+        .into_iter()
+        .chain(reset_at)
+        .filter(|deadline| *deadline > now)
+        .max()
+        .or_else(|| now.checked_add_signed(TimeDelta::minutes(1)))
+}
+
+fn read_response(
+    stdout: &[u8],
+    success: bool,
+    stderr: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<u8>, ReadError> {
+    let mut remaining = stdout;
+    let mut payload = Vec::new();
+    while remaining.starts_with(b"HTTP/") {
+        let Some(separator) = remaining.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+            return Err(ReadError::Unreachable("invalid gh response headers".into()));
+        };
+        let headers = String::from_utf8_lossy(&remaining[..separator]);
+        let status = headers
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok());
+        let body = &remaining[separator + 4..];
+        // WHY: gh --include --paginate writes each response separately, with a newline before the next status line.
+        let end = body
+            .windows(6)
+            .position(|bytes| bytes == b"\nHTTP/")
+            .map_or(body.len(), |index| index + 1);
+        if let Some(deadline) =
+            status.and_then(|status| rate_limit_deadline(status, &headers, &body[..end], now))
+        {
+            let _ = POLL_RETRY_AT.try_with(|retry_at| retry_at.set(Some(deadline)));
+            return Err(ReadError::RateLimited);
+        }
+        if status == Some(404) {
+            return Err(ReadError::NotFound);
+        }
+        payload.extend_from_slice(&body[..end]);
+        remaining = &body[end..];
+    }
+    if !success {
+        if stderr.contains("HTTP 404") || stderr.contains("Not Found") {
+            return Err(ReadError::NotFound);
+        }
+        return Err(ReadError::Unreachable(
+            stderr.trim().chars().take(300).collect(),
+        ));
+    }
+    payload.extend_from_slice(remaining);
+    Ok(payload)
+}
+
+async fn read(mut command: std::process::Command) -> Result<Vec<u8>, ReadError> {
+    if reads_deferred() {
+        return Err(ReadError::Deferred);
+    }
+    command.arg("--include");
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
     let output = match tokio::time::timeout(READ_DEADLINE, command.output()).await {
@@ -124,16 +270,12 @@ async fn read(command: std::process::Command) -> Result<Vec<u8>, ReadError> {
         Ok(Err(error)) => return Err(ReadError::Unreachable(format!("gh did not run: {error}"))),
         Ok(Ok(output)) => output,
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("HTTP 404") || stderr.contains("Not Found") {
-            return Err(ReadError::NotFound);
-        }
-        return Err(ReadError::Unreachable(
-            stderr.trim().chars().take(300).collect(),
-        ));
-    }
-    Ok(output.stdout)
+    read_response(
+        &output.stdout,
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+        Utc::now(),
+    )
 }
 
 pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<UpstreamPr, ReadError> {
@@ -222,8 +364,8 @@ pub(crate) async fn pulls_for_head(
         read(upstream.pulls_for_head(owner, branch))
             .await
             .map_err(|error| match error {
-                ReadError::Unreachable(why) => why,
                 ReadError::NotFound => format!("{} was not found on GitHub", upstream.full_name()),
+                other => other.to_string(),
             })?;
     parse_head_prs(&String::from_utf8_lossy(&output))
 }
@@ -373,8 +515,8 @@ pub(crate) async fn thread_comments(
         upstream.issue_comments(number)
     };
     let output = read(command).await.map_err(|error| match error {
-        ReadError::Unreachable(why) => why,
         ReadError::NotFound => format!("{}#{number} was not found on GitHub", upstream.full_name()),
+        other => other.to_string(),
     })?;
     parse_comment_pages(&output)
 }
@@ -553,6 +695,64 @@ pub(crate) async fn read_activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gh_rate_limit_defers_the_pass_and_carries_the_latest_deadline() {
+        let now = DateTime::from_timestamp(1_000, 0).unwrap();
+        let mut reads = PollReads::default();
+        reads.pass_at(now, async {
+            let output = b"HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n[]\nHTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1300\r\nRetry-After: 100\r\n\r\n{}";
+            assert_eq!(read_response(output, false, "", now), Err(ReadError::RateLimited));
+            assert!(reads_deferred());
+        }).await;
+        assert!(!reads_deferred());
+        reads
+            .pass_at(now + TimeDelta::seconds(299), async {
+                assert!(reads_deferred());
+            })
+            .await;
+        reads
+            .pass_at(now + TimeDelta::seconds(300), async {
+                assert!(!reads_deferred());
+            })
+            .await;
+    }
+
+    #[test]
+    fn gh_rate_limit_evidence_distinguishes_permissions_and_preserves_pages() {
+        let now = DateTime::from_timestamp(1_000, 0).unwrap();
+        let cooldown = Some(now + TimeDelta::minutes(1));
+        assert_eq!(
+            rate_limit_deadline(
+                403,
+                "X-RateLimit-Remaining: 42",
+                br#"{"message":"Resource not accessible"}"#,
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            rate_limit_deadline(
+                403,
+                "X-RateLimit-Remaining: 42",
+                br#"{"message":"You have exceeded a secondary rate limit"}"#,
+                now
+            ),
+            cooldown
+        );
+        assert_eq!(rate_limit_deadline(429, "", b"", now), cooldown);
+        assert_eq!(
+            rate_limit_deadline(403, "Retry-After: 12", b"", now),
+            Some(now + TimeDelta::seconds(12))
+        );
+        let pages = b"HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n[1]\nHTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n[2]";
+        let payload = read_response(pages, true, "", now).unwrap();
+        let pages = serde_json::Deserializer::from_slice(&payload)
+            .into_iter::<Vec<u8>>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(pages, vec![vec![1], vec![2]]);
+    }
 
     fn pr(state: &str, merged: bool, head_repo: Option<&str>) -> String {
         serde_json::json!({

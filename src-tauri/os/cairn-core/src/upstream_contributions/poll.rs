@@ -18,31 +18,12 @@ pub fn spawn_poller(orch: &Orchestrator) {
     let boot = orch.clone();
     cairn_common::task::spawn(async move { super::cut::rearm_live_cuts(&boot).await });
     let polls = orch.clone();
+    let reads = std::sync::Arc::new(tokio::sync::Mutex::new(github::PollReads::default()));
     every(POLL_INTERVAL, move || {
         let orch = polls.clone();
+        let reads = reads.clone();
         async move {
-            // WHY: an `open` act a restart interrupted settles before anything
-            // polls, so a pull request it may have opened is never filed twice.
-            if let Err(error) =
-                crate::operator_requests::upstream_contribution::open::recover_interrupted(&orch)
-                    .await
-            {
-                log::warn!("Interrupted open acts not settled yet: {error}");
-            }
-            let login = github::TickLogin::new();
-            for db in orch.db.all_dbs().await {
-                match store::pollable(&db).await {
-                    Ok(rows) => {
-                        for row in rows {
-                            poll_row(&orch, &db, row, &login).await;
-                        }
-                    }
-                    Err(error) => {
-                        log::warn!("Could not list upstream contribution poll work: {error}")
-                    }
-                }
-            }
-            crate::operator_requests::upstream_contribution::parked::reconcile_parked(&orch).await;
+            reads.lock().await.pass(poll_pass(&orch)).await;
         }
     });
     let scans = orch.clone();
@@ -55,6 +36,34 @@ pub fn spawn_poller(orch: &Orchestrator) {
         }
     });
 }
+
+async fn poll_pass(orch: &Orchestrator) {
+    if !github::reads_deferred() {
+        // WHY: an `open` act a restart interrupted settles before anything
+        // polls, so a pull request it may have opened is never filed twice.
+        if let Err(error) =
+            crate::operator_requests::upstream_contribution::open::recover_interrupted(orch).await
+        {
+            log::warn!("Interrupted open acts not settled yet: {error}");
+        }
+    }
+    let login = github::TickLogin::new();
+    for db in orch.db.all_dbs().await {
+        match store::pollable(&db).await {
+            Ok(rows) => {
+                for row in rows {
+                    poll_row(orch, &db, row, &login).await;
+                }
+            }
+            Err(error) => {
+                log::warn!("Could not list upstream contribution poll work: {error}")
+            }
+        }
+    }
+    crate::operator_requests::upstream_contribution::parked::reconcile_parked(orch).await;
+}
+
+pub use github::PollReads;
 
 #[track_caller]
 #[doc(hidden)]
@@ -87,7 +96,7 @@ pub async fn poll_row(
             log::warn!("Upstream contribution {label}: {step}: {error}");
         }
     };
-    if poll_github {
+    if poll_github && !github::reads_deferred() {
         report(
             "observe state",
             refresh::observe(db, &row).await.map(|_| ()),
@@ -104,7 +113,7 @@ pub async fn poll_row(
         }
     }
     match store::final_activity_due(db, &row.id).await {
-        Ok(due) if poll_github || due => {
+        Ok(due) if (poll_github || due) && !github::reads_deferred() => {
             report("observe activity", observe_activity(db, &row, login).await)
         }
         Ok(_) => {}

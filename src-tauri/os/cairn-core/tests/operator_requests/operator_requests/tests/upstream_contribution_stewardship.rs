@@ -469,7 +469,7 @@ async fn an_adopted_pr_is_pushed_as_a_fast_forward_of_its_head_branch_alone() {
     assert_eq!(row.imported_head_sha.as_deref(), Some(steward.tip.as_str()));
 
     let calls = std::fs::read_to_string(&steward.gh_log).unwrap();
-    let read = format!("api repos/{}/pulls/{PR}", steward.upstream);
+    let read = format!("api repos/{}/pulls/{PR} --include", steward.upstream);
     assert!(
         !calls.is_empty() && calls.lines().all(|call| call == read),
         "GitHub is only read: {calls}"
@@ -1681,7 +1681,7 @@ async fn release_and_mint(
 
 #[tokio::test]
 async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() {
-    use cairn_core::upstream_contributions::poll::poll_row;
+    use cairn_core::upstream_contributions::poll::{poll_row, PollReads};
     use std::os::unix::fs::PermissionsExt;
 
     let orch = fixture().await;
@@ -1690,8 +1690,8 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
     let upstream = format!("poll-{}/omlx", uuid::Uuid::new_v4().simple());
     let worker = root.path().join("gh-double");
     std::fs::write(&worker, format!(
-        "#!/bin/sh\ncase \"$*\" in\n 'api user --jq .login') echo operator;;\n *'/reviews?per_page=100') cat '{0}/reviews';;\n *'issues/'*'/comments?per_page=100') cat '{0}/comments';;\n *'/comments?per_page=100') echo '[]';;\n *) cat '{0}/pr';;\nesac\n",
-        root.path().display()
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}/calls'\ncase \"$*\" in\n 'api user --jq .login --include') echo operator;;\n *'/reviews?per_page=100 --include') cat '{0}/reviews';;\n *'issues/'*'/comments?per_page=100 --include') cat '{0}/comments';;\n *'/comments?per_page=100 --include') echo '[]';;\n *'/pulls/{first} --include') cat '{0}/first'; exit 1;;\n *) cat '{0}/pr';;\nesac\n",
+        root.path().display(), first = PR + 2
     )).unwrap();
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
     cairn_core::github::cli::testing::serve_pr_reads(&upstream, worker);
@@ -1867,7 +1867,79 @@ async fn contribution_poll_batches_activity_and_never_creates_a_merge_request() 
     .await
     .unwrap();
 
-    write("pr", pr(true));
+    for (id, number) in [("first", PR + 2), ("later", PR + 3)] {
+        db.execute(
+            "INSERT INTO upstream_contributions
+             (id,project_id,upstream_full_name,pr_number,head_repository,head_ref,base_ref,
+              provenance,opened_by_request_id,state,state_observed_at_ms,created_at_ms)
+             SELECT ?1,project_id,upstream_full_name,?2,head_repository,head_ref,base_ref,
+              'opened',opened_by_request_id,'open',state_observed_at_ms,created_at_ms
+             FROM upstream_contributions WHERE id='poll'",
+            (id, number),
+        )
+        .await
+        .unwrap();
+    }
+    let pass = || async {
+        let login = Default::default();
+        for id in ["first", "later", "poll"] {
+            let row = rows::get(db, id).await.unwrap().unwrap();
+            poll_row(&orch, db, row, &login).await;
+        }
+    };
+    let calls = || std::fs::read_to_string(root.path().join("calls")).unwrap();
+    let mut reads = PollReads::default();
+    write("calls", String::new());
+    write("first", "HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 42\r\n\r\n{\"message\":\"Resource not accessible\"}".into());
+    reads.pass(pass()).await;
+    assert!(calls()
+        .lines()
+        .any(|line| line.contains(&format!("/pulls/{} --include", PR + 3))));
+
+    let row = rows::get(db, "poll").await.unwrap().unwrap();
+    rows::observe_state(
+        db,
+        "poll",
+        rows::ContributionState::Merged,
+        Some(&"b".repeat(40)),
+        Some("2026-01-06T00:00:00Z"),
+        row.state_observed_at_ms + 1,
+    )
+    .await
+    .unwrap();
+    write("calls", String::new());
+    write("first", "HTTP/2.0 403 Forbidden\nRetry-After: 300\r\n\r\n{\"message\":\"You have exceeded a secondary rate limit\"}".into());
+    reads.pass(pass()).await;
+    let log = calls();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains(&format!("/pulls/{} --include", PR + 2)));
+    assert!(cairn_db::storage::fork_ledger::unmarked_sources(db, "poll")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db.query_opt("SELECT status FROM issues WHERE id='issue'", (), |row| row
+            .text(0))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("done")
+    );
+    assert!(
+        cairn_db::storage::fork_ledger::owed_reference_issues(db, "poll")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    reads.pass(pass()).await;
+    assert_eq!(calls(), log, "a later pass respects Retry-After");
+    db.execute(
+        "DELETE FROM upstream_contributions WHERE id IN ('first', 'later')",
+        (),
+    )
+    .await
+    .unwrap();
+
     std::fs::remove_file(root.path().join("comments")).unwrap();
     tick().await;
     assert!(

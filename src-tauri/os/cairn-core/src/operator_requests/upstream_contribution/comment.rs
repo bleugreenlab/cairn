@@ -213,7 +213,7 @@ async fn read_card(
                 "the {} this reply answers no longer exists on GitHub",
                 reply.kind.as_str().replace('_', " ")
             ),
-            github::ReadError::Unreachable(why) => format!(
+            why => format!(
                 "GitHub could not be read for the comment this reply answers ({why}); the card \
                  can be accepted once GitHub answers"
             ),
