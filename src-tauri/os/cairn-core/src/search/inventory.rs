@@ -305,6 +305,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectSymbols => NotIndexed(REPO_VIEW),
 
         ResourceKind::NodeRebase
+        | ResourceKind::NodeUpstreamSync
         | ResourceKind::NodeWrite
         | ResourceKind::TaskWrite
         | ResourceKind::ModelsDecide

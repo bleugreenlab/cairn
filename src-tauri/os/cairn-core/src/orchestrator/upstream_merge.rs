@@ -363,6 +363,19 @@ async fn attempt_once(
         return Ok(Attempted::Done);
     }
     let pair = (fork.as_str(), upstream.as_str());
+    if let Some(open) = open_episode(db, project_id).await? {
+        if let Some(issue) = open.issue_id.as_deref() {
+            let _gate = registry.gate(project_id).lock_owned().await;
+            if super::upstream_resolution::recorded_issue_landing(
+                db, &store, &open.id, project_id, issue, &default, &fork,
+            )
+            .await?
+            {
+                close_episode(orch, db, project_id, Some(&open.id)).await;
+                registry.sync.forget_pair(project_id);
+            }
+        }
+    }
     if let Some(mut open) = open_episode(db, project_id).await? {
         remember_hold(orch, db, project_id, &open).await;
         if (open.last_fork.as_str(), open.last_upstream.as_str()) == pair
@@ -1011,16 +1024,22 @@ async fn remember_hold(orch: &Orchestrator, db: &LocalDb, project_id: &str, epis
     }
 }
 
-async fn close_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
+async fn close_episode(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    episode_id: Option<&str>,
+) {
     let now = now_secs();
     let closed = db
         .execute(
             "UPDATE upstream_sync_episodes SET closed_at = ?1
-              WHERE project_id = ?2 AND closed_at IS NULL",
-            params![now, project_id],
+              WHERE project_id = ?2 AND closed_at IS NULL AND (?3 IS NULL OR id = ?3)",
+            params![now, project_id, episode_id],
         )
         .await;
     match closed {
+        Ok(0) if episode_id.is_some() => return,
         Ok(0) => {}
         Ok(_) => log::info!("upstream sync of project {project_id}: no longer blocked"),
         Err(error) => {
@@ -1077,7 +1096,7 @@ async fn retire_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str, why
             }
         }
     }
-    close_episode(orch, db, project_id).await;
+    close_episode(orch, db, project_id, None).await;
 }
 
 pub(crate) async fn upstream_gone(orch: &Orchestrator, db: &LocalDb, project_id: &str, why: &str) {
@@ -1269,30 +1288,36 @@ pub async fn sync_issue(
         "Sync with upstream: merge {}@{} into {default}",
         consent.full_name, consent.branch
     );
+    if let Some(issue) = episode.issue_id.as_deref() {
+        match cairn_platform::stack::off_frame(|| repair_sync_issue(db, &episode.id, issue)).await?
+        {
+            false => return Ok(None),
+            true if advanced => {
+                let comment = format!(
+                    "The observed sync pair changed and still conflicts: {}'s `{}` at `{}` and \
+                     the fork's `{default}` at `{}`. Conflicted paths:\n\n{}\n\n\
+                     Read `cairn:~/upstream-sync` for the current inputs and reuse assessment. Apply \
+                     there if the fork moved or you want to take newer upstream. A newer upstream \
+                     tip alone does not invalidate a sealed sync. This supersedes earlier manual \
+                     merge instructions.",
+                    consent.full_name,
+                    consent.branch,
+                    pair.upstream,
+                    pair.fork,
+                    path_list(paths),
+                );
+                crate::orchestrator::landing::record::comment_on_issue(orch, db, issue, &comment)
+                    .await;
+            }
+            true => {}
+        }
+        return Ok(Some(issue.to_string()));
+    }
     let authorship = cairn_core_base::issues::authorship::installation_machine_authorship(
         orch.anon_device_manager.device_id(),
         orch.services.clock.now(),
     )
     .map_err(|error| error.to_string())?;
-    if let Some(issue) = episode.issue_id.as_deref() {
-        if !issue_open(db, issue).await {
-            return Ok(None);
-        }
-        if advanced {
-            let comment = format!(
-                "Upstream {}'s `{}` advanced to `{}`, and it still conflicts with `{default}` at \
-             `{}` in:\n\n{}\n\nYou may merge this tip in as well: `jj new @ {}`.",
-                consent.full_name,
-                consent.branch,
-                pair.upstream,
-                pair.fork,
-                path_list(paths),
-                pair.upstream
-            );
-            crate::orchestrator::landing::record::comment_on_issue(orch, db, issue, &comment).await;
-        }
-        return Ok(Some(issue.to_string()));
-    }
     if episode.issue_requested_at.is_some() {
         if let Some(filed) =
             filed_unlinked(db, project_id, &episode.id, &title, &authorship).await?
@@ -1375,6 +1400,83 @@ fn path_list(paths: &[String]) -> String {
         .join("\n")
 }
 
+const SYNC_INSTRUCTIONS: &str = "## What to do\n\n\
+    From this issue's builder, read `cairn:~/upstream-sync` for the current heads, conflicted \
+    paths and sides. Patch that resource with the coordinate it shows and your conflict \
+    decisions. Declare each deliberate edit outside the conflicts with its reason. Cairn starts \
+    from the automatic merge and seals the result. Run checks and open the pull request as usual.\n\n\
+    If checks reveal another fix, use the same action again, even on the unchanged pair, to \
+    correct a resolution or declare an extra edit. If the fork moves before landing, read and \
+    apply again. You can also elect to take newer upstream, but it is not required: a newer \
+    upstream tip alone does not stop a sealed merge from landing. Review the reuse assessment \
+    and supply fresh decisions for changed inputs.\n\n\
+    ## How it lands\n\n\
+    The pull request lands the sealed tree with the fork's default tip first and the sealed \
+    upstream tip second. The PR lists declared edits and their reasons. This resource supersedes \
+    any earlier manual merge instructions in issue comments.";
+
+fn repaired_sync_description(description: &str) -> Option<String> {
+    static LEGACY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let template = "## What to do\n\n\
+         Make the merge inside this issue's branch, resolve every conflicted path, and open \
+         the pull request as usual. In the branch run\n\n\
+         ```\njj new @ LEGACY_VALUE\n```\n\n\
+         (`jj new LEGACY_VALUE LEGACY_VALUE` makes the same merge from the fork's tip). The commit is \
+         already in the project's store as `LEGACY_VALUE@upstream`.\n\n\
+         ## How it lands\n\n\
+         This issue's pull request lands on `LEGACY_VALUE` as a two-parent merge whose second \
+         parent is the upstream commit the branch merged, never as a squash, so upstream's \
+         history stays an ancestor of `LEGACY_VALUE` and the next sync merges only what is new. \
+         A branch that does not merge upstream is refused with what to do.\n\n\
+         If `LEGACY_VALUE` advances before this lands, merge it into the branch as well \
+         (`jj new @ LEGACY_VALUE`), never rebase: upstream's commits are immutable in the store, \
+         so the landing cannot carry a branch holding them onto a newer `LEGACY_VALUE` (cairn/9039) \
+         and refuses it until `LEGACY_VALUE` is merged in.\n\n\
+         When upstream advances again before this lands, Cairn adds a comment here naming the \
+         new tip and its conflicted paths; you may merge that tip in too.";
+        let pattern = regex::escape(template).replace("LEGACY_VALUE", r"[^\x60\s]+");
+        regex::Regex::new(&format!(r"(?m)^{pattern}$")).expect("legacy sync instructions")
+    });
+    let legacy = LEGACY.find(description)?;
+    let mut repaired = description.to_string();
+    repaired.replace_range(legacy.range(), SYNC_INSTRUCTIONS);
+    Some(repaired)
+}
+
+async fn repair_sync_issue(db: &LocalDb, episode: &str, issue: &str) -> Result<bool, String> {
+    let description = db
+        .query_opt_text(
+            "SELECT COALESCE(description, '') FROM issues WHERE id = ?1
+                AND status NOT IN ('merged', 'closed', 'done')",
+            params![issue],
+        )
+        .await
+        .map_err(|error| format!("the Sync with upstream issue is unreadable: {error}"))?;
+    let Some(description) = description else {
+        return Ok(false);
+    };
+    if let Some(repaired) = repaired_sync_description(&description) {
+        db.execute(
+            "UPDATE issues SET description = ?1, updated_at = ?2
+                WHERE id = ?3 AND description = ?4 AND status NOT IN ('merged', 'closed', 'done')
+                  AND EXISTS (SELECT 1 FROM upstream_sync_episodes WHERE id = ?5
+                                AND issue_id = ?3 AND closed_at IS NULL)",
+            params![
+                repaired.as_str(),
+                now_secs(),
+                issue,
+                description.as_str(),
+                episode
+            ],
+        )
+        .await
+        .map_err(|error| {
+            format!("the Sync with upstream instructions were not repaired: {error}")
+        })?;
+    }
+    Ok(true)
+}
+
 fn sync_issue_description(
     consent: &Consent,
     default: &str,
@@ -1387,23 +1489,7 @@ fn sync_issue_description(
          - Upstream's tip: `{upstream}`\n\
          - The fork's `{default}` when the merge was tried: `{fork}`\n\
          - Conflicted paths:\n\n{paths}\n\n\
-         ## What to do\n\n\
-         Make the merge inside this issue's branch, resolve every conflicted path, and open \
-         the pull request as usual. In the branch run\n\n\
-         ```\njj new @ {upstream}\n```\n\n\
-         (`jj new {fork} {upstream}` makes the same merge from the fork's tip). The commit is \
-         already in the project's store as `{branch}@upstream`.\n\n\
-         ## How it lands\n\n\
-         This issue's pull request lands on `{default}` as a two-parent merge whose second \
-         parent is the upstream commit the branch merged, never as a squash, so upstream's \
-         history stays an ancestor of `{default}` and the next sync merges only what is new. \
-         A branch that does not merge upstream is refused with what to do.\n\n\
-         If `{default}` advances before this lands, merge it into the branch as well \
-         (`jj new @ {default}`), never rebase: upstream's commits are immutable in the store, \
-         so the landing cannot carry a branch holding them onto a newer `{default}` (cairn/9039) \
-         and refuses it until `{default}` is merged in.\n\n\
-         When upstream advances again before this lands, Cairn adds a comment here naming the \
-         new tip and its conflicted paths; you may merge that tip in too.\n\n\
+         {SYNC_INSTRUCTIONS}\n\n\
          ## Upstreamed work\n\n\
          If upstream already took a fork landing in edited form, resolve the conflict or duplicate \
          in the merge, then patch the project with `markUpstreamed: {{commit, upstreamSha, reason}}`. \

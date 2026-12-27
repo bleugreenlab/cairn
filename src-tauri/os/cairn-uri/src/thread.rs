@@ -321,6 +321,10 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             });
         }
 
+        [segment @ "upstream-sync"] | ["task", _, segment @ "upstream-sync"] => {
+            return Err(branchless_refusal(&project, &home, segment));
+        }
+
         [segment @ ("diff" | "changed" | "impact" | "rebase" | "preview")]
         | ["task", _, segment @ ("diff" | "changed" | "impact" | "rebase" | "preview")] => {
             return Err(branchless_refusal(&project, &home, segment))

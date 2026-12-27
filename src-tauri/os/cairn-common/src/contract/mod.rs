@@ -214,6 +214,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     nodes::NODE_DIFF_CONTRACT,
     impact::NODE_IMPACT_CONTRACT,
     nodes::NODE_REBASE_CONTRACT,
+    nodes::NODE_UPSTREAM_SYNC_CONTRACT,
     nodes::NODE_TERMINAL_CONTRACT,
     nodes::NODE_REPL_CONTRACT,
     nodes::NODE_BROWSER_CONTRACT,

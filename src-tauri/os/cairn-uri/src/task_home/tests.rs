@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn upstream_sync_is_reserved_for_the_branch_owning_node() {
+    let node = "cairn://p/cairn/1/1/builder/upstream-sync";
+    let resource = crate::parse_uri(node).unwrap();
+    assert_eq!(resource.kind(), crate::ResourceKind::NodeUpstreamSync);
+    assert_eq!(resource.to_uri(), node);
+
+    let task = "cairn://p/cairn/1/1/builder/task/helper/upstream-sync";
+    assert!(task_home_refusal(task).is_some());
+}
+
+#[test]
 fn a_task_wakes_address_is_refused_with_what_to_do_instead() {
     let refusal =
         task_home_refusal("cairn://p/cairn/8430/1/builder/task/implement-project/wakes?limit=20")

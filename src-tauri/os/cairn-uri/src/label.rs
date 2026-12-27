@@ -634,6 +634,12 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "rebase"),
+            Self::NodeUpstreamSync {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "upstream-sync"),
             Self::NodePreview {
                 project,
                 number,

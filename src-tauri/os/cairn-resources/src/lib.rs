@@ -147,6 +147,7 @@ pub(crate) mod thread_seed;
 mod threads;
 mod tools;
 mod transcript;
+mod upstream_sync;
 pub(crate) mod usage_capacity;
 mod vcs;
 mod workflows;

@@ -4125,6 +4125,17 @@ async fn render_resource_body(
         })
         .await?,
         CairnResource::NodeMetrics { project, .. } => super::metrics::read_node_metrics(&project),
+        CairnResource::NodeUpstreamSync {
+            project,
+            number,
+            exec_seq,
+            node_id,
+        } => off_frame(|| async move {
+            super::upstream_sync::read(
+                orch, request, &project, number, exec_seq, &node_id, wants_json(&params),
+            )
+            .await
+        }).await?,
         CairnResource::NodeRebase {
             project,
             number,

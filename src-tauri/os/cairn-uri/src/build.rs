@@ -2032,6 +2032,12 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => build_node_subresource_uri(project, *number, *exec_seq, node_id, "rebase"),
+            Self::NodeUpstreamSync {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => build_node_subresource_uri(project, *number, *exec_seq, node_id, "upstream-sync"),
             Self::NodePreview {
                 project,
                 number,

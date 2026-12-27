@@ -51,6 +51,27 @@ fn gate_accepts_the_batch_cancel_and_the_replay_that_cancels_the_holding_batch()
     assert!(gate(&it).is_ok());
 }
 
+#[test]
+fn upstream_sync_patch_requires_coordinates_and_does_not_select_branches() {
+    let target = "cairn://p/cairn/1/1/builder/upstream-sync";
+    let payload = serde_json::json!({
+        "coordinate": {"episodeId": "episode", "issueHead": "issue", "forkTip": "fork", "upstreamTip": "upstream"},
+        "resolutions": {"conflict.txt": {"kind": "issueHead"}},
+        "edits": {"caller.rs": {"decision": {"kind": "text", "content": "updated"}, "reason": "Use the renamed API"}}
+    });
+    assert!(gate(&item(target, ChangeMode::Patch, Some(payload.clone()))).is_ok());
+    assert!(gate(&item(target, ChangeMode::Append, Some(payload.clone()))).is_err());
+    assert!(gate(&item(
+        target,
+        ChangeMode::Patch,
+        Some(serde_json::json!({}))
+    ))
+    .is_err());
+    let mut wrong = payload;
+    wrong["branch"] = serde_json::json!("other");
+    assert!(gate(&item(target, ChangeMode::Patch, Some(wrong))).is_err());
+}
+
 fn rebase_patch_spec() -> &'static MutationSpec {
     cairn_common::contract::mutation_spec(ResourceKind::NodeRebase, ChangeMode::Patch)
         .expect("the node rebase contract declares patch")

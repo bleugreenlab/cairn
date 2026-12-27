@@ -693,6 +693,7 @@ impl CairnResource {
             | Self::NodeBrowserNetworkRequest { .. }
             | Self::NodeImpact { .. }
             | Self::NodeRebase { .. }
+            | Self::NodeUpstreamSync { .. }
             | Self::NodePreview { .. }
             | Self::NodeMetrics { .. }
             | Self::NodeTasks { .. }

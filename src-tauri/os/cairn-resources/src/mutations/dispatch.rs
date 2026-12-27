@@ -42,7 +42,7 @@ mod publish;
 mod queue;
 pub(crate) use queue::{asking_thread_id, queue_authority};
 mod rebase;
-pub(crate) use rebase::{acceptance_debt_section, rebase_authority};
+pub(crate) use rebase::{acceptance_debt_section, authorize_branch_owner, rebase_authority};
 mod broadcast;
 mod headlines;
 mod recipes;
@@ -573,7 +573,40 @@ pub async fn dispatch_resource_change_under_store(
     let mut deferred_pr_sync = None;
     let mut resume_gate = None;
 
-    let summary = if let CairnResource::ExecutionOutput { owner } = &resource {
+    let summary = if let CairnResource::NodeUpstreamSync {
+        project,
+        number,
+        exec_seq,
+        node_id,
+    } = &resource
+    {
+        if held_store.is_some() {
+            return Err(build_failure(
+                index,
+                item,
+                "Send upstream-sync in a separate write from file edits.",
+            ));
+        }
+        let data = off_frame(|| async {
+            let job_id =
+                crate::upstream_sync::owner(orch, request, project, *number, *exec_seq, node_id)
+                    .await?;
+            let input = serde_json::from_value(item.payload.clone().unwrap_or_default())
+                .map_err(|error| format!("Invalid upstream-sync payload: {error}"))?;
+            cairn_core::internal::orchestrator::upstream_resolution::apply(
+                orch, &job_id, input, dry_run,
+            )
+            .await
+        })
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
+        applied_data = Some(data);
+        if dry_run {
+            "Previewed upstream sync decisions".to_owned()
+        } else {
+            "Applied upstream sync decisions".to_owned()
+        }
+    } else if let CairnResource::ExecutionOutput { owner } = &resource {
         let data = crate::execution_output::patch_pins(
             orch,
             request,

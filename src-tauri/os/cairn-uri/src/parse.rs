@@ -959,6 +959,14 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 node_id: (*node_id).to_string(),
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "upstream-sync"] => {
+            Some(CairnResource::NodeUpstreamSync {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "preview"] => {
             Some(CairnResource::NodePreview {
                 project: canonical_project(project),

@@ -515,9 +515,21 @@ async fn edit_pr_prose(
         .into());
     }
 
+    let source = source_branch_for_merge_request(db, &mr_context.mr_id).await?;
+    let body = crate::action_node::upstream_sync_pr_body(
+        orch,
+        db,
+        &mr_context.project_id,
+        mr_context.issue_id.as_deref(),
+        std::path::Path::new(&mr_context.repo_path),
+        &source,
+        body,
+    )
+    .await?;
+    let body = body.as_deref();
+
     let mut published_head = cairn_core::merge_requests::submission::PublishedHead::Local;
     if let Some(pr_number) = mr_context.github_pr_number {
-        let source = source_branch_for_merge_request(db, &mr_context.mr_id).await?;
         let already_published = published.filter(|published| published.branch == source);
         fence.check().await?;
         let head = match already_published {

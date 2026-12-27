@@ -83,6 +83,7 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "questions",
     "queue",
     "rebase",
+    "upstream-sync",
     "repl",
     "search",
     "searches",

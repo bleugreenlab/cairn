@@ -363,6 +363,7 @@ resource_samples! {
     NodeDiff { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeImpact { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeRebase { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
+    NodeUpstreamSync { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodePreview { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeMetrics { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeMessages { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,

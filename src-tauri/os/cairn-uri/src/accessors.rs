@@ -107,6 +107,7 @@ impl CairnResource {
             | IssueExecution { project, .. }
             | NodeDiff { project, .. }
             | NodeRebase { project, .. }
+            | NodeUpstreamSync { project, .. }
             | NodeImpact { project, .. }
             | NodePreview { project, .. }
             | IssuePreview { project, .. }
@@ -285,6 +286,7 @@ impl CairnResource {
             | Self::IssueExecution { project, .. }
             | Self::NodeDiff { project, .. }
             | Self::NodeRebase { project, .. }
+            | Self::NodeUpstreamSync { project, .. }
             | Self::NodeImpact { project, .. }
             | Self::NodePreview { project, .. }
             | Self::IssuePreview { project, .. }
@@ -520,6 +522,7 @@ impl CairnResource {
             | Self::IssueExecution { number, .. }
             | Self::NodeDiff { number, .. }
             | Self::NodeRebase { number, .. }
+            | Self::NodeUpstreamSync { number, .. }
             | Self::NodeImpact { number, .. }
             | Self::NodePreview { number, .. }
             | Self::NodeMetrics { number, .. }
@@ -777,6 +780,7 @@ impl CairnResource {
             | Self::TaskMessages { node_id, .. }
             | Self::NodeDiff { node_id, .. }
             | Self::NodeRebase { node_id, .. }
+            | Self::NodeUpstreamSync { node_id, .. }
             | Self::NodeImpact { node_id, .. }
             | Self::NodePreview { node_id, .. }
             | Self::NodeMetrics { node_id, .. }

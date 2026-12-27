@@ -1803,6 +1803,7 @@ dependencies = [
  "cairn-db",
  "cairn-fleet",
  "cairn-platform",
+ "cairn-resources",
  "cairn-uri",
  "cairn-vcs",
  "cairn-workflow",

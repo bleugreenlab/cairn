@@ -42,6 +42,14 @@ fn rebase_item_index(
         .position(|item| target_is_rebase(&item.target))
 }
 
+fn is_upstream_sync_patch(item: &cairn_core::internal::callback::types::ChangeItem) -> bool {
+    item.mode == ChangeMode::Patch
+        && matches!(
+            cairn_uri::parse_uri(&item.target),
+            Some(cairn_uri::CairnResource::NodeUpstreamSync { .. })
+        )
+}
+
 fn pr_action_item_index(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
 ) -> Option<usize> {
@@ -1394,6 +1402,7 @@ async fn read_only_write_refusal(
     let file_effect = |item: &cairn_core::internal::callback::types::ChangeItem| {
         matches!(target_family(&item.target), Ok(TargetFamily::File))
             || matches!(item.mode, ChangeMode::Revert | ChangeMode::UnifiedPatch)
+            || is_upstream_sync_patch(item)
             || (item.mode == ChangeMode::Patch
                 && target_is_rebase(&item.target)
                 && matches!(
@@ -1596,6 +1605,13 @@ async fn handle_write_attempt(
             && matches!(target_family(&item.target), Ok(TargetFamily::File))
     });
     if has_file_targets {
+        if let Some(index) = payload.changes.iter().position(is_upstream_sync_patch) {
+            return deny_change(
+                &payload.changes,
+                index,
+                "Refusing cairn:~/upstream-sync in a batch with file edits. Nothing in this batch was applied. Send the upstream-sync patch as a separate write.".into(),
+            );
+        }
         if let Some(index) = rebase_item_index(&payload.changes) {
             return deny_change(
                 &payload.changes,

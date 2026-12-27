@@ -214,7 +214,7 @@ fn parse_dismissal(payload: &serde_json::Value) -> Result<Dismissal<'_>, String>
 
 // WHY: deliberately no operator path; only the owning node or its tasks may
 // dismiss the branch's debt or publish a merge onto it.
-async fn authorize_branch_owner(
+pub(crate) async fn authorize_branch_owner(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     owner_job_id: &str,

@@ -3266,6 +3266,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::NodeMessages => "cairn://p/cairn/1/1/builder/messages",
         K::NodeProgress => "cairn://p/cairn/1/1/builder/progress",
         K::NodeRebase => "cairn://p/cairn/1/1/builder/rebase",
+        K::NodeUpstreamSync => "cairn://p/cairn/1/1/builder/upstream-sync",
         K::NodePreview => "cairn://p/cairn/1/1/builder/preview",
         K::IssuePreview => "cairn://p/cairn/1/preview",
         K::ProjectMetrics => "cairn://p/cairn/metrics",
@@ -3399,6 +3400,45 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         "sample_resource URI {uri} resolved to a different kind",
     );
     resource
+}
+
+#[tokio::test]
+async fn upstream_sync_read_and_patch_refuse_a_different_authenticated_job() {
+    let orch = seeded_orch().await;
+    let (number, _, _) = seed_running_node(&orch).await;
+    exec_sql(
+        &orch,
+        "INSERT INTO jobs(id, project_id, node_name, status, created_at, updated_at, uri_segment)
+         SELECT 'other-job', project_id, 'Builder', 'running', 1, 1, 'builder'
+         FROM jobs WHERE id = 'job-stop'"
+            .to_string(),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+         SELECT 'other-run', project_id, id, 'live', 1, 1 FROM jobs WHERE id = 'other-job'"
+            .to_string(),
+    )
+    .await;
+    let target = format!("cairn://p/cairn/{number}/1/builder/upstream-sync");
+    let mut request = request();
+    request.run_id = Some("other-run".to_string());
+    let body = crate::produce_cairn_resource(&orch, &request, &target)
+        .await
+        .content;
+    assert!(body.contains("Unauthorized: upstream sync"), "{body}");
+    let item = change_item(
+        &target,
+        ChangeMode::Patch,
+        Some(serde_json::json!({
+            "coordinate": {"episodeId": "episode", "issueHead": "issue", "forkTip": "fork", "upstreamTip": "upstream"}
+        })),
+    );
+    let result = dispatch_resource_change(&orch, &request, 0, &item, false).await;
+    assert!(
+        matches!(result, Err(failure) if failure.error.contains("Unauthorized: upstream sync"))
+    );
 }
 
 #[tokio::test]

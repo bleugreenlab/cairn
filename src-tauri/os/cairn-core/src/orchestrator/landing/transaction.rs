@@ -1413,10 +1413,14 @@ pub async fn prepare_prospect(
             None => take_origin_target(orch, store, merge_context, reservation).await?,
         }
     }
-    let prepared = match prepare_landing_source(orch, owner_id, merge_context, reservation).await {
-        Ok(prepared) => prepared,
-        Err(SourceRefusal::BaseMoved(why)) => return Ok(Built::BaseMoved(why)),
-        Err(SourceRefusal::Refused(error)) => return Err(error),
+    let prepared = if method == UPSTREAM_MERGE_METHOD && merge_context.upstream_sync().is_none() {
+        super::store_merge::resolved_sync_source(store, merge_context)?
+    } else {
+        match prepare_landing_source(orch, owner_id, merge_context, reservation).await {
+            Ok(prepared) => prepared,
+            Err(SourceRefusal::BaseMoved(why)) => return Ok(Built::BaseMoved(why)),
+            Err(SourceRefusal::Refused(error)) => return Err(error),
+        }
     };
     let wait = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::LockWait,
@@ -1800,11 +1804,20 @@ pub async fn build_prospect(
     ) {
         (false, _) => None,
         (true, Some(tip)) => Some(tip.to_string()),
-        (true, None) => {
-            Some(upstream_merge_parent(orch, store, merge_context, &source_tip, &target_tip).await?)
-        }
+        (true, None) => Some(
+            crate::orchestrator::upstream_resolution::landing_parent(
+                orch,
+                store,
+                merge_context,
+                &source_tip,
+                &target_tip,
+            )
+            .await?,
+        ),
     };
-    let builds_merge = upstream_parent.as_deref().filter(|_| !exact);
+    let builds_merge = upstream_parent
+        .as_deref()
+        .filter(|_| merge_context.upstream_sync().is_none());
     let merge = prospective_default_landing(
         orch,
         merge_context,
@@ -1831,71 +1844,6 @@ pub async fn build_prospect(
         plan,
         upstream_parent,
     })))
-}
-
-async fn upstream_merge_parent(
-    orch: &Orchestrator,
-    store: &Store,
-    merge_context: &LandingSubject,
-    source_tip: &str,
-    target_tip: &str,
-) -> Result<String, String> {
-    let (source, target) = (
-        merge_context.source_branch.as_str(),
-        merge_context.target_branch.as_str(),
-    );
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
-        .await
-        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let branch = cairn_core_base::projects::crud::get_db(&db, &merge_context.project_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .filter(|project| project.upstream_full_name.is_some())
-        .and_then(|project| project.upstream_default_branch)
-        .ok_or_else(|| {
-            format!(
-                "Refusing to merge `{source}` into `{target}` as a merge with upstream: the \
-                 project records no upstream. `{target}` was not advanced."
-            )
-        })?;
-    let remote = crate::orchestrator::upstream_sync::UPSTREAM_REMOTE;
-    let upstream_tip = cairn_core_base::jj::remote_bookmark_target(&store.path, remote, &branch)?;
-    let Some(upstream_tip) = upstream_tip else {
-        return Err(format!(
-            "Refusing to merge `{source}` into `{target}` as a merge with upstream: the store \
-             holds no `{branch}@{remote}` (is upstream tracking on?). `{target}` was not \
-             advanced."
-        ));
-    };
-    let revset = format!("heads((::{source_tip} & ::{upstream_tip}) ~ ::{target_tip})");
-    let heads: Vec<String> = jj_log(
-        store,
-        &revset,
-        "commit_id ++ \"\\n\"",
-        "upstream merge parent",
-    )?
-    .lines()
-    .map(str::trim)
-    .filter(|line| !line.is_empty())
-    .map(str::to_string)
-    .collect();
-    match heads.as_slice() {
-        [parent] => Ok(parent.clone()),
-        [] => Err(format!(
-            "Refusing to merge `{source}` into `{target}`: this is the project's Sync with \
-             upstream issue, so it lands as a merge with upstream, but the branch does not \
-             merge upstream's `{branch}`. In the branch run `jj new @ {upstream_tip}`, resolve \
-             the conflicts, and merge again. `{target}` was not advanced."
-        )),
-        several => Err(format!(
-            "Refusing to merge `{source}` into `{target}`: the branch takes in {} separate \
-             upstream heads ({}), so no one two-parent merge records it. Merge upstream's \
-             `{branch}` at {upstream_tip} once (`jj new @ {upstream_tip}`) and merge again. \
-             `{target}` was not advanced.",
-            several.len(),
-            several.join(", ")
-        )),
-    }
 }
 
 pub fn publication_shape(method: &str) -> PublicationShape {

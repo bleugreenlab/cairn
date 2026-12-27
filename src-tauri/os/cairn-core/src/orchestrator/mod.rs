@@ -45,6 +45,7 @@ pub mod unlanded_default;
 #[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod unlanded_default;
 pub mod upstream_merge;
+pub mod upstream_resolution;
 pub mod upstream_sync;
 pub use decide::DecisionDiagnostic;
 pub mod docs;

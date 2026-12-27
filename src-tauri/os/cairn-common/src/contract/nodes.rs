@@ -273,6 +273,42 @@ pub(crate) const NODE_DIFF_CONTRACT: ResourceContract = ResourceContract {
     mutations: NO_MUTATIONS,
 };
 
+pub(crate) const NODE_UPSTREAM_SYNC_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::NodeUpstreamSync,
+    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/upstream-sync",
+    name: "Upstream sync",
+    description: "The open upstream sync episode for this issue branch, its current merge coordinate, and the paths and inputs that need a decision. Only the managed branch owner can read or patch it.",
+    read_projections: &[ProjectionSpec {
+        key: "format",
+        values: "json (unformatted status)",
+    }],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[KeySpec::new(
+            "coordinate",
+            KeyType::Object,
+            "Copy episodeId, issueHead, forkTip and upstreamTip from the read; these identify the snapshot, not selectable parents",
+        )],
+        optional: &[
+            KeySpec::new(
+                "resolutions",
+                KeyType::Object,
+                "Conflict path to decision: {kind:'text',content,executable?}, {kind:'delete'} or {kind:'issueHead'}",
+            ),
+            KeySpec::new(
+                "edits",
+                KeyType::Object,
+                "Non-conflicting path to {decision,reason}; {kind:'automatic'} restores the automatic merge entry. Omission reuses a decision only if its inputs match",
+            ),
+        ],
+        authority: Authority::Anyone,
+        label: "apply upstream sync decisions",
+        example: r#"write({changes:[{target:"cairn:~/upstream-sync",mode:"patch",payload:{coordinate:{episodeId:"<episodeId>",issueHead:"<issueHead>",forkTip:"<forkTip>",upstreamTip:"<upstreamTip>"},resolutions:{"src/example.rs":{kind:"issueHead"}}}}]})"#,
+    }],
+};
+
 pub(crate) const NODE_REBASE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodeRebase,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/rebase",

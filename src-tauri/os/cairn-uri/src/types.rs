@@ -35,6 +35,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "search",
     "searches",
     "rebase",
+    "upstream-sync",
     "preview",
     "db",
     "metrics",
@@ -1379,6 +1380,12 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
     },
+    NodeUpstreamSync {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+    },
     /// The preview screenshots of this node's branch (`cairn:~/preview`). A gallery
     /// belongs to the branch, so a task's `cairn:~/preview` is its node's.
     NodePreview {
@@ -2077,6 +2084,7 @@ impl CairnResource {
             Self::NodeDiff { .. } => ResourceKind::NodeDiff,
             Self::NodeImpact { .. } => ResourceKind::NodeImpact,
             Self::NodeRebase { .. } => ResourceKind::NodeRebase,
+            Self::NodeUpstreamSync { .. } => ResourceKind::NodeUpstreamSync,
             Self::NodeTerminal { .. } => ResourceKind::NodeTerminal,
             Self::NodeRepl { .. } => ResourceKind::NodeRepl,
             Self::TaskTerminal { .. } => ResourceKind::TaskTerminal,

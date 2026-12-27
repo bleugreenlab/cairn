@@ -34,6 +34,16 @@ fn push_origin_main(fx: &MergeFixture, commit: &str) {
 }
 
 fn commit_on(fx: &MergeFixture, parents: &[&str], files: &[(&str, &str)], message: &str) -> String {
+    commit_on_removing(fx, parents, files, &[], message)
+}
+
+fn commit_on_removing(
+    fx: &MergeFixture,
+    parents: &[&str],
+    files: &[(&str, &str)],
+    removed: &[&str],
+    message: &str,
+) -> String {
     let repo = fx._proj.path();
     let index = tempfile::tempdir().unwrap();
     let index = index.path().join("index");
@@ -74,6 +84,9 @@ fn commit_on(fx: &MergeFixture, parents: &[&str], files: &[(&str, &str)], messag
             None,
         );
     }
+    for file in removed {
+        plumb(&["update-index", "--force-remove", "--", file], None);
+    }
     let tree = plumb(&["write-tree"], None);
     let mut args = vec!["commit-tree", tree.as_str()];
     for parent in parents {
@@ -81,6 +94,21 @@ fn commit_on(fx: &MergeFixture, parents: &[&str], files: &[(&str, &str)], messag
     }
     args.extend(["-m", message]);
     plumb(&args, None)
+}
+
+fn push_and_observe_fork(fx: &MergeFixture, old: &str, new: &str) {
+    push_origin_main(fx, new);
+    cairn_vcs::record_origin_bookmarks(
+        &fx.store,
+        &[cairn_vcs::OriginRecord {
+            branch: "main".into(),
+            expected: Some(old.into()),
+            target: Some(new.into()),
+            advance_local_from: Some(vec![old.into()]),
+        }],
+        "test: observe moved fork",
+    )
+    .unwrap();
 }
 
 fn origin_main(fx: &MergeFixture) -> String {
@@ -304,8 +332,8 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 "{description}"
             );
             assert!(
-                description.contains("`jj new @ main`"),
-                "the builder is told to merge a moved main: {description}"
+                description.contains("`cairn:~/upstream-sync`"),
+                "the builder can resolve the conflict through Cairn: {description}"
             );
             assert_ne!(issue, planted, "a planted issue is not adopted");
             assert!(
@@ -760,107 +788,465 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial(jj)]
-async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
-    let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge(&bin).await;
-    fx.orch
-        .db
-        .local
-        .execute(
-            "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main',
-                    upstream_tracking = 1 WHERE id = ?1",
-            params![PROJECT],
-        )
-        .await
-        .unwrap();
-    let ctx = remote_default_context(&fx).await;
-    let land = || async {
-        crate::actions::default_landing::land_on_default(
-            &fx.orch,
-            "job-src",
-            &LandingSubject::from(&ctx),
-            crate::actions::default_landing::UPSTREAM_MERGE_METHOD,
-            None,
-            &JOURNAL,
-        )
-        .await
-        .map_err(String::from)
-    };
-    let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
-    let upstream = advance_upstream(&fx, &base, "up.rs", "up\n");
-
-    let Err(refused) = land().await else {
-        panic!("a branch without upstream is refused");
-    };
-    assert!(
-        refused.contains(&format!("jj new @ {upstream}")),
-        "{refused}"
-    );
-
-    let head = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
-    fx.jj
-        .run(
-            &fx.store,
-            &[
-                "new",
-                "--no-edit",
-                "--ignore-working-copy",
-                &head,
-                &upstream,
-                "-m",
-                "merge upstream",
-            ],
-            "merge upstream into the branch",
-        )
-        .unwrap();
-    let merge = fx
-        .jj
-        .run(
-            &fx.store,
-            &[
-                "log",
-                "--no-graph",
-                "--ignore-working-copy",
-                "-r",
-                &format!("children({head}) & children({upstream})"),
-                "-T",
-                "commit_id",
-            ],
-            "find the merge",
-        )
-        .unwrap();
-    fx.jj
-        .run(
-            &fx.store,
-            &[
-                "bookmark",
-                "set",
-                &ctx.source_branch,
-                "-r",
-                merge.trim(),
-                "--ignore-working-copy",
-            ],
-            "point the branch at the merge",
-        )
-        .unwrap();
-    let landed = land().await.expect("the sync issue's pull request lands");
-    let commit = landed.landed_commit.unwrap();
-    assert_eq!(origin_main(&fx), commit);
-    assert_eq!(origin_parents(&fx, &commit), vec![base, upstream.clone()]);
-    let files = git_stdout(&fx.origin_path, &["ls-tree", "--name-only", &commit]);
-    for file in ["up.rs", "shared.rs"] {
-        assert!(files.lines().any(|line| line == file), "{file} in {files}");
+fn sync_request(run: &str) -> cairn_core::internal::callback::types::McpCallbackRequest {
+    cairn_core::internal::callback::types::McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: String::new(),
+        run_id: Some(run.into()),
+        tool: "write".into(),
+        payload: serde_json::Value::Null,
+        tool_use_id: None,
+        origin: None,
+        callback_id: None,
     }
-    assert_eq!(
-        count(
-            &fx,
-            "SELECT COUNT(*) FROM merge_attempt_events WHERE state = 'executing'
-              AND detail LIKE '{\"publication\":%\"shape\":\"merge\"%'"
-        )
-        .await,
-        1
+}
+
+async fn sync_status(fx: &MergeFixture) -> serde_json::Value {
+    let read = cairn_resources::testing::produce_cairn_resource(
+        &fx.orch,
+        &sync_request("run-sync"),
+        "cairn:~/upstream-sync?format=json",
+    )
+    .await;
+    assert!(!read.failed, "{}", read.content);
+    serde_json::from_str(&read.content).unwrap()
+}
+
+async fn sync_coordinate(fx: &MergeFixture) -> serde_json::Value {
+    let status = sync_status(fx).await;
+    assert!(status["coordinate"].is_object(), "{status}");
+    status["coordinate"].clone()
+}
+
+async fn apply_sync(
+    fx: &MergeFixture,
+    run: &str,
+    target: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+
+    cairn_resources::testing::mutations::dispatch_resource_change(
+        &fx.orch,
+        &sync_request(run),
+        0,
+        &ChangeItem {
+            target: target.into(),
+            mode: ChangeMode::Patch,
+            payload: Some(payload),
+        },
+        false,
+    )
+    .await
+    .map(|change| change.data.expect("apply sends the sealed head"))
+    .map_err(|failure| failure.error)
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
+    let Some(bin) = jj_bin() else { return };
+    cairn_core::internal::stack_headroom::within_budget(
+        "upstream sync resource to landing",
+        move || async move {
+            use serde_json::json;
+
+            let fx = setup_clean_merge_seeded(
+                &bin,
+                cairn_core_base::services::RealGitClient,
+                &[
+                    ("clash.rs", "base\n"),
+                    ("other-clash.rs", "base\n"),
+                    ("up-edit.rs", "old API\n"),
+                    ("up-delete.rs", "obsolete\n"),
+                ],
+            )
+            .await;
+            let db = &fx.orch.db.local;
+            db.execute(
+                "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main',
+                    upstream_tracking = 1, upstream_auto_sync = 1 WHERE id = ?1",
+                params![PROJECT],
+            )
+            .await
+            .unwrap();
+            let base = origin_main(&fx);
+            let first_fork = commit_on(
+                &fx,
+                &[&base],
+                &[
+                    ("clash.rs", "fork\n"),
+                    ("other-clash.rs", "fork\n"),
+                    ("caller.rs", "old API call\n"),
+                ],
+                "fork changes",
+            );
+            push_and_observe_fork(&fx, &base, &first_fork);
+            let first_upstream = commit_on_removing(
+                &fx,
+                &[&base],
+                &[
+                    ("clash.rs", "upstream\n"),
+                    ("other-clash.rs", "upstream\n"),
+                    ("up-add.rs", "new API\n"),
+                    ("up-edit.rs", "new implementation\n"),
+                ],
+                &["up-delete.rs"],
+                "upstream changes",
+            );
+            set_upstream(&fx, &first_upstream);
+            sync(&fx).await;
+            let (episode, issue, number) = db
+                .query_opt(
+                    "SELECT e.id, i.id, i.number FROM upstream_sync_episodes e
+                     JOIN issues i ON i.id = e.issue_id
+                     WHERE e.state = 'conflicted' AND e.closed_at IS NULL",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
+                )
+                .await
+                .unwrap()
+                .expect("the conflict opens a linked issue");
+
+            let (job, seq) = db
+                .query_opt(
+                    "SELECT j.id, e.seq FROM executions e JOIN jobs j ON j.execution_id = e.id
+                      WHERE e.issue_id = ?1 AND e.lifecycle = 'canonical'
+                        AND j.uri_segment = 'builder'",
+                    params![issue.as_str()],
+                    |row| Ok((row.text(0)?, row.i64(1)?)),
+                )
+                .await
+                .unwrap()
+                .expect("the sync issue has a canonical builder");
+            let job = job.as_str();
+            let branch = "agent/sync-builder";
+            db.execute(
+                "UPDATE jobs SET branch = ?1, base_branch = 'main', base_commit = ?2 WHERE id = ?3",
+                params![branch, first_fork.as_str(), job],
+            )
+            .await
+            .unwrap();
+            cairn_core_base::jj::create_bookmark_at_commit(&fx.store, branch, &first_fork).unwrap();
+            db.execute(
+                "INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at)
+                 VALUES ('run-sync', ?1, ?2, ?3, 'live', 1, 1),
+                        ('run-outsider', ?1, 'job-int', NULL, 'live', 1, 1)",
+                params![PROJECT, job, issue.as_str()],
+            )
+            .await
+            .unwrap();
+
+            let drafted = commit_on(
+                &fx,
+                &[&first_fork],
+                &[
+                    ("clash.rs", "combined\n"),
+                    ("caller.rs", "prepared API call\n"),
+                ],
+                "prepare the conflict resolution and caller before sealing",
+            );
+            cairn_core_base::jj::advance_local_bookmark(
+                &fx.jj,
+                &fx.store,
+                branch,
+                &first_fork,
+                &drafted,
+                &[],
+            )
+            .unwrap();
+            let target = "cairn:~/upstream-sync";
+            let status = sync_status(&fx).await;
+            assert_eq!(status["unsealedPaths"], json!(["caller.rs", "clash.rs"]));
+            let read = status["coordinate"].clone();
+            assert_eq!(read["episodeId"], episode);
+            assert_eq!(read["issueHead"], drafted);
+            assert_eq!(read["forkTip"], first_fork);
+            assert_eq!(read["upstreamTip"], first_upstream);
+            let mut initial = json!({
+                "coordinate": read,
+                "resolutions": {
+                    "clash.rs": {"kind": "issueHead"},
+                    "other-clash.rs": {"kind": "text", "content": "first combination\n"}
+                }
+            });
+            let omitted = apply_sync(&fx, "run-sync", target, initial.clone())
+                .await
+                .unwrap_err();
+            assert!(omitted.contains("caller.rs"), "{omitted}");
+            assert_eq!(sync_coordinate(&fx).await, read);
+            initial["edits"] = json!({
+                "caller.rs": {
+                    "decision": {"kind": "issueHead"},
+                    "reason": "Prepare the fork caller for the upstream API"
+                }
+            });
+            let canonical = format!("cairn://p/proj/{number}/{seq}/builder/upstream-sync");
+            let denied = apply_sync(&fx, "run-outsider", &canonical, initial.clone())
+                .await
+                .unwrap_err();
+            assert!(denied.contains("Unauthorized"), "{denied}");
+            assert_eq!(sync_coordinate(&fx).await, read);
+
+            let sealed = apply_sync(&fx, "run-sync", target, initial.clone())
+                .await
+                .unwrap();
+            let head = |applied: &serde_json::Value| {
+                applied["head"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("missing resulting head: {applied}"))
+                    .to_owned()
+            };
+            assert_eq!(
+                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, branch).as_deref(),
+                Some(head(&sealed).as_str()),
+            );
+
+            let fork = commit_on(
+                &fx,
+                &[&first_fork],
+                &[("fork-add.rs", "moved fork\n")],
+                "fork advances",
+            );
+            push_and_observe_fork(&fx, &first_fork, &fork);
+            let upstream = commit_on(
+                &fx,
+                &[&first_upstream],
+                &[
+                    ("other-clash.rs", "changed conflict input\n"),
+                    ("up-newer.rs", "adopted\n"),
+                ],
+                "upstream advances",
+            );
+            set_upstream(&fx, &upstream);
+            sync(&fx).await;
+            let read = sync_coordinate(&fx).await;
+            assert_eq!(read["forkTip"], fork);
+            assert_eq!(read["upstreamTip"], upstream);
+            let stale = apply_sync(&fx, "run-sync", target, initial)
+                .await
+                .unwrap_err();
+            assert!(stale.contains("coordinate changed"), "{stale}");
+            assert_eq!(sync_coordinate(&fx).await, read);
+            let invalidated = apply_sync(&fx, "run-sync", target, json!({"coordinate": read}))
+                .await
+                .unwrap_err();
+            assert!(invalidated.contains("other-clash.rs"), "{invalidated}");
+            assert!(
+                !invalidated
+                    .replace("other-clash.rs", "")
+                    .contains("clash.rs"),
+                "{invalidated}"
+            );
+            let sealed = apply_sync(
+                &fx,
+                "run-sync",
+                target,
+                json!({
+                    "coordinate": read,
+                    "resolutions": {
+                        "other-clash.rs": {"kind": "text", "content": "second combination\n"}
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                git_stdout(
+                    fx._proj.path(),
+                    &["show", &format!("{}:caller.rs", head(&sealed))],
+                ),
+                "prepared API call",
+                "the reseal reuses the first declared edit while the automatic entry is unchanged",
+            );
+
+            let mut ctx = remote_default_context(&fx).await;
+            ctx.issue_id = Some(issue.clone());
+            ctx.mr.issue_id = Some(issue.clone());
+            ctx.mr.job_id = job.into();
+            ctx.source_branch = branch.into();
+            db.execute(
+                "UPDATE merge_requests SET source_branch = ?1, issue_id = ?2, is_local = 0, job_id = ?3
+                 WHERE id = 'mr'",
+                params![branch, issue.as_str(), job],
+            )
+            .await
+            .unwrap();
+            let source_ref = format!("refs/heads/{branch}");
+            let journal = MergeAttemptJournal {
+                job_id: job,
+                source_ref: &source_ref,
+                ..JOURNAL
+            };
+            let subject = LandingSubject::from(&ctx);
+            let land = || async {
+                crate::actions::default_landing::land_on_default(
+                    &fx.orch,
+                    job,
+                    &subject,
+                    crate::actions::default_landing::UPSTREAM_MERGE_METHOD,
+                    None,
+                    &journal,
+                )
+                .await
+                .map_err(String::from)
+            };
+
+            let undeclared = commit_on_removing(
+                &fx,
+                &[&head(&sealed)],
+                &[("caller.rs", "new API call\n")],
+                &["up-add.rs"],
+                "fix after checks",
+            );
+            cairn_core_base::jj::advance_local_bookmark(
+                &fx.jj,
+                &fx.store,
+                branch,
+                &head(&sealed),
+                &undeclared,
+                &[],
+            )
+            .unwrap();
+            let Err(error) = land().await else {
+                panic!("the undeclared edit landed")
+            };
+            assert!(
+                error.contains("caller.rs")
+                    && error.contains("up-add.rs")
+                    && error.contains("cairn:~/upstream-sync"),
+                "{error}"
+            );
+            assert_eq!(origin_main(&fx), fork);
+
+            let read = sync_coordinate(&fx).await;
+            assert_eq!(read["issueHead"], undeclared);
+            assert_eq!(read["forkTip"], fork);
+            assert_eq!(read["upstreamTip"], upstream);
+            let reason = "Update the fork caller to use the new upstream API";
+            let sealed = apply_sync(
+                &fx,
+                "run-sync",
+                target,
+                json!({
+                    "coordinate": read,
+                    "edits": {
+                        "caller.rs": {"decision": {"kind": "issueHead"}, "reason": reason},
+                        "up-add.rs": {"decision": {"kind": "automatic"}}
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, branch).as_deref(),
+                Some(head(&sealed).as_str()),
+            );
+
+            let body = crate::action_node::upstream_sync_pr_body(
+                &fx.orch,
+                db,
+                PROJECT,
+                Some(&issue),
+                fx._proj.path(),
+                branch,
+                Some("Synchronize fork with upstream."),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            for expected in ["Synchronize fork with upstream.", "caller.rs", reason] {
+                assert!(body.contains(expected), "{body}");
+            }
+
+            let later = commit_on(
+                &fx,
+                &[&upstream],
+                &[
+                    ("up-unadopted.rs", "not adopted\n"),
+                    ("clash.rs", "new conflicting input\n"),
+                ],
+                "upstream advances after sealing",
+            );
+            set_upstream(&fx, &later);
+            sync(&fx).await;
+            assert_eq!(sync_coordinate(&fx).await["upstreamTip"], later);
+            let landed = land().await.expect("the sealed sync still lands");
+            let commit = landed.landed_commit.unwrap();
+            assert_eq!(origin_main(&fx), commit);
+            assert_eq!(origin_parents(&fx, &commit), vec![fork, upstream.clone()]);
+            for (path, content) in [
+                ("seed.rs", "base"),
+                ("clash.rs", "combined"),
+                ("other-clash.rs", "second combination"),
+                ("caller.rs", "new API call"),
+                ("fork-add.rs", "moved fork"),
+                ("up-add.rs", "new API"),
+                ("up-edit.rs", "new implementation"),
+                ("up-newer.rs", "adopted"),
+            ] {
+                assert_eq!(
+                    git_stdout(&fx.origin_path, &["show", &format!("{commit}:{path}")]),
+                    content,
+                    "{path}",
+                );
+            }
+            let files = git_stdout(&fx.origin_path, &["ls-tree", "--name-only", &commit]);
+            assert!(!files
+                .lines()
+                .any(|path| ["up-delete.rs", "up-unadopted.rs"].contains(&path)));
+            assert_eq!(
+                git_stdout(fx._proj.path(), &["rev-parse", "upstream/main"]),
+                later
+            );
+            assert_eq!(
+                git_stdout(fx._proj.path(), &["rev-parse", "upstream/main^"]),
+                upstream
+            );
+
+            db.execute(
+                "UPDATE merge_requests SET status = 'merged', merged_commit = ?1, merged_at = 5
+                 WHERE id = 'mr'",
+                params![commit.as_str()],
+            )
+            .await
+            .unwrap();
+            db.execute(
+                "UPDATE issues SET status = 'merged' WHERE id = ?1",
+                params![issue.as_str()],
+            )
+            .await
+            .unwrap();
+            sync(&fx).await;
+            sync(&fx).await;
+            let open = db
+                .query_all(
+                    "SELECT id, issue_id, fork_tip, upstream_tip FROM upstream_sync_episodes
+                 WHERE state = 'conflicted' AND closed_at IS NULL",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?)),
+                )
+                .await
+                .unwrap();
+            let [(new_episode, new_issue, new_fork, new_upstream)] = open.as_slice() else {
+                panic!("expected one replacement conflict episode, got {open:?}");
+            };
+            assert_ne!(new_episode, &episode);
+            assert_ne!(new_issue, &issue);
+            assert_eq!(new_fork, &commit);
+            assert_eq!(new_upstream, &later);
+            assert_eq!(
+                count(
+                    &fx,
+                    "SELECT COUNT(DISTINCT issue_id) FROM upstream_sync_episodes"
+                )
+                .await,
+                2,
+                "repeated observations open only one replacement issue",
+            );
+        },
     );
 }
 

@@ -255,6 +255,26 @@ async fn fire_pr_open_review(
     }
 }
 
+pub(crate) async fn upstream_sync_pr_body(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    issue_id: Option<&str>,
+    repo: &std::path::Path,
+    branch: &str,
+    body: Option<&str>,
+) -> Result<Option<String>, String> {
+    let disclosure = cairn_core::internal::orchestrator::upstream_resolution::disclosure(
+        orch, db, project_id, issue_id, repo, branch,
+    )
+    .await?;
+    Ok(match (body, disclosure) {
+        (Some(body), Some(disclosure)) => Some(format!("{body}\n\n{disclosure}")),
+        (None, Some(disclosure)) => Some(disclosure),
+        (body, None) => body.map(str::to_string),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn open_pr_for_job(
     orch: &Orchestrator,
@@ -287,6 +307,16 @@ pub async fn open_pr_for_job(
     )
     .await?;
     let body = pr_body_with_effective_base_note(body, &effective_base);
+    let body = upstream_sync_pr_body(
+        orch,
+        db,
+        project_id,
+        issue_id,
+        &repository.local_repo_path,
+        branch_name,
+        body.as_deref(),
+    )
+    .await?;
     let now = chrono::Utc::now().timestamp() as i32;
     let store =
         cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository.local_repo_path);

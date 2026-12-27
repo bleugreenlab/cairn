@@ -407,7 +407,7 @@ upstream_contribution_stack_choices request_id:0o execution_id:0o choice:0o chos
 upstream_contributions id:0o project_id:0o upstream_full_name:0o pr_number:0o head_repository:0o head_ref:0o base_ref:0o base_sha_at_open:0o provenance:0o opened_by_request_id:0o opened_acceptance_id:0o imported_head_sha:0o imported_verified_at_ms:0o filing_issue_id:0o steward_execution_id:0o claim_issue_id:0o claim_execution_id:0o claimed_at_ms:0o state:0o state_observed_at_ms:0o merged_sha:0o last_known_head_sha:0o last_update_request_id:0o settled_at:0o created_at_ms:0o activity_since_ms:0o final_activity_due_at_ms:0o
 upstream_ledger_coverage project_id:0o compared:0o
 upstream_ledger_cursors project_id:0o upstream_branch:0o scanned_through:0o scanned_at_ms:0o
-upstream_sync_episodes id:0o project_id:0o opened_at:0o closed_at:0o state:0o reason:0o upstream_tip:0o fork_tip:0o paths_json:0o issue_id:0o issue_requested_at:0o posted_at:0o last_attempt_fork:0o last_attempt_upstream:0o
+upstream_sync_episodes id:0o project_id:0o opened_at:0o closed_at:0o state:0o reason:0o upstream_tip:0o fork_tip:0o paths_json:0o issue_id:0o issue_requested_at:0o posted_at:0o last_attempt_fork:0o last_attempt_upstream:0o resolution_seals_json:0o
 usage_window_readings id:0o provider:0o account_id:0o window_id:0o window_name:0o scope:0o scope_target:0o remaining_percent:0o window_duration_mins:0o resets_at:0o captured_at:0o source:0o
 vibe_axes model:0o dims:0o axes:0o counts:0o created_at:0o
 vibe_axis_samples model:0o event_id:0o run_progress:0o dist_prev_error:0o in_distribution:0o embedding:0o dims:0o

@@ -55,6 +55,33 @@ pub async fn prepare_landing_source(
     })
 }
 
+pub(crate) fn resolved_sync_source(
+    store: &super::transaction::Store,
+    subject: &LandingSubject,
+) -> Result<PreparedBranch, String> {
+    if subject.target_branch != subject.default_branch {
+        return Err(
+            "A Sync with upstream pull request can only land on the fork's default branch.".into(),
+        );
+    }
+    let head = cairn_core_base::jj::bookmark_commit_checked(
+        &store.jj,
+        &store.path,
+        &subject.source_branch,
+    )?
+    .ok_or("The sync issue's branch has no head.")?;
+    let fork = super::transaction::landing_base_commit(store, subject)?
+        .ok_or("The fork's default branch has no tip.")?;
+    let tree = super::transaction::store_commit_shape(store, &head)?.tree;
+    Ok(exact_coordinate(
+        subject,
+        store.path.clone(),
+        head,
+        tree,
+        fork,
+    ))
+}
+
 async fn exact_landing_source(
     orch: &Orchestrator,
     merge_context: &LandingSubject,

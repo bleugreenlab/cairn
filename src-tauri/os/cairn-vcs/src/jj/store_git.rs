@@ -76,11 +76,21 @@ impl StoreGit {
         message: &str,
         date: &str,
     ) -> Result<String, String> {
+        self.commit_tree_with_parents(tree, &[parent], message, date)
+    }
+
+    pub(super) fn commit_tree_with_parents(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        date: &str,
+    ) -> Result<String, String> {
         // WHY: the store's repository may carry no identity of its own, and a
         // signing config would prompt for a key on a commit nothing publishes.
         // The fixed identity and caller's date make the same inputs name the
         // same commit, so a probe commit can be rebuilt instead of recorded.
-        let args = [
+        let mut args = vec![
             "-c",
             "user.name=Cairn",
             "-c",
@@ -88,11 +98,11 @@ impl StoreGit {
             "commit-tree",
             "--no-gpg-sign",
             tree,
-            "-p",
-            parent,
-            "-m",
-            message,
         ];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", message]);
         let output = self
             .command(&args)
             .env("GIT_AUTHOR_DATE", date)
@@ -108,7 +118,7 @@ impl StoreGit {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    fn command(&self, args: &[&str]) -> std::process::Command {
+    pub(super) fn command(&self, args: &[&str]) -> std::process::Command {
         let mut command = cairn_platform::env::git();
         command
             .arg("--git-dir")

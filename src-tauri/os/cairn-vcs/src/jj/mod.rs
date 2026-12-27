@@ -14,6 +14,7 @@ mod landing_gate;
 mod leased_push;
 mod maintenance;
 mod merge;
+mod merge_tree;
 mod object_lease;
 mod packed_refs;
 mod publish;
@@ -59,6 +60,7 @@ pub use leased_push::{
 };
 pub use maintenance::*;
 pub use merge::*;
+pub use merge_tree::{ConflictFingerprint, MergeBaseline, TreeEdit, TreeEntry};
 pub use object_lease::{StableStoreReader, StoreObjectLease, RECLAMATION_DEFERRED};
 pub use packed_refs::{
     take_packed_refs_waited, with_packed_refs_patience, with_packed_refs_patience_async, PackedRefs,
