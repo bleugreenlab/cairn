@@ -12,28 +12,77 @@ const BUSY_EXECUTABLE_BACKOFF: Duration = Duration::from_millis(10);
 // WHY: CreateProcessW's documented limit, which counts the terminating NUL.
 const WINDOWS_COMMAND_LINE_UNITS: usize = 32_767;
 
-// WHY: mirrors how std encodes a Windows command line: the program is always
-// quoted, an argument only when empty or holding a space or tab, and
-// backslashes double before a quote.
-fn windows_command_line_units(program: &str, args: &[String]) -> usize {
-    let argument = |arg: &String| {
-        let quoted = arg.is_empty() || arg.contains([' ', '\t']);
-        let mut units = 0;
-        let mut backslashes = 0;
-        for unit in arg.encode_utf16() {
-            units += 1;
-            if unit == u16::from(b'\\') {
-                backslashes += 1;
-            } else {
-                if unit == u16::from(b'"') {
-                    units += backslashes + 1;
-                }
-                backslashes = 0;
-            }
+// WHY: Windows CRT argument parsing doubles backslashes before quotes, including
+// a closing quote supplied by the encoder.
+fn write_windows_argument(
+    units: impl Iterator<Item = u16> + Clone,
+    mut write: impl FnMut(u16, usize),
+) {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let quoted = units.clone().next().is_none()
+        || units
+            .clone()
+            .any(|unit| unit == b' ' as u16 || unit == b'\t' as u16);
+    write(b' ' as u16, 1);
+    if quoted {
+        write(QUOTE, 1);
+    }
+    let mut backslashes = 0;
+    for unit in units {
+        if unit == BACKSLASH {
+            backslashes += 1;
+            continue;
         }
-        1 + units + if quoted { backslashes + 2 } else { 0 }
-    };
-    program.encode_utf16().count() + 2 + args.iter().map(argument).sum::<usize>()
+        if unit == QUOTE {
+            write(BACKSLASH, backslashes * 2 + 1);
+        } else {
+            write(BACKSLASH, backslashes);
+        }
+        backslashes = 0;
+        write(unit, 1);
+    }
+    write(BACKSLASH, backslashes * if quoted { 2 } else { 1 });
+    if quoted {
+        write(QUOTE, 1);
+    }
+}
+
+fn windows_command_line_units(program: &str, args: &[String]) -> usize {
+    let mut units = program.encode_utf16().count() + 2;
+    for arg in args {
+        write_windows_argument(arg.encode_utf16(), |_, count| units += count);
+    }
+    units
+}
+
+#[cfg(windows)]
+pub fn windows_command_line(program: &OsStr, args: &[impl AsRef<OsStr>]) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let quote = b'"' as u16;
+    if program.is_empty() || program.encode_wide().any(|unit| unit == 0 || unit == quote) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows program name",
+        ));
+    }
+    let mut line = vec![quote];
+    line.extend(program.encode_wide());
+    line.push(quote);
+    for arg in args {
+        write_windows_argument(arg.as_ref().encode_wide(), |unit, count| {
+            line.extend(std::iter::repeat_n(unit, count));
+        });
+    }
+    if line.contains(&0) || line.len() >= WINDOWS_COMMAND_LINE_UNITS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows command line",
+        ));
+    }
+    line.push(0);
+    Ok(line)
 }
 
 pub fn fits_windows_command_line(program: &str, args: &[String]) -> bool {
@@ -173,6 +222,11 @@ mod tests {
                 windows_command_line_units("b", &args),
                 line.encode_utf16().count(),
                 "{line}"
+            );
+            #[cfg(windows)]
+            assert_eq!(
+                windows_command_line(OsStr::new("b"), &args).unwrap(),
+                line.encode_utf16().chain(Some(0)).collect::<Vec<_>>()
             );
         }
     }

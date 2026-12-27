@@ -1903,11 +1903,13 @@ dependencies = [
  "landlock",
  "libc",
  "regex",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

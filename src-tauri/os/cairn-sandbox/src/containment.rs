@@ -270,7 +270,12 @@ fn probe_batch_spawn_filesystem_at(
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn probe_batch_spawn_filesystem(_: PolicyMode) -> Result<ProbeWitness, String> {
+    Err("Windows filesystem diagnostics exercise disposable fixtures, not the executor batch spawn path".into())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn probe_batch_spawn_filesystem(mode: PolicyMode) -> Result<ProbeWitness, String> {
     let _ = mode;
     Err("no probe implements the batch-spawn filesystem seam on this platform yet".to_string())

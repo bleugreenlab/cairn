@@ -16,6 +16,8 @@ pub mod page_call;
 mod profile_refusal;
 pub mod scratch_refusal;
 pub mod standing_grant;
+#[cfg(windows)]
+pub mod windows;
 pub mod withheld_login;
 mod write_refusal;
 
@@ -674,7 +676,11 @@ pub fn fence_unavailable() -> Option<String> {
     {
         linux::fence_unavailable()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Some("Windows native batch containment has not been verified; run Windows sandbox setup and verification on the executor".into())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -816,7 +822,13 @@ pub fn install_pre_exec(
     {
         linux::install_pre_exec(cmd, policy)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Err(fence_unavailable_error(
+            "this Windows launch path cannot apply a native sandbox",
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (cmd, policy);
         Ok(())
@@ -1302,6 +1314,20 @@ pub fn glob_to_regex(glob: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn unverified_windows_fence_refuses_placement_and_generic_launch() {
+        assert!(!is_available());
+        assert!(fence_unavailable().is_some());
+        let directory = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::for_run(directory.path(), &[], Vec::new());
+        let mut command = std::process::Command::new("cmd.exe");
+        assert_eq!(
+            install_pre_exec(&mut command, &policy).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
 
     #[test]
     fn a_kernel_that_cannot_fence_is_refused_with_a_reason_naming_landlock() {

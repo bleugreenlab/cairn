@@ -12177,6 +12177,10 @@ pub struct LearnedResourceEstimate {
 /// delta still reaches the legacy publisher. On a modern link the command
 /// outcome and settlement remain separate. A new runner receiving an old executor's failure cannot
 /// recover output or infer cleanup details the old executor did not send.
+/// The Windows identity and filesystem verification commands are local to the
+/// executor. They do not enable fenced placement, change any wire fields, or
+/// require a runner or an older executor to interpret a new message.
+///
 /// Bucket projections can use the executor's verified warm-cache lookup before
 /// fetching a missing blob. The manifests, fetch authorization and results retain
 /// their existing wire forms, so an older executor receives the same requests.
