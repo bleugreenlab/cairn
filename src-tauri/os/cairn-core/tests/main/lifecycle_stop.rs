@@ -682,6 +682,61 @@ async fn host_shutdown_with_no_agents_is_a_silent_no_op() {
     assert_eq!(stops, lifecycle::HostShutdownStops::default());
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_shutdown_reaps_registered_child_while_all_write_slots_are_held() {
+    use cairn_core::execution::jobs::parked_writes::{
+        hold_the_only_write_slot, journal_startup_writes_landed, until, waiting_from,
+    };
+    use cairn_core::internal::agent_process::process::RunHandle;
+    use cairn_platform::services::process::{ProcessSpawner, RealProcessSpawner, SpawnConfig};
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::time::{Duration, Instant};
+
+    let (_temp, orch) = common::test_orchestrator().await;
+    let db = &orch.db.local;
+    insert_project_job_run_turn(db, "running").await;
+    journal_startup_writes_landed(&orch);
+    let child = RealProcessSpawner
+        .spawn(SpawnConfig::new("/bin/sleep").arg("60"))
+        .unwrap();
+    let pid = Pid::from_raw(child.id() as i32);
+    let handle = RunHandle::test_handle(Some("session-1"), Some("job-1"));
+    *handle.child.lock().unwrap() = Some(child);
+    orch.process_state
+        .register_process("run-1".into(), handle)
+        .unwrap();
+    kill(pid, None).unwrap();
+
+    let (release, holder) = hold_the_only_write_slot(db).await;
+    let budget = Duration::from_secs(5);
+    let started = Instant::now();
+    let (stops, ()) = tokio::join!(
+        lifecycle::stop_agents_for_host_shutdown(&orch, budget),
+        until("the ordinary stop waits for a DB write slot", || {
+            waiting_from(db, "lifecycle/stop.rs") > 0
+        }),
+    );
+    let elapsed = started.elapsed();
+    let child_state = kill(pid, None);
+    let exit_reason =
+        common::scalar_text_by_id(db, "SELECT exit_reason FROM runs WHERE id = ?1", "run-1").await;
+    release.add_permits(1);
+    holder.await.unwrap();
+
+    assert_eq!(child_state, Err(Errno::ESRCH));
+    assert_eq!(exit_reason, None);
+    assert_eq!(
+        stops,
+        lifecycle::HostShutdownStops {
+            stopped: 0,
+            failed: 0,
+            timed_out: 1,
+        }
+    );
+    assert!(elapsed < budget + Duration::from_secs(1), "{elapsed:?}");
+}
+
 #[tokio::test]
 async fn resolution_stop_cancels_queued_descendants_with_typed_causes() {
     use cairn_core::transitions::Resolution;

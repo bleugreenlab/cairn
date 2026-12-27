@@ -923,7 +923,7 @@ pub fn interrupt_run_for_provider_depletion(
 }
 
 pub fn finalize_run(orch: &Orchestrator, run_id: &str, status: RunStatus) {
-    finalize_killed_run(orch, run_id, status, None);
+    let _ = finalize_killed_run(orch, run_id, status, None);
 }
 
 pub(crate) fn finalize_killed_run(
@@ -931,8 +931,8 @@ pub(crate) fn finalize_killed_run(
     run_id: &str,
     status: RunStatus,
     cut_off: Option<TurnEndReason>,
-) {
-    if let Err(error) = finalize_run_inner(
+) -> Result<(), String> {
+    finalize_run_inner(
         orch,
         run_id,
         status,
@@ -940,9 +940,8 @@ pub(crate) fn finalize_killed_run(
         cut_off,
         None,
         None,
-    ) {
-        log::error!("Failed to finalize run {run_id}: {error}");
-    }
+    )
+    .inspect_err(|error| log::error!("Failed to finalize run {run_id}: {error}"))
 }
 
 pub(super) fn finalize_codex_retry_cut(orch: &Orchestrator, run_id: &str) -> Result<(), String> {

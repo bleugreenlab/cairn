@@ -111,12 +111,12 @@ pub(crate) use stop::{end_resolution_runs, retain_resolution_responses, settle_r
 pub use stop::{
     finish_resolution_run, interrupt_turn_for_message, kill_session, kill_session_with_reason,
     live_run_id_for_job, operator_stop_job, operator_stop_run, resolution_exit_reason,
-    stop_active_turn_for_run, stop_agents_for_host_shutdown, stop_call, stop_job,
-    stop_job_for_resolution, stop_job_for_resolution_preserving_run, stop_session, stop_workflow,
-    suspend_run_for_durable_wait, suspend_run_for_durable_wait_after_handoff, ExternalStop,
-    HostShutdownStops, ParkSlots, StopOrigin, TerminalPolicy,
-    CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON, CODEX_POOLED_RESUME_FAILED_EXIT_REASON,
-    RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
+    stop_active_turn_for_run, stop_agents_for_host_shutdown, stop_agents_for_workspace_teardown,
+    stop_call, stop_job, stop_job_for_resolution, stop_job_for_resolution_preserving_run,
+    stop_session, stop_workflow, suspend_run_for_durable_wait,
+    suspend_run_for_durable_wait_after_handoff, ExternalStop, HostShutdownStops, ParkSlots,
+    StopOrigin, TerminalPolicy, CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON,
+    CODEX_POOLED_RESUME_FAILED_EXIT_REASON, RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
 };
 pub(crate) use stop::{revoke_for_resolution, RevokeRoots};
 #[doc(hidden)]

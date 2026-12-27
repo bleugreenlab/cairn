@@ -1679,7 +1679,7 @@ pub(super) fn finish_resolution_run_launch_locked(
     let completion_claimed = orch.has_terminal_completion_claim(run_id);
     drop(launch);
     if !completion_claimed {
-        super::finalize::finalize_killed_run(
+        let _ = super::finalize::finalize_killed_run(
             orch,
             run_id,
             RunStatus::Exited,
@@ -2458,12 +2458,15 @@ fn kill_session_with_reason_inner(
     } else if exit_reason == OPERATOR_COMPACT_EXIT_REASON {
         super::finalize_run_for_operator_compact(orch, run_id, final_status, locked_job_id)?;
     } else {
-        super::finalize::finalize_killed_run(
+        let finalized = super::finalize::finalize_killed_run(
             orch,
             run_id,
             final_status,
             kill_cut_off_reason(exit_reason),
         );
+        if exit_reason == RUNNER_SHUTDOWN_EXIT_REASON {
+            finalized?;
+        }
     }
 
     Ok(())
@@ -2504,15 +2507,43 @@ pub async fn stop_agents_for_host_shutdown(
     orch: &Orchestrator,
     budget: std::time::Duration,
 ) -> HostShutdownStops {
-    let mut outcome = HostShutdownStops::default();
-    let run_ids = orch.process_state.run_ids();
-    if run_ids.is_empty() {
-        return outcome;
-    }
+    stop_agents_with_shutdown_bookkeeping(orch, budget, true).await
+}
 
+pub async fn stop_agents_for_workspace_teardown(
+    orch: &Orchestrator,
+    budget: std::time::Duration,
+) -> HostShutdownStops {
+    stop_agents_with_shutdown_bookkeeping(orch, budget, false).await
+}
+
+async fn stop_agents_with_shutdown_bookkeeping(
+    orch: &Orchestrator,
+    budget: std::time::Duration,
+    force_children: bool,
+) -> HostShutdownStops {
+    const PROCESS_RESERVE: std::time::Duration = std::time::Duration::from_millis(500);
+    let deadline = tokio::time::Instant::now() + budget;
+    let bookkeeping_deadline = if force_children {
+        deadline - PROCESS_RESERVE.min(budget)
+    } else {
+        deadline
+    };
+    let mut outcome = HostShutdownStops::default();
+    let mut children: Vec<_> = orch
+        .process_state
+        .processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|(run_id, handle)| (run_id.clone(), handle.child.clone(), false))
+        .collect();
+
+    let total = children.len();
     let mut stops = tokio::task::JoinSet::new();
-    for run_id in run_ids {
+    for (run_id, _, _) in &children {
         let orch = orch.clone();
+        let run_id = run_id.clone();
         stops.spawn_blocking(move || {
             kill_session_with_reason(
                 &orch,
@@ -2524,28 +2555,76 @@ pub async fn stop_agents_for_host_shutdown(
         });
     }
 
-    let deadline = tokio::time::sleep(budget);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            joined = stops.join_next() => match joined {
-                None => break,
-                Some(Ok(Ok(()))) => outcome.stopped += 1,
-                Some(Ok(Err((run_id, error)))) => {
+    let mut collect = Box::pin(async {
+        while let Some(joined) = stops.join_next().await {
+            match joined {
+                Ok(Ok(())) => outcome.stopped += 1,
+                Ok(Err((run_id, error))) => {
                     outcome.failed += 1;
-                    log::warn!("host shutdown could not stop agent for run {run_id}: {error}");
+                    log::warn!("host shutdown normal stop failed for run {run_id}: {error}");
                 }
-                Some(Err(join_error)) => {
+                Err(join_error) => {
                     outcome.failed += 1;
                     log::warn!("host shutdown agent stop panicked: {join_error}");
                 }
-            },
-            _ = &mut deadline => {
-                outcome.timed_out = stops.len();
-                break;
             }
         }
+        outcome.failed
+    });
+    let first_phase = tokio::time::timeout_at(bookkeeping_deadline, &mut collect).await;
+    if force_children && !matches!(first_phase, Ok(0)) {
+        let process_only = async {
+            // WHY: Running blocking stop tasks cannot be cancelled. Keep using their
+            // original child slots, even if a normal stop has since removed the registry entry.
+            while !children.is_empty() {
+                children.retain_mut(|(run_id, slot, signalled)| {
+                    let mut slot = match slot.try_lock() {
+                        Ok(slot) => slot,
+                        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => return true,
+                    };
+                    let Some(child) = slot.as_mut() else {
+                        return false;
+                    };
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        *slot = None;
+                        return false;
+                    }
+                    if !*signalled {
+                        match child.kill() {
+                            Ok(()) => {
+                                *signalled = true;
+                                log::warn!("host shutdown force-signalled registered child for run {run_id}");
+                            }
+                            Err(error) => {
+                                log::warn!("host shutdown could not signal registered child for run {run_id}: {error}");
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+                if !children.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        if first_phase.is_err() {
+            let _ = tokio::join!(
+                tokio::time::timeout_at(deadline, &mut collect),
+                tokio::time::timeout_at(deadline, process_only),
+            );
+        } else {
+            let _ = tokio::time::timeout_at(deadline, process_only).await;
+        }
+        for (run_id, _, _) in children {
+            log::warn!("host shutdown did not confirm registered child exit for run {run_id}");
+        }
     }
+
+    drop(collect);
+    outcome.timed_out = total - outcome.stopped - outcome.failed;
     outcome
 }
 
