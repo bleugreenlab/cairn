@@ -122,6 +122,7 @@ checks:
     # reads through constant paths, which the input-reads audit cannot see.
     impact:
     - scripts/tool-pin.ts
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
@@ -178,6 +179,7 @@ checks:
     - package.json
     - rust-toolchain.toml
     - src-tauri/verification-specs/**
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/spec-mutation.ts
     - scripts/lib/cache-home.ts
     - scripts/lib/deterministic-tar.ts
@@ -202,6 +204,7 @@ checks:
     timeout: 1800
     scope: rust:cairn-session
     impact:
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/tool-contract.ts
     - scripts/tool-pin.ts
     - scripts/lib/managed-tools.ts
@@ -236,6 +239,7 @@ checks:
     - src-tauri/os/cairn-session/src/backends/claude.rs
     - src-tauri/os/cairn-session/src/agent_process/toolkits.rs
     - src-tauri/os/cairn-core/src/backends/claude.rs
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/tool-contract.ts
     - scripts/tool-pin.ts
     - scripts/lib/managed-tools.ts
@@ -426,6 +430,8 @@ checks:
   # launches the check.
   # At review: the fit's numpy/pandas self-test takes about 2 s warm, and fewer
   # draws would weaken the test rather than speed it up.
+  # data/benchmarks/** is not an input: both self-tests fit synthetic panels,
+  # and only ladder.py's `refresh` and `anchor create` open the shipped data.
   benchmark-ladder:
     command: bun run check:benchmark-ladder
     executor:
@@ -468,6 +474,7 @@ checks:
     - package.json
     - bun.lock
     - .cargo/**
+    - scripts/aarch64-linux-lld-cc.sh
     - rust-toolchain*
   migrations:
     command: bun run check:migrations
@@ -912,10 +919,28 @@ checks:
     - linux
     - macos
     when: review
-    # knip reads knip.json on its own; the packages are its workspaces.
+    # What knip opens on its own: knip.json, the root .gitignore, the config
+    # files its plugins load to find entries, and the sources it analyses
+    # (knip.json's `project` globs, and each package.json workspace knip.json
+    # does not ignore). input-reads.test.ts holds this list to both.
+    # Not listed: scripts/**, and the api/, bench/ and tools/ files its tests
+    # import. vitest.config.ts makes those tests entries, so knip parses them,
+    # but it reports nothing in them. One can change this verdict only by
+    # dropping the last use of an export in a file the same branch changed, and
+    # listing them would start knip for every script edit.
     impact:
     - src/**
+    - harness/**
     - knip.json
+    - .gitignore
+    - tsconfig.json
+    - tsconfig.node.json
+    - vite.config.ts
+    - vitest.config.ts
+    - eslint.config.js
+    - postcss.config.js
+    - index.html
+    - packages/harness/**
     - packages/ui/**
     - packages/sdk/**
     - packages/chat-stream/**
@@ -965,8 +990,11 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
     - src-tauri/.cargo/**
-    # cargo also reads the repository root's, an ancestor of src-tauri.
+    # cargo also reads the repository root's, an ancestor of src-tauri, and on
+    # aarch64 Linux links build scripts and proc macros through the linker it
+    # names.
     - .cargo/**
+    - scripts/aarch64-linux-lld-cc.sh
     # clippy's per-crate configuration, which can change its findings.
     - src-tauri/**/clippy.toml
     - src-tauri/**/.clippy.toml
@@ -1019,7 +1047,9 @@ checks:
   # so they are never rust-lint's baseline. It subtracts no base
   # (BASE_SUBTRACTING_CHECKS), so CAIRN_CHECK_RAW makes its whole-tree verdict
   # explicit rather than resting on an absent transport. The impact is
-  # rust-lint's, held whole by input-reads.test.ts.
+  # rust-lint's, held whole by input-reads.test.ts, without
+  # scripts/aarch64-linux-lld-cc.sh: cargo uses that linker only for the
+  # aarch64 Linux target, which this lane never builds.
   # `cairn check run rust-lint-macos --branch <ref>` answers a branch.
   rust-lint-macos:
     command: CAIRN_CHECK_RAW=1 bun run check:rust
@@ -1192,6 +1222,9 @@ checks:
     - scripts/mirror-os.ts
     - scripts/mirror-os.allow
     - scripts/check-external-host.ts
+    # The example builds from the repository root, under its cargo config.
+    - .cargo/**
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/rust-cache-env.ts
     - scripts/lib/**
     - package.json
@@ -1558,7 +1591,9 @@ checks:
     - scripts/lib/pinned-sources.ts
     - scripts/prepare-parakeet-source.ts
     # The runner's closure (rustRunnerInputs). scripts/lib/extra-inputs.ts and
-    # scripts/lib/pinned-download.ts are also declared inputs.
+    # scripts/lib/pinned-download.ts are also declared inputs. The linker is
+    # the one .cargo/config.toml names for aarch64 Linux.
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/ensure-sidecar.ts
     - scripts/stage-resource-bundle.ts
     - scripts/lib/tar.ts
@@ -1769,6 +1804,8 @@ checks:
     - web/src/**/*.json
     - web/package.json
     - rust-toolchain*
+    - .cargo/**
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/check-source-audits.ts
     - scripts/lib/source-audits.ts
     - scripts/lib/sdk-public-docs.ts
@@ -1868,6 +1905,8 @@ checks:
     - scripts/lib/wasm-tools.ts
     - scripts/lib/pinned-download.ts
     - scripts/lib/sidecars.ts
+    # The samples come from a native example binary, linked on the host.
+    - scripts/aarch64-linux-lld-cc.sh
     - scripts/lib/cache-home.ts
     - scripts/lib/check-base.ts
     - scripts/lib/deterministic-tar.ts
@@ -2041,6 +2080,9 @@ extraInputs:
   - src-tauri/turso_migrations/**
   - src-tauri/os/cairn-uri-wasm/Cargo.toml
   - src-tauri/.config/nextest.toml
+  # input-reads.test.ts derives lane inputs from knip's and cargo's own config.
+  - knip.json
+  - .cargo/config.toml
   ts:cairn:
   - fixtures/substrate-health-snapshot.json
   - logo-vec.svg

@@ -1,0 +1,165 @@
+{
+  "files": {
+    "package.json": "{\"name\":\"app\",\"workspaces\":[\"packages/*\"],\"dependencies\":{\"lib\":\"workspace:*\"}}",
+    "tsconfig.json": "{\n  // The root owns every included directory.\n  \"include\": [\"src\", \"./harness/**/*.tsx\", \"packages/lib/virtual.d.ts\"],\n  \"compilerOptions\": { \"paths\": { \"@ui/*\": [\"./packages/ui/src/*\"] } }\n}\n",
+    "tsconfig.node.json": "{}",
+    "scripts/tsconfig.json": "{}",
+    "packages/lib/package.json": "{\"name\":\"lib\",\"peerDependencies\":{\"peer\":\"*\"}}",
+    "packages/peer/package.json": "{\"name\":\"peer\"}",
+    "packages/ui/package.json": "{\"name\":\"ui\"}",
+    "packages/apart/package.json": "{\"name\":\"apart\"}",
+    "packages/page-kit/package.json": "{\"name\":\"kit\"}",
+    "src-tauri/Cargo.toml": "[workspace]\nmembers = [\".\", \"os/base\", \"os/dev\", \"os/unix\", \"os/lone\", \"os/carrier\", \"os/hack\"]\n[workspace.dependencies]\nrenamed = { path = \"os/base\", package = \"base\" }\n[package]\nname = \"desktop\"\n[dependencies]\nrenamed = { workspace = true }\n",
+    "src-tauri/os/base/Cargo.toml": "[package]\nname = \"base\"\n[dev-dependencies]\ndev = { path = \"../dev\" }\n[target.'cfg(unix)'.build-dependencies]\nunix = { path = \"../unix\" }\n",
+    "src-tauri/os/dev/Cargo.toml": "[package]\nname = \"dev\"\n",
+    "src-tauri/os/unix/Cargo.toml": "[package]\nname = \"unix\"\n",
+    "src-tauri/os/lone/Cargo.toml": "[package]\nname = \"lone\"\n",
+    "src-tauri/os/carrier/Cargo.toml": "[package]\nname = \"carrier\"\n[dependencies]\ncairn-workspace-hack = { path = \"../hack\" }\n",
+    "src-tauri/os/hack/Cargo.toml": "[package]\nname = \"cairn-workspace-hack\"\n[dependencies]\nlone = { path = \"../lone\", optional = true }\n"
+  },
+  "extraInputs": {
+    "ts:peer": [
+      "docs/peer.md"
+    ],
+    "ts:apart": [
+      "docs/apart.md"
+    ],
+    "ts:ghost": [
+      "docs/ghost.md"
+    ],
+    "rust:dev": [
+      "sql/**"
+    ],
+    "rust:lone": [
+      "lone.sql"
+    ]
+  },
+  "cases": [
+    {
+      "scope": [
+        "ts:app"
+      ],
+      "selects": [
+        "package.json",
+        "bun.lock",
+        "vite.config.ts",
+        "tsconfig.node.json",
+        "src/App.tsx",
+        "harness/chat.scene.tsx",
+        "packages/lib/src/a.ts",
+        "packages/peer/a.ts",
+        "packages/ui/src/b.ts",
+        "docs/peer.md"
+      ],
+      "ignores": [
+        "tsconfig.absent.json",
+        "index.html",
+        "packages/apart/a.ts",
+        "packages/page-kit/build.ts",
+        "scripts/a.ts",
+        "docs/apart.md",
+        "docs/ghost.md",
+        "src-tauri/Cargo.toml"
+      ]
+    },
+    {
+      "scope": [
+        "ts:lib"
+      ],
+      "selects": [
+        "package.json",
+        "packages/lib/virtual.d.ts",
+        "packages/peer/a.ts",
+        "docs/peer.md"
+      ],
+      "ignores": [
+        "src/App.tsx",
+        "packages/ui/src/b.ts",
+        "docs/ghost.md"
+      ]
+    },
+    {
+      "scope": [
+        "ts:scripts"
+      ],
+      "selects": [
+        "scripts/a.ts",
+        "harness/chat.scene.tsx",
+        "packages/page-kit/build.ts",
+        "packages/ui/src/b.ts"
+      ],
+      "ignores": [
+        "packages/apart/a.ts",
+        "docs/apart.md"
+      ]
+    },
+    {
+      "scope": [
+        "rust:desktop"
+      ],
+      "selects": [
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "src-tauri/Cargo.lock",
+        "src-tauri/build.rs",
+        "src-tauri/tauri.conf.json",
+        "src-tauri/os/base/data.txt",
+        "src-tauri/os/dev/src/lib.rs",
+        "src-tauri/os/unix/build.rs",
+        "sql/1.sql"
+      ],
+      "ignores": [
+        ".cargo/other.toml",
+        "src-tauri/os/lone/src/lib.rs",
+        "lone.sql",
+        "src/App.tsx",
+        "package.json"
+      ]
+    },
+    {
+      "scope": [
+        "rust:carrier"
+      ],
+      "selects": [
+        "src-tauri/os/carrier/src/lib.rs",
+        "src-tauri/os/hack/src/lib.rs",
+        "src-tauri/os/lone/src/lib.rs",
+        "lone.sql"
+      ],
+      "ignores": [
+        "src-tauri/build.rs",
+        "src-tauri/os/base/src/lib.rs"
+      ]
+    },
+    {
+      "scope": [
+        "rust:dev",
+        "rust:unix"
+      ],
+      "selects": [
+        "src-tauri/os/dev/src/lib.rs",
+        "src-tauri/os/unix/src/lib.rs",
+        "sql/1.sql"
+      ],
+      "ignores": [
+        "src-tauri/os/base/src/lib.rs",
+        "src-tauri/os/lone/src/lib.rs"
+      ]
+    }
+  ],
+  "unresolvable": [
+    [
+      "rust:ghost"
+    ],
+    [
+      "ts:ghost"
+    ],
+    [
+      "go:lib"
+    ],
+    [
+      "ts:lib",
+      "rust:dev"
+    ]
+  ]
+}

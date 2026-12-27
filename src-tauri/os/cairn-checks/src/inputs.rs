@@ -1079,6 +1079,7 @@ fn project_graph_memoized(
 }
 
 const RUST_GLOBALS: &[&str] = &[
+    ".cargo/config.toml",
     "src-tauri/Cargo.toml",
     "src-tauri/Cargo.lock",
     "src-tauri/.cargo/config.toml",
@@ -2917,6 +2918,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
             "src-tauri/os/cairn-models/src/session/codex/pin.rs",
             "src-tauri/os/cairn-common/src/lib.rs",
             "src-tauri/Cargo.lock",
+            ".cargo/config.toml",
         ] {
             assert!(selector.matches(input), "{input} is an input");
         }
@@ -2940,6 +2942,56 @@ mid = { path = "os/mid", package = "cairn-mid" }
         );
         assert_ne!(selector.definition(), scope_only.definition());
         assert!(!scope_only.matches("scripts/codex-pin.ts"));
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ScopeCases {
+        files: BTreeMap<String, String>,
+        extra_inputs: HashMap<String, Vec<String>>,
+        cases: Vec<ScopeCase>,
+        unresolvable: Vec<Vec<String>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ScopeCase {
+        scope: Vec<String>,
+        selects: Vec<String>,
+        ignores: Vec<String>,
+    }
+
+    // WHY: scripts/lib/input-reads.test.ts holds the lane audit's scope resolver to the same cases.
+    #[test]
+    fn scopes_select_the_files_the_lane_audit_expects() {
+        let cases: ScopeCases =
+            serde_json::from_str(include_str!("fixtures/check_scope_cases.json")).unwrap();
+        let fixture = cases
+            .files
+            .iter()
+            .fold(TreeFixture::new(), |tree, (path, text)| {
+                tree.file(path, text)
+            });
+        let select = |scope: &[String]| {
+            let tokens: Vec<&str> = scope.iter().map(String::as_str).collect();
+            resolve(
+                &check("run", None, Some(&tokens)),
+                &cases.extra_inputs,
+                &fixture,
+            )
+        };
+        for case in &cases.cases {
+            let selector = select(&case.scope);
+            assert!(selector.narrows(), "{:?} resolves", case.scope);
+            for path in &case.selects {
+                assert!(selector.matches(path), "{:?} selects {path}", case.scope);
+            }
+            for path in &case.ignores {
+                assert!(!selector.matches(path), "{:?} ignores {path}", case.scope);
+            }
+        }
+        for scope in &cases.unresolvable {
+            assert!(!select(scope).narrows(), "{scope:?} cannot be resolved");
+        }
     }
 
     #[test]
