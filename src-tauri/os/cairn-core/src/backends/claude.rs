@@ -1105,6 +1105,16 @@ impl AgentBackend for ClaudeBackend {
             .map_err(|error| error.to_string())
     }
 
+    // WHY: a contained cell has no host route by design; its CLI reaches the provider through the loopback relay.
+    fn launch_needs_host_network(
+        &self,
+        _orch: &Orchestrator,
+        _project_id: Option<&str>,
+        _model: Option<&str>,
+    ) -> bool {
+        !cairn_models::managed::claude::contained_mode()
+    }
+
     fn serves(
         &self,
         _orch: &Orchestrator,

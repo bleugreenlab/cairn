@@ -220,6 +220,40 @@ async fn the_gate_decides_zero_retention_for_every_openrouter_completion_and_ses
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_contained_claude_launch_skips_the_host_network() {
+    const CONTAINMENT: &str = "CAIRN_BENCH_CONTAINMENT";
+    let contained = std::env::var_os(CONTAINMENT).is_some_and(|mode| mode == "project-v1");
+    let orch = bare_orchestrator().await;
+    orch.turn_end_tails.set_inline(true);
+    let claude = cairn_core::internal::backends::claude::ClaudeBackend;
+    assert_eq!(
+        claude.launch_needs_host_network(&orch, None, Some("sonnet")),
+        !contained
+    );
+    if contained {
+        return;
+    }
+    let name = format!(
+        "{}::only_a_contained_claude_launch_skips_the_host_network",
+        module_path!().split_once("::").unwrap().1
+    );
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name.as_str(), "--exact", "--nocapture"])
+        .env(CONTAINMENT, "project-v1")
+        .output()
+        .unwrap();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        child.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn selection_passes_over_openrouter_models_the_workspace_retention_floor_rules_out() {
     use cairn_config::allotment::{model_ref, parse_allotment};
     use cairn_core::execution::model_selection::{testing::rung, SelectionSubject};

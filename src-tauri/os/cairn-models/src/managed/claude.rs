@@ -48,7 +48,7 @@ fn executable_name(target: &str) -> &'static str {
     }
 }
 
-pub(super) fn contained_mode() -> bool {
+pub fn contained_mode() -> bool {
     std::env::var_os("CAIRN_BENCH_CONTAINMENT").as_deref()
         == Some(std::ffi::OsStr::new("project-v1"))
 }
