@@ -619,6 +619,7 @@ pub fn agy_residence(
             source,
             model,
             Some(job_id),
+            now,
         )
         .map_or(unmoved, AgyResidence::Replace))
 }

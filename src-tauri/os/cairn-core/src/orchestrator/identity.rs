@@ -225,6 +225,7 @@ impl Orchestrator {
                 .accounts
                 .retain(|account| !self.agy_profile_removal_pending(&account.id));
         }
+        let now = chrono::Utc::now().timestamp();
         let account = self.costed_routed_account(
             &store,
             provider,
@@ -233,6 +234,7 @@ impl Orchestrator {
             excluded_account_id,
             requested_model,
             job_id,
+            now,
         );
         if account.is_none() && diagnose {
             let diagnostics = store.routed_account_diagnostics(
@@ -241,7 +243,7 @@ impl Orchestrator {
                 override_id,
                 excluded_account_id,
                 requested_model,
-                chrono::Utc::now().timestamp(),
+                now,
             );
             let usage_snapshots: Vec<_> = self
                 .provider_usage_snapshots
@@ -285,6 +287,7 @@ impl Orchestrator {
         excluded: Option<&str>,
         requested_model: Option<&str>,
         job_id: Option<&str>,
+        now: i64,
     ) -> Option<String> {
         use cairn_models::interface::{ModelScope, Models};
         use cairn_models::supply::{rank_band, rank_band_excluding, BandCandidate, SupplyInputs};
@@ -295,7 +298,7 @@ impl Orchestrator {
             override_id,
             excluded,
             requested_model,
-            chrono::Utc::now().timestamp(),
+            now,
         );
         match eligible.as_slice() {
             [] => return None,
@@ -362,7 +365,7 @@ impl Orchestrator {
                     }),
             );
         }
-        self.with_supply(project_id, role, job_id, |inputs| {
+        self.with_supply(project_id, role, job_id, now, |inputs| {
             let inputs = SupplyInputs {
                 store: Some(store),
                 ..inputs
@@ -1367,4 +1370,51 @@ pub fn codex_auth_json(chatgpt_account_id: &str, email: &str, refresh_token: &st
         },
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn costed_routing_judges_quota_blocks_at_the_callers_time() {
+        let orch = crate::orchestrator::models::testing::seeded_orchestrator().await;
+        let mut store =
+            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+        let reset = chrono::Utc::now().timestamp() + 7 * 86400;
+        for label in ["First", "Second"] {
+            store.add_account(
+                ApiProvider::Anthropic,
+                label.into(),
+                ProviderAuth::ClaudeProfile { oauth: None },
+                None,
+                0,
+            );
+        }
+        for account in &mut store.accounts {
+            account.health = Some(crate::credentials::ProviderAccountHealth {
+                blocked_until: Some(reset),
+                blocked_until_declared: true,
+                ..Default::default()
+            });
+        }
+        let routed = |now| {
+            orch.costed_routed_account(
+                &store,
+                RoutedProvider::Claude,
+                None,
+                None,
+                None,
+                Some("opus"),
+                None,
+                now,
+            )
+        };
+
+        assert_eq!(routed(reset - 1), None);
+        assert!(
+            routed(reset).is_some(),
+            "eligibility and ranking both see the block lifted"
+        );
+    }
 }

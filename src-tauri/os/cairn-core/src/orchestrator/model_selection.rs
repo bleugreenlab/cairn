@@ -703,8 +703,12 @@ impl Orchestrator {
             },
             managed: &self.models_runtime().managed,
         };
-        let mut record =
-            self.with_supply(project_id, role, subject.job_id.as_deref(), |supply| {
+        let mut record = self.with_supply(
+            project_id,
+            role,
+            subject.job_id.as_deref(),
+            chrono::Utc::now().timestamp(),
+            |supply| {
                 let ctx = SelectionContext {
                     models: &models,
                     catalog: &catalog,
@@ -712,7 +716,8 @@ impl Orchestrator {
                     supply,
                 };
                 select(&ctx, allotment, verb, constraints, &TopOfAllotment)
-            })?;
+            },
+        )?;
         record.subject = subject;
         Ok(record)
     }
@@ -722,11 +727,11 @@ impl Orchestrator {
         project_id: Option<&str>,
         role: Option<&str>,
         job_id: Option<&str>,
+        now: i64,
         f: impl FnOnce(SupplyInputs<'_>) -> T,
     ) -> T {
         let store = self.get_credential_store();
         let orch = self.clone();
-        let now = chrono::Utc::now().timestamp();
         let exclude = job_id.map(str::to_owned);
         let (model, committed, queued) = run_db_blocking(move || async move {
             let model = orch.supply_model().await.ok();
@@ -982,6 +987,7 @@ impl Orchestrator {
                 project_id,
                 role.as_deref(),
                 subject.job_id.as_deref(),
+                chrono::Utc::now().timestamp(),
                 |supply| {
                     cairn_models::supply::rank_band(
                         &[BandCandidate {
