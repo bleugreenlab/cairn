@@ -4851,7 +4851,7 @@ fn not_consulted_clause(strip: &QuarantineTargetStrip) -> String {
         more => format!(" and {more} more"),
     };
     format!(
-        "; not consulted: {named}{more}, withheld by the kernel and outside the executor's lineage"
+        "; not consulted: {named}{more}, withheld by the kernel, and outside the executor's lineage or in another cell's command cgroup"
     )
 }
 
@@ -9582,7 +9582,7 @@ mod storage_section_tests {
         }
         assert!(
             rendered.contains(
-                "`build-slots/cairn/slot-1268.quarantine-1` 22.0 GiB 1m ago; not consulted: pid 20461 login (/usr/bin/login, coalition 803), pid 6751 login (/usr/bin/login, coalition 803), withheld by the kernel and outside the executor's lineage"
+                "`build-slots/cairn/slot-1268.quarantine-1` 22.0 GiB 1m ago; not consulted: pid 20461 login (/usr/bin/login, coalition 803), pid 6751 login (/usr/bin/login, coalition 803), withheld by the kernel, and outside the executor's lineage or in another cell's command cgroup"
             ),
             "{rendered}"
         );

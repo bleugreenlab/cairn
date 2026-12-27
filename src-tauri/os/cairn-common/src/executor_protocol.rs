@@ -12243,6 +12243,12 @@ pub struct LearnedResourceEstimate {
 /// census saw. An older executor omits all three: the capability and peak read
 /// as unmeasured, and its stops and reports always name a sampled victim. No
 /// request changes and no runner decision depends on the new fields being present.
+///
+/// A Linux executor ties a process it cannot inspect to the cell whose command
+/// cgroup holds it, so it can withhold a reclaim, a release or a certified
+/// quiescence it used to grant. It says so with the existing occupancy rules,
+/// survivor evidence and unadopted counts. An older executor sends the same
+/// messages and can only miss such a process, as it already does.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
