@@ -231,6 +231,22 @@ pub(crate) struct ClaudeWatchdogProcess<'a> {
     pub boot_id: &'a str,
 }
 
+pub(crate) fn served_turn(occupancy: Option<&RunOccupancy>) -> Option<&str> {
+    match occupancy {
+        Some(RunOccupancy::ServingTurn(turn_id)) => Some(turn_id),
+        _ => None,
+    }
+}
+
+pub(crate) fn lease_misses_turn(
+    slot: &Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>,
+    turn_id: Option<&str>,
+) -> bool {
+    slot.lock()
+        .map(|slot| slot.as_ref().map(|lease| lease.provider_turn_id.as_str()) != turn_id)
+        .unwrap_or(true)
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum ClaudeWatchdogPoll {
     Quiet,
@@ -240,14 +256,22 @@ pub(crate) enum ClaudeWatchdogPoll {
 
 pub(crate) fn poll_claude_watchdog(
     clock: &mut ClaudeTurnProgressWatchdog,
-    current_turn: Option<&str>,
+    occupancy: Option<&RunOccupancy>,
     now: Instant,
     db: &Arc<LocalDb>,
     slot: &Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
     process: ClaudeWatchdogProcess<'_>,
 ) -> ClaudeWatchdogPoll {
+    let released = clock.release_unserved(occupancy, now);
+    clock.release_lease(released, slot, |identity, reason| {
+        disarm_claude_watchdog_lease(db.clone(), identity, reason)
+    });
+    if released.is_some() {
+        return ClaudeWatchdogPoll::Quiet;
+    }
+    let current_turn = served_turn(occupancy);
     let turn_changed = clock.observe_turn(current_turn, now);
-    let durable_missing = slot.lock().map(|slot| slot.is_none()).unwrap_or(true);
+    let durable_missing = lease_misses_turn(slot, current_turn);
     let settled = current_turn.is_some_and(|turn_id| clock.is_settled(turn_id));
     if (turn_changed || durable_missing) && !settled {
         if let (Some(session_id), Some(turn_id)) = (process.session_id, current_turn) {
@@ -328,7 +352,7 @@ pub fn disarm_claude_watchdog_lease(
     db: Arc<LocalDb>,
     identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
     reason: &str,
-) {
+) -> bool {
     let disarmed_identity = identity.clone();
     let durable_reason = reason.to_string();
     let now = chrono::Utc::now().timestamp();
@@ -345,15 +369,21 @@ pub fn disarm_claude_watchdog_lease(
             .map_err(|error| error.to_string())
         }
     }) {
-        Ok(true) => record_claude_watchdog_lifecycle(
-            db,
-            identity,
-            crate::runs::watchdog_ledger::WatchdogLifecycleKind::Disarmed,
-            None,
-            reason,
-        ),
-        Ok(false) => {}
-        Err(error) => log::error!("Failed to durably disarm Claude watchdog: {error}"),
+        Ok(true) => {
+            record_claude_watchdog_lifecycle(
+                db,
+                identity,
+                crate::runs::watchdog_ledger::WatchdogLifecycleKind::Disarmed,
+                None,
+                reason,
+            );
+            true
+        }
+        Ok(false) => true,
+        Err(error) => {
+            log::error!("Failed to durably disarm Claude watchdog: {error}");
+            false
+        }
     }
 }
 
@@ -546,6 +576,7 @@ pub(crate) struct ClaudeTurnProgressWatchdog {
     fired: bool,
     // WHY: the host's marker and a pre-settlement poll can both arrive after settlement.
     settled_turns: HashSet<String>,
+    release_owed: Option<(String, &'static str)>,
 }
 
 impl ClaudeTurnProgressWatchdog {
@@ -557,6 +588,7 @@ impl ClaudeTurnProgressWatchdog {
             pending_tool_count: 0,
             fired: false,
             settled_turns: HashSet::new(),
+            release_owed: None,
         }
     }
 
@@ -583,6 +615,58 @@ impl ClaudeTurnProgressWatchdog {
             return true;
         }
         false
+    }
+
+    // WHY: a yielded turn can be served again under the same id, so it is held, never settled.
+    pub fn release_unserved(
+        &mut self,
+        occupancy: Option<&RunOccupancy>,
+        now: Instant,
+    ) -> Option<&'static str> {
+        match occupancy? {
+            RunOccupancy::AwaitingHost { turn_id } => {
+                self.observe_turn(Some(turn_id), now);
+                self.record_forward_progress(now);
+                self.fired = false;
+                Some("turn_yielded")
+            }
+            RunOccupancy::Idle => {
+                self.observe_turn(None, now);
+                Some("turn_released")
+            }
+            RunOccupancy::Busy | RunOccupancy::ServingTurn(_) => None,
+        }
+    }
+
+    // WHY: a disarm that failed to write leaves the row active, and an active row refuses the
+    // next arm of the same turn, so the generation stays held and owed until it is closed.
+    pub fn release_lease(
+        &mut self,
+        released: Option<&'static str>,
+        slot: &Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>,
+        disarm: impl FnOnce(&crate::runs::watchdog_ledger::WatchdogIdentity, &str) -> bool,
+    ) {
+        let held = slot.lock().ok().and_then(|slot| slot.clone());
+        let owed = self.release_owed.take();
+        let Some(held) = held else {
+            return;
+        };
+        let Some(reason) = owed
+            .filter(|(generation, _)| *generation == held.generation)
+            .map(|(_, reason)| reason)
+            .or(released)
+        else {
+            return;
+        };
+        if !disarm(&held, reason) {
+            self.release_owed = Some((held.generation, reason));
+            return;
+        }
+        if let Ok(mut slot) = slot.lock() {
+            if slot.as_ref() == Some(&held) {
+                *slot = None;
+            }
+        }
     }
 
     pub fn record_forward_progress(&mut self, now: Instant) {
@@ -1244,11 +1328,10 @@ impl ClaudeRuntime {
         let mut lease_progress = crate::runs::watchdog_ledger::WatchdogProgressWriter::default();
         let mut lease_phase = crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress;
         if let Ok(mut watchdog) = progress_watchdog.lock() {
-            let current_turn = host.process_state.get_current_turn_id(run_id);
-            watchdog.observe_turn(current_turn.as_deref(), Instant::now());
-            if let (Some(session_id), Some(turn_id)) =
-                (session_id.as_deref(), current_turn.as_deref())
-            {
+            let occupancy = host.process_state.get_occupancy(run_id);
+            let current_turn = served_turn(occupancy.as_ref());
+            watchdog.observe_turn(current_turn, Instant::now());
+            if let (Some(session_id), Some(turn_id)) = (session_id.as_deref(), current_turn) {
                 match arm_claude_watchdog_lease(
                     run_db.clone(),
                     run_id,
@@ -1287,11 +1370,13 @@ impl ClaudeRuntime {
                         }
                         last_durable_heartbeat = Instant::now();
                     }
-                    let current_turn = host.process_state.get_current_turn_id(&run_id);
                     let poll = watchdog.lock().ok().map(|mut guard| {
+                        // WHY: read under the clock lock so a stale idle cannot release the
+                        // lease the reader just armed for a successor.
+                        let occupancy = host.process_state.get_occupancy(&run_id);
                         poll_claude_watchdog(
                             &mut guard,
-                            current_turn.as_deref(),
+                            occupancy.as_ref(),
                             Instant::now(),
                             &watchdog_run_db,
                             &durable_watchdog,
@@ -1435,17 +1520,17 @@ impl ClaudeRuntime {
                     }
                     if let Ok(mut watchdog) = progress_watchdog.lock() {
                         let now = Instant::now();
-                        let current_turn = host.process_state.get_current_turn_id(run_id);
-                        let settled = current_turn
-                            .as_deref()
-                            .is_some_and(|turn_id| watchdog.is_settled(turn_id));
-                        let changed = !settled
-                            && watchdog.active_turn_id.as_deref() != current_turn.as_deref();
-                        watchdog.observe_turn(current_turn.as_deref(), now);
+                        let occupancy = host.process_state.get_occupancy(run_id);
+                        let current_turn = occupancy.as_ref().and_then(RunOccupancy::turn_id);
+                        let settled =
+                            current_turn.is_some_and(|turn_id| watchdog.is_settled(turn_id));
+                        let changed =
+                            !settled && watchdog.active_turn_id.as_deref() != current_turn;
+                        watchdog.observe_turn(current_turn, now);
                         watchdog.record_forward_progress(now);
                         if changed {
                             if let (Some(session_id), Some(turn_id)) =
-                                (session_id.as_deref(), current_turn.as_deref())
+                                (session_id.as_deref(), served_turn(occupancy.as_ref()))
                             {
                                 match replace_claude_watchdog_lease(
                                     run_db.clone(),
@@ -3348,9 +3433,19 @@ mod watchdog_settlement_tests {
         turn: &str,
         at: Instant,
     ) -> ClaudeWatchdogPoll {
+        poll_occupancy(clock, db, slot, RunOccupancy::ServingTurn(turn.into()), at)
+    }
+
+    fn poll_occupancy(
+        clock: &Clock,
+        db: &Arc<LocalDb>,
+        slot: &Slot,
+        occupancy: RunOccupancy,
+        at: Instant,
+    ) -> ClaudeWatchdogPoll {
         poll_claude_watchdog(
             &mut clock.lock().unwrap(),
-            Some(turn),
+            Some(&occupancy),
             at,
             db,
             slot,
@@ -3360,6 +3455,339 @@ mod watchdog_settlement_tests {
                 boot_id: "boot-1",
             },
         )
+    }
+
+    fn awaiting_host(turn: &str) -> RunOccupancy {
+        RunOccupancy::AwaitingHost {
+            turn_id: turn.into(),
+        }
+    }
+
+    fn slot_generation(slot: &Slot) -> String {
+        slot.lock().unwrap().as_ref().unwrap().generation.clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yielded_turn_holds_no_lease_and_its_successor_is_watched() {
+        let db = seeded_db("claude-yield-successor.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let polled = db.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = polled;
+            let now = Instant::now();
+            assert_eq!(poll(&clock, &db, &slot, "turn-1", now), None);
+            for waited in [Duration::from_secs(1), CLAUDE_TURN_NO_PROGRESS_TIMEOUT * 3] {
+                assert_eq!(
+                    poll_occupancy(&clock, &db, &slot, awaiting_host("turn-1"), now + waited),
+                    ClaudeWatchdogPoll::Quiet
+                );
+                assert_eq!(slot_turn(&slot), None);
+            }
+            let resumed = now + CLAUDE_TURN_NO_PROGRESS_TIMEOUT * 4;
+            assert_eq!(poll(&clock, &db, &slot, "turn-2", resumed), None);
+            assert_eq!(slot_turn(&slot).as_deref(), Some("turn-2"));
+            assert_eq!(
+                poll(
+                    &clock,
+                    &db,
+                    &slot,
+                    "turn-2",
+                    resumed + CLAUDE_TURN_NO_PROGRESS_TIMEOUT
+                )
+                .as_deref(),
+                Some("turn-2")
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "turn_yielded".into())
+        );
+        assert_eq!(lifecycle_count(&db, "turn-1", "armed").await, 1);
+        assert_eq!(lifecycle_count(&db, "turn-1", "disarmed").await, 1);
+        assert_eq!(lease(&db, "turn-2").await, ("active".into(), String::new()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_served_again_after_a_yield_is_rearmed_with_its_tools_still_pending() {
+        let db = seeded_db("claude-yield-same-turn.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let polled = db.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = polled;
+            let now = Instant::now();
+            assert_eq!(poll(&clock, &db, &slot, "turn-1", now), None);
+            let first = slot_generation(&slot);
+            clock.lock().unwrap().set_pending_tool_count(1);
+            let yielded = now + Duration::from_secs(1);
+            poll_occupancy(&clock, &db, &slot, awaiting_host("turn-1"), yielded);
+            assert_eq!(slot_turn(&slot), None);
+
+            let resumed = yielded + Duration::from_secs(1);
+            assert_eq!(poll(&clock, &db, &slot, "turn-1", resumed), None);
+            assert_ne!(slot_generation(&slot), first);
+            let silent = yielded + CLAUDE_TURN_NO_PROGRESS_TIMEOUT;
+            assert_eq!(
+                poll(&clock, &db, &slot, "turn-1", silent),
+                None,
+                "the outstanding tool still suppresses the clock"
+            );
+            clock.lock().unwrap().set_pending_tool_count(0);
+            assert_eq!(
+                poll(&clock, &db, &slot, "turn-1", silent).as_deref(),
+                Some("turn-1")
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(lease(&db, "turn-1").await, ("active".into(), String::new()));
+        assert_eq!(lifecycle_count(&db, "turn-1", "armed").await, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_process_releases_its_lease_and_a_stale_one_is_replaced() {
+        let db = seeded_db("claude-idle-release.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let polled = db.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = polled;
+            let now = Instant::now();
+            assert_eq!(poll(&clock, &db, &slot, "turn-1", now), None);
+            poll_occupancy(&clock, &db, &slot, RunOccupancy::Idle, now);
+            assert_eq!(slot_turn(&slot), None);
+
+            assert_eq!(poll(&clock, &db, &slot, "turn-2", now), None);
+            clock.lock().unwrap().observe_turn(Some("turn-3"), now);
+            assert_eq!(slot_turn(&slot).as_deref(), Some("turn-2"));
+            assert_eq!(poll(&clock, &db, &slot, "turn-3", now), None);
+            assert_eq!(slot_turn(&slot).as_deref(), Some("turn-3"));
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "turn_released".into())
+        );
+        assert_eq!(
+            lease(&db, "turn-2").await,
+            ("disarmed".into(), "provider_turn_replaced".into())
+        );
+    }
+
+    fn rename_leases(db: &Arc<LocalDb>, from: &str, to: &str) {
+        let db = db.clone();
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        run_backend_db(CLAUDE_BACKEND_NAME, async move {
+            db.execute_batch(&sql)
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_that_failed_to_write_is_retried_while_yielded_and_on_resume() {
+        let db = seeded_db("claude-release-retry.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let polled = db.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = polled;
+            let now = Instant::now();
+            let fail_release = |turn: &str| {
+                assert_eq!(poll(&clock, &db, &slot, turn, now), None);
+                let armed = slot_generation(&slot);
+                rename_leases(&db, "codex_watchdog_leases", "unavailable_leases");
+                for _ in 0..2 {
+                    poll_occupancy(&clock, &db, &slot, awaiting_host(turn), now);
+                    assert_eq!(slot_generation(&slot), armed, "the lease is still held");
+                }
+                rename_leases(&db, "unavailable_leases", "codex_watchdog_leases");
+                armed
+            };
+
+            fail_release("turn-1");
+            poll_occupancy(&clock, &db, &slot, awaiting_host("turn-1"), now);
+            assert_eq!(slot_turn(&slot), None);
+
+            let stale = fail_release("turn-2");
+            assert_eq!(poll(&clock, &db, &slot, "turn-2", now), None);
+            assert_eq!(slot_turn(&slot).as_deref(), Some("turn-2"));
+            assert_ne!(slot_generation(&slot), stale);
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "turn_yielded".into())
+        );
+        assert_eq!(lease(&db, "turn-2").await, ("active".into(), String::new()));
+        assert_eq!(lifecycle_count(&db, "turn-2", "armed").await, 2);
+        assert_eq!(lifecycle_count(&db, "turn-2", "disarmed").await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_that_starts_on_a_yielded_turn_arms_nothing() {
+        let db = seeded_db("claude-reader-starts-yielded.db").await;
+        let process_state = Arc::new(AgentProcessState::default());
+        process_state.processes.lock().unwrap().register(
+            "run-1".to_string(),
+            crate::agent_process::process::RunHandle::test_handle(Some("sess-1"), None),
+        );
+        assert!(process_state.yield_for_host("run-1", "turn-1"));
+        let runtime = ClaudeRuntime {
+            process_state: process_state.clone(),
+            emitter: Arc::new(cairn_platform::services::emitter::CapturingEmitter::default()),
+            boot_id: "boot".to_string(),
+            host: Arc::new(HandoffHost {
+                process_state,
+                db: db.clone(),
+                clear_flag_at_handoff: true,
+                completes: Mutex::new(Vec::new()),
+            }),
+        };
+        let stdout = concat!(
+            r#"{"type":"assistant","uuid":"a1","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"waiting"}]}}"#,
+            "\n"
+        );
+        let reader_db = db.clone();
+        tokio::task::spawn_blocking(move || {
+            ClaudeRuntime::reader_thread(
+                &runtime,
+                "run-1",
+                Some("sess-1".to_string()),
+                None,
+                false,
+                Box::new(std::io::Cursor::new(stdout.as_bytes())),
+                None,
+                reader_db,
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(lifecycle_count(&db, "turn-1", "armed").await, 0);
+    }
+
+    struct ChannelStdout(std::sync::mpsc::Receiver<String>);
+
+    impl std::io::Read for ChannelStdout {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(line) = self.0.recv() else {
+                return Ok(0);
+            };
+            buffer[..line.len()].copy_from_slice(line.as_bytes());
+            Ok(line.len())
+        }
+    }
+
+    async fn wait_for_lease(db: &LocalDb, turn: &str, state: &str, reason: &str) {
+        let expected = (state.to_string(), reason.to_string());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let found = db
+                .query_opt(
+                    "SELECT state, COALESCE(terminal_reason, '') FROM codex_watchdog_leases
+                      WHERE provider_turn_id = ?1",
+                    (turn.to_string(),),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap();
+            if found.as_ref() == Some(&expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{turn} is {found:?}, expected {expected:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_process_releases_its_lease_before_the_late_result_and_rearms_on_resume() {
+        let db = seeded_db("claude-park-reader.db").await;
+        let process_state = Arc::new(AgentProcessState::default());
+        process_state.processes.lock().unwrap().register(
+            "run-1".to_string(),
+            crate::agent_process::process::RunHandle::test_handle(Some("sess-1"), None),
+        );
+        process_state.set_current_turn_id("run-1", Some("turn-1"));
+        let host = Arc::new(HandoffHost {
+            process_state: process_state.clone(),
+            db: db.clone(),
+            clear_flag_at_handoff: true,
+            completes: Mutex::new(Vec::new()),
+        });
+        let runtime = ClaudeRuntime {
+            process_state: process_state.clone(),
+            emitter: Arc::new(cairn_platform::services::emitter::CapturingEmitter::default()),
+            boot_id: "boot".to_string(),
+            host: host.clone(),
+        };
+        let (stdout, lines) = std::sync::mpsc::channel();
+        let reader_db = db.clone();
+        let reader = std::thread::spawn(move || {
+            ClaudeRuntime::reader_thread(
+                &runtime,
+                "run-1",
+                Some("sess-1".to_string()),
+                None,
+                false,
+                Box::new(std::io::BufReader::new(ChannelStdout(lines))),
+                None,
+                reader_db,
+            );
+        });
+        let say = |line: &str| stdout.send(format!("{line}\n")).unwrap();
+
+        say(
+            r#"{"type":"assistant","uuid":"a1","session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"mcp__cairn__run","input":{}}]}}"#,
+        );
+        wait_for_lease(&db, "turn-1", "active", "").await;
+        assert!(process_state.yield_for_host("run-1", "turn-1"));
+        wait_for_lease(&db, "turn-1", "disarmed", "turn_yielded").await;
+
+        assert!(process_state.transition_to_warm("run-1"));
+        say(
+            r#"{"type":"result","subtype":"error_during_execution","session_id":"s1","is_error":true}"#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while host.completes.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the late result was not read");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        process_state.set_current_turn_id("run-1", Some("turn-2"));
+        wait_for_lease(&db, "turn-2", "active", "").await;
+        say(
+            r#"{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":"done"}"#,
+        );
+        drop(stdout);
+        tokio::task::spawn_blocking(move || reader.join().expect("reader thread"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "turn_yielded".into())
+        );
+        assert_eq!(
+            lease(&db, "turn-2").await,
+            ("disarmed".into(), "provider_turn_completed".into())
+        );
     }
 
     fn poll(

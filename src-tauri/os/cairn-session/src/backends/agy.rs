@@ -1,6 +1,6 @@
-use crate::agent_process::process::AgentProcessState;
+use crate::agent_process::process::{AgentProcessState, RunOccupancy};
 use crate::agent_process::stream::{TokenCounts, ToolUseInfo, TranscriptEvent, TranscriptJson};
-use crate::backends::claude::ClaudeTurnProgressWatchdog;
+use crate::backends::claude::{lease_misses_turn, served_turn, ClaudeTurnProgressWatchdog};
 use crate::backends::codex::events::emit_streaming_delta;
 use crate::backends::run_state::{run_backend_db, set_session_backend_id};
 use crate::runs::watchdog_ledger::{
@@ -562,7 +562,7 @@ struct WatchdogProcess<'a> {
 impl AgyWatchdogState {
     fn poll(
         &mut self,
-        current_turn: Option<&str>,
+        occupancy: Option<&RunOccupancy>,
         now: Instant,
         db: &Arc<LocalDb>,
         lease: &Arc<Mutex<Option<WatchdogIdentity>>>,
@@ -573,11 +573,20 @@ impl AgyWatchdogState {
             session_id,
             boot_id,
         } = process;
+        let released = self.clock.release_unserved(occupancy, now);
+        self.clock
+            .release_lease(released, lease, |identity, reason| {
+                disarm_lease(db.clone(), identity, reason)
+            });
+        if released.is_some() {
+            return None;
+        }
+        let current_turn = served_turn(occupancy);
         if current_turn.is_some_and(|id| self.clock.is_settled(id)) {
             return None;
         }
         let changed = self.clock.observe_turn(current_turn, now);
-        let unleased = lease.lock().map(|lease| lease.is_none()).unwrap_or(true);
+        let unleased = lease_misses_turn(lease, current_turn);
         if changed || unleased {
             if let (Some(session_id), Some(turn_id)) = (session_id, current_turn) {
                 if let Err(error) = replace_lease(db, lease, run_id, session_id, turn_id, boot_id) {
@@ -626,7 +635,7 @@ impl TurnWatchdog {
                     }
                     last_heartbeat = Instant::now();
                 }
-                let current_turn = process_state.get_current_turn_id(&run_id);
+                let occupancy = process_state.get_occupancy(&run_id);
                 // WHY: never nest the process registry lock inside watchdog locks.
                 let Ok(mut state_guard) = state.lock() else {
                     break;
@@ -635,7 +644,7 @@ impl TurnWatchdog {
                     break;
                 }
                 let expired = state_guard.poll(
-                    current_turn.as_deref(),
+                    occupancy.as_ref(),
                     Instant::now(),
                     &db,
                     &lease,
@@ -784,7 +793,7 @@ fn heartbeat_lease(db: Arc<LocalDb>, identity: &WatchdogIdentity) {
     }
 }
 
-fn disarm_lease(db: Arc<LocalDb>, identity: &WatchdogIdentity, reason: &str) {
+fn disarm_lease(db: Arc<LocalDb>, identity: &WatchdogIdentity, reason: &str) -> bool {
     let disarmed = identity.clone();
     let why = reason.to_string();
     let now = chrono::Utc::now().timestamp();
@@ -794,9 +803,15 @@ fn disarm_lease(db: Arc<LocalDb>, identity: &WatchdogIdentity, reason: &str) {
             .await
             .map_err(|error| error.to_string())
     }) {
-        Ok(true) => record_lifecycle(db, identity, WatchdogLifecycleKind::Disarmed, reason),
-        Ok(false) => {}
-        Err(error) => log::error!("Failed to disarm the Antigravity watchdog: {error}"),
+        Ok(true) => {
+            record_lifecycle(db, identity, WatchdogLifecycleKind::Disarmed, reason);
+            true
+        }
+        Ok(false) => true,
+        Err(error) => {
+            log::error!("Failed to disarm the Antigravity watchdog: {error}");
+            false
+        }
     }
 }
 
@@ -855,9 +870,9 @@ mod tests {
         };
         tokio::task::spawn_blocking(move || {
             let now = Instant::now();
-            let poll = |turn, at| {
+            let poll = |turn: &str, at| {
                 watchdog.state.lock().unwrap().poll(
-                    Some(turn),
+                    Some(&RunOccupancy::ServingTurn(turn.into())),
                     at,
                     &watchdog.db,
                     &lease,
@@ -917,6 +932,117 @@ mod tests {
             ).await.unwrap().as_deref(),
             Some("1")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yielded_turn_holds_no_lease_until_a_turn_is_served_again() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-yielded-watchdog.db").await);
+        db.execute_batch(
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+             VALUES ('sess-1', 'chat', 'agy', 'open', 1, 1, 1);
+             INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
+             VALUES ('run-1', 'live', 'sess-1', 1, 1, 'new');",
+        )
+        .await
+        .unwrap();
+        let polled = db.clone();
+        tokio::task::spawn_blocking(move || {
+            let lease = Arc::new(Mutex::new(None));
+            let mut state = AgyWatchdogState {
+                clock: ClaudeTurnProgressWatchdog::new(AGY_TURN_NO_PROGRESS_TIMEOUT),
+            };
+            let poll = |state: &mut AgyWatchdogState, occupancy: RunOccupancy, at| {
+                state.poll(
+                    Some(&occupancy),
+                    at,
+                    &polled,
+                    &lease,
+                    WatchdogProcess {
+                        run_id: "run-1",
+                        session_id: Some("sess-1"),
+                        boot_id: "boot-1",
+                    },
+                )
+            };
+            let held = || lease.lock().unwrap().clone();
+            let serving = |turn: &str| RunOccupancy::ServingTurn(turn.into());
+            let awaiting = |turn: &str| RunOccupancy::AwaitingHost {
+                turn_id: turn.into(),
+            };
+
+            let now = Instant::now();
+            assert_eq!(poll(&mut state, serving("turn-1"), now), None);
+            let first = held().unwrap().generation;
+            state.clock.set_pending_tool_count(1);
+            let waited = now + AGY_TURN_NO_PROGRESS_TIMEOUT * 2;
+            assert_eq!(poll(&mut state, awaiting("turn-1"), waited), None);
+            assert_eq!(held(), None);
+
+            assert_eq!(poll(&mut state, serving("turn-1"), waited), None);
+            assert_ne!(held().unwrap().generation, first);
+            let silent = waited + AGY_TURN_NO_PROGRESS_TIMEOUT;
+            assert_eq!(
+                poll(&mut state, serving("turn-1"), silent),
+                None,
+                "the outstanding tool still suppresses the clock"
+            );
+            assert_eq!(poll(&mut state, awaiting("turn-1"), silent), None);
+
+            assert_eq!(poll(&mut state, serving("turn-2"), silent), None);
+            assert_eq!(held().unwrap().provider_turn_id, "turn-2");
+            assert_eq!(
+                poll(
+                    &mut state,
+                    serving("turn-2"),
+                    silent + AGY_TURN_NO_PROGRESS_TIMEOUT
+                )
+                .as_deref(),
+                Some("turn-2")
+            );
+
+            let later = silent + AGY_TURN_NO_PROGRESS_TIMEOUT * 2;
+            state.clock.observe_turn(Some("turn-3"), later);
+            assert_eq!(poll(&mut state, serving("turn-3"), later), None);
+            assert_eq!(held().unwrap().provider_turn_id, "turn-3");
+            let rename = |from: &str, to: &str| {
+                let db = polled.clone();
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                run_backend_db(AGY_BACKEND_NAME, async move {
+                    db.execute_batch(&sql)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            };
+            let failed = held();
+            rename("codex_watchdog_leases", "unavailable_leases");
+            assert_eq!(poll(&mut state, awaiting("turn-3"), later), None);
+            assert_eq!(held(), failed, "a failed release keeps its lease");
+            rename("unavailable_leases", "codex_watchdog_leases");
+            assert_eq!(poll(&mut state, serving("turn-3"), later), None);
+            assert_ne!(held(), failed);
+            assert_eq!(held().unwrap().provider_turn_id, "turn-3");
+            assert_eq!(poll(&mut state, RunOccupancy::Idle, later), None);
+            assert_eq!(held(), None);
+        })
+        .await
+        .unwrap();
+        for (turn, reason) in [
+            ("turn-1", "turn_yielded"),
+            ("turn-2", "provider_turn_replaced"),
+            ("turn-3", "turn_released"),
+        ] {
+            assert_eq!(
+                db.query_opt_text(
+                    "SELECT state || '/' || terminal_reason FROM codex_watchdog_leases
+                      WHERE provider_turn_id = ?1",
+                    (turn,),
+                )
+                .await
+                .unwrap(),
+                Some(format!("disarmed/{reason}"))
+            );
+        }
     }
 
     const CONVERSATION: &str = "7c635533-4371-46f3-afaf-a120749e05c0";

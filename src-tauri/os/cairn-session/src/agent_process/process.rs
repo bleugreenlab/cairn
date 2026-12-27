@@ -28,6 +28,15 @@ pub enum RunOccupancy {
     AwaitingHost { turn_id: String },
 }
 
+impl RunOccupancy {
+    pub fn turn_id(&self) -> Option<&str> {
+        match self {
+            Self::Idle | Self::Busy => None,
+            Self::ServingTurn(turn_id) | Self::AwaitingHost { turn_id } => Some(turn_id),
+        }
+    }
+}
+
 pub type ProcessState = RunLifecycle;
 
 #[derive(Default)]
@@ -378,12 +387,7 @@ impl RunHandle {
     }
 
     fn current_turn_id(&self) -> Option<&str> {
-        match &self.occupancy {
-            RunOccupancy::Busy => None,
-            RunOccupancy::ServingTurn(id) => Some(id),
-            RunOccupancy::AwaitingHost { turn_id } => Some(turn_id),
-            RunOccupancy::Idle => None,
-        }
+        self.occupancy.turn_id()
     }
 
     pub fn transition_to_warm(&mut self) {
