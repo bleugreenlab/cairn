@@ -42,6 +42,15 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
     expect(grammar.home(uri) ?? null).toBe(sample.home);
   });
 
+  test.each([
+    "cairn://recipes",
+    "cairn://recipes/build",
+    "cairn://p/cairn/recipes",
+    "cairn://p/cairn/recipes/build",
+  ])("opens legacy recipe address %s in Read", (uri) => {
+    expect(grammar.surface(uri)).toBe(JSON.stringify({ surface: "read", uri }));
+  });
+
   test("an encoded schema segment resolves to the literal schema address", () => {
     const schema = fixture.samples.find((sample) => sample.kind === "thread-db-schema")!;
     const encoded = schema.uri.replace(/\/schema$/, "/%73chema");

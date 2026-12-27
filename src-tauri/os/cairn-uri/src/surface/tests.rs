@@ -262,7 +262,6 @@ fn library_addresses_open_the_effective_collection_or_item() {
         ("actions", LibrarySurfaceKind::Action),
         ("addons", LibrarySurfaceKind::Addon),
         ("agents", LibrarySurfaceKind::Agent),
-        ("recipes", LibrarySurfaceKind::Recipe),
         ("responses", LibrarySurfaceKind::Response),
         ("routes", LibrarySurfaceKind::Route),
         ("skills", LibrarySurfaceKind::Skill),
@@ -289,6 +288,18 @@ fn library_addresses_open_the_effective_collection_or_item() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn recipe_addresses_open_generic_read() {
+    for uri in [
+        "cairn://recipes",
+        "cairn://recipes/build",
+        "cairn://p/cairn/recipes",
+        "cairn://p/cairn/recipes/build",
+    ] {
+        assert_eq!(surface(uri), read(uri), "{uri}");
     }
 }
 

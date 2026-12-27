@@ -230,7 +230,6 @@ pub fn ladder_view(models: &ModelsConfig, catalog: &Catalog) -> LadderView {
 #[serde(rename_all = "camelCase")]
 pub enum DefinitionKind {
     Agent,
-    RecipeNode,
     Response,
 }
 
@@ -543,27 +542,6 @@ impl Orchestrator {
                     project_id: agent.project_id,
                     models: agent.models,
                 });
-            }
-        }
-        for recipe in self.list_recipes(None, None)? {
-            for node in &recipe.nodes {
-                let models = node
-                    .agent_config
-                    .as_ref()
-                    .and_then(|config| config.models.as_ref())
-                    .or_else(|| {
-                        node.decision_config
-                            .as_ref()
-                            .and_then(|config| config.models.as_ref())
-                    });
-                if let Some(models) = models.filter(|models| !models.is_empty()) {
-                    references.push(AllotmentReference {
-                        kind: DefinitionKind::RecipeNode,
-                        name: format!("{} › {}", recipe.name, node.name),
-                        project_id: recipe.project_id.clone(),
-                        models: models.clone(),
-                    });
-                }
             }
         }
         let mut scopes = vec![(None, LibraryRoots::workspace(&self.config_dir))];

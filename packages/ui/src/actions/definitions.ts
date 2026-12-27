@@ -178,13 +178,6 @@ export const actionManifest = [
     defaultSequence: keySequence(keybind("g"), keybind("g")),
   },
   {
-    id: "go.recipes",
-    label: "Go to recipes",
-    category: "navigation",
-    contexts: ["global"],
-    defaultSequence: keySequence(keybind("g"), keybind("r")),
-  },
-  {
     id: "go.settings",
     label: "Go to settings",
     category: "navigation",

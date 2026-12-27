@@ -480,7 +480,7 @@ fn the_selection_preview_renders_the_provenance_and_the_ranked_band() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_definition_naming_an_allotment_is_reported_with_what_it_names() {
+async fn live_definitions_report_allotment_references_without_recipes() {
     let orch = cairn_resources::testing::bare_orchestrator().await;
     let write = |path: &str, text: &str| {
         let path = orch.config_dir.join(path);
@@ -523,22 +523,13 @@ async fn every_definition_naming_an_allotment_is_reported_with_what_it_names() {
             vec!["md".to_string(), "claude/opus".to_string()]
         ))
     );
-    assert_eq!(
-        named("Review X › Reviewer"),
-        Some((DefinitionKind::RecipeNode, None, vec!["lg".to_string()]))
-    );
+    assert_eq!(named("Review X › Reviewer"), None);
     assert_eq!(
         named("Summarize X"),
         Some((DefinitionKind::Response, None, vec!["sm".to_string()]))
     );
     assert_eq!(named("Plain X"), None);
     assert_eq!(named("Review X › Builder"), None);
-    let json = serde_json::to_value(&references).unwrap();
-    assert!(
-        json.as_array().unwrap().iter().any(|reference| reference
-            == &serde_json::json!({"kind": "recipeNode", "name": "Review X › Reviewer", "projectId": null, "models": ["lg"]})),
-        "{json}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
