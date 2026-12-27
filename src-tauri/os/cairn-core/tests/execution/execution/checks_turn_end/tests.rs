@@ -1000,7 +1000,6 @@ fn status(name: &str, state: NodeCheckState) -> NodeCheckStatus {
         failure_kind: None,
         suppressed_after: None,
         executor: None,
-        verified_on: None,
         notice: None,
         lint_findings: None,
         declared_unverified: None,

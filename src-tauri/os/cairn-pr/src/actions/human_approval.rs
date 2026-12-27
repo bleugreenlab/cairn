@@ -50,29 +50,24 @@ pub(super) fn gate_checks(statuses: Option<&[NodeCheckStatus]>, source_tip: &str
     let mut counts = ApprovalCheckCounts::default();
     let mut blocking = None;
     for lane in statuses {
-        let on_tip = lane
-            .verified_on
-            .as_ref()
-            .is_none_or(|verified| verified.head == source_tip);
         let existence = lane_existence(lane, WaveCadence::default());
         let green = match existence {
             Some(LaneExistence::Complete) => Some(lane.state != NodeCheckState::Failed),
             _ => None,
         };
         match (green, lane.state) {
-            (Some(true), _) if on_tip => counts.passed += 1,
+            (Some(true), _) => counts.passed += 1,
             (Some(false), _) => counts.failed += 1,
             (None, NodeCheckState::Running | NodeCheckState::Pending) => counts.pending += 1,
             _ => {}
         }
-        if !is_gate_policy(&lane.policy) || blocking.is_some() || (green == Some(true) && on_tip) {
+        if !is_gate_policy(&lane.policy) || blocking.is_some() || green == Some(true) {
             continue;
         }
-        let why = match (green, &existence) {
-            (Some(true), _) => "it passed only on an earlier commit".to_string(),
-            (Some(false), _) => "it failed".to_string(),
-            (None, Some(existence)) => format!("it has no verdict: {}", existence.describe()),
-            (None, None) => "it has no verdict for this head".to_string(),
+        let why = match &existence {
+            Some(LaneExistence::Complete) => "it failed".to_string(),
+            Some(existence) => format!("it has no verdict: {}", existence.describe()),
+            None => "it has no verdict for this head".to_string(),
         };
         blocking = Some(format!(
             "the gate check `{}` has not passed on {} ({why})",

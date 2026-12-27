@@ -1619,7 +1619,7 @@ mod tests {
     use super::*;
     use crate::actions::test_support::{migrated_db, test_orchestrator};
     use cairn_core::execution::resolution_cleanups::testing as cleanup_testing;
-    use cairn_core::merge_requests::lane_snapshot::{MainOwn, NoVerdict};
+    use cairn_core::merge_requests::lane_snapshot::{LaneHead, MainOwn, NoVerdict};
     use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
     use cairn_core_base::services::testing::MockGitClient;
 
@@ -3611,26 +3611,28 @@ mod tests {
         );
     }
 
-    fn lanes_at_resolution() -> Vec<cairn_core::execution::checks_status::NodeCheckStatus> {
-        use cairn_core::execution::checks_status::{test_status, NodeCheckState, VerifiedHead};
+    fn lanes_at_resolution() -> Vec<LaneAtResolution> {
+        use cairn_core::execution::checks_status::{test_status, NodeCheckState};
         let mut failed = test_status("rust-tests", "advisory", "review", NodeCheckState::Failed);
         failed.passed = Some(120);
         failed.failed = Some(3);
         failed.ran_at = Some(1_700_000_000);
         failed.output_tail = Some("x".repeat(50_000));
         failed.failure_names = vec!["crate::module::a_failing_test".to_string()];
-        let mut replayed = test_status("lint", "advisory", "review", NodeCheckState::Passed);
-        replayed.verified_on = Some(VerifiedHead {
-            head: "0123456789abcdef".to_string(),
-            base: "basebasebase".to_string(),
-        });
-        vec![
+        let mut lanes = [
             failed,
-            replayed,
+            test_status("lint", "advisory", "review", NodeCheckState::Passed),
             test_status("api", "gate", "write", NodeCheckState::Passed),
             test_status("rust-lint", "advisory", "review", NodeCheckState::Pending),
             test_status("typecheck", "advisory", "review", NodeCheckState::Running),
         ]
+        .iter()
+        .map(|status| LaneAtResolution::from_status(status).unwrap())
+        .collect::<Vec<_>>();
+        lanes[1].verified_on = Some(LaneHead {
+            head: "0123456789abcdef".to_string(),
+        });
+        lanes
     }
 
     fn attribution_with(lane_snapshot: LaneSnapshot) -> StoredPrResolutionAttribution {
@@ -4042,10 +4044,7 @@ mod tests {
                 }],
             }),
             head: Some("feedfacecafe0123".to_string()),
-            systematic_checks: lanes_at_resolution()
-                .iter()
-                .filter_map(LaneAtResolution::from_status)
-                .collect(),
+            systematic_checks: lanes_at_resolution(),
         };
         let stored = serde_json::to_string(&snapshot).unwrap();
 
@@ -4102,10 +4101,7 @@ mod tests {
                 }],
             }),
             head: Some("feedfacecafe0123".to_string()),
-            systematic_checks: lanes_at_resolution()
-                .iter()
-                .filter_map(LaneAtResolution::from_status)
-                .collect(),
+            systematic_checks: lanes_at_resolution(),
         });
         let rendered = render_resolution_provenance(
             &attribution,
@@ -4137,7 +4133,7 @@ mod tests {
         );
         assert!(
             rendered.contains("| lint | passed | `0123456789ab` |"),
-            "a replayed verdict shows the head it was recorded at: {rendered}"
+            "an earlier wave reading shows the head it was judged at: {rendered}"
         );
         assert!(rendered.contains("| rust-lint | pending, no verdict | `feedfacecafe` |"));
         assert!(rendered.contains(
@@ -4442,10 +4438,7 @@ mod tests {
             }
         );
 
-        let mut lanes = lanes_at_resolution()
-            .iter()
-            .filter_map(LaneAtResolution::from_status)
-            .collect::<Vec<_>>();
+        let mut lanes = lanes_at_resolution();
         lanes[0].observation = Some(lane_observation(&db, Some("obs-red"), "failed").await);
         lanes[3].observation = Some(lane_observation(&db, None, "pending").await);
         let snapshot = LaneSnapshot {

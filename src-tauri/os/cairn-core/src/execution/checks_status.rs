@@ -200,7 +200,6 @@ pub(crate) fn without_earlier_build_note(notice: &str) -> Option<String> {
 pub enum GateLane {
     Clear,
     Failed,
-    PassedEarlier,
     NoVerdict(String),
 }
 
@@ -212,17 +211,15 @@ pub fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
     match lane_existence(lane, WaveCadence::default()) {
         None => GateLane::Clear,
         Some(LaneExistence::Complete) if lane.state == NodeCheckState::Failed => GateLane::Failed,
-        Some(LaneExistence::Complete) if lane.verified_on.is_some() => GateLane::PassedEarlier,
         Some(LaneExistence::Complete) => GateLane::Clear,
         Some(existence) => GateLane::NoVerdict(existence.describe()),
     }
 }
 
 fn red_is_mains(lane: &NodeCheckStatus, incidents: &OpenTestIncidents) -> bool {
-    lane.verified_on.is_none()
-        && classify_lane(lane, false, incidents)
-            .1
-            .is_some_and(|own| own.is_red())
+    classify_lane(lane, false, incidents)
+        .1
+        .is_some_and(|own| own.is_red())
 }
 
 pub fn submitted_gate_refusals(
@@ -240,9 +237,6 @@ pub fn submitted_gate_refusals(
                 GateLane::Clear => None,
                 GateLane::Failed if red_is_mains(lane, incidents) => None,
                 GateLane::Failed => Some(format!("gate check '{name}' failed at {head}")),
-                GateLane::PassedEarlier => Some(format!(
-                    "gate check '{name}' passed only at an earlier head, not at {head}"
-                )),
                 GateLane::NoVerdict(why) => Some(format!(
                     "gate check '{name}' has no verdict at {head} ({why})"
                 )),
@@ -269,12 +263,8 @@ pub fn armed_merge_checks(
         match gate_lane(lane) {
             GateLane::Clear => {}
             GateLane::Failed if red_is_mains(lane, incidents) => {}
-            GateLane::Failed if lane.verified_on.is_none() => {
-                result.failed.push(lane.name.clone());
-            }
-            GateLane::Failed | GateLane::PassedEarlier | GateLane::NoVerdict(_) => {
-                result.unverified.push(lane.name.clone());
-            }
+            GateLane::Failed => result.failed.push(lane.name.clone()),
+            GateLane::NoVerdict(_) => result.unverified.push(lane.name.clone()),
         }
     }
     result
@@ -645,7 +635,6 @@ fn empty_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> 
         failure_kind: None,
         suppressed_after: None,
         executor: None,
-        verified_on: None,
         notice: None,
         lint_findings: None,
         declared_unverified: None,
@@ -767,8 +756,6 @@ pub struct NodeCheckStatus {
     #[doc(hidden)]
     pub executor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified_on: Option<VerifiedHead>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -816,13 +803,6 @@ pub fn row_evidence(
 pub(crate) use cairn_checks::board::{
     grouped_lane_progress, placement_reason_clauses, LaneProgress,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VerifiedHead {
-    pub head: String,
-    pub base: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -897,7 +877,6 @@ fn unsupported_lanes<'a>(
             failure_kind: None,
             suppressed_after: None,
             executor: None,
-            verified_on: None,
             notice: Some(check.notice.clone()),
             lint_findings: None,
             declared_unverified: None,
@@ -1116,7 +1095,6 @@ fn clear_conflicting_verdict(status: &mut NodeCheckStatus, diagnostic: &str) {
     status.failure_kind = None;
     status.suppressed_after = None;
     status.executor = None;
-    status.verified_on = None;
     status.notice = Some(format!("Conflicts with base: {diagnostic}. No current verdict; earlier observations remain in history."));
     status.declared_unverified = None;
     status.unverified_reason = None;
@@ -1270,7 +1248,6 @@ async fn live_statuses(
         &plan.checks,
         LaneVerdicts {
             rows: rows_by_name(rows),
-            verified_on: HashMap::new(),
             attributions,
             handoff: Some(handoff),
             changed_paths: plan.changed_paths.clone().map(Arc::new),
@@ -1412,7 +1389,6 @@ async fn retired_statuses(
         &lanes,
         LaneVerdicts {
             rows,
-            verified_on: HashMap::new(),
             attributions,
             handoff: None,
             changed_paths: plan.changed_paths.clone().map(Arc::new),
@@ -2136,7 +2112,6 @@ async fn statuses_at_range(
         &contract.contract.checks,
         LaneVerdicts {
             rows: rows_by_name,
-            verified_on: HashMap::new(),
             attributions,
             handoff: Some(handoff),
             changed_paths,
@@ -2570,7 +2545,6 @@ pub fn rows_by_name(rows: Vec<LaneRow>) -> HashMap<String, LaneRow> {
 #[doc(hidden)]
 pub struct LaneVerdicts {
     pub rows: HashMap<String, LaneRow>,
-    pub verified_on: HashMap<String, VerifiedHead>,
     pub attributions: HashMap<String, BaseAttribution>,
     pub handoff: Option<crate::execution::checks::handoff::HandoffLanes>,
     pub changed_paths: Option<Arc<BTreeSet<String>>>,
@@ -2618,7 +2592,6 @@ pub async fn project_compile_holds(
         status.observation_id = None;
         status.citation = None;
         status.cached = None;
-        status.verified_on = None;
         status.request_id = None;
         status.progress = None;
         status.duration_ms = None;
@@ -2657,7 +2630,6 @@ pub fn assemble_statuses(
 ) -> Vec<NodeCheckStatus> {
     let LaneVerdicts {
         rows: rows_by_name,
-        verified_on,
         attributions,
         handoff,
         changed_paths,
@@ -2698,7 +2670,6 @@ pub fn assemble_statuses(
                         .map(|id| orch.fleet.executor_name_for_text(id)),
                     changed_paths.as_deref(),
                 );
-                status.verified_on = verified_on.get(&name).cloned();
                 status.base_attribution = attributions.get(&name).cloned();
                 let notes: Vec<String> = [newer_attempt_note(lane), earlier_build_note(lane)]
                     .into_iter()
@@ -2770,7 +2741,6 @@ pub fn assemble_statuses(
                 failure_kind: None,
                 suppressed_after: None,
                 executor,
-                verified_on: None,
                 notice,
                 lint_findings: None,
                 declared_unverified: None,
@@ -2948,7 +2918,6 @@ pub fn status_from_row(
             >= crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND)
             .then_some(row.infra_failure_streak),
         executor,
-        verified_on: None,
         notice: {
             let mut notices = Vec::new();
             if row.source_observation_evicted {
@@ -3090,13 +3059,6 @@ pub fn format_status_annotation(status: &NodeCheckStatus) -> Option<String> {
     }
     if status.cached == Some(true) {
         parts.push("cached".to_string());
-    }
-    if let Some(verified) = &status.verified_on {
-        parts.push(format!(
-            "verified on earlier head {} over base {}; base since advanced, diff unchanged",
-            short_commit(&verified.head),
-            short_commit(&verified.base)
-        ));
     }
     if let Some(notice) = &status.notice {
         parts.push(notice.clone());
@@ -4098,24 +4060,18 @@ mod armed_merge_check_tests {
         let lane = |name, when: CheckWhen, state| {
             empty_status(name, CheckPolicy::Advisory.as_str(), when.as_str(), state)
         };
-        let mut earlier = lane("earlier", CheckWhen::Review, NodeCheckState::Passed);
-        earlier.verified_on = Some(VerifiedHead {
-            head: "previous".to_string(),
-            base: "base".to_string(),
-        });
         let lanes = [
             lane("main", CheckWhen::Main, NodeCheckState::Failed),
             lane("green", CheckWhen::Write, NodeCheckState::Passed),
             lane("ignored", CheckWhen::Review, NodeCheckState::NotApplicable),
             lane("running", CheckWhen::Review, NodeCheckState::Running),
             lane("red", CheckWhen::Review, NodeCheckState::Failed),
-            earlier,
         ];
         assert_eq!(
             armed_merge_checks(&lanes, &OpenTestIncidents::new()),
             ArmedMergeChecks {
                 failed: vec!["red".to_string()],
-                unverified: vec!["running".to_string(), "earlier".to_string()],
+                unverified: vec!["running".to_string()],
             }
         );
     }

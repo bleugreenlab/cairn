@@ -1005,11 +1005,9 @@ pub fn lane_on_merged_head<'a>(
                 earlier_lane.when = lane.when.take();
                 earlier_lane.policy = lane.policy.take();
                 lane = earlier_lane;
-                if lane.verified_on.is_none() {
-                    lane.verified_on = wave_head.map(|head| LaneHead {
-                        head: head.to_string(),
-                    });
-                }
+                lane.verified_on = wave_head.map(|head| LaneHead {
+                    head: head.to_string(),
+                });
                 observed = earlier;
             }
         }
@@ -1055,6 +1053,28 @@ pub async fn lane_snapshot_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_earlier_wave_head_parses_with_and_without_its_legacy_base() {
+        for verified_on in [
+            serde_json::json!({"head": "0123456789abcdef"}),
+            serde_json::json!({"head": "0123456789abcdef", "base": "basebase"}),
+        ] {
+            let stored = serde_json::json!({
+                "systematicChecks": [
+                    {"name": "lint", "state": "passed", "verifiedOn": verified_on}
+                ]
+            });
+            let snapshot = LaneSnapshot::parse(&stored.to_string());
+            assert_eq!(
+                snapshot.systematic_checks[0].verified_on,
+                Some(LaneHead {
+                    head: "0123456789abcdef".to_string(),
+                }),
+                "{stored}"
+            );
+        }
+    }
 
     #[test]
     fn a_lane_without_a_verdict_says_why_and_mains_own_is_set_apart() {

@@ -812,10 +812,6 @@ pub(crate) mod complete_input_projection_tests {
             assert_eq!(snapshot.verdict(), if passed { "passed" } else { "failed" });
             assert_eq!(snapshot.statuses[0].cached, Some(true));
             assert_eq!(
-                snapshot.statuses[0].verified_on, None,
-                "compatible reuse answers current inputs without relabelling its source"
-            );
-            assert_eq!(
                 snapshot.statuses[0].output_tail.as_deref(),
                 (!passed).then_some("original evidence on original")
             );

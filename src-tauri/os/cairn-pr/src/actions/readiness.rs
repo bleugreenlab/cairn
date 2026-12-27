@@ -223,16 +223,8 @@ fn gate_check_findings(
                 let name = &lane.name;
                 findings.extend(match gate_lane(lane) {
                     GateLane::Clear => None,
-                    GateLane::Failed => Some(Finding::Refuses(match &lane.verified_on {
-                        None => format!("Gate check '{name}' failed at this head"),
-                        Some(earlier) => format!(
-                            "Gate check '{name}' failed at {}, an earlier head of this branch",
-                            short(&earlier.head)
-                        ),
-                    })),
-                    GateLane::PassedEarlier => Some(Finding::Notes(format!(
-                        "Gate check '{name}' passed only at an earlier head; landing runs it at \
-                         merge"
+                    GateLane::Failed => Some(Finding::Refuses(format!(
+                        "Gate check '{name}' failed at this head"
                     ))),
                     GateLane::NoVerdict(why) => Some(Finding::Notes(format!(
                         "Gate check '{name}' has no verdict at this head ({why}); landing runs \
@@ -261,10 +253,6 @@ fn gate_check_findings(
         )));
     }
     findings
-}
-
-fn short(oid: &str) -> &str {
-    &oid[..oid.len().min(12)]
 }
 
 async fn active_command_note(
@@ -418,7 +406,7 @@ pub async fn landing_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::execution::checks_status::{NodeCheckState, VerifiedHead};
+    use cairn_core::execution::checks_status::NodeCheckState;
 
     fn lane(name: &str, policy: &str, state: NodeCheckState) -> NodeCheckStatus {
         cairn_core::execution::checks_status::test_status(name, policy, "review", state)
@@ -574,18 +562,6 @@ mod tests {
             readiness.refusals,
             vec!["Gate check 'api' failed at this head".to_string()]
         );
-    }
-
-    #[test]
-    fn a_gate_failure_recorded_at_an_earlier_head_still_refuses() {
-        let mut earlier = lane("api", "gate", NodeCheckState::Failed);
-        earlier.verified_on = Some(VerifiedHead {
-            head: "ab".repeat(20),
-            base: "base".into(),
-        });
-        let readiness = assess(&open_with(vec![earlier]));
-        assert!(!readiness.mergeable);
-        assert!(readiness.refusals[0].contains("an earlier head"));
     }
 
     #[test]

@@ -616,18 +616,8 @@ async fn checks_that_go_red_after_approval_refuse_without_a_claim() {
     assert!(!run.executed());
 }
 
-fn lane(
-    name: &str,
-    policy: &str,
-    state: NodeCheckState,
-    verified_on: Option<&str>,
-) -> NodeCheckStatus {
-    let mut lane = cairn_core::execution::checks_status::test_status(name, policy, "write", state);
-    lane.verified_on = verified_on.map(|head| cairn_core::execution::checks_status::VerifiedHead {
-        head: head.into(),
-        base: "base".into(),
-    });
-    lane
+fn lane(name: &str, policy: &str, state: NodeCheckState) -> NodeCheckStatus {
+    cairn_core::execution::checks_status::test_status(name, policy, "write", state)
 }
 
 fn runner_lane(
@@ -636,7 +626,7 @@ fn runner_lane(
     complete: bool,
     passed: usize,
 ) -> NodeCheckStatus {
-    let mut lane = lane("tests", "gate", state, None);
+    let mut lane = lane("tests", "gate", state);
     lane.parser = Some("vitest".into());
     lane.selection = Some(selection.into());
     lane.complete = Some(complete);
@@ -650,9 +640,9 @@ fn runner_lane(
 fn gate_checks_require_every_gate_lane_passed_on_the_tip() {
     let tip = "22".repeat(20);
     let green = [
-        lane("api", "gate", NodeCheckState::Passed, None),
-        lane("lint", "advisory", NodeCheckState::Failed, None),
-        lane("types", "advisory", NodeCheckState::Running, None),
+        lane("api", "gate", NodeCheckState::Passed),
+        lane("lint", "advisory", NodeCheckState::Failed),
+        lane("types", "advisory", NodeCheckState::Running),
     ];
     let gate = gate_checks(Some(&green), &tip);
     assert_eq!(gate.blocking, None);
@@ -670,26 +660,20 @@ fn gate_checks_require_every_gate_lane_passed_on_the_tip() {
         lane
     };
     let died = {
-        let mut lane = lane("api", "gate", NodeCheckState::Failed, None);
+        let mut lane = lane("api", "gate", NodeCheckState::Failed);
         lane.failure_kind = Some("infrastructure".into());
         lane
     };
     for blocking in [
-        lane("api", "gate", NodeCheckState::Failed, None),
-        lane("api", "gate", NodeCheckState::Pending, None),
-        lane("api", "gate", NodeCheckState::Running, None),
-        lane("api", "gate", NodeCheckState::NotApplicable, None),
-        lane("api", "gate", NodeCheckState::Unsupported, None),
+        lane("api", "gate", NodeCheckState::Failed),
+        lane("api", "gate", NodeCheckState::Pending),
+        lane("api", "gate", NodeCheckState::Running),
+        lane("api", "gate", NodeCheckState::NotApplicable),
+        lane("api", "gate", NodeCheckState::Unsupported),
         runner_lane(NodeCheckState::Unverified, "empty", true, 0),
         runner_lane(NodeCheckState::Unverified, "full", false, 3),
         declared,
         died,
-        lane(
-            "api",
-            "gate",
-            NodeCheckState::Passed,
-            Some("an-earlier-head"),
-        ),
     ] {
         assert!(
             gate_checks(Some(std::slice::from_ref(&blocking)), &tip)
@@ -698,12 +682,11 @@ fn gate_checks_require_every_gate_lane_passed_on_the_tip() {
             "{blocking:?}"
         );
     }
-    assert!(gate_checks(
-        Some(&[lane("api", "gate", NodeCheckState::Passed, Some(&tip))]),
-        &tip
-    )
-    .blocking
-    .is_none());
+    assert!(
+        gate_checks(Some(&[lane("api", "gate", NodeCheckState::Passed)]), &tip)
+            .blocking
+            .is_none()
+    );
     assert!(
         gate_checks(None, &tip).blocking.is_some(),
         "an unreadable ledger blocks"
@@ -713,7 +696,7 @@ fn gate_checks_require_every_gate_lane_passed_on_the_tip() {
 #[test]
 fn a_script_gate_check_green_on_the_tip_satisfies_the_gate() {
     let tip = "22".repeat(20);
-    let script = lane("smoke", "gate", NodeCheckState::Unverified, Some(&tip));
+    let script = lane("smoke", "gate", NodeCheckState::Unverified);
     let gate = gate_checks(Some(std::slice::from_ref(&script)), &tip);
     assert_eq!(gate.blocking, None);
     assert_eq!(
@@ -724,22 +707,12 @@ fn a_script_gate_check_green_on_the_tip_satisfies_the_gate() {
             pending: 0
         }
     );
-
-    let stale = lane(
-        "smoke",
-        "gate",
-        NodeCheckState::Unverified,
-        Some("an-earlier-head"),
-    );
-    gate_checks(Some(std::slice::from_ref(&stale)), &tip)
-        .blocking
-        .unwrap();
 }
 
 #[test]
 fn a_gate_lane_without_a_verdict_blocks_and_names_its_state() {
     let tip = "22".repeat(20);
-    let mut died = lane("api", "gate", NodeCheckState::Failed, Some(&tip));
+    let mut died = lane("api", "gate", NodeCheckState::Failed);
     died.failure_kind = Some("infrastructure".into());
     let gate = gate_checks(Some(std::slice::from_ref(&died)), &tip);
     assert_eq!(gate.counts, ApprovalCheckCounts::default());
