@@ -2,50 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ActionRun, Job};
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExecutionStatus {
-    #[default]
-    Running,
-    Held,
-    Superseded,
-    Withdrawn,
-    Cancelled,
-    Complete,
-    Failed,
-}
-
-impl std::fmt::Display for ExecutionStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ExecutionStatus::Running => write!(f, "running"),
-            ExecutionStatus::Held => write!(f, "held"),
-            ExecutionStatus::Superseded => write!(f, "superseded"),
-            ExecutionStatus::Withdrawn => write!(f, "withdrawn"),
-            ExecutionStatus::Cancelled => write!(f, "cancelled"),
-            ExecutionStatus::Complete => write!(f, "complete"),
-            ExecutionStatus::Failed => write!(f, "failed"),
-        }
-    }
-}
-
-impl std::str::FromStr for ExecutionStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "running" => Ok(ExecutionStatus::Running),
-            "held" => Ok(ExecutionStatus::Held),
-            "superseded" => Ok(ExecutionStatus::Superseded),
-            "withdrawn" => Ok(ExecutionStatus::Withdrawn),
-            "cancelled" => Ok(ExecutionStatus::Cancelled),
-            "complete" => Ok(ExecutionStatus::Complete),
-            "failed" => Ok(ExecutionStatus::Failed),
-            "paused" => Ok(ExecutionStatus::Running),
-            other => Err(format!("unknown execution status: {}", other)),
-        }
-    }
-}
+pub use cairn_workflow_types::ExecutionStatus;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

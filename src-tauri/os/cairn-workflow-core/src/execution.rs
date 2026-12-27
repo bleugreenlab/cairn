@@ -1,4 +1,4 @@
-use cairn_domain::ExecutionStatus;
+use cairn_workflow_types::ExecutionStatus;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionFacts {

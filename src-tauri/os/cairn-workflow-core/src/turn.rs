@@ -1,4 +1,4 @@
-use cairn_domain::{RunStatus, TurnState};
+use cairn_workflow_types::{RunStatus, TurnState};
 
 pub const OUTCOME_ONLY: &str = "apply_turn_outcome only accepts Complete, Failed, or Cancelled";
 pub const ALREADY_TERMINAL: &str = "turn already terminal";

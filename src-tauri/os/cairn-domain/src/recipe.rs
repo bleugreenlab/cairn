@@ -378,7 +378,7 @@ pub const CONTEXT_REF_HANDLE: &str = "context-ref";
 pub const CONTEXT_OUT_HANDLE: &str = "context-out";
 pub const CONTEXT_SELF_HANDLE: &str = "context-self";
 
-pub const PUBLISH_HANDLE: &str = "publish";
+pub use cairn_workflow_types::PUBLISH_HANDLE;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodePosition {

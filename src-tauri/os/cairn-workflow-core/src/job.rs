@@ -1,4 +1,4 @@
-use cairn_domain::JobStatus;
+use cairn_workflow_types::JobStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointGate {

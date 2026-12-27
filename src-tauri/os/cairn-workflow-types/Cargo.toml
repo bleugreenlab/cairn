@@ -1,0 +1,9 @@
+[package]
+name = "cairn-workflow-types"
+version.workspace = true
+edition = "2021"
+description = "Shared workflow lifecycle values"
+license = "BUSL-1.1"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }

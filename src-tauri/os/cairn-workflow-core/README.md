@@ -1,7 +1,7 @@
 # cairn-workflow-core
 
 Pure workflow decisions over facts supplied by the caller. The only direct
-workspace dependency is `cairn-domain`; the functions return decisions without
+workspace dependency is `cairn-workflow-types`; the functions return decisions without
 reading or writing storage. `cairn-workflow` applies them during durable
 advancement and transitions, and `cairn-core` also calls them from host
 lifecycle paths. Database transactions and effect sequencing belong to

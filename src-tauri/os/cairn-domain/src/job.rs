@@ -1,59 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum JobStatus {
-    #[default]
-    Pending,
-    Running,
-    Complete,
-    Failed,
-    Blocked,
-    Idle,
-    Cancelled,
-}
-
-impl JobStatus {
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            JobStatus::Complete | JobStatus::Failed | JobStatus::Cancelled
-        )
-    }
-}
-
-impl std::fmt::Display for JobStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            JobStatus::Pending => write!(f, "pending"),
-            JobStatus::Running => write!(f, "running"),
-            JobStatus::Complete => write!(f, "complete"),
-            JobStatus::Failed => write!(f, "failed"),
-            JobStatus::Blocked => write!(f, "blocked"),
-            JobStatus::Idle => write!(f, "idle"),
-            JobStatus::Cancelled => write!(f, "cancelled"),
-        }
-    }
-}
-
-impl std::str::FromStr for JobStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "pending" => Ok(JobStatus::Pending),
-            // WHY: rows from before the ready status was removed read back as Pending.
-            "ready" => Ok(JobStatus::Pending),
-            "running" => Ok(JobStatus::Running),
-            "complete" => Ok(JobStatus::Complete),
-            "failed" => Ok(JobStatus::Failed),
-            "blocked" => Ok(JobStatus::Blocked),
-            "idle" => Ok(JobStatus::Idle),
-            "cancelled" => Ok(JobStatus::Cancelled),
-            _ => Err(format!("Unknown job status: {}", s)),
-        }
-    }
-}
+pub use cairn_workflow_types::JobStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

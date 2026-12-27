@@ -173,13 +173,13 @@ checks:
     verdictPlatforms:
     - linux
     timeout: 5400
-    scope: rust:verification-specs
+    scope: rust:workflow-specs
     impact:
-    - .cairn/config.yaml
     - package.json
     - rust-toolchain.toml
-    - src-tauri/verification-specs/**
+    - .cargo/config.toml
     - scripts/aarch64-linux-lld-cc.sh
+    - src-tauri/workflow-specs/spec-mutation-ratchet.json
     - scripts/spec-mutation.ts
     - scripts/lib/cache-home.ts
     - scripts/lib/deterministic-tar.ts
@@ -187,6 +187,7 @@ checks:
     - scripts/lib/pinned-download.ts
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/spec-mutation.ts
+    - scripts/lib/spec-mutation-cache.ts
   codex-contract:
     command: bun run codex:contract
     when: main
@@ -1793,6 +1794,7 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/source-audits/Cargo.lock
     - src-tauri/verification-specs/**
+    - src-tauri/workflow-specs/**
     # The core-pack portability audit reads every bundled skill file.
     - src-tauri/packs/core/skills/**
     - src/lib/tauri/**
@@ -2029,11 +2031,14 @@ checks:
 # import.meta paths) and fails while one is undeclared; a read it cannot see
 # (a manifest list built in code, a build script's walk) is declared by hand.
 extraInputs:
+  rust:workflow-specs:
+  # The related Rust runner does not derive module tokens from crate roots.
+  - src-tauri/os/cairn-workflow-core/src/**
+  - src-tauri/os/cairn-workflow-types/src/**
   rust:verification-specs:
   - src-tauri/verification-specs/tests/**
   # The crates the specs call. Their manifests and build scripts select the
   # specs through the dependency edges.
-  - src-tauri/os/cairn-workflow-core/src/**
   - src-tauri/os/cairn-common/src/**
   - src-tauri/os/cairn-uri/src/**
   - src-tauri/os/cairn-sandbox/src/**

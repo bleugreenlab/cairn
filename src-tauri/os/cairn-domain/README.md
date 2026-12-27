@@ -6,7 +6,7 @@ Defines shared domain values, serialization, and pure transformations. It does n
 
 Start with [the crate exports](src/lib.rs) for values such as `Project`, `Issue`, `Run`, `Event`, and `Execution`. [RecipeFile::validate](src/recipe_file.rs) checks recipe structure; [snapshot types and merge_agent_patch](src/snapshot.rs) represent and transform captured execution inputs. Principal callers include `cairn-db` for row conversions, `cairn-config` for definition types and helpers, and `cairn-core` and `cairn-workflow` for orchestration and workflow values.
 
-Direct workspace dependencies in [Cargo.toml](Cargo.toml): `cairn-common`, `cairn-cell`, and `cairn-models-types`.
+Direct workspace dependencies in [Cargo.toml](Cargo.toml): `cairn-common`, `cairn-cell`, `cairn-models-types`, and `cairn-workflow-types`. The domain API re-exports the shared workflow lifecycle values.
 
 Private design reference: docs/cairn-core-shape-map.md.
 

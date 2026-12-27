@@ -46,61 +46,7 @@ pub struct Turn {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum TurnState {
-    Pending,
-    Running,
-    Yielded,
-    Complete,
-    Failed,
-    Interrupted,
-    Cancelled,
-}
-
-impl TurnState {
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            TurnState::Yielded
-                | TurnState::Complete
-                | TurnState::Failed
-                | TurnState::Interrupted
-                | TurnState::Cancelled
-        )
-    }
-}
-
-impl std::fmt::Display for TurnState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TurnState::Pending => write!(f, "pending"),
-            TurnState::Running => write!(f, "running"),
-            TurnState::Yielded => write!(f, "yielded"),
-            TurnState::Complete => write!(f, "complete"),
-            TurnState::Failed => write!(f, "failed"),
-            TurnState::Interrupted => write!(f, "interrupted"),
-            TurnState::Cancelled => write!(f, "cancelled"),
-        }
-    }
-}
-
-impl std::str::FromStr for TurnState {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "pending" => Ok(TurnState::Pending),
-            "running" => Ok(TurnState::Running),
-            "yielded" => Ok(TurnState::Yielded),
-            "complete" => Ok(TurnState::Complete),
-            "failed" => Ok(TurnState::Failed),
-            "interrupted" => Ok(TurnState::Interrupted),
-            "cancelled" => Ok(TurnState::Cancelled),
-            _ => Err(format!("Unknown turn state: {}", s)),
-        }
-    }
-}
+pub use cairn_workflow_types::TurnState;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]

@@ -59,55 +59,7 @@ impl std::str::FromStr for RunStartMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum RunStatus {
-    Starting,
-    Live,
-    Exited,
-    Crashed,
-}
-
-impl RunStatus {
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, RunStatus::Exited | RunStatus::Crashed)
-    }
-
-    pub fn is_active(&self) -> bool {
-        matches!(self, RunStatus::Starting | RunStatus::Live)
-    }
-}
-
-impl std::fmt::Display for RunStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RunStatus::Starting => write!(f, "starting"),
-            RunStatus::Live => write!(f, "live"),
-            RunStatus::Exited => write!(f, "exited"),
-            RunStatus::Crashed => write!(f, "crashed"),
-        }
-    }
-}
-
-impl std::str::FromStr for RunStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "starting" => Ok(RunStatus::Starting),
-            "live" => Ok(RunStatus::Live),
-            "exited" => Ok(RunStatus::Exited),
-            "crashed" => Ok(RunStatus::Crashed),
-            // WHY: rows stored before the run-status migration still carry these names.
-            "pending" => Ok(RunStatus::Starting),
-            "running" | "idle" => Ok(RunStatus::Live),
-            "complete" | "completed" => Ok(RunStatus::Exited),
-            "failed" => Ok(RunStatus::Crashed),
-            "paused" => Ok(RunStatus::Live),
-            _ => Err(format!("Unknown status: {}", s)),
-        }
-    }
-}
+pub use cairn_workflow_types::RunStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

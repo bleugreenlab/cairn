@@ -1,4 +1,4 @@
-use cairn_domain::RunStatus;
+use cairn_workflow_types::RunStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRefusal {

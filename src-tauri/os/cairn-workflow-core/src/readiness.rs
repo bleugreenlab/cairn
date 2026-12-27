@@ -1,4 +1,4 @@
-use cairn_domain::{TurnState, PUBLISH_HANDLE};
+use cairn_workflow_types::{TurnState, PUBLISH_HANDLE};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

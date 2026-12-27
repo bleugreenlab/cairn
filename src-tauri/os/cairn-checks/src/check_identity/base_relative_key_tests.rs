@@ -766,6 +766,55 @@ fn a_migration_is_an_input_of_every_check_whose_closure_reaches_cairn_db() {
 }
 
 #[test]
+fn spec_mutation_keys_on_its_workflow_model_and_not_other_specs() {
+    use crate::inputs::fixtures::real_workspace;
+
+    let config = include_str!("../../../../../.cairn/config.yaml");
+    let (settings, _) = cairn_config::project_settings::parse_project_settings(config).unwrap();
+    let contract = cairn_config::project_settings::checks_contract_from(settings).unwrap();
+    let definition = &contract.checks["spec-mutation"];
+    let key_with = |path: &str, version: &str| {
+        let fixture = real_workspace().source(path, version);
+        scoped_key(definition, &contract.extra_inputs, &fixture)
+    };
+
+    for path in [
+        ".cairn/config.yaml",
+        "src-tauri/verification-specs/tests/specs.rs",
+        "src-tauri/verification-specs/spec-manifest.toml",
+        "src-tauri/os/cairn-common/src/lib.rs",
+        "src-tauri/os/cairn-domain/src/lib.rs",
+        "src-tauri/os/cairn-sandbox/src/lib.rs",
+        "src-tauri/os/cairn-uri/src/lib.rs",
+        "src-tauri/os/cairn-codec/src/lib.rs",
+    ] {
+        assert_eq!(key_with(path, "v1"), key_with(path, "v2"), "{path}");
+    }
+
+    for path in [
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "scripts/aarch64-linux-lld-cc.sh",
+        "scripts/spec-mutation.ts",
+        "src-tauri/os/cairn-workflow-core/src/turn.rs",
+        "src-tauri/os/cairn-workflow-types/src/lib.rs",
+        "src-tauri/workflow-specs/tests/workflow.rs",
+        "src-tauri/workflow-specs/spec-manifest.toml",
+        "src-tauri/workflow-specs/spec-mutation-ratchet.json",
+    ] {
+        assert_ne!(key_with(path, "v1"), key_with(path, "v2"), "{path}");
+    }
+
+    let mut changed_definition = definition.clone();
+    changed_definition.command.push_str(" --changed");
+    let fixture = real_workspace();
+    assert_ne!(
+        scoped_key(definition, &contract.extra_inputs, &fixture),
+        scoped_key(&changed_definition, &contract.extra_inputs, &fixture),
+    );
+}
+
+#[test]
 fn managed_pins_keys_on_what_its_suite_compiles_and_runs() {
     use crate::inputs::fixtures::real_workspace;
 
