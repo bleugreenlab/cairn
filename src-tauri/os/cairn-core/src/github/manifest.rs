@@ -134,6 +134,48 @@ pub async fn start_github_connect(
     Ok(setup_url.into())
 }
 
+// WHY: GitHub's manifest code lives an hour, so a later return could not complete anyway.
+const SETTINGS_CONNECT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[derive(Default)]
+pub(crate) struct SettingsConnect(std::sync::Mutex<Option<(String, std::time::Instant)>>);
+
+impl SettingsConnect {
+    fn begin(&self, now: std::time::Instant) -> String {
+        let state = uuid::Uuid::new_v4().to_string();
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some((state.clone(), now));
+        state
+    }
+
+    fn spend(&self, state: &str, now: std::time::Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take_if(|(pending, _)| pending == state)
+            .is_some_and(|(_, begun)| now.duration_since(begun) < SETTINGS_CONNECT_LIFETIME)
+    }
+}
+
+pub async fn start_settings_connect(
+    orch: &crate::internal::orchestrator::Orchestrator,
+) -> Result<String, String> {
+    let mut url =
+        url::Url::parse(&start_github_connect(orch).await?).map_err(|error| error.to_string())?;
+    let state = orch
+        .settings_github_connect
+        .begin(std::time::Instant::now());
+    url.query_pairs_mut().append_pair("state", &state);
+    Ok(url.into())
+}
+
+pub fn spend_settings_connect(
+    orch: &crate::internal::orchestrator::Orchestrator,
+    state: &str,
+) -> bool {
+    orch.settings_github_connect
+        .spend(state, std::time::Instant::now())
+}
+
 pub async fn complete_github_connect(
     orch: &crate::internal::orchestrator::Orchestrator,
     code: &str,
@@ -165,6 +207,23 @@ pub(crate) async fn store_manifest_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_connection_returns_once_with_its_own_state_while_it_lives() {
+        let connect = SettingsConnect::default();
+        let now = std::time::Instant::now();
+        assert!(!connect.spend("", now), "nothing was started");
+
+        let state = connect.begin(now);
+        assert!(!connect.spend("another", now));
+        assert!(connect.spend(&state, now), "a wrong guess costs nothing");
+        assert!(!connect.spend(&state, now), "a state is spent once");
+
+        let replaced = connect.begin(now);
+        let latest = connect.begin(now);
+        assert!(!connect.spend(&replaced, now));
+        assert!(!connect.spend(&latest, now + SETTINGS_CONNECT_LIFETIME));
+    }
 
     #[test]
     fn short_channel_id_uses_whole_segment() {

@@ -664,8 +664,8 @@ async fn async_main() -> Result<()> {
             http_sink::fixed_server_on_socket(socket, cwd, run_id)
         }
         _ => {
-            let mcp_secret = cli::callback_credential(run_id.as_deref());
-            http_sink::fixed_server(callback_url, cwd, run_id, mcp_secret)
+            let credential = cli::callback_credential(run_id.as_deref());
+            http_sink::fixed_server(callback_url, cwd, run_id, credential)
         }
     };
     let service = match std::env::var_os(cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV)

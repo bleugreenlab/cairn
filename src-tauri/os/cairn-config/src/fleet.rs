@@ -412,6 +412,7 @@ pub struct SetBy {
 pub enum SetByKind {
     Operator,
     Agent,
+    // WHY: nothing writes this, but settings files hold it, and refusing it would refuse the file.
     Unproven,
 }
 

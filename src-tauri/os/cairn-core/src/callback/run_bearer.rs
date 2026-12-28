@@ -1070,6 +1070,16 @@ mod tests {
         let mut committing = write_request(messages, content());
         committing.payload["commit_msg"] = "nope".into();
         assert!(hold_to_machine_credential(&mut committing).is_err());
+
+        for payload in [
+            serde_json::json!({"machineServices": {"kit/probe": null}}),
+            serde_json::json!({"draining": true}),
+        ] {
+            let mut patching = write_request("cairn://executors/local", payload);
+            patching.payload["changes"][0]["mode"] = "patch".into();
+            assert!(hold_to_machine_credential(&mut patching).is_err());
+            assert!(hold_to_run_less_process(&mut patching).is_err());
+        }
     }
 
     #[test]

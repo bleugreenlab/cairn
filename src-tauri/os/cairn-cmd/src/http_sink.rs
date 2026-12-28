@@ -9,18 +9,56 @@ use cairn_mcp_server::{CairnMcpServer, CallbackOutcome, CallbackSink, Caller};
 
 use cairn_common::callback_contract::{socket_timeout, stated_answer_bound_ms};
 
+pub(crate) struct Credential {
+    token: std::sync::Mutex<Option<String>>,
+    reread: Option<fn() -> Option<String>>,
+}
+
+impl Credential {
+    pub(crate) fn fixed(token: Option<String>) -> Self {
+        Self {
+            token: std::sync::Mutex::new(token),
+            reread: None,
+        }
+    }
+
+    pub(crate) fn reread_with(token: Option<String>, reread: fn() -> Option<String>) -> Self {
+        Self {
+            token: std::sync::Mutex::new(token),
+            reread: Some(reread),
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // WHY: this server can outlive the secret it read at start, since the runner may replace
+    // it. An unchanged file means the refusal was about something else.
+    fn replaced(&self, refused: &Option<String>) -> Option<String> {
+        let current = self.reread.and_then(|reread| reread())?;
+        if refused.as_ref() == Some(&current) {
+            return None;
+        }
+        *self.held() = Some(current.clone());
+        Some(current)
+    }
+}
+
 pub(crate) fn fixed_server(
     callback_url: String,
     cwd: String,
     run_id: Option<String>,
-    mcp_secret: Option<String>,
+    credential: Credential,
 ) -> CairnMcpServer {
     CairnMcpServer::new(
         Arc::new(HttpCallbackSink {
             label: callback_url.clone(),
             callback_url,
             socket: None,
-            mcp_secret,
+            credential,
             #[cfg(test)]
             timeout_override: None,
         }),
@@ -39,7 +77,7 @@ pub(crate) fn fixed_server_on_socket(
             callback_url: SOCKET_CALLBACK_URL.to_string(),
             label: socket.display().to_string(),
             socket: Some(socket),
-            mcp_secret: None,
+            credential: Credential::fixed(None),
             #[cfg(test)]
             timeout_override: None,
         }),
@@ -67,12 +105,41 @@ struct HttpCallbackSink {
     callback_url: String,
     label: String,
     socket: Option<std::path::PathBuf>,
-    mcp_secret: Option<String>,
+    credential: Credential,
     #[cfg(test)]
     timeout_override: Option<Duration>,
 }
 
 impl HttpCallbackSink {
+    async fn post(
+        &self,
+        client: &reqwest::Client,
+        request: &CallbackRequest,
+        token: &Option<String>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut post = client.post(self.callback_url.as_str()).json(request);
+        if let Some(token) = token {
+            post = post.header("Authorization", format!("Bearer {token}"));
+        }
+        post.send().await
+    }
+
+    async fn send(
+        &self,
+        client: &reqwest::Client,
+        request: &CallbackRequest,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let token = self.credential.held().clone();
+        let response = self.post(client, request, &token).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        match self.credential.replaced(&token) {
+            Some(current) => self.post(client, request, &Some(current)).await,
+            None => Ok(response),
+        }
+    }
+
     fn socket_bound(&self, request: &CallbackRequest) -> Duration {
         #[cfg(test)]
         if let Some(bound) = self.timeout_override {
@@ -184,14 +251,9 @@ impl CallbackSink for HttpCallbackSink {
             let mut request = request.clone();
             request.answer_bound_ms = stated_answer_bound_ms(&request);
             let request = &request;
-            let mut req = client.post(self.callback_url.as_str()).json(request);
-
-            if let Some(secret) = &self.mcp_secret {
-                req = req.header("Authorization", format!("Bearer {}", secret));
-            }
 
             let request_bytes = serde_json::to_vec(request).map(|v| v.len()).unwrap_or(0);
-            match req.send().await {
+            match self.send(&client, request).await {
                 Ok(resp) => {
                     let status = resp.status();
                     let http_ok = status.is_success();
@@ -285,7 +347,7 @@ pub(crate) mod tests {
             label: url.clone(),
             callback_url: url,
             socket: None,
-            mcp_secret: None,
+            credential: Credential::fixed(None),
             timeout_override: timeout,
         }
     }
@@ -304,6 +366,7 @@ pub(crate) mod tests {
             if header == "\r\n" {
                 break;
             }
+            head.push_str(&header);
             if let Some((name, value)) = header.split_once(':') {
                 if name.eq_ignore_ascii_case("content-length") {
                     length = value.trim().parse().unwrap();
@@ -413,7 +476,7 @@ pub(crate) mod tests {
             callback_url: SOCKET_CALLBACK_URL.to_string(),
             label: path.display().to_string(),
             socket: Some(path.clone()),
-            mcp_secret: None,
+            credential: Credential::fixed(None),
             timeout_override: Some(Duration::from_secs(10)),
         };
         assert_eq!(sink.describe(), path.display().to_string());
@@ -424,6 +487,61 @@ pub(crate) mod tests {
         assert!(head.starts_with("post /api/mcp "), "{head}");
         assert!(!head.contains("authorization"), "{head}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_secret_is_reread_once_and_a_second_refusal_is_reported() {
+        use tokio::io::AsyncWriteExt;
+
+        for (accepted, requests) in [("new", 2), ("neither", 2)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/mcp", listener.local_addr().unwrap());
+            let server = cairn_common::task::spawn(async move {
+                let mut seen = Vec::new();
+                for _ in 0..requests {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (mut stream, head, _) = read_loopback_request(stream).await;
+                    let token = ["old", "new"]
+                        .into_iter()
+                        .find(|token| head.contains(&format!("Bearer {token}\r\n")))
+                        .unwrap();
+                    seen.push(token);
+                    let (status, body) = if token == accepted {
+                        ("200 OK", r#"{"result":"answered"}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"result":"Invalid token"}"#)
+                    };
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                seen
+            });
+            let mut sink = sink(url, Some(Duration::from_secs(10)));
+            sink.credential =
+                Credential::reread_with(Some("old".into()), || Some("new".to_string()));
+            let outcome = sink.call(&request()).await;
+            assert_eq!(server.await.unwrap(), ["old", "new"]);
+            assert_eq!(outcome.failure.is_none(), accepted == "new");
+            if accepted != "new" {
+                assert!(
+                    outcome.result.contains("Invalid token"),
+                    "{}",
+                    outcome.result
+                );
+                assert!(
+                    sink.credential.replaced(&Some("new".into())).is_none(),
+                    "an unchanged file earns no further request"
+                );
+            }
+        }
     }
 
     fn request() -> CallbackRequest {

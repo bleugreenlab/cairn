@@ -569,8 +569,27 @@ fn add_request(command: ExecutorCommand) -> Result<AddRequest, String> {
     })
 }
 
+const AGENT_ROUTE: &str = "changing the fleet from the CLI is the operator's, from their own terminal, and this process belongs to a Cairn run. An agent uses the resource instead: create on cairn://executors enrolls a machine, and cairn://executors/<name> lists how to rename or remove one. Each asks the operator when it needs to.";
+
+impl ExecutorCommand {
+    fn changes_the_fleet(&self) -> Option<&'static str> {
+        match self {
+            Self::Add(_) => Some("add"),
+            Self::Remove { .. } => Some("remove"),
+            Self::Rename { .. } => Some("rename"),
+            Self::List => None,
+        }
+    }
+}
+
 pub(crate) async fn run(command: ExecutorCommand) -> bool {
-    let client = InvokeClient::from_environment();
+    if let Some(verb) = command
+        .changes_the_fleet()
+        .filter(|_| crate::cli::in_run_environment())
+    {
+        return emit_error(verb, AGENT_ROUTE);
+    }
+    let client = InvokeClient::from_environment().with_operator_credential();
     let result = match command {
         command @ ExecutorCommand::Add(_) => {
             let request = match add_request(command) {

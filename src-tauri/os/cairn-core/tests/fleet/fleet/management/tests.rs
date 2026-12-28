@@ -477,50 +477,15 @@ async fn trusted_drains_removal_ingress_replays_receipt_without_touching_reenrol
     );
 }
 
-fn unproven_local_actor(device_id: &str) -> RemovalActor {
-    use cairn_common::identity::*;
-    let verification = VerificationRecord::new(
-        VerificationMethod::DesktopCredential,
-        VerificationStatus::None,
-        None,
-        None,
-        None,
-        None,
-        VerificationStrength::new("none").unwrap(),
-        1,
-        Vec::new(),
-    )
-    .unwrap();
-    let evidence = AppearanceEvidence::new(
-        AppearanceTransport::LocalInvoke,
-        Address::None,
-        verification,
-        1,
-        None,
-    )
-    .unwrap();
-    RemovalActor::unproven(
-        AppearanceSnapshot::new(
-            PrincipalRef::Machine {
-                device_id: device_id.into(),
-            },
-            evidence,
-            vec![],
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap()
-}
-
 #[tokio::test]
-async fn trusted_drains_unproven_removal_never_clears_or_replays_a_clear() {
+async fn trusted_drains_removal_without_clear_authority_never_clears_or_replays_a_clear() {
     let temp = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(temp.path()).await;
     let operator = drain_test_operator("operator", "desktop_operator_credential").unwrap();
-    let unproven = unproven_local_actor("operator");
-    assert!(!unproven.is_operator_for_test());
-    assert_eq!(unproven.principal_for_test(), operator.principal_for_test());
+    let unproven = RemovalActor::without_clear_authority_for_test(
+        operator.principal_for_test().clone(),
+        "thread",
+    );
     let remote = drain_remote_config();
     let id = remote.executor_id.clone();
     let install_id = orch.anon_device_manager.device_id().to_string();
@@ -957,9 +922,9 @@ async fn a_fleet_service_takes_an_override_or_null_and_refuses_an_install() {
     assert_eq!(held.override_command(), Some("/opt/probe"));
     assert_eq!(held.set_by.unwrap().kind, SetByKind::Operator);
 
-    let reduction = MachineServiceAuthority::Reduction(ReductionActor::Agent {
+    let reduction = MachineServiceAuthority::Reduction {
         node_uri: "cairn://p/cairn/1/1/builder".to_string(),
-    });
+    };
     assert_eq!(
         write(&orch, &probe_change(None), &reduction).await.unwrap(),
         ["cleared kit/probe's override on local; it runs the pack's artifact"]
@@ -1072,9 +1037,9 @@ async fn only_an_authority_that_may_widen_selects_and_the_row_names_who_did() {
     let key: cairn_config::fleet::MachineServiceKey = "kit/probe".parse().unwrap();
     let row = || cairn_core::config::settings::load_fleet(&orch.config_dir).machine_services;
     let node = "cairn://p/cairn/6097/1/builder".to_string();
-    let reduction = MachineServiceAuthority::Reduction(ReductionActor::Agent {
+    let reduction = MachineServiceAuthority::Reduction {
         node_uri: node.clone(),
-    });
+    };
 
     write(&orch, &probe_change(overriding("/opt/probe")), &reduction)
         .await
@@ -1142,9 +1107,9 @@ async fn a_plan_that_no_longer_matches_the_row_is_refused() {
         &orch,
         "local",
         &clearing,
-        &MachineServiceAuthority::Reduction(ReductionActor::Agent {
+        &MachineServiceAuthority::Reduction {
             node_uri: "cairn://p/cairn/1/1/builder".to_string(),
-        }),
+        },
         &judged,
     )
     .await

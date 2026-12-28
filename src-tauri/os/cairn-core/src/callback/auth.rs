@@ -155,55 +155,32 @@ pub(crate) fn visit_stored_operator_secret(
     visit(zeroize::Zeroizing::new(secret.expose_base64()).as_bytes())
 }
 
-fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(contents)?;
-    file.sync_all()
-}
-
 fn get_or_create_secret(config_dir: &Path, file_name: &str) -> Result<SharedSecret, String> {
+    use cairn_common::private_file::{keep_or_replace_secret, SecretOrigin};
+
     let path = config_dir.join(file_name);
-
-    if path.exists() {
-        let contents =
-            std::fs::read(&path).map_err(|e| format!("Failed to read secret file: {}", e))?;
-
-        if let Some(secret) = SharedSecret::from_bytes(&contents) {
-            log::info!("Loaded auth secret from {:?}", path);
-            return Ok(secret);
+    let (bytes, origin) = keep_or_replace_secret(
+        &path,
+        |held| SharedSecret::from_bytes(held).is_some(),
+        || rand::thread_rng().gen::<[u8; SECRET_LEN]>().to_vec(),
+    )
+    .map_err(|error| {
+        format!(
+            "Failed to establish the secret file {}: {error}",
+            path.display()
+        )
+    })?;
+    match origin {
+        SecretOrigin::Kept => log::info!("Loaded auth secret from {path:?}"),
+        SecretOrigin::Created => log::info!("Generated new auth secret at {path:?}"),
+        SecretOrigin::ReplacedInvalid => {
+            log::warn!("Replaced an invalid auth secret file at {path:?}")
         }
-
-        log::warn!(
-            "Invalid auth secret file at {:?} (len={}), regenerating",
-            path,
-            contents.len()
-        );
+        SecretOrigin::ReplacedExposed => log::warn!(
+            "The auth secret at {path:?} was not private to this account, so it was replaced. Clients that read the file pick up the new value, and a copy made elsewhere must be made again."
+        ),
     }
-
-    let bytes: [u8; SECRET_LEN] = rand::thread_rng().gen();
-    let secret = SharedSecret::from_bytes(&bytes).expect("a SECRET_LEN array is a valid secret");
-
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("Failed to create config directory: {}", e))?;
-
-    if path.exists() {
-        std::fs::remove_file(&path)
-            .map_err(|e| format!("Failed to remove invalid secret file: {}", e))?;
-    }
-    write_owner_only(&path, secret.expose())
-        .map_err(|e| format!("Failed to write secret file: {}", e))?;
-
-    log::info!("Generated new auth secret at {:?}", path);
-    Ok(secret)
+    SharedSecret::from_bytes(&bytes).ok_or_else(|| "generated an invalid auth secret".to_string())
 }
 
 #[cfg(test)]

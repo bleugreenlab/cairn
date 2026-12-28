@@ -1,12 +1,34 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+#[derive(Clone, PartialEq)]
+struct Credentials {
+    token: Option<String>,
+    operator_token: Option<String>,
+}
+
 pub(crate) struct InvokeClient {
     base_url: String,
     addressed_by_environment: bool,
-    token: Option<String>,
-    operator_token: Option<String>,
+    credentials: std::sync::Mutex<Credentials>,
+    token_from_disk: bool,
+    presents_operator: bool,
+    operator_withheld: bool,
     http: reqwest::Client,
+}
+
+fn own_operator_token() -> Option<String> {
+    cairn_common::auth::load_operator_token_from(&cairn_common::paths::cairn_home())
+}
+
+fn is_own_runner(url: &url::Url) -> bool {
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    loopback && url.port_or_known_default() == Some(cairn_common::paths::runner_port())
 }
 
 impl InvokeClient {
@@ -18,15 +40,24 @@ impl InvokeClient {
         parsed.set_path("");
         parsed.set_query(None);
         parsed.set_fragment(None);
+        let explicit = std::env::var("CAIRN_MCP_SECRET").ok();
+        let run_id = std::env::var("CAIRN_RUN_ID").ok();
+        let token_from_disk =
+            explicit.is_none() && run_id.as_deref().unwrap_or_default().is_empty();
         Self {
             base_url: parsed.as_str().trim_end_matches('/').to_string(),
             addressed_by_environment,
-            token: cairn_common::auth::callback_token(
-                std::env::var("CAIRN_MCP_SECRET").ok(),
-                std::env::var("CAIRN_RUN_ID").ok().as_deref(),
-                cairn_common::auth::load_local_mcp_token,
-            ),
-            operator_token: None,
+            credentials: std::sync::Mutex::new(Credentials {
+                token: cairn_common::auth::callback_token(
+                    explicit,
+                    run_id.as_deref(),
+                    cairn_common::auth::load_local_mcp_token,
+                ),
+                operator_token: None,
+            }),
+            token_from_disk,
+            presents_operator: false,
+            operator_withheld: false,
             // WHY: no client timeout; a sign-in code exchange or enrollment start holds the request for
             // minutes and the runner owns each deadline.
             http: reqwest::Client::new(),
@@ -46,16 +77,72 @@ impl InvokeClient {
         Ok(Self {
             base_url: format!("http://127.0.0.1:{}", cairn_common::paths::runner_port()),
             addressed_by_environment: false,
-            token: cairn_common::auth::load_local_mcp_token(),
-            operator_token: Some(operator_token),
+            credentials: std::sync::Mutex::new(Credentials {
+                token: cairn_common::auth::load_local_mcp_token(),
+                operator_token: Some(operator_token),
+            }),
+            token_from_disk: true,
+            presents_operator: true,
+            operator_withheld: false,
             http,
         })
     }
 
+    // WHY: this machine's operator credential is worth nothing to another runner and
+    // everything to whoever receives it, so it goes only to this machine's own.
     pub(crate) fn with_operator_credential(mut self) -> Self {
-        self.operator_token =
-            cairn_common::auth::load_operator_token_from(&cairn_common::paths::cairn_home());
+        let own = url::Url::parse(&self.base_url).is_ok_and(|url| is_own_runner(&url));
+        self.presents_operator = own;
+        self.operator_withheld = !own;
+        if own {
+            self.held().operator_token = own_operator_token();
+        }
         self
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Credentials> {
+        self.credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // WHY: the runner may have replaced a secret since this process read it. Only a value
+    // that changed on disk is worth a second request.
+    fn reread(&self, refused: &Credentials) -> Option<Credentials> {
+        let mut now = refused.clone();
+        if self.token_from_disk {
+            now.token = cairn_common::auth::load_local_mcp_token().or(now.token);
+        }
+        if self.presents_operator {
+            now.operator_token = own_operator_token().or(now.operator_token);
+        }
+        if now == *refused {
+            return None;
+        }
+        *self.held() = now.clone();
+        Some(now)
+    }
+
+    async fn send(
+        &self,
+        command: &str,
+        args: &Value,
+        credentials: &Credentials,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let mut request = self
+            .http
+            .post(format!("{}/api/invoke", self.base_url))
+            .json(&json!({ "command": command, "args": args }));
+        if let Some(token) = &credentials.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(token) = &credentials.operator_token {
+            request = request.header(cairn_common::auth::OPERATOR_TOKEN_HEADER, token);
+        }
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        Ok((status, body))
     }
 
     pub(crate) async fn invoke<T: DeserializeOwned>(
@@ -63,24 +150,22 @@ impl InvokeClient {
         command: &str,
         args: Value,
     ) -> Result<T, String> {
-        let mut request = self
-            .http
-            .post(format!("{}/api/invoke", self.base_url))
-            .json(&json!({ "command": command, "args": args }));
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+        let presented = self.held().clone();
+        let (mut status, mut body) = self.send(command, &args, &presented).await?;
+        if matches!(status.as_u16(), 401 | 403) {
+            if let Some(current) = self.reread(&presented) {
+                (status, body) = self.send(command, &args, &current).await?;
+            }
         }
-        if let Some(token) = &self.operator_token {
-            request = request.header(cairn_common::auth::OPERATOR_TOKEN_HEADER, token);
-        }
-        let response = request.send().await.map_err(|error| error.to_string())?;
-        let status = response.status();
-        let body = response.text().await.map_err(|error| error.to_string())?;
         if !status.is_success() {
             if self.addressed_by_environment && is_relay_answer(status.as_u16(), &body) {
                 return Err(relay_refusal_text(command));
             }
-            return Err(invoke_error_text(command, status.as_u16(), &body));
+            let mut text = invoke_error_text(command, status.as_u16(), &body);
+            if self.operator_withheld && matches!(status.as_u16(), 401 | 403) {
+                text.push_str(&withheld_text(&self.base_url));
+            }
+            return Err(text);
         }
         serde_json::from_str(&body).map_err(|error| format!("invalid runner response: {error}"))
     }
@@ -90,6 +175,12 @@ impl InvokeClient {
 // something when it refuses.
 fn is_relay_answer(status: u16, body: &str) -> bool {
     status == 404 && body.trim().is_empty()
+}
+
+fn withheld_text(base_url: &str) -> String {
+    format!(
+        " CAIRN_CALLBACK_URL points at {base_url}, which is not this machine's own runner, so this machine's operator credential was not sent. Run the command on the machine that runner is on."
+    )
 }
 
 fn relay_refusal_text(command: &str) -> String {
@@ -119,6 +210,21 @@ pub(crate) fn invoke_error_text(command: &str, status: u16, body: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_machine_s_own_runner_is_sent_its_operator_credential() {
+        let port = cairn_common::paths::runner_port();
+        for (url, own) in [
+            (format!("http://127.0.0.1:{port}"), true),
+            (format!("http://localhost:{port}"), true),
+            (format!("http://[::1]:{port}"), true),
+            (format!("http://127.0.0.1:{}", port + 10_000), false),
+            (format!("http://runner.example:{port}"), false),
+            (format!("http://127.0.0.1.nip.io:{port}"), false),
+        ] {
+            assert_eq!(is_own_runner(&url::Url::parse(&url).unwrap()), own, "{url}");
+        }
+    }
 
     #[test]
     fn preserves_stage_specific_invoke_error_verbatim() {

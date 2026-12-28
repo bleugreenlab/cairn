@@ -107,14 +107,23 @@ pub(crate) fn client_key_file() -> Option<std::path::PathBuf> {
     })
 }
 
-pub(crate) fn callback_credential(run_id: Option<&str>) -> Option<String> {
-    match cairn_common::auth::client_callback_token(
+pub(crate) fn callback_credential(run_id: Option<&str>) -> crate::http_sink::Credential {
+    let mut from_disk = false;
+    let resolved = cairn_common::auth::client_callback_token(
         client_key_file().as_deref(),
         env::var("CAIRN_MCP_SECRET").ok(),
         run_id,
-        cairn_common::auth::load_local_mcp_token,
-    ) {
-        Ok(token) => token,
+        || {
+            from_disk = true;
+            cairn_common::auth::load_local_mcp_token()
+        },
+    );
+    match resolved {
+        Ok(token) if from_disk => crate::http_sink::Credential::reread_with(
+            token,
+            cairn_common::auth::load_local_mcp_token,
+        ),
+        Ok(token) => crate::http_sink::Credential::fixed(token),
         Err(refusal) => {
             eprintln!("cairn: {refusal}");
             std::process::exit(2);
@@ -132,8 +141,8 @@ pub(crate) fn build_cli_client(callback_url: String) -> CairnMcpServer {
         refuse_client_key_in_a_run();
         return crate::http_sink::fixed_server_on_socket(socket, cwd, run_id);
     }
-    let mcp_secret = callback_credential(run_id.as_deref());
-    fixed_server(callback_url, cwd, run_id, mcp_secret)
+    let credential = callback_credential(run_id.as_deref());
+    fixed_server(callback_url, cwd, run_id, credential)
 }
 
 pub(crate) fn in_run_environment() -> bool {
@@ -1378,7 +1387,7 @@ mod tests {
             "http://localhost".into(),
             "/repo".into(),
             Some("run-1".into()),
-            None,
+            crate::http_sink::Credential::fixed(None),
         )
     }
 

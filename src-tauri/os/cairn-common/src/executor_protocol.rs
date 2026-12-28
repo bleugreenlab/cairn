@@ -12287,6 +12287,11 @@ pub struct LearnedResourceEstimate {
 /// lines and the profile keep their forms, so an older executor's PASS says only
 /// what that executor checks, as it always has.
 ///
+/// The code that keeps an executor's credential files private is shared with the
+/// runner, which now holds its own secrets the same way. The executor reads and
+/// writes the same files with the same checks, and no message carries any of it,
+/// so an older executor behaves identically.
+///
 /// The runner can detach an unstarted review check because of a recorded main
 /// compile break. A withdrawn offer still answers a racing claim with `Lost`;
 /// a shared offer still follows the ordinary claim path. The hold is local to

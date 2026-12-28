@@ -1022,18 +1022,6 @@ impl From<&ProvenOperator> for RemovalActor {
         }
     }
 }
-impl RemovalActor {
-    pub fn unproven(
-        appearance: cairn_common::identity::AppearanceSnapshot,
-    ) -> Result<Self, String> {
-        appearance.validate().map_err(|error| error.to_string())?;
-        Ok(Self {
-            principal: appearance.principal().clone(),
-            provenance: serde_json::to_string(&appearance).map_err(|error| error.to_string())?,
-            operator: false,
-        })
-    }
-}
 impl From<&ThreadDrainActor> for RemovalActor {
     fn from(actor: &ThreadDrainActor) -> Self {
         Self {
@@ -1068,14 +1056,6 @@ impl RemovalActor {
             provenance: provenance.into(),
             operator: false,
         }
-    }
-
-    pub fn principal_for_test(&self) -> &cairn_common::identity::PrincipalRef {
-        &self.principal
-    }
-
-    pub fn is_operator_for_test(&self) -> bool {
-        self.operator
     }
 }
 
@@ -1891,17 +1871,12 @@ fn host_target() -> Option<&'static str> {
 pub enum MachineServiceAuthority {
     Operator(Box<ProvenOperator>),
     Approved { node_uri: String, approval: String },
-    Reduction(ReductionActor),
-}
-
-pub enum ReductionActor {
-    Agent { node_uri: String },
-    Unproven { label: String },
+    Reduction { node_uri: String },
 }
 
 impl MachineServiceAuthority {
     fn may_widen(&self) -> bool {
-        !matches!(self, Self::Reduction(_))
+        !matches!(self, Self::Reduction { .. })
     }
 
     fn set_by(&self, at_unix_ms: u64) -> cairn_config::fleet::SetBy {
@@ -1921,17 +1896,10 @@ impl MachineServiceAuthority {
                 approval: Some(approval.clone()),
                 at_unix_ms,
             },
-            Self::Reduction(ReductionActor::Agent { node_uri }) => SetBy {
+            Self::Reduction { node_uri } => SetBy {
                 kind: SetByKind::Agent,
                 principal: node_uri.clone(),
                 node_uri: Some(node_uri.clone()),
-                approval: None,
-                at_unix_ms,
-            },
-            Self::Reduction(ReductionActor::Unproven { label }) => SetBy {
-                kind: SetByKind::Unproven,
-                principal: label.clone(),
-                node_uri: None,
                 approval: None,
                 at_unix_ms,
             },

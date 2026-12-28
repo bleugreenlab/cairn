@@ -77,6 +77,9 @@ windows-sys = { version = "0.59", features = [
     # The spawn tests' console probe (`spawn`).
     "Win32_System_Console",
     "Win32_UI_WindowsAndMessaging",
+    # The owner and access list of a file only this account may read (`private_file`).
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     # HKCU Run-key autostart, the per-user service registration Windows offers.

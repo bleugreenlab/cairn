@@ -850,6 +850,7 @@ impl OrchestratorBuilder {
             account_edits: Arc::default(),
             pending_account_sign_ins: Arc::default(),
             pending_github_connect: Arc::default(),
+            settings_github_connect: Arc::default(),
             subscriptions: self.subscriptions,
             agy_profiles: Arc::default(),
             models_runtime,
@@ -1517,6 +1518,7 @@ pub struct Orchestrator {
         crate::operator_requests::settings_change::PendingAccountsSignIns,
     pub(crate) pending_github_connect:
         crate::operator_requests::settings_change::PendingGitHubConnections,
+    pub(crate) settings_github_connect: Arc<crate::github::manifest::SettingsConnect>,
     claude_feeds: cairn_models::claude::feeds::ClaudeCredentialFeeds,
 
     #[doc(hidden)]

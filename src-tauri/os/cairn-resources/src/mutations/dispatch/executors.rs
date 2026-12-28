@@ -236,37 +236,32 @@ async fn machine_service_authority(
     plan: &management::MachineServicePlan,
 ) -> Result<management::MachineServiceAuthority, String> {
     use cairn_common::authorization::AuthorityDecision;
-    let actor = cairn_core::authorization::resolve_actor(orch, callback).await;
-    let asker = actor.as_ref().and_then(|actor| {
-        actor
-            .principal
-            .node_uri
-            .clone()
-            .or_else(|| actor.principal.run_id.clone())
-    });
-    if !plan.widens() {
-        return Ok(management::MachineServiceAuthority::Reduction(
-            match asker {
-                Some(node_uri) => management::ReductionActor::Agent { node_uri },
-                None => management::ReductionActor::Unproven {
-                    label: "a caller with no run".to_string(),
-                },
-            },
-        ));
-    }
-    let request = management::machine_service_request(orch, plan);
-    let Some(actor) = actor else {
+    let asker = cairn_core::authorization::resolve_actor(orch, callback)
+        .await
+        .and_then(|actor| {
+            let principal = &actor.principal;
+            let node_uri = principal
+                .node_uri
+                .clone()
+                .or_else(|| principal.run_id.clone())?;
+            Some((actor, node_uri))
+        });
+    let Some((actor, node_uri)) = asker else {
         return Err(format!(
-            "Denied: selecting a machine service is the operator's to approve, and this request comes from no run that could ask. The operator selects it from Settings, or an agent asks with this same patch, which raises their card. Asked: {}",
-            request.summary
+            "Denied: a machine's services are changed by the operator or by an agent's run, and this request comes from neither. The operator changes them from Settings, or an agent sends this same patch, which raises their card when it selects a service. Asked: {}",
+            plan.sentences().join(", ")
         ));
     };
+    if !plan.widens() {
+        return Ok(management::MachineServiceAuthority::Reduction { node_uri });
+    }
+    let request = management::machine_service_request(orch, plan);
     let (decision, _event) =
         cairn_core::authorization::authorize_recorded(&actor, &request).await?;
     match decision {
         AuthorityDecision::AllowedByGrant { grant_id, .. } => {
             Ok(management::MachineServiceAuthority::Approved {
-                node_uri: asker.unwrap_or_else(|| "an unnamed run".to_string()),
+                node_uri,
                 approval: grant_id,
             })
         }
@@ -1295,6 +1290,22 @@ mod machine_service_door_tests {
                 .await
                 .is_none()
         );
+        let run_less = McpCallbackRequest {
+            run_id: None,
+            ..as_run(&run_id)
+        };
+        let local = CairnResource::Executor {
+            name: "local".to_string(),
+        };
+        let refused = dispatch(&orch, &run_less, 0, &patch(None), false, &local)
+            .await
+            .unwrap_err();
+        assert!(refused.error.contains("comes from neither"), "{refused:?}");
+        assert!(
+            held(&orch).is_some(),
+            "a caller with no run reduces nothing"
+        );
+
         write(&orch, &run_id, &patch(None)).await.unwrap();
         assert!(held(&orch).is_none());
     }
