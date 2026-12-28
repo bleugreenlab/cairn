@@ -384,6 +384,7 @@ fn run_release_job(job: ReleaseJob) {
         )
     };
     if let Some(server) = server.upgrade() {
+        server.snapshot_changed();
         if uncertain >= UNCERTAIN_DRAIN_AT {
             server.drain("unconfirmed releases keep recurring");
         }
@@ -397,6 +398,7 @@ fn run_release_job(job: ReleaseJob) {
 #[derive(Default)]
 struct ServerStats {
     last_activity: Option<Instant>,
+    last_detach_unix_ms: Option<i64>,
     released: HashMap<String, Instant>,
     uncertain: HashMap<String, Instant>,
     watched: HashMap<u64, Arc<AtomicBool>>,
@@ -453,6 +455,7 @@ pub struct PooledAppServer {
     pool: Weak<CodexAppServerPool>,
     key_digest: String,
     created_at: Instant,
+    started_at_unix_ms: i64,
     stats: Arc<Mutex<ServerStats>>,
     health: Mutex<Health>,
     resume_gate: Mutex<()>,
@@ -481,6 +484,7 @@ impl PooledAppServer {
             pool,
             key_digest: key_digest(key),
             created_at: Instant::now(),
+            started_at_unix_ms: chrono::Utc::now().timestamp_millis(),
             stats: Arc::new(Mutex::new(ServerStats::default())),
             health: Mutex::new(Health::default()),
             resume_gate: Mutex::new(()),
@@ -532,6 +536,8 @@ impl PooledAppServer {
                 ThreadSlot::Uncertain { generation, owed },
             );
             lock(&stats).uncertain.insert(thread_id, Instant::now());
+            drop(slots);
+            self.snapshot_changed();
         }
     }
 
@@ -600,6 +606,12 @@ impl PooledAppServer {
             }
         }
         settled.recv_timeout(within).is_ok()
+    }
+
+    fn snapshot_changed(&self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.snapshot_changed();
+        }
     }
 
     fn touch(&self) {
@@ -685,8 +697,8 @@ impl PooledAppServer {
 
     fn snapshot(&self, retiring: bool) -> PooledServerSnapshot {
         let now = Instant::now();
+        let slots = lock(&self.threads);
         let (live_threads, sessions, releasing, tickets) = {
-            let slots = lock(&self.threads);
             let attached = || {
                 slots.values().filter_map(|slot| match slot {
                     ThreadSlot::Attached { identity, .. } => Some(identity.kind),
@@ -706,6 +718,7 @@ impl PooledAppServer {
             )
         };
         let stats = lock(&self.stats);
+        drop(slots);
         let mut awaiting_unload: Vec<ReleasedThread> = stats
             .released
             .iter()
@@ -723,6 +736,9 @@ impl PooledAppServer {
             key_digest: self.key_digest.clone(),
             pid: self.pid(),
             age_secs: now.duration_since(self.created_at).as_secs(),
+            started_at_unix_ms: self.started_at_unix_ms,
+            idle_since_unix_ms: (live_threads == 0)
+                .then(|| stats.last_detach_unix_ms.unwrap_or(self.started_at_unix_ms)),
             idle_secs: stats
                 .last_activity
                 .map(|at| now.duration_since(at).as_secs()),
@@ -905,6 +921,7 @@ impl PooledAppServer {
                 .any(|slot| !matches!(slot, ThreadSlot::Uncertain { .. }));
         if !busy && self.router.close_if_idle() {
             drop(slots);
+            self.snapshot_changed();
             self.router.client().shutdown();
         }
     }
@@ -917,6 +934,7 @@ impl PooledAppServer {
         if let Some(pool) = self.pool.upgrade() {
             pool.move_to_retiring(self);
         }
+        self.snapshot_changed();
         self.close_if_drained();
     }
 
@@ -937,6 +955,9 @@ impl PooledAppServer {
                 })
                 .collect()
         };
+        if !retry.is_empty() {
+            self.snapshot_changed();
+        }
         for (thread_id, generation, owed) in retry {
             let job = self.release_job(&thread_id, generation, owed, RELEASE_STEP);
             self.queue_release(job);
@@ -979,7 +1000,7 @@ impl PooledAppServer {
             }
         };
         let started = Instant::now();
-        let verdict = {
+        let (verdict, health_changed) = {
             let mut state = lock(&probe.state);
             while state.answer.is_none() {
                 let now = Instant::now();
@@ -996,12 +1017,22 @@ impl PooledAppServer {
                     .map(|(guard, _)| guard)
                     .unwrap_or_else(|poisoned| poisoned.into_inner().0);
             }
-            if state.verdict.is_none() {
+            let health_changed = if state.verdict.is_none() {
                 let answer = state.answer.clone().expect("answered above");
-                state.verdict = Some(self.count_probe(&probe, answer, started.elapsed()));
-            }
-            state.verdict.clone().expect("counted above")
+                let (verdict, changed) = self.count_probe(&probe, answer, started.elapsed());
+                state.verdict = Some(verdict);
+                changed
+            } else {
+                false
+            };
+            (
+                state.verdict.clone().expect("counted above"),
+                health_changed,
+            )
         };
+        if health_changed {
+            self.snapshot_changed();
+        }
         if let Liveness::Suspect {
             consecutive_failures,
         } = verdict
@@ -1034,7 +1065,12 @@ impl PooledAppServer {
         }
     }
 
-    fn count_probe(&self, probe: &Arc<Probe>, answer: ProbeAnswer, elapsed: Duration) -> Liveness {
+    fn count_probe(
+        &self,
+        probe: &Arc<Probe>,
+        answer: ProbeAnswer,
+        elapsed: Duration,
+    ) -> (Liveness, bool) {
         let mut health = lock(&self.health);
         if health
             .in_flight
@@ -1044,15 +1080,16 @@ impl PooledAppServer {
             health.in_flight = None;
         }
         if self.is_lost() {
-            return Liveness::Lost;
+            return (Liveness::Lost, false);
         }
         match answer {
             ProbeAnswer::Loaded(loaded) => {
+                let changed = health.consecutive_failures != 0;
                 health.consecutive_failures = 0;
                 health.last_latency_ms = Some(elapsed.as_millis() as u64);
                 drop(health);
                 self.reconcile_unloads(&loaded, probe.started);
-                Liveness::Responsive { loaded }
+                (Liveness::Responsive { loaded }, changed)
             }
             ProbeAnswer::Failed(error) => {
                 health.consecutive_failures += 1;
@@ -1061,9 +1098,12 @@ impl PooledAppServer {
                     self.id,
                     health.consecutive_failures
                 );
-                Liveness::Suspect {
-                    consecutive_failures: health.consecutive_failures,
-                }
+                (
+                    Liveness::Suspect {
+                        consecutive_failures: health.consecutive_failures,
+                    },
+                    true,
+                )
             }
         }
     }
@@ -1137,6 +1177,7 @@ impl PooledAppServer {
         if !has_child {
             lock(&self.stats).released.clear();
         }
+        self.snapshot_changed();
         self.reap_off_thread();
         if attachments.is_empty() {
             log::info!("codex pool: server {} closed", self.id);
@@ -1333,6 +1374,7 @@ impl ThreadReservation {
         drop(slots);
         self.settled = true;
         server.touch();
+        server.snapshot_changed();
         Ok((
             PooledAttachment {
                 server,
@@ -1380,6 +1422,7 @@ impl ThreadReservation {
             }
         };
         if release {
+            server.snapshot_changed();
             let job =
                 server.release_job(&self.thread_id, UNATTACHED, Owed::default(), RELEASE_STEP);
             server.queue_release(job);
@@ -1461,6 +1504,10 @@ impl PooledAttachment {
         }
         let owed = {
             let mut slots = lock(&server.threads);
+            let was_attached = matches!(
+                slots.get(&self.identity.thread_id),
+                Some(ThreadSlot::Attached { .. })
+            );
             let owed = match slots.get_mut(&self.identity.thread_id) {
                 Some(ThreadSlot::Attached {
                     identity,
@@ -1483,6 +1530,14 @@ impl PooledAttachment {
                     generation: self.identity.generation,
                 },
             );
+            if was_attached
+                && !slots
+                    .values()
+                    .any(|slot| matches!(slot, ThreadSlot::Attached { .. }))
+            {
+                lock(&server.stats).last_detach_unix_ms =
+                    Some(chrono::Utc::now().timestamp_millis());
+            }
             owed
         };
         server
@@ -1494,6 +1549,7 @@ impl PooledAttachment {
             owed,
             step,
         );
+        server.snapshot_changed();
         server.queue_release(job);
         server.close_if_drained();
     }
@@ -1579,6 +1635,8 @@ pub struct PooledServerSnapshot {
     pub key_digest: String,
     pub pid: Option<u32>,
     pub age_secs: u64,
+    pub started_at_unix_ms: i64,
+    pub idle_since_unix_ms: Option<i64>,
     pub idle_secs: Option<u64>,
     pub live_threads: usize,
     pub sessions: usize,
@@ -1709,6 +1767,7 @@ pub struct CodexAppServerPool {
     boot: i64,
     current_release: Mutex<Option<String>>,
     admitted: Mutex<HashMap<String, SlotTicket>>,
+    snapshot_changed: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub struct AdmittedSlot {
@@ -1728,6 +1787,17 @@ impl CodexAppServerPool {
         Self {
             boot,
             ..Self::default()
+        }
+    }
+
+    pub fn with_snapshot_changed(mut self, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        self.snapshot_changed = Some(Box::new(notify));
+        self
+    }
+
+    fn snapshot_changed(&self) {
+        if let Some(notify) = &self.snapshot_changed {
+            notify();
         }
     }
 
@@ -2000,7 +2070,7 @@ impl CodexAppServerPool {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             locks.entry(ticket.key.clone()).or_default().clone()
         };
-        let _guard = lock(&init_lock);
+        let initializer = lock(&init_lock);
         let gone = || "the pooled Codex server this open was admitted onto is gone".to_string();
         {
             let pools = lock(&self.pools);
@@ -2072,6 +2142,10 @@ impl CodexAppServerPool {
                 _ => Placed::Missing,
             }
         };
+        drop(initializer);
+        if !matches!(placed, Placed::Missing) {
+            self.snapshot_changed();
+        }
         match placed {
             Placed::Live => {}
             Placed::Retired => {
@@ -2092,11 +2166,13 @@ impl CodexAppServerPool {
     }
 
     pub fn snapshot(&self) -> PoolSnapshot {
-        let in_lookup = Self::live_shards(&lock(&self.pools));
-        let retiring: Vec<Arc<PooledAppServer>> = lock(&self.retiring).clone();
+        let (in_lookup, retiring) = {
+            let pools = lock(&self.pools);
+            (Self::live_shards(&pools), lock(&self.retiring).clone())
+        };
         let mut servers: Vec<PooledServerSnapshot> = in_lookup
             .iter()
-            .map(|server| server.snapshot(false))
+            .map(|server| server.snapshot(server.retiring.load(Ordering::SeqCst)))
             .chain(retiring.iter().map(|server| server.snapshot(true)))
             .collect();
         servers.sort_by(|a, b| a.server_id.cmp(&b.server_id));
@@ -2162,12 +2238,21 @@ impl CodexAppServerPool {
             }
             retired
         };
+        let moved = !retired.is_empty();
         for server in retired {
             log::info!("codex pool: retiring a server not on Codex {current}");
             server.close_if_drained();
         }
         // WHY: the pool-wide reservation fence must keep seeing an unconfirmed release.
-        lock(&self.retiring).retain(|server| !server.is_closed() || server.occupied());
+        let removed = {
+            let mut retiring = lock(&self.retiring);
+            let before = retiring.len();
+            retiring.retain(|server| !server.is_closed() || server.occupied());
+            retiring.len() != before
+        };
+        if moved || removed {
+            self.snapshot_changed();
+        }
     }
 
     fn move_to_retiring(&self, server: &Arc<PooledAppServer>) {
@@ -2199,6 +2284,7 @@ impl CodexAppServerPool {
     fn remove_server(&self, server: &PooledAppServer) {
         self.take_from_lookup(server);
         lock(&self.retiring).retain(|candidate| !std::ptr::eq(candidate.as_ref(), server));
+        self.snapshot_changed();
     }
 
     pub fn sweep(&self) {

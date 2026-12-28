@@ -701,10 +701,18 @@ impl OrchestratorBuilder {
             self.db.local.clone(),
             self.process_state.clone(),
         );
+        let (codex_changes, mut codex_snapshot_changes) = tokio::sync::mpsc::channel(1);
+        let codex_pool = Arc::new(
+            crate::backends::codex::pool::CodexAppServerPool::new(self.boot_at)
+                .with_snapshot_changed(move || {
+                    let _ = codex_changes.try_send(());
+                }),
+        );
         let provider_admission_cache = crate::runtime_admission::provider_admission_cache(
             &self.db,
             &private_lanes,
             &self.process_state,
+            &codex_pool,
             self.config_dir.clone(),
             self.boot_at,
             self.services.emitter.clone(),
@@ -962,15 +970,25 @@ impl OrchestratorBuilder {
             invoke_authority: Arc::new(std::sync::Mutex::new(Some(
                 crate::operator_requests::InvokeAuthority::new(),
             ))),
-            codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::new(
-                self.boot_at,
-            )),
+            codex_pool,
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             orchestrator
                 .provider_admission_cache
                 .bind_runtime(handle.clone());
             orchestrator.admission_renewal.start(&handle);
+            let cache = Arc::downgrade(&orchestrator.provider_admission_cache);
+            cairn_common::task::spawn_on(&handle, async move {
+                while codex_snapshot_changes.recv().await.is_some() {
+                    let Some(cache) = cache.upgrade() else {
+                        break;
+                    };
+                    cache.invalidate(
+                        crate::runtime_admission::PROVIDER_ADMISSION_KEY,
+                        "codex-pool-lifecycle",
+                    );
+                }
+            });
             let mut provider_admission_changes =
                 orchestrator.db.local.subscribe_provider_admission_changes();
             let provider_admission_cache = Arc::downgrade(&orchestrator.provider_admission_cache);

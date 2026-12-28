@@ -313,7 +313,10 @@ fn registry_removal_replacement_displacement_and_warm_reuse_reconcile() {
     assert!(rig.rows().is_empty());
     rig.script.lock().unwrap().rows = vec![row(44, 0, Some(8))];
     rig.tick();
-    assert_eq!(rig.rows()[0].run_id, "run-b");
+    assert_eq!(
+        rig.rows()[0].subject,
+        ResidentSubject::RunId("run-b".into())
+    );
     rig.state.processes.lock().unwrap().remove("run-b");
     rig.engine.flush_retirements_once();
     assert_eq!(rig.reads.load(Ordering::SeqCst), reads + 2);
@@ -348,7 +351,10 @@ fn overlapping_watches_share_one_census_and_idle_publishes_once() {
     rig.state.processes.lock().unwrap().remove("run-a");
     rig.engine.flush_retirements_once();
     assert_eq!(rig.reads.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.rows()[0].run_id, "run-b");
+    assert_eq!(
+        rig.rows()[0].subject,
+        ResidentSubject::RunId("run-b".into())
+    );
     rig.state.processes.lock().unwrap().remove("run-b");
     rig.engine.flush_retirements_once();
     assert_eq!(rig.reads.load(Ordering::SeqCst), 1);
@@ -501,7 +507,10 @@ fn identical_anchors_keep_independent_sticky_histories_and_reinsert_generation()
     rig.engine.flush_retirements_once();
     assert_eq!(rig.reads.load(Ordering::SeqCst), 2);
     assert!(rig.state.memory_diagnostic("run-a").unwrap().1.is_none());
-    assert!(rig.rows().iter().all(|r| r.run_id != "run-a"));
+    assert!(rig
+        .rows()
+        .iter()
+        .all(|r| r.subject != ResidentSubject::RunId("run-a".into())));
     rig.tick();
     assert_eq!(
         rig.rows()
@@ -509,5 +518,76 @@ fn identical_anchors_keep_independent_sticky_histories_and_reinsert_generation()
             .map(|r| r.resident_bytes)
             .collect::<Vec<_>>(),
         vec![100, 100]
+    );
+}
+
+#[test]
+fn shared_codex_server_tree_is_measured_once_without_thread_rows() {
+    let rig = Rig::new(
+        vec![
+            row(41, 0, Some(100)),
+            row(51, 0, Some(200)),
+            row(52, 51, Some(30)),
+        ],
+        true,
+    );
+    let watch = rig
+        .publication
+        .register_server_for_test("server-a", anchor(51, 10))
+        .unwrap();
+    for run in ["thread-a", "thread-b"] {
+        rig.state
+            .register_process(run.into(), RunHandle::test_handle(Some(run), None))
+            .unwrap();
+    }
+    assert!(rig
+        .publication
+        .register_server_for_test("server-a", anchor(51, 10))
+        .is_none());
+    assert_eq!(rig.engine.watched(), 2);
+    rig.tick();
+    rig.golden(
+        r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[{"runId":"run-a","residentBytes":100,"members":1,"complete":true},{"serverId":"server-a","residentBytes":230,"members":2,"complete":true}]}}"#,
+    );
+    let event = rig
+        .emitter
+        .events_named(AGENT_MEMORY_SAMPLE_EVENT)
+        .pop()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_value::<AgentMemoryReading>(event).unwrap(),
+        rig.publication.latest()
+    );
+
+    let mut registry = rig.state.processes.lock().unwrap();
+    for run in ["run-a", "thread-a", "thread-b"] {
+        registry.remove(run);
+    }
+    drop(registry);
+    rig.engine.flush_retirements_once();
+    rig.golden(
+        r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[{"serverId":"server-a","residentBytes":230,"members":2,"complete":true}]}}"#,
+    );
+    drop(watch);
+    rig.engine.flush_retirements_once();
+    assert!(rig.rows().is_empty());
+    assert_eq!(rig.engine.watched(), 0);
+    assert_eq!(rig.reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shared_codex_memory_never_counts_an_unverified_or_unreadable_member_as_measured() {
+    let rig = Rig::new(vec![row(51, 0, Some(200)), row(52, 51, None)], false);
+    let _watch = rig
+        .publication
+        .register_server_for_test("server-a", anchor(51, 10))
+        .unwrap();
+    let _stale = rig
+        .publication
+        .register_server_for_test("reused-pid", anchor(51, 9))
+        .unwrap();
+    rig.tick();
+    rig.golden(
+        r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[{"serverId":"server-a","residentBytes":200,"members":2,"complete":false}]}}"#,
     );
 }

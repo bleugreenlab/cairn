@@ -4,7 +4,8 @@ use cairn_common::process_identity::ProcessAnchor;
 use cairn_common::wire_vocabulary::{Measurement, MeasurementGap};
 use cairn_core_base::services::EventEmitter;
 use cairn_procmem::{
-    BatchObserver, ProcessTreeSampler, SamplingStatus, TickBatch, TickClocks, WatchId,
+    BatchObserver, ProcessIdentity, ProcessTreeSampler, ProcessTreeWatch, SamplingStatus, StartKey,
+    TickBatch, TickClocks, WatchId, WatchOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,7 +18,8 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(MACHINE_SAMPLE_INTERVAL_
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentResident {
-    pub run_id: String,
+    #[serde(flatten)]
+    pub subject: ResidentSubject,
     pub resident_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_footprint_bytes: Option<u64>,
@@ -26,10 +28,38 @@ pub struct AgentResident {
 }
 pub type AgentMemoryReading = Measurement<Vec<AgentResident>>;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResidentSubject {
+    RunId(String),
+    ServerId(String),
+}
+
+type ResidentBindings = HashMap<ResidentSubject, (ProcessAnchor, WatchId)>;
+
+struct ServerBinding {
+    anchor: ProcessAnchor,
+    watch: Option<ProcessTreeWatch>,
+}
+
+pub(crate) struct ServerMemoryWatch {
+    sampler: Weak<AgentMemorySampler>,
+    server_id: String,
+}
+
+impl Drop for ServerMemoryWatch {
+    fn drop(&mut self) {
+        if let Some(sampler) = self.sampler.upgrade() {
+            let binding = sampler.servers.lock().unwrap().remove(&self.server_id);
+            drop(binding);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Published {
     reading: AgentMemoryReading,
-    anchors: HashMap<String, (ProcessAnchor, WatchId)>,
+    anchors: ResidentBindings,
 }
 #[derive(Default)]
 pub struct AgentMemorySampler {
@@ -37,6 +67,7 @@ pub struct AgentMemorySampler {
     state: OnceLock<Weak<AgentProcessState>>,
     emitter: OnceLock<Arc<dyn EventEmitter>>,
     engine: OnceLock<Arc<ProcessTreeSampler>>,
+    servers: Mutex<HashMap<String, ServerBinding>>,
 }
 struct PublicationObserver(Weak<AgentMemorySampler>);
 impl BatchObserver for PublicationObserver {
@@ -76,7 +107,9 @@ impl BatchObserver for PublicationObserver {
 impl RunnerMemoryObserver for PublicationObserver {
     fn initially_empty(&self) {
         if let Some(publication) = self.0.upgrade() {
-            publication.publish_empty_once(unix_ms());
+            if publication.servers.lock().unwrap().is_empty() {
+                publication.publish_empty_once(unix_ms());
+            }
         }
     }
     fn registration_failed(&self) {
@@ -114,6 +147,14 @@ impl AgentMemorySampler {
         self.bind(state, emitter, engine.clone(), observer);
         engine
     }
+    #[cfg(feature = "test-utils")]
+    pub fn register_server_for_test(
+        self: &Arc<Self>,
+        server_id: &str,
+        anchor: ProcessAnchor,
+    ) -> Option<impl Sized> {
+        self.register_server(server_id, anchor)
+    }
     fn bind(
         self: &Arc<Self>,
         state: Arc<AgentProcessState>,
@@ -125,7 +166,6 @@ impl AgentMemorySampler {
             return;
         }
         let _ = self.emitter.set(emitter);
-        let _ = self.engine.set(engine.clone());
         if !cairn_procmem::platform::MEMORY_SUPPORTED {
             self.cache_gap(Measurement::unavailable(
                 unix_ms(),
@@ -133,7 +173,78 @@ impl AgentMemorySampler {
             ));
             return;
         }
+        {
+            let mut servers = self.servers.lock().unwrap();
+            let _ = self.engine.set(engine.clone());
+            for binding in servers.values_mut() {
+                binding.watch = Self::watch_server(&engine, &binding.anchor);
+            }
+        }
         state.start_memory_sampling(engine, observer);
+    }
+    pub(crate) fn register_server(
+        self: &Arc<Self>,
+        server_id: &str,
+        anchor: ProcessAnchor,
+    ) -> Option<ServerMemoryWatch> {
+        if !cairn_procmem::platform::MEMORY_SUPPORTED
+            || StartKey::parse(&anchor.start_token).is_none()
+        {
+            return None;
+        }
+        let mut servers = self.servers.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(entry) = servers.entry(server_id.to_owned())
+        else {
+            return None;
+        };
+        let watch = self
+            .engine
+            .get()
+            .and_then(|engine| Self::watch_server(engine, &anchor));
+        entry.insert(ServerBinding { anchor, watch });
+        Some(ServerMemoryWatch {
+            sampler: Arc::downgrade(self),
+            server_id: server_id.to_owned(),
+        })
+    }
+    fn watch_server(
+        engine: &Arc<ProcessTreeSampler>,
+        anchor: &ProcessAnchor,
+    ) -> Option<ProcessTreeWatch> {
+        let start_time = StartKey::parse(&anchor.start_token)?;
+        engine
+            .watch(
+                ProcessIdentity {
+                    pid: anchor.pid,
+                    start_time,
+                },
+                WatchOptions {
+                    footprint: true,
+                    ..WatchOptions::default()
+                },
+            )
+            .inspect_err(|error| log::warn!("Codex server memory watch could not start: {error}"))
+            .ok()
+    }
+    fn memory_bindings(&self, state: &AgentProcessState) -> ResidentBindings {
+        let mut bindings: ResidentBindings = state
+            .memory_bindings()
+            .into_iter()
+            .map(|(run, anchor, id)| (ResidentSubject::RunId(run), (anchor, id)))
+            .collect();
+        bindings.extend(
+            self.servers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(server_id, binding)| {
+                    Some((
+                        ResidentSubject::ServerId(server_id.clone()),
+                        (binding.anchor.clone(), binding.watch.as_ref()?.id()),
+                    ))
+                }),
+        );
+        bindings
     }
     fn tick(&self, batch: &TickBatch<'_>) {
         let Some(state) = self.state.get().and_then(Weak::upgrade) else {
@@ -167,14 +278,14 @@ impl AgentMemorySampler {
         }
         let mut anchors = HashMap::new();
         let mut rows = Vec::new();
-        for (run_id, leader, id) in state.memory_bindings() {
+        for (subject, (leader, id)) in self.memory_bindings(&state) {
             let Some(watch) = batch.watches.iter().find(|watch| watch.id == id) else {
                 continue;
             };
             if let SamplingStatus::Measured(reading) = &watch.status {
-                anchors.insert(run_id.clone(), (leader, id));
+                anchors.insert(subject.clone(), (leader, id));
                 rows.push(AgentResident {
-                    run_id,
+                    subject,
                     resident_bytes: reading.resident_bytes,
                     physical_footprint_bytes: reading.physical_footprint_bytes,
                     members: reading.members_total.min(u32::MAX as usize) as u32,
@@ -182,18 +293,14 @@ impl AgentMemorySampler {
                 });
             }
         }
-        rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        rows.sort_by(|a, b| a.subject.cmp(&b.subject));
         self.publish(Measurement::measured(batch.clocks.unix_ms, rows), anchors);
     }
     fn retired(&self) {
         let Some(state) = self.state.get().and_then(Weak::upgrade) else {
             return;
         };
-        let current: HashMap<_, _> = state
-            .memory_bindings()
-            .into_iter()
-            .map(|(run, anchor, id)| (run, (anchor, id)))
-            .collect();
+        let current = self.memory_bindings(&state);
         let (mut reading, mut anchors) = {
             let latest = self.latest.lock().unwrap();
             (latest.reading.clone(), latest.anchors.clone())
@@ -205,8 +312,8 @@ impl AgentMemorySampler {
             .iter()
             .filter(|row| {
                 anchors
-                    .get(&row.run_id)
-                    .is_some_and(|anchor| current.get(&row.run_id) == Some(anchor))
+                    .get(&row.subject)
+                    .is_some_and(|anchor| current.get(&row.subject) == Some(anchor))
             })
             .cloned()
             .collect();
@@ -235,11 +342,7 @@ impl AgentMemorySampler {
             };
         }
     }
-    fn publish(
-        &self,
-        reading: AgentMemoryReading,
-        anchors: HashMap<String, (ProcessAnchor, WatchId)>,
-    ) {
+    fn publish(&self, reading: AgentMemoryReading, anchors: ResidentBindings) {
         if let Some(emitter) = self.emitter.get() {
             let _ = emitter.emit(
                 AGENT_MEMORY_SAMPLE_EVENT,
@@ -349,7 +452,7 @@ mod tests {
                         .value()
                         .unwrap()
                         .iter()
-                        .find(|r| r.run_id == "run-a")
+                        .find(|r| r.subject == ResidentSubject::RunId("run-a".into()))
                         .unwrap();
                     assert_eq!(
                         (root.resident_bytes, root.members as usize, root.complete),
@@ -360,7 +463,11 @@ mod tests {
                 }
                 None => {
                     assert!(cached.is_none(), "{}", step.name);
-                    assert!(reading.value().unwrap().iter().all(|r| r.run_id != "run-a"));
+                    assert!(reading
+                        .value()
+                        .unwrap()
+                        .iter()
+                        .all(|r| r.subject != ResidentSubject::RunId("run-a".into())));
                 }
             }
             if step.success {

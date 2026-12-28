@@ -576,8 +576,21 @@ fn a_release_whose_worker_is_gone_is_retried_on_a_new_one() {
         },
         Arc::new(Mutex::new(Vec::new())),
     ));
-    let server = PooledAppServer::for_test(client);
+    let changes = Arc::new(AtomicU64::new(0));
+    let pool = Arc::new(CodexAppServerPool::default().with_snapshot_changed({
+        let changes = changes.clone();
+        move || {
+            changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let server = PooledAppServer::for_test_in(
+        client,
+        Arc::new(TestPoolHost::default()),
+        "test-identity",
+        Arc::downgrade(&pool),
+    );
     let (session, _rx) = call(&server, "thread-orphan", "run-orphan");
+    let before_release = changes.load(Ordering::SeqCst);
     let (dead, jobs) = crossbeam_channel::unbounded();
     drop(jobs);
     *lock(&server.releaser) = Some(dead);
@@ -587,6 +600,7 @@ fn a_release_whose_worker_is_gone_is_retried_on_a_new_one() {
         lock(&server.threads).get("thread-orphan"),
         Some(ThreadSlot::Uncertain { .. })
     ));
+    assert_eq!(changes.load(Ordering::SeqCst) - before_release, 2);
     assert!(watch.confirmed_within(Duration::from_secs(5)));
 }
 
@@ -901,8 +915,13 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
         Some(AttachRefused::ReleasePending { .. })
     ));
 
+    assert!(server.snapshot(false).idle_since_unix_ms.is_some());
+    let idle_since = Some(server.started_at_unix_ms - 1);
+    lock(&server.stats).last_detach_unix_ms = idle_since;
     server.retry_uncertain_releases();
+    assert_eq!(server.snapshot(false).idle_since_unix_ms, idle_since);
     assert!(server.settle_releases(Duration::from_secs(5)));
+    assert_eq!(server.snapshot(false).idle_since_unix_ms, idle_since);
     let interrupted_turns: Vec<Option<String>> = sent_turns(&requests)
         .into_iter()
         .filter(|(method, _)| method == "turn/interrupt")

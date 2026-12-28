@@ -1069,6 +1069,15 @@ pub fn acquire_shard(
                 started_at: chrono::Utc::now().timestamp(),
                 exited_at: None,
             };
+            let anchor = record
+                .pid
+                .zip(record.start_token.clone())
+                .map(
+                    |(pid, start_token)| cairn_common::process_identity::ProcessAnchor {
+                        pid,
+                        start_token,
+                    },
+                );
             if let Err(error) = record_started_server(orch, record) {
                 revoke();
                 client.shutdown_and_reap(REAP_BOUND);
@@ -1076,7 +1085,12 @@ pub fn acquire_shard(
                     "not publishing a Codex app-server it could not record: {error}"
                 ));
             }
-            Ok((client, super::pool::pool_host(orch, oauth_state.clone())))
+            let memory_watch =
+                anchor.and_then(|anchor| orch.agent_memory.register_server(server_id, anchor));
+            Ok((
+                client,
+                super::pool::measured_pool_host(orch, oauth_state.clone(), memory_watch),
+            ))
         })
         .map_err(|error| {
             if error == super::pool::RESUME_OWNER_GONE {

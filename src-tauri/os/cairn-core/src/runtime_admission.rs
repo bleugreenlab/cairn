@@ -36,6 +36,36 @@ fn project_retained_warm_state(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CodexServerAdmission {
+    pub server_id: String,
+    pub started_at_unix_ms: i64,
+    pub idle_since_unix_ms: Option<i64>,
+    pub live_threads: usize,
+    pub sessions: usize,
+    pub consecutive_probe_failures: u32,
+    pub retiring: bool,
+    pub closed: bool,
+    pub release_uncertain_count: usize,
+}
+
+impl From<cairn_session::backends::codex::pool::PooledServerSnapshot> for CodexServerAdmission {
+    fn from(server: cairn_session::backends::codex::pool::PooledServerSnapshot) -> Self {
+        Self {
+            server_id: server.server_id,
+            started_at_unix_ms: server.started_at_unix_ms,
+            idle_since_unix_ms: server.idle_since_unix_ms,
+            live_threads: server.live_threads,
+            sessions: server.sessions,
+            consecutive_probe_failures: server.consecutive_probe_failures,
+            retiring: server.retiring,
+            closed: server.closed,
+            release_uncertain_count: server.release_uncertain.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderAdmissionSnapshot {
     pub captured_at_unix_ms: i64,
     pub revision: String,
@@ -43,6 +73,8 @@ pub struct ProviderAdmissionSnapshot {
     pub records: Vec<cairn_core_base::storage::ProviderAdmissionRecord>,
     #[serde(default)]
     pub local_runner_id: Option<String>,
+    #[serde(default)]
+    pub codex_servers: Vec<CodexServerAdmission>,
 }
 
 #[derive(Clone)]
@@ -152,6 +184,7 @@ fn compose_provider_admission_snapshot(
         authorities,
         records,
         local_runner_id: None,
+        codex_servers: Vec::new(),
     }
 }
 
@@ -271,6 +304,7 @@ pub(crate) fn provider_admission_cache(
     dbs: &Arc<cairn_core_base::db::DbState>,
     ledger: &Arc<crate::execution::jobs::PrivateLaneLedger>,
     process_state: &Arc<crate::agent_process::process::AgentProcessState>,
+    codex_pool: &Arc<crate::backends::codex::pool::CodexAppServerPool>,
     config_dir: std::path::PathBuf,
     boot_at: i64,
     emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
@@ -280,15 +314,17 @@ pub(crate) fn provider_admission_cache(
     let weak_dbs = Arc::downgrade(dbs);
     let weak_ledger = Arc::downgrade(ledger);
     let weak_process_state = Arc::downgrade(process_state);
+    let weak_codex_pool = Arc::downgrade(codex_pool);
     let refresh_slot = slot.clone();
     let cache = ProviderAdmissionCache::new(
         "provider admission",
         STATUS_ROLLUP_FLOOR,
         rebuild_with(move |_| {
-            let (dbs, ledger, process_state, config_dir, slot) = (
+            let (dbs, ledger, process_state, codex_pool, config_dir, slot) = (
                 weak_dbs.clone(),
                 weak_ledger.clone(),
                 weak_process_state.clone(),
+                weak_codex_pool.clone(),
                 config_dir.clone(),
                 refresh_slot.clone(),
             );
@@ -389,6 +425,14 @@ pub(crate) fn provider_admission_cache(
                             "provider-authority-refresh",
                         );
                     }
+                }
+                if let Some(pool) = codex_pool.upgrade() {
+                    snapshot.codex_servers = pool
+                        .snapshot()
+                        .servers
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
                 }
                 EncodedProviderAdmissionSnapshot::encode(snapshot)
             }

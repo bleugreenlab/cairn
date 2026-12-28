@@ -1,3 +1,4 @@
+use crate::agent_process::live_memory::ServerMemoryWatch;
 use crate::orchestrator::Orchestrator;
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::token_requests::{standing_refusal_notice, token_request_reply};
@@ -12,14 +13,24 @@ pub fn pool_host(
     orch: &Orchestrator,
     oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
 ) -> Arc<dyn PoolHost> {
+    measured_pool_host(orch, oauth_state, None)
+}
+
+pub(super) fn measured_pool_host(
+    orch: &Orchestrator,
+    oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
+    memory_watch: Option<ServerMemoryWatch>,
+) -> Arc<dyn PoolHost> {
     Arc::new(CorePoolHost {
         orch: orch.clone(),
         oauth_state,
+        memory_watch: Mutex::new(memory_watch),
     })
 }
 struct CorePoolHost {
     orch: Orchestrator,
     oauth_state: Option<Arc<Mutex<CodexAuthState>>>,
+    memory_watch: Mutex<Option<ServerMemoryWatch>>,
 }
 impl PoolHost for CorePoolHost {
     fn refresh_tokens(&self, client: &AppServerClient, id: &Value) {
@@ -64,6 +75,9 @@ impl PoolHost for CorePoolHost {
             Ok::<_, String>(gone)
         });
         let confirmed = reaped || matches!(&closed, Ok(true));
+        if confirmed {
+            self.memory_watch.lock().unwrap().take();
+        }
         match closed {
             Ok(true) => {}
             Ok(false) => log::warn!(

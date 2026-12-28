@@ -49,6 +49,7 @@ fn projection() -> cairn_core_base::storage::ProviderAdmissionRecord {
 fn provider_revision_and_encoding_ignore_observation_clock_only() {
     let snapshot = ProviderAdmissionSnapshot {
         local_runner_id: None,
+        codex_servers: Vec::new(),
         captured_at_unix_ms: 1,
         revision: String::new(),
         authorities: vec![ProviderAdmissionAuthority {
@@ -287,6 +288,7 @@ async fn provider_cache_serves_last_and_announces_only_changed_content() {
                         authorities: Vec::new(),
                         records: vec![projection()],
                         local_runner_id: None,
+                        codex_servers: Vec::new(),
                     })
                 }
             }

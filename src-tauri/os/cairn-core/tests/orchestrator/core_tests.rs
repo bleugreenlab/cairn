@@ -98,6 +98,245 @@ async fn an_admission_commit_signal_invalidates_the_orchestrator_cache() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn codex_pool_lifecycle_publishes_without_a_database_commit() {
+    use cairn_core::runtime_admission::PROVIDER_ADMISSION_KEY as KEY;
+    use cairn_models::codex::app_server::AppServerClient;
+    use cairn_session::backends::codex::pool::{AttachmentKind, Liveness, PoolHost, TestPoolHost};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let orch = OrchestratorBuilder::new(
+        test_db().await,
+        Arc::new(TestServicesBuilder::new().build()),
+        tempfile::tempdir().unwrap().keep(),
+        cairn_core::surface_testing::surface_ports(),
+    )
+    .build();
+    let cache = &orch.provider_admission_cache;
+    let pool = orch.codex_pool();
+    let refresh = |before| async move {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cache.generation(KEY) == before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a pool change must reach the cache listener");
+        cache.settle(KEY).await;
+        cache.get(KEY).await.unwrap()
+    };
+    assert!(cache
+        .get(KEY)
+        .await
+        .unwrap()
+        .snapshot
+        .codex_servers
+        .is_empty());
+
+    let reject_probe = Arc::new(AtomicBool::new(false));
+    let reject_release = Arc::new(AtomicBool::new(false));
+    let mut notification_senders = Vec::new();
+    let mut build = |_: &str| {
+        let reject_probe = reject_probe.clone();
+        let reject_release = reject_release.clone();
+        let (client, notifications) = AppServerClient::for_test_with_notifications(
+            move |request| {
+                let result = match request["method"].as_str() {
+                    Some("thread/goal/get") => json!({ "goal": null }),
+                    Some("thread/unsubscribe") if !reject_release.load(Ordering::SeqCst) => {
+                        json!({ "status": "notLoaded" })
+                    }
+                    Some("thread/loaded/list") if !reject_probe.load(Ordering::SeqCst) => {
+                        json!({ "data": [], "nextCursor": null })
+                    }
+                    other => return Err(format!("scripted rejection of {other:?}")),
+                };
+                Ok(json!({ "result": result }))
+            },
+            Arc::default(),
+        );
+        notification_senders.push(notifications);
+        Ok((
+            Arc::new(client),
+            Arc::new(TestPoolHost::default()) as Arc<dyn PoolHost>,
+        ))
+    };
+    let pool_key = "private-pool-key".to_string();
+    let before = cache.generation(KEY);
+    let mut ticket = pool.reserve_slot(&pool_key);
+    let first_server = pool.start_shard(&mut ticket, &mut build).unwrap();
+    drop(ticket);
+    let started = refresh(before).await;
+    let first = &started.snapshot.codex_servers[0];
+    let started_at = first.started_at_unix_ms;
+    assert_eq!(first.idle_since_unix_ms, Some(started_at));
+    let wire: serde_json::Value = serde_json::from_str(started.json().get()).unwrap();
+    assert_eq!(
+        wire["codexServers"],
+        json!([{
+            "serverId": first_server.id(),
+            "startedAtUnixMs": started_at,
+            "idleSinceUnixMs": started_at,
+            "liveThreads": 0,
+            "sessions": 0,
+            "consecutiveProbeFailures": 0,
+            "retiring": false,
+            "closed": false,
+            "releaseUncertainCount": 0
+        }])
+    );
+
+    let before = cache.generation(KEY);
+    let rebuilds = cache.rebuilds();
+    let mut attachments = Vec::new();
+    for i in 0..100 {
+        let mut ticket = pool.reserve_slot(&pool_key);
+        let server = pool.start_shard(&mut ticket, &mut build).unwrap();
+        let (attachment, _rx) = server
+            .attach(
+                &format!("private-thread-{i}"),
+                ticket,
+                AttachmentKind::Session,
+                None,
+                None,
+                Arc::default(),
+            )
+            .unwrap();
+        attachments.push(attachment);
+    }
+    let attached = refresh(before).await;
+    assert_eq!(
+        cache.rebuilds() - rebuilds,
+        1,
+        "one rebuild for 100 attaches"
+    );
+    assert_eq!(attached.snapshot.codex_servers.len(), 2);
+    assert_eq!(
+        attached
+            .snapshot
+            .codex_servers
+            .iter()
+            .map(|server| server.sessions)
+            .sum::<usize>(),
+        100
+    );
+    assert!(attached.snapshot.codex_servers.iter().all(|server| {
+        server.live_threads == server.sessions && server.idle_since_unix_ms.is_none()
+    }));
+    assert!(!attached.json().get().contains("private-thread"));
+    assert!(!attached.json().get().contains("private-pool-key"));
+
+    let before = cache.generation(KEY);
+    reject_probe.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        first_server.check_health(),
+        Liveness::Suspect { .. }
+    ));
+    let suspect = refresh(before).await;
+    assert!(suspect
+        .snapshot
+        .codex_servers
+        .iter()
+        .any(|server| server.server_id == first_server.id()
+            && server.consecutive_probe_failures == 1));
+    let before = cache.generation(KEY);
+    reject_probe.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        first_server.check_health(),
+        Liveness::Responsive { .. }
+    ));
+    let healthy = refresh(before).await;
+    assert!(healthy
+        .snapshot
+        .codex_servers
+        .iter()
+        .all(|server| server.consecutive_probe_failures == 0));
+
+    let before = cache.generation(KEY);
+    reject_release.store(true, Ordering::SeqCst);
+    let released = attachments.remove(0);
+    released.release();
+    assert!(first_server.settle_releases(Duration::from_secs(5)));
+    let uncertain = refresh(before).await;
+    assert!(
+        uncertain
+            .snapshot
+            .codex_servers
+            .iter()
+            .any(|server| server.server_id == first_server.id()
+                && server.release_uncertain_count == 1)
+    );
+    assert_eq!(
+        uncertain
+            .snapshot
+            .codex_servers
+            .iter()
+            .map(|server| server.sessions)
+            .sum::<usize>(),
+        99
+    );
+    let before = cache.generation(KEY);
+    reject_release.store(false, Ordering::SeqCst);
+    for attachment in &attachments {
+        attachment.release();
+    }
+    first_server.retry_uncertain_releases();
+    assert!(first_server.settle_releases(Duration::from_secs(5)));
+    assert!(attachments
+        .last()
+        .unwrap()
+        .server()
+        .settle_releases(Duration::from_secs(5)));
+    let idle = refresh(before).await;
+    assert!(idle.snapshot.codex_servers.iter().all(|server| {
+        server.sessions == 0
+            && server.idle_since_unix_ms.is_some()
+            && server.release_uncertain_count == 0
+    }));
+    assert!(idle
+        .snapshot
+        .codex_servers
+        .iter()
+        .any(|server| server.server_id == first_server.id()
+            && server.started_at_unix_ms == started_at));
+
+    cache.invalidate(KEY, "clock-only");
+    cache.settle(KEY).await;
+    assert_eq!(
+        cache.get(KEY).await.unwrap().snapshot.revision,
+        idle.snapshot.revision
+    );
+
+    let before = cache.generation(KEY);
+    let (_retained, _rx) = first_server
+        .attach_for_test(
+            "retained",
+            AttachmentKind::Session,
+            None,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+    refresh(before).await;
+    let before = cache.generation(KEY);
+    first_server.drain_for_test();
+    let retired = refresh(before).await;
+    assert!(retired.snapshot.codex_servers.iter().any(|server| {
+        server.server_id == first_server.id() && server.retiring && !server.closed
+    }));
+
+    let before = cache.generation(KEY);
+    first_server.lose_channel_for_test();
+    let remaining = refresh(before).await;
+    assert_eq!(remaining.snapshot.codex_servers.len(), 1);
+    assert_ne!(
+        remaining.snapshot.codex_servers[0].server_id,
+        first_server.id()
+    );
+}
+
 #[tokio::test]
 async fn a_process_sweep_tick_names_its_async_and_blocking_sub_sweeps() {
     let orch = OrchestratorBuilder::new(

@@ -1764,6 +1764,192 @@ async fn a_shard_it_cannot_record_is_never_published() {
     );
 }
 
+async fn enqueue_numbered_pooled_launch(orch: &Orchestrator, key: &str, n: u32) {
+    orch.db.local.execute_script(format!("\
+            INSERT INTO jobs(id, project_id, issue_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)\
+                VALUES('job-{n}', 'project-pool', 'issue-pool', 'builder{n}', 'builder{n}', 'running', 'session-{n}', 1, 1);\
+            INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)\
+                VALUES('session-{n}', 'job-{n}', 'codex', 'open', 1, 1, 1);\
+            INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)\
+                VALUES('run-{n}', 'project-pool', 'job-{n}', 'starting', 'session-{n}', 1, 1);\
+            INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)\
+                VALUES('turn-{n}', 'session-{n}', 'run-{n}', 'job-{n}', 1, 'pending', 'resume', 1, 1);\
+            INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)\
+                VALUES('event-{n}', 'run-{n}', 'turn-{n}', 1, 'user', '{{\"eventType\":\"user\",\"content\":\"go {n}\",\"isError\":false}}', 1, 1);\
+            INSERT INTO runtime_admission_requests(request_id, workspace_key, resource_lane, launch_key, claim_json, priority, enqueue_seq, state, lease_owner, lease_generation, lease_expires_at, created_at, updated_at)\
+                VALUES('req-{n}', 'private-runtime', 'codex-session-process', 'ordinary:run-{n}', '{{\"residentProcessUnits\":1,\"serverInstanceKey\":\"{key}\",\"logicalStreamUnits\":1}}', 0, {n}, 'queued', NULL, 0, NULL, 1, 1);"
+        )).await.unwrap();
+    cairn_core_base::storage::persist_prepared_ordinary_launch(
+        &orch.db.local,
+        cairn_core_base::storage::PreparedOrdinaryLaunch {
+            launch_branch: None,
+            resume_json: None,
+            initial_input_is_operator: false,
+            request_id: format!("req-{n}"),
+            job_id: format!("job-{n}"),
+            run_id: format!("run-{n}"),
+            session_id: format!("session-{n}"),
+            turn_id: format!("turn-{n}"),
+            execution_id: String::new(),
+            prompt: format!("go {n}"),
+            reason: cairn_core::models::TurnStartReason::FollowUp,
+            session_start: cairn_core_base::storage::PreparedSessionStart::New {
+                session_id: format!("session-{n}"),
+            },
+            model: "gpt-5.4".into(),
+            agent_config: serde_json::Value::Null,
+            output_schema: None,
+            runtime_capability: serde_json::from_value(serde_json::json!({
+                "class": "multiplexed_server",
+                "lane": "codex-session-process",
+                "host_requirement": {"requirement": "resident_on", "host_kind": "runner"},
+                "claim": {
+                    "resident_process_units": 1,
+                    "server_instance_key": key,
+                    "logical_stream_units": 1,
+                    "estimated_memory_bytes": null
+                },
+                "supports_warm_reuse": true,
+                "provider": "codex"
+            }))
+            .unwrap(),
+            provider_account_id: None,
+            identity_override: None,
+            origin: cairn_core_base::storage::LaunchOrigin::Background,
+            created_at: 1,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_ordinary_codex_sessions_publish_one_server_then_release_one() {
+    use cairn_core::internal::backends::codex::pool::concrete_key;
+    use cairn_core::runtime_admission::{published_provider_admission, PROVIDER_ADMISSION_KEY};
+    use cairn_core_base::storage::RuntimeAdmissionState::Active;
+    use std::time::Duration;
+
+    let (orch, requests, scripted) = pooled_fixture().await;
+    scripted
+        .unique_threads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    orch.run_bearers.mark_callback_socket_live();
+    let key = CodexBackend
+        .ordinary_placement(&orch, None)
+        .and_then(|placement| placement.server_instance_key)
+        .expect("the fixture's identity pools");
+    published_provider_admission(&orch).await.unwrap();
+    for n in 1..=2 {
+        enqueue_numbered_pooled_launch(&orch, &key, n).await;
+    }
+    orch.mark_startup_recovery_ready();
+    cairn_core::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+
+    let both = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let published = published_provider_admission(&orch).await.unwrap();
+            if ["req-1", "req-2"].into_iter().all(|id| {
+                published
+                    .snapshot
+                    .records
+                    .iter()
+                    .any(|record| record.request_id == id && record.state == Some(Active))
+            }) {
+                break published;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both ordinary launches must reach the published cache as active");
+
+    assert_eq!(scripted.servers_started(), 1);
+    let first = orch.process_state.pooled_attachment("run-1").unwrap();
+    let second = orch.process_state.pooled_attachment("run-2").unwrap();
+    assert!(first.is_current() && second.is_current());
+    assert_ne!(first.identity().thread_id, second.identity().thread_id);
+    let server = first.server();
+    assert_eq!(second.identity().server_id, server.id());
+    let concrete = concrete_key(&key, server.id());
+    let claims = orch
+        .db
+        .local
+        .query_all(
+            "SELECT json_extract(claim_json, '$.serverInstanceKey')
+               FROM runtime_admission_requests
+              WHERE request_id IN ('req-1', 'req-2') AND state = 'active'",
+            (),
+            |row| cairn_db::storage::RowExt::text(row, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claims, [concrete.as_str(), concrete.as_str()]);
+
+    let [shared] = both.snapshot.codex_servers.as_slice() else {
+        panic!("two ordinary sessions must publish exactly one server");
+    };
+    assert_eq!(shared.server_id, server.id());
+    assert_eq!((shared.sessions, shared.live_threads), (2, 2));
+    for (request_id, session_id) in [("req-1", "session-1"), ("req-2", "session-2")] {
+        let record = both
+            .snapshot
+            .records
+            .iter()
+            .find(|record| record.request_id == request_id)
+            .unwrap();
+        assert_eq!(record.session_id.as_deref(), Some(session_id));
+        assert_eq!(
+            record
+                .effective_claim
+                .as_ref()
+                .unwrap()
+                .server_instance_key
+                .as_deref(),
+            Some(concrete.as_str())
+        );
+    }
+
+    orch.provider_admission_cache
+        .settle(PROVIDER_ADMISSION_KEY)
+        .await;
+    let db_changes = orch.db.local.subscribe_provider_admission_changes();
+    first.release();
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    assert!(!first.is_current());
+    assert!(second.is_current());
+    assert!(requests.lock().unwrap().iter().any(|request| {
+        request["method"] == "thread/unsubscribe"
+            && request["params"]["threadId"] == first.identity().thread_id
+    }));
+
+    let remaining = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let published = published_provider_admission(&orch).await.unwrap();
+            if published.snapshot.codex_servers.iter().any(|row| {
+                row.sessions == 1 && row.live_threads == 1 && row.release_uncertain_count == 0
+            }) {
+                break published;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("release must refresh the published cache without waiting for the authority poll");
+    assert!(
+        !db_changes.has_changed().unwrap(),
+        "release did not depend on a database admission signal"
+    );
+    assert_ne!(remaining.snapshot.revision, both.snapshot.revision);
+    let [remaining] = remaining.snapshot.codex_servers.as_slice() else {
+        panic!("releasing one thread must leave exactly one server");
+    };
+    assert_eq!(remaining.server_id, shared.server_id);
+    assert_eq!(remaining.started_at_unix_ms, shared.started_at_unix_ms);
+    assert_eq!(remaining.idle_since_unix_ms, None);
+    assert!(!remaining.closed && !remaining.retiring);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hundred_admitted_launches_fill_two_shards_charged_two_units() {
     let (orch, _requests, scripted) = pooled_fixture().await;
@@ -1782,62 +1968,7 @@ async fn a_hundred_admitted_launches_fill_two_shards_charged_two_units() {
         .expect("the fixture's identity pools");
     const LAUNCHES: u32 = 100;
     for n in 1..=LAUNCHES {
-        orch.db.local.execute_script(format!("\
-                INSERT INTO jobs(id, project_id, issue_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)\
-                    VALUES('job-{n}', 'project-pool', 'issue-pool', 'builder{n}', 'builder{n}', 'running', 'session-{n}', 1, 1);\
-                INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)\
-                    VALUES('session-{n}', 'job-{n}', 'codex', 'open', 1, 1, 1);\
-                INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)\
-                    VALUES('run-{n}', 'project-pool', 'job-{n}', 'starting', 'session-{n}', 1, 1);\
-                INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)\
-                    VALUES('turn-{n}', 'session-{n}', 'run-{n}', 'job-{n}', 1, 'pending', 'resume', 1, 1);\
-                INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)\
-                    VALUES('event-{n}', 'run-{n}', 'turn-{n}', 1, 'user', '{{\"eventType\":\"user\",\"content\":\"go {n}\",\"isError\":false}}', 1, 1);\
-                INSERT INTO runtime_admission_requests(request_id, workspace_key, resource_lane, launch_key, claim_json, priority, enqueue_seq, state, lease_owner, lease_generation, lease_expires_at, created_at, updated_at)\
-                    VALUES('req-{n}', 'private-runtime', 'codex-session-process', 'ordinary:run-{n}', '{{\"residentProcessUnits\":1,\"serverInstanceKey\":\"{key}\",\"logicalStreamUnits\":1}}', 0, {n}, 'queued', NULL, 0, NULL, 1, 1);"
-            )).await.unwrap();
-        cairn_core_base::storage::persist_prepared_ordinary_launch(
-            &orch.db.local,
-            cairn_core_base::storage::PreparedOrdinaryLaunch {
-                launch_branch: None,
-                resume_json: None,
-                initial_input_is_operator: false,
-                request_id: format!("req-{n}"),
-                job_id: format!("job-{n}"),
-                run_id: format!("run-{n}"),
-                session_id: format!("session-{n}"),
-                turn_id: format!("turn-{n}"),
-                execution_id: String::new(),
-                prompt: format!("go {n}"),
-                reason: cairn_core::models::TurnStartReason::FollowUp,
-                session_start: cairn_core_base::storage::PreparedSessionStart::New {
-                    session_id: format!("session-{n}"),
-                },
-                model: "gpt-5.4".into(),
-                agent_config: serde_json::Value::Null,
-                output_schema: None,
-                runtime_capability: serde_json::from_value(serde_json::json!({
-                    "class": "multiplexed_server",
-                    "lane": "codex-session-process",
-                    "host_requirement": {"requirement": "resident_on", "host_kind": "runner"},
-                    "claim": {
-                        "resident_process_units": 1,
-                        "server_instance_key": key,
-                        "logical_stream_units": 1,
-                        "estimated_memory_bytes": null
-                    },
-                    "supports_warm_reuse": true,
-                    "provider": "codex"
-                }))
-                .unwrap(),
-                provider_account_id: None,
-                identity_override: None,
-                origin: cairn_core_base::storage::LaunchOrigin::Background,
-                created_at: 1,
-            },
-        )
-        .await
-        .unwrap();
+        enqueue_numbered_pooled_launch(&orch, &key, n).await;
     }
     orch.mark_startup_recovery_ready();
     let began = std::time::Instant::now();
