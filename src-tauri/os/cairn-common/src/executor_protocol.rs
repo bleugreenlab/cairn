@@ -12219,6 +12219,10 @@ pub struct LearnedResourceEstimate {
 /// not receive pinned scratch grants.
 /// Older executors: gated by [`PeerFeature::AcceptedScratchSnapshots`].
 ///
+/// Ordinary node scratch preparation reports refusals with the existing
+/// held-scratch reason. Older executors return the existing generic preparation
+/// reason, which also reports a refusal before the batch's commands start.
+///
 /// The executor dependency closure also includes durable accepted scratch
 /// reference custody, pre-start recovery bookkeeping, and conditional withdrawal
 /// acknowledged by the executor before command startup.
@@ -18555,6 +18559,7 @@ pub enum CellUnavailableReason {
     Checkout,
     Spawn,
     RunnerContext,
+    // WHY: Run settlement uses preparation reasons as proof that no batch item started.
     Preparation,
     HeldScratchInput {
         failure: HeldScratchFailure,

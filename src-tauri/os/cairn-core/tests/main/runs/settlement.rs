@@ -640,17 +640,106 @@ mod failure_contract_tests {
     }
 
     #[test]
-    fn every_outcome_without_a_result_keeps_the_grant_account() {
+    fn confirmed_refusals_after_grant_are_not_run() {
+        use cairn_common::executor_protocol::{CellUnavailableReason, HeldScratchFailure};
+
+        let blocker = "read cairn://requests/630 to check when the approved command finishes";
+        let scratch_diagnostic = format!("could not prepare the node scratch: {blocker}");
+        for (reason, diagnostic, retry) in [
+            (
+                CellUnavailableReason::HeldScratchInput {
+                    failure: HeldScratchFailure::InUse,
+                    blockers: vec![blocker.into()],
+                },
+                scratch_diagnostic.as_str(),
+                "It is safe to run it again.",
+            ),
+            (
+                CellUnavailableReason::Preparation,
+                "project setup exited with code 1",
+                "It is safe to run it again once the preparation problem is resolved.",
+            ),
+            (
+                CellUnavailableReason::PreparationCommandNotFound {
+                    command: "setup-project".into(),
+                    program: "setup-project".into(),
+                    exit_code: 127,
+                },
+                "project setup program setup-project was not found",
+                "It is safe to run it again once the preparation problem is resolved.",
+            ),
+        ] {
+            let outcome = CellOutcome::Unavailable {
+                reason,
+                diagnostic: diagnostic.into(),
+            };
+            assert_confirmed_not_run(outcome, diagnostic, retry);
+        }
+    }
+
+    fn assert_confirmed_not_run(outcome: CellOutcome, diagnostic: &str, retry: &str) {
+        use cairn_common::read::{RunBatchEnvelope, RunItemEnd};
+
+        for commits in [false, true] {
+            let failure =
+                failure_without_result("r", &outcome, Some(specimen_grant(None)), commits, None)
+                    .unwrap();
+            let settled = SettledRunBatch::failure(failure.text(), failure.status());
+            assert_eq!(settled.verdict, "it could not execute");
+            let envelope: RunBatchEnvelope =
+                serde_json::from_str(&settled_envelope(settled)).unwrap();
+            assert!(envelope.is_error());
+            assert_eq!(envelope.batch.unwrap().ended, RunItemEnd::NotRun);
+            assert!(envelope.text.starts_with(RUN_NOT_EXECUTED));
+            assert!(envelope.text.contains("No commands ran"));
+            assert!(envelope.text.contains(diagnostic));
+            assert!(envelope.text.contains(retry));
+            assert_eq!(envelope.text.contains("Nothing was committed"), commits);
+        }
+    }
+
+    #[test]
+    fn legacy_preparation_wire_report_still_proves_no_batch_item_started() {
+        let diagnostic = "could not prepare the node scratch: node scratch is in use";
+        let legacy: CellOutcome = serde_json::from_value(serde_json::json!({
+            "status": "unavailable",
+            "reason": "preparation",
+            "diagnostic": diagnostic
+        }))
+        .unwrap();
+        assert_confirmed_not_run(
+            legacy,
+            diagnostic,
+            "It is safe to run it again once the preparation problem is resolved.",
+        );
+    }
+
+    #[test]
+    fn ambiguous_outcomes_without_a_result_keep_the_grant_account() {
+        use cairn_common::executor_protocol::{CellUnavailableReason, ClaimedAttemptAccount};
+        use cairn_common::read::RunItemEnd;
+
+        let lost = CellOutcome::Unavailable {
+            reason: CellUnavailableReason::ClaimedAttemptSilent {
+                executor_name: "bgsrv-ub".into(),
+                quiet_ms: 600_000,
+                last_progress: Some(ClaimedAttemptAccount::Executing),
+                final_account: ClaimedAttemptAccount::LinkDown,
+            },
+            diagnostic: SPECIMEN_SILENCE.into(),
+        };
         let spawn = CellOutcome::Unavailable {
             reason: cairn_common::executor_protocol::CellUnavailableReason::Spawn,
             diagnostic: "cache checkpoint callback: runner refused".into(),
         };
-        for outcome in [storage_failure(), spawn] {
-            let text =
+        for outcome in [storage_failure(), spawn, lost] {
+            let failure =
                 failure_without_result("r", &outcome, Some(specimen_grant(None)), false, None)
-                    .expect("an outcome without a result is a failure")
-                    .text();
+                    .expect("an outcome without a result is a failure");
+            let text = failure.text();
             assert!(text.starts_with(RUN_OUTCOME_UNKNOWN), "{outcome:?}: {text}");
+            assert!(!text.contains("It is safe to run it again"), "{text}");
+            assert_eq!(failure.status().ended, RunItemEnd::Lost);
         }
     }
 

@@ -165,6 +165,27 @@ pub fn failure_without_result(
         CellOutcome::Completed { .. } => None,
         CellOutcome::Unavailable { reason, diagnostic } => {
             log::warn!("run batch ended without a result ({reason:?}): {diagnostic}");
+            use cairn_common::executor_protocol::CellUnavailableReason as Reason;
+            let retry = match reason {
+                Reason::HeldScratchInput { .. } => Some("It is safe to run it again."),
+                Reason::Preparation | Reason::PreparationCommandNotFound { .. } => {
+                    Some("It is safe to run it again once the preparation problem is resolved.")
+                }
+                _ => None,
+            };
+            if let Some(retry) = retry {
+                let committed = if commits {
+                    " Nothing was committed."
+                } else {
+                    ""
+                };
+                return Some(unexecuted_failure(
+                    handle,
+                    format!("{diagnostic}.{committed} {retry}"),
+                    None,
+                    commits,
+                ));
+            }
             let detail = match reason {
                 cairn_common::executor_protocol::CellUnavailableReason::ResidencySuperseded => {
                     format!("{diagnostic}. It is safe to run it again.")
