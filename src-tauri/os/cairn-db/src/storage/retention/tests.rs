@@ -3286,12 +3286,6 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
     .await
     .unwrap();
     let tests_before = where_tests_are(&db, "obs-a").await;
-    db.execute(
-        "UPDATE check_pass_backlog_state SET page_rows = ?1",
-        (PAGE_ROWS as i64,),
-    )
-    .await
-    .unwrap();
     assert_eq!(tests_before.len(), plain_a + 4);
 
     let budget = EvictorBudget {
@@ -3309,6 +3303,13 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
     };
     let mut folded = Vec::new();
     for pass in 0..3 {
+        // WHY: a page whose write runs slow shrinks the next one, so an unpinned size makes the pass count depend on host load.
+        db.execute(
+            "UPDATE check_pass_backlog_state SET page_rows = ?1",
+            (PAGE_ROWS as i64,),
+        )
+        .await
+        .unwrap();
         let report = run_rules(&db, NOW, budget, &mut state, &rule).await;
         assert!(report.rules[0].error.is_none(), "{report}");
         assert!(report.rules[0].max_page_rows <= PAGE_ROWS, "{report}");
