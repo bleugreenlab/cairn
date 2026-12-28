@@ -19,7 +19,7 @@ The only workspace dependency is [`cairn-common`](../cairn-common/Cargo.toml).
 build identities in host binaries.
 [`cairn-checks`](../cairn-checks/Cargo.toml) consumes these identities when
 deciding how to key and reuse verdicts; it owns verdict storage and reuse
-policy. See `docs/checks.md` in the private repository for those keys and
+policy. See `docs/checks-requests.md` in the private repository for those keys and
 how they affect reuse.
 
 ## Testing

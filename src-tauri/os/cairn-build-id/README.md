@@ -8,7 +8,7 @@ Computes two build-time identities for check-producing binaries: a workspace sou
 
 `cairn-checkenv` is the only direct workspace dependency. Binary-only packages such as `cairn-orch`, `cairn-server`, and `cairn-exec-bin` link the installer; reusable libraries read the installed values through `cairn-checkenv`. [`tests/installers.rs`](tests/installers.rs) enforces the binary-only dependency and checks installation at entry points. [`tests/check_semantics_scope.rs`](tests/check_semantics_scope.rs) checks that the narrower source set covers the runtime modules that determine check verdicts.
 
-The design is in `docs/checks.md` in the private repository.
+The design is in `docs/checks-requests.md` in the private repository.
 
 ## Testing
 

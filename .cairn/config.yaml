@@ -50,7 +50,7 @@ mcpServers:
 checks:
   # Write avoids workspace builds. Review covers feedback checks; main carries
   # the full Rust runs.
-  # docs/checks.md ("This repository's checks") describes the cadence budgets.
+  # docs/checks-results.md ("This repository's checks") describes the cadence budgets.
   #
   # At review because `npm ci` is a dependency install. `synth:check` runs the
   # pinned CDK CLI over the app (offline, placeholder ARNs, no credentials) so a
@@ -1694,7 +1694,7 @@ checks:
       notify: testing
     # A related run whose test build reaches neither cairn-core nor the app
     # crate peaks near 5 GiB against ~27 GiB, so it is placed and learned as
-    # rust-tests:narrow (docs/checks.md, "A learned resource profile").
+    # rust-tests:narrow (docs/executor-admission.md, "A learned resource profile").
     # cairn-sandbox and cairn-vcs are light, but their own tests read the jj
     # and bun that ensure-sidecar.ts stages, so selecting one is heavy.
     # cairn-exec is also excluded as selected until its tests are audited for
@@ -1800,7 +1800,7 @@ checks:
       platforms:
       - linux
       notify: testing
-  # The std-only source audits (src-tauri/source-audits, docs/checks.md
+  # The std-only source audits (src-tauri/source-audits, docs/checks-requests.md
   # "Source audits"): text scans that hold a boundary across or within crates
   # and need nothing but std. The crate has no dependencies and its own
   # workspace, so the whole run is about 10 s even from cold: measured 12-15
