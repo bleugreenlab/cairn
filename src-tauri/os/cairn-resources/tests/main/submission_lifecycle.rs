@@ -394,33 +394,33 @@ async fn open_turn(orch: &Orchestrator, turn: &str) {
 async fn resumed_turn(orch: &Orchestrator, after: &str) -> String {
     let started = std::time::Instant::now();
     let turn = loop {
-        if let Some(turn) = text(
+        let running = text(
             &orch.db.local,
             &format!(
                 "SELECT t.id FROM jobs j JOIN turns t ON t.id = j.current_turn_id
-                  WHERE j.id = '{BUILDER}' AND t.id != '{after}'"
+                  WHERE j.id = '{BUILDER}' AND t.id != '{after}' AND t.state = 'running'
+                    AND NOT EXISTS (SELECT 1 FROM agent_waits w
+                                     WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))"
             ),
         )
-        .await
-        {
-            break turn;
+        .await;
+        if let Some(turn) = running {
+            if orch.process_state.get_current_turn_id(RUN).as_deref() == Some(turn.as_str()) {
+                break turn;
+            }
         }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < DEADLINE,
             "the builder was never resumed past {after}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    orch.db
-        .local
-        .execute(
-            "UPDATE turns SET state = 'running', started_at = 900 WHERE id = ?1 AND state = 'pending'",
-            params![turn.as_str()],
-        )
+    // WHY: the resume holds the launch lock until its prompt is delivered, after the turn is
+    // already visible as running.
+    let launch_lock = orch.job_launch_lock(BUILDER);
+    tokio::task::spawn_blocking(move || drop(launch_lock.lock().unwrap()))
         .await
         .unwrap();
-    orch.process_state.begin_turn(RUN, &turn);
-    orch.process_state.set_current_turn_id(RUN, Some(&turn));
     turn
 }
 
