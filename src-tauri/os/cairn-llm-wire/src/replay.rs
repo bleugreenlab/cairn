@@ -34,6 +34,48 @@ impl MessageContent {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputError {
+    NotAccepted(String),
+    Unconfirmed(String),
+}
+
+impl InputError {
+    pub fn not_accepted(reason: impl Into<String>) -> Self {
+        Self::NotAccepted(reason.into())
+    }
+
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NotAccepted(reason) | Self::Unconfirmed(reason) => reason,
+        }
+    }
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for InputError {}
+
+// WHY: an error nobody classified may follow a write the provider read, and re-sending that input
+// could deliver it twice.
+impl From<String> for InputError {
+    fn from(reason: String) -> Self {
+        Self::Unconfirmed(reason)
+    }
+}
+
+impl From<InputError> for String {
+    fn from(error: InputError) -> Self {
+        match error {
+            InputError::NotAccepted(reason) | InputError::Unconfirmed(reason) => reason,
+        }
+    }
+}
+
 pub(crate) const EMPTY_MESSAGE_REFUSAL: &str = "Refusing to send a user message with no text and no images: an empty text block is rejected by the provider, and a harness that persists one makes every later resume of the conversation fail the same way.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

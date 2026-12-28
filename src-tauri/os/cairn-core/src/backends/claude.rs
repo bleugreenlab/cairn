@@ -1026,7 +1026,8 @@ fn attach_claude(
         let mut guard = control.lock().map_err(|e| e.to_string())?;
         if let Some(control) = guard.as_mut() {
             orch.start_attempts.delivering_input(&config.run_id);
-            control.open_turn(first_input, config.opening_author)?;
+            let opened = control.open_turn(first_input, config.opening_author);
+            orch.start_attempts.input_answered(&config.run_id, opened)?;
             super::rewind_checkpoint::bind_delivered_turn(
                 &run_db,
                 &config.run_id,

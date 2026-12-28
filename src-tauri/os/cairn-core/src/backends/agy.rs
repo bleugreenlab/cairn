@@ -335,7 +335,8 @@ impl AgentBackend for AgyBackend {
                     agy.warm_up(&config.message_content, config.opening_author)?;
                 }
                 orch.start_attempts.delivering_input(&run_id);
-                control.open_turn(&config.message_content, config.opening_author)?;
+                let opened = control.open_turn(&config.message_content, config.opening_author);
+                orch.start_attempts.input_answered(&run_id, opened)?;
             }
         }
 

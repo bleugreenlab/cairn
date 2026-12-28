@@ -726,8 +726,7 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
     assert_eq!(deliveries, [("user".to_string(), "running".to_string())]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
+async fn lose_cold_opening_with(recordable: bool) -> (Orchestrator, Arc<ScriptedAppServer>) {
     let (orch, _, scripted) = pooled_fixture().await;
     let db = &orch.db.local;
     orch.run_bearers.mark_callback_socket_live();
@@ -752,6 +751,14 @@ async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
     )
     .await
     .unwrap();
+    if !recordable {
+        turn_writes(
+            &orch,
+            "CREATE TRIGGER unrecordable_failure BEFORE UPDATE ON turns
+             WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT, 'unrecordable'); END;",
+        )
+        .await;
+    }
     scripted
         .lose_turn_reply
         .store(true, std::sync::atomic::Ordering::Release);
@@ -759,12 +766,89 @@ async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
     cairn_core::execution::jobs::promote_private_lane(&orch, "codex-session-process");
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while admission_row(&orch).await.0 != "failed" {
+        while admission_row(&orch).await.0 != "active" {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the launch fails after writing turn/start");
+    .expect("the session outlives its lost reply");
+    (orch, scripted)
+}
+
+async fn turn_state(orch: &Orchestrator, turn: &str) -> String {
+    orch.db
+        .local
+        .query_text("SELECT state FROM turns WHERE id=?1", (turn.to_string(),))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn turn_writes(orch: &Orchestrator, sql: &'static str) {
+    orch.db
+        .local
+        .exclusive(move |conn| {
+            Box::pin(async move {
+                conn.execute(sql, ()).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_codex_accepted_keeps_its_turn_when_the_reply_is_lost() {
+    for recordable in [true, false] {
+        let (orch, scripted) = lose_cold_opening_with(recordable).await;
+        assert_eq!(
+            turn_state(&orch, "turn-pool").await,
+            if recordable { "failed" } else { "running" }
+        );
+        let server = orch
+            .process_state
+            .pooled_attachment("run-pool")
+            .unwrap()
+            .server()
+            .clone();
+        let notify = |method: &str, status: &str| {
+            server.router().deliver(serde_json::json!({
+                "method": method,
+                "params": {"threadId": "thread-s", "turn": {"id": "turn-late", "status": status}}
+            }));
+        };
+        notify("turn/started", "inProgress");
+        assert!(
+            eventually(|| orch.process_state.get_current_turn_id("run-pool").is_some()),
+            "recordable={recordable}"
+        );
+        let current = orch.process_state.get_current_turn_id("run-pool").unwrap();
+        assert_eq!(current == "turn-pool", !recordable);
+        assert_eq!(turn_state(&orch, &current).await, "running");
+
+        notify("turn/completed", "completed");
+        assert!(
+            eventually(|| orch.process_state.get_current_turn_id("run-pool").is_none()),
+            "the reader still hears the turn end (recordable={recordable})"
+        );
+        assert_eq!(turn_state(&orch, &current).await, "complete");
+        let sent = scripted.sent_to(0);
+        let count = |method: &str| sent.iter().filter(|sent| sent["method"] == method).count();
+        assert_eq!(count("turn/start"), 1);
+        assert_eq!(count("turn/interrupt"), 0);
+        if !recordable {
+            turn_writes(&orch, "DROP TRIGGER unrecordable_failure").await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(turn_state(&orch, &current).await, "complete");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
+    let (orch, scripted) = lose_cold_opening_with(true).await;
+    let db = &orch.db.local;
+    assert_eq!(turn_state(&orch, "turn-pool").await, "failed");
     assert!(db
         .query_opt_text(
             "SELECT q.id FROM queued_messages q JOIN runs r ON r.job_id=q.job_id

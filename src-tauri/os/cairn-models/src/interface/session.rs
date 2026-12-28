@@ -12,6 +12,7 @@ pub use super::rewind::{DeliveryReceipt, NativeRewind};
 use crate::codex::app_server::AppServerClient;
 use crate::codex::thread_router::ThreadRouter;
 use crate::session::mcp::McpServers;
+pub use crate::wire::replay::InputError;
 use crate::wire::MessageContent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -634,8 +635,12 @@ pub trait SessionControl: Send + Any {
         false
     }
 
-    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String>;
-    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String>;
+    fn open_turn(
+        &mut self,
+        content: &MessageContent,
+        author: InputAuthor,
+    ) -> Result<(), InputError>;
+    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), InputError>;
     fn interrupt(&mut self, cause: InterruptCause) -> Result<InterruptDisposition, String>;
     fn interrupt_exact_turn(
         &mut self,

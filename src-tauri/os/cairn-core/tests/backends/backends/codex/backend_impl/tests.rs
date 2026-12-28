@@ -179,6 +179,7 @@ struct ScriptedAppServer {
     writer_refused: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     first_client: Mutex<Option<Arc<AppServerClient>>>,
     lose_turn_reply: Arc<std::sync::atomic::AtomicBool>,
+    unreported_turn: Arc<Mutex<Option<&'static str>>>,
     first_client_has_child: std::sync::atomic::AtomicBool,
 }
 
@@ -197,6 +198,7 @@ impl ScriptedAppServer {
             writer_refused: Arc::default(),
             first_client: Mutex::default(),
             lose_turn_reply: Arc::default(),
+            unreported_turn: Arc::default(),
             first_client_has_child: Default::default(),
         }
     }
@@ -270,6 +272,9 @@ fn app_server_reply(
             json!({"error": {"code": -32600, "message": "no active turn to interrupt"}})
         }
         "thread/unsubscribe" => json!({"result": {"status": "unsubscribed"}}),
+        "thread/read" => json!({"result": {"thread": {
+            "id": request["params"]["threadId"], "turns": []
+        }}}),
         "thread/goal/set" => json!({"result": {"goal": {
             "threadId": request["params"]["threadId"],
             "objective": request["params"]["objective"],
@@ -314,6 +319,7 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
         let writer_held = self.writer_held.clone();
         let writer_refused = self.writer_refused.clone();
         let lose_turn_reply = self.lose_turn_reply.clone();
+        let unreported_turn = self.unreported_turn.clone();
         let (client, stream) = AppServerClient::for_test_with_notifications(
             move |request| {
                 sent.lock().unwrap().push((ordinal, request.clone()));
@@ -321,6 +327,23 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
                     && lose_turn_reply.swap(false, std::sync::atomic::Ordering::AcqRel)
                 {
                     return Err("the transport closed after turn/start was written".into());
+                }
+                if let Some(turn) = *unreported_turn.lock().unwrap() {
+                    match request["method"].as_str() {
+                        Some("thread/goal/get") => {
+                            return Ok(serde_json::json!({"result": {"goal": null}}));
+                        }
+                        Some("thread/read") => {
+                            return Ok(serde_json::json!({"result": {"thread": {
+                                "id": request["params"]["threadId"],
+                                "turns": [{"id": turn, "status": "inProgress"}],
+                            }}}));
+                        }
+                        Some("turn/interrupt") if request["params"]["turnId"] == turn => {
+                            return Ok(serde_json::json!({"result": {}}));
+                        }
+                        _ => {}
+                    }
                 }
                 if request["method"] == "thread/resume" {
                     if let Some(id) = request["params"]["threadId"].as_str() {
@@ -591,6 +614,47 @@ async fn a_pooled_session_starts_on_the_shared_server_and_stop_releases_its_thre
     assert_eq!(unsubscribes, 1, "released once");
     assert!(orch.codex_pool.binding_for_thread("thread-fresh").is_none());
     assert!(!server.is_closed(), "the shared server is never stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_opening_whose_reply_is_lost_has_its_unreported_turn_stopped() {
+    let (orch, requests, scripted) = pooled_fixture().await;
+    scripted
+        .lose_turn_reply
+        .store(true, std::sync::atomic::Ordering::Release);
+    *scripted.unreported_turn.lock().unwrap() = Some("turn-unreported");
+    let mut config = cairn_core::internal::orchestrator::models::testing::config(
+        "run-pool",
+        "session-pool",
+        "gpt-coverage",
+        false,
+    );
+    config.account_id = pinned_account(&orch).await;
+    let starter = orch.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        start_pooled_thread(
+            config,
+            &starter,
+            cairn_core::internal::backends::codex::pool::AttachmentKind::Session,
+            None,
+        )
+        .map(|_| ())
+    })
+    .await
+    .unwrap();
+    assert!(started.is_err(), "the start is reported failed");
+    assert!(eventually(
+        || sent_methods(&requests, 0).contains(&"thread/unsubscribe".to_string())
+    ));
+    let sent = requests.lock().unwrap();
+    let position = |method: &str| sent.iter().position(|request| request["method"] == method);
+    let interrupted = position("turn/interrupt").expect("the opening's turn is interrupted");
+    assert_eq!(
+        sent[interrupted]["params"]["turnId"], "turn-unreported",
+        "nothing but the thread itself names the turn"
+    );
+    assert!(position("turn/start").unwrap() < interrupted);
+    assert!(interrupted < position("thread/unsubscribe").unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

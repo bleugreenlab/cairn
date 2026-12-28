@@ -8,7 +8,7 @@ use std::time::Duration;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use serde_json::{json, Value};
 
-use crate::interface::session::InterruptCause;
+use crate::interface::session::{InputError, InterruptCause};
 use crate::session::agy::events::AgyEventMapper;
 use crate::session::events::SessionEvent;
 use crate::wire::agy_acp::{
@@ -171,23 +171,26 @@ impl AcpClient {
             .clone()
     }
 
-    fn write_frame(&self, frame: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(frame)
-            .map_err(|error| format!("Failed to serialize ACP frame: {error}"))?;
+    fn write_frame(&self, frame: &Value) -> Result<(), InputError> {
+        let mut line = serde_json::to_string(frame).map_err(|error| {
+            InputError::NotAccepted(format!("Failed to serialize ACP frame: {error}"))
+        })?;
         line.push('\n');
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(stdin) = guard.as_mut() else {
-            return Err("Antigravity stdin is closed".to_string());
+            return Err(InputError::not_accepted("Antigravity stdin is closed"));
         };
         stdin
             .write_all(line.as_bytes())
             .and_then(|()| stdin.flush())
-            .map_err(|error| format!("Failed to write to Antigravity stdin: {error}"))
+            .map_err(|error| {
+                InputError::Unconfirmed(format!("Failed to write to Antigravity stdin: {error}"))
+            })
     }
 
     pub(crate) fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         let frame = jsonrpc_notification(method, params);
-        self.write_frame(&frame)
+        self.write_frame(&frame).map_err(String::from)
     }
 
     pub(crate) fn start_request(
@@ -205,7 +208,7 @@ impl AcpClient {
         if let Err(error) = self.write_frame(&frame) {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.remove(&id);
-            return Err(error);
+            return Err(error.into());
         }
         Ok((id, rx))
     }
@@ -248,20 +251,19 @@ impl AcpClient {
         }
     }
 
-    pub(crate) fn start_prompt(&self, params: Value) -> Result<u64, String> {
+    pub(crate) fn start_prompt(&self, params: Value) -> Result<u64, InputError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut state = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(why) = &state.retired {
-                return Err(format!(
+                return Err(InputError::NotAccepted(format!(
                     "This Antigravity process takes no more messages ({why}); the conversation continues in a new process resumed by its id"
-                ));
+                )));
             }
             if state.in_flight || state.active_prompt_id.is_some() {
-                return Err(
-                    "An Antigravity ACP turn is already in flight; cannot overlap session/prompt"
-                        .to_string(),
-                );
+                return Err(InputError::not_accepted(
+                    "An Antigravity ACP turn is already in flight; cannot overlap session/prompt",
+                ));
             }
             state.in_flight = true;
             state.active_prompt_id = Some(id);

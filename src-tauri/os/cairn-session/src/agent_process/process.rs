@@ -253,6 +253,8 @@ pub struct RunHandle {
     admission_claim: Option<ProcessAdmissionClaim>,
     leader: Option<ProcessAnchor>,
     pub pooled_thread: Option<Arc<crate::backends::codex::pool::PooledAttachment>>,
+    input_unconfirmed: bool,
+    unconfirmed_watched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +325,8 @@ impl RunHandle {
             admission_claim: None,
             leader: None,
             pooled_thread: None,
+            input_unconfirmed: false,
+            unconfirmed_watched: false,
         }
     }
 
@@ -1734,6 +1738,30 @@ impl AgentProcessState {
         processes.get(run_id).and_then(|p| p.model.clone())
     }
 
+    pub fn mark_input_unconfirmed(&self, run_id: &str) {
+        if let Ok(mut processes) = self.processes.lock() {
+            if let Some(process) = processes.get_mut(run_id) {
+                process.input_unconfirmed = true;
+            }
+        }
+    }
+
+    pub fn watch_unconfirmed_input(&self, run_id: &str, watched: bool) -> bool {
+        self.processes.lock().is_ok_and(|mut processes| {
+            processes.get_mut(run_id).is_some_and(|process| {
+                std::mem::replace(&mut process.unconfirmed_watched, watched) != watched
+            })
+        })
+    }
+
+    pub fn input_unconfirmed(&self, run_id: &str) -> bool {
+        self.processes.lock().is_ok_and(|processes| {
+            processes
+                .get(run_id)
+                .is_some_and(|process| process.input_unconfirmed)
+        })
+    }
+
     pub fn get_account_id(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id).and_then(|p| p.account_id.clone())
@@ -1926,6 +1954,7 @@ impl AgentProcessState {
             return false;
         }
         handle.pooled_thread = Some(attachment);
+        handle.input_unconfirmed = false;
         if let Ok(mut slot) = handle.control.lock() {
             *slot = Some(control);
         }

@@ -819,6 +819,7 @@ impl OrchestratorBuilder {
             host_network: self.host_network,
             runner_storage: Arc::default(),
             start_attempts: Arc::default(),
+            unrecorded_losses: Arc::default(),
             restart_resume_boot_pass_over: Arc::default(),
             fleet,
             residency_ports,
@@ -1468,6 +1469,7 @@ pub struct Orchestrator {
     pub host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
     runner_storage: Arc<runner_storage::RunnerStorage>,
     pub start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
+    pub(crate) unrecorded_losses: Arc<crate::runs::durable_suspend::UnrecordedLosses>,
     restart_resume_boot_pass_over: Arc<std::sync::atomic::AtomicBool>,
 
     #[doc(hidden)]

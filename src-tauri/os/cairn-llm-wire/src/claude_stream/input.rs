@@ -2,7 +2,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::io::Write;
 
-use crate::replay::{MessageContent, EMPTY_MESSAGE_REFUSAL};
+use crate::replay::{InputError, MessageContent, EMPTY_MESSAGE_REFUSAL};
 
 pub fn build_message_content(content: &MessageContent) -> Result<Value, String> {
     let has_text = !content.text.trim().is_empty();
@@ -36,8 +36,8 @@ pub fn send_user_message(
     content: &MessageContent,
     parent_tool_use_id: Option<&str>,
     synthetic: bool,
-) -> Result<(), String> {
-    let message_content = build_message_content(content)?;
+) -> Result<(), InputError> {
+    let message_content = build_message_content(content).map_err(InputError::NotAccepted)?;
 
     let mut message = json!({
         "type": "user",

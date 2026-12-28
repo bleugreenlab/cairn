@@ -1251,7 +1251,8 @@ pub fn start_turn(orch: &Orchestrator, turn_id: &str, run_id: &str) -> Result<()
                         let now = chrono::Utc::now().timestamp() as i32;
                         conn.execute(
                             "UPDATE turns
-                             SET state = 'running', run_id = ?1, started_at = ?2, updated_at = ?2
+                             SET state = 'running', run_id = ?1, started_at = ?2, updated_at = ?2,
+                                 failure_reason = NULL
                              WHERE id = ?3",
                             params![run_id.as_str(), now, turn_id.as_str()],
                         )

@@ -196,6 +196,16 @@ fn resume_settled(
                         false
                     }
                 },
+                (Interrupted::Idle, Some(_)) => {
+                    if let Err(error) =
+                        crate::messages::delivery::flush_pending_directs_on_idle(orch, &run_id)
+                    {
+                        log::warn!(
+                            "could not deliver what waited for run {run_id} while its pooled server was lost: {error}"
+                        );
+                    }
+                    false
+                }
                 _ => false,
             };
             SessionRecovery::Resumed {

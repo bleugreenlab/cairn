@@ -31,6 +31,175 @@ pub enum PushJobCoordinate {
     },
 }
 
+fn lost_input<T>(
+    delivered: &Result<T, crate::backends::stdin::InputDeliveryError>,
+) -> Option<(crate::runs::durable_suspend::LostInput, String)> {
+    use crate::backends::stdin::InputDeliveryError;
+    use crate::runs::durable_suspend::LostInput;
+    match delivered {
+        Err(InputDeliveryError::BeforeSend(reason)) => Some((LostInput::NotSent, reason.clone())),
+        Err(InputDeliveryError::Refused(reason)) => Some((LostInput::Refused, reason.clone())),
+        Err(InputDeliveryError::Unconfirmed(reason)) => {
+            Some((LostInput::Unconfirmed, reason.clone()))
+        }
+        Ok(_) => None,
+    }
+}
+
+pub(super) fn results_to_keep(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    turn_id: &str,
+    reason: &str,
+    lost: crate::runs::durable_suspend::LostInput,
+) -> crate::runs::durable_suspend::KeptResults {
+    cairn_core_base::storage::run_db_blocking(|| async {
+        Ok::<_, String>(
+            crate::runs::durable_suspend::results_of_failed_turn(orch, db, turn_id, reason, lost)
+                .await,
+        )
+    })
+    .unwrap_or_else(|error| {
+        log::error!("could not read what turn {turn_id} carried: {error}");
+        crate::runs::durable_suspend::KeptResults::unread(turn_id, reason, lost)
+    })
+}
+
+#[cfg(not(any(test, feature = "test-utils")))]
+const UNCONFIRMED_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(any(test, feature = "test-utils"))]
+const UNCONFIRMED_TURN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(not(any(test, feature = "test-utils")))]
+const UNCONFIRMED_TURN_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(any(test, feature = "test-utils"))]
+const UNCONFIRMED_TURN_RECHECK: std::time::Duration = std::time::Duration::from_millis(200);
+
+const UNCONFIRMED_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn unconfirmed_run_of_job(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<String>, String> {
+    let session = run_db({
+        let (db, job_id) = (db.clone(), job_id.to_string());
+        async move {
+            db.query_opt_text(
+                "SELECT current_session_id FROM jobs WHERE id = ?1",
+                (job_id,),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    })?;
+    Ok(session
+        .and_then(|session| orch.process_state.find_process_by_session(&session))
+        .filter(|run_id| orch.process_state.input_unconfirmed(run_id)))
+}
+
+// WHY: Codex announces a turn before it answers this question, so a turn it reports is about to be
+// admitted, and admission needs the launch lock this caller must not hold yet.
+fn await_unconfirmed_turn(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<(), String> {
+    let Some(run_id) = unconfirmed_run_of_job(orch, db, job_id)? else {
+        return Ok(());
+    };
+    let deadline = std::time::Instant::now() + UNCONFIRMED_TURN_WAIT;
+    while std::time::Instant::now() < deadline
+        && orch.process_state.get_occupancy(&run_id)
+            == Some(crate::agent_process::process::RunOccupancy::Idle)
+        && crate::backends::stdin::serves_a_turn(&orch.process_state, &run_id, deadline)
+            .unwrap_or(false)
+    {
+        std::thread::sleep(UNCONFIRMED_TURN_POLL);
+    }
+    Ok(())
+}
+
+// WHY: the unconfirmed prompt may be running and may already have used tools, so only the
+// provider's word or a dead connection says it is over. Silence never does.
+fn unconfirmed_turn_is_over(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + UNCONFIRMED_TURN_WAIT;
+    match crate::backends::stdin::serves_a_turn(&orch.process_state, run_id, deadline) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "Resume deferred: run {run_id} is still working on a turn whose delivery was not confirmed"
+        )),
+        Err(error) => {
+            let dead = match orch.process_state.pooled_attachment(run_id) {
+                Some(attachment) => attachment.server().is_lost(),
+                None => crate::backends::stdin::connection_failed(&orch.process_state, run_id),
+            };
+            if dead {
+                return Ok(());
+            }
+            Err(format!(
+                "Resume deferred: Codex has not said whether run {run_id}'s unconfirmed prompt is still running: {error}"
+            ))
+        }
+    }
+}
+
+fn defer_behind_unconfirmed_turn(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    unconfirmed_turn_is_over(orch, run_id)
+        .inspect_err(|_| nudge_when_unconfirmed_turn_is_over(orch, job_id, run_id))
+}
+
+pub(super) fn replace_unconfirmed_process(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    defer_behind_unconfirmed_turn(orch, job_id, run_id)?;
+    retire_process_before_resume(orch, job_id, run_id)
+}
+
+// WHY: a turn Cairn never adopted has no turn end of its own to deliver what waited behind it.
+fn nudge_when_unconfirmed_turn_is_over(orch: &Orchestrator, job_id: &str, run_id: &str) {
+    if !orch.process_state.watch_unconfirmed_input(run_id, true) {
+        return;
+    }
+    let (watcher, job, run) = (orch.clone(), job_id.to_string(), run_id.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("unconfirmed-turn-watch".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(UNCONFIRMED_TURN_RECHECK);
+            if !watcher.process_state.input_unconfirmed(&run) {
+                return;
+            }
+            if unconfirmed_turn_is_over(&watcher, &run).is_err() {
+                continue;
+            }
+            use crate::messages::delivery::NudgeOutcome;
+            match crate::messages::delivery::nudge_job_for_urgency(
+                &watcher,
+                &job,
+                crate::messages::queued::DeliveryUrgency::Queue,
+            ) {
+                Ok(NudgeOutcome::Declined(_)) => {}
+                Ok(_) => {
+                    watcher.process_state.watch_unconfirmed_input(&run, false);
+                    return;
+                }
+                Err(error) => log::warn!(
+                    "job {job} was not resumed after its unconfirmed turn ended: {error}"
+                ),
+            }
+        });
+    if let Err(error) = spawned {
+        orch.process_state.watch_unconfirmed_input(run_id, false);
+        log::error!("could not watch run {run_id}'s unconfirmed turn: {error}");
+    }
+}
+
 // WHY: The caller holds launch authority; attach the prepared turn before waking the process.
 #[doc(hidden)]
 pub fn deliver_prepared_warm_continuation(
@@ -93,11 +262,15 @@ pub fn deliver_prepared_warm_continuation(
         None,
         author,
     );
-    pending_delivery.observe_warm_send(&delivered);
+    pending_delivery.observe_warm_send(&delivered, false);
+    let kept = lost_input(&delivered)
+        .map(|(lost, reason)| results_to_keep(orch, owning_db, turn_id, &reason, lost))
+        .map(crate::runs::durable_suspend::KeptResults::returning_claims);
     pending_launch_turn.check_delivery(
         &launch.session_id,
         prepared_launch_reports_refusal(launch.origin, launch.resume_json.as_deref()),
         delivered,
+        kept,
     )?;
     crate::backends::rewind_checkpoint::bind_delivered_turn(
         owning_db,
@@ -371,6 +544,17 @@ impl Drop for ClaimedMessagesLaunchGuard<'_> {
     }
 }
 
+#[doc(hidden)]
+pub struct PreclaimedUnwind {
+    turn_id: String,
+    to: UnwoundStart,
+}
+
+enum UnwoundStart {
+    EndedAs(String),
+    Pending { refusal: Option<String> },
+}
+
 pub struct PendingLaunchTurnGuard<'a> {
     pub orch: &'a Orchestrator,
     pub db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
@@ -378,8 +562,11 @@ pub struct PendingLaunchTurnGuard<'a> {
     pub run_id: Option<crate::agent_process::process::ProcessTurnOwner>,
     pub inserted_run_id: Option<String>,
     pub wrote_running_job_id: Option<String>,
-    pub unwind_preclaimed: Option<(String, String)>,
+    #[doc(hidden)]
+    pub unwind_preclaimed: Option<PreclaimedUnwind>,
     pub refusal: Option<CommittedRefusal>,
+    #[doc(hidden)]
+    pub kept: Option<crate::runs::durable_suspend::KeptResults>,
     pub launch_guard: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
@@ -401,6 +588,7 @@ impl<'a> PendingLaunchTurnGuard<'a> {
             wrote_running_job_id: None,
             unwind_preclaimed: None,
             refusal: None,
+            kept: None,
             launch_guard: None,
         }
     }
@@ -413,12 +601,18 @@ impl<'a> PendingLaunchTurnGuard<'a> {
         }
     }
 
-    fn arm_preclaimed_unwind(
-        &mut self,
-        turn_id: &str,
-        unwind_as: Option<&crate::models::TurnEndReason>,
-    ) {
-        self.unwind_preclaimed = unwind_as.map(|reason| (turn_id.to_string(), reason.to_string()));
+    fn arm_preclaimed_unwind(&mut self, turn_id: &str, context: Option<&ResumeContext>) {
+        self.unwind_preclaimed = context
+            .and_then(|context| match &context.unwind_preclaimed_start_as {
+                Some(reason) => Some(UnwoundStart::EndedAs(reason.to_string())),
+                None => context
+                    .answers_durable_wait
+                    .then_some(UnwoundStart::Pending { refusal: None }),
+            })
+            .map(|to| PreclaimedUnwind {
+                turn_id: turn_id.to_string(),
+                to,
+            });
     }
 
     #[doc(hidden)]
@@ -443,26 +637,56 @@ impl<'a> PendingLaunchTurnGuard<'a> {
         }
     }
 
-    fn check_delivery<T>(
+    pub(super) fn check_delivery<T>(
         &mut self,
         session_id: &str,
         reports_refusal: bool,
         result: Result<T, crate::backends::stdin::InputDeliveryError>,
+        kept: Option<crate::runs::durable_suspend::KeptResults>,
     ) -> Result<T, String> {
         use crate::backends::stdin::InputDeliveryError;
 
-        if let (true, Err(InputDeliveryError::Refused(reason))) = (reports_refusal, &result) {
-            self.record_refusal(session_id, reason);
+        let reports_refusal = reports_refusal || kept.as_ref().is_some_and(|kept| kept.owed());
+        let mut recorded = false;
+        if let (
+            Err(InputDeliveryError::Refused(reason)),
+            Some(PreclaimedUnwind {
+                to: UnwoundStart::Pending { refusal },
+                ..
+            }),
+        ) = (&result, &mut self.unwind_preclaimed)
+        {
+            *refusal = Some(reason.clone());
+        } else if let (
+            true,
+            Err(InputDeliveryError::Refused(reason) | InputDeliveryError::Unconfirmed(reason)),
+        ) = (reports_refusal, &result)
+        {
+            let reason = match &result {
+                Err(InputDeliveryError::Unconfirmed(_)) => {
+                    format!("delivery unconfirmed, and not sent again: {reason}")
+                }
+                _ => reason.clone(),
+            };
+            recorded = self.record_refusal(session_id, &reason, kept.as_ref());
+        }
+        if !recorded {
+            self.kept = kept;
         }
         result.map_err(String::from)
     }
 
-    fn record_refusal(&mut self, session_id: &str, reason: &str) {
+    fn record_refusal(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        kept: Option<&crate::runs::durable_suspend::KeptResults>,
+    ) -> bool {
         let (Some(turn_id), Some(owner)) = (self.turn_id.as_deref(), self.run_id.as_ref()) else {
-            return;
+            return false;
         };
         if turn_id != owner.turn_id() || !self.orch.process_state.is_turn_owner_current(owner) {
-            return;
+            return false;
         }
         let run_id = owner.run_id().to_string();
         let event = crate::orchestrator::session::turn_error_event(
@@ -474,16 +698,20 @@ impl<'a> PendingLaunchTurnGuard<'a> {
         let result = run_db({
             let db = self.db.clone();
             let reason = reason.to_string();
+            let kept = kept.cloned();
+            let event = event.clone();
             async move {
                 db.write(move |conn| {
                     let event = event.clone();
                     let reason = reason.clone();
+                    let kept = kept.clone();
                     Box::pin(async move {
-                        super::ordinary_admission::fail_launch_turn(
+                        crate::runs::durable_suspend::fail_turn_keeping_results_conn(
                             conn,
                             &event,
                             &reason,
-                            false,
+                            super::ordinary_admission::FailedLaunch::Warm,
+                            kept.as_ref(),
                             chrono::Utc::now().timestamp(),
                         )
                         .await
@@ -502,12 +730,40 @@ impl<'a> PendingLaunchTurnGuard<'a> {
                 });
                 self.unwind_preclaimed = None;
                 cairn_db::admission_hint::evidence_changed();
+                true
             }
-            Ok(false) => {}
+            Ok(false) => false,
             Err(error) => {
-                log::error!("could not record delivery refusal for turn {turn_id}: {error}")
+                log::error!("could not record delivery refusal for turn {turn_id}: {error}");
+                self.lose_turn_later(run_id, turn_id.to_string(), reason.to_string(), kept);
+                self.turn_id = None;
+                self.unwind_preclaimed = None;
+                true
             }
         }
+    }
+
+    fn lose_turn_later(
+        &self,
+        run_id: String,
+        turn_id: String,
+        reason: String,
+        kept: Option<&crate::runs::durable_suspend::KeptResults>,
+    ) {
+        use crate::runs::durable_suspend::{record_loss_later, KeptResults, LostInput, LostTurn};
+        let (lost, returns_claims) =
+            kept.map_or((LostInput::Unconfirmed, false), KeptResults::cause);
+        record_loss_later(
+            self.orch,
+            LostTurn {
+                run_id,
+                turn_id,
+                reason,
+                launch: super::ordinary_admission::FailedLaunch::Warm,
+                lost,
+                returns_claims,
+            },
+        );
     }
 
     #[doc(hidden)]
@@ -523,33 +779,61 @@ impl<'a> PendingLaunchTurnGuard<'a> {
 impl Drop for PendingLaunchTurnGuard<'_> {
     fn drop(&mut self) {
         let turn_id = self.turn_id.take();
-        if let Some(owner) = self.run_id.take() {
-            self.orch.process_state.transition_to_warm_if_owned(&owner);
+        let owner = self.run_id.take();
+        if let Some(owner) = &owner {
+            self.orch.process_state.transition_to_warm_if_owned(owner);
         }
+        let bound_run = owner.map(|owner| owner.run_id().to_string());
         let now = chrono::Utc::now().timestamp();
         let mut changed_turns = Vec::new();
-        if let Some((turn_id, end_reason)) = self.unwind_preclaimed.take() {
+        if let Some(PreclaimedUnwind { turn_id, to }) = self.unwind_preclaimed.take() {
+            use cairn_db::stored_status::jobs::HeadTurn;
+            let (end_reason, refusal) = match to {
+                UnwoundStart::EndedAs(reason) => (Some(reason), None),
+                UnwoundStart::Pending { refusal } => (None, refusal),
+            };
+            let returns_to_pending = end_reason.is_none();
+            let unsent = refusal.clone();
             let result = run_db({
                 let db = self.db.clone();
                 let turn_id = turn_id.clone();
                 async move {
                     db.write(move |conn| {
-                        let (turn_id, end_reason) = (turn_id.clone(), end_reason.clone());
+                        let (turn_id, end_reason, refusal) =
+                            (turn_id.clone(), end_reason.clone(), refusal.clone());
                         Box::pin(async move {
-                            let changed = conn.execute(
-                                "UPDATE turns SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2,
-                                        failure_reason = COALESCE(failure_reason, 'its launch failed after the turn was claimed')
-                                  WHERE id = ?3 AND state = 'running'",
-                                cairn_db::turso::params![end_reason.as_str(), now, turn_id.as_str()],
-                            )
-                            .await?;
+                            let (changed, head) = match end_reason {
+                                Some(end_reason) => (conn.execute(
+                                    "UPDATE turns SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2,
+                                            failure_reason = COALESCE(failure_reason, 'its launch failed after the turn was claimed')
+                                      WHERE id = ?3 AND state = 'running'",
+                                    cairn_db::turso::params![end_reason.as_str(), now, turn_id.as_str()],
+                                )
+                                .await?, HeadTurn::Idle),
+                                None => (conn.execute(
+                                    "UPDATE turns SET state = 'pending', run_id = NULL, started_at = NULL, updated_at = ?2,
+                                            failure_reason = ?1
+                                      WHERE id = ?3 AND state = 'running'",
+                                    cairn_db::turso::params![refusal.as_deref(), now, turn_id.as_str()],
+                                )
+                                .await?, HeadTurn::Running),
+                            };
+                            if changed > 0 && head == HeadTurn::Running {
+                                // WHY: the same turn is sent again, so what it carried has to be back first.
+                                crate::orchestrator::attention_push::revert_turn_deliveries_conn(
+                                    conn,
+                                    &turn_id,
+                                    crate::orchestrator::attention_push::TurnDelivery::NeverSent,
+                                )
+                                .await?;
+                            }
                             if changed > 0 {
                                 use cairn_db::stored_status::notifications as stored;
                                 let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
                                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                                     conn,
                                     &turn_id,
-                                    cairn_db::stored_status::jobs::HeadTurn::Idle,
+                                    head,
                                     now,
                                 )
                                 .await?;
@@ -568,18 +852,48 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                 log::error!(
                     "failed to settle preclaimed successor {turn_id} after launch failure: {error}"
                 );
+                if let (true, Some(run_id)) = (returns_to_pending, bound_run.clone()) {
+                    use crate::runs::durable_suspend::{record_loss_later, LostInput, LostTurn};
+                    record_loss_later(
+                        self.orch,
+                        LostTurn {
+                            run_id,
+                            turn_id: turn_id.clone(),
+                            lost: if unsent.is_some() {
+                                LostInput::Refused
+                            } else {
+                                LostInput::NotSent
+                            },
+                            reason: unsent.unwrap_or_else(|| {
+                                "its launch failed after the turn was claimed".to_string()
+                            }),
+                            launch: super::ordinary_admission::FailedLaunch::Warm,
+                            returns_claims: true,
+                        },
+                    );
+                }
             }
             changed_turns.push(turn_id);
+        }
+        let kept = self.kept.take();
+        if let (None, Some(kept)) = (&turn_id, &kept) {
+            if let Err(error) = kept.keep(&self.db) {
+                log::error!("could not keep the results of a turn that failed: {error}");
+            }
         }
         if let Some(turn_id) = turn_id {
             let result = run_db({
                 let db = self.db.clone();
                 let turn_id = turn_id.clone();
+                let kept = kept.clone();
                 async move {
                     db.write(move |conn| {
-                        let turn_id = turn_id.clone();
+                        let (turn_id, kept) = (turn_id.clone(), kept.clone());
                         Box::pin(async move {
                             use cairn_db::storage::message_replacements as journal;
+                            if let Some(kept) = kept {
+                                kept.keep_conn(conn).await?;
+                            }
                             let mut rows = conn
                                 .query(
                                     "SELECT 1 FROM turns WHERE id = ?1 AND state = 'pending'",
@@ -632,6 +946,14 @@ impl Drop for PendingLaunchTurnGuard<'_> {
             }
             if let Err(error) = result {
                 log::error!("failed to cancel pending successor after launch failure: {error}");
+                if let (Some(kept), Some(run_id)) = (&kept, bound_run) {
+                    self.lose_turn_later(
+                        run_id,
+                        turn_id.clone(),
+                        "its launch failed before the turn started".to_string(),
+                        Some(kept),
+                    );
+                }
             }
             changed_turns.push(turn_id);
         }
@@ -2965,6 +3287,7 @@ pub struct ResumeContext {
     pub leave_goal_untouched: bool,
     pub preclaimed_successor_turn_id: Option<String>,
     pub unwind_preclaimed_start_as: Option<crate::models::TurnEndReason>,
+    pub answers_durable_wait: bool,
     pub answers_open_tool_call: bool,
     pub restart_target_turn_id: Option<String>,
     pub carried_thread_message_id: Option<String>,
@@ -3283,6 +3606,7 @@ fn continue_job_impl_with_intent(
     if crate::threads::is_dormant_thread_session_sync(&owning_db, job_id) {
         return Err(crate::threads::dormant_thread_refusal());
     }
+    await_unconfirmed_turn(orch, &owning_db, job_id)?;
     let launch_wait_started = std::time::Instant::now();
     let launch_lock = orch.job_launch_lock(job_id);
     let _launch_guard = launch_lock
@@ -3354,6 +3678,10 @@ fn continue_job_impl_with_intent(
             );
             return Ok(in_flight);
         }
+    }
+    // WHY: a turn created and then refused counts against the job's launch retries, so defer first.
+    if let Some(run_id) = unconfirmed_run_of_job(orch, &owning_db, job_id)? {
+        defer_behind_unconfirmed_turn(orch, job_id, &run_id)?;
     }
 
     continue_job_launch_locked(
@@ -4054,6 +4382,7 @@ fn continue_job_launch_locked_inner(
         wrote_running_job_id: None,
         unwind_preclaimed: None,
         refusal: None,
+        kept: None,
         launch_guard: launch_guard.take(),
     };
 
@@ -4862,6 +5191,10 @@ fn continue_job_launch_locked_inner(
             retire_process_before_resume(orch, job_id, &found_run_id)?;
             None
         }
+        Some(found_run_id) if orch.process_state.input_unconfirmed(&found_run_id) => {
+            replace_unconfirmed_process(orch, job_id, &found_run_id)?;
+            None
+        }
         found => found,
     };
     let existing_run_id = match found_process {
@@ -5167,11 +5500,6 @@ fn continue_job_launch_locked_inner(
             spoken_queue.relayed(&queued.render());
         }
     }
-    let side_channel_block = if side_channel_notices.is_empty() {
-        None
-    } else {
-        Some(crate::messages::transcript::render_side_channel_prompt_block(&side_channel_notices))
-    };
     let suppress_user_event = (replacement.is_some() && own_message.is_none())
         || prompt_resume
             .as_ref()
@@ -5231,8 +5559,8 @@ fn continue_job_launch_locked_inner(
         spoken.append(spoken_queue);
         spoken.append(spoken_trigger);
     }
-    if let Some(block) = &side_channel_block {
-        spoken.relayed(block);
+    for notice in &side_channel_notices {
+        spoken.relayed(&notice.render());
     }
     speak_pushes(&mut spoken, &drained_pushes, &push_items);
     if spoken.is_empty() {
@@ -5259,22 +5587,6 @@ fn continue_job_launch_locked_inner(
         seeded.append(spoken);
         spoken = seeded;
     }
-    let (prompt, author) = spoken.render();
-    let previous_turn_end = previous_turn_end_for_resume(owning_db.clone(), &turn_id)?;
-    let prompt = prepend_resume_stamp(
-        prompt,
-        crate::clock::host(),
-        chrono::Utc::now(),
-        previous_turn_end,
-    );
-    let mut event =
-        crate::resume_timing::ResumeTimingEvent::new("resume_prompt_ready").elapsed(resume_started);
-    event.resume_id = Some(resume_id);
-    event.job_id = Some(job_id);
-    event.session_id = Some(&session_id);
-    event.turn_id = Some(&turn_id);
-    event.bytes = Some(prompt.len());
-    event.emit();
 
     let job_model = job.model.as_ref().map(Model::new);
 
@@ -5362,6 +5674,38 @@ fn continue_job_launch_locked_inner(
         }
     }
 
+    // WHY: rendered after the turn's events are stored, because a cut text cites the event that
+    // holds it whole.
+    spoken.cut_to(cairn_common::delivery::TURN_INPUT_BYTE_CEILING, |text| {
+        cairn_core_base::storage::run_db_blocking(|| async {
+            Ok::<_, String>(
+                crate::messages::transcript::address_of_turn_text(
+                    &owning_db, &run_id, &turn_id, text,
+                )
+                .await,
+            )
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string())
+    });
+    let (prompt, author) = spoken.render();
+    let previous_turn_end = previous_turn_end_for_resume(owning_db.clone(), &turn_id)?;
+    let prompt = prepend_resume_stamp(
+        prompt,
+        crate::clock::host(),
+        chrono::Utc::now(),
+        previous_turn_end,
+    );
+    let mut event =
+        crate::resume_timing::ResumeTimingEvent::new("resume_prompt_ready").elapsed(resume_started);
+    event.resume_id = Some(resume_id);
+    event.job_id = Some(job_id);
+    event.session_id = Some(&session_id);
+    event.turn_id = Some(&turn_id);
+    event.bytes = Some(prompt.len());
+    event.emit();
+
     if cause == WakeCause::Operator {
         restart_handoff_followup(owning_db.clone(), job_id)?;
     }
@@ -5369,12 +5713,7 @@ fn continue_job_launch_locked_inner(
     let started = if is_process_reuse {
         // WHY: A tool called immediately after stdin needs a durable turn to park and resume.
         if let Some(successor_id) = preclaimed_successor_turn_id.as_deref() {
-            pending_launch_turn.arm_preclaimed_unwind(
-                successor_id,
-                prompt_resume
-                    .as_ref()
-                    .and_then(|context| context.unwind_preclaimed_start_as.as_ref()),
-            );
+            pending_launch_turn.arm_preclaimed_unwind(successor_id, prompt_resume.as_ref());
         }
 
         let process_identity = reused_process_identity
@@ -5447,19 +5786,18 @@ fn continue_job_launch_locked_inner(
             continuation_origin(has_operator_queued, prompt_resume.as_ref(), &drained_pushes),
             (!trigger.synthetic).then_some(&trigger.message),
         );
-        if leave_goal_untouched {
-            let delivered = crate::backends::stdin::send_user_message(
+        let delivered = if leave_goal_untouched {
+            crate::backends::stdin::send_user_message(
                 &orch.process_state,
                 &run_id,
                 &message_content,
                 &session_id,
                 None,
                 author,
-            );
-            pending_delivery.observe_warm_send(&delivered);
-            pending_launch_turn.check_delivery(&session_id, reports_refusal, delivered)?;
+            )
+            .map(|()| crate::backends::stdin::GoalReactivationResult::Active)
         } else {
-            let delivered = crate::backends::stdin::send_user_message_reactivating_goal(
+            crate::backends::stdin::send_user_message_reactivating_goal(
                 &orch.process_state,
                 &run_id,
                 &message_content,
@@ -5468,12 +5806,44 @@ fn continue_job_launch_locked_inner(
                 reactivation.as_ref(),
                 job_runnable,
                 goal_intent,
-            );
-            pending_delivery.observe_warm_send(&delivered);
+            )
+        };
+        use crate::runs::durable_suspend::LostInput;
+        let answers_durable_wait = prompt_resume
+            .as_ref()
+            .is_some_and(|context| context.answers_durable_wait);
+        pending_delivery.observe_warm_send(&delivered, answers_durable_wait);
+        let mut kept = None;
+        match lost_input(&delivered) {
+            Some((LostInput::Unconfirmed, reason)) if answers_durable_wait => {
+                pending_launch_turn.unwind_preclaimed = None;
+                pending_launch_turn.turn_id = Some(turn_id.clone());
+                let kept =
+                    results_to_keep(orch, &owning_db, &turn_id, &reason, LostInput::Unconfirmed);
+                let _ =
+                    pending_launch_turn.check_delivery(&session_id, true, delivered, Some(kept));
+                let run = run_db(load_run(
+                    owning_db.clone(),
+                    run_id.clone(),
+                    "Run not found after an unconfirmed delivery",
+                ))?;
+                return Ok(ContinuationLaunch {
+                    run,
+                    turn_id,
+                    started: false,
+                });
+            }
+            Some((lost, reason)) if !answers_durable_wait => {
+                kept = Some(results_to_keep(orch, &owning_db, &turn_id, &reason, lost));
+            }
+            _ => {}
+        }
+        {
             let recorded = match pending_launch_turn.check_delivery(
                 &session_id,
                 reports_refusal,
                 delivered,
+                kept,
             )? {
                 crate::backends::stdin::GoalReactivationResult::Lifted { kind, id } => {
                     crate::messages::transcript::insert_goal_reactivated_sync(
@@ -5601,11 +5971,15 @@ impl PendingContinuationDelivery {
     fn observe_warm_send<T>(
         &mut self,
         result: &Result<T, crate::backends::stdin::InputDeliveryError>,
+        retries_refusal: bool,
     ) {
-        if !matches!(
-            result,
-            Err(crate::backends::stdin::InputDeliveryError::BeforeSend(_))
-        ) {
+        use crate::backends::stdin::InputDeliveryError;
+        let returned = match result {
+            Err(InputDeliveryError::BeforeSend(_)) => true,
+            Err(InputDeliveryError::Refused(_)) => retries_refusal,
+            _ => false,
+        };
+        if !returned {
             self.turn_id = None;
         }
     }
@@ -7997,6 +8371,7 @@ pub mod testing {
                 self.0.clone(),
             )))
             .open_turn(&config.message_content, config.opening_author)
+            .map_err(String::from)
         }
     }
 

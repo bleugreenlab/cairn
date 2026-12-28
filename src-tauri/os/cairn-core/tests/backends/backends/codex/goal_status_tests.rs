@@ -658,10 +658,12 @@ fn send_app_server_user_message(
     control: &mut dyn cairn_core::internal::agent_process::process::SessionControl,
     content: &str,
 ) -> Result<(), String> {
-    control.send(&cairn_models::interface::session::SessionInput {
-        content: &cairn_core::internal::agent_process::stdin::MessageContent::text(content),
-        session_id: "session-1",
-        parent_tool_use_id: None,
-        author: cairn_models::interface::session::InputAuthor::Operator,
-    })
+    control
+        .send(&cairn_models::interface::session::SessionInput {
+            content: &cairn_core::internal::agent_process::stdin::MessageContent::text(content),
+            session_id: "session-1",
+            parent_tool_use_id: None,
+            author: cairn_models::interface::session::InputAuthor::Operator,
+        })
+        .map_err(String::from)
 }

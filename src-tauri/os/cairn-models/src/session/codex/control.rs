@@ -1,8 +1,8 @@
 use crate::codex::app_server::AppServerClient;
 use crate::interface::rewind::{CodexHistoryMode, DeliveryReceipt, NativeRewind, ProviderPin};
 use crate::interface::session::{
-    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InputAuthor, InterruptCause,
-    ServerReply, SessionControl, SessionInput, EXACT_INTERRUPT_ACK_TIMEOUT,
+    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InputAuthor, InputError,
+    InterruptCause, ServerReply, SessionControl, SessionInput, EXACT_INTERRUPT_ACK_TIMEOUT,
 };
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
@@ -171,6 +171,14 @@ impl CodexControl {
         }
     }
 
+    pub fn turns_in_progress(&self, deadline: Instant) -> Result<Vec<String>, String> {
+        super::thread::turns_in_progress_within(&self.client, &self.thread_id, deadline)
+    }
+
+    pub fn connection_failed(&self) -> bool {
+        self.client.write_failed()
+    }
+
     pub fn serves_turn(&self, turn_id: &str) -> Result<bool, String> {
         Ok(self.cached_turn_id()?.as_deref() == Some(turn_id))
     }
@@ -214,8 +222,9 @@ impl CodexControl {
         Ok(parse_response::<GoalClearResponse>("thread/goal/clear", value)?.cleared)
     }
 
-    pub fn send_turn(&self, content: &MessageContent) -> Result<(), String> {
-        let input = crate::wire::codex_app_server::build_codex_input(content)?;
+    pub fn send_turn(&self, content: &MessageContent) -> Result<(), InputError> {
+        let input = crate::wire::codex_app_server::build_codex_input(content)
+            .map_err(InputError::NotAccepted)?;
         let mut params = serde_json::json!({
             "threadId": self.thread_id,
             "cwd": self.cwd,
@@ -230,8 +239,8 @@ impl CodexControl {
         if let Some(ref tier) = self.service_tier {
             params["serviceTier"] = serde_json::json!(tier);
         }
-        let result = self.client.send_request("turn/start", params)?;
-        self.record_started_turn(&result)
+        let result = self.client.send_input("turn/start", params)?;
+        Ok(self.record_started_turn(&result)?)
     }
 
     pub fn interrupt(&self, cause: InterruptCause) -> Result<(), String> {
@@ -291,7 +300,11 @@ impl SessionControl for CodexControl {
         true
     }
 
-    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
+    fn open_turn(
+        &mut self,
+        content: &MessageContent,
+        author: InputAuthor,
+    ) -> Result<(), InputError> {
         let first_turn = std::mem::take(&mut self.first_turn);
         let content = match first_turn.transcript_preload {
             Some(text) => content.with_text(InputAuthor::Cairn.label_text(text)),
@@ -300,7 +313,8 @@ impl SessionControl for CodexControl {
         let mut params = serde_json::json!({
             "threadId": self.thread_id.clone(),
             "cwd": self.cwd,
-            "input": crate::wire::codex_app_server::build_codex_input(&content)?
+            "input": crate::wire::codex_app_server::build_codex_input(&content)
+                .map_err(InputError::NotAccepted)?
         });
         if let Some(ref model) = self.model {
             params["model"] = serde_json::json!(model);
@@ -308,11 +322,11 @@ impl SessionControl for CodexControl {
         if let Some(ref schema) = first_turn.output_schema {
             params["outputSchema"] = super::params::codex_strict_output_schema(schema);
         }
-        let response = self.client.send_request("turn/start", params)?;
-        self.record_started_turn(&response)
+        let response = self.client.send_input("turn/start", params)?;
+        Ok(self.record_started_turn(&response)?)
     }
 
-    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String> {
+    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), InputError> {
         self.send_turn(&input.author.labelled(input.content))
     }
 
@@ -501,6 +515,38 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn only_an_answered_refusal_proves_a_turn_was_not_accepted() {
+        let (control, _, _) = scripted_stdin(
+            None,
+            vec![
+                Ok(json!({"error": {"code": -32602, "message": "too large"}})),
+                Err("the transport closed".to_string()),
+                Ok(json!({"error": {"code": -32603, "message": "internal agent died"}})),
+            ],
+        );
+        let content = MessageContent::text("hello");
+        assert!(matches!(
+            control.send_turn(&content),
+            Err(InputError::NotAccepted(reason)) if reason.contains("too large")
+        ));
+        for _ in ["a lost reply", "an internal error"] {
+            assert!(matches!(
+                control.send_turn(&content),
+                Err(InputError::Unconfirmed(_))
+            ));
+        }
+        assert!(matches!(
+            control.send_turn(&MessageContent::text(" ")),
+            Err(InputError::NotAccepted(_))
+        ));
+        control.client.close_stdin();
+        assert!(matches!(
+            control.send_turn(&content),
+            Err(InputError::NotAccepted(_))
+        ));
     }
 
     #[test]

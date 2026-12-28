@@ -378,7 +378,7 @@ impl Worker {
             .open_turn(&content, crate::interface::session::InputAuthor::Operator)
         {
             self.release(thread_dir, &[], Some((watch, route)));
-            return Err(self.failed("could not start a Codex image turn", error));
+            return Err(self.failed("could not start a Codex image turn", error.into()));
         }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         let turn = await_one_shot_with(launched, remaining, OneShotAllow::ImageGeneration);

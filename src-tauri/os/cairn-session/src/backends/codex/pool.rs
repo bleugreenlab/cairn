@@ -955,6 +955,10 @@ impl PooledAppServer {
         if self.is_lost() {
             return Liveness::Lost;
         }
+        if self.router.client().write_failed() {
+            self.declare_unresponsive();
+            return Liveness::Lost;
+        }
         let probe = {
             let mut health = lock(&self.health);
             match &health.in_flight {
@@ -1334,6 +1338,7 @@ impl ThreadReservation {
                 server,
                 identity,
                 route,
+                opening_unconfirmed: AtomicBool::new(false),
             },
             receiver,
         ))
@@ -1388,6 +1393,7 @@ pub struct PooledAttachment {
     server: Arc<PooledAppServer>,
     identity: AttachmentIdentity,
     route: RouteOwner,
+    opening_unconfirmed: AtomicBool,
 }
 
 impl PooledAttachment {
@@ -1416,6 +1422,12 @@ impl PooledAttachment {
                 *recovery = Some(context);
             }
         }
+    }
+
+    // WHY: an opening whose reply was lost may be running under a turn id nobody was told, and an
+    // unsubscribe does not stop it, so its release has to look for that turn.
+    pub fn opening_unconfirmed(&self) {
+        self.opening_unconfirmed.store(true, Ordering::Release);
     }
 
     pub fn is_current(&self) -> bool {
@@ -1456,7 +1468,7 @@ impl PooledAttachment {
                     ..
                 }) if identity.generation == self.identity.generation => Owed {
                     turn: lock(current_turn).clone(),
-                    search_spawned: false,
+                    search_spawned: self.opening_unconfirmed.load(Ordering::Acquire),
                 },
                 Some(ThreadSlot::Uncertain { generation, owed })
                     if *generation == self.identity.generation =>

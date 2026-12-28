@@ -108,6 +108,11 @@ pub fn admit_native_goal_turn(
             }));
         }
     }
+    // WHY: a turn whose failure is not written yet still reads as running, so a successor beside it
+    // would be a conflict. The provider's turn is attached to it instead, which needs no such write.
+    let loss = crate::runs::durable_suspend::unrecorded_loss_of_run(orch, run_id);
+    let mut loss = loss.as_ref().map(|loss| loss.hold());
+    let lost_turn = loss.as_ref().and_then(|loss| loss.owed_turn());
     let admission = crate::execution::jobs::admit_codex_goal_turn(
         orch,
         db.clone(),
@@ -115,7 +120,7 @@ pub fn admit_native_goal_turn(
         session_id,
         &job_id,
         provider_turn_id,
-        current.as_deref(),
+        current.as_deref().or(lost_turn.as_deref()),
     )?;
     if let crate::execution::jobs::CodexGoalTurnAdmission::Admitted(turn_id) = &admission {
         let state = cairn_core_base::storage::run_db_blocking({
@@ -139,6 +144,12 @@ pub fn admit_native_goal_turn(
                 .is_none()
         {
             return Err("native Codex goal turn lost its warm process".to_string());
+        }
+        if let Some(loss) = loss
+            .as_mut()
+            .filter(|_| lost_turn.as_deref() == Some(turn_id.as_str()))
+        {
+            loss.adopt();
         }
     } else if matches!(
         admission,

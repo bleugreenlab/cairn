@@ -25,9 +25,19 @@ pub struct StartAttempt {
     pub phase: StartPhase,
     pub handshake_started_at: Option<i64>,
     pub handshake_timeout_reaped: Option<bool>,
+    pub input_refused: bool,
+    pub input_unconfirmed: Option<String>,
 }
 
 impl StartAttempt {
+    pub(crate) fn reached_input(&self) -> bool {
+        self.phase == StartPhase::InputDelivery
+    }
+
+    pub(crate) fn input_never_accepted(&self) -> bool {
+        !self.reached_input() || self.input_refused
+    }
+
     pub(crate) fn replayable_handshake_since(&self) -> Option<i64> {
         (self.phase == StartPhase::Handshake && self.handshake_timeout_reaped == Some(true))
             .then_some(self.handshake_started_at)
@@ -60,6 +70,8 @@ impl StartAttempts {
                     phase: StartPhase::Preparing,
                     handshake_started_at: None,
                     handshake_timeout_reaped: None,
+                    input_refused: false,
+                    input_unconfirmed: None,
                 },
             );
     }
@@ -91,6 +103,34 @@ impl StartAttempts {
             attempt.phase = StartPhase::InputDelivery;
             attempt.handshake_timeout_reaped = None;
         });
+    }
+
+    #[doc(hidden)]
+    pub fn input_answered(
+        &self,
+        run_id: &str,
+        answer: Result<(), cairn_models::interface::session::InputError>,
+    ) -> Result<(), String> {
+        use cairn_models::interface::session::InputError;
+        if matches!(answer, Err(InputError::NotAccepted(_))) {
+            self.with(run_id, |attempt| attempt.input_refused = true);
+        }
+        answer.map_err(String::from)
+    }
+
+    pub(crate) fn keep_unconfirmed(&self, run_id: &str, reason: &str) -> bool {
+        let mut kept = false;
+        self.with(run_id, |attempt| {
+            attempt.input_unconfirmed = Some(reason.to_string());
+            kept = true;
+        });
+        kept
+    }
+
+    pub(crate) fn unconfirmed(&self, run_id: &str) -> Option<String> {
+        let mut reason = None;
+        self.with(run_id, |attempt| reason = attempt.input_unconfirmed.clone());
+        reason
     }
 
     pub(crate) fn take(&self, run_id: &str) -> Option<StartAttempt> {

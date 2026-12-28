@@ -329,7 +329,16 @@ async fn delegated_result_text(
         .await
         .ok()
         .flatten();
-    render_task_result(&packet.title, home.as_deref(), &result)
+    let text = render_task_result(&packet.title, home.as_deref(), &result);
+    cairn_common::delivery::cut_to_reference(
+        &text,
+        cairn_common::delivery::WINDOW_SHARE_MAX_DELIVERY_BYTES,
+        &home.map_or_else(
+            || cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string(),
+            |home| format!("{home}/artifact"),
+        ),
+    )
+    .into_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -241,6 +241,36 @@ pub(crate) fn insert_goal_release_refused_sync(
     Ok(())
 }
 
+pub(crate) async fn address_of_turn_text(
+    db: &cairn_core_base::storage::LocalDb,
+    run_id: &str,
+    turn_id: &str,
+    text: &str,
+) -> Option<String> {
+    use cairn_core_base::storage::RowExt;
+    let events = db
+        .query_all(
+            "SELECT sequence, data FROM events WHERE turn_id = ?1 AND run_id = ?2 ORDER BY sequence",
+            params![turn_id, run_id],
+            |row| Ok((row.i64(0)?, row.text(1)?)),
+        )
+        .await
+        .inspect_err(|error| log::warn!("could not find the event holding a cut text: {error}"))
+        .ok()?;
+    // WHY: a push event keeps its text as JSON inside its own JSON, so the text is escaped twice.
+    let quoted = |text: &str| {
+        serde_json::to_string(text)
+            .ok()
+            .map(|json| json[1..json.len() - 1].to_string())
+    };
+    let once = quoted(text)?;
+    let twice = quoted(&once)?;
+    let (sequence, _) = events
+        .iter()
+        .find(|(_, data)| data.contains(&once) || data.contains(&twice))?;
+    build_current_event_uri(db, run_id, i32::try_from(*sequence).ok()?).await
+}
+
 // WHY: The divider shares the opening batch's timestamp so timestamp-ordered readers do not place it after the seed.
 pub(crate) fn insert_session_boundary_sync(
     orch: &Orchestrator,
@@ -560,14 +590,6 @@ pub(crate) async fn insert_queued_user_event(
             None
         }
     }
-}
-
-pub(crate) fn render_side_channel_prompt_block(notices: &[SideChannelNotice]) -> String {
-    notices
-        .iter()
-        .map(SideChannelNotice::render)
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 fn side_channel_raw(notice: &SideChannelNotice) -> serde_json::Value {

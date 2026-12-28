@@ -18,9 +18,9 @@ use client::{AcpClient, AcpRpcError, TurnState};
 use events::MISSING_CONVERSATION_NOTE;
 
 use crate::interface::session::{
-    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, PlacedFile, ProcessHandle,
-    ProviderSpec, SessionControl, SessionError, SessionEvents, SessionFacts, SessionHost,
-    SessionInput, SessionProvider, SessionSpec,
+    InputAuthor, InputError, InterruptCause, InterruptDisposition, LaunchedSession, PlacedFile,
+    ProcessHandle, ProviderSpec, SessionControl, SessionError, SessionEvents, SessionFacts,
+    SessionHost, SessionInput, SessionProvider, SessionSpec,
 };
 use crate::session::events::SessionEvent;
 use crate::wire::agy_acp::{
@@ -644,8 +644,13 @@ impl AgyControl {
         Ok(())
     }
 
-    fn dispatch_prompt(&self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        let prompt = Self::format_prompt(content, author, self.prompt_images)?;
+    fn dispatch_prompt(
+        &self,
+        content: &MessageContent,
+        author: InputAuthor,
+    ) -> Result<(), InputError> {
+        let prompt = Self::format_prompt(content, author, self.prompt_images)
+            .map_err(InputError::NotAccepted)?;
         let _id = self.client.start_prompt(session_prompt_params(
             &self.session_id,
             &prompt.text,
@@ -671,20 +676,24 @@ fn check_warmup_response(
 }
 
 impl SessionControl for AgyControl {
-    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        Self::format_prompt(content, author, self.prompt_images)?;
-        self.run_warmup()?;
+    fn open_turn(
+        &mut self,
+        content: &MessageContent,
+        author: InputAuthor,
+    ) -> Result<(), InputError> {
+        self.warm_up(content, author)
+            .map_err(InputError::NotAccepted)?;
         self.dispatch_prompt(content, author)
     }
 
-    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String> {
+    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), InputError> {
         if input.parent_tool_use_id.is_some() {
-            return Err(
-                "Antigravity's stream has no sub-agent messages; a message goes to the conversation"
-                    .to_string(),
-            );
+            return Err(InputError::not_accepted(
+                "Antigravity's stream has no sub-agent messages; a message goes to the conversation",
+            ));
         }
-        self.wait_for_in_flight_turn()?;
+        self.wait_for_in_flight_turn()
+            .map_err(InputError::NotAccepted)?;
         self.dispatch_prompt(input.content, input.author)
     }
 

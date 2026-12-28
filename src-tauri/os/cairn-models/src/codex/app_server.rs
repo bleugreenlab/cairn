@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use cairn_platform::services::process::{ChildProcess, ProcessSpawner, SpawnConfig};
 
 use crate::codex::stack_sample::{PendingSample, SAMPLE_AFTER};
-use crate::interface::session::{InterruptCause, ServerReply};
+use crate::interface::session::{InputError, InterruptCause, ServerReply};
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
 };
@@ -25,7 +25,15 @@ pub fn is_request_timeout(error: &str) -> bool {
     error.starts_with(REQUEST_TIMED_OUT)
 }
 
-type PendingMap = HashMap<u64, Sender<Result<Value, String>>>;
+type Reply = Result<Value, InputError>;
+
+// WHY: Codex answers these before it hands a request to the thread. An internal error can follow
+// input the thread already took.
+const NOT_PROCESSED_ERROR_CODES: [i64; 4] = [-32600, -32601, -32602, -32001];
+
+const LATE_ANSWER_WITHIN: Duration = Duration::from_secs(10);
+
+type PendingMap = HashMap<u64, Sender<Reply>>;
 
 #[derive(Debug, Clone, Copy)]
 struct RequestTimeouts {
@@ -50,6 +58,7 @@ pub struct AppServerClient {
     log_dir: Option<PathBuf>,
     interrupt_causes: Arc<Mutex<HashMap<String, InterruptCause>>>,
     server_version: Option<String>,
+    write_failed: std::sync::atomic::AtomicBool,
 }
 
 impl AppServerClient {
@@ -175,6 +184,7 @@ impl AppServerClient {
             log_dir,
             interrupt_causes: Arc::new(Mutex::new(HashMap::new())),
             server_version: None,
+            write_failed: Default::default(),
         }
     }
 
@@ -292,7 +302,32 @@ impl AppServerClient {
 
     pub fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
         let (_, rx) = self.dispatch(method, params)?;
-        self.await_response(method, &rx)?.and_then(Self::result_of)
+        self.await_response(method, &rx)?
+            .map(Self::result_of)
+            .map_err(String::from)
+    }
+
+    pub fn send_input(&self, method: &str, params: Value) -> Reply {
+        let thread_id = params["threadId"].clone();
+        let (_, rx) = self.dispatch(method, params)?;
+        match self.await_response(method, &rx) {
+            Ok(reply) => reply,
+            Err(error) => self
+                .late_reply(&thread_id, &rx)
+                .unwrap_or(Err(InputError::Unconfirmed(error))),
+        }
+        .map(Self::result_of)
+    }
+
+    // WHY: Codex runs one thread's requests in order, so once it answers a later one, the reply to
+    // the input before it has been written.
+    fn late_reply(&self, thread_id: &Value, rx: &Receiver<Reply>) -> Option<Reply> {
+        let _ = self.send_request_within(
+            "thread/goal/get",
+            json!({ "threadId": thread_id }),
+            std::time::Instant::now() + LATE_ANSWER_WITHIN,
+        );
+        rx.try_recv().ok()
     }
 
     pub fn send_request_within(
@@ -303,7 +338,7 @@ impl AppServerClient {
     ) -> Result<Value, String> {
         let (id, rx) = self.dispatch(method, params)?;
         match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(response) => response.and_then(Self::result_of),
+            Ok(response) => response.map(Self::result_of).map_err(String::from),
             Err(_) => {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&id);
@@ -343,7 +378,7 @@ impl AppServerClient {
             }
             let wait = deadline.saturating_duration_since(std::time::Instant::now());
             match rx.recv_timeout(wait.min(Duration::from_millis(250))) {
-                Ok(result) => break check().and(result),
+                Ok(result) => break check().and(result.map_err(String::from)),
                 Err(RecvTimeoutError::Disconnected) => {
                     break Err(format!(
                         "codex app-server closed before answering: {method}"
@@ -358,25 +393,25 @@ impl AppServerClient {
         result
     }
 
-    fn normalize_reply(message: Value) -> Result<Value, String> {
+    fn normalize_reply(message: Value) -> Reply {
         match message.get("error") {
-            Some(error) => Err(error.to_string()),
+            Some(error)
+                if error["code"]
+                    .as_i64()
+                    .is_some_and(|code| NOT_PROCESSED_ERROR_CODES.contains(&code)) =>
+            {
+                Err(InputError::NotAccepted(error.to_string()))
+            }
+            Some(error) => Err(InputError::Unconfirmed(error.to_string())),
             None => Ok(message),
         }
     }
 
-    fn result_of(message: Value) -> Result<Value, String> {
-        match message.get("error") {
-            Some(error) => Err(error.to_string()),
-            None => Ok(message["result"].clone()),
-        }
+    fn result_of(message: Value) -> Value {
+        message["result"].clone()
     }
 
-    fn dispatch(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<(u64, Receiver<Result<Value, String>>), String> {
+    fn dispatch(&self, method: &str, params: Value) -> Result<(u64, Receiver<Reply>), InputError> {
         let id = {
             let mut guard = self
                 .next_id
@@ -402,11 +437,7 @@ impl AppServerClient {
         Ok((id, rx))
     }
 
-    fn await_response(
-        &self,
-        method: &str,
-        rx: &Receiver<Result<Value, String>>,
-    ) -> Result<Result<Value, String>, String> {
+    fn await_response(&self, method: &str, rx: &Receiver<Reply>) -> Result<Reply, String> {
         let timed_out = || format!("{REQUEST_TIMED_OUT}{method}");
         let RequestTimeouts {
             sample_after,
@@ -481,6 +512,7 @@ impl AppServerClient {
             "method": method,
             "params": params,
         }))
+        .map_err(String::from)
     }
 
     pub fn respond(&self, id: &Value, result: Value) -> Result<(), String> {
@@ -489,6 +521,7 @@ impl AppServerClient {
             "id": id.clone(),
             "result": result,
         }))
+        .map_err(String::from)
     }
 
     pub fn respond_error(&self, id: &Value, code: i32, message: &str) -> Result<(), String> {
@@ -500,6 +533,7 @@ impl AppServerClient {
                 "message": message,
             }
         }))
+        .map_err(String::from)
     }
 
     pub fn reply(&self, id: &Value, reply: ServerReply) -> Result<(), String> {
@@ -542,16 +576,32 @@ impl AppServerClient {
         }
     }
 
-    fn send_message(&self, msg: Value) -> Result<(), String> {
+    pub fn write_failed(&self) -> bool {
+        self.write_failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn send_message(&self, msg: Value) -> Result<(), InputError> {
         let mut guard = self
             .writer
             .lock()
             .map_err(|e| format!("Poisoned lock: {}", e))?;
+        // WHY: a failed write can leave half a line behind, and the next message would be read as
+        // its end.
+        if self.write_failed() {
+            return Err(InputError::not_accepted(
+                "an earlier write to Codex failed, so nothing more is written to it",
+            ));
+        }
         let writer = guard
             .as_mut()
-            .ok_or_else(|| "Codex stdin unavailable".to_string())?;
-        let line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
-        writeln!(writer, "{}", line).map_err(|e| e.to_string())
+            .ok_or_else(|| InputError::not_accepted("Codex stdin unavailable"))?;
+        let line =
+            serde_json::to_string(&msg).map_err(|e| InputError::NotAccepted(e.to_string()))?;
+        writeln!(writer, "{}", line).map_err(|e| {
+            self.write_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            InputError::Unconfirmed(e.to_string())
+        })
     }
 }
 
@@ -571,6 +621,9 @@ impl ScriptedAppServerWriter {
     fn process_line(&mut self, line: &[u8]) -> std::io::Result<()> {
         let request: Value = serde_json::from_slice(line).map_err(std::io::Error::other)?;
         self.requests.lock().unwrap().push(request.clone());
+        if request.get("method").is_none() {
+            return Ok(());
+        }
         let id = request
             .get("id")
             .and_then(Value::as_u64)
@@ -581,7 +634,9 @@ impl ScriptedAppServerWriter {
             .unwrap()
             .remove(&id)
             .ok_or_else(|| std::io::Error::other("scripted request had no pending waiter"))?;
-        let response = (self.respond)(&request).and_then(AppServerClient::normalize_reply);
+        let response = (self.respond)(&request)
+            .map_err(InputError::Unconfirmed)
+            .and_then(AppServerClient::normalize_reply);
         let _ = tx.send(response);
         Ok(())
     }
@@ -866,6 +921,105 @@ mod tests {
 
         assert_eq!(result, json!({"ok": true}));
         assert!(sampler.pids.lock().unwrap().is_empty());
+    }
+
+    struct SlowThread {
+        pending: Arc<Mutex<PendingMap>>,
+        held: Option<u64>,
+        answers_late: bool,
+        written: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Write for SlowThread {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let Ok(request) = serde_json::from_slice::<Value>(buf) else {
+                return Ok(buf.len());
+            };
+            let id = request["id"].as_u64().unwrap();
+            let method = request["method"].as_str().unwrap().to_string();
+            self.written.lock().unwrap().push(method.clone());
+            if method == "turn/start" {
+                self.held = Some(id);
+                return Ok(buf.len());
+            }
+            let answer = |id: u64| {
+                let reply = Ok(json!({"id": id, "result": {"turn": {"id": "late"}}}));
+                let waiter = self.pending.lock().unwrap().remove(&id);
+                let _ = waiter.unwrap().send(reply);
+            };
+            if let (true, Some(held)) = (self.answers_late, self.held) {
+                answer(held);
+            }
+            answer(id);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_slow_reply_is_taken_once_the_thread_answers_a_later_request() {
+        for answers_late in [true, false] {
+            let pending: Arc<Mutex<PendingMap>> = Default::default();
+            let written: Arc<Mutex<Vec<String>>> = Default::default();
+            let writer = std::io::LineWriter::new(SlowThread {
+                pending: pending.clone(),
+                held: None,
+                answers_late,
+                written: written.clone(),
+            });
+            let client = AppServerClient::new(None, Box::new(writer), pending, unbounded().1, None)
+                .with_stack_sampling(
+                    FakeSampler::new(Duration::ZERO, Err("no sample".into())),
+                    Duration::from_millis(1),
+                    Duration::from_millis(5),
+                    None,
+                );
+            let reply = client.send_input("turn/start", json!({"threadId": "t"}));
+            match reply {
+                Ok(value) => {
+                    assert!(answers_late);
+                    assert_eq!(value["turn"]["id"], "late");
+                }
+                Err(error) => {
+                    assert!(!answers_late, "{error}");
+                    assert!(matches!(error, InputError::Unconfirmed(_)));
+                }
+            }
+            assert_eq!(*written.lock().unwrap(), ["turn/start", "thread/goal/get"]);
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_failed_write() {
+        struct FailsOnce(Arc<Mutex<usize>>);
+        impl Write for FailsOnce {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                *self.0.lock().unwrap() += 1;
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let writes = Arc::new(Mutex::new(0));
+        let client = AppServerClient::new(
+            None,
+            Box::new(FailsOnce(writes.clone())),
+            Default::default(),
+            unbounded().1,
+            None,
+        );
+        assert!(matches!(
+            client.send_message(json!({})),
+            Err(InputError::Unconfirmed(_))
+        ));
+        assert!(matches!(
+            client.send_message(json!({})),
+            Err(InputError::NotAccepted(_))
+        ));
+        assert_eq!(*writes.lock().unwrap(), 1);
     }
 
     #[test]

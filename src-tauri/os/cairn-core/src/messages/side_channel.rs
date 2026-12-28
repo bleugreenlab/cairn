@@ -27,6 +27,9 @@ pub enum SideChannelOrigin {
     WriteOutcome {
         write: String,
     },
+    RefusedResult {
+        wait_id: String,
+    },
 }
 
 pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 4] = [
@@ -125,6 +128,7 @@ impl SideChannelOrigin {
             }
             Self::DurableWait { .. } => crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
             Self::WriteOutcome { .. } => crate::orchestrator::wakes::SOURCE_KIND_WRITE_OUTCOME,
+            Self::RefusedResult { .. } => crate::orchestrator::wakes::SOURCE_KIND_REFUSED_RESULT,
         }
     }
 }
@@ -192,7 +196,8 @@ impl SideChannelNotice {
             SideChannelOrigin::RunBatch { .. }
             | SideChannelOrigin::InferenceVerification { .. }
             | SideChannelOrigin::DurableWait { .. }
-            | SideChannelOrigin::WriteOutcome { .. } => self.content.clone(),
+            | SideChannelOrigin::WriteOutcome { .. }
+            | SideChannelOrigin::RefusedResult { .. } => self.content.clone(),
         }
     }
 
@@ -295,6 +300,9 @@ pub fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> Sid
     } else if wake.source_kind == crate::orchestrator::wakes::SOURCE_KIND_WRITE_OUTCOME {
         let write = source_ref.unwrap_or_default();
         (SideChannelOrigin::WriteOutcome { write }, rendered)
+    } else if wake.source_kind == crate::orchestrator::wakes::SOURCE_KIND_REFUSED_RESULT {
+        let wait_id = source_ref.unwrap_or_default();
+        (SideChannelOrigin::RefusedResult { wait_id }, rendered)
     } else if wake.source_kind == "issue_comment" {
         let (source, content) = parse_issue_notice_content(
             rendered,

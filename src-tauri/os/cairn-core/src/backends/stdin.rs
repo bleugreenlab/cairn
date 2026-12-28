@@ -2,8 +2,8 @@ use crate::agent_process::process::{
     AgentProcessState, GoalPauseClaim, PauseIntent, SessionControl,
 };
 use cairn_models::interface::session::{
-    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InputAuthor, InterruptCause,
-    SessionInput,
+    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InputAuthor, InputError,
+    InterruptCause, SessionInput,
 };
 
 fn with_session_control<T, F>(
@@ -169,14 +169,88 @@ pub enum InputDeliveryError {
     BeforeSend(String),
     #[error("{0}")]
     Refused(String),
+    #[error("{0}")]
+    Unconfirmed(String),
+}
+
+impl From<InputError> for InputDeliveryError {
+    fn from(error: InputError) -> Self {
+        match error {
+            InputError::NotAccepted(reason) => Self::Refused(reason),
+            InputError::Unconfirmed(reason) => Self::Unconfirmed(reason),
+        }
+    }
 }
 
 impl From<InputDeliveryError> for String {
     fn from(error: InputDeliveryError) -> Self {
         match error {
-            InputDeliveryError::BeforeSend(reason) | InputDeliveryError::Refused(reason) => reason,
+            InputDeliveryError::BeforeSend(reason)
+            | InputDeliveryError::Refused(reason)
+            | InputDeliveryError::Unconfirmed(reason) => reason,
         }
     }
+}
+
+// WHY: a prompt the provider may still start would race anything sent after it, and a turn that
+// announces itself does not say which prompt it answers, so only a new process lifts this.
+fn deliver<T>(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    send: impl FnOnce(&mut dyn SessionControl, &mut GoalPauseClaim) -> Result<T, InputDeliveryError>,
+) -> Result<T, InputDeliveryError> {
+    if process_state.input_unconfirmed(run_id) {
+        return Err(InputDeliveryError::BeforeSend(format!(
+            "run {run_id} takes no more input: its provider never confirmed the last prompt"
+        )));
+    }
+    let delivered = with_session_control(process_state, run_id, |control, claim| {
+        Ok(send(control, claim))
+    })
+    .map_err(InputDeliveryError::BeforeSend)?;
+    if matches!(delivered, Err(InputDeliveryError::Unconfirmed(_))) {
+        process_state.mark_input_unconfirmed(run_id);
+    }
+    if delivered.is_err() && connection_failed(process_state, run_id) {
+        if let Some(attachment) = process_state.pooled_attachment(run_id) {
+            let _ = attachment.server().check_health();
+        }
+        // WHY: nothing was written, and recovery gives this session a new connection to retry on.
+        if let Err(InputDeliveryError::Refused(reason)) = delivered {
+            return Err(InputDeliveryError::BeforeSend(reason));
+        }
+    }
+    delivered
+}
+
+pub(crate) fn connection_failed(process_state: &AgentProcessState, run_id: &str) -> bool {
+    with_codex(process_state, run_id, |codex| Ok(codex.connection_failed()))
+        .is_ok_and(|failed| failed == Some(true))
+}
+
+fn with_codex<T>(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    ask: impl FnOnce(&cairn_models::session::codex::CodexControl) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    with_session_control(process_state, run_id, |control, _claim| {
+        control
+            .as_any_mut()
+            .downcast_mut::<cairn_models::session::codex::CodexControl>()
+            .map(|codex| ask(codex))
+            .transpose()
+    })
+}
+
+pub(crate) fn serves_a_turn(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, String> {
+    with_codex(process_state, run_id, |codex| {
+        codex.turns_in_progress(deadline)
+    })
+    .map(|turns| turns.is_some_and(|turns| !turns.is_empty()))
 }
 
 pub fn send_user_message(
@@ -187,17 +261,16 @@ pub fn send_user_message(
     parent_tool_use_id: Option<&str>,
     author: InputAuthor,
 ) -> Result<(), InputDeliveryError> {
-    with_session_control(process_state, run_id, |control, _claim| {
-        Ok(control
+    deliver(process_state, run_id, |control, _claim| {
+        control
             .send(&SessionInput {
                 content,
                 session_id,
                 parent_tool_use_id,
                 author,
             })
-            .map_err(InputDeliveryError::Refused))
+            .map_err(InputDeliveryError::from)
     })
-    .map_err(InputDeliveryError::BeforeSend)?
 }
 
 // WHY: Hold the same claim across delivery and lift so a stop cannot stake its own claim between them.
@@ -213,8 +286,8 @@ pub fn send_user_message_reactivating_goal(
     runnable: JobRunnable,
     intent: GoalIntent,
 ) -> Result<GoalReactivationResult, InputDeliveryError> {
-    with_session_control(process_state, run_id, |control, claim| {
-        Ok(super::codex::deliver_and_reactivate_app_server_goal(
+    deliver(process_state, run_id, |control, claim| {
+        super::codex::deliver_and_reactivate_app_server_goal(
             control,
             claim,
             &SessionInput {
@@ -226,9 +299,8 @@ pub fn send_user_message_reactivating_goal(
             trigger,
             runnable,
             intent,
-        ))
+        )
     })
-    .map_err(InputDeliveryError::BeforeSend)?
 }
 
 // WHY: Read under launch authority so the receipt still names the delivery just made.

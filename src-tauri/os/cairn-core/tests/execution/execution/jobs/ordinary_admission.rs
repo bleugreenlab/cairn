@@ -2204,15 +2204,16 @@ pub(super) mod tests {
         use super::super::lifecycle::testing::{assert_exact_delivery_refusal, RefusingControl};
 
         let reason = "queued warm handoff refused this prompt";
-        for (has_control, refused, is_operator) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, false),
-            (true, true, true),
-            (true, false, true),
+        for (has_control, refused, is_operator, unwritable) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, false, true, false),
+            (true, true, false, true),
         ] {
             let (orch, request, mut snapshot) = lifecycle_fixture(&format!(
-                "ordinary-warm-race-wake-{has_control}-{refused}-{is_operator}.db"
+                "ordinary-warm-race-wake-{has_control}-{refused}-{is_operator}-{unwritable}.db"
             ))
             .await;
             snapshot.initial_input_is_operator = is_operator;
@@ -2225,6 +2226,8 @@ pub(super) mod tests {
                 INSERT INTO events(id, run_id, turn_id, sequence, timestamp, event_type, data, created_at)
                   VALUES('warm-input-event','cold','t',3,2,'user',
                          '{"queuedMessageId":"warm-input","raw":{"continuation_queue_claim":true}}',2);
+                INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,kind,state,created_at,resolved_at,resolution_json,successor_turn_id)
+                  VALUES('w','j','cold','s','t','tool','{"kind":"duration"}','duration','resolved',1,1,'the waited result','t');
                 "#,
             ).await.unwrap();
             let delivered = Arc::new(Mutex::new(Vec::new()));
@@ -2259,6 +2262,14 @@ pub(super) mod tests {
                 CountingBackend(starts.clone()),
             ));
 
+            if unwritable {
+                exclusive_ddl(
+                    &orch,
+                    "CREATE TRIGGER unwritable_notice BEFORE INSERT ON suppressed_wakes
+                     WHEN NEW.source_kind='refused_result' BEGIN SELECT RAISE(ABORT, 'unwritable'); END;",
+                )
+                .await;
+            }
             let identity = orch.process_state.capture_process_identity("warm").unwrap();
             let result = super::start_leased(
                 &orch,
@@ -2279,14 +2290,60 @@ pub(super) mod tests {
                 continue;
             }
             let error = result.expect_err("the warm process did not take the prompt");
-            assert_eq!(delivery_returned(&orch, "j", "t").await, !has_control);
+            if unwritable {
+                assert_eq!(
+                    text(&orch, "SELECT state FROM turns WHERE id='t'").await,
+                    "running"
+                );
+                exclusive_ddl(&orch, "DROP TRIGGER unwritable_notice").await;
+                let settled = "SELECT t.state || ':' || (SELECT COUNT(*) FROM events WHERE id='warm-input-event')
+                                 || ':' || (SELECT COUNT(*) FROM suppressed_wakes WHERE source_ref='w')
+                                 FROM turns t WHERE t.id='t'";
+                for _ in 0..500 {
+                    if text(&orch, settled).await != "running:1:0" {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    text(&orch, settled).await,
+                    "failed:0:1",
+                    "the failure, the returned claim and the kept result land together"
+                );
+                continue;
+            }
             assert_eq!(
-                orch.db.local.query_opt_text(
+                text(
+                    &orch,
+                    "SELECT status || ':' || exit_reason FROM runs WHERE id='cold'"
+                )
+                .await,
+                "exited:warm_race_reused",
+                "the cold run that lost the race is closed even when the warm send fails"
+            );
+            assert!(
+                text(
+                    &orch,
+                    "SELECT content FROM suppressed_wakes WHERE source_kind='refused_result' AND delivered_at IS NULL"
+                )
+                .await
+                .contains("the waited result"),
+                "the wait's result outlives the turn that could not deliver it"
+            );
+            assert!(
+                delivery_returned(&orch, "j", "t").await,
+                "a prompt the agent never got consumes nothing it carried"
+            );
+            assert!(orch
+                .db
+                .local
+                .query_opt_text(
                     "SELECT id FROM queued_messages WHERE id='warm-input' AND delivered_at IS NULL",
                     (),
-                ).await.unwrap().is_some(),
-                !has_control,
-            );
+                )
+                .await
+                .unwrap()
+                .is_some());
             assert_eq!(started(&receipt_reads), 0);
             assert_eq!(
                 orch.process_state.get_occupancy("warm"),
@@ -2346,6 +2403,107 @@ pub(super) mod tests {
             assert!(!inputs[1].contains("queued hello"));
             assert_eq!(started(&receipt_reads), 1);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_result_deferred_behind_an_unconfirmed_turn_starts_its_own_turn_when_that_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (orch, request, snapshot) = lifecycle_fixture("ordinary-deferred-result.db").await;
+        seed_builder_execution_snapshot(&orch).await;
+        orch.mark_startup_recovery_ready();
+        orch.db.local.execute_script(
+            r#"
+            INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at)
+              VALUES('warm','p','i','j','s','live',1,1,1);
+            INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,kind,state,created_at,resolved_at,resolution_json,successor_turn_id)
+              VALUES('w','j','cold','s','t','tool','{"kind":"duration"}','duration','resolved',1,1,'the waited result','t');
+            "#,
+        ).await.unwrap();
+        let working = Arc::new(AtomicBool::new(true));
+        let still_working = working.clone();
+        let client = Arc::new(
+            cairn_models::codex::app_server::AppServerClient::for_test_responding(
+                move |request| match request["method"].as_str() {
+                    Some("thread/read") => {
+                        let turns = if still_working.load(Ordering::SeqCst) {
+                            serde_json::json!([{"id": "unconfirmed", "status": "inProgress"}])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        Ok(
+                            serde_json::json!({"result": {"thread": {"id": "native", "turns": turns}}}),
+                        )
+                    }
+                    _ => Ok(serde_json::json!({"result": {}})),
+                },
+                Default::default(),
+            ),
+        );
+        let control: Box<dyn cairn_core::internal::agent_process::process::SessionControl> =
+            Box::new(cairn_models::session::codex::CodexControl::new(
+                client,
+                "native".into(),
+                "/tmp".into(),
+                None,
+                None,
+                None,
+                Arc::new(Mutex::new(None)),
+            ));
+        let handle = cairn_core::internal::agent_process::process::RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(control))),
+            Some("s".into()),
+            Some("j".into()),
+        );
+        orch.process_state
+            .register_process("warm".into(), handle)
+            .unwrap();
+        orch.process_state.transition_to_warm("warm");
+        orch.process_state.mark_input_unconfirmed("warm");
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        let _backend =
+            cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(CountingBackend(counted.clone())),
+            );
+
+        let leased = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::start_leased(&leased, super::OrdinaryLease::Private(request), snapshot)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let owed = "SELECT source_kind || ':' || (delivered_at IS NULL) FROM suppressed_wakes
+                     WHERE source_ref='w' AND content LIKE '%the waited result%'";
+        assert_eq!(text(&orch, owed).await, "durable_wait:1");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(started(&starts), 0, "the unconfirmed turn is still working");
+        assert_eq!(text(&orch, owed).await, "durable_wait:1");
+
+        orch.db
+            .local
+            .execute(
+                "UPDATE turns SET ended_at=ended_at-120, updated_at=updated_at-120 WHERE id='t'",
+                (),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            text(&orch, owed).await,
+            "durable_wait:1",
+            "with its launch backoff over, only the working turn holds the result back"
+        );
+        working.store(false, Ordering::SeqCst);
+        for _ in 0..500 {
+            if text(&orch, owed).await == "durable_wait:0" {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("nothing carried the deferred result after the turn ahead of it ended");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7148,6 +7306,8 @@ pub(super) mod tests {
         assert!(successor_of(&orch, "r1").await.is_some());
 
         let attempt = cairn_core::internal::backends::start_attempt::StartAttempt {
+            input_unconfirmed: None,
+            input_refused: false,
             phase: cairn_core::internal::backends::start_attempt::StartPhase::Handshake,
             handshake_started_at: Some(chrono::Utc::now().timestamp()),
             handshake_timeout_reaped: Some(true),
@@ -7215,6 +7375,8 @@ pub(super) mod tests {
         let (orch, snapshot) = empty_lane_fixture("host-offline-unrestorable.db", roomy_gc()).await;
         let hold = go_offline(&orch).await;
         let attempt = cairn_core::internal::backends::start_attempt::StartAttempt {
+            input_unconfirmed: None,
+            input_refused: false,
             phase: cairn_core::internal::backends::start_attempt::StartPhase::Handshake,
             handshake_started_at: Some(chrono::Utc::now().timestamp()),
             handshake_timeout_reaped: Some(true),

@@ -585,16 +585,20 @@ impl Session {
 
     pub fn open_as(&mut self, text: &str, author: InputAuthor) -> Result<(), String> {
         self.opened = true;
-        self.control.open_turn(&MessageContent::text(text), author)
+        self.control
+            .open_turn(&MessageContent::text(text), author)
+            .map_err(String::from)
     }
 
     pub fn send_as(&mut self, text: &str, author: InputAuthor) -> Result<(), String> {
-        self.control.send(&SessionInput {
-            content: &MessageContent::text(text),
-            session_id: &self.session_id,
-            parent_tool_use_id: None,
-            author,
-        })
+        self.control
+            .send(&SessionInput {
+                content: &MessageContent::text(text),
+                session_id: &self.session_id,
+                parent_tool_use_id: None,
+                author,
+            })
+            .map_err(String::from)
     }
 
     pub fn until(
@@ -735,11 +739,18 @@ impl Drop for Session {
 struct Closed;
 
 impl SessionControl for Closed {
-    fn open_turn(&mut self, _: &MessageContent, _: InputAuthor) -> Result<(), String> {
-        Err("closed".to_string())
+    fn open_turn(
+        &mut self,
+        _: &MessageContent,
+        _: InputAuthor,
+    ) -> Result<(), cairn_models::interface::session::InputError> {
+        Err("closed".to_string().into())
     }
-    fn send(&mut self, _: &SessionInput<'_>) -> Result<(), String> {
-        Err("closed".to_string())
+    fn send(
+        &mut self,
+        _: &SessionInput<'_>,
+    ) -> Result<(), cairn_models::interface::session::InputError> {
+        Err("closed".to_string().into())
     }
     fn interrupt(
         &mut self,

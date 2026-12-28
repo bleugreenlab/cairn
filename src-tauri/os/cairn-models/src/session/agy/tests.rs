@@ -719,7 +719,10 @@ fn warmup_times_out_cleanly_if_tools_are_never_listed() {
         .control
         .open_turn(&MessageContent::text("hello"), InputAuthor::Operator)
         .unwrap_err();
-    assert!(err.contains("timed out"), "{err}");
+    assert!(
+        matches!(&err, InputError::NotAccepted(reason) if reason.contains("timed out")),
+        "{err}"
+    );
 }
 
 const COLD_IMAGE: &str = "cairn://p/contract/1/images/2";
@@ -1826,7 +1829,10 @@ fn a_readiness_file_from_an_earlier_launch_never_counts() {
         .control
         .open_turn(&MessageContent::text("hello"), InputAuthor::Operator)
         .unwrap_err();
-    assert!(err.contains("timed out"), "{err}");
+    assert!(
+        matches!(&err, InputError::NotAccepted(reason) if reason.contains("timed out")),
+        "{err}"
+    );
     assert!(second_tools
         .files()
         .iter()

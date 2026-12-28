@@ -1848,6 +1848,1042 @@ fn owned_active_requests(requests: &OwnedGoalRequests) -> usize {
         })
         .count()
 }
+fn refuse_owned_turn_starts(
+    orch: &Orchestrator,
+    record: &Record,
+    requests: &OwnedGoalRequests,
+    replies: Vec<Result<serde_json::Value, String>>,
+) -> Arc<AtomicBool> {
+    let replies = Mutex::new(std::collections::VecDeque::from(replies));
+    let late_turn = Arc::new(AtomicBool::new(false));
+    let late = late_turn.clone();
+    let client = Arc::new(
+        cairn_models::codex::app_server::AppServerClient::for_test_responding(
+            move |request| {
+                match request["method"].as_str().unwrap() {
+                "thread/goal/get" => Ok(serde_json::json!({"result":{"goal":null}})),
+                "turn/interrupt" => {
+                    if request["params"]["turnId"] == "late" {
+                        late.store(false, Ordering::SeqCst);
+                    }
+                    Ok(serde_json::Value::Null)
+                }
+                "thread/read" => {
+                    let turns = if late.load(Ordering::SeqCst) {
+                        serde_json::json!([{"id":"late","status":"inProgress"}])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    Ok(serde_json::json!({"result":{"thread":{"id":"native-thread","turns":turns}}}))
+                }
+                "turn/start"
+                    if request["params"]["input"][0]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.chars().count() > 1 << 20) =>
+                {
+                    Ok(serde_json::json!({"error":{"code":-32602,"message":"Input exceeds the maximum length of 1048576 characters."}}))
+                }
+                "turn/start" => replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    Ok(serde_json::json!({"result":{"turn":{"id":cairn_common::ids::mint_child("provider")}}}))
+                }),
+                method => Err(format!("unexpected refused-turn fixture method: {method}")),
+            }
+            },
+            requests.clone(),
+        ),
+    );
+    let stdin: Box<dyn cairn_core::internal::agent_process::process::SessionControl> =
+        Box::new(cairn_models::session::codex::CodexControl::new(
+            client,
+            "native-thread".into(),
+            "/tmp/project".into(),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(Some("provider-predecessor".into()))),
+        ));
+    let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(stdin))),
+        Some(record.session_id.clone()),
+        Some(record.job_id.clone()),
+    );
+    handle.backend = Some("codex".into());
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register(record.run_id.clone(), handle);
+    orch.process_state
+        .set_current_turn_id(&record.run_id, Some(&record.turn_id));
+    late_turn
+}
+fn turn_start_refusal() -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({"error":{"code":-32600,"message":"thread is not ready"}}))
+}
+fn waited_batch(record: &Record) -> Record {
+    Record {
+        condition: Condition::Batch {
+            uri: "cairn://p/prj/1/1/builder/calls/7".into(),
+            request_id: "waited-request".into(),
+            job_id: record.job_id.clone(),
+            project: "prj".into(),
+        },
+        ..record.clone()
+    }
+}
+async fn park_waited_batch(orch: &Orchestrator, record: &Record) {
+    assert!(
+        suspend(orch, &orch.db.local, record)
+            .await
+            .unwrap()
+            .parked()
+            .await
+    );
+}
+#[tokio::test]
+async fn an_oversized_wait_result_resumes_with_its_end_and_the_address_of_the_rest() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    let result = format!(
+        "Batch settled: failed.\n{}error: the final failure\n",
+        "noisy build line\n".repeat(140_000)
+    );
+    assert!(result.len() > 2_000_000);
+    drive_resolution(&orch, &orch.db.local, &record, &result, false).await;
+    let prompts = owned_prompts(&requests);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].len() <= 110_000, "{}", prompts[0].len());
+    for expected in [
+        "Batch settled: failed.",
+        "error: the final failure",
+        "elided",
+        "cairn://p/prj/1/1/builder/calls/7",
+    ] {
+        assert!(prompts[0].contains(expected), "missing {expected}");
+    }
+    assert_eq!(
+        load_resolution(&orch.db.local, &record.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .as_deref(),
+        Some(result.as_str()),
+        "only the prompt is cut"
+    );
+}
+#[tokio::test]
+async fn a_refused_resume_is_retried_and_delivered_once() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(&orch, &record, &requests, vec![turn_start_refusal()]);
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    crate::common::enqueue_steer(&orch.db.local, "q-1", "a folded message").await;
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO suppressed_wakes (id,job_id,source_kind,source_ref,fact_kind,content,created_at,updated_at) VALUES ('run-batch:waited-request','job-1','run_batch','waited-request','message','your batch finished',unixepoch(),unixepoch())",
+            (),
+        )
+        .await
+        .unwrap();
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    let prompts = owned_prompts(&requests);
+    assert_eq!(prompts.len(), 2, "the refused prompt is sent again");
+    for prompt in &prompts {
+        assert_eq!(prompt.matches("the waited result").count(), 1);
+        assert_eq!(prompt.matches("a folded message").count(), 1);
+        assert!(
+            !prompt.contains("your batch finished"),
+            "the batch's own notice repeats the result"
+        );
+    }
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE json_extract(data,'$.queuedMessageId')='q-1'",
+                (),
+            )
+            .await
+            .unwrap(),
+        Some(1),
+        "the refused attempt leaves no second copy in the transcript"
+    );
+    assert_eq!(
+        load_resolution(&orch.db.local, &record.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        "resolved"
+    );
+    assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
+}
+async fn refused_results(orch: &Orchestrator) -> Vec<(String, Option<i64>)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT content, delivered_at FROM suppressed_wakes WHERE job_id='job-1' AND source_kind='refused_result'",
+            (),
+            |row| Ok((row.text(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .unwrap()
+}
+async fn successor_state(orch: &Orchestrator, record: &Record) -> (String, Option<String>) {
+    orch.db
+        .local
+        .query_one(
+            "SELECT t.state, t.failure_reason FROM agent_waits w JOIN turns t ON t.id=w.successor_turn_id WHERE w.id=?1",
+            (record.id.clone(),),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap()
+}
+async fn open_failures(orch: &Orchestrator) -> i64 {
+    orch.db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM operator_notifications n JOIN agent_waits w ON w.successor_turn_id=n.source_id WHERE n.kind='agent_failed' AND n.cause_open=1 AND n.job_id='job-1'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+#[tokio::test]
+async fn a_resume_refused_every_time_fails_its_turn_and_keeps_the_result_for_the_next() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(
+        &orch,
+        &record,
+        &requests,
+        std::iter::repeat_with(turn_start_refusal).take(8).collect(),
+    );
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+
+    let (state, reason) = successor_state(&orch, &record).await;
+    assert_eq!(state, "failed");
+    assert!(reason.unwrap().contains("thread is not ready"));
+    assert_eq!(owned_prompts(&requests).len(), 8);
+    assert_eq!(active_wait_count(&orch).await, 0);
+    assert_eq!(owned_event_data(&orch, "system:error").await.len(), 1);
+    assert_eq!(open_failures(&orch).await, 1);
+    let kept = refused_results(&orch).await;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].1.is_none());
+
+    cairn_core::internal::runs::batches::detached::sweep_unreported(&orch).await;
+    assert_eq!(
+        owned_prompts(&requests).len(),
+        8,
+        "no sweep wakes the job for a result its provider refuses"
+    );
+    orch.db
+        .local
+        .execute(
+            "UPDATE suppressed_wakes SET created_at=created_at-3*86400 WHERE source_kind='refused_result'",
+            (),
+        )
+        .await
+        .unwrap();
+
+    for expected in [1, 0] {
+        deliver_owned_attention(&orch, true).await;
+        let prompts = owned_prompts(&requests);
+        assert_eq!(
+            prompts.last().unwrap().matches("the waited result").count(),
+            expected
+        );
+        finish_owned_delivery(&orch).await;
+    }
+}
+#[tokio::test]
+async fn a_task_whose_resume_fails_releases_its_caller_and_its_late_turn_is_stopped() {
+    for unconfirmed in [false, true] {
+        assert_failed_task_resume_releases_its_caller(unconfirmed).await;
+    }
+}
+async fn assert_failed_task_resume_releases_its_caller(unconfirmed: bool) {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    let snapshot = serde_json::json!({
+        "recipe": {"id": "r", "name": "R", "description": null, "trigger": "manual", "edges": [],
+            "nodes": [{"id": "child-node", "nodeType": "agent", "name": "Child", "position": {"x": 0.0, "y": 0.0}}]},
+        "agents": {}, "skills": {}, "createdAt": 0,
+        "triggerContext": {"issueId": "i", "projectId": "p", "triggerType": "manual"},
+        "delegatedPackets": [{
+            "id": "pkt-1", "parentJobId": "j-parent", "parentTurnId": "anchor",
+            "parentToolUseId": "tool-parent", "origin": "task_tool", "title": "Explore",
+            "problemStatement": "x", "agentConfigId": "Explore", "ownership": {"cwd": "/tmp"},
+            "outputContract": {"schemaType": "return"}, "resultArtifactJobId": "job-1",
+            "status": "running", "taskIndex": 0, "createdAt": 0
+        }],
+    })
+    .to_string();
+    let db = &orch.db.local;
+    db.execute(
+        "UPDATE executions SET snapshot=?1 WHERE id='e'",
+        (snapshot,),
+    )
+    .await
+    .unwrap();
+    db.execute_script(
+        "INSERT INTO jobs (id,execution_id,issue_id,project_id,status,created_at,updated_at) VALUES ('j-parent','e','i','p','running',1,1);
+         INSERT INTO sessions (id,job_id,status,created_at,updated_at) VALUES ('s-parent','j-parent','open',1,1);
+         INSERT INTO turns (id,session_id,job_id,sequence,state,yield_reason,start_reason,created_at,updated_at) VALUES ('anchor','s-parent','j-parent',1,'yielded','dependency_wait','initial',1,1);
+         INSERT INTO turns (id,session_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at) VALUES ('succ','s-parent','j-parent',2,'anchor','pending','dependency_unblock',1,1);
+         UPDATE jobs SET current_turn_id='succ' WHERE id='j-parent';
+         UPDATE jobs SET parent_job_id='j-parent', recipe_node_id='child-node' WHERE id='job-1';",
+    )
+    .await
+    .unwrap();
+    let replies = if unconfirmed {
+        vec![Err("the reply was lost".into())]
+    } else {
+        std::iter::repeat_with(turn_start_refusal).take(8).collect()
+    };
+    refuse_owned_turn_starts(&orch, &record, &requests, replies);
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    drive_resolution(&orch, db, &record, "the waited result", false).await;
+    assert_eq!(successor_state(&orch, &record).await.0, "failed");
+    for _ in 0..500 {
+        if turn_state_of(&orch, "succ").await != "pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        turn_state_of(&orch, "succ").await,
+        "complete",
+        "the caller's suspended turn is claimed for its resume"
+    );
+    if unconfirmed {
+        use cairn_session::backends::codex::runtime::{GoalTurnAdmission, GoalTurnFence};
+        assert!(matches!(
+            admit_late_turn(&orch),
+            Ok(Some(GoalTurnAdmission::Deferred {
+                fence: GoalTurnFence::JobEnded,
+                ..
+            }))
+        ));
+        assert!(interrupted_late_turn(&requests));
+    }
+}
+fn admit_late_turn(
+    orch: &Orchestrator,
+) -> Result<Option<cairn_session::backends::codex::runtime::GoalTurnAdmission>, String> {
+    cairn_core::internal::backends::codex::runtime::admit_native_goal_turn(
+        orch,
+        &orch.db.local,
+        "run-1",
+        Some("session-1"),
+        "late",
+        &orch
+            .process_state
+            .capture_process_identity("run-1")
+            .unwrap(),
+    )
+}
+fn interrupted_late_turn(requests: &OwnedGoalRequests) -> bool {
+    requests.lock().unwrap().iter().any(|request| {
+        request["method"] == "turn/interrupt" && request["params"]["turnId"] == "late"
+    })
+}
+#[tokio::test]
+async fn an_oversized_operator_message_reaches_the_agent_and_does_not_block_the_next() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(&orch, &record, &requests, Vec::new());
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE runs SET run_seq=1 WHERE id='run-1';
+             UPDATE turns SET state='complete' WHERE id='pred-turn';",
+        )
+        .await
+        .unwrap();
+    orch.process_state.transition_to_warm("run-1");
+    let long = format!("first words\n{}last words", "his line\n".repeat(150_000));
+    for message in [long.as_str(), "an ordinary message"] {
+        continue_job_impl(
+            cairn_core::execution::jobs::WakeCause::Operator,
+            &orch,
+            "job-1",
+            Some(cairn_core::execution::jobs::ResumeMessage::operator(
+                message,
+            )),
+            None,
+            None,
+        )
+        .unwrap();
+        finish_owned_delivery(&orch).await;
+    }
+    let prompts = owned_prompts(&requests);
+    assert_eq!(prompts.len(), 2);
+    for expected in [
+        "first words",
+        "last words",
+        "cairn://p/prj/1/1/builder/chat/1/",
+    ] {
+        assert!(prompts[0].contains(expected), "missing {expected}");
+    }
+    assert!(prompts[1].contains("an ordinary message"));
+    assert!(!prompts[1].contains("his line"));
+    let stored = owned_event_data(&orch, "user").await;
+    assert!(
+        stored.iter().any(|event| event.len() > long.len()),
+        "the cited event keeps the whole message"
+    );
+}
+async fn lose_resume_reply() -> (Orchestrator, Record, OwnedGoalRequests, Arc<AtomicBool>) {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    let late_turn = refuse_owned_turn_starts(
+        &orch,
+        &record,
+        &requests,
+        vec![Err("the transport closed after turn/start".into())],
+    );
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    assert_eq!(owned_prompts(&requests).len(), 1);
+    (orch, record, requests, late_turn)
+}
+fn send_newer_message(orch: &Orchestrator) {
+    use cairn_core::messages::queued::{enqueue, DeliveryUrgency};
+    enqueue(
+        &orch.db.local,
+        "job-1",
+        "a newer message",
+        DeliveryUrgency::Queue,
+    )
+    .unwrap();
+    let _ = cairn_core::internal::messages::delivery::nudge_job_for_urgency(
+        orch,
+        "job-1",
+        DeliveryUrgency::Queue,
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_whose_reply_is_lost_fails_visibly_and_its_connection_takes_nothing_more() {
+    let (orch, record, requests, _) = lose_resume_reply().await;
+    let (state, reason) = successor_state(&orch, &record).await;
+    assert_eq!(state, "failed");
+    assert!(reason.unwrap().contains("delivery unconfirmed"));
+    assert_eq!(active_wait_count(&orch).await, 0);
+    assert_eq!(open_failures(&orch).await, 1);
+    let kept = refused_results(&orch).await;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].0.contains("cairn://p/prj/1/1/builder/calls/7"));
+    assert!(
+        !kept[0].0.contains("the waited result"),
+        "the agent may already have the result"
+    );
+
+    send_newer_message(&orch);
+    assert_eq!(owned_prompts(&requests).len(), 1);
+    assert_eq!(orch.process_state.has_process("run-1"), Some(false));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_turn_is_adopted_whether_it_starts_before_or_after_a_newer_message() {
+    for message_first in [false, true] {
+        let (orch, record, requests, late_turn) = lose_resume_reply().await;
+        late_turn.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            if message_first {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    admit_late_turn(&orch).unwrap();
+                });
+            } else {
+                admit_late_turn(&orch).unwrap();
+            }
+            send_newer_message(&orch);
+        });
+        assert_eq!(
+            owned_prompts(&requests).len(),
+            1,
+            "the newer message waits for the late turn (message first: {message_first})"
+        );
+        assert!(!interrupted_late_turn(&requests));
+        assert_eq!(successor_state(&orch, &record).await.0, "failed");
+        let current = orch.process_state.get_current_turn_id("run-1").unwrap();
+        assert_eq!(turn_state_of(&orch, &current).await, "running");
+        let db = &orch.db.local;
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT turn_id FROM events WHERE id='codex-goal-turn:late'",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(current)
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM queued_messages WHERE content='a newer message' AND delivered_at IS NULL",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(1)
+        );
+
+        late_turn.store(false, Ordering::SeqCst);
+        finish_owned_delivery(&orch).await;
+        send_newer_message(&orch);
+        assert_eq!(
+            owned_prompts(&requests).len(),
+            1,
+            "an admitted turn does not say which prompt it answers, so its connection stays closed"
+        );
+        assert_eq!(orch.process_state.has_process("run-1"), Some(false));
+    }
+}
+async fn await_process_gone(orch: &Orchestrator) {
+    for _ in 0..500 {
+        if orch.process_state.has_process("run-1") == Some(false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the unconfirmed process was never replaced");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_slow_to_announce_itself_is_never_stopped_and_what_waits_goes_after_it() {
+    let (orch, _, requests, late_turn) = lose_resume_reply().await;
+    late_turn.store(true, Ordering::SeqCst);
+    send_newer_message(&orch);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!interrupted_late_turn(&requests));
+    assert_eq!(owned_prompts(&requests).len(), 1);
+    assert_eq!(orch.process_state.has_process("run-1"), Some(true));
+
+    late_turn.store(false, Ordering::SeqCst);
+    await_process_gone(&orch).await;
+    assert!(!interrupted_late_turn(&requests));
+    assert_eq!(owned_prompts(&requests).len(), 1);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_before_a_failed_resume_is_settled_neither_resends_nor_loses_it() {
+    let (orch, record, requests, _) = lose_resume_reply().await;
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE agent_waits SET state='resolving',resolved_at=NULL WHERE state='resolved';
+             UPDATE jobs SET open_cairn_waits=open_cairn_waits+1 WHERE id='job-1';",
+        )
+        .await
+        .unwrap();
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", true).await;
+    assert_eq!(owned_prompts(&requests).len(), 1);
+    assert_eq!(active_wait_count(&orch).await, 0);
+    assert_eq!(refused_results(&orch).await.len(), 1);
+    assert_eq!(open_failures(&orch).await, 1);
+}
+async fn schema_change(orch: &Orchestrator, sql: &'static str) {
+    orch.db
+        .local
+        .exclusive(move |conn| {
+            Box::pin(async move {
+                conn.execute(sql, ()).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+}
+async fn notices_writable(orch: &Orchestrator, writable: bool) {
+    schema_change(
+        orch,
+        if writable {
+            "DROP TRIGGER unwritable_notice"
+        } else {
+            "CREATE TRIGGER unwritable_notice BEFORE INSERT ON suppressed_wakes
+             WHEN NEW.source_kind='refused_result' BEGIN SELECT RAISE(ABORT, 'unwritable'); END;"
+        },
+    )
+    .await;
+}
+async fn await_successor_failed(orch: &Orchestrator, record: &Record) {
+    for _ in 0..500 {
+        if successor_state(orch, record).await.0 == "failed" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nothing recorded the lost turn's failure");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_delivery_that_could_not_be_recorded_is_settled_later_without_sending_again() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(
+        &orch,
+        &record,
+        &requests,
+        vec![Err("the transport closed after turn/start".into())],
+    );
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    notices_writable(&orch, false).await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    assert_eq!(
+        successor_state(&orch, &record).await.0,
+        "running",
+        "no failure is recorded without the notice of its result"
+    );
+    assert_eq!(active_wait_count(&orch).await, 0);
+
+    refuse_owned_turn_starts(&orch, &record, &requests, Vec::new());
+    orch.process_state.set_current_turn_id("run-1", None);
+    orch.process_state.transition_to_warm("run-1");
+    assert!(
+        !orch.process_state.input_unconfirmed("run-1"),
+        "recovery replaced the connection, and with it any mark on it"
+    );
+    let settling = orch
+        .claim_terminal_completion("run-1", "another-turn")
+        .unwrap();
+    notices_writable(&orch, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        successor_state(&orch, &record).await.0,
+        "running",
+        "a run that is settling its turn is left to it"
+    );
+    drop(settling);
+    await_successor_failed(&orch, &record).await;
+    assert_eq!(owned_prompts(&requests).len(), 1);
+    assert_eq!(open_failures(&orch).await, 1);
+    let kept = refused_results(&orch).await;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].0.contains("cairn://p/prj/1/1/builder/calls/7"));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_turn_is_adopted_while_the_loss_before_it_is_still_unrecorded() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    let late_turn = refuse_owned_turn_starts(
+        &orch,
+        &record,
+        &requests,
+        vec![Err("the transport closed after turn/start".into())],
+    );
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    notices_writable(&orch, false).await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    assert_eq!(successor_state(&orch, &record).await.0, "running");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    late_turn.store(true, Ordering::SeqCst);
+    admit_late_turn(&orch).unwrap();
+    let current = orch.process_state.get_current_turn_id("run-1").unwrap();
+    let successor = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT successor_turn_id FROM agent_waits WHERE id=?1",
+            (record.id.clone(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        Some(&current),
+        successor.as_ref(),
+        "the start needs no write that the loss is still waiting for"
+    );
+
+    notices_writable(&orch, true).await;
+    for _ in 0..500 {
+        if !refused_results(&orch).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(refused_results(&orch).await.len(), 1);
+    assert_eq!(turn_state_of(&orch, &current).await, "running");
+    assert_eq!(open_failures(&orch).await, 0);
+    assert!(!interrupted_late_turn(&requests));
+    assert_eq!(owned_prompts(&requests).len(), 1);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loss_recorded_after_another_attempt_took_its_turn_changes_nothing() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(
+        &orch,
+        &record,
+        &requests,
+        vec![Err("the transport closed after turn/start".into())],
+    );
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    notices_writable(&orch, false).await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,created_at,updated_at)
+               SELECT 'later-run',project_id,issue_id,job_id,session_id,'live',created_at,updated_at FROM runs WHERE id='run-1';
+             UPDATE turns SET run_id='later-run' WHERE id=(SELECT successor_turn_id FROM agent_waits WHERE successor_turn_id IS NOT NULL);",
+        )
+        .await
+        .unwrap();
+    notices_writable(&orch, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(successor_state(&orch, &record).await.0, "running");
+    assert!(refused_results(&orch).await.is_empty());
+    assert_eq!(open_failures(&orch).await, 0);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_resume_that_could_not_be_put_back_still_returns_the_message_it_carried() {
+    use cairn_core::messages::queued::{enqueue, DeliveryUrgency};
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(&orch, &record, &requests, vec![turn_start_refusal()]);
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    enqueue(
+        &orch.db.local,
+        "job-1",
+        "a folded message",
+        DeliveryUrgency::Queue,
+    )
+    .unwrap();
+    schema_change(
+        &orch,
+        "CREATE TRIGGER unreturnable_claim BEFORE UPDATE ON queued_messages
+         WHEN OLD.delivered_at IS NOT NULL AND NEW.delivered_at IS NULL
+         BEGIN SELECT RAISE(ABORT, 'unreturnable'); END;",
+    )
+    .await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    assert_eq!(successor_state(&orch, &record).await.0, "running");
+    let folded = |requests: &OwnedGoalRequests| {
+        owned_prompts(requests)
+            .iter()
+            .filter(|prompt| {
+                prompt.contains("a folded message") && prompt.contains("the waited result")
+            })
+            .count()
+    };
+    assert_eq!(folded(&requests), 1);
+
+    schema_change(&orch, "DROP TRIGGER unreturnable_claim").await;
+    await_successor_failed(&orch, &record).await;
+    for _ in 0..500 {
+        if folded(&requests) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        folded(&requests),
+        2,
+        "the message starts the next turn, and the kept result goes with it"
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_result_whose_next_turn_is_unconfirmed_leaves_its_address_not_its_text() {
+    let (orch, record, requests, _) = owned_goal_env().await;
+    refuse_owned_turn_starts(
+        &orch,
+        &record,
+        &requests,
+        std::iter::repeat_with(turn_start_refusal)
+            .take(8)
+            .chain([Err("the transport closed after turn/start".into())])
+            .collect(),
+    );
+    let record = waited_batch(&record);
+    park_waited_batch(&orch, &record).await;
+    drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+    assert!(refused_results(&orch).await[0]
+        .0
+        .contains("the waited result"));
+
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,kind,state,created_at,resolved_at,resolution_json)
+             SELECT 'joined',job_id,run_id,session_id,predecessor_turn_id,'joined-call',replace(condition_json,'calls/7','calls/8'),kind,'resolved',created_at,1,'the joined result'
+               FROM agent_waits WHERE id=?1",
+            (record.id.clone(),),
+        )
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute_script(
+            r#"INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,kind,state,created_at,resolved_at,resolution_json)
+                 SELECT 'unnamed',job_id,run_id,session_id,predecessor_turn_id,'unnamed-call','{"kind":"duration"}','duration','resolved',created_at,1,'the unnamed result'
+                   FROM agent_waits WHERE id='joined';
+               INSERT INTO events(id,run_id,turn_id,sequence,timestamp,event_type,data,created_at)
+                 VALUES('unnamed-event','run-1','pred-turn',900,1,'tool_result','{"toolUseId":"unnamed-call"}',1);"#,
+        )
+        .await
+        .unwrap();
+    let carried = continue_job_impl(
+        cairn_core::execution::jobs::WakeCause::System,
+        &orch,
+        "job-1",
+        Some(cairn_core::execution::jobs::ResumeMessage::operator(
+            "operator resume",
+        )),
+        None,
+        None,
+    );
+    assert!(
+        carried.is_err(),
+        "the turn that carried it was not confirmed"
+    );
+    let prompts = owned_prompts(&requests);
+    assert_eq!(prompts.len(), 9);
+    assert!(prompts[8].contains("the waited result"));
+    let reminder = refused_results(&orch).await;
+    assert_eq!(reminder.len(), 1);
+    assert!(reminder[0].1.is_none(), "the reminder is still owed");
+    for address in [
+        "cairn://p/prj/1/1/builder/calls/7",
+        "cairn://p/prj/1/1/builder/calls/8",
+        "cairn://p/prj/1/1/builder/chat/",
+    ] {
+        assert!(reminder[0].0.contains(address), "missing {address}");
+    }
+    assert!(!reminder[0].0.contains("the waited result"));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_on_a_connection_another_session_broke_stays_queued() {
+    let (orch, record, _, _) = owned_goal_env().await;
+    let requests: OwnedGoalRequests = Default::default();
+    let client = Arc::new(
+        cairn_models::codex::app_server::AppServerClient::for_test_responding(
+            |_| Ok(serde_json::json!({"result":{}})),
+            requests.clone(),
+        ),
+    );
+    assert!(
+        client
+            .send_notification("broken", serde_json::json!({}))
+            .is_err(),
+        "the scripted writer fails a message without a request id"
+    );
+    let control: Box<dyn cairn_core::internal::agent_process::process::SessionControl> =
+        Box::new(cairn_models::session::codex::CodexControl::new(
+            client,
+            "native-thread".into(),
+            "/tmp/project".into(),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+        ));
+    let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(control))),
+        Some(record.session_id.clone()),
+        Some(record.job_id.clone()),
+    );
+    handle.backend = Some("codex".into());
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("run-1".into(), handle);
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE runs SET run_seq=1 WHERE id='run-1';
+             UPDATE turns SET state='complete' WHERE id='pred-turn';",
+        )
+        .await
+        .unwrap();
+    orch.process_state.transition_to_warm("run-1");
+
+    send_newer_message(&orch);
+    let db = &orch.db.local;
+    assert!(owned_prompts(&requests).is_empty());
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM queued_messages WHERE content='a newer message' AND delivered_at IS NULL",
+            (),
+        )
+        .await
+        .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM turns WHERE state='failed'", ())
+            .await
+            .unwrap(),
+        Some(0),
+        "the message was never written, so no turn of this session failed"
+    );
+}
+#[tokio::test]
+async fn a_resume_released_from_a_queue_hold_is_retried_only_when_it_was_refused() {
+    use cairn_core::internal::orchestrator::wakes::{active_supply_hold, arm_queue_hold, HoldKind};
+    for (replies, sends, state) in [
+        (vec![turn_start_refusal()], 2, "running"),
+        (vec![Err("the reply was lost".into())], 1, "failed"),
+        (
+            std::iter::repeat_with(turn_start_refusal)
+                .take(20)
+                .collect(),
+            8,
+            "failed",
+        ),
+    ] {
+        let (orch, record, requests, _) = owned_goal_env().await;
+        refuse_owned_turn_starts(&orch, &record, &requests, replies);
+        let record = waited_batch(&record);
+        park_waited_batch(&orch, &record).await;
+        let db = &orch.db.local;
+        db.execute(
+            "UPDATE agent_waits SET state='resolving',resolution_json='the waited result',resolving_at=1,resolution_is_error=0,resume_cause='system' WHERE id=?1",
+            (record.id.clone(),),
+        )
+        .await
+        .unwrap();
+        arm_queue_hold(
+            db,
+            "job-1",
+            HoldKind::Resume,
+            Some(serde_json::json!({"durable_wait": record.id}).to_string()),
+            1,
+        )
+        .await
+        .unwrap();
+        for _ in 0..12 {
+            let Some(hold) = active_supply_hold(db, "job-1").await.unwrap() else {
+                break;
+            };
+            db.execute(
+                "UPDATE provider_limit_holds SET state='resolved' WHERE id=?1",
+                (hold.id.clone(),),
+            )
+            .await
+            .unwrap();
+            let _ = resume_held_wait(&orch, &record.id, &hold.id).await;
+        }
+        assert_eq!(owned_prompts(&requests).len(), sends);
+        assert_eq!(successor_state(&orch, &record).await.0, state);
+        assert_eq!(active_wait_count(&orch).await, 0);
+        let failed = usize::from(state == "failed");
+        assert_eq!(refused_results(&orch).await.len(), failed);
+        assert_eq!(open_failures(&orch).await, failed as i64);
+        cairn_core::internal::orchestrator::lifecycle::revoke_descendants_for_test(
+            &orch,
+            db,
+            &["job-1".into()],
+            cairn_core::transitions::Resolution::Merged,
+        )
+        .await
+        .unwrap();
+        assert!(
+            refused_results(&orch).await.is_empty(),
+            "a kept result goes when its issue is resolved"
+        );
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_start_that_reached_the_provider_fails_once_and_never_replays_its_hold() {
+    use cairn_core::internal::backends::start_attempt::{StartAttempt, StartPhase};
+    use cairn_core::internal::orchestrator::wakes::{active_supply_hold, arm_queue_hold, HoldKind};
+    for (input_refused, unreadable, unwritable) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let (orch, record, requests, _) = owned_goal_env().await;
+        refuse_owned_turn_starts(&orch, &record, &requests, Vec::new());
+        let record = waited_batch(&record);
+        park_waited_batch(&orch, &record).await;
+        drive_resolution(&orch, &orch.db.local, &record, "the waited result", false).await;
+        let turn = orch.process_state.get_current_turn_id("run-1").unwrap();
+        let db = &orch.db.local;
+        cairn_core::internal::orchestrator::lifecycle::release_and_stop_process(&orch, "run-1");
+        db.execute(
+            "UPDATE turns SET state='pending',end_reason=NULL,run_id='run-1' WHERE id=?1",
+            (turn.clone(),),
+        )
+        .await
+        .unwrap();
+        arm_queue_hold(
+            db,
+            "job-1",
+            HoldKind::Resume,
+            Some(serde_json::json!({"durable_wait": record.id}).to_string()),
+            1,
+        )
+        .await
+        .unwrap();
+        db.execute("UPDATE provider_limit_holds SET state='resolved'", ())
+            .await
+            .unwrap();
+        if unwritable {
+            notices_writable(&orch, false).await;
+        }
+        if unreadable {
+            db.execute("UPDATE agent_waits SET deadline_ms='unreadable'", ())
+                .await
+                .unwrap();
+        }
+        cairn_core::execution::jobs::ordinary_admission::terminalize_failed_start(
+            &orch,
+            "run-1",
+            "session-1",
+            "job-1",
+            &turn,
+            "the thread is not ready",
+            cairn_core::internal::orchestrator::attention_push::TurnDelivery::Unknown,
+            None,
+            Some(&StartAttempt {
+                phase: StartPhase::InputDelivery,
+                handshake_started_at: None,
+                handshake_timeout_reaped: None,
+                input_refused,
+                input_unconfirmed: None,
+            }),
+        );
+        if unwritable {
+            assert_eq!(successor_state(&orch, &record).await.0, "pending");
+            notices_writable(&orch, true).await;
+            await_successor_failed(&orch, &record).await;
+        }
+        assert_eq!(successor_state(&orch, &record).await.0, "failed");
+        assert!(active_supply_hold(db, "job-1").await.unwrap().is_none());
+        let kept = refused_results(&orch).await;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            kept[0].0.contains("the waited result"),
+            input_refused && !unreadable
+        );
+        assert!(
+            !unreadable || kept[0].0.contains("cairn://p/prj/1/1/builder/calls/7"),
+            "a result nobody could read back is still named"
+        );
+    }
+}
+#[test]
+fn joined_results_share_one_budget_and_only_the_long_one_is_cut() {
+    let long = format!("{}the long end", "line\n".repeat(100_000));
+    let calls = vec![
+        parked(Condition::Duration, "tool-1", Some("a short result")),
+        parked(Condition::Duration, "tool-2", Some(&long)),
+    ];
+    let prompt = compose_resume_prompt(&calls, &long, "", 10_000);
+    assert!(prompt.len() < 10_500, "{}", prompt.len());
+    for expected in ["a short result", "the long end", "cairn://result/tool-2"] {
+        assert!(prompt.contains(expected), "missing {expected}");
+    }
+    assert!(!prompt.contains("cairn://result/tool-1"));
+}
 async fn finish_owned_delivery(orch: &Orchestrator) {
     let turn = orch.process_state.get_current_turn_id("run-1").unwrap();
     orch.db
@@ -4584,8 +5620,11 @@ async fn superseding_a_turn_abandons_every_one_of_its_parked_calls() {
 #[test]
 fn a_single_parked_call_resumes_with_its_result_verbatim() {
     let calls = vec![parked(Condition::Duration, "tool-1", Some(ELAPSED))];
-    assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
-    assert_eq!(compose_resume_prompt(&[], ELAPSED), ELAPSED);
+    assert_eq!(
+        compose_resume_prompt(&calls, ELAPSED, "", usize::MAX),
+        ELAPSED
+    );
+    assert_eq!(compose_resume_prompt(&[], ELAPSED, "", usize::MAX), ELAPSED);
 }
 #[test]
 fn a_call_handed_over_to_an_inner_wait_is_left_out_of_the_prompt() {
@@ -4597,7 +5636,10 @@ fn a_call_handed_over_to_an_inner_wait_is_left_out_of_the_prompt() {
         ),
         parked(Condition::Duration, "tool-2", Some(ELAPSED)),
     ];
-    assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
+    assert_eq!(
+        compose_resume_prompt(&calls, ELAPSED, "", usize::MAX),
+        ELAPSED
+    );
 }
 #[test]
 fn a_call_that_answered_inline_is_left_out_of_the_prompt() {
@@ -4609,7 +5651,10 @@ fn a_call_that_answered_inline_is_left_out_of_the_prompt() {
         ),
         parked(Condition::Duration, "tool-3", Some(ELAPSED)),
     ];
-    assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
+    assert_eq!(
+        compose_resume_prompt(&calls, ELAPSED, "", usize::MAX),
+        ELAPSED
+    );
 }
 async fn wait_shape(orch: &Orchestrator) -> Vec<(String, String, String, Option<String>, i64)> {
     orch.db
@@ -4719,7 +5764,10 @@ fn a_call_with_no_recorded_result_is_left_out_of_the_prompt() {
         parked(Condition::Duration, "tool-1", Some(ELAPSED)),
         parked(Condition::Duration, "tool-2", None),
     ];
-    assert_eq!(compose_resume_prompt(&calls, ELAPSED), ELAPSED);
+    assert_eq!(
+        compose_resume_prompt(&calls, ELAPSED, "", usize::MAX),
+        ELAPSED
+    );
 }
 #[tokio::test]
 async fn the_driver_carries_a_stood_down_siblings_result_too() {

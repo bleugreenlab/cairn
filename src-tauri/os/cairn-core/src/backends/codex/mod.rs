@@ -168,7 +168,7 @@ pub fn deliver_and_reactivate_app_server_goal(
             .map_err(InputDeliveryError::BeforeSend)?,
         None => GoalReactivationPlan::Settled(GoalReactivationResult::Active),
     };
-    stdin.send(input).map_err(InputDeliveryError::Refused)?;
+    stdin.send(input).map_err(InputDeliveryError::from)?;
     let authority = match plan {
         GoalReactivationPlan::Settled(result) => return Ok(result),
         GoalReactivationPlan::Lift(authority) => authority,

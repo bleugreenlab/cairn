@@ -826,12 +826,14 @@ impl AcpSession {
             self.opened_turn = true;
             Ok(())
         } else {
-            self.control.send(&SessionInput {
-                content,
-                session_id: &self.conversation_id,
-                author: InputAuthor::Operator,
-                parent_tool_use_id: None,
-            })
+            self.control
+                .send(&SessionInput {
+                    content,
+                    session_id: &self.conversation_id,
+                    author: InputAuthor::Operator,
+                    parent_tool_use_id: None,
+                })
+                .map_err(String::from)
         }
     }
 

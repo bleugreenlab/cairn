@@ -78,6 +78,27 @@ pub fn oversized_reminder_reference(bytes: usize, limit: usize, uri: &str) -> St
     )
 }
 
+// WHY: Codex refuses a turn whose text holds more than 1,048,576 characters, and a text never has
+// more characters than bytes. The difference leaves room for labels, stamps and quotation tags.
+pub const TURN_INPUT_BYTE_CEILING: usize = 900_000;
+
+pub const TRANSCRIPT_ADDRESS: &str = "cairn:~/chat";
+
+pub fn cut_text_notice(bytes: usize, uri: &str) -> String {
+    format!(
+        "[cairn: the text above was cut to fit this turn; it is {bytes} bytes whole, and most of what is kept is its end. Read all of it at {uri}]"
+    )
+}
+
+pub fn cut_to_reference<'a>(text: &'a str, budget: usize, uri: &str) -> std::borrow::Cow<'a, str> {
+    if text.len() <= budget {
+        return text.into();
+    }
+    let notice = cut_text_notice(text.len(), uri);
+    let body = crate::read::elide_tail_biased(text, budget.saturating_sub(notice.len() + 2));
+    format!("{body}\n\n{notice}").into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeResultText {
     pub text: String,

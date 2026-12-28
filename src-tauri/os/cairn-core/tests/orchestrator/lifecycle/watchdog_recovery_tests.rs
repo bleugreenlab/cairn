@@ -1404,13 +1404,13 @@ impl cairn_core::internal::agent_process::process::SessionControl for NoExactInt
         &mut self,
         _content: &cairn_models::wire::MessageContent,
         _author: cairn_models::interface::session::InputAuthor,
-    ) -> Result<(), String> {
+    ) -> Result<(), cairn_models::interface::session::InputError> {
         Ok(())
     }
     fn send(
         &mut self,
         _input: &cairn_models::interface::session::SessionInput<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), cairn_models::interface::session::InputError> {
         Ok(())
     }
     fn interrupt(

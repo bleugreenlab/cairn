@@ -1361,6 +1361,14 @@ pub(crate) async fn revoke_for_resolution(
                 }
 
                 conn.execute(
+                    "DELETE FROM suppressed_wakes
+                      WHERE job_id IN (SELECT value FROM json_each(?1))
+                        AND source_kind = ?2 AND delivered_at IS NULL",
+                    (jobs, crate::orchestrator::wakes::SOURCE_KIND_REFUSED_RESULT),
+                )
+                .await?;
+
+                conn.execute(
                     "UPDATE sessions SET status = 'closed', terminal_reason = ?2, closed_at = ?3, updated_at = ?3
                       WHERE job_id IN (SELECT value FROM json_each(?1)) AND status != 'closed'",
                     (

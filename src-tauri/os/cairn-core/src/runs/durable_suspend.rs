@@ -2148,18 +2148,19 @@ pub(crate) async fn resume_queue_wait(
             rows.next().await?.map(|row| Ok((record_from_row(&row)?,row.opt_text(9)?))).transpose()
         })
     }).await.map_err(|e| e.to_string())?;
-    if let Some((record, Some(result))) = row {
-        resolve_inner(
-            orch,
-            db,
-            &record,
-            Answer::from(&result),
-            true,
-            Some(hold_id),
-        )
-        .await?;
+    let Some((record, Some(result))) = row else {
+        return Ok(());
+    };
+    let answer = Answer::from(&result);
+    let Err(error) = resolve_inner(orch, db, &record, answer, true, Some(hold_id)).await else {
+        return Ok(());
+    };
+    let attempts = crate::orchestrator::wakes::resume_hold_attempts(db, hold_id).await?;
+    if attempts >= i64::from(DURABLE_RETRY_ATTEMPTS) && fail_refused_resume(orch, db, &record).await
+    {
+        return crate::orchestrator::wakes::give_up_resume_hold(db, hold_id).await;
     }
-    Ok(())
+    Err(error)
 }
 
 async fn resolve_inner(
@@ -2263,9 +2264,14 @@ async fn resolve_inner(
         Some("system") => crate::execution::jobs::WakeCause::System,
         _ => return Err("wait has no classified wake cause".into()),
     };
-    if crate::orchestrator::wakes::queue_job_refusal(orch, db, &r.job_id)
-        .await?
-        .is_some()
+    let successor_ended = match stored_successor.as_deref() {
+        Some(turn_id) => load_turn_state(db, turn_id).await?.is_terminal(),
+        None => false,
+    };
+    if !successor_ended
+        && crate::orchestrator::wakes::queue_job_refusal(orch, db, &r.job_id)
+            .await?
+            .is_some()
     {
         crate::orchestrator::wakes::arm_queue_hold(
             db,
@@ -2278,8 +2284,10 @@ async fn resolve_inner(
         return Ok(());
     }
 
-    let (prompt, carried_batches, _) = resume_delivery_for_turn(db, r, result).await;
+    let (prompt, carried_batches, _) =
+        resume_delivery_for_turn(db, r, result, result_budget(orch, r)).await;
     let mut backoff = COLLISION_POLL_INITIAL;
+    let successor;
     loop {
         if overtaken(db, &r.id).await {
             return Ok(());
@@ -2289,6 +2297,8 @@ async fn resolve_inner(
                 if !claim_continuation(db, &r.id, &turn_id).await? {
                     return Ok(());
                 }
+                // WHY: the prompt can claim this job's own notices, and this one repeats the result.
+                // The wait owes the result until a turn takes it, so the stamp loses nothing.
                 for request in &carried_batches {
                     let notice = crate::orchestrator::wakes::run_batch_notice_id(request);
                     if let Err(error) =
@@ -2298,6 +2308,7 @@ async fn resolve_inner(
                         log::warn!("batch wait {}: {error}", r.id);
                     }
                 }
+                successor = turn_id.clone();
                 if state == TurnState::Pending {
                     let goal_owner = resolved_cohort_goal_owner(orch, db, r).await;
                     #[cfg(any(test, feature = "test-utils"))]
@@ -2311,9 +2322,8 @@ async fn resolve_inner(
                         Some(ResumeContext {
                             suppress_user_event: true,
                             resolving_hold_id: resolving_hold_id.map(str::to_string),
-                            unwind_preclaimed_start_as: resolving_hold_id
-                                .map(|_| crate::models::TurnEndReason::LaunchRefused),
                             preclaimed_successor_turn_id: Some(turn_id),
+                            answers_durable_wait: true,
                             answers_open_tool_call: true,
                             goal_reactivation: goal_owner.map(
                                 crate::execution::jobs::GoalReactivation::OwnedConditionResolved,
@@ -2362,6 +2372,9 @@ async fn resolve_inner(
     })
     .await
     .map_err(|e| e.to_string())?;
+    if load_turn_state(db, &successor).await? == TurnState::Failed {
+        announce_failed_resume(orch, db, &r.job_id).await;
+    }
     Ok(())
 }
 
@@ -2480,6 +2493,38 @@ fn moved_past_notice(label: &str, result: &str) -> String {
     )
 }
 
+fn refused_notice(label: &str, reason: &str, result: &str) -> String {
+    format!(
+        "Your suspended call ({label}) finished, but the turn that carried its result did not reach \
+         you ({reason}). The result is delivered here instead. That call will not resume; act on \
+         this result.\n\n{result}"
+    )
+}
+
+fn unread_notice(label: &str, reason: &str, address: &str) -> String {
+    format!(
+        "Your suspended call ({label}) finished, but the delivery of its result failed \
+         ({reason}). If you do not have the result, read it at {address}."
+    )
+}
+
+fn carried_notice(address: &str) -> String {
+    format!(
+        "Cairn sent you the result of an earlier suspended call in a turn whose delivery the \
+         provider never confirmed. You may already have the \
+         result. If you do not, read it at {address}."
+    )
+}
+
+fn unconfirmed_notice(label: &str, reason: &str, addresses: &[String]) -> String {
+    format!(
+        "Cairn sent you the result of your suspended call ({label}), and the provider never \
+         confirmed taking it ({reason}). You may already have the \
+         result. If you do not, read it at {}.",
+        addresses.join(" and ")
+    )
+}
+
 fn set_aside_notice(label: &str, issued_ms: i64, result: &str) -> String {
     let issued = chrono::DateTime::from_timestamp_millis(issued_ms)
         .map(|at| {
@@ -2547,6 +2592,7 @@ struct WaitOutcome {
 
 async fn queue_wait_notice_conn(
     c: &cairn_db::storage::TrackedConnection,
+    source_kind: &str,
     job_id: &str,
     wait_id: &str,
     content: &str,
@@ -2604,7 +2650,7 @@ async fn queue_wait_notice_conn(
         c,
         &crate::orchestrator::wakes::durable_wait_notice_id(wait_id),
         job_id,
-        crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+        source_kind,
         wait_id,
         content,
         now_secs,
@@ -2620,15 +2666,18 @@ async fn notify_job_of_result(
     result: &str,
     set_aside: bool,
 ) -> Result<(), String> {
+    let budget = result_budget(orch, r);
     let (notice, carried_batches, carries_siblings) = if set_aside {
+        let address = result_address(db, &r.condition, &r.run_id, &r.tool_use_id).await;
+        let body = cairn_common::delivery::cut_to_reference(result, budget, &address);
         (
-            set_aside_notice(&r.condition.label(), r.created, result),
+            set_aside_notice(&r.condition.label(), r.created, &body),
             Vec::new(),
             false,
         )
     } else {
         let (body, carried_batches, carries_siblings) =
-            resume_delivery_for_turn(db, r, result).await;
+            resume_delivery_for_turn(db, r, result, budget).await;
         let label = if carries_siblings {
             "several calls of one turn".to_string()
         } else {
@@ -2688,7 +2737,7 @@ async fn notify_job_of_result(
                 };
                 let owed = !batch_delivered && owes_a_result(resolution.as_deref());
                 if owed {
-                    queue_wait_notice_conn(c, &job_id, &id, &notice, chrono::Utc::now().timestamp(), batch_failed)
+                    queue_wait_notice_conn(c, crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT, &job_id, &id, &notice, chrono::Utc::now().timestamp(), batch_failed)
                         .await?;
                     for request in carried_batches {
                         let notice = crate::orchestrator::wakes::run_batch_notice_id(&request);
@@ -2717,7 +2766,7 @@ async fn notify_job_of_result(
     Ok(())
 }
 
-const STRANDED_RESOLUTIONS_SQL: &str = "SELECT w.id,w.job_id,w.condition_json,w.resolution_json FROM agent_waits w JOIN jobs j ON j.id=w.job_id WHERE w.state='resolved' AND w.resolved_at IS NOT NULL AND w.successor_turn_id IS NULL AND COALESCE(w.kind,'')<>'run_batch' AND j.status NOT IN ('cancelled','failed') AND EXISTS (SELECT 1 FROM turns s WHERE s.predecessor_id=w.predecessor_turn_id AND s.start_reason<>'wait_resolved' AND s.created_at*1000<w.resolved_at) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id=w.job_id AND t.created_at*1000>=w.resolved_at) AND NOT EXISTS (SELECT 1 FROM agent_waits o JOIN suppressed_wakes sw ON sw.source_kind=?1 AND sw.source_ref=o.id WHERE o.job_id=w.job_id AND o.predecessor_turn_id=w.predecessor_turn_id)";
+const STRANDED_RESOLUTIONS_SQL: &str = "SELECT w.id,w.job_id,w.condition_json,w.resolution_json,w.run_id,w.tool_use_id FROM agent_waits w JOIN jobs j ON j.id=w.job_id WHERE w.state='resolved' AND w.resolved_at IS NOT NULL AND w.successor_turn_id IS NULL AND COALESCE(w.kind,'')<>'run_batch' AND j.status NOT IN ('cancelled','failed') AND EXISTS (SELECT 1 FROM turns s WHERE s.predecessor_id=w.predecessor_turn_id AND s.start_reason<>'wait_resolved' AND s.created_at*1000<w.resolved_at) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id=w.job_id AND t.created_at*1000>=w.resolved_at) AND NOT EXISTS (SELECT 1 FROM agent_waits o JOIN suppressed_wakes sw ON sw.source_kind=?1 AND sw.source_ref=o.id WHERE o.job_id=w.job_id AND o.predecessor_turn_id=w.predecessor_turn_id)";
 
 #[doc(hidden)]
 pub async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usize {
@@ -2725,7 +2774,15 @@ pub async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> 
         .query_all(
             STRANDED_RESOLUTIONS_SQL,
             params![crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT],
-            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?)),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.opt_text(3)?,
+                    (row.text(4)?, row.text(5)?),
+                ))
+            },
         )
         .await;
     let rows = match rows {
@@ -2736,7 +2793,7 @@ pub async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> 
         }
     };
     let mut queued = 0;
-    for (wait_id, job_id, condition_json, resolution) in rows {
+    for (wait_id, job_id, condition_json, resolution, (run_id, tool_use_id)) in rows {
         if !owes_a_result(resolution.as_deref()) {
             continue;
         }
@@ -2745,9 +2802,14 @@ pub async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> 
         };
         let batch_failed = batch_wait_failed(orch, &condition).await;
         let label = condition.label();
+        let address = result_address(db, &condition, &run_id, &tool_use_id).await;
         let notice = moved_past_notice(
             &label,
-            &readable_resolution(&condition, resolution.as_deref().unwrap_or_default()),
+            &cairn_common::delivery::cut_to_reference(
+                &readable_resolution(&condition, resolution.as_deref().unwrap_or_default()),
+                crate::backends::tool_result_delivery_bytes_for_run(orch, Some(&run_id)),
+                &address,
+            ),
         );
         let written = db
             .write(|c| {
@@ -2755,6 +2817,7 @@ pub async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> 
                 Box::pin(async move {
                     queue_wait_notice_conn(
                         c,
+                        crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
                         &job_id,
                         &wait_id,
                         &notice,
@@ -2864,20 +2927,86 @@ pub struct ParkedCall {
     condition: Condition,
     tool_use_id: String,
     resolution: Option<String>,
+    address: String,
+}
+
+fn result_budget(orch: &Orchestrator, r: &Record) -> usize {
+    crate::backends::tool_result_delivery_bytes_for_run(orch, Some(&r.run_id))
+}
+
+fn named_address(condition: &Condition) -> Option<&String> {
+    match condition {
+        Condition::Terminal { uri, .. }
+        | Condition::CheckRequests { uri, .. }
+        | Condition::Checks { uri, .. }
+        | Condition::Batch { uri, .. } => Some(uri),
+        Condition::ArtifactGate { artifact_uri, .. } => Some(artifact_uri),
+        _ => None,
+    }
+    .filter(|uri| !uri.is_empty())
+}
+
+async fn result_address(
+    db: &LocalDb,
+    condition: &Condition,
+    run_id: &str,
+    tool_use_id: &str,
+) -> String {
+    if let Some(uri) = named_address(condition) {
+        return uri.clone();
+    }
+    let stored = db
+        .query_opt_i64(
+            "SELECT sequence FROM events WHERE run_id=?1 AND event_type='tool_result' AND json_extract(data,'$.toolUseId')=?2 ORDER BY sequence DESC LIMIT 1",
+            (run_id.to_string(), tool_use_id.to_string()),
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|sequence| i32::try_from(sequence).ok());
+    let event = match stored {
+        Some(sequence) => {
+            crate::messages::transcript::build_current_event_uri(db, run_id, sequence).await
+        }
+        None => None,
+    };
+    if let Some(uri) = event {
+        return uri;
+    }
+    match condition {
+        Condition::RunBatch { request_id, .. } => {
+            let request_id = request_id.clone();
+            db.read(|c| {
+                let request_id = request_id.clone();
+                Box::pin(async move { detached::handle_in(c, &request_id).await })
+            })
+            .await
+            .unwrap_or_else(|_| format!("cairn:@/requests/{request_id}"))
+        }
+        _ => cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string(),
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub async fn resume_prompt_for_turn(db: &LocalDb, r: &Record, driver_result: &str) -> String {
-    resume_delivery_for_turn(db, r, driver_result).await.0
+    resume_delivery_for_turn(
+        db,
+        r,
+        driver_result,
+        cairn_common::delivery::WINDOW_SHARE_MAX_DELIVERY_BYTES,
+    )
+    .await
+    .0
 }
 
 async fn resume_delivery_for_turn(
     db: &LocalDb,
     r: &Record,
     driver_result: &str,
+    budget: usize,
 ) -> (String, Vec<String>, bool) {
-    let calls = match parked_calls_of_turn(db, r).await {
+    let mut calls = match parked_calls_of_turn(db, r).await {
         Ok(calls) => calls,
         Err(error) => {
             log::warn!(
@@ -2887,8 +3016,20 @@ async fn resume_delivery_for_turn(
             Vec::new()
         }
     };
+    let total: usize = calls
+        .iter()
+        .filter_map(|call| call.resolution.as_ref())
+        .map(String::len)
+        .sum();
+    let mut address = String::new();
+    if total.max(driver_result.len()) > budget {
+        for call in &mut calls {
+            call.address = result_address(db, &call.condition, &r.run_id, &call.tool_use_id).await;
+        }
+        address = result_address(db, &r.condition, &r.run_id, &r.tool_use_id).await;
+    }
     let answered = answered_calls(&calls);
-    let prompt = compose_resume_prompt(&calls, driver_result);
+    let prompt = compose_resume_prompt(&calls, driver_result, &address, budget);
     let carries_siblings = answered.len() >= 2;
     let conditions = if !carries_siblings {
         vec![&r.condition]
@@ -2922,22 +3063,38 @@ fn answered_calls(calls: &[ParkedCall]) -> Vec<&ParkedCall> {
 }
 
 #[doc(hidden)]
-pub fn compose_resume_prompt(calls: &[ParkedCall], driver_result: &str) -> String {
+pub fn compose_resume_prompt(
+    calls: &[ParkedCall],
+    driver_result: &str,
+    driver_address: &str,
+    budget: usize,
+) -> String {
+    use cairn_common::delivery::cut_to_reference;
     let answered = answered_calls(calls);
     if answered.len() < 2 {
-        return driver_result.to_string();
+        return cut_to_reference(driver_result, budget, driver_address).into_owned();
     }
-    let sections: Vec<String> = answered
+    let results: Vec<_> = answered
         .iter()
         .map(|call| {
+            readable_resolution(
+                &call.condition,
+                call.resolution.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let natural: Vec<usize> = results.iter().map(|result| result.len()).collect();
+    let shares = crate::runs::batches::output::water_fill_budgets(&natural, budget);
+    let sections: Vec<String> = answered
+        .iter()
+        .zip(&results)
+        .zip(shares)
+        .map(|((call, result), share)| {
             format!(
                 "--- {} ({}) ---\n{}",
                 call.condition.label(),
                 call.tool_use_id,
-                readable_resolution(
-                    &call.condition,
-                    call.resolution.as_deref().unwrap_or_default()
-                )
+                cut_to_reference(result, share, &call.address)
             )
         })
         .collect();
@@ -2968,6 +3125,7 @@ async fn parked_calls_of_turn(db: &LocalDb, r: &Record) -> Result<Vec<ParkedCall
                     condition,
                     tool_use_id: row.text(1)?,
                     resolution: row.opt_text(2)?,
+                    address: cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string(),
                 });
             }
             Ok(found)
@@ -3595,6 +3753,9 @@ async fn drive_claimed(
         replay = true;
         durable_attempts += 1;
         if durable_attempts >= DURABLE_RETRY_ATTEMPTS {
+            if fail_refused_resume(orch, db, record).await {
+                return;
+            }
             log::warn!(
                 "suspension {} still failing after {durable_attempts} retries of its stored result; the periodic sweep owns it now",
                 record.id
@@ -3602,6 +3763,854 @@ async fn drive_claimed(
             return;
         }
     }
+}
+
+async fn refused_result_notice(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+    stored: &str,
+    reason: &str,
+) -> (String, Vec<String>) {
+    let result = readable_resolution(&record.condition, stored);
+    let (body, carried_batches, carries_siblings) =
+        resume_delivery_for_turn(db, record, &result, result_budget(orch, record)).await;
+    let label = if carries_siblings {
+        "several calls of one turn".to_string()
+    } else {
+        record.condition.label()
+    };
+    (refused_notice(&label, reason, &body), carried_batches)
+}
+
+async fn keep_result_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    lost: LostInput,
+    (job_id, wait_id): (&str, &str),
+    notice: &str,
+    carried_batches: &[String],
+    batch_failed: bool,
+) -> DbResult<()> {
+    use crate::orchestrator::wakes;
+    let now = chrono::Utc::now().timestamp();
+    queue_wait_notice_conn(
+        c,
+        // WHY: the provider would refuse a turn started for a refused result, so that one waits
+        // for other input. Nothing refused a deferred result, so it may start a turn itself.
+        if lost == LostInput::Deferred {
+            wakes::SOURCE_KIND_DURABLE_WAIT
+        } else {
+            wakes::SOURCE_KIND_REFUSED_RESULT
+        },
+        job_id,
+        wait_id,
+        notice,
+        now,
+        batch_failed,
+    )
+    .await?;
+    for request in carried_batches {
+        c.execute(
+            "UPDATE suppressed_wakes SET delivered_at=?2, updated_at=?2 WHERE id=?1 AND job_id=?3 AND delivered_at IS NULL",
+            params![wakes::run_batch_notice_id(request), now, job_id],
+        )
+        .await?;
+    }
+    // WHY: `replay_pending` is what keeps a notice past the one-day delivery horizon.
+    c.execute(
+        "UPDATE suppressed_wakes SET replay_pending=1 WHERE id=?1 AND delivered_at IS NULL",
+        params![wakes::durable_wait_notice_id(wait_id)],
+    )
+    .await?;
+    if lost == LostInput::Deferred {
+        return Ok(());
+    }
+    quiet_owed_results_conn(c, job_id).await
+}
+
+async fn quiet_owed_results_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<()> {
+    use crate::orchestrator::wakes;
+    c.execute(
+        "UPDATE suppressed_wakes SET source_kind=?2,replay_pending=1 WHERE job_id=?1 AND source_kind=?3 AND delivered_at IS NULL AND (created_at>?4 OR replay_pending=1)",
+        params![
+            job_id,
+            wakes::SOURCE_KIND_REFUSED_RESULT,
+            wakes::SOURCE_KIND_DURABLE_WAIT,
+            chrono::Utc::now().timestamp() - wakes::NOTICE_DELIVERY_HORIZON_SECS
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LostInput {
+    Deferred,
+    NotSent,
+    Refused,
+    Unconfirmed,
+}
+
+pub(crate) async fn answers_a_wait(db: &LocalDb, turn_id: &str) -> Result<Option<i64>, String> {
+    db.query_opt_i64(
+        "SELECT 1 FROM agent_waits WHERE job_id=(SELECT job_id FROM turns WHERE id=?1) AND successor_turn_id=?1 LIMIT 1",
+        (turn_id.to_string(),),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn result_addresses(db: &LocalDb, record: &Record) -> Vec<String> {
+    let calls = parked_calls_of_turn(db, record).await.unwrap_or_default();
+    let answered = answered_calls(&calls);
+    if answered.len() < 2 {
+        return vec![
+            result_address(db, &record.condition, &record.run_id, &record.tool_use_id).await,
+        ];
+    }
+    let mut addresses = Vec::with_capacity(answered.len());
+    for call in answered {
+        addresses
+            .push(result_address(db, &call.condition, &record.run_id, &call.tool_use_id).await);
+    }
+    addresses
+}
+
+async fn return_refused_notices_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    turn_id: &str,
+) -> DbResult<()> {
+    use crate::orchestrator::wakes;
+    c.execute(
+        "UPDATE suppressed_wakes SET delivered_at=NULL,source_kind=?2,replay_pending=1 WHERE source_kind IN (?2,?3) AND id IN (SELECT json_extract(data,'$.raw.side_channel_notice_id') FROM events WHERE turn_id=?1 AND event_type='system:message')",
+        params![
+            turn_id,
+            wakes::SOURCE_KIND_REFUSED_RESULT,
+            wakes::SOURCE_KIND_DURABLE_WAIT
+        ],
+    )
+    .await?;
+    let mut rows = c
+        .query("SELECT job_id FROM turns WHERE id=?1", params![turn_id])
+        .await?;
+    let job_id = rows
+        .next()
+        .await?
+        .map(|row| row.opt_text(0))
+        .transpose()?
+        .flatten();
+    drop(rows);
+    match job_id {
+        Some(job_id) => quiet_owed_results_conn(c, &job_id).await,
+        None => Ok(()),
+    }
+}
+
+// WHY: one notice can carry every result of its turn's parked calls, so its reminder names them all.
+async fn addresses_of_wait_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    wait_id: &str,
+) -> DbResult<String> {
+    let mut rows = c
+        .query(
+            "SELECT s.condition_json,s.resolution_json FROM agent_waits d JOIN agent_waits s ON s.job_id=d.job_id AND s.predecessor_turn_id=d.predecessor_turn_id WHERE d.id=?1 AND s.resolution_json IS NOT NULL ORDER BY s.created_at,s.id",
+            params![wait_id],
+        )
+        .await?;
+    let mut addresses: Vec<String> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if !owes_a_result(row.opt_text(1)?.as_deref()) {
+            continue;
+        }
+        let address = serde_json::from_str::<Condition>(&row.text(0)?)
+            .ok()
+            .as_ref()
+            .and_then(named_address)
+            .cloned()
+            .unwrap_or_else(|| cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string());
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    if addresses.is_empty() {
+        addresses.push(cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string());
+    }
+    Ok(addresses.join(" and "))
+}
+
+async fn addresses_of_carried_results(db: &LocalDb, turn_id: &str) -> Vec<(String, String)> {
+    let waits = db
+        .query_all(
+            "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE id IN (SELECT source_ref FROM suppressed_wakes WHERE id IN (SELECT json_extract(data,'$.raw.side_channel_notice_id') FROM events WHERE turn_id=?1 AND event_type='system:message'))",
+            params![turn_id],
+            record_from_row,
+        )
+        .await
+        .inspect_err(|error| {
+            log::warn!("could not read which results turn {turn_id} carried: {error}");
+        })
+        .unwrap_or_default();
+    let mut carried = Vec::with_capacity(waits.len());
+    for wait in waits {
+        let addresses = result_addresses(db, &wait).await.join(" and ");
+        carried.push((wait.id, addresses));
+    }
+    carried
+}
+
+async fn remind_of_carried_results_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    turn_id: &str,
+    known: &[(String, String)],
+) -> DbResult<()> {
+    use crate::orchestrator::wakes;
+    let mut rows = c
+        .query(
+            "SELECT id,source_ref FROM suppressed_wakes WHERE source_kind IN (?2,?3) AND delivered_at IS NOT NULL AND id IN (SELECT json_extract(data,'$.raw.side_channel_notice_id') FROM events WHERE turn_id=?1 AND event_type='system:message')",
+            params![
+                turn_id,
+                wakes::SOURCE_KIND_REFUSED_RESULT,
+                wakes::SOURCE_KIND_DURABLE_WAIT
+            ],
+        )
+        .await?;
+    let mut carried = Vec::new();
+    while let Some(row) = rows.next().await? {
+        carried.push((row.text(0)?, row.opt_text(1)?.unwrap_or_default()));
+    }
+    drop(rows);
+    for (id, wait_id) in carried {
+        let addresses = match known.iter().find(|(wait, _)| *wait == wait_id) {
+            Some((_, addresses)) => addresses.clone(),
+            None => addresses_of_wait_conn(c, &wait_id).await?,
+        };
+        c.execute(
+            "UPDATE suppressed_wakes SET content=?2,source_kind=?3,delivered_at=NULL,replay_pending=1 WHERE id=?1",
+            params![
+                id,
+                carried_notice(&addresses),
+                wakes::SOURCE_KIND_REFUSED_RESULT
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct KeptResult {
+    record: Record,
+    notice: String,
+    carried_batches: Vec<String>,
+    batch_failed: bool,
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct KeptResults {
+    turn_id: String,
+    lost: LostInput,
+    returns_claims: bool,
+    unread: Option<String>,
+    carried: Vec<(String, String)>,
+    results: Vec<KeptResult>,
+}
+
+impl KeptResults {
+    pub(crate) fn unread(turn_id: &str, reason: &str, lost: LostInput) -> Self {
+        Self {
+            turn_id: turn_id.to_string(),
+            lost,
+            returns_claims: false,
+            unread: Some(reason.to_string()),
+            carried: Vec::new(),
+            results: Vec::new(),
+        }
+    }
+
+    pub(crate) fn returning_claims(self) -> Self {
+        Self {
+            returns_claims: self.lost != LostInput::Unconfirmed,
+            ..self
+        }
+    }
+
+    pub(crate) fn cause(&self) -> (LostInput, bool) {
+        (self.lost, self.returns_claims)
+    }
+
+    pub(crate) fn owed(&self) -> bool {
+        self.unread.is_some() || !self.results.is_empty()
+    }
+
+    pub(crate) async fn keep_conn(&self, c: &cairn_db::storage::TrackedConnection) -> DbResult<()> {
+        if self.lost == LostInput::Refused {
+            return_refused_notices_conn(c, &self.turn_id).await?;
+        }
+        if self.lost == LostInput::Unconfirmed {
+            remind_of_carried_results_conn(c, &self.turn_id, &self.carried).await?;
+        }
+        if self.returns_claims {
+            use crate::orchestrator::attention_push::{revert_turn_deliveries_conn, TurnDelivery};
+            revert_turn_deliveries_conn(c, &self.turn_id, TurnDelivery::NeverSent).await?;
+        }
+        if let Some(reason) = &self.unread {
+            keep_unread_results_conn(c, &self.turn_id, self.lost, reason).await?;
+        }
+        for kept in &self.results {
+            keep_result_conn(
+                c,
+                self.lost,
+                (&kept.record.job_id, &kept.record.id),
+                &kept.notice,
+                &kept.carried_batches,
+                kept.batch_failed,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn keep(&self, db: &LocalDb) -> Result<(), String> {
+        cairn_core_base::storage::run_db_blocking(|| async {
+            db.write(|c| {
+                let kept = self.clone();
+                Box::pin(async move { kept.keep_conn(c).await })
+            })
+            .await
+            .map_err(|error| error.to_string())
+        })
+    }
+}
+
+async fn keep_unread_results_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    turn_id: &str,
+    lost: LostInput,
+    reason: &str,
+) -> DbResult<()> {
+    let mut rows = c
+        .query(
+            "SELECT id,job_id,condition_json,resolution_json FROM agent_waits WHERE job_id=(SELECT job_id FROM turns WHERE id=?1) AND successor_turn_id=?1 AND state IN ('resolving','resolved')",
+            params![turn_id],
+        )
+        .await?;
+    let mut waits = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if owes_a_result(row.opt_text(3)?.as_deref()) {
+            waits.push((row.text(0)?, row.text(1)?, row.text(2)?));
+        }
+    }
+    drop(rows);
+    for (wait_id, job_id, condition) in waits {
+        let condition = serde_json::from_str::<Condition>(&condition)
+            .map_err(|error| DbError::internal(error.to_string()))?;
+        let addresses = addresses_of_wait_conn(c, &wait_id).await?;
+        let notice = unread_notice(&condition.label(), reason, &addresses);
+        keep_result_conn(c, lost, (&job_id, &wait_id), &notice, &[], false).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn fail_turn_keeping_results_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    event: &crate::transcripts::stream_store::EventInsert,
+    reason: &str,
+    launch: crate::execution::jobs::ordinary_admission::FailedLaunch,
+    kept: Option<&KeptResults>,
+    now: i64,
+) -> DbResult<bool> {
+    let failed =
+        crate::execution::jobs::ordinary_admission::fail_launch_turn(c, event, reason, launch, now)
+            .await?;
+    if let (true, Some(kept)) = (failed, kept) {
+        kept.keep_conn(c).await?;
+    }
+    Ok(failed)
+}
+
+#[derive(Clone)]
+pub(crate) struct LostTurn {
+    pub(crate) run_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) reason: String,
+    pub(crate) launch: crate::execution::jobs::ordinary_admission::FailedLaunch,
+    pub(crate) lost: LostInput,
+    pub(crate) returns_claims: bool,
+}
+
+#[derive(Clone)]
+struct RecordedLoss {
+    failed: bool,
+    session_id: Option<String>,
+    job_id: Option<String>,
+}
+
+enum LossState {
+    Owed,
+    Adopted,
+    Recorded(RecordedLoss),
+}
+
+pub(crate) struct UnrecordedLoss {
+    lost: LostTurn,
+    state: std::sync::Mutex<LossState>,
+}
+
+pub(crate) struct HeldLoss<'a> {
+    turn_id: &'a str,
+    state: std::sync::MutexGuard<'a, LossState>,
+}
+
+impl UnrecordedLoss {
+    pub(crate) fn hold(&self) -> HeldLoss<'_> {
+        HeldLoss {
+            turn_id: &self.lost.turn_id,
+            state: self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        }
+    }
+}
+
+impl HeldLoss<'_> {
+    pub(crate) fn owed_turn(&self) -> Option<String> {
+        matches!(*self.state, LossState::Owed).then(|| self.turn_id.to_string())
+    }
+
+    pub(crate) fn adopt(&mut self) {
+        *self.state = LossState::Adopted;
+    }
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct UnrecordedLosses(
+    std::sync::Mutex<std::collections::HashMap<String, Arc<UnrecordedLoss>>>,
+);
+
+impl UnrecordedLosses {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Arc<UnrecordedLoss>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+// WHY: by the time a lost turn's failure cannot be written, the wait, lease and connection that
+// would bring anyone back to it may all be spent, so this names the turn itself and never gives up.
+pub(crate) fn record_loss_later(orch: &Orchestrator, lost: LostTurn) {
+    let turn_id = lost.turn_id.clone();
+    let loss = Arc::new(UnrecordedLoss {
+        lost,
+        state: std::sync::Mutex::new(LossState::Owed),
+    });
+    orch.unrecorded_losses
+        .lock()
+        .insert(turn_id.clone(), loss.clone());
+    let orch = orch.clone();
+    let spawned = std::thread::Builder::new()
+        .name("unrecorded-loss".to_string())
+        .spawn(move || {
+            let mut backoff = RESOLVE_RETRY_INITIAL;
+            loop {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(RESOLVE_RETRY_MAX);
+                match record_loss(&orch, &loss) {
+                    Ok(recorded) => return announce_loss(&orch, &loss.lost, &recorded),
+                    Err(error) => log::warn!(
+                        "the failure of turn {} is still not recorded: {error}",
+                        loss.lost.turn_id
+                    ),
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log::error!("nothing will record the failure of turn {turn_id}: {error}");
+    }
+}
+
+pub(crate) fn unrecorded_loss_of_run(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Option<Arc<UnrecordedLoss>> {
+    orch.unrecorded_losses
+        .lock()
+        .values()
+        .find(|loss| loss.lost.run_id == run_id)
+        .cloned()
+}
+
+// WHY: a turn that was put back can be taken by another attempt, whose claims and result are its own.
+async fn turn_ended_with_run_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    lost: &LostTurn,
+) -> DbResult<bool> {
+    let mut rows = c
+        .query(
+            "SELECT state FROM turns WHERE id=?1 AND (run_id IS NULL OR run_id=?2)",
+            params![lost.turn_id.as_str(), lost.run_id.as_str()],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(false);
+    };
+    let state = row.text(0)?.parse::<TurnState>().map_err(DbError::Row)?;
+    Ok(state.is_terminal())
+}
+
+fn record_loss(orch: &Orchestrator, loss: &UnrecordedLoss) -> Result<RecordedLoss, String> {
+    let mut held = loss.hold();
+    let adopted = match &*held.state {
+        LossState::Recorded(recorded) => return Ok(recorded.clone()),
+        LossState::Adopted => true,
+        LossState::Owed => false,
+    };
+    // WHY: a claimed run is settling its own turn, which reads running until it has.
+    if orch.has_terminal_completion_claim(&loss.lost.run_id) {
+        return Err(format!("run {} is settling its turn", loss.lost.run_id));
+    }
+    let written =
+        cairn_core_base::storage::run_db_blocking(|| write_loss(orch, &loss.lost, adopted))?;
+    orch.unrecorded_losses.lock().remove(&loss.lost.turn_id);
+    cairn_db::admission_hint::evidence_changed();
+    *held.state = LossState::Recorded(written.clone());
+    Ok(written)
+}
+
+async fn write_loss(
+    orch: &Orchestrator,
+    lost: &LostTurn,
+    adopted: bool,
+) -> Result<RecordedLoss, String> {
+    use crate::execution::jobs::ordinary_admission::FailedLaunch;
+    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, &lost.run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let turn = db
+        .query_opt(
+            "SELECT session_id,job_id FROM turns WHERE id=?1",
+            params![lost.turn_id.as_str()],
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((session_id, job_id)) = turn else {
+        return Ok(RecordedLoss {
+            failed: false,
+            session_id: None,
+            job_id: None,
+        });
+    };
+    let mut kept = results_of_failed_turn(orch, &db, &lost.turn_id, &lost.reason, lost.lost).await;
+    if lost.returns_claims {
+        kept = kept.returning_claims();
+    }
+    if adopted {
+        kept.keep(&db)?;
+        return Ok(RecordedLoss {
+            failed: false,
+            session_id: None,
+            job_id: None,
+        });
+    }
+    let event = crate::orchestrator::session::turn_error_event(
+        &lost.run_id,
+        Some(&session_id),
+        Some(lost.turn_id.clone()),
+        &lost.reason,
+    );
+    let never_ran = lost.launch != FailedLaunch::Warm
+        && orch.process_state.has_process(&lost.run_id) == Some(false);
+    let failed = db
+        .write(|c| {
+            let (event, kept, lost) = (event.clone(), kept.clone(), lost.clone());
+            Box::pin(async move {
+                let now = chrono::Utc::now().timestamp();
+                let failed = fail_turn_keeping_results_conn(
+                    c,
+                    &event,
+                    &lost.reason,
+                    lost.launch,
+                    Some(&kept),
+                    now,
+                )
+                .await?;
+                if !failed && turn_ended_with_run_conn(c, &lost).await? {
+                    kept.keep_conn(c).await?;
+                }
+                if never_ran {
+                    c.execute(
+                        "UPDATE runs SET status='crashed',error_message=?1,exit_reason='session_start_failed',exited_at=?2,updated_at=?2 WHERE id=?3 AND status IN ('starting','live') AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?3 AND id!=?4 AND state IN ('pending','running'))",
+                        params![
+                            lost.reason.as_str(),
+                            now,
+                            lost.run_id.as_str(),
+                            lost.turn_id.as_str()
+                        ],
+                    )
+                    .await?;
+                }
+                Ok(failed)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(RecordedLoss {
+        failed,
+        session_id: Some(session_id),
+        job_id,
+    })
+}
+
+fn announce_loss(orch: &Orchestrator, lost: &LostTurn, recorded: &RecordedLoss) {
+    if recorded.failed {
+        crate::orchestrator::session::publish_turn_error_event(
+            orch,
+            &lost.run_id,
+            recorded.session_id.as_deref(),
+        );
+    }
+    let Some(job_id) = recorded.job_id.as_deref() else {
+        return;
+    };
+    let announced = cairn_core_base::storage::run_db_blocking(|| async {
+        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, &lost.run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let change = crate::notify::turn_db_change_for_id(&db, &lost.turn_id, "update").await;
+        let _ = orch.services.emitter.emit("db-change", change);
+        announce_failed_resume(orch, &db, job_id).await;
+        Ok::<_, String>(())
+    });
+    if let Err(error) = announced {
+        log::warn!(
+            "the recorded failure of turn {} was not announced: {error}",
+            lost.turn_id
+        );
+    }
+    // WHY: input that arrived while the turn still read as running was told to wait for its end.
+    if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
+        orch,
+        job_id,
+        crate::messages::queued::DeliveryUrgency::Queue,
+    ) {
+        log::warn!("job {job_id} was not resumed after its lost turn was recorded: {error}");
+    }
+}
+
+pub(crate) async fn results_of_failed_turn(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    turn_id: &str,
+    reason: &str,
+    lost: LostInput,
+) -> KeptResults {
+    let mut kept = KeptResults {
+        turn_id: turn_id.to_string(),
+        lost,
+        returns_claims: false,
+        unread: None,
+        carried: if lost == LostInput::Unconfirmed {
+            addresses_of_carried_results(db, turn_id).await
+        } else {
+            Vec::new()
+        },
+        results: Vec::new(),
+    };
+    let waits = db
+        .query_all(
+            "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at,resolution_json FROM agent_waits WHERE job_id=(SELECT job_id FROM turns WHERE id=?1) AND successor_turn_id=?1 AND state IN ('resolving','resolved')",
+            params![turn_id],
+            |row| Ok((record_from_row(row)?, row.opt_text(9)?)),
+        )
+        .await;
+    let waits = match waits {
+        Ok(waits) => waits,
+        Err(error) => {
+            log::error!("could not read the waits refused turn {turn_id} answered: {error}");
+            return KeptResults::unread(turn_id, reason, lost);
+        }
+    };
+    for (record, stored) in waits {
+        if !owes_a_result(stored.as_deref()) {
+            continue;
+        }
+        let (notice, carried_batches) = if lost == LostInput::Unconfirmed {
+            let addresses = result_addresses(db, &record).await;
+            let label = record.condition.label();
+            (unconfirmed_notice(&label, reason, &addresses), Vec::new())
+        } else {
+            let stored = stored.as_deref().unwrap_or_default();
+            refused_result_notice(orch, db, &record, stored, reason).await
+        };
+        let batch_failed = batch_wait_failed(orch, &record.condition).await;
+        kept.results.push(KeptResult {
+            record,
+            notice,
+            carried_batches,
+            batch_failed,
+        });
+    }
+    kept
+}
+
+async fn fail_refused_resume(orch: &Orchestrator, db: &LocalDb, record: &Record) -> bool {
+    let refused = db
+        .query_opt(
+            "SELECT t.id,t.failure_reason,w.resolution_json FROM agent_waits w JOIN turns t ON t.id=w.successor_turn_id WHERE w.id=?1 AND w.state='resolving' AND t.state='pending' AND t.failure_reason IS NOT NULL",
+            params![record.id.as_str()],
+            |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+        )
+        .await;
+    let (turn_id, reason, stored) = match refused {
+        Ok(Some(refused)) => refused,
+        Ok(None) => return false,
+        Err(error) => {
+            log::warn!(
+                "could not read whether wait {} was refused: {error}",
+                record.id
+            );
+            return false;
+        }
+    };
+    let (notice, carried) = refused_result_notice(
+        orch,
+        db,
+        record,
+        stored.as_deref().unwrap_or_default(),
+        &reason,
+    )
+    .await;
+    let batch_failed = batch_wait_failed(orch, &record.condition).await;
+    match commit_refused_resume(
+        orch,
+        db,
+        record,
+        &turn_id,
+        &reason,
+        &notice,
+        &carried,
+        batch_failed,
+    ) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            log::warn!(
+                "could not fail the refused resume of wait {}: {error}",
+                record.id
+            );
+            return false;
+        }
+    }
+    log::warn!(
+        "the provider refused every resume of wait {} ({reason}); turn {turn_id} failed and its result waits for the job's next turn",
+        record.id
+    );
+    cairn_db::admission_hint::evidence_changed();
+    crate::orchestrator::session::publish_turn_error_event(
+        orch,
+        &record.run_id,
+        Some(&record.session_id),
+    );
+    let change = crate::notify::turn_db_change_for_id(db, &turn_id, "update").await;
+    let _ = orch.services.emitter.emit("db-change", change);
+    announce_failed_resume(orch, db, &record.job_id).await;
+    true
+}
+
+pub(crate) async fn announce_failed_resume(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
+    if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
+        log::error!("could not recompute job {job_id} after a failed resume: {error}");
+    }
+    crate::execution::jobs::wake_waiters_of_settled_job(orch, job_id, None);
+    crate::execution::gates::resume_gate::review_if_gate_left_alone(orch, db, job_id).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_refused_resume(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+    turn_id: &str,
+    reason: &str,
+    notice: &str,
+    carried: &[String],
+    batch_failed: bool,
+) -> Result<bool, String> {
+    let lock = orch.job_launch_lock(&record.job_id);
+    let _launch = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if orch.claimed_launch_run(&record.job_id).is_some() {
+        return Ok(false);
+    }
+    let event = crate::orchestrator::session::turn_error_event(
+        &record.run_id,
+        Some(&record.session_id),
+        Some(turn_id.to_string()),
+        reason,
+    );
+    cairn_core_base::storage::run_db_blocking(|| async {
+        db.write(|c| {
+            let (record, event) = (record.clone(), event.clone());
+            let (turn_id, reason, notice) =
+                (turn_id.to_string(), reason.to_string(), notice.to_string());
+            let carried = carried.to_vec();
+            Box::pin(async move {
+                let mut owed = c
+                    .query(
+                        "SELECT 1 FROM agent_waits w JOIN turns t ON t.id=w.successor_turn_id WHERE w.id=?1 AND w.state='resolving' AND t.id=?2 AND t.state='pending'",
+                        params![record.id.as_str(), turn_id.as_str()],
+                    )
+                    .await?;
+                let still_owed = owed.next().await?.is_some();
+                drop(owed);
+                if !still_owed {
+                    return Ok(false);
+                }
+                let now = chrono::Utc::now();
+                let failed = crate::execution::jobs::ordinary_admission::fail_launch_turn(
+                    c,
+                    &event,
+                    &reason,
+                    crate::execution::jobs::ordinary_admission::FailedLaunch::ReturnedToPending,
+                    now.timestamp(),
+                )
+                .await?;
+                if !failed {
+                    return Err(DbError::internal(format!(
+                        "turn {turn_id} is not in the session of wait {}",
+                        record.id
+                    )));
+                }
+                keep_result_conn(
+                    c,
+                    LostInput::Refused,
+                    (&record.job_id, &record.id),
+                    &notice,
+                    &carried,
+                    batch_failed,
+                )
+                .await?;
+                let before = wait_now(c, &record.id).await?;
+                let resolved = c
+                    .execute(
+                        "UPDATE agent_waits SET state='resolved',resolved_at=?2 WHERE id=?1 AND state='resolving'",
+                        params![record.id.as_str(), now.timestamp_millis()],
+                    )
+                    .await?;
+                moved_if_changed(c, &before, resolved, "resolved").await?;
+                Ok(true)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })
 }
 
 async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
@@ -4313,6 +5322,14 @@ pub mod testing {
         (orch, record, emitter)
     }
 
+    pub async fn resume_held_wait(
+        orch: &Orchestrator,
+        wait_id: &str,
+        hold_id: &str,
+    ) -> Result<(), String> {
+        resume_queue_wait(orch, &orch.db.local, wait_id, hold_id).await
+    }
+
     pub async fn supersede_test_batch(orch: &Orchestrator, record: &Record) {
         supersede_abandoned(orch, &orch.db.local, record)
             .await
@@ -4538,6 +5555,7 @@ pub mod testing {
 
     pub fn parked(condition: Condition, tool_use_id: &str, resolution: Option<&str>) -> ParkedCall {
         ParkedCall {
+            address: format!("cairn://result/{tool_use_id}"),
             condition,
             tool_use_id: tool_use_id.into(),
             resolution: resolution.map(str::to_string),

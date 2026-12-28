@@ -789,6 +789,10 @@ pub fn elide_tail_biased(body: &str, budget: usize) -> String {
     }
 }
 
+pub fn split_tail_biased(body: &str, budget: usize) -> Option<(&str, &str)> {
+    elision_cut(body, budget).map(|cut| (&body[..cut.head_end], &body[cut.tail_start..]))
+}
+
 struct ElisionCut {
     head_end: usize,
     tail_start: usize,

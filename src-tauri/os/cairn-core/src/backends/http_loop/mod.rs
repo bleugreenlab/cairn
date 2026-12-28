@@ -39,6 +39,7 @@ use crate::orchestrator::session::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_models::interface::complete::CompletionError;
+use cairn_models::interface::session::InputError;
 use cairn_models::interface::session::SessionInput;
 use cairn_models::turn::{FamilyTurn, ProtocolFamily, Reroute, TurnExit};
 use cairn_models::wire::MessageContent;
@@ -156,23 +157,26 @@ pub struct HttpTurnControl {
     pub provider: String,
 }
 
+impl HttpTurnControl {
+    fn no_warm_stdin(&self) -> InputError {
+        InputError::NotAccepted(format!(
+            "{} HTTP turns do not keep a warm stdin; start a new run/turn",
+            self.provider
+        ))
+    }
+}
+
 impl SessionControl for HttpTurnControl {
     fn open_turn(
         &mut self,
         _content: &MessageContent,
         _author: cairn_models::interface::session::InputAuthor,
-    ) -> Result<(), String> {
-        Err(format!(
-            "{} HTTP turns do not keep a warm stdin; start a new run/turn",
-            self.provider
-        ))
+    ) -> Result<(), InputError> {
+        Err(self.no_warm_stdin())
     }
 
-    fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), String> {
-        Err(format!(
-            "{} HTTP turns do not keep a warm stdin; start a new run/turn",
-            self.provider
-        ))
+    fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), InputError> {
+        Err(self.no_warm_stdin())
     }
 
     fn interrupt(

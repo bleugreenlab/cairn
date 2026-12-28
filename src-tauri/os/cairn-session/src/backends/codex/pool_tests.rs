@@ -1014,6 +1014,40 @@ fn deliver_drops_notifications_for_unknown_threads() {
 }
 
 #[test]
+fn a_failed_write_loses_the_server_at_its_next_health_check() {
+    let host = Arc::new(TestPoolHost::default());
+    let client = Arc::new(AppServerClient::for_test_responding(
+        |_| Ok(serde_json::json!({"result": {}})),
+        Arc::default(),
+    ));
+    let server = PooledAppServer::for_test_hosted(client.clone(), host.clone());
+    let (_session, _rx) = server
+        .attach_for_test(
+            "thread-session",
+            AttachmentKind::Session,
+            Some("run-session"),
+            Some("session-1"),
+            turn("turn-7"),
+        )
+        .unwrap();
+    assert!(
+        client
+            .send_notification("broken", serde_json::json!({}))
+            .is_err(),
+        "the scripted writer fails a message without a request id"
+    );
+
+    assert_eq!(server.check_health(), Liveness::Lost);
+    let lost = lock(&host.lost);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(
+        lost[0].attachments[0].identity.run_id.as_deref(),
+        Some("run-session"),
+        "recovery is told which session to move"
+    );
+}
+
+#[test]
 fn two_unanswered_probes_in_a_row_lose_the_server_once() {
     let pool = Arc::new(CodexAppServerPool::default());
     let host = Arc::new(TestPoolHost::default());

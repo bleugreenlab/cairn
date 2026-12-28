@@ -147,7 +147,7 @@ impl SessionControl for ScriptedCodexTurn {
         &mut self,
         _content: &MessageContent,
         _author: cairn_models::interface::session::InputAuthor,
-    ) -> Result<(), String> {
+    ) -> Result<(), cairn_models::interface::session::InputError> {
         self.recorder.record("codex:open_turn");
         let notify = self
             .recorder
@@ -171,8 +171,11 @@ impl SessionControl for ScriptedCodexTurn {
         }
         Ok(())
     }
-    fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), String> {
-        Err("a one-shot takes one turn".to_string())
+    fn send(
+        &mut self,
+        _input: &SessionInput<'_>,
+    ) -> Result<(), cairn_models::interface::session::InputError> {
+        Err("a one-shot takes one turn".to_string().into())
     }
     fn interrupt(
         &mut self,
@@ -236,11 +239,14 @@ impl SessionControl for RecordingControl {
         &mut self,
         _content: &MessageContent,
         _author: cairn_models::interface::session::InputAuthor,
-    ) -> Result<(), String> {
+    ) -> Result<(), cairn_models::interface::session::InputError> {
         self.recorder.record(format!("{}:open_turn", self.provider));
         Ok(())
     }
-    fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), String> {
+    fn send(
+        &mut self,
+        _input: &SessionInput<'_>,
+    ) -> Result<(), cairn_models::interface::session::InputError> {
         self.recorder.record(format!("{}:send", self.provider));
         Ok(())
     }

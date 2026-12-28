@@ -1616,6 +1616,46 @@ async fn restore_failed_hold_conn(
     store_returned_standing(conn, rows).await
 }
 
+pub(crate) async fn resume_hold_attempts(db: &LocalDb, hold_id: &str) -> Result<i64, String> {
+    db.query_opt_i64(
+        "SELECT launch_attempts FROM provider_limit_holds WHERE id=?1",
+        (hold_id.to_string(),),
+    )
+    .await
+    .map(Option::unwrap_or_default)
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn give_up_resume_hold(db: &LocalDb, hold_id: &str) -> Result<(), String> {
+    let hold_id = hold_id.to_string();
+    db.write(move |conn| {
+        let hold_id = hold_id.clone();
+        Box::pin(async move {
+            let rows = conn
+                .query(
+                    "UPDATE provider_limit_holds SET state='superseded',updated_at=?2
+                      WHERE id=?1 AND state='active' RETURNING job_id",
+                    params![hold_id.as_str(), chrono::Utc::now().timestamp()],
+                )
+                .await?;
+            let mut rows = rows;
+            let job_id = rows.next().await?.map(|row| row.text(0)).transpose()?;
+            drop(rows);
+            if let Some(job_id) = job_id {
+                let _ = cairn_db::stored_status::jobs::set_hold_standing(
+                    conn,
+                    &job_id,
+                    cairn_db::stored_status::jobs::HoldStanding::None,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) async fn restore_resume_hold_after_launch_failure(
     _orch: &Orchestrator,
     db: &LocalDb,
@@ -1770,8 +1810,9 @@ async fn restore_resume_claim_inner(
     {
         return Ok(false);
     }
-    if current != original {
-        if predecessor.as_deref() != Some(original)
+    let refused_again = durable_wait.is_some() && state != "pending";
+    if current != original || refused_again {
+        if (current != original && predecessor.as_deref() != Some(original))
             || !(state == "pending"
                 || (state == "cancelled" && end_reason.as_deref() == Some("launch_refused")))
         {

@@ -67,10 +67,13 @@ mod tests {
             &mut self,
             _content: &MessageContent,
             _author: cairn_models::interface::session::InputAuthor,
-        ) -> Result<(), String> {
+        ) -> Result<(), cairn_models::interface::session::InputError> {
             Ok(())
         }
-        fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), String> {
+        fn send(
+            &mut self,
+            _input: &SessionInput<'_>,
+        ) -> Result<(), cairn_models::interface::session::InputError> {
             Ok(())
         }
         fn interrupt(

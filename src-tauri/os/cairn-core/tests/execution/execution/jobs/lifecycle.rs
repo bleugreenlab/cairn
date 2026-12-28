@@ -60,15 +60,17 @@ pub(super) mod testing {
             &mut self,
             _: &cairn_core::internal::agent_process::stdin::MessageContent,
             author: cairn_models::interface::session::InputAuthor,
-        ) -> Result<(), String> {
+        ) -> Result<(), cairn_models::interface::session::InputError> {
             assert_eq!(author, self.author);
-            Err(self.open_error.into())
+            Err(cairn_models::interface::session::InputError::not_accepted(
+                self.open_error,
+            ))
         }
 
         fn send(
             &mut self,
             input: &cairn_models::interface::session::SessionInput<'_>,
-        ) -> Result<(), String> {
+        ) -> Result<(), cairn_models::interface::session::InputError> {
             assert_eq!(
                 input.author,
                 self.failed_send_author.take().unwrap_or(self.author)
@@ -78,7 +80,9 @@ pub(super) mod testing {
                 .unwrap()
                 .push(input.content.text.clone());
             if let Some(reason) = self.next_send_error.take() {
-                return Err(reason.into());
+                return Err(cairn_models::interface::session::InputError::not_accepted(
+                    reason,
+                ));
             }
             Ok(())
         }
@@ -675,6 +679,7 @@ mod tests {
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
                 refusal: None,
+                kept: None,
                 launch_guard: None,
             };
             guard.started("r");
@@ -2584,6 +2589,7 @@ mod tests {
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
                 refusal: None,
+                kept: None,
                 launch_guard: None,
             };
             if replacement {
@@ -2623,6 +2629,7 @@ mod tests {
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
                 refusal: None,
+                kept: None,
                 launch_guard: None,
             };
             guard.started("r");
@@ -2724,6 +2731,7 @@ mod tests {
                 wrote_running_job_id: None,
                 unwind_preclaimed: None,
                 refusal: None,
+                kept: None,
                 launch_guard: None,
             };
             guard.inserted_run("r");

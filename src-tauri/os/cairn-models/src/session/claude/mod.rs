@@ -15,9 +15,9 @@ pub use crate::claude::api_key::API_KEY_ENV;
 use crate::claude::tokens::OAUTH_TOKEN_ENV;
 use crate::interface::session::{
     ApprovalMode, ClaudeMode, Cli, ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError,
-    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, ProviderSpec, SecretEnv,
-    SessionControl, SessionError, SessionEvents, SessionFacts, SessionHost, SessionInput,
-    SessionProvider, SessionSpec, SessionStart, EXACT_INTERRUPT_ACK_TIMEOUT,
+    InputAuthor, InputError, InterruptCause, InterruptDisposition, LaunchedSession, ProviderSpec,
+    SecretEnv, SessionControl, SessionError, SessionEvents, SessionFacts, SessionHost,
+    SessionInput, SessionProvider, SessionSpec, SessionStart, EXACT_INTERRUPT_ACK_TIMEOUT,
 };
 use crate::wire::claude_stream;
 use crate::wire::MessageContent;
@@ -390,8 +390,13 @@ impl SessionControl for ClaudeControl {
         true
     }
 
-    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        let content = claude_stream::build_message_content(content)?;
+    fn open_turn(
+        &mut self,
+        content: &MessageContent,
+        author: InputAuthor,
+    ) -> Result<(), InputError> {
+        let content =
+            claude_stream::build_message_content(content).map_err(InputError::NotAccepted)?;
         let mut initial_message = json!({
             "type": "user",
             "message": {
@@ -406,10 +411,10 @@ impl SessionControl for ClaudeControl {
             .map_err(|e| format!("Failed to send initial prompt via stdin: {}", e))?;
         self.stdin
             .flush()
-            .map_err(|e| format!("Failed to flush stdin: {}", e))
+            .map_err(|e| InputError::Unconfirmed(format!("Failed to flush stdin: {}", e)))
     }
 
-    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String> {
+    fn send(&mut self, input: &SessionInput<'_>) -> Result<(), InputError> {
         claude_stream::send_user_message(
             &mut self.stdin,
             input.session_id,
@@ -924,6 +929,30 @@ mod tests {
             let (settings, _) = open(refused, hooks);
             assert_eq!(settings, [r#"{"switchModelsOnFlag":false}"#], "{hooks:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_acceptance_unknown_and_an_empty_message_is_never_sent() {
+        struct BrokenPipe;
+        impl Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut control = ClaudeControl::new(Box::new(BrokenPipe));
+        let mut send = |text: &str| {
+            control.send(&SessionInput {
+                content: &MessageContent::text(text),
+                session_id: "session-1",
+                parent_tool_use_id: None,
+                author: InputAuthor::Cairn,
+            })
+        };
+        assert!(matches!(send("words"), Err(InputError::Unconfirmed(_))));
+        assert!(matches!(send(""), Err(InputError::NotAccepted(_))));
     }
 
     #[test]

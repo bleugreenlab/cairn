@@ -474,10 +474,12 @@ impl AgentBackend for CodexBackend {
         )?;
         transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id)?;
         orch.start_attempts.delivering_input(&config.run_id);
-        control.open_turn(
+        let opened = control.open_turn(
             &config.message_content.with_text(config.prompt.clone()),
             config.opening_author,
-        )?;
+        );
+        let opened = keep_unconfirmed_opening(orch, &config.run_id, control.as_mut(), opened);
+        orch.start_attempts.input_answered(&config.run_id, opened)?;
         crate::backends::rewind_checkpoint::bind_delivered_turn(
             &run_db,
             &config.run_id,
@@ -663,7 +665,7 @@ impl AgentBackend for CodexBackend {
                     &MessageContent::text(request.single_prompt()),
                     cairn_models::interface::session::InputAuthor::Operator,
                 )
-                .map_err(CompletionError::Upstream)?;
+                .map_err(|error| CompletionError::Upstream(error.into()))?;
             let reply =
                 await_one_shot(launched, one_shot_timeout(&request)).map_err(map_one_shot_error)?;
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -1367,6 +1369,29 @@ fn prepare_native_start(
     Ok(())
 }
 
+// WHY: Codex may be working on an opening whose reply was lost, so its session stays registered and
+// admission fails the turn, as it does for a warm prompt. Only a dead connection ends the session.
+fn keep_unconfirmed_opening(
+    orch: &Orchestrator,
+    run_id: &str,
+    control: &mut dyn cairn_models::interface::session::SessionControl,
+    opened: Result<(), cairn_models::interface::session::InputError>,
+) -> Result<(), cairn_models::interface::session::InputError> {
+    use cairn_models::interface::session::InputError;
+    let connected = control
+        .as_any_mut()
+        .downcast_mut::<cairn_models::session::codex::CodexControl>()
+        .is_some_and(|codex| !codex.connection_failed());
+    match opened {
+        Err(InputError::Unconfirmed(reason))
+            if connected && orch.start_attempts.keep_unconfirmed(run_id, &reason) =>
+        {
+            Ok(())
+        }
+        opened => opened,
+    }
+}
+
 #[doc(hidden)]
 pub fn start_pooled_thread(
     mut config: SessionConfig,
@@ -1623,7 +1648,19 @@ pub fn start_pooled_thread(
     };
     transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id)?;
     orch.start_attempts.delivering_input(&config.run_id);
-    control.open_turn(&opening, config.opening_author)?;
+    let opened = control.open_turn(&opening, config.opening_author);
+    if matches!(
+        opened,
+        Err(cairn_models::interface::session::InputError::Unconfirmed(_))
+    ) {
+        attachment.opening_unconfirmed();
+    }
+    let opened = if session_kind {
+        keep_unconfirmed_opening(orch, &config.run_id, control.as_mut(), opened)
+    } else {
+        opened
+    };
+    orch.start_attempts.input_answered(&config.run_id, opened)?;
     crate::backends::rewind_checkpoint::bind_delivered_turn(
         &run_db,
         &config.run_id,

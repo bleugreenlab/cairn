@@ -173,8 +173,7 @@ fn resume_warm_race(
         drop(launch_guard);
         return Ok(false);
     };
-    delivered?;
-    let db = owning;
+    let db = owning.clone();
     let cold_run_id = snapshot.run_id.clone();
     run_db(async move {
         db.write(move |conn| {
@@ -200,7 +199,43 @@ fn resume_warm_race(
         .map_err(|e| e.to_string())
     })?;
     orch.db.local.provider_admission_changed();
+    if let Err(error) = delivered {
+        drop(launch_guard);
+        cairn_core_base::storage::run_db_blocking(|| async {
+            crate::runs::durable_suspend::announce_failed_resume(orch, &owning, &snapshot.job_id)
+                .await;
+            Ok::<_, String>(())
+        })?;
+        return Err(error);
+    }
     Ok(false)
+}
+
+fn withdraw_behind_unconfirmed_turn(
+    orch: &Orchestrator,
+    lease: &OrdinaryLease,
+    snapshot: &cairn_core_base::storage::PreparedOrdinaryLaunch,
+    launch_guard: std::sync::MutexGuard<'_, ()>,
+    reason: &str,
+) -> Result<bool, String> {
+    let owning = run_db({
+        let dbs = orch.db.clone();
+        let run_id = snapshot.run_id.clone();
+        async move {
+            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    })?;
+    super::lifecycle::results_to_keep(
+        orch,
+        &owning,
+        &snapshot.turn_id,
+        reason,
+        crate::runs::durable_suspend::LostInput::Deferred,
+    )
+    .keep(&owning)?;
+    withdraw_unlaunched(orch, lease, snapshot, launch_guard, reason)
 }
 
 impl OrdinaryLease {
@@ -1499,21 +1534,29 @@ fn session_start_of(
     }
 }
 
-pub(super) async fn fail_launch_turn(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailedLaunch {
+    Warm,
+    Cold,
+    ReturnedToPending,
+}
+
+pub(crate) async fn fail_launch_turn(
     conn: &cairn_db::storage::TrackedConnection,
     event: &crate::transcripts::stream_store::EventInsert,
     reason: &str,
-    cold_start: bool,
+    launch: FailedLaunch,
     now: i64,
 ) -> cairn_core_base::storage::DbResult<bool> {
+    let cold_start = launch != FailedLaunch::Warm;
     let turn_id = event
         .turn_id
         .as_deref()
         .expect("launch failure has an exact turn");
     let changed = conn
         .execute(
-            "UPDATE turns SET state='failed', failure_reason=?1, ended_at=?2, updated_at=?2
-         WHERE id=?3 AND run_id=?4 AND session_id=?5 AND
+            "UPDATE turns SET state='failed', run_id=?4, failure_reason=?1, ended_at=?2, updated_at=?2
+         WHERE id=?3 AND (run_id=?4 OR (?7 AND run_id IS NULL)) AND session_id=?5 AND
            (state='running' OR (?6 AND
              (state='pending' OR (state='cancelled' AND end_reason='launch_refused'))))",
             cairn_db::turso::params![
@@ -1523,6 +1566,7 @@ pub(super) async fn fail_launch_turn(
                 event.run_id.as_str(),
                 event.session_id.as_deref(),
                 cold_start,
+                launch == FailedLaunch::ReturnedToPending,
             ],
         )
         .await?;
@@ -1566,10 +1610,14 @@ pub fn terminalize_failed_start(
     let launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match attempt.map(|attempt| attempt.phase) {
-        Some(crate::backends::start_attempt::StartPhase::InputDelivery) => {}
-        Some(_) => return_undelivered_attention(orch, run_id, turn_id, TurnDelivery::NeverSent),
-        None => return_undelivered_attention(orch, run_id, turn_id, delivery),
+    let delivery = match attempt {
+        Some(attempt) => attempt
+            .input_never_accepted()
+            .then_some(TurnDelivery::NeverSent),
+        None => Some(delivery),
+    };
+    if let Some(delivery) = delivery {
+        return_undelivered_attention(orch, run_id, turn_id, delivery);
     }
     if orch
         .claimed_launch_run(job_id)
@@ -1584,6 +1632,17 @@ pub fn terminalize_failed_start(
         Some(turn_id.to_string()),
         error,
     );
+    use crate::runs::durable_suspend::LostInput;
+    let input = attempt.map(|attempt| {
+        if !attempt.reached_input() {
+            LostInput::NotSent
+        } else if attempt.input_refused {
+            LostInput::Refused
+        } else {
+            LostInput::Unconfirmed
+        }
+    });
+    let handed_back = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed = run_db({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
@@ -1594,16 +1653,33 @@ pub fn terminalize_failed_start(
         }
     })
     .and_then(|owning| {
+        let handed_back = handed_back.clone();
+        let kept = input.map(|input| {
+            super::lifecycle::results_to_keep(orch, &owning, turn_id, error, input)
+                .returning_claims()
+        });
         let error = error.to_string();
         let turn_id = turn_id.to_string();
         let run_id = run_id.to_string();
         let job_id = job_id.to_string();
         run_db(async move {
             let now = chrono::Utc::now().timestamp();
-            let held = !preserve_run
+            // WHY: a restored hold sends the same prompt again, which only an input that was never
+            // taken allows. A refused wait result fails its turn instead, and is kept.
+            let restores_hold = match input {
+                None | Some(LostInput::NotSent) => true,
+                Some(LostInput::Deferred) => true,
+                Some(LostInput::Unconfirmed) => false,
+                Some(LostInput::Refused) => {
+                    crate::runs::durable_suspend::answers_a_wait(&owning, &turn_id).await?.is_none()
+                }
+            };
+            let preserve_hold = preserve_run || !restores_hold;
+            let held = !preserve_hold
                 && crate::orchestrator::wakes::restore_provider_hold_after_admission_failure(
                     &owning, &turn_id, now, &error,
                 ).await?;
+            handed_back.store(held, std::sync::atomic::Ordering::Release);
             let published_turn_id = turn_id.clone();
             let recorded = owning.write(move |conn| {
                 let error = error.clone();
@@ -1611,9 +1687,10 @@ pub fn terminalize_failed_start(
                 let run_id = run_id.clone();
                 let job_id = job_id.clone();
                 let event = event.clone();
+                let kept = kept.clone();
                 Box::pin(async move {
                     use crate::orchestrator::wakes as holds;
-                    let hold = if preserve_run {
+                    let hold = if preserve_hold {
                         None
                     } else {
                         holds::active_supply_hold_conn(conn, &job_id)
@@ -1639,7 +1716,11 @@ pub fn terminalize_failed_start(
                         ).await?;
                         return Ok(false);
                     }
-                    let recorded = !held && fail_launch_turn(conn, &event, &error, true, now).await?;
+                    let recorded = !held
+                        && crate::runs::durable_suspend::fail_turn_keeping_results_conn(
+                            conn, &event, &error, FailedLaunch::Cold, kept.as_ref(), now,
+                        )
+                        .await?;
                     if !preserve_run {
                         conn.execute(
                             "UPDATE runs SET status='crashed',error_message=?1,exit_reason='session_start_failed',
@@ -1682,6 +1763,20 @@ pub fn terminalize_failed_start(
         }
         Err(mark_error) => {
             log::error!("could not mark promoted job {job_id} start failed: {mark_error}");
+            if handed_back.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            crate::runs::durable_suspend::record_loss_later(
+                orch,
+                crate::runs::durable_suspend::LostTurn {
+                    run_id: run_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    reason: error.to_string(),
+                    launch: FailedLaunch::Cold,
+                    lost: input.unwrap_or(LostInput::NotSent),
+                    returns_claims: true,
+                },
+            );
         }
     }
 }
@@ -1739,7 +1834,20 @@ pub fn start_leased_inner(
         .process_state
         .find_warm_by_session(&snapshot.session_id)
     {
-        return resume_warm_race(orch, lease, &snapshot, &warm_run_id, launch_guard);
+        if !orch.process_state.input_unconfirmed(&warm_run_id) {
+            return resume_warm_race(orch, lease, &snapshot, &warm_run_id, launch_guard);
+        }
+        if let Err(deferred) =
+            super::lifecycle::replace_unconfirmed_process(orch, &snapshot.job_id, &warm_run_id)
+        {
+            return withdraw_behind_unconfirmed_turn(
+                orch,
+                lease,
+                &snapshot,
+                launch_guard,
+                &deferred,
+            );
+        }
     }
     if let Some(occupant) = orch
         .process_state
@@ -2083,6 +2191,38 @@ pub fn start_leased_inner(
                     "admitted process disappeared before prepared turn attachment".to_string()
                 })?,
             )?;
+            if let Some(reason) = orch.start_attempts.unconfirmed(&snapshot.run_id) {
+                orch.process_state.mark_input_unconfirmed(&snapshot.run_id);
+                let kept = super::lifecycle::results_to_keep(
+                    orch,
+                    &owning,
+                    &snapshot.turn_id,
+                    &reason,
+                    crate::runs::durable_suspend::LostInput::Unconfirmed,
+                );
+                pending_turn.run_id = Some(owner);
+                let _ = pending_turn.check_delivery(
+                    &snapshot.session_id,
+                    true,
+                    Err::<(), _>(crate::backends::stdin::InputDeliveryError::Unconfirmed(
+                        reason,
+                    )),
+                    Some(kept),
+                );
+                drop(pending_turn);
+                transition(orch, lease, "starting", "active")?;
+                drop(launch_guard);
+                cairn_core_base::storage::run_db_blocking(|| async {
+                    crate::runs::durable_suspend::announce_failed_resume(
+                        orch,
+                        &owning,
+                        &snapshot.job_id,
+                    )
+                    .await;
+                    Ok::<_, String>(())
+                })?;
+                return Ok(true);
+            }
             pending_turn.adopted();
             super::stale_plan::confirm_delivered(orch, &snapshot.turn_id, &snapshot.run_id);
             crate::orchestrator::lifecycle::notify_watchdog_successor_started(

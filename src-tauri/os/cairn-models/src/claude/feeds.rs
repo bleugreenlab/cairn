@@ -346,10 +346,13 @@ mod tests {
             &mut self,
             _content: &MessageContent,
             _author: crate::interface::session::InputAuthor,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::interface::session::InputError> {
             Ok(())
         }
-        fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), String> {
+        fn send(
+            &mut self,
+            _input: &SessionInput<'_>,
+        ) -> Result<(), crate::interface::session::InputError> {
             Ok(())
         }
         fn interrupt(

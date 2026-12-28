@@ -19,6 +19,9 @@ pub const SOURCE_KIND_RUN_BATCH: &str = "run_batch";
 pub const SOURCE_KIND_INFERENCE_VERIFICATION: &str = "inference_verification";
 pub const SOURCE_KIND_DURABLE_WAIT: &str = "durable_wait";
 pub const SOURCE_KIND_WRITE_OUTCOME: &str = "write_outcome";
+// WHY: no sweep wakes a job for this kind. The provider refused the turn that carried the result,
+// so waking the job for it would be refused again.
+pub const SOURCE_KIND_REFUSED_RESULT: &str = "refused_result";
 pub const FACT_KIND_MESSAGE: &str = "message";
 pub const FACT_KIND_TERMINAL_EXIT: &str = "terminal_exit";
 pub const FACT_KIND_TERMINAL_OUTPUT: &str = "terminal_output";
