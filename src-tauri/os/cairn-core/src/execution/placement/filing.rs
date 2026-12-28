@@ -2,13 +2,14 @@ use crate::deadline::Deadline;
 use crate::execution::queue::{
     in_line_phrase, ordinal, seat_cost_phrase, QueueItem, QueueState, SlicePositions,
 };
-use crate::judgment::token_forecast::{
-    self,
-    contract::{ForecastOutcome, ForecastRequest, IssueRef, UnavailableReason},
-};
+use crate::judgment_host::JudgmentHost;
 use crate::orchestrator::{DecisionAccounting, Orchestrator};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_judgment::token_forecast::{
+    self,
+    contract::{ForecastOutcome, ForecastRequest, IssueRef, UnavailableReason},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -470,7 +471,8 @@ async fn forecast(
             deadline: deadline.at,
         };
         Ok::<_, String>(
-            token_forecast::production_with_accounting(orch, accounting.clone())
+            JudgmentHost::accounted(orch, accounting.clone())
+                .token_forecaster()
                 .forecast(request)
                 .await,
         )

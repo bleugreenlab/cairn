@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::models::decision::{DecisionQuestion, OptionProbability, QuestionKind, ScoreLevel};
 use cairn_core_base::security::prose_scrub::{scrub_prose, ScrubRefused};
+use cairn_domain::decision::{DecisionQuestion, OptionProbability, QuestionKind, ScoreLevel};
 
 const SPEC_JSON: &str = include_str!("size.v1.json");
 

@@ -3294,7 +3294,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     .unwrap()
     .unwrap();
     let request = || {
-        serde_json::from_value::<cairn_core::internal::orchestrator::decide::DecideRequest>(json!({
+        serde_json::from_value::<cairn_models::interface::decide::DecideRequest>(json!({
             "model": INFERENCE_MODEL,
             "provider": cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY,
             "input": "Did the layout break?",
@@ -3353,7 +3353,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     assert_eq!(reply["inputTokens"], 1000);
     assert_eq!(reply["offer"]["wire"], "systemone");
 
-    let formatted = |codec: &str| cairn_core::internal::orchestrator::decide::DecideRequest {
+    let formatted = |codec: &str| cairn_models::interface::decide::DecideRequest {
         segment_codec: Some(codec.into()),
         segment_frame: Some("frame/1".into()),
         ..request()
@@ -3417,7 +3417,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let shadow_offer = orch
         .resident_shadow_offer(project, shadow_model, "codec-a", "frame/1")
         .unwrap();
-    let shadow_request = cairn_core::internal::orchestrator::decide::DecideRequest {
+    let shadow_request = cairn_models::interface::decide::DecideRequest {
         model: Some(shadow_model.into()),
         adapter: None,
         images: Vec::new(),
@@ -3535,7 +3535,7 @@ async fn shadow_decide_does_not_request_a_load_when_residency_is_lost() {
             .unwrap()
     };
     let before = count().await;
-    let request = serde_json::from_value::<cairn_core::internal::orchestrator::decide::DecideRequest>(json!({
+    let request = serde_json::from_value::<cairn_models::interface::decide::DecideRequest>(json!({
         "input": "Check this sealed change",
         "questions": [{"name": "broken", "type": "predicate", "instructions": "Does it break?"}],
         "segments": [{"content": "fn main() {}", "path": "src/main.rs"}],

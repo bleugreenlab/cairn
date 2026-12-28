@@ -21,6 +21,7 @@ the dependency versions Cairn ships.
 |---|---|
 | [`cairn-core`](src-tauri/os/cairn-core/README.md) | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
 | `cairn-embeddings` | Embedding provider admission, vector spaces and storage, corpus sweeps, semantic retrieval, position and vibe computation |
+| `cairn-judgment` | Automatic judgments below the engine: token forecasts at filing and check-in risk scoring, with their answerers, calibration and backfill |
 | `cairn-tenets` | Tenet proposals, verdicts, revisions, the tenet tree, and tenet evidence |
 | [`cairn-core-base`](src-tauri/os/cairn-core-base/README.md) | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
 | [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, and lane bookkeeping |

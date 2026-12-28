@@ -1293,6 +1293,7 @@ dependencies = [
  "cairn-fleet",
  "cairn-impact",
  "cairn-inference",
+ "cairn-judgment",
  "cairn-models",
  "cairn-object-serve",
  "cairn-packs",
@@ -1646,6 +1647,34 @@ dependencies = [
  "futures-util",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "cairn-judgment"
+version = "0.14.14"
+dependencies = [
+ "async-trait",
+ "cairn-checkenv",
+ "cairn-codec",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-models",
+ "cairn-symbols",
+ "chrono",
+ "ctor",
+ "dirs 5.0.1",
+ "futures-util",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -2351,6 +2380,7 @@ dependencies = [
  "cairn-embeddings",
  "cairn-fleet",
  "cairn-inference",
+ "cairn-judgment",
  "cairn-mcp",
  "cairn-models",
  "cairn-packs",

@@ -1,15 +1,17 @@
-use crate::models::decision::DecisionFailure;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::models::decision::{
-    question_problems, Decision, DecisionNode, DecisionQuestion, MeasuredBy, SegmentSource,
+    question_problems, Decision, DecisionFailure, DecisionNode, DecisionQuestion, MeasuredBy,
+    SegmentSource,
 };
 use crate::models::RecipeNode;
 use cairn_common::home_retention::SEGMENT_IDS_DIR;
 use cairn_models::decide::segments::SegmentIds;
-use cairn_models::interface::decide::{decide_needs, read_from_chat, DecisionCall, DecisionRoute};
+use cairn_models::interface::decide::{
+    decide_needs, read_from_chat, DecideRequest, DecisionCall, DecisionRoute,
+};
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
 use cairn_models::interface::{
     Catalog, ModelScope, Models, NoOffer, OfferQuery, SelectedOffer, Unable,
@@ -262,44 +264,6 @@ pub fn select(
             } else {
                 refusal
             })
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DecideRequest {
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub provider: Option<String>,
-    pub input: String,
-    pub questions: Vec<DecisionQuestion>,
-    #[serde(default)]
-    pub requirements: Requirements,
-    #[serde(default)]
-    pub segments: Vec<SegmentSource>,
-    #[serde(default)]
-    pub segment_codec: Option<String>,
-    #[serde(default)]
-    pub segment_frame: Option<String>,
-    #[serde(default)]
-    pub images: Vec<String>,
-    #[serde(default)]
-    pub adapter: Option<String>,
-}
-
-impl DecideRequest {
-    fn needs(&self) -> DecideNeeds<'_> {
-        DecideNeeds {
-            segment_codec: self.segment_codec.as_deref(),
-            segment_frame: self.segment_frame.as_deref(),
-            ..decide_needs(
-                &self.segments,
-                &self.images,
-                self.adapter.as_deref(),
-                &self.questions,
-            )
         }
     }
 }

@@ -32,7 +32,6 @@ pub mod decide_adapters;
 mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
-pub use decide::DecideRequest;
 pub(crate) use decide::{DecideOutcome, DecisionAccounting, DecisionBudget, NamedDecision};
 pub use decide_adapters::{AdapterBinding, AdapterStaging, AdapterUse, DecideCaller};
 pub mod base_branch_sync;
@@ -1529,7 +1528,7 @@ pub struct Orchestrator {
     pub segment_ids: Arc<cairn_models::decide::segments::SegmentIds>,
     pub decision_staged_adapters: Arc<decide_adapters::StagedAdapters>,
     token_forecaster:
-        Arc<std::sync::OnceLock<Arc<dyn crate::judgment::token_forecast::TokenForecaster>>>,
+        Arc<std::sync::OnceLock<Arc<dyn cairn_judgment::token_forecast::TokenForecaster>>>,
 
     pub(crate) mcp_binary_path: String,
     pub jj_binary_path: String,
@@ -2185,17 +2184,17 @@ impl Orchestrator {
     )]
     pub(crate) fn token_forecaster(
         &self,
-    ) -> Arc<dyn crate::judgment::token_forecast::TokenForecaster> {
+    ) -> Arc<dyn cairn_judgment::token_forecast::TokenForecaster> {
         match self.token_forecaster.get() {
             Some(installed) => installed.clone(),
-            None => crate::judgment::token_forecast::production(self),
+            None => crate::judgment_host::JudgmentHost::new(self).token_forecaster(),
         }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     pub fn install_token_forecaster_for_test(
         &self,
-        forecaster: Arc<dyn crate::judgment::token_forecast::TokenForecaster>,
+        forecaster: Arc<dyn cairn_judgment::token_forecast::TokenForecaster>,
     ) {
         let _ = self.token_forecaster.set(forecaster);
     }
@@ -2481,7 +2480,11 @@ impl Orchestrator {
         crate::orchestrator::runner_storage::spawn(self);
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());
-        crate::judgment::token_forecast::worker::spawn(self.clone());
+        self.spawn_detached(cairn_judgment::token_forecast::worker::run(
+            crate::judgment_host::JudgmentHost::new(self),
+            self.db.clone(),
+            self.services.clock.clone(),
+        ));
         self.search().reserve_records(self);
         let orch = self.clone();
         self.spawn_detached(async move {
@@ -2981,8 +2984,12 @@ impl Orchestrator {
         &self.config_dir
     }
 
-    pub fn check_in_risk(&self) -> crate::judgment::check_in_risk::CheckInRiskService {
-        crate::judgment::check_in_risk::CheckInRiskService::new(self.clone())
+    pub fn check_in_risk(&self) -> cairn_judgment::check_in_risk::CheckInRiskService {
+        cairn_judgment::check_in_risk::CheckInRiskService::new(
+            self.db.local.clone(),
+            self.config_dir_path().to_path_buf(),
+            crate::judgment_host::JudgmentHost::new(self),
+        )
     }
 
     // WHY: only the private database is evicted; a delete in a team replica would
@@ -4368,10 +4375,10 @@ mod typesafe_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod typesafe_testing {
-    use super::decide::DecideRequest;
     use super::models::ModelRuntime;
     use super::Orchestrator;
     use crate::backends::typesafe::{assemble, TYPESAFE_BACKEND_KEY};
+    use cairn_models::interface::decide::DecideRequest;
 
     use crate::credentials::{ApiProvider, ProviderAuth};
 

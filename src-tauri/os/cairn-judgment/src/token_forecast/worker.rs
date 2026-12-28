@@ -6,48 +6,32 @@ use super::answerer::DecideAnswerer;
 use super::backfill::{self, Budget};
 use super::fit::{self, Refit, RefitVerdict, FLOOR};
 use super::{population, question, store, ANSWERER_VERSION};
-use crate::orchestrator::Orchestrator;
+use crate::DecisionHost;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::Clock;
 use cairn_core_base::storage::LocalDb;
 
 pub const PASS_INTERVAL: Duration = Duration::from_secs(3_600);
 pub const REFIT_EVERY_SECS: i64 = 7 * 86_400;
 
-pub fn spawn(orch: Orchestrator) {
-    let worker = orch.clone();
-    orch.spawn_detached(async move {
-        let orch = worker;
-        let mut ticks = tokio::time::interval(PASS_INTERVAL);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            run_pass(&orch).await;
-        }
-    });
+pub async fn run(host: Arc<dyn DecisionHost>, db: Arc<DbState>, clock: Arc<dyn Clock>) {
+    let answerer = DecideAnswerer::new(host);
+    let mut ticks = tokio::time::interval(PASS_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        run_pass(&answerer, &db, clock.as_ref()).await;
+    }
 }
 
-async fn run_pass(orch: &Orchestrator) {
-    let dbs = orch.db.all_dbs().await;
-    let labels_db = orch.db.local.clone();
-    let answerer = DecideAnswerer::new(orch.clone());
-    let report = backfill::pass(
-        &dbs,
-        &labels_db,
-        &answerer,
-        orch.services.clock.now(),
-        Budget::default(),
-    )
-    .await;
+async fn run_pass(answerer: &DecideAnswerer, db: &DbState, clock: &dyn Clock) {
+    let dbs = db.all_dbs().await;
+    let labels_db = db.local.clone();
+    let report = backfill::pass(&dbs, &labels_db, answerer, clock.now(), Budget::default()).await;
     if report.examined > 0 || report.stopped.is_some() {
         log::info!("token forecast backfill: {report:?}");
     }
-    match refit_if_due(
-        &dbs,
-        &labels_db,
-        ANSWERER_VERSION,
-        orch.services.clock.now(),
-    )
-    .await
-    {
+    match refit_if_due(&dbs, &labels_db, ANSWERER_VERSION, clock.now()).await {
         Ok(Some(refit)) => match &refit.verdict {
             RefitVerdict::Accepted(calibration) => log::info!(
                 "token forecast: calibration {} is active (fit on {}, shifted on {})",

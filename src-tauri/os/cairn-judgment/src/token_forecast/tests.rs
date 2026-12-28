@@ -6,24 +6,22 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use cairn_core::judgment::token_forecast::applicability::maker;
-use cairn_core::judgment::token_forecast::backfill::{created_by_result, filing_job, FirstJob};
-use cairn_core::judgment::token_forecast::calibration::{
+use crate::token_forecast::applicability::maker;
+use crate::token_forecast::backfill::{created_by_result, filing_job, FirstJob};
+use crate::token_forecast::calibration::{
     conformal_shift, decide_table, monotone, quantile, Calibration, CalibrationBin,
 };
-use cairn_core::judgment::token_forecast::contract::*;
-use cairn_core::judgment::token_forecast::fit::{
-    self, FitLabel, PopulationIssue, RefitVerdict, FLOOR,
-};
-use cairn_core::judgment::token_forecast::question::{self, expected_score};
-use cairn_core::judgment::token_forecast::store::{self, LabelRecord};
-use cairn_core::judgment::token_forecast::{
+use crate::token_forecast::contract::*;
+use crate::token_forecast::fit::{self, FitLabel, PopulationIssue, RefitVerdict, FLOOR};
+use crate::token_forecast::question::{self, expected_score};
+use crate::token_forecast::store::{self, LabelRecord};
+use crate::token_forecast::{
     backfill, population, worker, AnswerError, AnswerInput, AnswerProvenance,
     DecideScoreForecaster, ForecastStore, ScoreAnswer, ScoreAnswerer, TokenForecaster,
     ANSWERER_VERSION, DECIDE_MODEL, DECIDE_PROVIDER,
 };
-use cairn_core::models::decision::OptionProbability;
 use cairn_core_base::storage::LocalDb;
+use cairn_domain::decision::OptionProbability;
 
 #[derive(Clone, Copy)]
 enum Behaviour {

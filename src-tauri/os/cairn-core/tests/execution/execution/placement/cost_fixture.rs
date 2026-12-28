@@ -1,7 +1,7 @@
 use cairn_core::execution::placement::context::{hash, ContextSnapshot, ContextTenet};
 use cairn_core::execution::placement::scorer::{combine, question, IssueText};
-use cairn_core::internal::orchestrator::DecideRequest;
-use cairn_core::judgment::token_forecast::{answerer::fast_zdr_request, question as forecast};
+use cairn_judgment::token_forecast::{answerer::fast_zdr_request, question as forecast};
+use cairn_models::interface::decide::DecideRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;

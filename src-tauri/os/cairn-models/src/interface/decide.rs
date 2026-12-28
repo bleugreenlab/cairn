@@ -6,6 +6,7 @@ use cairn_models_types::catalog::Wire;
 use cairn_models_types::decision::{DecideCapabilities, DecideNeeds};
 
 use super::complete::{CompletionError, CompletionWire};
+use super::retention::Requirements;
 use super::NoOffer;
 use crate::wire::decisions::http::DecisionsEndpoint;
 use crate::wire::openai_compat::http::Endpoint;
@@ -55,6 +56,44 @@ impl DecisionRoute {
 
 pub fn read_from_chat(wire: Wire) -> bool {
     wire == Wire::OpenAiChatCompletions
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecideRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    pub input: String,
+    pub questions: Vec<DecisionQuestion>,
+    #[serde(default)]
+    pub requirements: Requirements,
+    #[serde(default)]
+    pub segments: Vec<SegmentSource>,
+    #[serde(default)]
+    pub segment_codec: Option<String>,
+    #[serde(default)]
+    pub segment_frame: Option<String>,
+    #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default)]
+    pub adapter: Option<String>,
+}
+
+impl DecideRequest {
+    pub fn needs(&self) -> DecideNeeds<'_> {
+        DecideNeeds {
+            segment_codec: self.segment_codec.as_deref(),
+            segment_frame: self.segment_frame.as_deref(),
+            ..decide_needs(
+                &self.segments,
+                &self.images,
+                self.adapter.as_deref(),
+                &self.questions,
+            )
+        }
+    }
 }
 
 pub struct DecisionCall<'a> {

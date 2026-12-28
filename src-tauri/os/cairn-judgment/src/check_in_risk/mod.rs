@@ -2,6 +2,8 @@ pub mod calibrator;
 pub mod coupling;
 pub mod scorer;
 pub mod snapshot;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +15,8 @@ use cairn_db::turso::params;
 use cairn_symbols::symbols::rust_arm0::{Arm0Config, PREPARER_VERSION};
 use thiserror::Error;
 use tokio::sync::watch;
+
+use crate::DecisionHost;
 
 pub use cairn_db::storage::check_in_risk::{
     CheckInEvalMeta, CheckInEvalStatus, CheckInRiskCalibratorRow, CheckInRiskEvaluationRow,
@@ -71,14 +75,12 @@ pub struct CheckInRiskService {
 }
 
 impl CheckInRiskService {
-    pub fn new(orch: crate::orchestrator::Orchestrator) -> Self {
+    pub fn new(db: Arc<LocalDb>, config_dir: PathBuf, host: Arc<dyn DecisionHost>) -> Self {
         let (_tx, rx) = watch::channel(false);
-        let db = orch.db.local.clone();
-        let config_dir = Some(orch.config_dir_path().to_path_buf());
-        let scorer: Arc<dyn CheckInRiskScorer> = Arc::new(DecideRepSScorer::new(orch));
+        let scorer: Arc<dyn CheckInRiskScorer> = Arc::new(DecideRepSScorer::new(host));
         Self {
             db,
-            config_dir,
+            config_dir: Some(config_dir),
             settings_override: None,
             scorer,
             shutdown: rx,

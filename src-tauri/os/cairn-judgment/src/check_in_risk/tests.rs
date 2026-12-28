@@ -10,13 +10,12 @@ use cairn_db::storage::check_in_risk as db_store;
 use cairn_db::storage::{migrated_test_db, LocalDb};
 use cairn_db::turso::params;
 use cairn_models::interface::retention::{RequiredBy, ZdrBasis, ZeroDataRetention};
-use cairn_models::types::catalog::Wire;
 use cairn_symbols::symbols::rust_arm0::{CheckInSymbolDelta, ModifiedApiSymbol, RepSUnit};
 use tempfile::TempDir;
 
-use cairn_core::internal::orchestrator::decide::{DecideOutcome, OfferView};
-use cairn_core::judgment::check_in_risk::*;
-use cairn_core::models::decision::{
+use crate::check_in_risk::*;
+use crate::DecisionReply;
+use cairn_domain::decision::{
     decision_usage, Decision, DecisionAnswer, MeasuredBy, OptionProbability,
 };
 use cairn_symbols::symbols::rust_arm0::PREPARER_VERSION;
@@ -398,7 +397,7 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
         in_test_code: false,
     };
 
-    let make_outcome = |measured_by: MeasuredBy, zdr: Option<ZeroDataRetention>| DecideOutcome {
+    let make_outcome = |measured_by: MeasuredBy, zdr: Option<ZeroDataRetention>| DecisionReply {
         decision: Decision {
             provider: "openrouter".to_string(),
             model: "liquid/d1.3-ultra".to_string(),
@@ -458,16 +457,11 @@ async fn zdr_enforcement_native_and_logprobs_and_fail_open_on_unreachable_model(
             prompt_tokens: None,
             usage: decision_usage(None, None, None),
         },
-        offer: OfferView {
-            provider: "openrouter".to_string(),
-            model: "liquid/d1.3-ultra".to_string(),
-            measured_by,
-            wire: Wire::OpenAiDecisions,
-        },
+        provider: "openrouter".to_string(),
+        model: "liquid/d1.3-ultra".to_string(),
+        measured_by,
         latency_ms: 120,
-        cost_source: None,
         zero_data_retention: zdr,
-        adapters: Vec::new(),
     };
 
     let no_zdr = parse_decide_outcome(&unit, &make_outcome(MeasuredBy::Native, None));

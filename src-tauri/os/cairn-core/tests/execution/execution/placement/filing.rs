@@ -2,10 +2,10 @@ use cairn_core::deadline::Deadline;
 use cairn_core::execution::placement::filing::forecast_for_test as forecast;
 use cairn_core::execution::placement::filing::*;
 use cairn_core::execution::queue::{QueueItem, QueueState, SlicePositions};
-use cairn_core::judgment::token_forecast;
-use cairn_core::judgment::token_forecast::contract::{ForecastOutcome, UnavailableReason};
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_judgment::token_forecast;
+use cairn_judgment::token_forecast::contract::{ForecastOutcome, UnavailableReason};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -121,7 +121,7 @@ mod tests {
     }
     #[test]
     fn filing_line_offers_moves_for_queued_work_and_keeps_running_work_terse() {
-        use cairn_core::judgment::token_forecast::contract::NotApplicableReason;
+        use cairn_judgment::token_forecast::contract::NotApplicableReason;
         let state = QueueState {
             global_cap: 1,
             items: vec![

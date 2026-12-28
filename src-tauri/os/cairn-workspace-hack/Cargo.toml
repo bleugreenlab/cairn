@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: be517cfcd68fe07ca63cf49c26956718689e484168572409597b987c3959bfbe
+# inputs-fingerprint: 63961cf2f7fe3c2580824ecb318d97608f435129611ba2029a7b10fad56aa4db
 
 [package]
 name = "cairn-workspace-hack"
@@ -38,6 +38,7 @@ ws-cairn-domain = ["dep:cairn-domain", "cairn-domain/test-utils"]
 ws-cairn-embeddings = ["dep:cairn-embeddings", "cairn-embeddings/internal-api", "cairn-embeddings/test-utils"]
 ws-cairn-fleet = ["dep:cairn-fleet", "cairn-fleet/internal-api", "cairn-fleet/test-utils"]
 ws-cairn-inference = ["dep:cairn-inference", "cairn-inference/test-utils"]
+ws-cairn-judgment = ["dep:cairn-judgment", "cairn-judgment/test-utils"]
 ws-cairn-mcp = ["dep:cairn-mcp", "cairn-mcp/test-utils"]
 ws-cairn-models = ["dep:cairn-models", "cairn-models/test-utils"]
 ws-cairn-packs = ["dep:cairn-packs", "cairn-packs/test-support"]
@@ -68,6 +69,7 @@ cairn-domain = { path = "../cairn-domain", optional = true, default-features = f
 cairn-embeddings = { path = "../cairn-embeddings", optional = true, default-features = false }
 cairn-fleet = { path = "../cairn-fleet", optional = true, default-features = false }
 cairn-inference = { path = "../cairn-inference", optional = true, default-features = false }
+cairn-judgment = { path = "../cairn-judgment", optional = true, default-features = false }
 cairn-mcp = { path = "../cairn-mcp", optional = true, default-features = false }
 cairn-models = { path = "../cairn-models", optional = true, default-features = false }
 cairn-packs = { path = "../cairn-packs", optional = true, default-features = false }

@@ -8,10 +8,10 @@ use cairn_core::execution::placement::store::Lease;
 use cairn_core::execution::queue;
 use cairn_core::execution::queue::{Activity, ExecutionFact, PlacementSnapshot, StoredRow};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::judgment::token_forecast;
-use cairn_core::judgment::token_forecast::contract::ForecastOutcome;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_judgment::token_forecast;
+use cairn_judgment::token_forecast::contract::ForecastOutcome;
 use std::collections::HashMap;
 
 fn owner(project: &str) -> Owner {

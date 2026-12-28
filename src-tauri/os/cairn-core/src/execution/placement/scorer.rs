@@ -177,10 +177,8 @@ impl PairwiseScorer {
         let forward_input = context.render(a, b);
         let reverse_input = context.render(b, a);
         let ask = |input: String| {
-            let request = crate::judgment::token_forecast::answerer::fast_zdr_request(
-                input,
-                vec![question()],
-            );
+            let request =
+                cairn_judgment::token_forecast::answerer::fast_zdr_request(input, vec![question()]);
             let call = self.orch.decide_named_bounded(
                 Some(&self.project_id),
                 request,

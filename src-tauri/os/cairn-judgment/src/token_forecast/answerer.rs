@@ -1,6 +1,8 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use cairn_models::interface::decide::DecideRequest;
 use cairn_models::interface::retention::Requirements;
 use serde_json::{json, Value};
 
@@ -9,16 +11,12 @@ use super::{
     AnswerError, AnswerInput, AnswerProvenance, ScoreAnswer, ScoreAnswerer, ANSWERER_VERSION,
     DECIDE_MODEL, DECIDE_PROVIDER,
 };
-use crate::models::decision::DecisionFailure;
-use crate::models::decision::{Decision, DecisionAnswer};
-use crate::orchestrator::{DecideRequest, Orchestrator};
+use crate::DecisionHost;
+use cairn_domain::decision::{Decision, DecisionAnswer, DecisionFailure, DecisionQuestion};
 
 // WHY: Calibration is valid only for the model used to fit it.
 #[doc(hidden)]
-pub fn fast_zdr_request(
-    input: String,
-    questions: Vec<crate::models::decision::DecisionQuestion>,
-) -> DecideRequest {
+pub fn fast_zdr_request(input: String, questions: Vec<DecisionQuestion>) -> DecideRequest {
     DecideRequest {
         model: Some(DECIDE_MODEL.into()),
         provider: Some(DECIDE_PROVIDER.into()),
@@ -33,22 +31,12 @@ pub fn fast_zdr_request(
     }
 }
 pub struct DecideAnswerer {
-    orch: Orchestrator,
-    accounting: crate::orchestrator::DecisionAccounting,
+    host: Arc<dyn DecisionHost>,
 }
 
 impl DecideAnswerer {
-    pub fn new(orch: Orchestrator) -> Self {
-        Self {
-            orch,
-            accounting: Default::default(),
-        }
-    }
-    pub(crate) fn with_accounting(
-        orch: Orchestrator,
-        accounting: crate::orchestrator::DecisionAccounting,
-    ) -> Self {
-        Self { orch, accounting }
+    pub fn new(host: Arc<dyn DecisionHost>) -> Self {
+        Self { host }
     }
 }
 
@@ -65,16 +53,8 @@ impl ScoreAnswerer for DecideAnswerer {
     ) -> Result<ScoreAnswer, AnswerError> {
         let request = fast_zdr_request(input.rendered.clone(), decision_questions());
         let outcome = self
-            .orch
-            .decide_named_bounded(
-                None,
-                request,
-                crate::orchestrator::DecisionBudget::new(
-                    deadline,
-                    "forecast",
-                    self.accounting.clone(),
-                ),
-            )
+            .host
+            .decide(request, deadline, "forecast")
             .await
             .map_err(|failure| match failure {
                 DecisionFailure::Unanswerable(text) => AnswerError::Unanswerable(text),
@@ -92,9 +72,9 @@ impl ScoreAnswerer for DecideAnswerer {
         score_answer(
             &outcome.decision,
             AnswerProvenance {
-                model: outcome.offer.model.clone(),
-                provider: outcome.offer.provider.clone(),
-                measured_by: outcome.offer.measured_by.as_str().to_string(),
+                model: outcome.model.clone(),
+                provider: outcome.provider.clone(),
+                measured_by: outcome.measured_by.as_str().to_string(),
                 zdr_satisfied_by,
                 cost_usd: outcome.decision.cost_usd(),
                 latency_ms: outcome.latency_ms,

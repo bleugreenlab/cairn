@@ -109,7 +109,7 @@ async fn run_decide(
     args: serde_json::Value,
     timeout: Option<u32>,
 ) -> ItemOutcome {
-    let request: cairn_core::internal::orchestrator::DecideRequest = match serde_json::from_value(args) {
+    let request: cairn_models::interface::decide::DecideRequest = match serde_json::from_value(args) {
         Ok(request) => request,
         Err(error) => {
             return ItemOutcome::failed(

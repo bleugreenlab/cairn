@@ -1,13 +1,12 @@
 use cairn_core::credentials::CustomProtocol;
 use cairn_core::internal::orchestrator::decide::testing::*;
-use cairn_core::internal::orchestrator::decide::DecideOutcome;
-use cairn_core::internal::orchestrator::decide::{DecideRequest, OfferView};
-use cairn_core::models::decision::DecisionFailure;
-use cairn_core::models::decision::{DecisionAnswer, MeasuredBy};
+use cairn_core::internal::orchestrator::decide::{DecideOutcome, OfferView};
+use cairn_core::models::decision::{DecisionAnswer, DecisionFailure, MeasuredBy};
 use cairn_core::models::{Recipe, RecipeFile, UpdateSettings};
 
 use cairn_core::internal::orchestrator::Orchestrator;
 
+use cairn_models::interface::decide::DecideRequest;
 use cairn_models::interface::retention::Requirements;
 use cairn_models::interface::{ModelScope, Models};
 use cairn_models::types::catalog::VerbKind;

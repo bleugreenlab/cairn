@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cairn_config::settings::{CheckInRiskSettings, CheckInScoringMode, ScoreAggregation};
+use cairn_models::interface::decide::DecideRequest;
 use cairn_models::interface::retention::Requirements;
 use cairn_symbols::symbols::rust_arm0::{
     Arm0Finding, Arm0Output, FindingCategory, RepSRole, RepSUnit,
@@ -13,11 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::calibrator::{CalibratedScores, CalibratorFeatures, JointCalibrator};
-use crate::models::decision::{
+use crate::{DecisionHost, DecisionReply};
+use cairn_domain::decision::{
     DecisionAnswer, DecisionOption, DecisionQuestion, MeasuredBy, QuestionKind,
-};
-use crate::orchestrator::{
-    DecideOutcome, DecideRequest, DecisionAccounting, DecisionBudget, Orchestrator,
 };
 
 const POLICY: &str = "Review this Rust file change (or flagged untouched reverse-importer file) against its base. \
@@ -113,16 +112,12 @@ pub trait CheckInRiskScorer: Send + Sync {
 
 #[derive(Clone)]
 pub struct DecideRepSScorer {
-    orch: Orchestrator,
-    accounting: DecisionAccounting,
+    host: Arc<dyn DecisionHost>,
 }
 
 impl DecideRepSScorer {
-    pub fn new(orch: Orchestrator) -> Self {
-        Self {
-            orch,
-            accounting: DecisionAccounting::default(),
-        }
+    pub fn new(host: Arc<dyn DecisionHost>) -> Self {
+        Self { host }
     }
 }
 
@@ -167,7 +162,7 @@ pub fn build_rep_s_decide_request(unit: &RepSUnit, answerer_model: &str) -> Deci
     }
 }
 
-pub fn parse_decide_outcome(unit: &RepSUnit, outcome: &DecideOutcome) -> Result<UnitScore, String> {
+pub fn parse_decide_outcome(unit: &RepSUnit, outcome: &DecisionReply) -> Result<UnitScore, String> {
     if outcome.zero_data_retention.is_none() {
         return Err(
             "zero-data-retention evidence missing on decide outcome (tenet #1329)".to_string(),
@@ -187,12 +182,12 @@ pub fn parse_decide_outcome(unit: &RepSUnit, outcome: &DecideOutcome) -> Result<
         p_test,
         latency_ms: outcome.latency_ms,
         cost_usd: outcome.decision.cost_usd(),
-        measured_by: outcome.offer.measured_by,
+        measured_by: outcome.measured_by,
     })
 }
 
 fn extract_yes_probability(
-    decision: &crate::models::decision::Decision,
+    decision: &cairn_domain::decision::Decision,
     question_name: &str,
 ) -> Result<f64, String> {
     let Some(answer) = decision.answer(question_name) else {
@@ -259,12 +254,8 @@ impl CheckInRiskScorer for DecideRepSScorer {
         let request = build_rep_s_decide_request(unit, answerer_model);
         let deadline = Instant::now() + timeout;
         let outcome = self
-            .orch
-            .decide_named_bounded(
-                None,
-                request,
-                DecisionBudget::new(deadline, "check_in_risk", self.accounting.clone()),
-            )
+            .host
+            .decide(request, deadline, "check_in_risk")
             .await
             .map_err(|err| format!("decide_named_bounded failed for {}: {err:?}", unit.unit_id))?;
         parse_decide_outcome(unit, &outcome)

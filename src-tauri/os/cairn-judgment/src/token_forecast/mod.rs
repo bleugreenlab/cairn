@@ -7,6 +7,8 @@ pub mod fit;
 pub mod population;
 pub mod question;
 pub mod store;
+#[cfg(test)]
+mod tests;
 pub mod worker;
 
 use std::sync::Arc;
@@ -21,7 +23,9 @@ use self::contract::{
     ForecastRequest, UnavailableReason, ANSWERER_KIND_DECIDE_SCORE,
 };
 use self::store::{LabelRecord, LabelSource, LabelStatus, TextSource};
-use crate::orchestrator::Orchestrator;
+use crate::DecisionHost;
+use cairn_core_base::services::Clock;
+use cairn_core_base::storage::LocalDb;
 
 // WHY: Model or answerer changes need a new version so they cannot reuse an incompatible calibration.
 pub const ANSWERER_VERSION: &str = "decide_score.jev-1.14.v1";
@@ -269,22 +273,13 @@ fn available(
     }
 }
 
-pub(crate) fn production(orch: &Orchestrator) -> Arc<dyn TokenForecaster> {
-    production_with_accounting(orch, Default::default())
-}
-
-pub(crate) fn production_with_accounting(
-    orch: &Orchestrator,
-    accounting: crate::orchestrator::DecisionAccounting,
+pub fn production(
+    host: Arc<dyn DecisionHost>,
+    db: Arc<LocalDb>,
+    clock: Arc<dyn Clock>,
 ) -> Arc<dyn TokenForecaster> {
     Arc::new(DecideScoreForecaster::new(
-        Arc::new(answerer::DecideAnswerer::with_accounting(
-            orch.clone(),
-            accounting,
-        )),
-        Arc::new(store::DbForecastStore::new(
-            orch.db.local.clone(),
-            orch.services.clock.clone(),
-        )),
+        Arc::new(answerer::DecideAnswerer::new(host)),
+        Arc::new(store::DbForecastStore::new(db, clock)),
     ))
 }

@@ -5,10 +5,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{RouteDefinition, RouteNodeConfig, ANSWERS_PREFIX};
-use crate::models::decision::DecisionFailure;
 use crate::models::decision::{
-    question_problems, Abstention, Decision, DecisionAnswer, DecisionNode, DecisionOption,
-    DecisionQuestion, OptionSource, QuestionKind,
+    question_problems, Abstention, Decision, DecisionAnswer, DecisionFailure, DecisionNode,
+    DecisionOption, DecisionQuestion, OptionSource, QuestionKind,
 };
 use crate::orchestrator::{DecisionDiagnostic, NamedDecision, Orchestrator};
 

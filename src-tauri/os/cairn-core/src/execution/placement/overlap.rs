@@ -695,7 +695,7 @@ async fn decide(
         evidence["cached"] = json!(true);
     } else {
         let request =
-            crate::judgment::token_forecast::answerer::fast_zdr_request(input, vec![question()]);
+            cairn_judgment::token_forecast::answerer::fast_zdr_request(input, vec![question()]);
         match orch
             .decide_named_bounded(
                 Some(&lease.project_id),

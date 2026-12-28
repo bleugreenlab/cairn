@@ -30,19 +30,24 @@ pub async fn prepare_check_in_snapshot(
     head_sha: &str,
     config: Arm0Config,
 ) -> Result<SnapshotPrepResult, String> {
-    let codemap_imports =
-        match crate::projects::codemap::imports_at_commit(db, project_id, base_commit_sha).await {
-            Ok(imports) => imports,
-            Err(err) => {
-                log::warn!(
-                    "check_in_risk: codemap::imports_at_commit failed for project={} base={}: {}",
-                    project_id,
-                    base_commit_sha,
-                    err
-                );
-                None
-            }
-        };
+    let codemap_imports = match cairn_core_base::projects::codemap_cache::imports_at_commit(
+        db,
+        project_id,
+        base_commit_sha,
+    )
+    .await
+    {
+        Ok(imports) => imports,
+        Err(err) => {
+            log::warn!(
+                "check_in_risk: codemap::imports_at_commit failed for project={} base={}: {}",
+                project_id,
+                base_commit_sha,
+                err
+            );
+            None
+        }
+    };
 
     let base_sha = base_commit_sha.to_string();
     let head_sha = head_sha.to_string();

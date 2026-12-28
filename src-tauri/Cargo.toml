@@ -29,6 +29,7 @@ members = [
   "os/cairn-impact",
   "os/cairn-inference",
   "os/cairn-js-cell",
+  "os/cairn-judgment",
   "os/cairn-llm-wire",
   "os/cairn-mcp",
   "os/cairn-mcp-server",

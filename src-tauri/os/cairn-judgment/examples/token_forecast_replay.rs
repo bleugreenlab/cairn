@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use cairn_core::judgment::token_forecast::fit::{
+use cairn_db::storage::{LocalDb, MigrationRunner, TURSO_MIGRATIONS};
+use cairn_judgment::token_forecast::fit::{
     self, FitLabel, RefitVerdict, BENCH_CUT, BENCH_TEST_TO, FLOOR,
 };
-use cairn_core::judgment::token_forecast::{population, question, store, ANSWERER_VERSION};
-use cairn_db::storage::{LocalDb, MigrationRunner, TURSO_MIGRATIONS};
+use cairn_judgment::token_forecast::{population, question, store, ANSWERER_VERSION};
 use serde_json::{json, Value};
 
 const LIVE_DIRS: &[&str] = &[
