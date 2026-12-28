@@ -2443,13 +2443,13 @@ approvedCommands:
   bump:
     label: Bump Cairn's version
     consequence: >-
-      Moves the unreleased changelog entries into changelog for {version}, sets {version} in
-      package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml and src-tauri/Cargo.lock,
+      Keeps the changelog written for {version}, or assembles it from the unreleased entries,
+      sets {version} in package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml and src-tauri/Cargo.lock,
       lands that one commit on main, then rebuilds and reinstalls the desktop app
       at exactly that commit. After the landing it also tags v{version}, builds, signs and
       notarizes Cairn {version} on Cairn's publisher machines (Windows in GitHub Actions on
       the tag), and publishes each platform publicly at github.com/bleugreenlab/cairn as it
-      finishes, without waiting for the others. It becomes the latest release, which macOS
+      finishes, without waiting for the others, with that changelog as its release notes. It becomes the latest release, which macOS
       and Windows installs on the stable update channel can then update to.
     params:
       version:

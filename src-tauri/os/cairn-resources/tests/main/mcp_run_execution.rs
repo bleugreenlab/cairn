@@ -1504,7 +1504,7 @@ mod callback_surface {
             const [file, search, rows, mixed] = await Promise.all([
                 cairn.read(uri),
                 cairn.search("replyfixture", {kind: "issue", limit: 2500, local: true}),
-                cairn.db("SELECT NULL AS missing, 9007199254740993 AS exact"),
+                cairn.db("SELECT NULL AS missing, 9007199254740993 AS exact", {allowScan: true}),
                 cairn.readMany(["cairn://" + "mcp/axon", uri, "cairn:~/" + "browser"]),
             ]);
             if (file.error || search.error) throw new Error(JSON.stringify({file: file.error, search: search.error}));

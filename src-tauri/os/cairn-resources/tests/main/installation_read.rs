@@ -155,6 +155,7 @@ async fn assert_resource_access(
         offset: 0,
         limit: Some(1),
         max_bytes: None,
+        allow_scan: false,
     };
     let typed = orch.resources().read_typed_sql(orch, request, &read).await;
     if allowed {

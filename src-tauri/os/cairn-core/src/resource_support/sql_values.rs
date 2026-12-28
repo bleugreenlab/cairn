@@ -14,6 +14,185 @@ pub async fn enter_query_only(conn: &cairn_core_base::storage::TrackedConnection
     let _ = conn.execute("PRAGMA query_only = ON", ()).await;
 }
 
+pub async fn query_plan(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    scope: &crate::threads::namespace::SqlScope,
+    sql: &str,
+) -> cairn_core_base::storage::DbResult<Vec<String>> {
+    let mut rows = scope
+        .query(conn, format!("EXPLAIN QUERY PLAN {sql}"), ())
+        .await?;
+    let mut details = Vec::new();
+    while let Some(row) = rows.next().await? {
+        details.push(row.get::<String>(row.column_count() - 1)?);
+    }
+    Ok(details)
+}
+
+pub async fn guard_scan(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    scope: &crate::threads::namespace::SqlScope,
+    sql: &str,
+    opt_in: &str,
+) -> cairn_core_base::storage::DbResult<Option<Vec<String>>> {
+    use cairn_core_base::storage::DbError;
+    use cairn_db::storage::census::quote_identifier;
+    use cairn_db::storage::plan_audit::{classify, explain, SchemaView};
+
+    const LARGE_ROWID: i64 = 100_000;
+    if !matches!(
+        super::sql_policy::sql_tokens(sql)
+            .first()
+            .map(String::as_str),
+        Some("SELECT" | "WITH")
+    ) {
+        return Ok(None);
+    }
+    let plan = query_plan(conn, scope, sql).await?;
+    if !plan.iter().any(|detail| {
+        unindexed_scan(detail).is_some() || detail.trim_start().starts_with("HASH JOIN ")
+    }) {
+        return Ok(Some(plan));
+    }
+
+    // WHY: EQP can name an alias or a transient relation instead of the physical table.
+    let listing = explain(conn, sql).await?;
+    let walks = classify(&listing, &SchemaView::default()).full_table_walks;
+    if walks.len() == 1
+        && walks
+            .first()
+            .is_some_and(|table| narrow_stream(sql, &plan, table, listing.main()))
+    {
+        return Ok(Some(plan));
+    }
+    for table in walks {
+        let quoted = quote_identifier(&table);
+        let mut columns = scope
+            .query(conn, format!("PRAGMA table_info({quoted})"), ())
+            .await?;
+        let mut shadowed = false;
+        let mut has_columns = false;
+        while let Some(row) = columns.next().await? {
+            has_columns = true;
+            shadowed |= row.get::<String>(1)?.eq_ignore_ascii_case("rowid");
+        }
+        drop(columns);
+        if !has_columns || shadowed {
+            continue;
+        }
+        let probe = super::sql_schema::rowid_high_water_sql(&quoted);
+        let Ok(mut size) = scope.query(conn, &probe, ()).await else {
+            continue;
+        };
+        let Some(row) = size.next().await? else {
+            continue;
+        };
+        let Some(high_water) = row.get::<Option<i64>>(0)? else {
+            continue;
+        };
+        drop(size);
+        if high_water < LARGE_ROWID {
+            continue;
+        }
+        let mut indexes = scope
+            .query(conn, format!("PRAGMA index_list({quoted})"), ())
+            .await?;
+        let mut names = Vec::new();
+        while let Some(row) = indexes.next().await? {
+            names.push(row.get::<String>(1)?);
+        }
+        drop(indexes);
+        let mut indexed = Vec::new();
+        for name in names {
+            let name_arg = quote_identifier(&name);
+            let mut info = scope
+                .query(conn, format!("PRAGMA index_info({name_arg})"), ())
+                .await?;
+            let mut terms = Vec::new();
+            while let Some(row) = info.next().await? {
+                terms.push(
+                    row.get::<Option<String>>(2)?
+                        .unwrap_or_else(|| "expression".into()),
+                );
+            }
+            indexed.push(format!("{name} ({})", terms.join(", ")));
+        }
+        let indexes = if indexed.is_empty() {
+            "none".to_string()
+        } else {
+            indexed.join(", ")
+        };
+        return Err(DbError::ScanRefused(format!(
+            "SQL query not run: it requires an unindexed full scan of {table} (max rowid {high_water}, a size estimate). Indexed columns: {indexes}. Narrow it with an indexed predicate or a rowid range, or use {opt_in} to run the scan under the normal SQL timeout."
+        )));
+    }
+    Ok(Some(plan))
+}
+
+pub fn unindexed_scan(detail: &str) -> Option<&str> {
+    detail
+        .trim()
+        .strip_prefix("SCAN ")
+        .filter(|name| !name.contains(" USING "))
+}
+
+fn narrow_stream(
+    sql: &str,
+    plan: &[String],
+    physical_table: &str,
+    instructions: &[cairn_db::storage::plan_audit::Instr],
+) -> bool {
+    use turso_ast::{Cmd, Expr, Literal, OneSelect, SelectTable, Stmt};
+
+    if !matches!(plan, [detail] if unindexed_scan(detail).is_some()) {
+        return false;
+    }
+    let Ok(Some(Cmd::Stmt(Stmt::Select(select)))) =
+        turso_parser::parser::Parser::new(sql.as_bytes()).next_cmd()
+    else {
+        return false;
+    };
+    if select.with.is_some() || !select.body.compounds.is_empty() {
+        return false;
+    }
+    let Some(limit) = select.limit else {
+        return false;
+    };
+    if limit.offset.is_some()
+        || !matches!(limit.expr.as_ref(), Expr::Literal(Literal::Numeric(value))
+            if value.parse::<usize>().is_ok_and(|n| n <= DB_SQL_MAX_LIMIT))
+    {
+        return false;
+    }
+    matches!(
+        select.body.select,
+        OneSelect::Select {
+            distinctness: None,
+            from: Some(from),
+            where_clause: None,
+            group_by: None,
+            window_clause,
+            ..
+        } if from.joins.is_empty()
+            && matches!(from.select.as_ref(), SelectTable::Table(table, ..) if table.name.as_str().eq_ignore_ascii_case(physical_table))
+            && window_clause.is_empty()
+    ) && instructions.windows(3).any(|window| {
+        let [result, limit, step] = window else {
+            return false;
+        };
+        result.opcode == "ResultRow"
+            && limit.opcode == "DecrJumpZero"
+            && matches!(step.opcode.as_str(), "Next" | "Prev")
+            && limit.p2 > step.addr
+            && instructions.iter().any(|start| {
+                matches!(start.opcode.as_str(), "Rewind" | "Last")
+                    && start.p1 == step.p1
+                    && start.addr + 1 == step.p2
+                    && start.p2 == limit.p2
+            })
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedRows {
     pub columns: Vec<String>,
@@ -32,7 +211,7 @@ pub async fn read_typed_rows(
         limit: max_rows,
         max_bytes: usize::MAX,
     };
-    read_sql_rows_window(db, read, sql, window)
+    read_sql_rows_window(db, read, sql, window, false)
         .await
         .map(|read| TypedRows {
             more: read.value.cut.is_some(),
@@ -83,6 +262,7 @@ pub async fn read_sql_rows_window(
     read: cairn_core_base::storage::AdHocRead,
     sql: &str,
     window: SqlRowsWindow,
+    check_scan: bool,
 ) -> cairn_core_base::storage::DbResult<cairn_core_base::storage::AdHoc<SqlRowsPage>> {
     let sql = sql.trim().trim_end_matches(';').trim().to_string();
     let scope = db.scope();
@@ -91,6 +271,9 @@ pub async fn read_sql_rows_window(
             let (sql, scope) = (sql.clone(), scope.clone());
             Box::pin(async move {
                 enter_query_only(conn).await;
+                if check_scan {
+                    guard_scan(conn, &scope, &sql, "{ allowScan: true }").await?;
+                }
                 let mut rows = scope.query(conn, &sql, ()).await?;
                 let columns = rows.column_names();
                 let mut kept = Vec::new();
@@ -142,6 +325,7 @@ pub struct TypedSqlRead {
     pub offset: usize,
     pub limit: Option<usize>,
     pub max_bytes: Option<usize>,
+    pub allow_scan: bool,
 }
 
 impl TypedSqlRead {

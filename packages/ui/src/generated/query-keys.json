@@ -10,6 +10,7 @@
   "alert_cursor",
   "alerting",
   "alerts",
+  "allow_scan",
   "annotations",
   "around",
   "ast",

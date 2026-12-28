@@ -284,13 +284,25 @@ async fn execute_js_binding(
             use cairn_core::internal::resource_support::sql_values::{
                 sql_value_to_js_json, SqlRowsCut, TypedSqlRead, JS_SQL_ROW_OBJECT_BYTES,
             };
-            let [djs_embed::Data::String(sql)] = args.as_slice() else {
-                return Err("cairn.db(sql) requires one SQL string.".into());
+            #[derive(Default, serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct DbOptions {
+                #[serde(default)]
+                allow_scan: bool,
+            }
+
+            let (sql, options) = match args.as_slice() {
+                [djs_embed::Data::String(sql)] => (sql, DbOptions::default()),
+                [djs_embed::Data::String(sql), options @ djs_embed::Data::Object(_)] => {
+                    let options = cairn_js_cell::to_json(options.clone()).map_err(|error| js_safe_text(error.to_string()))?;
+                    (sql, serde_json::from_value(options).map_err(|error| js_safe_text(error.to_string()))?)
+                }
+                _ => return Err("cairn.db(sql, options?) takes a SQL string and optional { allowScan: boolean }.".into()),
             };
             let child = js_child_request(
                 parent,
                 "read_resource",
-                serde_json::json!({ "uri": "cairn://db", "sql": sql }),
+                serde_json::json!({ "uri": "cairn://db", "sql": sql, "allowScan": options.allow_scan }),
             )?;
             let checked = admit_js_child(orch, &child).await?;
             let query = TypedSqlRead {
@@ -299,6 +311,7 @@ async fn execute_js_binding(
                 offset: 0,
                 limit: None,
                 max_bytes: None,
+                allow_scan: options.allow_scan,
             };
             let rows = orch
                 .resources()

@@ -67,9 +67,17 @@ pub(crate) async fn read_typed_sql(
     .await;
     let window = read.window();
     let started = std::time::Instant::now();
-    let outcome = read_sql_rows_window(db.as_ref(), ad_hoc, &read.sql, window).await;
+    let outcome = read_sql_rows_window(
+        db.as_ref(),
+        ad_hoc,
+        &read.sql,
+        window,
+        database == "cairn://db" && !read.allow_scan,
+    )
+    .await;
     let page = match outcome {
         Ok(page) => page,
+        Err(DbError::ScanRefused(message)) => return Err(TypedSqlError::refused(message)),
         Err(DbError::ReadBoundExceeded { bound, elapsed, .. }) => {
             return Err(TypedSqlError {
                 kind: TypedSqlErrorKind::BoundExceeded,
@@ -132,6 +140,7 @@ mod tests {
             offset: 0,
             limit: None,
             max_bytes: None,
+            allow_scan: false,
         }
     }
 
@@ -230,6 +239,23 @@ mod tests {
                     .unwrap_err()
             }
         };
+
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO db_projection_rows VALUES (100000, 'scan fixture', NULL, NULL, 4.0)",
+                (),
+            )
+            .await
+            .unwrap();
+        let sql = "SELECT sum(amount) FROM db_projection_rows WHERE amount > 0";
+        let scan = refusal("cairn://db", sql).await;
+        assert_eq!(scan.kind, TypedSqlErrorKind::Refused);
+        assert!(scan.message.contains("allowScan: true"), "{}", scan.message);
+        let mut query = read("cairn://db", sql);
+        query.allow_scan = true;
+        let rows = read_typed_sql(&orch, &request(), &query).await.unwrap();
+        assert_eq!(rows.rows, [vec![Value::Real(11.5)]]);
 
         let write = refusal("cairn://db", "DELETE FROM db_projection_rows").await;
         assert_eq!(write.kind, TypedSqlErrorKind::Refused);

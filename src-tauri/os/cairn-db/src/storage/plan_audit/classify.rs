@@ -481,6 +481,7 @@ pub struct Classified {
     pub tables: BTreeSet<String>,
     pub indexes: BTreeSet<String>,
     pub range_seeks: Vec<RangeSeek>,
+    pub full_table_walks: BTreeSet<String>,
     pub unresolved: bool,
 }
 
@@ -647,6 +648,9 @@ fn classify_program(
     for (at, cursor, object) in walks.iter().filter(|(_, cursor, _)| steps.contains(cursor)) {
         let table = object.table();
         let index = index_name(object);
+        if !subprogram && index.is_none() && !rowid_range_walk(program, *at) {
+            out.full_table_walks.insert(table.to_owned());
+        }
         if subprogram {
             out.push(Finding {
                 rule: Rule::TriggerScan,
@@ -722,6 +726,38 @@ fn classify_program(
     }
 }
 
+// WHY: an upper rowid bound can compile to Rewind followed by a rowid comparison
+// instead of a seek. Match the loop for this Rewind, not other uses of its table.
+fn rowid_range_walk(program: &[Instr], at: usize) -> bool {
+    let start = &program[at];
+    let (step, comparisons) = match start.opcode.as_str() {
+        "Rewind" => ("Next", ["Ge", "Gt"]),
+        "Last" => ("Prev", ["Le", "Lt"]),
+        _ => return false,
+    };
+    let loop_body = &program[at + 1..];
+    let Some(step) = loop_body
+        .iter()
+        .take_while(|instr| instr.addr < start.p2)
+        .find(|instr| instr.opcode == step && instr.p1 == start.p1)
+    else {
+        return false;
+    };
+    loop_body
+        .windows(2)
+        .take_while(|pair| pair[0].addr < step.addr)
+        .any(|pair| {
+            let rowid = &pair[0];
+            let bound = &pair[1];
+            rowid.addr == step.p2
+                && rowid.opcode == "RowId"
+                && rowid.p1 == start.p1
+                && comparisons.contains(&bound.opcode.as_str())
+                && bound.p1 == rowid.p2
+                && (bound.p3 == step.addr || bound.p3 == start.p2)
+        })
+}
+
 fn index_name(object: &Object) -> Option<String> {
     match object {
         Object::Table(_) => None,
@@ -737,7 +773,21 @@ fn is_reachable(program: &[Instr], at: usize) -> bool {
     let addr = program[at].addr;
     !after_goto
         || program.iter().enumerate().any(|(index, instr)| {
-            index != at && instr.p2 == addr && !is_rowid_null_test(program, instr)
+            index != at
+                && match instr.opcode.as_str() {
+                    "HashNext" => instr.p3 == addr,
+                    "HashProbe" => {
+                        instr
+                            .p4
+                            .split_whitespace()
+                            .next()
+                            .and_then(|target| target.strip_prefix("r["))
+                            .and_then(|target| target.split_once("]="))
+                            .and_then(|(_, target)| target.parse::<i64>().ok())
+                            == Some(addr)
+                    }
+                    _ => instr.p2 == addr && !is_rowid_null_test(program, instr),
+                }
         })
 }
 

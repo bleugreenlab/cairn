@@ -77,6 +77,9 @@ pub enum DbError {
     },
 
     #[error("{0}")]
+    ScanRefused(String),
+
+    #[error("{0}")]
     Internal(String),
 }
 

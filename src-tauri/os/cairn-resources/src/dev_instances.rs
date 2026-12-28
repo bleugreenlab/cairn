@@ -11,7 +11,7 @@ use futures_util::future::join_all;
 
 use cairn_common::paths;
 use cairn_common::protocol::{CallbackRequest, CallbackResponse};
-use cairn_common::read::ReadBatchEnvelope;
+use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
 
 const DEV_DB_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -171,11 +171,17 @@ async fn is_running(port: u16) -> bool {
 
 // WHY: `sql` rides raw and last because the receiving `cairn://db` parser takes it literally
 // (`RAW_VALUE_KEYS`); encoding it here would double-escape a `%`.
-fn build_db_uri(sql: &str, offset: usize, limit: Option<usize>) -> String {
-    match limit {
-        Some(limit) => format!("cairn://db?offset={offset}&limit={limit}&sql={sql}"),
-        None => format!("cairn://db?offset={offset}&sql={sql}"),
+fn build_db_uri(sql: &str, offset: usize, limit: Option<usize>, allow_scan: bool) -> String {
+    let mut uri = format!("cairn://db?offset={offset}");
+    if let Some(limit) = limit {
+        uri.push_str(&format!("&limit={limit}"));
     }
+    if allow_scan {
+        uri.push_str("&allow_scan=true");
+    }
+    uri.push_str("&sql=");
+    uri.push_str(sql);
+    uri
 }
 
 // WHY: SQL rows are escaped to single lines, so the first blank line after the frame header marks
@@ -198,6 +204,7 @@ pub(crate) async fn query_db(
     sql: &str,
     offset: usize,
     limit: Option<usize>,
+    allow_scan: bool,
 ) -> Result<String, String> {
     let token = cairn_common::auth::load_mcp_token_from(&instance.home).ok_or_else(|| {
         format!(
@@ -207,7 +214,7 @@ pub(crate) async fn query_db(
         )
     })?;
 
-    let inner_uri = build_db_uri(sql, offset, limit);
+    let inner_uri = build_db_uri(sql, offset, limit, allow_scan);
     let request = CallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
@@ -262,7 +269,20 @@ pub(crate) async fn query_db(
             instance.key
         )
     })?;
-    Ok(extract_db_body(&envelope.text))
+    relay_db_result(envelope)
+}
+
+fn relay_db_result(envelope: ReadBatchEnvelope) -> Result<String, String> {
+    let body = extract_db_body(&envelope.text);
+    if envelope
+        .segments
+        .iter()
+        .any(|segment| segment.kind == SegmentKind::Error)
+    {
+        Err(body)
+    } else {
+        Ok(body)
+    }
 }
 
 async fn query_pid(instance: &DevInstance) -> Result<u32, String> {
@@ -529,7 +549,7 @@ mod tests {
     #[test]
     fn build_db_uri_keeps_sql_raw_and_round_trips() {
         let sql = "SELECT * FROM issues WHERE title LIKE '%bug%' AND a & b";
-        let uri = build_db_uri(sql, 5, Some(10));
+        let uri = build_db_uri(sql, 5, Some(10), true);
         let split = cairn_common::query::split_target_query(&uri).unwrap();
         assert_eq!(
             split
@@ -539,12 +559,36 @@ mod tests {
                 .map(|param| param.value.as_str()),
             Some(sql)
         );
+        assert_eq!(
+            split
+                .params
+                .iter()
+                .find(|param| param.key == "allow_scan")
+                .map(|param| param.value.as_str()),
+            Some("true")
+        );
     }
 
     #[test]
     fn extract_db_body_strips_frame_and_affordance() {
         let text = "=== cairn://db?sql=... [2 rows] ===\nid\tname\n1\tA\n2\tB\n\n## Live database SQL projection\n### filters\n- sql=...";
         assert_eq!(extract_db_body(text), "id\tname\n1\tA\n2\tB");
+        let envelope = ReadBatchEnvelope {
+            text: "=== cairn://db?sql=... [error] ===\nUse &allow_scan=true.\n\n## Live database SQL projection".into(),
+            images: Vec::new(),
+            segments: vec![cairn_common::read::SegmentMeta::new(
+                "cairn://db",
+                SegmentKind::Error,
+                cairn_common::read::NaturalUnit::Line,
+                cairn_common::read::BodyFormat::Text,
+            )],
+            affordances: Vec::new(),
+            bodies: None,
+        };
+        assert_eq!(
+            relay_db_result(envelope),
+            Err("Use &allow_scan=true.".into())
+        );
     }
 
     #[test]

@@ -196,12 +196,14 @@ pub(crate) async fn run_condition_sql(
             offset: 0,
             limit: Some(3),
             format: DbSqlFormat::Text,
+            allow_scan: false,
             limits: ReadLimits::Paged,
         },
         AdHocRead {
             bound: DB_SQL_READ_BOUND,
             on_behalf_of: None,
         },
+        false,
     )
     .await
     .map(|read| (read.value.body, read.value.shown, read.value.total))
@@ -252,6 +254,7 @@ struct DbSqlProjection {
     offset: usize,
     limit: Option<usize>,
     format: DbSqlFormat,
+    allow_scan: bool,
     limits: ReadLimits,
 }
 
@@ -289,8 +292,13 @@ fn parse_db_sql_projection_with(
         }
     };
 
+    let supports_scan_opt_in = matches!(resource, "cairn://db" | "cairn://dev/db");
+    let allow_scan =
+        cairn_common::query::parse_flag(find_query_value(params, "allow_scan"), "allow_scan")?
+            .unwrap_or(false);
     if let Some(unsupported) = params.iter().find(|param| {
-        !matches!(param.key.as_str(), "sql" | "offset" | "limit" | "format")
+        !(matches!(param.key.as_str(), "sql" | "offset" | "limit" | "format")
+            || (supports_scan_opt_in && param.key == "allow_scan"))
             && !allowed_extra.contains(&param.key.as_str())
     }) {
         return Err(format!(
@@ -304,6 +312,7 @@ fn parse_db_sql_projection_with(
         offset,
         limit,
         format,
+        allow_scan,
         limits,
     })
 }
@@ -443,7 +452,15 @@ async fn produce_sql_resource(
     let json = wants_json(params);
     let raw_sql = find_query_value(params, "sql").unwrap_or_default();
     let mut adjustments = Vec::new();
-    let mut outcome = attempt_sql_read(db, params, resource, read.clone(), limits).await;
+    let mut outcome = attempt_sql_read(
+        db,
+        params,
+        resource,
+        read.clone(),
+        limits,
+        mode != SqlResourceMode::Thread,
+    )
+    .await;
     if mode != SqlResourceMode::EnrolledPageApp
         && matches!(
             outcome,
@@ -452,8 +469,15 @@ async fn produce_sql_resource(
     {
         if let Some(decoded) = sql_policy::url_decoded_sql(raw_sql) {
             let decoded_params = with_query_value(params, "sql", &decoded);
-            let decoded_outcome =
-                attempt_sql_read(db, &decoded_params, resource, read, limits).await;
+            let decoded_outcome = attempt_sql_read(
+                db,
+                &decoded_params,
+                resource,
+                read,
+                limits,
+                mode != SqlResourceMode::Thread,
+            )
+            .await;
             if matches!(
                 decoded_outcome,
                 Ok(_)
@@ -559,8 +583,15 @@ async fn sql_read_notes(
     let hint = match slow_read_hint(&projection.sql, shown, total, None, resource) {
         Some(hint) => Some(hint),
         None => {
-            let plan = query_plan(db, &projection.sql).await;
-            slow_read_hint(&projection.sql, shown, total, plan.as_deref(), resource)
+            let fallback;
+            let plan = match read.value.plan.as_deref() {
+                Some(plan) => Some(plan),
+                None => {
+                    fallback = query_plan(db, &projection.sql).await;
+                    fallback.as_deref()
+                }
+            };
+            slow_read_hint(&projection.sql, shown, total, plan, resource)
         }
     };
     notes.extend(hint);
@@ -570,10 +601,7 @@ async fn sql_read_notes(
 const QUERY_PLAN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn query_plan(db: &dyn SqlSource, sql: &str) -> Option<Vec<String>> {
-    let statement = format!(
-        "EXPLAIN QUERY PLAN {}",
-        sql.trim().trim_end_matches(';').trim()
-    );
+    let sql = sql.trim().trim_end_matches(';').trim().to_owned();
     let scope = db.scope();
     db.local()
         .read_ad_hoc(
@@ -582,18 +610,13 @@ async fn query_plan(db: &dyn SqlSource, sql: &str) -> Option<Vec<String>> {
                 on_behalf_of: None,
             },
             move |conn| {
-                let (statement, scope) = (statement.clone(), scope.clone());
+                let (sql, scope) = (sql.clone(), scope.clone());
                 Box::pin(async move {
                     enter_query_only(conn).await;
-                    let mut rows = scope.query(conn, &statement, ()).await?;
-                    let mut details = Vec::new();
-                    while let Some(row) = rows.next().await? {
-                        let last = row.column_count().saturating_sub(1);
-                        if let cairn_db::turso::Value::Text(detail) = row.get_value(last)? {
-                            details.push(detail);
-                        }
-                    }
-                    Ok(details)
+                    cairn_core::internal::resource_support::sql_values::query_plan(
+                        conn, &scope, &sql,
+                    )
+                    .await
                 })
             },
         )
@@ -630,10 +653,7 @@ fn slow_read_hint(
         );
     }
     plan?.iter().find_map(|detail| {
-        let scanned = detail.trim().strip_prefix("SCAN ")?;
-        if detail.contains(" USING ") {
-            return None;
-        }
+        let scanned = cairn_core::internal::resource_support::sql_values::unindexed_scan(detail)?;
         let table = scanned.split_whitespace().next()?;
         Some(format!(
             "It scans {table}; filter on an indexed column ({resource}?table={table} lists \
@@ -671,12 +691,16 @@ async fn attempt_sql_read(
     resource: &str,
     read: AdHocRead,
     limits: ReadLimits,
+    check_scan: bool,
 ) -> Result<(DbSqlProjection, AdHoc<SqlPage>), SqlReadFailure> {
     let projection = parse_db_sql_projection_with(params, &[], resource, limits)
         .map_err(SqlReadFailure::Refused)?;
     let started = std::time::Instant::now();
-    match run_sql_projection(db, &projection, read).await {
+    match run_sql_projection(db, &projection, read, check_scan).await {
         Ok(page) => Ok((projection, page)),
+        Err(cairn_core_base::storage::DbError::ScanRefused(message)) => {
+            Err(SqlReadFailure::Refused(message))
+        }
         Err(cairn_core_base::storage::DbError::ReadBoundExceeded { bound, elapsed, .. }) => {
             Err(SqlReadFailure::Cut { bound, elapsed })
         }
@@ -1177,6 +1201,7 @@ async fn produce_dev_db_sql_resource(
         &projection.sql,
         projection.offset,
         projection.limit,
+        projection.allow_scan,
     )
     .await
     {
@@ -1210,12 +1235,14 @@ struct SqlPage {
     shown: usize,
     total: Option<usize>,
     prelude_lines: usize,
+    plan: Option<Vec<String>>,
 }
 
 async fn run_sql_projection(
     db: &dyn SqlSource,
     projection: &DbSqlProjection,
     read: AdHocRead,
+    check_scan: bool,
 ) -> cairn_core_base::storage::DbResult<AdHoc<SqlPage>> {
     let sql = projection
         .sql
@@ -1227,12 +1254,24 @@ async fn run_sql_projection(
     let limit = projection.limit;
     let format = projection.format;
     let limits = projection.limits;
+    let check_scan = check_scan && !projection.allow_scan;
     let scope = db.scope();
     db.local()
         .read_ad_hoc(read, move |conn| {
             let (sql, scope) = (sql.clone(), scope.clone());
             Box::pin(async move {
                 enter_query_only(conn).await;
+                let plan = if check_scan {
+                    cairn_core::internal::resource_support::sql_values::guard_scan(
+                        conn,
+                        &scope,
+                        &sql,
+                        "&allow_scan=true",
+                    )
+                    .await?
+                } else {
+                    None
+                };
                 let mut rows = scope.query(conn, &sql, ()).await?;
                 let columns = rows.column_names();
                 let prelude_lines = match format {
@@ -1288,6 +1327,7 @@ async fn run_sql_projection(
                     shown: rendered_rows.len(),
                     total,
                     prelude_lines,
+                    plan,
                 })
             })
         })
@@ -6743,6 +6783,94 @@ line2', X'0001020AFF', 2.5),
     }
 
     #[tokio::test]
+    async fn app_sql_preflights_large_unindexed_scans() {
+        let db = cairn_core_base::storage::migrated_test_db("db-scan-guard.db").await;
+        db.exclusive(|conn| {
+            Box::pin(async move {
+                conn.execute_batch(
+                    "CREATE TABLE scan_samples (id INTEGER PRIMARY KEY, tag TEXT, observed INTEGER);
+                     CREATE INDEX scan_samples_tag ON scan_samples(tag);
+                     INSERT INTO scan_samples VALUES (1, 'old', 0), (100000, 'new', 1);
+                     CREATE TABLE small_samples (observed INTEGER);
+                     INSERT INTO small_samples VALUES (1);
+                     CREATE VIEW rare_samples AS SELECT observed FROM scan_samples WHERE observed > 10;",
+                ).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let read = |query: String| {
+            let db = &db;
+            async move {
+                produce_sql_resource(
+                    db,
+                    &db_params(&query),
+                    None,
+                    "cairn://db",
+                    SqlResourceMode::App,
+                    AdHocRead {
+                        bound: DB_SQL_READ_BOUND,
+                        on_behalf_of: None,
+                    },
+                    ReadLimits::Paged,
+                )
+                .await
+            }
+        };
+        let scan = "SELECT sum(observed) FROM scan_samples WHERE observed > 0";
+        for sql in [
+            scan,
+            "SELECT sum(s.observed) FROM scan_samples AS s WHERE s.observed > 0",
+            "SELECT observed FROM scan_samples WHERE observed > 10 LIMIT 10",
+            "SELECT observed FROM rare_samples LIMIT 10",
+            "SELECT observed FROM scan_samples ORDER BY observed LIMIT 10",
+            "SELECT s.observed FROM small_samples AS t JOIN scan_samples AS s ON s.observed = t.observed",
+            "SELECT sum(observed) FROM scan_samples LIMIT 10",
+            "SELECT observed FROM scan_samples WHERE id < 10 UNION ALL SELECT observed FROM scan_samples",
+            "SELECT observed, count(*) FROM scan_samples WHERE observed >= 0 GROUP BY observed",
+            "WITH recent AS (SELECT observed FROM scan_samples WHERE observed > 0) SELECT sum(observed) FROM recent",
+        ] {
+            let refused = read(format!("sql={sql}&limit=1")).await;
+            assert!(refused.failed, "{sql}: {}", refused.content);
+            for expected in ["not run", "scan_samples", "100000", "scan_samples_tag (tag)", "allow_scan=true"] {
+                assert!(refused.content.contains(expected), "{sql}: {}", refused.content);
+            }
+        }
+        for (suffix, expected) in [
+            (format!("{scan}&allow_scan=true"), "1"),
+            (
+                "SELECT sum(observed) FROM scan_samples WHERE tag = 'new'".to_owned(),
+                "1",
+            ),
+            (
+                "SELECT observed FROM scan_samples WHERE id = 100000".to_owned(),
+                "1",
+            ),
+            ("SELECT observed FROM scan_samples LIMIT 10".to_owned(), "1"),
+            ("SELECT observed FROM scan_samples ORDER BY rowid DESC LIMIT 1".to_owned(), "1"),
+            ("SELECT observed FROM scan_samples ORDER BY id DESC LIMIT 1".to_owned(), "1"),
+            ("SELECT substr('prefix' || observed, 1, 1) FROM scan_samples LIMIT 1".to_owned(), "\np"),
+            ("SELECT s.observed FROM small_samples AS t JOIN scan_samples AS s ON s.id < 10".to_owned(), "\n0"),
+            ("SELECT observed FROM small_samples WHERE observed IN (SELECT observed FROM scan_samples WHERE id < 10)".to_owned(), "observed"),
+            ("SELECT sum(observed) FROM small_samples".to_owned(), "1"),
+            (format!("EXPLAIN QUERY PLAN {scan}"), "SCAN"),
+            (format!("EXPLAIN {scan}"), "OpenRead"),
+            (
+                "PRAGMA index_list(scan_samples)".to_owned(),
+                "scan_samples_tag",
+            ),
+        ] {
+            let result = read(format!("sql={suffix}")).await;
+            assert!(
+                !result.failed && result.content.contains(expected),
+                "{suffix}: {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_db_sql_read_leaves_its_pooled_connection_writable() {
         let db = cairn_core_base::storage::migrated_test_db("db-sql-query-only.db").await;
         let projection = DbSqlProjection {
@@ -6750,6 +6878,7 @@ line2', X'0001020AFF', 2.5),
             offset: 0,
             limit: Some(10),
             format: DbSqlFormat::Text,
+            allow_scan: false,
             limits: ReadLimits::Paged,
         };
         run_sql_projection(
@@ -6759,6 +6888,7 @@ line2', X'0001020AFF', 2.5),
                 bound: DB_SQL_READ_BOUND,
                 on_behalf_of: None,
             },
+            true,
         )
         .await
         .unwrap();
@@ -6782,7 +6912,7 @@ line2', X'0001020AFF', 2.5),
         let bound = std::time::Duration::from_millis(200);
         let cut = produce_sql_resource(
             &db,
-            &db_params(&format!("sql={sql}&format=json")),
+            &db_params(&format!("sql={sql}&format=json&allow_scan=true")),
             None,
             "cairn://db",
             SqlResourceMode::App,
