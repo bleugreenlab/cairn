@@ -141,6 +141,7 @@ pub mod testing {
                     let mut mock = MockClock::new();
                     mock.expect_now().returning(|| 0);
                     mock.expect_now_u64().returning(|| 0);
+                    mock.expect_now_ms().returning(|| 0);
                     Arc::new(mock)
                 }),
                 fs: self.fs.unwrap_or_else(|| {

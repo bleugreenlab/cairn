@@ -1605,6 +1605,9 @@ checks:
     - src/test/fixtures/text-template.json
     - docs/search.md
     - docs/security/operator-act-encoding.md
+    - packages/sdk/src/config.ts
+    - packages/sdk/src/errors.ts
+    - tools/cairn-mqtt/*.ts
     - tsconfig.json
     - tsconfig.node.json
     - web/package.json
@@ -1971,7 +1974,7 @@ checks:
       notify: testing
   # The MQTT snapshot daemon runs against an in-process broker and Cairn host.
   cairn-mqtt:
-    command: bun run scripts/bun-suite.ts bun test tools/cairn-mqtt/unit.test.ts tools/cairn-mqtt/agents.test.ts tools/cairn-mqtt/daemon.test.ts
+    command: bun run scripts/bun-suite.ts bun test tools/cairn-mqtt/unit.test.ts tools/cairn-mqtt/daemon.test.ts
     executor:
       requiredToolchains:
       - bun
@@ -1983,7 +1986,7 @@ checks:
     timeout: 120
     impact:
     - tools/cairn-mqtt/**
-    # The daemon reads Cairn through the SDK's source.
+    # The daemon finds Cairn and its credential through the SDK's source.
     - packages/sdk/src/**
     - scripts/bun-suite.ts
     - scripts/lib/bun-runtime-pin.ts
@@ -2075,6 +2078,10 @@ checks:
 extraInputs:
   rust:cairn-transport:
   - src/fixtures/remoteGuiInvokes.json
+  # The fleet summary test runs the MQTT daemon against the real router.
+  - tools/cairn-mqtt/*.ts
+  - packages/sdk/src/config.ts
+  - packages/sdk/src/errors.ts
   rust:workflow-specs:
   # The related Rust runner does not derive module tokens from crate roots.
   - src-tauri/os/cairn-workflow-core/src/**

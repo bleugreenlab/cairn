@@ -7,6 +7,7 @@ use cairn_common::task::spawn_onto;
 pub mod account_events;
 pub mod account_manager;
 pub mod addons;
+pub mod agent_summary;
 pub mod agents;
 mod agy_profiles;
 pub mod attention;
@@ -820,6 +821,7 @@ impl OrchestratorBuilder {
             pipe_floor: Arc::default(),
             provider_admission_cache,
             agent_memory: Arc::default(),
+            agent_summary: Arc::default(),
             startup_readiness: self.startup_readiness,
             host_network: self.host_network,
             runner_storage: Arc::default(),
@@ -1481,6 +1483,7 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub provider_admission_cache: Arc<crate::runtime_admission::ProviderAdmissionCache>,
     pub agent_memory: Arc<crate::agent_process::live_memory::AgentMemorySampler>,
+    agent_summary: Arc<agent_summary::AgentSummary>,
     pub startup_readiness: startup_readiness::StartupReadiness,
     pub host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
     runner_storage: Arc<runner_storage::RunnerStorage>,

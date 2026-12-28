@@ -17,6 +17,7 @@ ctor::declarative::ctor! {
     }
 }
 
+mod agent_summary;
 mod agents;
 mod attention_delivery;
 mod base_advance;

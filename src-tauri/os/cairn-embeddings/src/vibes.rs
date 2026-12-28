@@ -173,6 +173,26 @@ fn color_for(phase01: f32, friction01: f32) -> String {
     format!("oklch({:.2} {:.3} {:.0})", light, chroma, hue)
 }
 
+pub fn parse_css_color(css_color: &str) -> Option<(f64, f64, f64)> {
+    let css_color = css_color.trim().to_ascii_lowercase();
+    let mut parts = css_color
+        .strip_prefix("oklch(")?
+        .strip_suffix(')')?
+        .split_whitespace();
+    let (light, chroma, hue) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let number = |text: &str| text.parse::<f64>().ok().filter(|value| value.is_finite());
+    let light = match light.strip_suffix('%') {
+        Some(percent) => number(percent)? / 100.0,
+        None => number(light)?,
+    };
+    let chroma = number(chroma)?;
+    let hue = number(hue.strip_suffix("deg").unwrap_or(hue))?;
+    (light >= 0.0 && chroma >= 0.0).then_some((light, chroma, hue))
+}
+
 fn shortarc_lerp(a: f32, b: f32, t: f32) -> f32 {
     let delta = ((b - a + 540.0) % 360.0) - 180.0;
     (a + delta * t).rem_euclid(360.0)
@@ -210,6 +230,32 @@ mod tests {
             s,
             format!("oklch({:.2} {:.3} {:.0})", L_CALM, C_CALM, H_EXPLORE)
         );
+    }
+
+    #[test]
+    fn every_assigned_color_parses_back_to_its_components() {
+        for phase in [0.0, 0.3, 1.0] {
+            for friction in [0.0, 0.5, 1.0] {
+                let (light, chroma, hue) = color_components(phase, friction);
+                let parsed = parse_css_color(&color_for(phase, friction)).unwrap();
+                assert!((parsed.0 - f64::from(light)).abs() <= 0.006);
+                assert!((parsed.1 - f64::from(chroma)).abs() <= 0.0006);
+                assert!((parsed.2 - f64::from(hue)).abs() <= 0.51);
+            }
+        }
+        assert_eq!(
+            parse_css_color(" OKLCH( 72% 0.06 -95deg ) "),
+            Some((0.72, 0.06, -95.0))
+        );
+        for refused in [
+            "",
+            "red",
+            "oklch(0.7 0.1)",
+            "oklch(0.7 0.1 30 / 1)",
+            "oklch(a b c)",
+        ] {
+            assert_eq!(parse_css_color(refused), None, "{refused}");
+        }
     }
 
     fn synthetic(axes: Vec<VibeAxis>) -> VibeState {
