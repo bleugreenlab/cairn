@@ -1107,6 +1107,8 @@ impl ExecutionQueue {
         )
     }
 
+    // WHY: unlike decline, the runner's timeout must not accept a claimed
+    // entry, or a claim committed after the waiter's read is undone.
     pub fn expire_offer(
         &self,
         id: &str,
@@ -1148,16 +1150,15 @@ impl ExecutionQueue {
             return DeclineRecord::Stale;
         }
         let entry = state.entries.get_mut(id).expect("offer is still live");
-        if !matches!(
-            &entry.state,
-            EntryState::Offered {
-                executor_id: offered,
-                generation: offered_generation,
-                at_unix_ms,
-            } if offered == executor_id
-                && *offered_generation == generation
-                && offered_at_unix_ms.is_none_or(|offered_at| *at_unix_ms == offered_at)
-        ) {
+        if entry.state.executor_id() != Some(executor_id)
+            || entry.state.generation() != Some(generation)
+            || offered_at_unix_ms.is_some_and(|offered_at| {
+                !matches!(
+                    entry.state,
+                    EntryState::Offered { at_unix_ms, .. } if at_unix_ms == offered_at
+                )
+            })
+        {
             return DeclineRecord::Stale;
         }
         let repeat = entry
@@ -3200,32 +3201,23 @@ pub mod tests {
     }
 
     #[test]
-    fn an_offer_expiry_or_decline_never_undoes_a_claim() {
+    fn an_offer_expiry_never_undoes_a_claim_or_a_later_offer() {
         let queue = ExecutionQueue::default();
-        let (sender, mut journal) = mpsc::unbounded_channel();
-        queue.attach_journal(sender);
         let (entry, _waiter) = enqueue(&queue, "raced", PlacementMobility::SpillEligible);
-        let duplicate_decline = |at| {
-            queue.decline(
-                &entry,
-                "m",
-                1,
-                DeclineReason::Capacity,
-                Some("this machine already holds a claim for that entry".into()),
-                None,
-                at,
-            )
-        };
-
         assert!(queue.offer(&entry, "m", "m", 1, 1_000));
+        assert_eq!(queue.claim(&entry, "m", 1, 1_500), ClaimVerdict::Granted);
         assert_eq!(
             queue.expire_offer(&entry, "m", 1, 1_000, "timed out".into(), 11_000),
-            DeclineRecord::Recorded { repeat: false }
+            DeclineRecord::Stale
         );
-        while journal.try_recv().is_ok() {}
-        assert_eq!(duplicate_decline(12_000), DeclineRecord::Stale);
-        assert_eq!(queue.state_of(&entry), Some(EntryState::Queued));
-        assert!(journal.try_recv().is_err());
+        assert!(matches!(
+            queue.state_of(&entry),
+            Some(EntryState::Claimed { .. })
+        ));
+        assert!(matches!(
+            queue.decline(&entry, "m", 1, DeclineReason::Pressure, None, None, 12_000),
+            DeclineRecord::Recorded { .. }
+        ));
 
         assert!(queue.offer(&entry, "m", "m", 1, 13_000));
         assert_eq!(
@@ -3233,21 +3225,11 @@ pub mod tests {
             DeclineRecord::Stale,
             "a timer for an earlier offer"
         );
-        assert_eq!(queue.claim(&entry, "m", 1, 18_000), ClaimVerdict::Granted);
-        let claimed = Some(EntryState::Claimed {
-            executor_id: "m".into(),
-            generation: 1,
-            at_unix_ms: 18_000,
-        });
-        assert_eq!(queue.state_of(&entry), claimed);
-        while journal.try_recv().is_ok() {}
-        assert_eq!(duplicate_decline(20_000), DeclineRecord::Stale);
-        assert_eq!(
+        assert!(matches!(
             queue.expire_offer(&entry, "m", 1, 13_000, "timed out".into(), 23_000),
-            DeclineRecord::Stale
-        );
-        assert_eq!(queue.state_of(&entry), claimed);
-        assert!(journal.try_recv().is_err());
+            DeclineRecord::Recorded { .. }
+        ));
+        assert_eq!(queue.state_of(&entry), Some(EntryState::Queued));
     }
 
     #[test]

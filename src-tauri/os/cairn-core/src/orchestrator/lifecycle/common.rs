@@ -1,6 +1,6 @@
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, DbError, DbResult, TrackedConnection};
+use cairn_core_base::storage::{run_db_blocking, DbError};
 use cairn_workflow_core::turn::{self, Settle};
 
 fn transition_error(
@@ -57,7 +57,9 @@ pub fn settle_turn_outcome(
     }
 
     let turn_id = turn_id.to_string();
-    run_db_blocking({
+    let outcome_str = outcome.to_string();
+    let end_reason = end_reason.map(|reason| reason.to_string());
+    let change = run_db_blocking({
         let dbs = orch.db.clone();
         move || async move {
             let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
@@ -65,101 +67,116 @@ pub fn settle_turn_outcome(
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
                 let turn_id = turn_id.clone();
-                let outcome = outcome.clone();
+                let outcome_str = outcome_str.clone();
                 let end_reason = end_reason.clone();
                 Box::pin(async move {
-                    settle_turn_outcome_conn(conn, &turn_id, outcome, end_reason, failure_owner)
-                        .await
+                    let mut rows = conn
+                        .query(
+                            "SELECT state
+                         FROM turns
+                         WHERE id = ?1",
+                            (turn_id.as_str(),),
+                        )
+                        .await?;
+                    let current_str = cairn_core_base::storage::next_text(&mut rows, 0).await?;
+                    let Some(current_str) = current_str else {
+                        return Err(db_internal(transition_error(
+                            "turn",
+                            &turn_id,
+                            "unknown",
+                            outcome_str,
+                            "turn not found",
+                        )));
+                    };
+
+                    let from: TurnState = current_str.parse().map_err(|_| {
+                        db_internal(transition_error(
+                            "turn",
+                            &turn_id,
+                            current_str.clone(),
+                            outcome_str.clone(),
+                            format!("unparseable current state: {}", current_str),
+                        ))
+                    })?;
+
+                    let outcome: TurnState = outcome_str.parse().map_err(db_internal)?;
+                    match turn::outcome(&from, &outcome) {
+                        Ok(Settle::AlreadyThere) => return Ok(()),
+                        Ok(Settle::Apply) => {}
+                        Err(turn::TRANSITION_NOT_ALLOWED) => {
+                            return Err(db_internal(transition_error(
+                                "turn",
+                                &turn_id,
+                                from.to_string(),
+                                outcome.to_string(),
+                                format!("invalid transition: {:?} -> {:?}", from, outcome),
+                            )));
+                        }
+                        Err(reason) => {
+                            return Err(db_internal(transition_error(
+                                "turn",
+                                &turn_id,
+                                from.to_string(),
+                                outcome.to_string(),
+                                reason,
+                            )));
+                        }
+                    }
+
+                    if from == TurnState::Pending && outcome == TurnState::Cancelled {
+                        crate::orchestrator::attention_push::revert_turn_deliveries_conn(
+                            conn,
+                            &turn_id,
+                            crate::orchestrator::attention_push::TurnDelivery::Unknown,
+                        )
+                        .await?;
+                    }
+                    if outcome == TurnState::Complete {
+                        crate::execution::checks_turn_end::request_checks_for_completed_turn(
+                            conn, &turn_id,
+                        )
+                        .await?;
+                    }
+
+                    let now = chrono::Utc::now().timestamp();
+                    conn.execute(
+                        "UPDATE turns
+                     SET state = ?1,
+                         end_reason = ?2,
+                         ended_at = ?3,
+                         updated_at = ?3
+                     WHERE id = ?4",
+                        (
+                            outcome.to_string().as_str(),
+                            end_reason.as_deref(),
+                            now,
+                            turn_id.as_str(),
+                        ),
+                    )
+                    .await?;
+                    let _ = cairn_db::stored_status::notifications::turn_state_written(
+                        conn,
+                        &turn_id,
+                        failure_owner,
+                    )
+                    .await?;
+                    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+                        conn,
+                        &turn_id,
+                        cairn_db::stored_status::jobs::HeadTurn::Idle,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .await?;
+                    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+                    Ok(())
                 })
             })
             .await
             .map_err(|e| e.to_string())?;
             Ok(crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await)
         }
-    })
-}
-
-pub(super) async fn settle_turn_outcome_conn(
-    conn: &TrackedConnection,
-    turn_id: &str,
-    outcome: TurnState,
-    end_reason: Option<TurnEndReason>,
-    failure_owner: FailureOwner,
-) -> DbResult<()> {
-    let refusal = |from: String, reason: String| {
-        db_internal(transition_error(
-            "turn",
-            turn_id,
-            from,
-            outcome.to_string(),
-            reason,
-        ))
-    };
-    let mut rows = conn
-        .query("SELECT state FROM turns WHERE id = ?1", (turn_id,))
-        .await?;
-    let current = cairn_core_base::storage::next_text(&mut rows, 0)
-        .await?
-        .ok_or_else(|| refusal("unknown".into(), "turn not found".into()))?;
-    drop(rows);
-    let from: TurnState = current.parse().map_err(|_| {
-        refusal(
-            current.clone(),
-            format!("unparseable current state: {current}"),
-        )
     })?;
-    match turn::outcome(&from, &outcome) {
-        Ok(Settle::AlreadyThere) => return Ok(()),
-        Ok(Settle::Apply) => {}
-        Err(turn::TRANSITION_NOT_ALLOWED) => {
-            return Err(refusal(
-                from.to_string(),
-                format!("invalid transition: {from:?} -> {outcome:?}"),
-            ));
-        }
-        Err(reason) => return Err(refusal(from.to_string(), reason.into())),
-    }
-
-    if from == TurnState::Pending && outcome == TurnState::Cancelled {
-        crate::orchestrator::attention_push::revert_turn_deliveries_conn(
-            conn,
-            turn_id,
-            crate::orchestrator::attention_push::TurnDelivery::Unknown,
-        )
-        .await?;
-    }
-    if outcome == TurnState::Complete {
-        crate::execution::checks_turn_end::request_checks_for_completed_turn(conn, turn_id).await?;
-    }
-
-    let now = chrono::Utc::now().timestamp();
-    conn.execute(
-        "UPDATE turns
-         SET state = ?1,
-             end_reason = ?2,
-             ended_at = ?3,
-             updated_at = ?3
-         WHERE id = ?4",
-        (
-            outcome.to_string().as_str(),
-            end_reason.map(|reason| reason.to_string()).as_deref(),
-            now,
-            turn_id,
-        ),
-    )
-    .await?;
-    let _ =
-        cairn_db::stored_status::notifications::turn_state_written(conn, turn_id, failure_owner)
-            .await?;
-    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
-        conn,
-        turn_id,
-        cairn_db::stored_status::jobs::HeadTurn::Idle,
-        now,
-    )
-    .await?;
-    conn.on_commit(cairn_db::admission_hint::evidence_changed);
-    Ok(())
+    Ok(change)
 }
 
 #[doc(hidden)]
@@ -294,23 +311,6 @@ pub(super) fn transition_owned_run(
     })
 }
 
-pub(super) async fn set_exit_reason_conn(
-    conn: &TrackedConnection,
-    run_id: &str,
-    reason: &str,
-) -> DbResult<()> {
-    conn.execute(
-        "UPDATE runs
-         SET exit_reason = ?1,
-             updated_at = ?2
-         WHERE id = ?3
-           AND COALESCE(exit_reason, '') != 'runner_shutdown'",
-        (reason, chrono::Utc::now().timestamp(), run_id),
-    )
-    .await?;
-    Ok(())
-}
-
 pub(crate) fn set_exit_reason(
     orch: &Orchestrator,
     run_id: &str,
@@ -327,7 +327,19 @@ pub(crate) fn set_exit_reason(
             db.write(|conn| {
                 let run_id = run_id.clone();
                 let reason = reason.clone();
-                Box::pin(async move { set_exit_reason_conn(conn, &run_id, &reason).await })
+                Box::pin(async move {
+                    let now = chrono::Utc::now().timestamp();
+                    conn.execute(
+                        "UPDATE runs
+                     SET exit_reason = ?1,
+                         updated_at = ?2
+                     WHERE id = ?3
+                       AND COALESCE(exit_reason, '') != 'runner_shutdown'",
+                        (reason.as_str(), now, run_id.as_str()),
+                    )
+                    .await?;
+                    Ok(())
+                })
             })
             .await
             .map_err(|e| e.to_string())

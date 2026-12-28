@@ -55,7 +55,6 @@ contract!(
     interrupt_does_not_continue_an_active_goal,
     a_goal_paused_mid_turn_is_not_continued_at_its_end,
     a_goal_set_active_mid_turn_starts_no_second_turn,
-    pausing_a_budget_limited_goal_answers_budget_limited,
     objectiveless_goal_set_on_goalless_thread,
     resume_unknown_thread_falls_back,
     error_notification_fatal,

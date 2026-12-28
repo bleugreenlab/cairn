@@ -103,20 +103,13 @@ impl ClaimedAttemptSilence {
             ),
             None => "it never listed the attempt after the grant".to_string(),
         };
-        let quiet = compact_duration(self.quiet_ms);
-        let diagnostic = if self.final_account == ClaimedAttemptAccount::ClaimBindingMissing {
-            format!(
-                "The runner could not verify request {} attempt {} on {executor_name}: when it stopped waiting after {quiet} without confirmed progress, the queue no longer held a claim for the attempt. This does not establish whether the machine was connected; whether the commands ran is unknown",
-                key.0, key.1,
-            )
-        } else {
-            format!(
-                "{executor_name} gave no account of request {} attempt {} for {quiet}: when the runner stopped waiting, the machine {}, and {last}. The runner waits on a claimed attempt for as long as its machine accounts for it, so this ended on that silence rather than on elapsed time; the attempt was cancelled and whether its commands ran is unknown",
-                key.0,
-                key.1,
-                self.final_account.describe(),
-            )
-        };
+        let diagnostic = format!(
+            "{executor_name} gave no account of request {} attempt {} for {}: when the runner stopped waiting, the machine {}, and {last}. The runner waits on a claimed attempt for as long as its machine accounts for it, so this ended on that silence rather than on elapsed time; the attempt was cancelled and whether its commands ran is unknown",
+            key.0,
+            key.1,
+            compact_duration(self.quiet_ms),
+            self.final_account.describe(),
+        );
         CellOutcome::Unavailable {
             reason: CellUnavailableReason::ClaimedAttemptSilent {
                 executor_name,
@@ -410,7 +403,7 @@ impl<H> FleetRuntime<H> {
                 _ => None,
             })?;
         let Some((executor_id, generation)) = binding else {
-            return Some(ClaimedAttemptAccount::ClaimBindingMissing);
+            return Some(ClaimedAttemptAccount::LinkDown);
         };
         let connections = self.connections.lock();
         let Some(entry) = connections
@@ -2629,8 +2622,8 @@ impl<H> Drop for EntryDropGuard<'_, H> {
             None => self.runtime.runner_stop.at(),
         };
         let cause = match (&self.cause, stopped_at) {
-            (Some(WithdrawalCause::ClaimedAttemptSilent(progress_gap)), _) => format!(
-                "withdrawn: {progress_gap}, so the runner stopped waiting while it was {phase}"
+            (Some(WithdrawalCause::ClaimedAttemptSilent(quiet)), _) => format!(
+                "withdrawn: the machine holding the request gave no account of it for {quiet}, so the runner stopped waiting while it was {phase}"
             ),
             (_, Some(stopped_at)) => format!(
                 "withdrawn: this runner began shutting down at {} while the request was {phase}",
@@ -2768,6 +2761,9 @@ impl<H> FleetRuntime<H> {
                 // WHY: A parked request is re-asked whenever the machine announces
                 // newer room, so the same answer can repeat for as long as a hold
                 // lasts. A refusal after a grant is not proof that nothing ran.
+                let was_offered = matches!(self.queue.state_of(&entry_id),
+                    Some(queue::EntryState::Offered { executor_id: ref on, generation: link, .. })
+                        if on == executor_id && link == generation);
                 let recorded = self.queue.decline(
                     &entry_id,
                     executor_id,
@@ -2785,7 +2781,9 @@ impl<H> FleetRuntime<H> {
                     }
                 }
                 if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
-                    self.shared_offer_refused(&entry_id, executor_id, generation);
+                    if was_offered {
+                        self.shared_offer_refused(&entry_id, executor_id, generation);
+                    }
                     let room_seq = self
                         .connections
                         .lock()
@@ -3949,21 +3947,20 @@ impl<H> EntryDropGuard<'_, H> {
             Ok(ClaimedWait::Silent(silence)) => {
                 let executor_name = self.runtime.executor_name_for_text(&placement.executor_id);
                 log::warn!(
-                    "no confirmed progress for request {} attempt {} on {executor_name} for {}ms ({:?}, last progress {:?}); ending the wait",
+                    "no account of request {} attempt {} from {executor_name} for {}ms ({:?}, last progress {:?}); cancelling it",
                     key.0,
                     key.1,
                     silence.quiet_ms,
                     silence.final_account,
                     silence.last_progress,
                 );
-                let quiet = compact_duration(silence.quiet_ms);
-                let abandoned = match silence.final_account {
-                    ClaimedAttemptAccount::ClaimBindingMissing => {
-                        format!("the queue had no claim binding after {quiet} without progress")
-                    }
-                    _ => format!("{executor_name} gave no account of it for {quiet}"),
-                };
-                self.cause = Some(WithdrawalCause::ClaimedAttemptSilent(abandoned.clone()));
+                self.cause = Some(WithdrawalCause::ClaimedAttemptSilent(compact_duration(
+                    silence.quiet_ms,
+                )));
+                let abandoned = format!(
+                    "{executor_name} gave no account of it for {}",
+                    compact_duration(silence.quiet_ms)
+                );
                 (silence.outcome(key, executor_name), true, Some(abandoned))
             }
         };

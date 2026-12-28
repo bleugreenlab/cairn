@@ -1609,9 +1609,6 @@ fn watched_turn_end(
     if current.cairn_turn_id != claimed.cairn_turn_id {
         return Some("job_turn_advanced");
     }
-    if orch.is_turn_terminal_claimed(&current.cairn_turn_id) {
-        return Some("terminal_completion_claimed");
-    }
     if orch.process_state.has_process(&identity.run_id) != Some(true) {
         return None;
     }

@@ -12259,11 +12259,6 @@ pub struct LearnedResourceEstimate {
 /// executor of its own and refuses work that needs `local` before offering it.
 /// Enrolled executors attach and receive the same messages as before, so an
 /// older one cannot tell the difference.
-///
-/// The runner ignores offer declines after a claim and distinguishes a missing
-/// queue claim binding from a disconnected executor. The new account is only
-/// produced by the runner in its local wait outcome; no executor sends or
-/// receives it, and the existing offer and reply messages are unchanged.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
@@ -18644,7 +18639,6 @@ pub enum ClaimedAttemptAccount {
     NotListed,
     LinkSilent,
     LinkDown,
-    ClaimBindingMissing,
 }
 
 impl ClaimedAttemptAccount {
@@ -18665,7 +18659,6 @@ impl ClaimedAttemptAccount {
             Self::NotListed => "was connected and no longer listed it",
             Self::LinkSilent => "was connected but had stopped reporting",
             Self::LinkDown => "was not connected",
-            Self::ClaimBindingMissing => "could not be identified from the runner's queue claim",
         }
     }
 }

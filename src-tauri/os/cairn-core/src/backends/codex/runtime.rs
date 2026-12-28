@@ -689,18 +689,6 @@ pub struct CodexReaderHost {
     pub cleanup: Mutex<Option<Arc<super::pool::PooledAttachment>>>,
 }
 impl CodexReaderHost {
-    fn owns_boundary(
-        &self,
-        identity: &crate::agent_process::process::ProcessIdentity,
-        owner: Option<&crate::agent_process::process::ProcessTurnOwner>,
-    ) -> bool {
-        identity.run_id() == self.session.run_id
-            && self
-                .session
-                .orch
-                .process_state
-                .owns_process_turn(identity, owner)
-    }
     fn standing_token_refusal(&self) -> Option<String> {
         if self.oauth_state.is_some() {
             return standing_refusal_notice(self.oauth_state.as_ref());
@@ -838,7 +826,14 @@ impl CodexHost for CodexReaderHost {
         let _guard = launch_lock
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-        if !self.owns_boundary(identity, owner) {
+        let state = &self.session.orch.process_state;
+        if identity.run_id() != self.session.run_id
+            || !state.is_process_identity_current(identity)
+            || owner.map_or_else(
+                || !state.is_untracked_busy_for_identity(identity),
+                |owner| owner.process_identity() != identity || !state.is_turn_owner_current(owner),
+            )
+        {
             return Err("Codex terminal boundary no longer owns its process turn".to_string());
         }
         crate::backends::stdin::send_interrupt(
@@ -889,53 +884,6 @@ impl CodexHost for CodexReaderHost {
                 Some(crate::models::TurnEndReason::ArtifactHandoff),
             )),
         )
-    }
-    fn handoff_refused(
-        &self,
-        identity: &crate::agent_process::process::ProcessIdentity,
-        owner: Option<&crate::agent_process::process::ProcessTurnOwner>,
-        evidence: &str,
-    ) -> RefusedHandoff {
-        let orch = &self.session.orch;
-        if self.owns_boundary(identity, owner) {
-            self.error(evidence);
-            let ended = goal_job_id_for_run(&self.session.run_db, &self.session.run_id).and_then(
-                |job_id| {
-                    crate::orchestrator::lifecycle::end_session_after_refused_handoff(
-                        orch,
-                        identity,
-                        owner,
-                        job_id.as_deref(),
-                        |error| {
-                            self.error(&format!(
-                                "Cairn could not record the end of this session after its refused handoff and keeps retrying: {error}"
-                            ));
-                        },
-                    )
-                },
-            );
-            let unfinished = match ended {
-                Ok(crate::orchestrator::lifecycle::EndedHandoff::ProviderUnconfirmed) => {
-                    Some(format!(
-                        "Codex did not confirm within {} seconds that this session's thread stopped. The job settled from its artifact. Until the thread is released or its server exits, its goal can still use tokens.",
-                        crate::orchestrator::lifecycle::HANDOFF_RELEASE_WAIT.as_secs()
-                    ))
-                }
-                Ok(_) => None,
-                Err(error) => Some(format!(
-                    "Codex session could not be ended after its refused handoff: {error}"
-                )),
-            };
-            if let Some(unfinished) = unfinished {
-                log::error!("{unfinished} (run {})", self.session.run_id);
-                self.error(&unfinished);
-            }
-        }
-        if orch.process_state.is_process_identity_current(identity) {
-            RefusedHandoff::ProcessRemains
-        } else {
-            RefusedHandoff::ProcessGone
-        }
     }
     fn watchdog_arm_failed(&self, evidence: &str) -> Result<(), String> {
         crate::orchestrator::lifecycle::record_run_cause_if_active(

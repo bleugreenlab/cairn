@@ -237,9 +237,7 @@ fn is_stale(
             return false;
         }
     }
-    if claimed_launch == Some(candidate.run_id.as_str())
-        || orch.has_terminal_completion_claim(&candidate.run_id)
-    {
+    if claimed_launch == Some(candidate.run_id.as_str()) {
         return false;
     }
     now.saturating_sub(candidate.began_at) >= STALE_RUN_GRACE_SECS
