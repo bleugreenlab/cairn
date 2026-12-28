@@ -9,6 +9,7 @@ use cairn_secret_store::{
 };
 use zeroize::Zeroizing;
 
+use super::inference::InferenceKeySource;
 use super::items::{ItemRead, Items};
 use super::keychain::KeychainSource;
 use super::{home_role, HomeRole};
@@ -79,6 +80,15 @@ impl Keychain {
             left: Mutex::new(Vec::new()),
         }
     }
+
+    fn inference(&self, copies: bool) -> InferenceKeySource {
+        InferenceKeySource {
+            env: "prod".into(),
+            copies,
+            items: Box::new(self.clone()),
+            installation_id: Box::new(|| Ok("installation-1".into())),
+        }
+    }
 }
 
 impl Items for Keychain {
@@ -131,14 +141,14 @@ impl Home {
         }
     }
 
-    fn open(&self, source: &KeychainSource) -> SealedFileStore {
+    fn open(&self, source: &dyn LegacySource) -> SealedFileStore {
         let store = SealedFileStore::open(self.dir.path(), self.custody.clone(), DEFAULT_DEADLINE);
-        store.govern(&[source as &dyn LegacySource]);
+        store.govern(&[source]);
         store
     }
 }
 
-fn run(store: &SealedFileStore, source: &KeychainSource) {
+fn run(store: &SealedFileStore, source: &dyn LegacySource) {
     migrate(store, source, true, &|| {}).unwrap();
 }
 
@@ -607,4 +617,150 @@ fn a_moved_secret_names_this_installation_and_waits_unread_until_it_can() {
         );
     }
     assert!(keychain.accounts().is_empty());
+}
+
+const INFERENCE: &str = "inference-deployment.prod";
+
+fn inference_key(store: &SealedFileStore, deployment: &str) -> Option<String> {
+    let at = crate::orchestrator::inference_keys::locator(deployment).unwrap();
+    text(store, &at, "key")
+}
+
+#[test]
+fn inference_keys_move_after_the_other_credentials_are_already_done() {
+    let keychain = Keychain::default();
+    keychain.text(INFERENCE, "d-1", "cairn-inference-one");
+    keychain.text(INFERENCE, "team/d-2", "cairn-inference-two");
+    keychain.hold(INFERENCE, "d-garbled", Held::NotText);
+    keychain.text("inference-deployment.dev", "d-1", "dev-key");
+    let (home, credentials) = (Home::new(), keychain.source(false));
+    let store = home.open(&credentials);
+    run(&store, &credentials);
+    assert_eq!(
+        store.migration("keychain").unwrap(),
+        Some(MigrationState::Done)
+    );
+    assert_eq!(keychain.accounts().len(), 4);
+
+    let inference = keychain.inference(false);
+    let store = home.open(&inference);
+    let at = crate::orchestrator::inference_keys::locator("d-1").unwrap();
+    assert!(store.lookup(&at).is_err(), "not absent before it is listed");
+    run(&store, &inference);
+    assert_eq!(
+        inference_key(&store, "d-1").as_deref(),
+        Some("cairn-inference-one")
+    );
+    assert_eq!(
+        inference_key(&store, "team/d-2").as_deref(),
+        Some("cairn-inference-two")
+    );
+    assert_eq!(inference_key(&store, "d-garbled"), None);
+    assert_eq!(
+        keychain.accounts(),
+        ["computer.cairn.inference-deployment.dev d-1"]
+    );
+    assert_eq!(
+        store.migration("inference-keychain").unwrap(),
+        Some(MigrationState::Done)
+    );
+    let file = std::fs::read_to_string(store.path()).unwrap();
+    assert!(!file.contains("cairn-inference-one"));
+}
+
+#[test]
+fn a_start_never_replaces_an_inference_key_that_has_not_moved() {
+    use crate::orchestrator::inference_keys::{ensure, key};
+
+    let id = cairn_inference::DeploymentId::from("d-denied");
+    let keychain = Keychain::default();
+    keychain.hold(INFERENCE, id.as_str(), Held::Denied);
+    let source = keychain.inference(false);
+    crate::security::secret_store::open_for_test();
+    let store = crate::security::secret_store::sealed().unwrap();
+    run(&store, &source);
+    assert!(key(&id).is_err());
+    assert!(ensure(&id).is_err());
+    assert_eq!(keychain.accounts().len(), 1);
+
+    keychain.text(INFERENCE, id.as_str(), "cairn-inference-running");
+    run(&store, &source);
+    assert_eq!(ensure(&id).unwrap().expose(), "cairn-inference-running");
+    assert!(keychain.accounts().is_empty());
+}
+
+#[test]
+fn inference_keys_work_at_once_with_no_keychain() {
+    use crate::orchestrator::inference_keys::{ensure, forget, key};
+
+    let keychain = Keychain::default();
+    *keychain.absent.lock().unwrap() = true;
+    crate::security::secret_store::open_for_test();
+    let store = crate::security::secret_store::sealed().unwrap();
+    run(&store, &keychain.inference(false));
+    let id = cairn_inference::DeploymentId::from("d-headless");
+    assert_eq!(key(&id).unwrap(), None);
+    let minted = ensure(&id).unwrap();
+    assert_eq!(key(&id).unwrap(), Some(minted));
+    forget(&id).unwrap();
+    assert_eq!(key(&id).unwrap(), None);
+    assert_eq!(*keychain.reads.lock().unwrap(), 0);
+}
+
+#[test]
+fn an_inference_key_forgotten_before_its_move_does_not_come_back() {
+    let keychain = Keychain::default();
+    keychain.text(INFERENCE, "d-1", "cairn-inference-stopped");
+    let (home, source) = (Home::new(), keychain.inference(false));
+    let store = home.open(&source);
+    let at = crate::orchestrator::inference_keys::locator("d-1").unwrap();
+    store.delete(&at, &[]).unwrap();
+    run(&store, &source);
+    assert_eq!(inference_key(&store, "d-1"), None);
+    assert!(keychain.accounts().is_empty());
+}
+
+#[test]
+fn a_second_home_copies_inference_keys_and_leaves_the_originals() {
+    let keychain = Keychain::default();
+    keychain.text(INFERENCE, "d-1", "cairn-inference-shared");
+    let (home, source) = (Home::new(), keychain.inference(true));
+    let store = home.open(&source);
+    run(&store, &source);
+    assert_eq!(
+        inference_key(&store, "d-1").as_deref(),
+        Some("cairn-inference-shared")
+    );
+    assert_eq!(keychain.accounts().len(), 1);
+}
+
+#[test]
+fn a_moved_inference_key_is_scrubbed_under_its_own_identity_before_it_is_ever_read() {
+    use cairn_common::security::registry::{registry, Detections};
+    use cairn_common::security::secret::{SecretCategory, SecretId};
+
+    let moved = "cairn-inference-Zr8pQ1xKq2vW9yHn4tR7s";
+    let keychain = Keychain::default();
+    keychain.text(INFERENCE, "d-moved", moved);
+    let (home, source) = (Home::new(), keychain.inference(false));
+    run(&home.open(&source), &source);
+
+    let mut found = Detections::new();
+    let scrubbed = registry()
+        .snapshot()
+        .scrub_str(&format!("the log said {moved}"), &mut found)
+        .expect("the key is found");
+    assert!(!scrubbed.contains(moved), "{scrubbed}");
+    let identities: Vec<_> = found
+        .entries()
+        .iter()
+        .map(|entry| (entry.secret_id.clone(), entry.category))
+        .collect();
+    assert_eq!(
+        identities,
+        [(
+            Some(SecretId::new("inference-deployment:d-moved")),
+            Some(SecretCategory::InferenceDeploymentKey)
+        )]
+    );
 }

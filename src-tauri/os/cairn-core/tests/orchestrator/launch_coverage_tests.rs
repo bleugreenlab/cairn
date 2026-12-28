@@ -739,6 +739,7 @@ async fn seed_inference_declaring(orch: &Orchestrator, profile: &str) {
 }
 
 async fn seed_inference_variant(orch: &Orchestrator, profile: &str, prefix: &str) {
+    cairn_core::security::secret_store::open_for_test();
     use cairn_common::executor_protocol::{GpuDevice, GpuMemory, GpuVendor, HostHealth};
     use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
     use cairn_db::turso::params;

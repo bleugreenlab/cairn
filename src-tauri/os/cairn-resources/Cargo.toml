@@ -95,8 +95,7 @@ tempfile = "3"
 # `test-util` gives tests the pausable clock. A schedule whose whole job is to
 # decide WHEN work may run has to be asserted on a clock, not on a sleep.
 # `rt-multi-thread` is what lets a test stand up a runtime shaped like the one
-# the transport serves invokes on, which is where keychain reads actually run
-# (tests/main/keychain_runtime.rs).
+# the transport serves invokes on.
 tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
 cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }
 cairn-db = { path = "../cairn-db", features = ["test-utils"] }

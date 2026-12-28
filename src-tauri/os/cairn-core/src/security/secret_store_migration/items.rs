@@ -1,6 +1,21 @@
+use cairn_secret_store::LegacyEntry;
 use zeroize::Zeroizing;
 
 use crate::teardown::keychain::ItemId;
+
+pub(super) type InstallationId = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+pub(super) fn entry_id(item: &ItemId) -> String {
+    format!("{}/{}", item.service, item.account)
+}
+
+pub(super) fn item_of(entry: &LegacyEntry) -> ItemId {
+    let (service, account) = entry.id.split_once('/').unwrap_or((&entry.id, ""));
+    ItemId {
+        service: service.to_string(),
+        account: account.to_string(),
+    }
+}
 
 pub(super) enum ItemRead {
     Value(Zeroizing<String>),

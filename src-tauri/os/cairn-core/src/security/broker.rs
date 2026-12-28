@@ -70,6 +70,9 @@ pub enum CredentialSource {
     IngressEndpoint {
         endpoint_id: String,
     },
+    InferenceDeployment {
+        deployment_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +143,10 @@ impl CredentialSource {
                 provider: "ingress".to_string(),
                 account_id: endpoint_id.clone(),
             },
+            Self::InferenceDeployment { deployment_id } => AuthorityPlace::ExternalAccount {
+                provider: "inference".to_string(),
+                account_id: deployment_id.clone(),
+            },
         };
         AuthorityScope::new(place, AuthorityAction::Run)
     }
@@ -179,6 +186,9 @@ impl CredentialSource {
             Self::IngressEndpoint { endpoint_id } => {
                 crate::ingress::custody::credential_ref(endpoint_id)
             }
+            Self::InferenceDeployment { deployment_id } => {
+                format!("inference-deployment:{deployment_id}")
+            }
         })
     }
 
@@ -199,7 +209,8 @@ impl CredentialSource {
             | Self::ModelBackend { .. }
             | Self::AccountDevice
             | Self::SecretSlot { .. }
-            | Self::IngressEndpoint { .. } => LeasedValueEnds::Unknown,
+            | Self::IngressEndpoint { .. }
+            | Self::InferenceDeployment { .. } => LeasedValueEnds::Unknown,
         }
     }
 
@@ -218,6 +229,7 @@ impl CredentialSource {
                 SecretCategory::CallbackCredential
             }
             Self::IngressEndpoint { .. } => SecretCategory::IngressEndpointSecret,
+            Self::InferenceDeployment { .. } => SecretCategory::InferenceDeploymentKey,
         }
     }
 }
@@ -2208,9 +2220,9 @@ pub mod store {
     use std::sync::{Arc, OnceLock};
 
     use cairn_secret_store::{
-        BrokerKey, Expected, GroupGeneration, LegacySource, Locator, MigrationObserver, Presence,
-        Provenance, SealedFileStore, SecretBackend, SecretRef, SlotKind, SlotMeta, SlotValue,
-        SlotWrite, StoreError, Unavailable, Via,
+        BrokerKey, Expected, Family, GroupGeneration, LegacySource, Locator, MigrationObserver,
+        Presence, Provenance, SealedFileStore, SecretBackend, SecretRef, SlotKind, SlotMeta,
+        SlotValue, SlotWrite, StoreError, Unavailable, Via,
     };
 
     use super::{register, CredentialSource, Declared, Unregistered};
@@ -2234,7 +2246,7 @@ pub mod store {
         ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
     ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
         use cairn_common::workspace_teardown::{ExportError, SecretLocator};
-        use cairn_secret_store::{Family, SlotState};
+        use cairn_secret_store::SlotState;
 
         let mut slots = 0;
         for &family in Family::ALL {
@@ -2328,10 +2340,15 @@ pub mod store {
         impl MigrationObserver for Observer<'_> {
             fn sealing(&self, write: &SlotWrite) {
                 register_fields(
-                    &|field| CredentialSource::SecretSlot {
-                        scope: "migration".into(),
-                        name: format!("{}/{}", write.locator.owner, write.locator.field),
-                        field: field.to_string(),
+                    &|field| match write.locator.family {
+                        Family::Inference => CredentialSource::InferenceDeployment {
+                            deployment_id: write.locator.owner.clone(),
+                        },
+                        _ => CredentialSource::SecretSlot {
+                            scope: "migration".into(),
+                            name: format!("{}/{}", write.locator.owner, write.locator.field),
+                            field: field.to_string(),
+                        },
                     },
                     write,
                 );

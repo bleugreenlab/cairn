@@ -484,6 +484,7 @@ segment_packers: vec![],
 }
 
 async fn seeded(name: &str) -> LocalDb {
+    cairn_core::security::secret_store::open_for_test();
     let db = cairn_core_base::storage::migrated_test_db(name).await;
     write_inventory(&db, &Authoring::Replace(PROFILE.into()))
         .await

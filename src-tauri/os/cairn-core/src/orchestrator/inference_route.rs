@@ -102,13 +102,14 @@ pub(crate) async fn adapter_host(
         cairn_inference::profile::Engine::Container(container) => (false, Some(container.server)),
         _ => (false, None),
     };
+    let key = inference_keys::key(&id)?;
     Ok(AdapterHost {
         executor: deployment.head.as_str().to_string(),
         deployment: deployment.id.as_str().to_string(),
         model_names,
         engine,
         native,
-        keyed: route_carries_key(&endpoint.headers, inference_keys::key(&id).as_ref()),
+        keyed: route_carries_key(&endpoint.headers, key.as_ref()),
     })
 }
 
@@ -176,7 +177,13 @@ pub(crate) async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, 
             continue;
         };
         let load = models::healthy_since(orch, &deployment.id).await;
-        let key = inference_keys::key(&deployment.id);
+        let key = match inference_keys::key(&deployment.id) {
+            Ok(key) => key,
+            Err(why) => {
+                log::debug!("inference: could not measure {}: {why}", deployment.id);
+                continue;
+            }
+        };
         measure(
             deployment,
             &head.address,
@@ -408,7 +415,7 @@ async fn route(
                 unknown_address(&record.head)
             )
         })?;
-    let api_key = inference_keys::key(deployment);
+    let api_key = inference_keys::key(deployment)?;
     let measure = measure(
         record,
         &head.address,
@@ -699,4 +706,29 @@ async fn probe(
         );
     }
     (measure, answered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::inference_control::testing::{sparks_db, DSV4F};
+    use super::*;
+
+    #[tokio::test]
+    async fn a_route_is_refused_while_its_key_cannot_be_read() {
+        let db = sparks_db("inference-route-unreadable-key").await;
+        let inventory = load_inventory(&db).await.unwrap();
+        let id = DeploymentId::from(DSV4F);
+        inference_keys::ensure(&id).unwrap();
+        let _broken = crate::security::secret_store::break_for_test();
+        let refused = route(
+            &inventory,
+            &Network::default(),
+            &id,
+            &PoolKey::from("pool"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("API key could not be read"), "{refused}");
+    }
 }

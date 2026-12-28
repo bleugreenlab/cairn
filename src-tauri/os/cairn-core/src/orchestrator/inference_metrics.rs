@@ -94,8 +94,15 @@ async fn scrape_once(orch: &Orchestrator, client: &reqwest::Client) -> Result<()
         let Some(head) = addresses.from_orch(&deployment.head) else {
             continue;
         };
+        let key = match inference_keys::key(id) {
+            Ok(key) => key,
+            Err(why) => {
+                log::debug!("inference: could not scrape {id}: {why}");
+                continue;
+            }
+        };
         let url = deployment.metrics_url(&head.address);
-        let body = scrape(client, &url, inference_keys::key(id).as_ref()).await;
+        let body = scrape(client, &url, key.as_ref()).await;
         let Some(sample) = body
             .map(|body| metrics::parse(&body))
             .filter(|s| s.dialect.is_some())

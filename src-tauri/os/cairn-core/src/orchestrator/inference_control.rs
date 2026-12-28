@@ -1022,7 +1022,10 @@ pub async fn request(
             format!("there is no deployment {id}; cairn://inference/deployments lists them")
         })?
         .clone();
-    let key = inference_keys::key(&id);
+    let (key, unreadable) = match inference_keys::key(&id) {
+        Ok(key) => (key, None),
+        Err(why) => (None, Some(why)),
+    };
     let dedicated = deployment
         .machines
         .iter()
@@ -1090,6 +1093,12 @@ pub async fn request(
                     return None;
                 }
                 match control::request(current.map(|row| &row.phase), request, now_ms) {
+                    // WHY: the head takes an engine that refuses its health check for a stopped
+                    // one, so a stop sent without the key would be reported done at once.
+                    Ok(Phase::Stopping { .. }) if unreadable.is_some() => {
+                        *refused.lock().unwrap() = unreadable.clone();
+                        None
+                    }
                     Ok(next) => {
                         *refused.lock().unwrap() = None;
                         let command =
@@ -1325,9 +1334,16 @@ fn probe(
     else {
         return false;
     };
+    let api_key = match inference_keys::key(&deployment.id) {
+        Ok(key) => key,
+        Err(why) => {
+            log::debug!("inference: could not probe {}: {why}", deployment.id);
+            return false;
+        }
+    };
     let operation = DeploymentOperation::Probe {
         health_url: deployment.health_url(&head.address),
-        api_key: inference_keys::key(&deployment.id),
+        api_key,
         serves,
     };
     let operation = if heads.has_inference_binding(deployment.head.as_str()) {
@@ -1658,11 +1674,11 @@ pub async fn launch(
         .await?;
         return Ok(());
     }
-    let plan = match inference_keys::ensure(id) {
-        Ok(key) => Plan::of_heads(&inventory, deployment, heads, Some(key)).await,
-        Err(why) => Err(format!("its API key could not be kept: {why}")),
+    let key = match inference_keys::ensure(id) {
+        Ok(key) => key,
+        Err(why) => return note_waiting(db, id, why, now_ms).await,
     };
-    let plan = match plan {
+    let plan = match Plan::of_heads(&inventory, deployment, heads, Some(key)).await {
         Ok(plan) => plan,
         Err(why) => {
             apply(
@@ -2150,6 +2166,7 @@ pub mod testing {
     }
 
     pub async fn sparks_db(name: &str) -> LocalDb {
+        crate::security::secret_store::open_for_test();
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         let mut inventory = Inventory::default();
         inventory.insert_model(cairn_inference::Model::named(DSV4F));

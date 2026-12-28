@@ -83,6 +83,7 @@ async fn inference_embeddings_recover_after_discovery_and_placement() {
     use cairn_core::models::UpdateSettings;
     use cairn_embeddings::space::{recorded_space, Trigger};
 
+    cairn_core::security::secret_store::open_for_test();
     for readiness in [
         Readiness::FullRefresh,
         Readiness::InferenceRefresh,

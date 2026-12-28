@@ -1251,3 +1251,94 @@ async fn a_deployment_cairn_never_touched_is_probed_once_and_adopted_if_it_answe
     );
     assert!(heads.starts().is_empty());
 }
+
+#[tokio::test]
+async fn an_unreadable_key_holds_a_start_and_a_stop_and_silences_probes() {
+    use cairn_core::security::secret_store::break_for_test;
+
+    let db = sparks_db("inference-control-unreadable-key").await;
+    let heads = FakeHeads::default();
+    heads.attach(SP1, 110, 0);
+    heads.attach(SP2, 110, 0);
+    let id = DeploymentId::from(DSV4F);
+    let sent = || heads.sent.lock().unwrap().len();
+    let start = |at| request(&db, &heads, DSV4F, Request::Start, at);
+    let stop = |at| request(&db, &heads, DSV4F, Request::Stop, at);
+
+    start(1_000).await.unwrap();
+    let broken = break_for_test();
+    launch(&db, &heads, &id, 2_000).await.unwrap();
+    let Phase::Reserving {
+        waiting_on: Some(why),
+        ..
+    } = phase(&db, DSV4F).await
+    else {
+        panic!("the start waits for its key");
+    };
+    assert!(why.contains("API key could not be read"), "{why}");
+    assert_eq!(sent(), 0);
+    drop(broken);
+
+    launch(&db, &heads, &id, 3_000).await.unwrap();
+    let (_, start_id, _, operation) = heads.last_sent();
+    let DeploymentOperation::Start {
+        api_key: Some(started_with),
+        ..
+    } = operation
+    else {
+        panic!("a start was sent with a key");
+    };
+    on_report(
+        &db,
+        report(
+            &start_id,
+            DeploymentPhaseReport::Healthy {
+                ran_start: true,
+                timing: None,
+            },
+        ),
+        4_000,
+    )
+    .await
+    .unwrap();
+
+    let before = sent();
+    let mut probes = Probes::default();
+    let broken = break_for_test();
+    tick(&db, &heads, &mut probes, 5_000).await.unwrap();
+    let refused = stop(6_000).await.unwrap_err();
+    assert!(refused.contains("API key could not be read"), "{refused}");
+    assert_eq!(phase(&db, DSV4F).await.label(), "healthy");
+    assert_eq!(sent(), before, "nothing is sent without the key");
+    drop(broken);
+
+    tick(&db, &heads, &mut probes, 5_000 + PROBE_INTERVAL_MS)
+        .await
+        .unwrap();
+    let (_, _, _, operation) = heads.last_sent();
+    assert!(
+        matches!(&operation, DeploymentOperation::Probe { api_key, .. } if api_key.as_ref() == Some(&started_with))
+    );
+    stop(6_000 + PROBE_INTERVAL_MS).await.unwrap();
+    let (_, _, _, operation) = heads.last_sent();
+    assert!(
+        matches!(&operation, DeploymentOperation::Stop { api_key, .. } if api_key.as_ref() == Some(&started_with))
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_was_never_sent_can_be_cancelled_without_its_key() {
+    let db = sparks_db("inference-control-cancel-unreadable").await;
+    let heads = FakeHeads::default();
+    heads.attach(SP1, 110, 0);
+    heads.attach(SP2, 110, 0);
+    request(&db, &heads, DSV4F, Request::Start, 1_000)
+        .await
+        .unwrap();
+    let _broken = cairn_core::security::secret_store::break_for_test();
+    request(&db, &heads, DSV4F, Request::Stop, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(phase(&db, DSV4F).await.label(), "stopped");
+    assert!(heads.sent.lock().unwrap().is_empty());
+}

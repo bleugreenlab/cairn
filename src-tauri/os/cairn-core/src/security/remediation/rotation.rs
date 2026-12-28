@@ -65,6 +65,17 @@ pub fn rotation_hook(secret_id: &SecretId, category: Option<SecretCategory>) -> 
             revocation_suffices: false,
         };
     }
+    if id.starts_with("inference-deployment:") {
+        return RotationHook {
+            provider: "inference-deployment",
+            configured_at: "none \u{2014} minted when the deployment starts",
+            guidance:
+                "Stop the deployment, then start it again once it has stopped. Cairn forgets \
+                 the key when the deployment stops and gives the next start a new one; the \
+                 running engine accepts the disclosed key until then.",
+            revocation_suffices: false,
+        };
+    }
     if id.starts_with("pack-credential:") {
         return RotationHook {
             provider: "pack-credential",
@@ -234,6 +245,9 @@ mod tests {
             CredentialSource::IngressEndpoint {
                 endpoint_id: "src_1".to_string(),
             },
+            CredentialSource::InferenceDeployment {
+                deployment_id: "d-1".to_string(),
+            },
         ];
         for source in &all {
             match source {
@@ -249,7 +263,8 @@ mod tests {
                 | CredentialSource::RunMcpBearer { .. }
                 | CredentialSource::CodexPoolMcpBearer { .. }
                 | CredentialSource::SecretSlot { .. }
-                | CredentialSource::IngressEndpoint { .. } => {}
+                | CredentialSource::IngressEndpoint { .. }
+                | CredentialSource::InferenceDeployment { .. } => {}
             }
         }
         all

@@ -1353,7 +1353,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
         .from_orch(&deployment.head)
         .ok_or_else(|| cairn(format!("the head {}", unknown_address(&deployment.head))))?
         .address;
-    let key = inference_keys::key(&plan.deployment);
+    let key = inference_keys::key(&plan.deployment).map_err(cairn)?;
     let mut measured = Measured {
         context: verify::context_of(&profile),
         ..Measured::default()

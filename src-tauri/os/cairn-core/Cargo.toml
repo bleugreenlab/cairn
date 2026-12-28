@@ -158,9 +158,8 @@ lsp-types = "0.97"
 matfile = "0.5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 
-# OS keychain access for the secret store migration and inference deployment
-# keys. Declared per-target to avoid pulling secret-service/dbus deps into
-# the macOS/Windows builds.
+# OS keychain access for the secret store migration. Declared per-target to
+# avoid pulling secret-service/dbus deps into the macOS/Windows builds.
 # sha2 0.10 gates ARM SHA instructions behind asm; sha2-asm rejects Windows.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
@@ -224,8 +223,7 @@ tempfile = "3"
 # `test-util` gives tests the pausable clock. A schedule whose whole job is to
 # decide WHEN work may run has to be asserted on a clock, not on a sleep.
 # `rt-multi-thread` is what lets a test stand up a runtime shaped like the one
-# the transport serves invokes on, which is where keychain reads actually run
-# (tests/main/keychain_runtime.rs).
+# the transport serves invokes on.
 tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
 cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }
 cairn-object-serve = { path = "../cairn-object-serve" }

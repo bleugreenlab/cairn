@@ -1,16 +1,22 @@
 // WHY: a test build compiles the platform listers but never reaches the real keychain.
+#[cfg_attr(feature = "test-utils", allow(dead_code))]
+mod inference;
 #[cfg_attr(any(test, feature = "test-utils"), allow(dead_code))]
 mod items;
 #[cfg_attr(feature = "test-utils", allow(dead_code))]
 mod keychain;
-#[cfg(any(test, feature = "test-utils"))]
-pub mod mock_keychain;
 #[cfg(test)]
 mod tests;
 
 use cairn_secret_store::{LegacySource, SealedFileStore};
 
+use inference::InferenceKeySource;
 use keychain::KeychainSource;
+
+struct Keychain {
+    credentials: KeychainSource,
+    inference: InferenceKeySource,
+}
 
 #[cfg_attr(feature = "test-utils", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,21 +42,27 @@ fn home_role(home: &std::path::Path, user_home: &std::path::Path, env: &str) -> 
 }
 
 #[cfg(not(any(test, feature = "test-utils")))]
-fn keychain_source() -> &'static Option<KeychainSource> {
-    static SOURCE: std::sync::OnceLock<Option<KeychainSource>> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| {
+fn keychain() -> &'static Option<Keychain> {
+    static KEYCHAIN: std::sync::OnceLock<Option<Keychain>> = std::sync::OnceLock::new();
+    KEYCHAIN.get_or_init(|| {
         let env = cairn_common::paths::env_str();
         let user_home = cairn_common::paths::os_home_dir()?;
         match home_role(&cairn_common::paths::cairn_home(), &user_home, env) {
             HomeRole::Ignores => None,
-            role => Some(KeychainSource::system(env, role == HomeRole::Copies)),
+            role => {
+                let copies = role == HomeRole::Copies;
+                Some(Keychain {
+                    credentials: KeychainSource::system(env, copies),
+                    inference: InferenceKeySource::system(env, copies),
+                })
+            }
         }
     })
 }
 
 // WHY: a test build never reaches the machine's real keychain.
 #[cfg(any(test, feature = "test-utils"))]
-fn keychain_source() -> &'static Option<KeychainSource> {
+fn keychain() -> &'static Option<Keychain> {
     &None
 }
 
@@ -58,16 +70,21 @@ pub(crate) fn sources() -> &'static [&'static dyn LegacySource] {
     static SOURCES: std::sync::OnceLock<Vec<&'static dyn LegacySource>> =
         std::sync::OnceLock::new();
     SOURCES.get_or_init(|| {
-        keychain_source()
+        keychain()
             .iter()
-            .map(|source| source as &'static dyn LegacySource)
+            .flat_map(|keychain| {
+                [
+                    &keychain.credentials as &'static dyn LegacySource,
+                    &keychain.inference,
+                ]
+            })
             .collect()
     })
 }
 
 pub(crate) fn left_behind(store: &SealedFileStore) -> Vec<String> {
-    keychain_source()
+    keychain()
         .iter()
-        .flat_map(|source| source.left_behind(store))
+        .flat_map(|keychain| keychain.credentials.left_behind(store))
         .collect()
 }

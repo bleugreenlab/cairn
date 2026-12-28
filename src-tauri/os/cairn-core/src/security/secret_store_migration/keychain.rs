@@ -9,7 +9,7 @@ use cairn_secret_store::{
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::items::{ItemRead, Items};
+use super::items::{entry_id, item_of, InstallationId, ItemRead, Items};
 use crate::config::secrets::{
     project_part, value_label, Place, OAUTH_GROUPS, STATIC_GROUPS, VALUE_FIELD,
 };
@@ -25,7 +25,6 @@ const CONFIG_PREFIX: &str = "config:";
 const PENDING_SUFFIX: &str = "/pending";
 
 type ProjectsAt = Box<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
-type InstallationId = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
 type EndpointIsLive = Box<dyn Fn(&str) -> Result<bool, String> + Send + Sync>;
 
 pub(super) struct KeychainSource {
@@ -259,19 +258,11 @@ impl KeychainSource {
             }
         };
         Ok(LegacyEntry {
-            id: format!("{}/{}", item.service, item.account),
+            id: entry_id(item),
             label,
             targets,
             unresolved,
         })
-    }
-
-    fn item(entry: &LegacyEntry) -> ItemId {
-        let (service, account) = entry.id.split_once('/').unwrap_or((&entry.id, ""));
-        ItemId {
-            service: service.to_string(),
-            account: account.to_string(),
-        }
     }
 
     fn decode(
@@ -421,7 +412,7 @@ impl LegacySource for KeychainSource {
     }
 
     fn read(&self, entry: &LegacyEntry) -> LegacyRead {
-        let item = Self::item(entry);
+        let item = item_of(entry);
         let Some(kind) = self.kind(&item) else {
             return LegacyRead::Gone;
         };
@@ -474,7 +465,7 @@ impl LegacySource for KeychainSource {
     fn retire(&self, moved: &[Moved]) -> Vec<Result<(), String>> {
         moved
             .iter()
-            .map(|moved| self.items.delete(&Self::item(&moved.entry)))
+            .map(|moved| self.items.delete(&item_of(&moved.entry)))
             .collect()
     }
 }
