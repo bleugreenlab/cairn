@@ -16,6 +16,7 @@ use crate::execution::checks_main::{
 use crate::execution::checks_status::{row_existence, LaneExistence};
 use crate::execution::checks_turn_end::JobCoords;
 use crate::orchestrator::Orchestrator;
+use cairn_common::wire_vocabulary::PlatformSpec;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 
@@ -1044,7 +1045,7 @@ async fn attribute_lane(
         BaseTrust::Unread => Some(vec![platform.clone()]),
     }
     .map(|mut trusted| {
-        trusted.sort_by_key(|trusted| *trusted != platform);
+        trusted.sort_by_key(|trusted| PlatformSpec::of(trusted).os != platform);
         trusted
     });
     let key = (
@@ -1142,6 +1143,7 @@ pub async fn attribute_on_chain(
             ledger.project_id,
             ledger.check,
             &row.platform,
+            trusted.unwrap_or_default(),
             base.chain,
             &attribution.green_at_base,
         )

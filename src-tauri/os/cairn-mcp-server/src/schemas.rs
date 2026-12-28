@@ -305,12 +305,15 @@ pub struct RunBucketProjectionInput {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunExecutorSelectorInput {
-    /// One machine. Never with `os`.
+    /// One machine. Never with `os` or `arch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// `linux`, `macos` or `windows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    /// `x86_64` or `aarch64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_toolchains: Vec<String>,
 }
@@ -575,11 +578,11 @@ mod tests {
 
         let platform = run_input(serde_json::json!({
             "commands": [{"command": "uname -m"}],
-            "executor": {"os": "linux"}
+            "executor": {"os": "linux", "arch": "x86_64"}
         }));
         assert_eq!(
             serde_json::to_value(platform).expect("serialize RunInput")["executor"],
-            serde_json::json!({"os": "linux"})
+            serde_json::json!({"os": "linux", "arch": "x86_64"})
         );
     }
 
@@ -588,7 +591,6 @@ mod tests {
         for retired in [
             serde_json::json!({"executorId": "linux-builder"}),
             serde_json::json!({"deviceId": "linux-device"}),
-            serde_json::json!({"arch": "x86_64"}),
         ] {
             let raw = serde_json::json!({
                 "commands": [{"command": "uname -m"}],

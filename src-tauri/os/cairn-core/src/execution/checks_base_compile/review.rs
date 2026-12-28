@@ -47,13 +47,24 @@ pub fn review_compile_proofs(
             let required = check
                 .executor
                 .as_ref()
-                .and_then(|executor| executor.os.as_deref());
-            let platforms = plan
+                .map(|executor| executor.platforms())
+                .unwrap_or_default();
+            let counted: Vec<String> = plan
                 .verdict_platforms
                 .iter()
-                .filter(|platform| required.is_none_or(|os| os.eq_ignore_ascii_case(platform)))
                 .map(|platform| platform.to_ascii_lowercase())
-                .collect::<BTreeSet<_>>();
+                .collect();
+            let platforms: BTreeSet<String> = if required.is_empty() {
+                counted
+            } else {
+                let required: Vec<String> = required
+                    .iter()
+                    .map(|platform| platform.to_ascii_lowercase())
+                    .collect();
+                cairn_common::wire_vocabulary::intersect_platforms(&counted, &required)
+            }
+            .into_iter()
+            .collect();
             (!platforms.is_empty()).then(|| (plan.name.clone(), LaneProof { platforms, compile }))
         })
         .collect()

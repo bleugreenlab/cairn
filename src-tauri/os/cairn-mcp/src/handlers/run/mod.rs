@@ -2092,9 +2092,12 @@ fn refuse_malformed_items(payload: &RunPayload) -> Result<(), String> {
             "`executor` states `name` or `os`, never both: naming a machine already settles its platform. Usually omit `executor` and let Cairn place the batch".into(),
         ),
         Some(executor) if executor.is_empty() => Err(
-            "`executor` must state at least one of `os`, `requiredToolchains`, or `name`; omit `executor` entirely to let Cairn place the batch".into(),
+            "`executor` must state at least one of `os`, `arch`, `requiredToolchains`, or `name`; omit `executor` entirely to let Cairn place the batch".into(),
         ),
-        _ => Ok(()),
+        Some(executor) => executor
+            .validate_platform()
+            .map_err(|error| format!("`executor`: {error}")),
+        None => Ok(()),
     }
 }
 

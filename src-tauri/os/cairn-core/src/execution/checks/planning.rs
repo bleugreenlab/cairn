@@ -225,10 +225,10 @@ pub(super) fn merge_batch_verdict_platforms(
         }
         merged = Some(match merged {
             None => item.verdict_platforms.clone(),
-            Some(current) => current
-                .into_iter()
-                .filter(|platform| item.verdict_platforms.contains(platform))
-                .collect(),
+            Some(current) => cairn_common::wire_vocabulary::intersect_platforms(
+                &current,
+                &item.verdict_platforms,
+            ),
         });
         if merged.as_ref().is_some_and(|merged| merged.is_empty()) {
             return Err(format!(
@@ -2309,6 +2309,12 @@ where
                             .is_none_or(|live| live == meta.executor_connection_generation)
                     })
                 });
+                let ran_on = provenance.as_ref().and_then(|meta| {
+                    cairn_common::wire_vocabulary::platform_label(
+                        meta.verdict_platform.as_deref(),
+                        meta.verdict_arch.as_deref(),
+                    )
+                });
                 let infra_scope = infra_scopes.scope_for(
                     infra_repair_domain(
                         substrate_failure.as_ref().map(SubstrateFailure::shape),
@@ -2318,9 +2324,7 @@ where
                         .as_ref()
                         .filter(|_| environment_still_current)
                         .map(|meta| meta.executor_id.as_str()),
-                    provenance
-                        .as_ref()
-                        .and_then(|meta| meta.verdict_platform.as_deref()),
+                    ran_on.as_deref(),
                 );
                 let target_results_json =
                     parsed.as_ref().and_then(|p| serde_json::to_string(p).ok());
@@ -2572,9 +2576,7 @@ where
                             reuse,
                             infra_scopes.verdict_scopes(
                                 provenance.as_ref().map(|meta| meta.executor_id.as_str()),
-                                provenance
-                                    .as_ref()
-                                    .and_then(|meta| meta.verdict_platform.as_deref()),
+                                ran_on.as_deref(),
                             ),
                         );
                         observation.publication_id = publication_id;
@@ -3596,7 +3598,7 @@ pub(super) async fn run_prospective_tree_checks(
     retain_gating_platform_plans(
         &mut plans,
         &checks,
-        crate::execution::check_identity::gating_platform(),
+        &crate::execution::check_identity::this_platform(),
     );
     if plans.is_empty() {
         return Ok(Vec::new());

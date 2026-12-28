@@ -916,7 +916,7 @@ async fn validate_filing_placement(
                 &HashMap::from([(suite.to_string(), check)]),
                 suite,
                 pin,
-                |name| orch.fleet.executor_os_named(name),
+                |name| orch.fleet.executor_platform_named(name),
             )?;
         }
         return Ok(());
@@ -979,7 +979,7 @@ async fn validate_filing_placement(
             checks,
             suite,
             pin,
-            |name| orch.fleet.executor_os_named(name),
+            |name| orch.fleet.executor_platform_named(name),
         )
     };
     let Some(owner) = managed_owner(orch, &spec.subject_job_id, revision).await else {

@@ -1,6 +1,7 @@
 use crate::candidate_survey::presence_cause;
 use crate::link_clock;
 use cairn_common::executor_protocol::{ExecutorIdentity, GenerationEndMemory};
+use cairn_common::wire_vocabulary::PlatformSpec;
 use cairn_uri::normalize_executor_name;
 
 use crate::{
@@ -396,13 +397,24 @@ impl<H> FleetRuntime<H> {
             })
     }
 
-    pub fn executor_os_named(&self, name: &str) -> Option<String> {
+    pub fn executor_platform_named(&self, name: &str) -> Option<String> {
+        let label = |os: &str, arch: &str| {
+            PlatformSpec {
+                os,
+                arch: Some(arch).filter(|arch| !arch.is_empty()),
+            }
+            .to_string()
+            .to_ascii_lowercase()
+        };
         let mut platforms: std::collections::BTreeSet<String> = self
             .connections
             .lock()
             .values()
             .filter(|entry| executor_names_match(name, &executor_public_name(entry)))
-            .map(|entry| entry.advertisement.capabilities.os.to_ascii_lowercase())
+            .map(|entry| {
+                let capabilities = &entry.advertisement.capabilities;
+                label(&capabilities.os, &capabilities.arch)
+            })
             .collect();
         platforms.extend(
             self.enrolled_remotes
@@ -410,14 +422,14 @@ impl<H> FleetRuntime<H> {
                 .unwrap()
                 .values()
                 .filter(|record| executor_names_match(name, &record.name))
-                .map(|record| record.os.to_ascii_lowercase()),
+                .map(|record| label(&record.os, &record.arch)),
         );
         if executor_names_match(name, LOCAL_EXECUTOR_NAME) {
-            platforms.insert(std::env::consts::OS.to_string());
+            platforms.insert(label(std::env::consts::OS, std::env::consts::ARCH));
         }
         let mut platforms = platforms.into_iter();
         match (platforms.next(), platforms.next()) {
-            (Some(os), None) => Some(os),
+            (Some(platform), None) => Some(platform),
             _ => None,
         }
     }

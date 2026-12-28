@@ -8,7 +8,7 @@ use crate::{
     unix_time_ms,
 };
 use cairn_common::requests::fenced_command_attempt;
-use cairn_common::wire_vocabulary::CellPriority;
+use cairn_common::wire_vocabulary::{CellPriority, PlatformSpec};
 use std::time::Duration;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -69,7 +69,12 @@ impl PlacementDemand {
     pub fn meets(&self, wanted: &PlacementDemand) -> bool {
         let platforms = wanted.verdict_platforms.is_empty()
             || (!self.verdict_platforms.is_empty()
-                && self.verdict_platforms.is_subset(&wanted.verdict_platforms));
+                && self.verdict_platforms.iter().all(|held| {
+                    wanted
+                        .verdict_platforms
+                        .iter()
+                        .any(|wanted| PlatformSpec::of(wanted).covers(PlatformSpec::of(held)))
+                }));
         let pinned = wanted.pinned_executor_id.is_none()
             || self.pinned_executor_id == wanted.pinned_executor_id;
         let avoided = wanted
@@ -99,6 +104,7 @@ fn selector_meets(held: &ExecutorSelector, wanted: &ExecutorSelector) -> bool {
             .as_deref()
             .is_some_and(|held| held.eq_ignore_ascii_case(wanted))
     });
+    let arch = wanted.arch.is_none() || held.arch == wanted.arch;
     let toolchains = wanted
         .required_toolchains
         .iter()
@@ -106,7 +112,7 @@ fn selector_meets(held: &ExecutorSelector, wanted: &ExecutorSelector) -> bool {
     let sandbox =
         !wanted.requires_macos_nested_sandbox_write || held.requires_macos_nested_sandbox_write;
     let containment = wanted.containment.is_none() || held.containment == wanted.containment;
-    name && os && toolchains && sandbox && containment
+    name && os && arch && toolchains && sandbox && containment
 }
 
 #[cfg(test)]
@@ -140,6 +146,28 @@ mod tests {
         assert!(native.meets(&cross));
         assert!(!cross.meets(&native));
         assert!(cross.meets(&cross));
+    }
+
+    #[test]
+    fn an_architecture_demand_is_met_only_by_a_leader_confined_to_it() {
+        let any = demand(&["linux"], None);
+        let x86 = demand(&["linux/x86_64"], None);
+        let arm = demand(&["linux/aarch64"], None);
+        assert!(x86.meets(&x86) && x86.meets(&any));
+        assert!(!any.meets(&x86) && !arm.meets(&x86));
+        let on = |arch: Option<&str>| {
+            demand(
+                &[],
+                Some(ExecutorSelector {
+                    os: Some("linux".into()),
+                    arch: arch.map(str::to_string),
+                    ..ExecutorSelector::default()
+                }),
+            )
+        };
+        assert!(on(Some("x86_64")).meets(&on(None)));
+        assert!(!on(None).meets(&on(Some("x86_64"))));
+        assert!(!on(Some("aarch64")).meets(&on(Some("x86_64"))));
     }
 
     #[test]

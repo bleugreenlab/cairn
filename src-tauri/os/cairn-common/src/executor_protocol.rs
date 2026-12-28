@@ -12310,6 +12310,12 @@ pub struct LearnedResourceEstimate {
 /// used to wait for the reservation to expire. An executor holding headroom for
 /// it receives the existing release message, only sooner, and every offer keeps
 /// its form, so an older executor gets nothing wrong.
+///
+/// An executor selector can name an architecture, and a verdict platform can be
+/// `linux/x86_64`. The runner alone matches both against what a machine
+/// advertises. `arch` is dropped from the selector when a cell request or
+/// residency acquisition is serialized, so an older executor decodes the selector
+/// it always did, and no executor reads a request's verdict platforms.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
@@ -13234,6 +13240,12 @@ pub struct ExecutorSelector {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_selector_arch"
+    )]
+    pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_toolchains: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -13244,10 +13256,103 @@ pub struct ExecutorSelector {
     pub page_call_programs: Vec<String>,
 }
 
+fn deserialize_selector_arch<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map(|arch| crate::wire_vocabulary::canonical_arch(&arch).map_or(arch, str::to_string)))
+}
+
+// WHY: ExecutorSelector refuses unknown keys, so a selector carrying `arch` would fail to decode on
+// an executor built before the field. The runner has already matched it when a request is sent.
+fn serialize_wire_selector<S>(
+    selector: &Option<ExecutorSelector>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    selector
+        .as_ref()
+        .map(|selector| ExecutorSelector {
+            arch: None,
+            ..selector.clone()
+        })
+        .serialize(serializer)
+}
+
 impl ExecutorSelector {
+    pub fn admits_platform(&self, os: &str, arch: &str) -> bool {
+        self.os
+            .as_deref()
+            .is_none_or(|wanted| wanted.eq_ignore_ascii_case(os))
+            && self
+                .arch
+                .as_deref()
+                .is_none_or(|wanted| wanted.eq_ignore_ascii_case(arch))
+    }
+
+    pub fn platform_label(&self) -> Option<String> {
+        match (&self.os, &self.arch) {
+            (Some(os), Some(arch)) => Some(format!("{os}/{arch}")),
+            (Some(platform), None) | (None, Some(platform)) => Some(platform.clone()),
+            (None, None) => None,
+        }
+    }
+
+    pub fn platforms(&self) -> Vec<String> {
+        match (&self.os, &self.arch) {
+            (None, Some(arch)) => crate::wire_vocabulary::QUALIFIED_PLATFORMS
+                .iter()
+                .filter(|platform| {
+                    crate::wire_vocabulary::PlatformSpec::of(platform).arch == Some(arch.as_str())
+                })
+                .map(|platform| platform.to_string())
+                .collect(),
+            _ => self.platform_label().into_iter().collect(),
+        }
+    }
+
+    pub fn validate_platform(&self) -> Result<(), String> {
+        if let Some(os) = self.os.as_deref().filter(|os| os.contains('/')) {
+            return Err(match crate::wire_vocabulary::parse_platform(os) {
+                Ok(platform) => {
+                    let platform = crate::wire_vocabulary::PlatformSpec::of(&platform);
+                    format!(
+                        "os {os:?} states an architecture too; write {{os:\"{}\", arch:\"{}\"}}",
+                        platform.os,
+                        platform.arch.unwrap_or_default()
+                    )
+                }
+                Err(error) => error,
+            });
+        }
+        let Some(arch) = self.arch.as_deref() else {
+            return Ok(());
+        };
+        if self.name.is_some() {
+            return Err(
+                "an executor selector states name or arch, never both: naming a machine already settles its platform"
+                    .into(),
+            );
+        }
+        if !crate::wire_vocabulary::EXECUTOR_ARCHES.contains(&arch) {
+            return Err(format!(
+                "arch {arch:?} is not an architecture Cairn places work on; use one of {}",
+                crate::wire_vocabulary::EXECUTOR_ARCHES.join(", ")
+            ));
+        }
+        match self.os.as_deref() {
+            Some(os) => crate::wire_vocabulary::parse_platform(&format!("{os}/{arch}")).map(drop),
+            None => Ok(()),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.name.is_none()
             && self.os.is_none()
+            && self.arch.is_none()
             && self.required_toolchains.is_empty()
             && !self.requires_macos_nested_sandbox_write
             && self.containment.is_none()
@@ -13263,10 +13368,11 @@ impl ExecutorSelector {
         }
         if self.is_empty() {
             return Err(
-                "an executor selector must state at least one of name, os, requiredToolchains, requiresMacosNestedSandboxWrite, or containment"
+                "an executor selector must state at least one of name, os, arch, requiredToolchains, requiresMacosNestedSandboxWrite, or containment"
                     .into(),
             );
         }
+        self.validate_platform()?;
         if let Some(containment) = &self.containment {
             containment.validate()?;
         }
@@ -13285,8 +13391,9 @@ impl ExecutorSelector {
         if let Some(name) = &self.name {
             parts.push(format!("executor {name}"));
         }
-        if let Some(os) = &self.os {
-            parts.push(format!("os {os}"));
+        if let Some(platform) = self.platform_label() {
+            let key = if self.os.is_some() { "os" } else { "arch" };
+            parts.push(format!("{key} {platform}"));
         }
         if !self.required_toolchains.is_empty() {
             parts.push(format!(
@@ -13319,9 +13426,10 @@ impl ExecutorSelector {
     }
 
     pub fn placement_pin(&self) -> Option<ExecutorSelector> {
-        (self.name.is_some() || self.os.is_some()).then(|| ExecutorSelector {
+        (self.name.is_some() || self.platform_label().is_some()).then(|| ExecutorSelector {
             name: self.name.clone(),
             os: self.os.clone(),
+            arch: self.arch.clone(),
             ..ExecutorSelector::default()
         })
     }
@@ -13334,12 +13442,14 @@ impl ExecutorSelector {
             || !self.page_call_programs.is_empty()
         {
             return Err(
-                "a check placement selector states only name or os: what a check needs from a machine is its configuration's to declare"
+                "a check placement selector states only name, or os and arch: what a check needs from a machine is its configuration's to declare"
                     .into(),
             );
         }
         match (&self.name, &self.os) {
-            (None, None) => Err("a check placement selector must state name or os".into()),
+            (None, None) if self.arch.is_none() => {
+                Err("a check placement selector must state name, os or arch".into())
+            }
             (_, Some(os)) if !EXECUTOR_PLATFORMS.contains(&os.as_str()) => Err(format!(
                 "os {os:?} is not a platform Cairn places work on; use one of {}",
                 EXECUTOR_PLATFORMS.join(", ")
@@ -14910,7 +15020,11 @@ pub struct CellRequest {
     pub requesting_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_wire_selector"
+    )]
     pub executor: Option<ExecutorSelector>,
     #[serde(default)]
     pub placement_mobility: PlacementMobility,
@@ -26030,6 +26144,8 @@ pub enum PlacementRejectionReason {
     },
     UntrustedVerdictPlatform {
         os: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        arch: String,
         trusted: Vec<String>,
     },
     Drained,
@@ -26322,10 +26438,17 @@ impl PlacementRejectionReason {
                 "its check lanes cannot apply a nested Seatbelt profile under the operator credential floor, and {} can take the work, so the requirement is not waived here",
                 capable.join(", ")
             ),
-            Self::UntrustedVerdictPlatform { os, trusted } => format!(
-                "runs {os}, and this verdict counts only from {}",
-                trusted.join(", ")
-            ),
+            Self::UntrustedVerdictPlatform { os, arch, trusted } => {
+                let qualified = trusted.iter().any(|platform| platform.contains('/'));
+                let runs = crate::wire_vocabulary::PlatformSpec {
+                    os,
+                    arch: Some(arch.as_str()).filter(|arch| qualified && !arch.is_empty()),
+                };
+                format!(
+                    "runs {runs}, and this verdict counts only from {}",
+                    trusted.join(", ")
+                )
+            }
             Self::Drained => "drained, refusing new work".into(),
             Self::Leased {
                 holder_node_uri,
@@ -26686,7 +26809,11 @@ pub struct ResidencyAcquireRequest {
     pub explicit_executor_name: Option<String>,
     pub holder: ResidencyHolder,
     pub repository: RepositoryLocator,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_wire_selector"
+    )]
     pub executor: Option<ExecutorSelector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_ref: Option<CellOwnerRef>,
@@ -32385,6 +32512,93 @@ mod tests {
                 "requiredToolchains": ["rust"],
                 "requiresMacosNestedSandboxWrite": true
             })
+        );
+    }
+
+    #[test]
+    fn qualified_platforms_are_exactly_the_published_ones() {
+        use crate::wire_vocabulary::{EXECUTOR_ARCHES, QUALIFIED_PLATFORMS};
+        for os in EXECUTOR_PLATFORMS {
+            for arch in EXECUTOR_ARCHES {
+                assert_eq!(
+                    QUALIFIED_PLATFORMS.contains(&format!("{os}/{arch}").as_str()),
+                    RemotePlatform::from_os_arch(os, arch).is_some(),
+                    "{os}/{arch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_selector_architecture_is_validated_and_canonical() {
+        let read = |value: serde_json::Value| {
+            let selector: ExecutorSelector = serde_json::from_value(value).unwrap();
+            selector.validate().map(|()| selector)
+        };
+        let both = read(serde_json::json!({"os": "linux", "arch": "amd64"})).unwrap();
+        assert_eq!(both.arch.as_deref(), Some("x86_64"));
+        assert_eq!(both.describe(), "os linux/x86_64");
+        assert!(both.admits_platform("linux", "x86_64"));
+        assert!(!both.admits_platform("linux", "aarch64"));
+        assert_eq!(both.placement_pin().as_ref(), Some(&both));
+        both.validate_placement_pin().unwrap();
+        let alone = read(serde_json::json!({"arch": "arm64"})).unwrap();
+        assert!(!alone.is_empty());
+        assert_eq!(alone.describe(), "arch aarch64");
+        assert!(alone.admits_platform("macos", "aarch64"));
+        assert!(!alone.admits_platform("linux", "x86_64"));
+        for (refused, said) in [
+            (
+                serde_json::json!({"name": "fedora", "arch": "x86_64"}),
+                "name or arch",
+            ),
+            (serde_json::json!({"arch": ""}), "x86_64, aarch64"),
+            (serde_json::json!({"arch": "riscv64"}), "x86_64, aarch64"),
+            (
+                serde_json::json!({"os": "macos", "arch": "x86_64"}),
+                "macos/aarch64",
+            ),
+            (serde_json::json!({"os": "linux/x86_64"}), "arch:\"x86_64\""),
+        ] {
+            let error = read(refused.clone()).unwrap_err();
+            assert!(error.contains(said), "{refused}: {error}");
+        }
+    }
+
+    #[test]
+    fn no_request_carries_a_selector_architecture_to_an_executor() {
+        let bare = ExecutorSelector {
+            os: Some("linux".into()),
+            required_toolchains: vec!["rust".into()],
+            ..ExecutorSelector::default()
+        };
+        let qualified = ExecutorSelector {
+            arch: Some("x86_64".into()),
+            ..bare.clone()
+        };
+        let cell = |selector: &ExecutorSelector| {
+            serde_json::to_string(&CellRequest {
+                executor: Some(selector.clone()),
+                ..sample_request()
+            })
+            .unwrap()
+        };
+        let acquisition = |selector: &ExecutorSelector| {
+            serde_json::to_string(&ResidencyOperation::Acquire {
+                request: Box::new(ResidencyAcquireRequest {
+                    executor: Some(selector.clone()),
+                    ..sample_acquire_request()
+                }),
+            })
+            .unwrap()
+        };
+        assert!(cell(&bare).contains(r#""executor":{"os":"linux","requiredToolchains":["rust"]}"#));
+        assert_eq!(cell(&qualified), cell(&bare));
+        assert_eq!(acquisition(&qualified), acquisition(&bare));
+        assert_eq!(
+            serde_json::to_value(&qualified).unwrap()["arch"],
+            "x86_64",
+            "the runner's own record keeps it"
         );
     }
 

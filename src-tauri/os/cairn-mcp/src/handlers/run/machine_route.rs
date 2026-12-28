@@ -1,5 +1,6 @@
 use super::types::{McpRoute, RunSpec};
 use cairn_common::executor_protocol::{executor_names_match, ExecutorSelector};
+use cairn_common::wire_vocabulary::canonical_arch;
 use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineCandidate;
 use cairn_fleet::project_services::machine::{InstanceState, MachineServiceInstance};
@@ -58,6 +59,22 @@ pub(crate) fn machine_os(machine: &str, machines: &[MachineCandidate]) -> Option
         .and_then(os_of_target)
 }
 
+fn machine_admits(
+    machine: &str,
+    machines: &[MachineCandidate],
+    selector: &ExecutorSelector,
+) -> bool {
+    let target = machines
+        .iter()
+        .find(|candidate| executor_names_match(&candidate.name, machine))
+        .and_then(|candidate| candidate.target.as_deref());
+    target.is_some_and(|target| {
+        let arch = target.split('-').next().and_then(canonical_arch);
+        os_of_target(target)
+            .is_some_and(|os| selector.admits_platform(os, arch.unwrap_or_default()))
+    })
+}
+
 fn describe(instance: &MachineServiceInstance, machines: &[MachineCandidate]) -> String {
     match machine_os(&instance.machine, machines) {
         Some(os) => format!("{} ({os}, {})", instance.machine, instance.state.sentence()),
@@ -110,7 +127,7 @@ pub(crate) fn route<'a>(
             return Err(format!(
                 "`executor.{key_name}` places tree-bound work and does not choose which machine \
                  serves `{server}`; a machine-service call takes `executor:{{name}}` or \
-                 `executor:{{os}}`."
+                 `executor:{{os}}`, optionally with `arch`."
             ));
         }
         if selector.name.is_some() && selector.os.is_some() {
@@ -120,6 +137,7 @@ pub(crate) fn route<'a>(
                     .to_string(),
             );
         }
+        selector.validate_platform()?;
     }
     if instances.is_empty() {
         return Err(format!(
@@ -131,7 +149,7 @@ pub(crate) fn route<'a>(
 
     let chosen = match (
         selector.and_then(|selector| selector.name.as_deref()),
-        selector.and_then(|selector| selector.os.as_deref()),
+        selector.and_then(|selector| Some((selector, selector.platform_label()?))),
     ) {
         (Some(name), _) => {
             let Some(named) = instances
@@ -162,23 +180,21 @@ pub(crate) fn route<'a>(
             }
             named
         }
-        (None, os) => {
-            let candidates: Vec<&MachineServiceInstance> = match os {
-                Some(os) => instances
+        (None, platform) => {
+            let candidates: Vec<&MachineServiceInstance> = match &platform {
+                Some((selector, _)) => instances
                     .iter()
-                    .filter(|instance| {
-                        machine_os(&instance.machine, machines)
-                            .is_some_and(|machine_os| machine_os.eq_ignore_ascii_case(os))
-                    })
+                    .filter(|instance| machine_admits(&instance.machine, machines, selector))
                     .collect(),
                 None => instances.iter().collect(),
             };
+            let os = platform.map(|(_, label)| label);
             let serving: Vec<&MachineServiceInstance> = candidates
                 .iter()
                 .copied()
                 .filter(|instance| serves(instance))
                 .collect();
-            match (serving.as_slice(), os) {
+            match (serving.as_slice(), &os) {
                 ([only], _) => *only,
                 ([], Some(os)) if candidates.is_empty() => {
                     return Err(format!(
@@ -201,7 +217,7 @@ pub(crate) fn route<'a>(
                     ))
                 }
                 ([first, ..], _) => {
-                    let narrowed = os.map(|os| format!(" {os}")).unwrap_or_default();
+                    let narrowed = os.as_ref().map(|os| format!(" {os}")).unwrap_or_default();
                     let mut refusal = format!(
                         "`{server}` is served by several{narrowed} machines, and a call drives \
                          exactly one: {}. Name one with the batch's `executor`, for example \
@@ -368,6 +384,36 @@ mod tests {
             os: Some(os.into()),
             ..ExecutorSelector::default()
         }
+    }
+
+    #[test]
+    fn an_architecture_chooses_the_machine_whose_target_has_it() {
+        let instances = [
+            instance("bgsrv-mac", InstanceState::Ready, &["look"]),
+            instance("bglab-ub", InstanceState::Ready, &["look"]),
+        ];
+        let on = |os: Option<&str>, arch: &str| ExecutorSelector {
+            os: os.map(str::to_string),
+            arch: Some(arch.into()),
+            ..ExecutorSelector::default()
+        };
+        assert_eq!(
+            routed(&instances, Some(&on(None, "x86_64"))),
+            Ok("bglab-ub")
+        );
+        assert_eq!(
+            routed(&instances, Some(&on(None, "aarch64"))),
+            Ok("bgsrv-mac")
+        );
+        let refusal = routed(&instances, Some(&on(Some("linux"), "aarch64"))).unwrap_err();
+        assert!(refusal.contains("no linux/aarch64 machine"), "{refusal}");
+        let both = ExecutorSelector {
+            arch: Some("x86_64".into()),
+            ..named("bglab-ub")
+        };
+        assert!(routed(&instances, Some(&both))
+            .unwrap_err()
+            .contains("name or arch"));
     }
 
     fn routed<'a>(

@@ -514,6 +514,7 @@ pub async fn record(
                 key,
                 report.check,
                 report.platform,
+                report.counts,
                 row,
                 &tests,
                 names,

@@ -42,6 +42,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
+use cairn_common::wire_vocabulary::PlatformSpec;
 use cairn_config::project_source::ConfigRevision;
 use regex::Regex;
 
@@ -1745,6 +1746,10 @@ pub struct CadenceLane {
     pub compile_evidence: bool,
     #[doc(hidden)]
     pub platform: String,
+    // WHY: a lane is keyed by its OS because incidents and streaks are, so the architectures its
+    // verdict counts from travel beside the key and restrict every row the lane reads.
+    #[doc(hidden)]
+    pub counts: Vec<String>,
     #[doc(hidden)]
     pub notify: String,
     #[doc(hidden)]
@@ -1758,6 +1763,16 @@ impl CadenceLane {
     }
 }
 
+fn lane_counts(check: &CheckCommand, os: &str) -> Vec<String> {
+    crate::execution::check_identity::verdict_platforms(check)
+        .into_iter()
+        .filter(|counted| {
+            let counted = PlatformSpec::of(counted);
+            counted.os == os && counted.arch.is_some()
+        })
+        .collect()
+}
+
 #[doc(hidden)]
 pub fn cadence_lanes(checks: &HashMap<String, CheckCommand>) -> Vec<CadenceLane> {
     let mut lanes: Vec<CadenceLane> = checks
@@ -1769,16 +1784,21 @@ pub fn cadence_lanes(checks: &HashMap<String, CheckCommand>) -> Vec<CadenceLane>
                     LaneVerdict::of(check),
                     check.compile_evidence_enabled(),
                     cadence,
+                    check,
                 )
             })
         })
-        .flat_map(|(name, verdict, compile_evidence, cadence)| {
-            cadence.platforms.iter().map(move |platform| CadenceLane {
-                check: name.clone(),
-                compile_evidence,
-                platform: platform.trim().to_ascii_lowercase(),
-                notify: cadence.notify.clone(),
-                verdict,
+        .flat_map(|(name, verdict, compile_evidence, cadence, check)| {
+            cadence.platforms.iter().map(move |platform| {
+                let platform = platform.trim().to_ascii_lowercase();
+                CadenceLane {
+                    counts: lane_counts(check, &platform),
+                    check: name.clone(),
+                    compile_evidence,
+                    platform,
+                    notify: cadence.notify.clone(),
+                    verdict,
+                }
             })
         })
         .collect();
@@ -2794,6 +2814,7 @@ pub async fn lane_cooling_down(
         LaneVerdict::Exit => (EXIT_WHOLE_SUITE, 1),
     };
     let open = crate::execution::main_incidents_store::OPEN_INCIDENT_ISSUE_SQL;
+    let arch = cairn_db::sql::verdict_arch_clause("", &lane.platform, &lane.counts);
     let pass = db
         .query_opt_text(
             format!(
@@ -2802,7 +2823,7 @@ pub async fn lane_cooling_down(
                      FROM check_result_observations INDEXED BY idx_check_observations_main_candidates
                      WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
                        AND cadence = 'main' AND complete = 1 AND failure_kind IS NULL
-                       AND ran_at > ?4 AND ran_at <= ?5
+                       AND ran_at > ?4 AND ran_at <= ?5{arch}
                      ORDER BY ran_at DESC, (verdict = 'passed') ASC, id DESC LIMIT 1
                  )
                  SELECT commit_sha FROM latest WHERE verdict = 'passed' AND whole_suite
@@ -2832,7 +2853,7 @@ pub async fn lane_cooling_down(
                                         AND COALESCE(({whole_suite}), 0)) AS healthy
                          FROM check_result_observations INDEXED BY idx_check_observations_main_recovery
                          WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
-                           AND cadence = 'main' AND ran_at <= ?5
+                           AND cadence = 'main' AND ran_at <= ?5{arch}
                          ORDER BY ran_at DESC, (verdict = 'passed') ASC, id DESC LIMIT ?6
                      ) recent
                      WHERE healthy AND ran_at / 1000 > COALESCE((
@@ -3343,6 +3364,7 @@ pub async fn try_report_lane(
     let report = CadenceReport {
         check: &lane.check,
         platform: &lane.platform,
+        counts: &lane.counts,
         kind: lane.verdict,
         commit,
         verdict: &verdict,
@@ -3718,6 +3740,7 @@ async fn replay_covered_incidents(
     let report = CadenceReport {
         check: &lane.check,
         platform: &lane.platform,
+        counts: &lane.counts,
         kind: lane.verdict,
         commit: Some(&row.commit),
         verdict: &verdict,
@@ -3832,8 +3855,11 @@ async fn tell_quiet_lane(
 ) {
     let latest = db
         .query_opt(
-            "SELECT MAX(ran_at) FROM check_result_observations
-              WHERE project_id = ?1 AND check_name = ?2 AND cadence = 'main' AND verdict_platform = ?3",
+            format!(
+                "SELECT MAX(ran_at) FROM check_result_observations
+                  WHERE project_id = ?1 AND check_name = ?2 AND cadence = 'main' AND verdict_platform = ?3{}",
+                cairn_db::sql::verdict_arch_clause("", &lane.platform, &lane.counts)
+            ),
             (
                 context.project_id.to_string(),
                 lane.check.clone(),
@@ -4837,7 +4863,8 @@ impl CandidateRead {
         // partial predicate; Turso uses them only when it is spelled identically.
         let mut narrowing = format!(
             "project_id = ? AND check_name = ? AND verdict_platform = ?
-           AND complete = 1 AND failure_kind IS NULL AND {whole_suite}"
+           AND complete = 1 AND failure_kind IS NULL AND {whole_suite}{}",
+            cairn_db::sql::verdict_arch_clause("", &lane.platform, &lane.counts)
         );
         let mut params = vec![
             SqlValue::Text(project_id.to_string()),
@@ -4986,9 +5013,10 @@ pub(crate) async fn row_at_base(
     names: ExecutorNames<'_>,
 ) -> Result<BaseRowRead, String> {
     let lane = |platform: &str| CadenceLane {
+        counts: vec![platform.to_string()],
         compile_evidence: false,
         check: check.to_string(),
-        platform: platform.to_string(),
+        platform: PlatformSpec::of(platform).os.to_string(),
         notify: String::new(),
         verdict: LaneVerdict::PerTest,
     };
@@ -5027,13 +5055,18 @@ pub(crate) async fn row_at_base(
                       WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
                         AND tree_hash = ?4 AND complete = 1 AND failure_kind IS NULL
                         AND {PER_TEST_WHOLE_SUITE} AND COALESCE(job_id, '') != ?5
-                        AND cadence != '{RETIRED_CANDIDATE_CADENCE}'
-                      ORDER BY ran_at DESC LIMIT {TREE_CANDIDATE_SCAN}"
+                        AND cadence != '{RETIRED_CANDIDATE_CADENCE}'{}
+                      ORDER BY ran_at DESC LIMIT {TREE_CANDIDATE_SCAN}",
+                    cairn_db::sql::verdict_arch_clause(
+                        "",
+                        PlatformSpec::of(platform).os,
+                        std::slice::from_ref(platform),
+                    )
                 ),
                 (
                     project_id.to_string(),
                     check.to_string(),
-                    platform.clone(),
+                    PlatformSpec::of(platform).os.to_string(),
                     tree.to_string(),
                     own_job.to_string(),
                 ),
@@ -5079,6 +5112,7 @@ pub async fn rates_on_chain(
     project_id: &str,
     check: &str,
     platform: &str,
+    counted: &[String],
     chain: &MainChain,
     tests: &[String],
 ) -> Result<HashMap<String, TestRate>, String> {
@@ -5103,8 +5137,9 @@ pub async fn rates_on_chain(
                                                THEN 'passed' ELSE 'failed' END)
                       OR (o.verdict = 'passed' AND EXISTS (
                         SELECT 1 FROM check_observation_passes p
-                         WHERE p.observation_id = o.id AND p.passed > 0)))
-                  ORDER BY o.ran_at DESC LIMIT ?4"
+                         WHERE p.observation_id = o.id AND p.passed > 0))){}
+                  ORDER BY o.ran_at DESC LIMIT ?4",
+                cairn_db::sql::verdict_arch_clause("o.", platform, counted)
             ),
             (
                 project_id.to_string(),
@@ -5653,6 +5688,7 @@ pub fn tip(project_id: &str, commit: &str) -> Tip {
 #[doc(hidden)]
 pub fn linux_lane() -> CadenceLane {
     CadenceLane {
+        counts: Vec::new(),
         compile_evidence: false,
         check: "rust-tests".into(),
         platform: "linux".into(),

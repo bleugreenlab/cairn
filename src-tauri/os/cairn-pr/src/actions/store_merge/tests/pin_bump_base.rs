@@ -46,6 +46,7 @@ fn set_local_main(fx: &MergeFixture, commit: &str) {
 
 fn green_at(head: &str) -> Vec<CollectedVerdict> {
     vec![CollectedVerdict {
+        arch: Some("x86_64".into()),
         check: "claude-pin".to_string(),
         platform: "linux".to_string(),
         commit_sha: head.to_string(),

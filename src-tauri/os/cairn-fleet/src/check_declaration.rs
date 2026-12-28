@@ -110,6 +110,11 @@ pub fn configured_check_resource_key(name: &str, check: &CheckCommand) -> String
         option(&mut hasher, selector.name.as_deref());
         option(&mut hasher, selector.os.as_deref());
         strings(&mut hasher, Some(&selector.required_toolchains));
+        // WHY: appended only when present, so every identity stored before the field existed holds.
+        if let Some(arch) = selector.arch.as_deref() {
+            field(&mut hasher, "arch");
+            field(&mut hasher, arch);
+        }
     } else {
         field(&mut hasher, "no-executor");
     }

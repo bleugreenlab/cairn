@@ -3369,9 +3369,11 @@ async fn file_pin_bump_lanes(
 ) {
     use crate::execution::checks::requests::{self, CheckRequestSpec, PIN_BUMP_CADENCE};
     for lane in lanes {
+        let platform = cairn_common::wire_vocabulary::PlatformSpec::of(&lane.platform);
         let placement = match crate::execution::check_placement::CheckPlacementOverride::new(
             cairn_common::executor_protocol::ExecutorSelector {
-                os: Some(lane.platform.clone()),
+                os: Some(platform.os.to_string()),
+                arch: platform.arch.map(str::to_string),
                 ..Default::default()
             },
             cairn_common::executor_protocol::CheckSelectorSource::Explicit,

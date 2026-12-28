@@ -109,12 +109,12 @@ pub(crate) const REPL_DEPS: KeySpec = KeySpec::new(
 pub(crate) const RESIDENT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
-    "{name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes); a string naming exactly one platform or machine (\"linux\") means that object. Started there or refused naming what prevents it, such as a live terminal or REPL holding this job's environment on another machine; an idle environment on another machine moves, losing its uncommitted files. Omit to join the job's environment wherever it is. The reply and the page name the machine",
+    "{name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with arch (x86_64 or aarch64) and requiredToolchains (the selector run takes); a string naming exactly one platform or machine (\"linux\") means that object. Started there or refused naming what prevents it, such as a live terminal or REPL holding this job's environment on another machine; an idle environment on another machine moves, losing its uncommitted files. Omit to join the job's environment wherever it is. The reply and the page name the machine",
 );
 pub(crate) const PLACEMENT_DEFAULT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
-    "this home's placement default: {os} for any machine on that platform, optionally with requiredToolchains, or a string naming one platform (\"linux\"); never a machine name, which is refused (name a machine on one run call for host-specific work, and keep single-host state in a terminal or REPL); null clears it. Its own run batches, terminals and REPLs created without an `executor` go to a matching machine, the result says `node default`, and work no matching machine can serve is refused. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
+    "this home's placement default: {os} for any machine on that platform, optionally with arch (x86_64 or aarch64) and requiredToolchains, or a string naming one platform (\"linux\"); never a machine name, which is refused (name a machine on one run call for host-specific work, and keep single-host state in a terminal or REPL); null clears it. Its own run batches, terminals and REPLs created without an `executor` go to a matching machine, the result says `node default`, and work no matching machine can serve is refused. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
 );
 pub(crate) const TERMINAL_RESTART: KeySpec = KeySpec::new(
     "restart",

@@ -67,14 +67,29 @@ async fn observe(
     job: &str,
     ran_at: i64,
 ) -> String {
+    observe_on(orch, number, suite, tree, input, job, ran_at, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn observe_on(
+    orch: &Orchestrator,
+    number: u64,
+    suite: &str,
+    tree: &str,
+    input: &str,
+    job: &str,
+    ran_at: i64,
+    arch: Option<&str>,
+) -> String {
     let id = format!("observation-{number}");
     orch.db
         .local
         .execute(
             "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
                 environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
-                ran_at,duration_ms,cadence,output_tail,public_handle,verdict_platform,job_id,number)
-             VALUES(?1,'p',?2,?3,?4,?5,'env',0,'passed',1,1,1,1,?6,1,'review','ok',?1,'linux',?7,?8)",
+                ran_at,duration_ms,cadence,output_tail,public_handle,verdict_platform,job_id,number,
+                verdict_arch)
+             VALUES(?1,'p',?2,?3,?4,?5,'env',0,'passed',1,1,1,1,?6,1,'review','ok',?1,'linux',?7,?8,?9)",
             cairn_db::turso::params![
                 id.as_str(),
                 format!("{tree}-commit"),
@@ -83,7 +98,8 @@ async fn observe(
                 input,
                 ran_at,
                 job,
-                number as i64
+                number as i64,
+                arch.map(str::to_string)
             ],
         )
         .await
@@ -134,6 +150,44 @@ async fn park(orch: &Orchestrator, id: &str, uri: &str) {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_qualified_request_is_told_only_of_its_own_architecture() {
+    for (arch, told) in [("x86_64", true), ("aarch64", false)] {
+        let (_root, orch) = row_fixture().await;
+        observe_on(
+            &orch,
+            501,
+            "uri-wasm",
+            "T",
+            "other-key",
+            "x",
+            10,
+            Some(arch),
+        )
+        .await;
+        let id = insert_request(
+            &orch,
+            "queued",
+            "suite='uri-wasm', cadence='requested', tree_hash='T', input_hash='request-key',
+             commit_sha='T-commit'",
+        )
+        .await;
+        put_payload(
+            &orch.db.local,
+            &id,
+            "context",
+            &context("T-commit").replace("[\"linux\"]", "[\"linux/x86_64\"]"),
+        )
+        .await;
+        note_at_resolution(&orch, &orch.db.local, &id).await;
+        assert_eq!(
+            reuse_note(&orch.db.local, "p", &id).await.is_some(),
+            told,
+            "{arch}"
+        );
+    }
 }
 
 #[tokio::test]

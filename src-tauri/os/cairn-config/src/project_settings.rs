@@ -1,3 +1,4 @@
+use cairn_common::wire_vocabulary::{intersect_platforms, platforms_admit, PlatformSpec};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::Write;
@@ -1120,12 +1121,10 @@ impl LandingRegenerateRule {
         &self,
         checks: Option<&HashMap<String, CheckCommand>>,
     ) -> Result<(), String> {
-        let (Some(lane), Some(os)) = (
-            self.lane.as_deref(),
-            self.executor
-                .as_ref()
-                .and_then(|selector| selector.os.as_deref()),
-        ) else {
+        let (Some(lane), Some(selector)) = (self.lane.as_deref(), self.executor.as_ref()) else {
+            return Ok(());
+        };
+        let Some(platform) = selector.platform_label() else {
             return Ok(());
         };
         let Some(platforms) = checks
@@ -1134,14 +1133,17 @@ impl LandingRegenerateRule {
         else {
             return Ok(());
         };
-        if platforms
+        let wanted: Vec<String> = selector
+            .platforms()
             .iter()
-            .any(|platform| platform.eq_ignore_ascii_case(os))
-        {
+            .map(|platform| platform.to_ascii_lowercase())
+            .collect();
+        if platforms.is_empty() || !intersect_platforms(platforms, &wanted).is_empty() {
             return Ok(());
         }
+        let key = if selector.os.is_some() { "os" } else { "arch" };
         Err(format!(
-            "`executor.os: {os}` is outside `verdictPlatforms` [{}] of its proving lane `{lane}`; \
+            "`executor.{key}: {platform}` is outside `verdictPlatforms` [{}] of its proving lane `{lane}`; \
              a regeneration is placed only where that lane's verdict counts",
             platforms.join(", ")
         ))
@@ -1765,6 +1767,18 @@ fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
             validate_repo_glob(glob).map_err(|error| format!("mainImpact: {error}"))?;
         }
     }
+    if let Some(platform) = check.main_cadence.as_ref().and_then(|cadence| {
+        cadence
+            .platforms
+            .iter()
+            .find(|platform| platform.contains('/'))
+    }) {
+        return Err(format!(
+            "`mainCadence.platforms` names operating systems: write `{}` instead of `{platform}`. \
+             The lane already runs only on an architecture the check's `verdictPlatforms` counts",
+            PlatformSpec::of(platform.trim()).os
+        ));
+    }
     if check.when != CheckWhen::Main {
         return Ok(());
     }
@@ -1784,7 +1798,10 @@ fn validate_check_cross_targets(check: &CheckCommand) -> Result<(), String> {
     let Some(platforms) = check.verdict_platforms.as_ref() else {
         return Err("crossTargets needs verdictPlatforms: a cross-target verdict counts only as one of its platforms".into());
     };
-    if !platforms.iter().any(|platform| platform == "linux") {
+    if !platforms
+        .iter()
+        .any(|platform| PlatformSpec::of(platform).os == "linux")
+    {
         return Err(format!(
             "crossTargets needs linux in verdictPlatforms [{}]: every cross target is a Linux triple",
             platforms.join(", ")
@@ -1799,6 +1816,13 @@ fn validate_check_cross_targets(check: &CheckCommand) -> Result<(), String> {
             return Err(format!(
                 "crossTargets triple `{}` is not a supported Linux triple: only x86_64 and aarch64 have sysroot locks",
                 target.triple
+            ));
+        }
+        if !platforms_admit(platforms, "linux", target.triple.split('-').next()) {
+            return Err(format!(
+                "crossTargets triple `{}` builds an architecture verdictPlatforms [{}] does not count",
+                target.triple,
+                platforms.join(", ")
             ));
         }
         if !cairn_domain::VERDICT_PLATFORMS.contains(&target.host_os.as_str()) {
@@ -4106,6 +4130,28 @@ landing:
             "{refused}"
         );
         parse_project_settings(&config("Linux")).expect("a platform the lane counts is accepted");
+
+        let qualified =
+            |selector: &str| config(selector).replace("[linux, macos]", "[linux/x86_64, macos]");
+        let refused = parse_project_settings(&qualified("linux\n      arch: aarch64")).unwrap_err();
+        assert!(
+            refused.contains("`executor.os: linux/aarch64`") && refused.contains("linux/x86_64"),
+            "{refused}"
+        );
+        parse_project_settings(&qualified("linux\n      arch: x86_64")).unwrap();
+        parse_project_settings(&qualified("linux")).unwrap();
+    }
+
+    #[test]
+    fn a_main_cadence_platform_names_only_an_os() {
+        let config = |platform: &str| {
+            format!(
+                "checks:\n  uri-wasm:\n    command: bun test\n    verdictPlatforms: [linux/x86_64]\n    mainCadence:\n      platforms: [{platform}]\n      notify: testing\n"
+            )
+        };
+        parse_project_settings(&config("linux")).unwrap();
+        let refused = parse_project_settings(&config("linux/x86_64")).unwrap_err();
+        assert!(refused.contains("write `linux` instead"), "{refused}");
     }
 
     const CONFIG_WITH_LANDING_COMPILE: &str = r#"

@@ -226,6 +226,7 @@ async fn settle_target(
             return Ok(false);
         };
         let lane = super::CadenceLane {
+            counts: Vec::new(),
             compile_evidence: entry.compile_evidence_enabled(),
             check,
             platform,
@@ -369,6 +370,7 @@ mod tests {
             independent: false,
         };
         let lane = super::super::CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: check.into(),
             platform: platform.into(),
@@ -469,6 +471,7 @@ mod tests {
         .await
         .unwrap();
         let lane = CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: "unit".into(),
             platform: platform.into(),
@@ -699,6 +702,7 @@ mod tests {
         .await
         .unwrap();
         let lane = CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: "unit".into(),
             platform: platform.into(),
@@ -1170,6 +1174,7 @@ mod tests {
         let names = |executor: &str| executor.to_string();
         for check in ["direct-main", "write-only", "review-only"] {
             let lane = super::super::CadenceLane {
+                counts: Vec::new(),
                 compile_evidence: false,
                 check: check.into(),
                 platform: "linux".into(),
@@ -1357,6 +1362,7 @@ mod tests {
                     independent: false,
                 };
                 let lane = super::super::CadenceLane {
+                    counts: Vec::new(),
                     compile_evidence: false,
                     check: "unit".into(),
                     platform: "linux".into(),
@@ -1446,6 +1452,7 @@ mod tests {
             independent: false,
         };
         let lane = super::super::CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: "unit".into(),
             platform: "linux".into(),

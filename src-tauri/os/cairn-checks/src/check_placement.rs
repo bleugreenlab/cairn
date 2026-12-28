@@ -1,6 +1,7 @@
 use cairn_common::executor_protocol::{
     executor_names_match, CheckSelectorSource, ExecutorSelector,
 };
+use cairn_common::wire_vocabulary::{intersect_platforms, platforms_admit, PlatformSpec};
 
 use cairn_config::project_settings::CheckCommand;
 
@@ -29,9 +30,10 @@ impl CheckPlacementOverride {
     }
 
     fn label(&self) -> String {
-        match (&self.selector.name, &self.selector.os) {
+        match (&self.selector.name, self.selector.platform_label()) {
             (Some(name), _) => format!("name={name}"),
-            (None, Some(os)) => format!("os={os}"),
+            (None, Some(platform)) if self.selector.os.is_some() => format!("os={platform}"),
+            (None, Some(arch)) => format!("arch={arch}"),
             (None, None) => "none".to_string(),
         }
     }
@@ -59,16 +61,16 @@ pub fn resolve_check_placement(
     check_name: &str,
     check: &CheckCommand,
     request: Option<&CheckPlacementOverride>,
-    machine_os: impl Fn(&str) -> Option<String>,
+    machine_platform: impl Fn(&str) -> Option<String>,
 ) -> Result<EffectiveCheckPlacement, String> {
-    resolve_check_placement_with_roles(check_name, check, request, machine_os, |_| false)
+    resolve_check_placement_with_roles(check_name, check, request, machine_platform, |_| false)
 }
 
 pub fn resolve_check_placement_with_roles(
     check_name: &str,
     check: &CheckCommand,
     request: Option<&CheckPlacementOverride>,
-    machine_os: impl Fn(&str) -> Option<String>,
+    machine_platform: impl Fn(&str) -> Option<String>,
     explicit_only: impl FnOnce(&str) -> bool,
 ) -> Result<EffectiveCheckPlacement, String> {
     let configured_selector = check
@@ -107,7 +109,7 @@ pub fn resolve_check_placement_with_roles(
         configured_platforms,
         &check.cross_targets,
         request.selector(),
-        &machine_os,
+        &machine_platform,
     ) {
         Ok(mut effective) => {
             effective.explicit_name_override = request.source() == CheckSelectorSource::Explicit
@@ -160,12 +162,13 @@ pub fn validate_requested_placement(
     checks: &std::collections::HashMap<String, CheckCommand>,
     suite: &str,
     pin: &CheckPlacementOverride,
-    machine_os: impl Fn(&str) -> Option<String>,
+    machine_platform: impl Fn(&str) -> Option<String>,
 ) -> Result<(), String> {
     let Some(check) = checks.get(suite) else {
         return Ok(());
     };
-    let Err(mut conflict) = resolve_check_placement(suite, check, Some(pin), &machine_os) else {
+    let Err(mut conflict) = resolve_check_placement(suite, check, Some(pin), &machine_platform)
+    else {
         return Ok(());
     };
     let mut alternatives: Vec<_> = checks
@@ -173,7 +176,7 @@ pub fn validate_requested_placement(
         .filter(|(name, candidate)| {
             name.as_str() != suite
                 && command_family(&candidate.command) == command_family(&check.command)
-                && resolve_check_placement(name, candidate, Some(pin), &machine_os).is_ok()
+                && resolve_check_placement(name, candidate, Some(pin), &machine_platform).is_ok()
         })
         .map(|(name, _)| format!("`{name}`"))
         .collect();
@@ -213,47 +216,64 @@ fn narrow(
     mut platforms: Vec<String>,
     cross_targets: &[cairn_domain::CrossTarget],
     pin: &ExecutorSelector,
-    machine_os: &dyn Fn(&str) -> Option<String>,
+    machine_platform: &dyn Fn(&str) -> Option<String>,
 ) -> Result<EffectiveCheckPlacement, String> {
     let mut executor_name = None;
-    let cross_on = |os: &str| {
-        cross_targets
-            .iter()
-            .any(|target| target.host_os.eq_ignore_ascii_case(os))
-    };
-    let narrow_platforms = |platforms: &mut Vec<String>, os: &str| {
-        if !cairn_fleet::eligibility::native_verdict_platform(platforms, os) && cross_on(os) {
-            platforms.retain(|platform| platform.eq_ignore_ascii_case("linux"));
+    // WHY: a lane that no wanted platform answers natively can still run on a host that cross-builds
+    // one of the Linux platforms it counts.
+    let narrow_platforms = |platforms: &mut Vec<String>, wanted: &[String]| {
+        let native = intersect_platforms(platforms, wanted);
+        if native.is_empty() {
+            platforms.retain(|platform| {
+                cross_targets.iter().any(|target| {
+                    wanted.iter().any(|host| {
+                        PlatformSpec::of(host)
+                            .os
+                            .eq_ignore_ascii_case(&target.host_os)
+                    }) && PlatformSpec::of(platform)
+                        .admits("linux", target.triple.split('-').next())
+                })
+            });
         } else {
-            platforms.retain(|platform| platform.eq_ignore_ascii_case(os));
+            *platforms = native;
         }
     };
-    if let Some(os) = &pin.os {
+    if let Some(wanted) = pin.platform_label() {
+        let wanted = match pin.os {
+            Some(_) => format!("os {wanted}"),
+            None => format!("arch {wanted}"),
+        };
         if let Some(configured) = &selector.name {
             return Err(format!(
-                "{check_name} is configured to run on executor {configured}, so a lane on os {os} cannot run it"
+                "{check_name} is configured to run on executor {configured}, so a lane on {wanted} cannot run it"
             ));
         }
-        if let Some(configured) = selector.os.as_deref() {
-            if !configured.eq_ignore_ascii_case(os) {
-                return Err(format!(
-                    "{check_name} is configured to run on os {configured}, so a lane on os {os} cannot run it"
-                ));
+        for (key, configured, pinned) in [
+            ("os", &selector.os, &pin.os),
+            ("arch", &selector.arch, &pin.arch),
+        ] {
+            if let (Some(configured), Some(pinned)) = (configured, pinned) {
+                if !configured.eq_ignore_ascii_case(pinned) {
+                    return Err(format!(
+                        "{check_name} is configured to run on {key} {configured}, so a lane on {wanted} cannot run it"
+                    ));
+                }
             }
         }
         let original = platforms.clone();
         if platforms.is_empty() {
-            platforms = vec![os.clone()];
+            platforms = pin.platforms();
         } else {
-            narrow_platforms(&mut platforms, os);
+            narrow_platforms(&mut platforms, &pin.platforms());
         }
         if platforms.is_empty() {
             return Err(format!(
-                "{check_name} counts its verdict only from verdictPlatforms [{}], so a lane on os {os} cannot produce it",
+                "{check_name} counts its verdict only from verdictPlatforms [{}], so a lane on {wanted} cannot produce it",
                 original.join(", ")
             ));
         }
-        selector.os = Some(os.clone());
+        selector.os = pin.os.clone().or(selector.os);
+        selector.arch = pin.arch.clone().or(selector.arch);
     }
     if let Some(name) = &pin.name {
         if let Some(configured) = &selector.name {
@@ -263,30 +283,33 @@ fn narrow(
                 ));
             }
         }
-        if let Some(configured_os) = selector.os.take() {
+        if let Some(configured) = selector.platform_label() {
+            let wanted = selector.platforms();
+            selector.arch = None;
+            let configured_os = selector.os.take();
             if platforms.is_empty() {
-                platforms = vec![configured_os];
+                platforms = wanted;
             } else {
-                let native =
-                    cairn_fleet::eligibility::native_verdict_platform(&platforms, &configured_os);
-                narrow_platforms(&mut platforms, &configured_os);
+                let native = !intersect_platforms(&platforms, &wanted).is_empty();
+                narrow_platforms(&mut platforms, &wanted);
                 if !native && !platforms.is_empty() {
-                    selector.os = Some(configured_os.clone());
+                    selector.os = configured_os;
                 }
                 if platforms.is_empty() {
                     return Err(format!(
-                        "{check_name} is configured to run on os {configured_os}, which none of its verdictPlatforms counts"
+                        "{check_name} is configured to run on {configured}, which none of its verdictPlatforms counts"
                     ));
                 }
             }
         }
-        if let Some(os) = machine_os(name) {
-            if !cairn_fleet::eligibility::native_verdict_platform(&platforms, &os) {
+        if let Some(machine) = machine_platform(name) {
+            let runs = PlatformSpec::of(&machine);
+            if !platforms.is_empty() && !platforms_admit(&platforms, runs.os, runs.arch) {
                 let original = platforms.clone();
-                narrow_platforms(&mut platforms, &os);
+                narrow_platforms(&mut platforms, std::slice::from_ref(&machine));
                 if platforms.is_empty() {
                     return Err(format!(
-                        "{check_name} counts its verdict only from verdictPlatforms [{}], and executor {name} runs {os}, so it cannot produce it",
+                        "{check_name} counts its verdict only from verdictPlatforms [{}], and executor {name} runs {machine}, so it cannot produce it",
                         original.join(", ")
                     ));
                 }
@@ -622,6 +645,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_request_and_a_check_meet_on_the_architecture_either_names() {
+        let qualified = check("command: x\nverdictPlatforms: [linux/x86_64, macos]\n");
+        let on = |os: Option<&str>, arch: Option<&str>| {
+            CheckPlacementOverride::new(
+                ExecutorSelector {
+                    os: os.map(str::to_string),
+                    arch: arch.map(str::to_string),
+                    ..ExecutorSelector::default()
+                },
+                CheckSelectorSource::Explicit,
+            )
+            .unwrap()
+        };
+        let narrowed = |check: &CheckCommand, pin: &CheckPlacementOverride| {
+            resolve_check_placement("x", check, Some(pin), |_| None)
+                .map(|effective| effective.verdict_platforms)
+        };
+        let linux = on(Some("linux"), None);
+        let x86 = on(Some("linux"), Some("x86_64"));
+        let arm = on(Some("linux"), Some("aarch64"));
+        assert_eq!(narrowed(&qualified, &linux).unwrap(), ["linux/x86_64"]);
+        assert_eq!(narrowed(&qualified, &x86).unwrap(), ["linux/x86_64"]);
+        let refusal = narrowed(&qualified, &arm).unwrap_err();
+        assert!(refusal.contains("os linux/aarch64"), "{refusal}");
+        assert_eq!(narrowed(&rust_tests(), &x86).unwrap(), ["linux/x86_64"]);
+        assert_eq!(
+            narrowed(&rust_tests(), &on(None, Some("aarch64"))).unwrap(),
+            ["linux/aarch64", "macos/aarch64"]
+        );
+        let selector = resolve_check_placement("x", &qualified, Some(&x86), |_| None)
+            .unwrap()
+            .selector
+            .unwrap();
+        assert_eq!(selector.arch.as_deref(), Some("x86_64"));
+    }
+
+    #[test]
+    fn a_named_machine_of_the_wrong_architecture_is_refused() {
+        let qualified = check("command: x\nverdictPlatforms: [linux/x86_64]\n");
+        let on = |platform: &'static str| {
+            resolve_check_placement(
+                "x",
+                &qualified,
+                Some(&name("sp1", CheckSelectorSource::Explicit)),
+                move |_| Some(platform.into()),
+            )
+        };
+        let refusal = on("linux/aarch64").unwrap_err();
+        assert!(
+            refusal.contains("executor sp1 runs linux/aarch64"),
+            "{refusal}"
+        );
+        assert_eq!(
+            on("linux/x86_64").unwrap().verdict_platforms,
+            ["linux/x86_64"]
+        );
+    }
+
     fn executor_macos_check() -> CheckCommand {
         check(
             "command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-common\nexecutor:\n  requiredToolchains:\n  - rust\nverdictPlatforms:\n- macos\n",
@@ -722,11 +804,9 @@ pub fn unmet_placement(
         .map(|machine| format!(" on {}", machine.name))
         .unwrap_or_default();
     if let Some(platform) = verdict_platform {
+        let ran_on = PlatformSpec::of(platform);
         if !placement.verdict_platforms.is_empty()
-            && !placement
-                .verdict_platforms
-                .iter()
-                .any(|counted| counted.eq_ignore_ascii_case(platform))
+            && !platforms_admit(&placement.verdict_platforms, ran_on.os, ran_on.arch)
         {
             return Some(format!(
                 "this verdict was produced{machine} for {platform}, but this request counts only \
@@ -816,9 +896,7 @@ impl<'a> ObservedOn<'a> {
             }
             if !trusted_platforms.is_empty()
                 && !placement.platform.as_ref().is_some_and(|host| {
-                    trusted_platforms
-                        .iter()
-                        .any(|os| os.eq_ignore_ascii_case(&host.os))
+                    platforms_admit(trusted_platforms, &host.os, Some(&host.arch))
                 })
             {
                 return (None, None);
@@ -880,6 +958,7 @@ pub fn merge_executor_selectors(
     for selector in selectors {
         merge_scalar(&mut merged.name, &selector.name, "name")?;
         merge_scalar(&mut merged.os, &selector.os, "os")?;
+        merge_scalar(&mut merged.arch, &selector.arch, "arch")?;
         merged.requires_macos_nested_sandbox_write |= selector.requires_macos_nested_sandbox_write;
         if let Some(incoming) = &selector.containment {
             match &mut merged.containment {
@@ -902,7 +981,7 @@ pub fn merge_executor_selectors(
         toolchains.extend(selector.required_toolchains.iter().cloned());
     }
     merged.required_toolchains = toolchains.into_iter().collect();
-    if merged.name.is_some() && merged.os.is_some() {
+    if merged.name.is_some() && merged.platform_label().is_some() {
         return Err(
             "checks batched together declare conflicting executor selectors: one names a machine and another names a platform"
                 .into(),

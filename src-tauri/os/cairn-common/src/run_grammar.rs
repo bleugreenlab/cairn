@@ -439,7 +439,7 @@ fn call_level_reason(key: &str) -> &'static str {
 
 fn retired_placement_finding(location: &str) -> String {
     format!(
-        "`{location}` was replaced by `executor`, a call-level option beside `commands`: omit it to let Cairn place the batch, state {{os:\"linux\"}} for any machine on a platform (optionally with requiredToolchains), or {{name:\"<public-name>\"}} only for host-specific work."
+        "`{location}` was replaced by `executor`, a call-level option beside `commands`: omit it to let Cairn place the batch, state {{os:\"linux\"}} for any machine on a platform (optionally with arch or requiredToolchains), or {{name:\"<public-name>\"}} only for host-specific work."
     )
 }
 

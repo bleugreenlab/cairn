@@ -41,6 +41,26 @@ fn a_verdict_inside_the_demand_or_without_one_is_met() {
 }
 
 #[test]
+fn an_architecture_demand_is_met_only_by_a_verdict_from_it() {
+    let x86 = placement(&["linux/x86_64"], None);
+    let from = |platform| unmet_placement(&x86, Some(&fedora()), Some(platform));
+    assert_eq!(from("linux/x86_64"), None);
+    assert!(from("linux/aarch64").is_some_and(|unmet| unmet.contains("for linux/aarch64")));
+    assert!(
+        from("linux").is_some(),
+        "an unrecorded architecture proves nothing"
+    );
+    assert_eq!(
+        unmet_placement(
+            &placement(&["linux"], None),
+            Some(&fedora()),
+            Some("linux/aarch64")
+        ),
+        None
+    );
+}
+
+#[test]
 fn a_named_machine_demand_is_met_only_by_that_machine() {
     assert!(unmet_placement(
         &placement(&[], Some("bglab-mac")),

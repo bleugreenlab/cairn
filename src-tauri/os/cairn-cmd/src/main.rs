@@ -222,10 +222,21 @@ mod cli_parse_tests {
             "fedora",
         ])
         .is_err());
-        assert!(
-            Args::try_parse_from(["cairn", "check", "run", "rust-tests", "--os", "plan9",])
-                .is_err()
-        );
+        for unknown in ["plan9", "linux/riscv64"] {
+            assert!(
+                Args::try_parse_from(["cairn", "check", "run", "rust-tests", "--os", unknown])
+                    .is_err(),
+                "{unknown}"
+            );
+        }
+        let args =
+            Args::try_parse_from(["cairn", "check", "run", "uri-wasm", "--os", "linux/amd64"])
+                .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Command::Check { command: CheckCommand::Run { os: Some(os), .. } })
+                if os == "linux/x86_64"
+        ));
     }
 
     #[test]
@@ -478,11 +489,13 @@ enum CheckCommand {
         /// integration target already contains runs the whole suite.
         #[arg(long)]
         full: bool,
-        /// Run the lane on a machine of this platform. The suite must count this
-        /// platform's verdict (`verdictPlatforms`), or the request is refused.
+        /// Run the lane on a machine of this platform: `linux`, `macos` or
+        /// `windows`, or one architecture of it, such as `linux/x86_64`. The
+        /// suite must count this platform's verdict (`verdictPlatforms`), or
+        /// the request is refused.
         /// Without this flag or `--executor`, a shell inside a batch pinned to a
         /// machine or platform inherits that pin.
-        #[arg(long, value_parser = ["linux", "macos", "windows"], conflicts_with = "executor")]
+        #[arg(long, value_parser = cairn_common::wire_vocabulary::parse_platform, conflicts_with = "executor")]
         os: Option<String>,
         /// Run the lane on this machine, by the public name `cairn://executors` lists.
         #[arg(long)]

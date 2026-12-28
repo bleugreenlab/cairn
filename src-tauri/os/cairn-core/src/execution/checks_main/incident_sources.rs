@@ -214,6 +214,50 @@ async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSour
     "testing".into()
 }
 
+async fn recorded_counts(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    source: &IncidentSource,
+    repo: &Path,
+    observation: &str,
+) -> Result<Vec<String>, String> {
+    let draft = &source.draft;
+    if let (Some(revision), Some(commit)) = (
+        observation_revision(db, observation).await?,
+        draft.commit_sha.as_deref(),
+    ) {
+        let loaded = crate::execution::checks::load_checks_contract_at_revision(
+            db,
+            &orch.config_dir,
+            &source.project_id,
+            repo,
+            commit,
+            &revision,
+        )
+        .await;
+        if let Some(check) = loaded
+            .as_ref()
+            .ok()
+            .and_then(|loaded| loaded.contract.checks.get(&draft.check_name))
+        {
+            return Ok(lane_counts(check, &draft.platform));
+        }
+    }
+    // WHY: without the contract, only the row's own architecture is known to count. Reading every
+    // architecture could release or file a held red on evidence the check does not accept.
+    let arch = db
+        .query_opt_text(
+            "SELECT verdict_arch FROM check_result_observations WHERE id=?1 AND verdict_arch IS NOT NULL",
+            (observation.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(arch
+        .map(|arch| format!("{}/{arch}", draft.platform))
+        .into_iter()
+        .collect())
+}
+
 async fn prepare(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -258,6 +302,18 @@ async fn prepare(
     } else {
         None
     };
+    let counts = match (&loaded, draft.observation_id.as_deref()) {
+        (Some(loaded), _) => loaded
+            .contract
+            .checks
+            .get(&draft.check_name)
+            .map(|check| lane_counts(check, &draft.platform))
+            .unwrap_or_default(),
+        (None, Some(observation)) => {
+            recorded_counts(orch, db, source, Path::new(&repo_path), observation).await?
+        }
+        (None, None) => Vec::new(),
+    };
     let (kind, notify) = if let Some(loaded) = loaded {
         let check = loaded
             .contract
@@ -282,6 +338,7 @@ async fn prepare(
         }
     };
     let lane = CadenceLane {
+        counts,
         compile_evidence: false,
         check: draft.check_name.clone(),
         platform: draft.platform.clone(),
@@ -358,6 +415,7 @@ async fn prepare(
     let report = CadenceReport {
         check: &draft.check_name,
         platform: &draft.platform,
+        counts: &lane.counts,
         kind,
         commit: draft.commit_sha.as_deref(),
         verdict: &verdict,
@@ -520,6 +578,7 @@ mod tests {
             cache_capture: None,
         };
         let lane = CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: "rust-tests".into(),
             platform: "linux".into(),
@@ -614,14 +673,15 @@ mod tests {
             _ => (None, None, None, None),
         };
         let failed = excerpt.is_some();
+        let arch = host.split_once('@').map(|(_, arch)| arch);
         db.execute(
             "INSERT INTO check_result_observations
              (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
               exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,
-              cadence,output_tail,executor_id,verdict_platform,selection,config_source,defined_by_commit_sha,config_project_id,config_store_sha)
+              cadence,output_tail,executor_id,verdict_platform,selection,config_source,defined_by_commit_sha,config_project_id,config_store_sha,verdict_arch)
              VALUES(?1,'p',?2,?3,'rust-tests',?1,'env',?4,?5,1,0,1,1,?6,1,
-                    'main','retained log',?7,'linux','full',?8,?9,?10,?11)",
-            params![id,commit,tree,if failed {100} else {0},if failed {"failed"} else {"passed"},at,host,source,defining,owner,store],
+                    'main','retained log',?7,'linux','full',?8,?9,?10,?11,?12)",
+            params![id,commit,tree,if failed {100} else {0},if failed {"failed"} else {"passed"},at,host,source,defining,owner,store,arch],
         ).await.unwrap();
         db.execute(
             "INSERT INTO check_test_results(observation_id,test_id,status,failure_excerpt)
@@ -640,6 +700,113 @@ mod tests {
         db.query_one(format!("SELECT COUNT(*) FROM {table}"), (), |r| r.i64(0))
             .await
             .unwrap()
+    }
+
+    const HELD_TIMEOUT: &str = "TIMEOUT: nextest terminated this test at its slow-timeout bound (src-tauri/.config/nextest.toml)\nran 663s before termination";
+
+    async fn held_x86_red(
+        policy: &str,
+        other_host: &str,
+        other_excerpt: Option<&str>,
+        recorded_lane: bool,
+        readable: bool,
+    ) -> (bool, i64) {
+        let (_temp, db, orch, repo) = fixture().await;
+        let path = repo.join(".cairn/config.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(
+                "verdictPlatforms: [linux]",
+                &format!("verdictPlatforms: [{policy}]"),
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", ".cairn/config.yaml"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "declare policy",
+            ],
+        );
+        let commit = if readable {
+            git(&repo, &["rev-parse", "HEAD"])
+        } else {
+            "f".repeat(40)
+        };
+        let at = now_ms();
+        observed_on(
+            &db,
+            "red",
+            &commit,
+            "tree",
+            "fedora@x86_64",
+            Some(HELD_TIMEOUT),
+            at,
+        )
+        .await;
+        observed_on(
+            &db,
+            "other",
+            &commit,
+            "tree",
+            other_host,
+            other_excerpt,
+            at + 1,
+        )
+        .await;
+        let mut source = store::pending_sources(&db, 20, now_ms() / 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|source| source.draft.observation_id.as_deref() == Some("red"))
+            .unwrap();
+        if recorded_lane {
+            source.draft.lane_kind = Some("per-test".into());
+            source.draft.notify = Some("testing".into());
+        }
+        let (_, held) = prepare(&orch, &db, &source).await.unwrap();
+        (held, count(&db, "issues").await)
+    }
+
+    #[tokio::test]
+    async fn a_held_red_is_decided_only_by_an_architecture_its_check_counts() {
+        const HELD: (bool, i64) = (true, 0);
+        const RELEASED: (bool, i64) = (false, 0);
+        const FILED: (bool, i64) = (false, 1);
+        let red = Some(HELD_TIMEOUT);
+        for recorded_lane in [false, true] {
+            for (policy, other, excerpt, decided) in [
+                ("linux/x86_64", "sp1@aarch64", None, HELD),
+                ("linux/x86_64", "sp1@aarch64", red, HELD),
+                ("linux/x86_64", "unrecorded", None, HELD),
+                ("linux/x86_64", "unrecorded", red, HELD),
+                ("linux/x86_64", "bbs@x86_64", None, RELEASED),
+                ("linux/x86_64", "bbs@x86_64", red, FILED),
+                ("linux", "sp1@aarch64", None, RELEASED),
+            ] {
+                assert_eq!(
+                    held_x86_red(policy, other, excerpt, recorded_lane, true).await,
+                    decided,
+                    "{policy} {other} red={} recorded_lane={recorded_lane}",
+                    excerpt.is_some()
+                );
+            }
+        }
+        for (other, decided) in [("sp1@aarch64", HELD), ("bbs@x86_64", RELEASED)] {
+            assert_eq!(
+                held_x86_red("linux/x86_64", other, None, true, false).await,
+                decided,
+                "an unreadable contract leaves only the row's own architecture: {other}"
+            );
+        }
     }
 
     async fn unavailable_contract_notice(current_notify: Option<&str>, expected_thread: &str) {
@@ -1082,6 +1249,7 @@ mod tests {
         )
         .await;
         let lane = CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: "rust-tests".into(),
             platform: "linux".into(),
@@ -1122,6 +1290,7 @@ mod tests {
     ) {
         let (_temp, db, orch, _repo) = fixture().await;
         let lane = CadenceLane {
+            counts: Vec::new(),
             compile_evidence: false,
             check: "rust-tests".into(),
             platform: "linux".into(),

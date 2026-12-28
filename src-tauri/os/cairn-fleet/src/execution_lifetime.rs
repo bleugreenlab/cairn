@@ -3808,39 +3808,39 @@ impl<H> EntryDropGuard<'_, H> {
         mut batch: Option<cairn_common::executor_protocol::ProcessBatch>,
     ) -> Result<PreflightedCommand, Box<CellOutcome>> {
         use crate::eligibility::{cross_verdict_target, native_verdict_platform};
-        let verdict_target =
-            if native_verdict_platform(&request.verdict_platforms, &selected.capabilities.os) {
-                None
-            } else {
-                match (
-                    cross_verdict_target(
-                        &request.verdict_platforms,
-                        &request.cross_verdict_targets,
-                        &selected.capabilities,
-                    ),
-                    batch.as_mut().filter(|batch| !batch.items.is_empty()),
-                ) {
-                    (Some(target), Some(batch)) => {
-                        for item in &mut batch.items {
-                            item.verdict_target = Some(target.clone());
-                        }
-                        Some(target.clone())
+        let verdict_target = if native_verdict_platform(
+            &request.verdict_platforms,
+            &selected.capabilities.os,
+            &selected.capabilities.arch,
+        ) {
+            None
+        } else {
+            match (
+                cross_verdict_target(
+                    &request.verdict_platforms,
+                    &request.cross_verdict_targets,
+                    &selected.capabilities,
+                ),
+                batch.as_mut().filter(|batch| !batch.items.is_empty()),
+            ) {
+                (Some(target), Some(batch)) => {
+                    for item in &mut batch.items {
+                        item.verdict_target = Some(target.clone());
                     }
-                    _ => {
-                        withdraw_claim(selected, &self.entry_id);
-                        self.runtime.queue.take(
-                            key,
-                            queue::TerminalState::Cancelled,
-                            unix_time_ms(),
-                        );
-                        self.disarm();
-                        return Err(Box::new(executor_unavailable(
-                            "selected executor cannot stamp the required cross verdict target"
-                                .into(),
-                        )));
-                    }
+                    Some(target.clone())
                 }
-            };
+                _ => {
+                    withdraw_claim(selected, &self.entry_id);
+                    self.runtime
+                        .queue
+                        .take(key, queue::TerminalState::Cancelled, unix_time_ms());
+                    self.disarm();
+                    return Err(Box::new(executor_unavailable(
+                        "selected executor cannot stamp the required cross verdict target".into(),
+                    )));
+                }
+            }
+        };
         self.runtime
             .queue
             .record_placed_protocol(key, selected.peer_protocol.version());

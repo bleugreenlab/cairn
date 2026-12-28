@@ -153,12 +153,13 @@ struct Recorded {
     job_id: Option<String>,
     ran_at: i64,
     platform: Option<String>,
+    arch: Option<String>,
     executor_id: Option<String>,
 }
 
 const RECORDED: &str = "SELECT number,check_name,commit_sha,tree_hash,input_hash,verdict,cadence,
         selection,COALESCE(check_semantics_id,runner_build_id),config_source,job_id,ran_at,
-        verdict_platform,executor_id,runner_build_id
+        verdict_platform,executor_id,runner_build_id,verdict_arch
    FROM check_result_observations
   WHERE complete=1 AND reusable=1 AND failure_kind IS NULL AND number IS NOT NULL";
 
@@ -177,6 +178,7 @@ fn recorded(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Re
         job_id: row.opt_text(10)?,
         ran_at: row.i64(11)?,
         platform: row.opt_text(12)?,
+        arch: row.opt_text(15)?,
         executor_id: row.opt_text(13)?,
         runner_build: row.opt_text(14)?,
     })
@@ -184,15 +186,19 @@ fn recorded(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Re
 
 fn admitted(orch: &Orchestrator, facts: &RequestFacts, recorded: &Recorded) -> bool {
     let placement = &facts.context["placement"];
-    let platforms: Vec<&str> = placement["verdict_platforms"]
+    let platforms: Vec<String> = placement["verdict_platforms"]
         .as_array()
-        .map(|platforms| platforms.iter().filter_map(|p| p.as_str()).collect())
+        .map(|platforms| {
+            platforms
+                .iter()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     if !platforms.is_empty()
-        && !recorded
-            .platform
-            .as_deref()
-            .is_some_and(|platform| platforms.contains(&platform))
+        && !recorded.platform.as_deref().is_some_and(|os| {
+            cairn_common::wire_vocabulary::platforms_admit(&platforms, os, recorded.arch.as_deref())
+        })
     {
         return false;
     }

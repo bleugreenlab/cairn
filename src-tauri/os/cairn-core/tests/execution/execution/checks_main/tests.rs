@@ -123,6 +123,7 @@ fn same(previous: &CadenceRow) -> Comparison {
 
 fn report(verdict: &CadenceVerdict, comparison: &Comparison, bracket: &Bracket) -> String {
     render_report(&CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "linux",
         kind: LaneVerdict::PerTest,
@@ -2006,6 +2007,7 @@ fn lanes_come_only_from_checks_that_declare_a_main_cadence() {
         lanes,
         vec![
             CadenceLane {
+                counts: Vec::new(),
                 compile_evidence: true,
                 check: "rust-tests".into(),
                 platform: "linux".into(),
@@ -2013,6 +2015,7 @@ fn lanes_come_only_from_checks_that_declare_a_main_cadence() {
                 verdict: LaneVerdict::PerTest,
             },
             CadenceLane {
+                counts: Vec::new(),
                 compile_evidence: true,
                 check: "rust-tests".into(),
                 platform: "macos".into(),
@@ -2262,6 +2265,7 @@ async fn store(db: &LocalDb, row: Stored<'_>) {
 
 fn typecheck_lane() -> CadenceLane {
     CadenceLane {
+        counts: Vec::new(),
         compile_evidence: false,
         check: "typecheck".into(),
         platform: "linux".into(),
@@ -2539,6 +2543,7 @@ async fn a_tests_rate_on_main_reads_the_newest_rows_at_or_before_the_base() {
         "p",
         "rust-tests",
         "linux",
+        &[],
         &chain,
         &["a".to_string(), "never-ran".to_string()],
     )
@@ -2568,7 +2573,7 @@ async fn every_reader_answers_the_same_once_plain_passes_leave_the_rows() {
             .map(String::from)
             .to_vec();
         let mut rates: Vec<(String, TestRate)> =
-            rates_on_chain(db, "p", "rust-tests", "linux", &chain, &tests)
+            rates_on_chain(db, "p", "rust-tests", "linux", &[], &chain, &tests)
                 .await
                 .unwrap()
                 .into_iter()
@@ -2582,6 +2587,7 @@ async fn every_reader_answers_the_same_once_plain_passes_leave_the_rows() {
             "cairn",
             "rust-tests",
             "linux",
+            &[],
             &first,
             &held,
             &names,
@@ -2777,6 +2783,7 @@ fn tsc_row(id: &str, commit: &str, ran_at_ms: i64, exit_code: i64) -> CadenceRow
 
 fn exit_report(verdict: &CadenceVerdict, comparison: &Comparison, bracket: &Bracket) -> String {
     render_report(&CadenceReport {
+        counts: &[],
         check: "typecheck",
         platform: "linux",
         kind: LaneVerdict::Exit,
@@ -3989,6 +3996,164 @@ fn restart_cancel(commit: &str, stopped_at_unix_ms: i64) -> Interruption {
         executor_id: Some(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID.into()),
         cancelled_by: None,
     }
+}
+
+async fn arch_pass(db: &LocalDb, id: &str, arch: Option<&str>, ran_at: i64) {
+    let arch = arch.map_or("NULL".to_string(), |arch| format!("'{arch}'"));
+    db.execute_script(format!(
+        "INSERT INTO check_result_observations
+           (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+            exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+            duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,verdict_arch,
+            public_handle,selection)
+         VALUES('{id}','p','previous','tree','rust-tests','inputs','env',
+                0,'passed',1,0,1,1,{ran_at},5,'main:p','main','','host','linux',{arch},
+                'h-{id}','full');
+         INSERT INTO check_test_results(observation_id,test_id,status)
+         VALUES('{id}','a','passed');"
+    ))
+    .await
+    .unwrap();
+}
+
+#[test]
+fn a_cadence_lane_keeps_its_os_key_and_carries_what_its_verdict_counts() {
+    let check: CheckCommand = serde_yaml::from_str(
+        "command: x\nverdictPlatforms: [linux/x86_64]\nmainCadence: {platforms: [linux], notify: testing}\n",
+    )
+    .unwrap();
+    let lanes = cadence_lanes(&HashMap::from([("uri-wasm".to_string(), check)]));
+    assert_eq!(lanes[0].key(), ("uri-wasm".into(), "linux".into()));
+    assert_eq!(lanes[0].counts, ["linux/x86_64"]);
+}
+
+#[tokio::test]
+async fn another_architectures_pass_neither_cools_nor_covers_a_qualified_lane() {
+    let root = tempfile::tempdir().unwrap();
+    let db = cadence_db(&root).await;
+    let any = linux_lane();
+    let qualified = CadenceLane {
+        counts: vec!["linux/x86_64".into()],
+        ..linux_lane()
+    };
+    let tip = tip("p", "tip");
+    let context = tip.context(Trigger::Heartbeat);
+    let chain = MainChain::from_log("tip\nprevious\n");
+    let names = |executor: &str| executor.to_string();
+    let answered = |lane: CadenceLane| {
+        let (db, context, chain, names) = (&db, &context, &chain, &names);
+        async move {
+            let cooling = lane_cooling_down(db, context, &lane, chain, 100, 100)
+                .await
+                .unwrap();
+            let filter = RowFilter {
+                input_hash: Some("inputs"),
+                main_chain: Some(chain),
+                ..RowFilter::default()
+            };
+            let covering = latest_complete_row(db, "p", "cairn", &lane, filter, names)
+                .await
+                .unwrap()
+                .map(|row| row.id);
+            (cooling, covering)
+        }
+    };
+    arch_pass(&db, "unrecorded", None, 40).await;
+    arch_pass(&db, "arm", Some("aarch64"), 50).await;
+    assert_eq!(answered(any.clone()).await, (true, Some("arm".into())));
+    assert_eq!(answered(qualified.clone()).await, (false, None));
+
+    arch_pass(&db, "x86", Some("x86_64"), 30).await;
+    assert_eq!(answered(qualified).await, (true, Some("x86".into())));
+    assert_eq!(answered(any).await, (true, Some("arm".into())));
+}
+
+#[tokio::test]
+async fn sightings_leave_out_other_architectures_in_rows_and_in_pass_sets() {
+    use cairn_db::storage::retention::{run_rules, Eviction, EvictorBudget, EvictorState};
+    let root = tempfile::tempdir().unwrap();
+    let db = cadence_db(&root).await;
+    for (id, arch) in [
+        ("subject", Some("x86_64")),
+        ("arm", Some("aarch64")),
+        ("unrecorded", None),
+        ("x86", Some("x86_64")),
+    ] {
+        arch_pass(&db, id, arch, 5).await;
+    }
+    let names = |executor: &str| executor.to_string();
+    let subject = load_row(&db, "cairn", "subject", &names).await.unwrap();
+    let seen = |counts: &'static [&'static str]| {
+        let (db, subject, names) = (&db, &subject, &names);
+        async move {
+            let counts: Vec<String> = counts.iter().map(|p| p.to_string()).collect();
+            corroboration::sightings(
+                db,
+                "p",
+                "cairn",
+                "rust-tests",
+                "linux",
+                &counts,
+                subject,
+                &["a"],
+                names,
+            )
+            .await
+            .unwrap()
+            .remove("a")
+            .map_or(0, |seen| seen.len())
+        }
+    };
+    assert_eq!((seen(&[]).await, seen(&["linux/x86_64"]).await), (3, 1));
+
+    let unbounded = EvictorBudget {
+        pass_time: Duration::from_secs(600),
+        pass_rows: usize::MAX,
+        fold_at_log_bytes: u64::MAX,
+        fold_work_target: None,
+        folds_per_pass: 0,
+        slow_write: Duration::MAX,
+    };
+    run_rules(
+        &db,
+        0,
+        unbounded,
+        &mut EvictorState::default(),
+        &[Eviction::PlainPassTestResults],
+    )
+    .await;
+    assert_eq!(
+        count_rows(&db, "SELECT COUNT(*) FROM check_test_results").await,
+        0,
+        "every pass now lives in a pass set"
+    );
+    assert_eq!((seen(&[]).await, seen(&["linux/x86_64"]).await), (3, 1));
+}
+
+#[tokio::test]
+async fn main_rates_leave_out_rows_no_counted_architecture_admits() {
+    let root = tempfile::tempdir().unwrap();
+    let db = cadence_db(&root).await;
+    let chain = MainChain::from_log("previous\n");
+    arch_pass(&db, "unrecorded", None, 1).await;
+    let ran = |counted: &'static [&'static str]| {
+        let (db, chain) = (&db, &chain);
+        async move {
+            let counted: Vec<String> = counted.iter().map(|p| p.to_string()).collect();
+            let tests = ["a".to_string()];
+            rates_on_chain(db, "p", "rust-tests", "linux", &counted, chain, &tests)
+                .await
+                .unwrap()
+                .get("a")
+                .map(|rate| rate.ran)
+        }
+    };
+    const BOTH: &[&str] = &["linux/aarch64", "linux/x86_64"];
+    assert_eq!(ran(&["linux"]).await, Some(1));
+    assert_eq!(ran(BOTH).await, None);
+    arch_pass(&db, "arm", Some("aarch64"), 2).await;
+    assert_eq!(ran(BOTH).await, Some(1));
+    assert_eq!(ran(&["linux/x86_64"]).await, None);
 }
 
 #[tokio::test]

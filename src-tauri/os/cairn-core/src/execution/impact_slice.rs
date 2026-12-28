@@ -36,11 +36,11 @@ pub(crate) fn runner_globs(item: &PlannedCheckBatchItem) -> Option<Vec<String>> 
     if check.tree != CheckTree::Impact || impact_tree_config_error(check).is_some() {
         return None;
     }
-    if !item
-        .verdict_platforms
-        .iter()
-        .any(|platform| platform == std::env::consts::OS)
-    {
+    if !cairn_common::wire_vocabulary::platforms_admit(
+        &item.verdict_platforms,
+        std::env::consts::OS,
+        Some(std::env::consts::ARCH),
+    ) {
         return None;
     }
     if !selector_admits_runner(item.executor.as_ref()) {
@@ -55,10 +55,7 @@ pub fn selector_admits_runner(selector: Option<&ExecutorSelector>) -> bool {
         return true;
     };
     selector.name.as_deref().is_none_or(str::is_empty)
-        && selector
-            .os
-            .as_deref()
-            .is_none_or(|os| os == std::env::consts::OS)
+        && selector.admits_platform(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 #[doc(hidden)]

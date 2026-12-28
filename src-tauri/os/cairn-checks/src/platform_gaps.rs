@@ -1,4 +1,5 @@
 use cairn_cfg_gates::{gated_spans, GatedSpan, ReadSource};
+use cairn_common::wire_vocabulary::PlatformSpec;
 use cairn_config::project_settings::{CheckCommand, CheckWhen};
 use std::collections::{HashMap, HashSet};
 
@@ -343,10 +344,11 @@ fn file_lanes(
         .filter(|name| {
             checks.get(*name).is_some_and(|check| {
                 matches!(check.when, CheckWhen::Main)
-                    && check
-                        .verdict_platforms
-                        .as_ref()
-                        .is_some_and(|platforms| platforms.iter().any(|platform| platform == os))
+                    && check.verdict_platforms.as_ref().is_some_and(|platforms| {
+                        platforms
+                            .iter()
+                            .any(|platform| PlatformSpec::of(platform).os == os)
+                    })
             })
         })
         .cloned()

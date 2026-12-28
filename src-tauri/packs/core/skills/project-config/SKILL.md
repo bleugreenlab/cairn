@@ -151,7 +151,7 @@ checks:
     impact: ["src/**", "bun.lock"]        # every input: an edit outside these reuses the last verdict
     timeout: 900                          # seconds; not a limit on this check (see below)
     executor: { requiredToolchains: [bun] }
-    verdictPlatforms: [linux]             # default: the operating system Cairn runs on
+    verdictPlatforms: [linux]             # or linux/x86_64; default: the operating system Cairn runs on
     mainCadence:                          # also run fullCommand on main after merges
       platforms: [linux]
       notify: general                     # the project thread told of each result

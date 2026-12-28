@@ -710,6 +710,8 @@ pub struct CadenceReport<'a> {
     #[doc(hidden)]
     pub platform: &'a str,
     #[doc(hidden)]
+    pub counts: &'a [String],
+    #[doc(hidden)]
     pub kind: LaneVerdict,
     #[doc(hidden)]
     pub commit: Option<&'a str>,

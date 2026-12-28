@@ -1187,6 +1187,7 @@ mod tests {
 
 use crate::cache::CheckResultCacheEntry;
 use crate::check_identity::{ChangeBasis, CheckChange};
+use cairn_common::wire_vocabulary::{platforms_admit, PlatformSpec};
 use cairn_config::project_settings::{CheckPolicy, CheckWhen};
 use std::collections::BTreeMap;
 
@@ -1222,7 +1223,8 @@ pub fn turn_end_plans(
 
 pub fn check_applies_to_gating_platform(check: &CheckCommand, platform: &str) -> bool {
     let platforms = crate::check_identity::verdict_platforms(check);
-    platforms.is_empty() || platforms.iter().any(|candidate| candidate == platform)
+    let platform = PlatformSpec::of(platform);
+    platforms.is_empty() || platforms_admit(&platforms, platform.os, platform.arch)
 }
 
 pub fn retain_gating_platform_plans(

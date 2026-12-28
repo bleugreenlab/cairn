@@ -137,6 +137,7 @@ pub async fn sightings(
     key: &str,
     check: &str,
     platform: &str,
+    counts: &[String],
     row: SightingSubject<'_>,
     tests: &[&str],
     names: ExecutorNames<'_>,
@@ -160,6 +161,7 @@ pub async fn sightings(
         } else {
             "1"
         };
+    let arch = cairn_db::sql::verdict_arch_clause("o.", platform, counts);
     let mut found: HashMap<String, Vec<Sighting>> = HashMap::new();
     for chunk in tests.chunks(IN_LIST_CHUNK - fixed.len()) {
         let mut bound = fixed.clone();
@@ -171,7 +173,7 @@ pub async fn sightings(
                             o.ran_at, r.status
                        FROM check_result_observations o
                        JOIN check_test_results r ON r.observation_id = o.id
-                      WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
+                      WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3{arch}
                         AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
                         AND {configuration_filter}
                         AND {PER_TEST_WHOLE_SUITE}
@@ -212,7 +214,7 @@ pub async fn sightings(
             format!(
                 "SELECT o.id, CAST(o.number AS TEXT), o.executor_id, {AT_COMMIT}, o.ran_at
                    FROM check_result_observations o
-                  WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
+                  WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3{arch}
                     AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
                         AND {configuration_filter}
                     AND {PER_TEST_WHOLE_SUITE}

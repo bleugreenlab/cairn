@@ -2884,6 +2884,17 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_carries_the_architecture_its_proving_lane_requires() {
+        let check: CheckCommand =
+            serde_yaml::from_str("command: bun test\nverdictPlatforms: [linux/x86_64]\n").unwrap();
+        let checks = HashMap::from([("uri-wasm".to_string(), check)]);
+        assert_eq!(
+            lane_platforms("uri-wasm", &checks).unwrap(),
+            ["linux/x86_64"]
+        );
+    }
+
+    #[test]
     fn a_lease_is_placed_only_on_its_proving_lanes_platforms() {
         let (settings, _) = crate::config::project_settings::parse_project_settings(
             r#"

@@ -489,6 +489,7 @@ fn result_key_is_impact_filtered_and_includes_definition_platform_and_toolchain(
     );
     changed_definition = definition.clone();
     changed_definition.executor = Some(cairn_common::executor_protocol::ExecutorSelector {
+        arch: None,
         name: Some("bglab-mac".to_string()),
         os: None,
         required_toolchains: vec!["rust".to_string()],

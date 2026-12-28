@@ -40,6 +40,7 @@ pub async fn sightings(
     key: &str,
     check: &str,
     platform: &str,
+    counts: &[String],
     row: &CadenceRow,
     tests: &[&str],
     names: ExecutorNames<'_>,
@@ -50,6 +51,7 @@ pub async fn sightings(
         key,
         check,
         platform,
+        counts,
         cairn_checks::corroboration::SightingSubject {
             id: &row.id,
             commit: &row.commit,

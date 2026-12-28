@@ -130,20 +130,25 @@ impl SelectionFleetInternal for Fleet {
         verdict_platforms: &[String],
         cross_verdict_targets: &[cairn_common::executor_protocol::CrossVerdictTarget],
     ) -> bool {
-        let admits = |name: &str, os: &str| {
-            selector
-                .and_then(|s| s.name.as_deref())
-                .is_none_or(|wanted| executor_names_match(wanted, name))
-                && selector
-                    .and_then(|s| s.os.as_deref())
-                    .is_none_or(|wanted| wanted.eq_ignore_ascii_case(os))
+        let admits = |name: &str, os: &str, arch: &str| {
+            selector.is_none_or(|selector| {
+                selector
+                    .name
+                    .as_deref()
+                    .is_none_or(|wanted| executor_names_match(wanted, name))
+                    && selector.admits_platform(os, arch)
+            })
         };
         let mut candidates: Vec<String> = self
             .unattached_enrolled_remotes()
             .into_iter()
             .filter(|m| {
-                admits(&m.name, &m.os)
-                    && cairn_fleet::eligibility::native_verdict_platform(verdict_platforms, &m.os)
+                admits(&m.name, &m.os, &m.arch)
+                    && cairn_fleet::eligibility::native_verdict_platform(
+                        verdict_platforms,
+                        &m.os,
+                        &m.arch,
+                    )
             })
             .map(|m| m.executor_id)
             .collect();
@@ -156,6 +161,7 @@ impl SelectionFleetInternal for Fleet {
                         admits(
                             &executor_public_name(entry),
                             &entry.advertisement.capabilities.os,
+                            &entry.advertisement.capabilities.arch,
                         ) && selector.is_none_or(|s| matches_selector(entry, s))
                             && cairn_fleet::eligibility::admits_verdict_platform(
                                 verdict_platforms,
@@ -167,10 +173,15 @@ impl SelectionFleetInternal for Fleet {
             );
             if !self.without_colocated_executor()
                 && !connections.values().any(|entry| entry.colocated)
-                && admits(LOCAL_EXECUTOR_NAME, std::env::consts::OS)
+                && admits(
+                    LOCAL_EXECUTOR_NAME,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                )
                 && cairn_fleet::eligibility::native_verdict_platform(
                     verdict_platforms,
                     std::env::consts::OS,
+                    std::env::consts::ARCH,
                 )
             {
                 candidates.push(COLOCATED_EXECUTOR_ID.to_string());

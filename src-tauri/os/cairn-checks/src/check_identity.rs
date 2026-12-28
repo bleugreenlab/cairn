@@ -183,6 +183,10 @@ pub fn gating_platform() -> &'static str {
     std::env::consts::OS
 }
 
+pub fn this_platform() -> String {
+    format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
 fn is_rust_check(command: &str) -> bool {
     command.contains("test:rust") || command.contains("cargo test") || command.contains("nextest")
 }
@@ -231,6 +235,14 @@ pub fn content_identity(
     field(&mut hasher, &CHECK_PARSER_VERSION.to_string());
     // WHY: each optional field below is appended only when present, so every key stored before the
     // field existed keeps its bytes.
+    if let Some(arch) = check
+        .executor
+        .as_ref()
+        .and_then(|selector| selector.arch.as_deref())
+    {
+        field(&mut hasher, "executor-arch");
+        field(&mut hasher, arch);
+    }
     if let Some(full_command) = check.full_command.as_deref() {
         field(&mut hasher, "full-command");
         field(&mut hasher, full_command);

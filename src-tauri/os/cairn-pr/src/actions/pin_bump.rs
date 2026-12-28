@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 
+use cairn_common::wire_vocabulary::{intersect_platforms, PlatformSpec};
 use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
 use cairn_db::turso::params;
 
@@ -29,6 +30,7 @@ pub(crate) struct BaseGateConfig {
 pub(crate) struct CollectedVerdict {
     pub check: String,
     pub platform: String,
+    pub arch: Option<String>,
     pub commit_sha: String,
     pub observation_id: String,
     pub disposition: String,
@@ -272,6 +274,12 @@ pub(crate) struct RequiredVerdict {
     pub platform: String,
 }
 
+impl CollectedVerdict {
+    fn ran_on(&self, platform: &str) -> bool {
+        PlatformSpec::of(platform).admits(&self.platform, self.arch.as_deref())
+    }
+}
+
 fn sole_modified_path(files: &[GraphFileChange]) -> Option<&str> {
     match files {
         [only] if only.status == "modified" => Some(only.path.as_str()),
@@ -308,6 +316,7 @@ fn required_verdicts(
                 .to_string(),
         });
     }
+    let mut required = Vec::new();
     for check in &spec.checks {
         let Some(command) = checks.get(check) else {
             return Err(PinBumpRefusal::VerdictMisconfigured {
@@ -322,24 +331,28 @@ fn required_verdicts(
                 reason: "declares no `verdictPlatforms`, so no platform's verdict can stand for the platforms a bump ships to".to_string(),
             });
         }
-        if let Some(untrusted) = platforms
-            .iter()
-            .find(|platform| !trusted.contains(platform))
-        {
-            return Err(PinBumpRefusal::VerdictMisconfigured {
+        for platform in &platforms {
+            let shared = intersect_platforms(trusted, std::slice::from_ref(platform));
+            let platform = match shared.as_slice() {
+                [] => {
+                    return Err(PinBumpRefusal::VerdictMisconfigured {
+                        check: check.clone(),
+                        reason: format!(
+                            "does not trust a {platform} verdict (`verdictPlatforms` is [{}]), so it cannot prove a bump that must pass on {platform}",
+                            trusted.join(", ")
+                        ),
+                    });
+                }
+                [only] => only.clone(),
+                _ => platform.clone(),
+            };
+            required.push(RequiredVerdict {
                 check: check.clone(),
-                reason: format!(
-                    "does not trust a {untrusted} verdict (`verdictPlatforms` is [{}]), so it cannot prove a bump that must pass on {untrusted}",
-                    trusted.join(", ")
-                ),
+                platform,
             });
         }
     }
-    Ok(spec
-        .verdict_lanes()
-        .into_iter()
-        .map(|(check, platform)| RequiredVerdict { check, platform })
-        .collect())
+    Ok(required)
 }
 
 pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBumpRefusal> {
@@ -495,7 +508,7 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
     let mut citations = Vec::with_capacity(required.len());
     for RequiredVerdict { check, platform } in required {
         let Some(verdict) = verdicts.iter().find(|verdict| {
-            verdict.check == check && verdict.platform == platform && &verdict.commit_sha == head
+            verdict.check == check && verdict.ran_on(&platform) && &verdict.commit_sha == head
         }) else {
             return Err(PinBumpRefusal::VerdictMissing {
                 check,
@@ -674,7 +687,7 @@ pub(crate) async fn head_verdicts(
         .filter_map(|RequiredVerdict { check, platform }| {
             let mut newest_first = recorded
                 .iter()
-                .filter(|verdict| &verdict.check == check && &verdict.platform == platform);
+                .filter(|verdict| &verdict.check == check && verdict.ran_on(platform));
             let newest = newest_first.clone().next();
             newest_first
                 .find(|verdict| answers_the_lane(verdict))
@@ -707,7 +720,7 @@ async fn commit_verdicts(
     let keys = (project_id.to_string(), commit.to_string(), checks.to_vec());
     let sql = format!(
         "SELECT a.check_name, o.verdict_platform, a.commit_sha, o.id, a.disposition,
-                o.verdict, o.failure_kind, c.target_results_json
+                o.verdict, o.failure_kind, c.target_results_json, o.verdict_arch
            FROM check_result_commit_aliases a
            JOIN check_result_observations o ON o.id = a.source_observation_id
            LEFT JOIN check_result_cache c
@@ -733,6 +746,7 @@ async fn commit_verdicts(
                     verdicts.push(CollectedVerdict {
                         check: row.text(0)?,
                         platform: row.opt_text(1)?.unwrap_or_default(),
+                        arch: row.opt_text(8)?,
                         commit_sha: row.text(2)?,
                         observation_id: row.text(3)?,
                         disposition: row.text(4)?,
@@ -992,6 +1006,7 @@ pinBumps:
         CollectedVerdict {
             check: check.to_string(),
             platform: platform.to_string(),
+            arch: Some("x86_64".to_string()),
             commit_sha: HEAD.to_string(),
             observation_id: format!("obs-{check}-{platform}"),
             disposition: "fresh".to_string(),
@@ -1375,6 +1390,30 @@ pinBumps:
             .verdicts
             .iter()
             .all(|citation| citation.platform != "windows"));
+    }
+
+    #[test]
+    fn pin_bump_takes_only_a_verdict_from_the_trusted_architecture() {
+        let on = |arch: &str| {
+            let mut inputs = inputs();
+            inputs.base_config = Ok(config(&CONFIG.replace(
+                "verdictPlatforms: [macos, linux]",
+                "verdictPlatforms: [macos, linux/x86_64]",
+            )));
+            for verdict in inputs.verdicts.as_mut().unwrap() {
+                verdict.arch = Some(arch.to_string());
+            }
+            evaluate(&inputs)
+        };
+        let evidence = on("x86_64").expect("an x86_64 verdict proves it");
+        assert!(evidence
+            .verdicts
+            .iter()
+            .any(|citation| citation.platform == "linux/x86_64"));
+        assert!(matches!(
+            on("aarch64").unwrap_err(),
+            PinBumpRefusal::VerdictMissing { platform, .. } if platform == "linux/x86_64"
+        ));
     }
 
     #[test]

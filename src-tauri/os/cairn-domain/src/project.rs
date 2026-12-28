@@ -1,5 +1,6 @@
 use cairn_common::duration::parse_duration_ms;
 use cairn_common::executor_protocol::{CellCommandClass, ExecutorSelector};
+use cairn_common::wire_vocabulary::{parse_platform, reduce_platforms, QUALIFIED_PLATFORMS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -136,22 +137,18 @@ where
     };
     let mut platforms = Vec::with_capacity(declared.len());
     for value in declared {
-        let platform = value.trim().to_ascii_lowercase();
-        if platform.is_empty() {
+        if value.trim().is_empty() {
             return Err(D::Error::custom(
                 "verdictPlatforms entries must not be blank",
             ));
         }
-        if !VERDICT_PLATFORMS.contains(&platform.as_str()) {
-            return Err(D::Error::custom(format!(
-                "unsupported verdict platform {value:?}; expected macos, linux, or windows"
-            )));
-        }
-        platforms.push(platform);
+        platforms.push(
+            parse_platform(&value).map_err(|error| {
+                D::Error::custom(format!("unsupported verdict platform: {error}"))
+            })?,
+        );
     }
-    platforms.sort();
-    platforms.dedup();
-    Ok(Some(platforms))
+    Ok(Some(reduce_platforms(platforms)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -595,7 +592,11 @@ impl CheckVocabulary {
             when: serde_variants::<CheckWhen>(),
             resource_class: serde_variants::<CheckResourceClass>(),
             tree: serde_variants::<CheckTree>(),
-            verdict_platforms: VERDICT_PLATFORMS.iter().map(|p| p.to_string()).collect(),
+            verdict_platforms: VERDICT_PLATFORMS
+                .iter()
+                .chain(&QUALIFIED_PLATFORMS)
+                .map(|p| p.to_string())
+                .collect(),
         }
     }
 
@@ -633,7 +634,8 @@ impl CheckVocabulary {
                 let serde_yaml::Value::String(value) = platform else {
                     continue;
                 };
-                let normalized = value.trim().to_ascii_lowercase();
+                let normalized =
+                    parse_platform(value).unwrap_or_else(|_| value.trim().to_ascii_lowercase());
                 if !normalized.is_empty() && !self.verdict_platforms.contains(&normalized) {
                     return unsupported(
                         "verdictPlatforms",
@@ -644,7 +646,9 @@ impl CheckVocabulary {
             }
         }
         if let Some(executor) = entry.get("executor") {
-            if deserialize_executor_selector(executor.clone()).is_err() {
+            let readable = deserialize_executor_selector(executor.clone())
+                .is_ok_and(|selector| selector.is_none_or(|s| s.validate_platform().is_ok()));
+            if !readable {
                 return unsupported("executor", render_inline(executor), Vec::new());
             }
         }
@@ -839,6 +843,41 @@ mod check_vocabulary_tests {
         assert_eq!(unsupported.field, "when");
         assert_eq!(unsupported.value, "landing");
         assert_eq!(unsupported.declared, declared);
+    }
+
+    #[test]
+    fn a_verdict_platform_may_name_an_architecture() {
+        let vocabulary = CheckVocabulary::this_build();
+        for (declared, read) in [
+            ("[linux/x86_64]", &["linux/x86_64"][..]),
+            (
+                "[Linux/amd64, macos/arm64]",
+                &["linux/x86_64", "macos/aarch64"],
+            ),
+            ("[linux/x86_64, linux]", &["linux"]),
+        ] {
+            let yaml = format!("command: x\nverdictPlatforms: {declared}\n");
+            let DeclaredCheck::Supported(check) =
+                read_declared_check(entry(&yaml), &vocabulary).unwrap()
+            else {
+                panic!("{yaml} must be supported");
+            };
+            assert_eq!(check.verdict_platforms.unwrap(), read, "{declared}");
+        }
+        for yaml in [
+            "command: x\nverdictPlatforms: [linux/riscv64]\n",
+            "command: x\nverdictPlatforms: [macos/x86_64]\n",
+            "command: x\nexecutor: {os: linux, arch: riscv64}\n",
+            "command: x\nexecutor: {name: fedora, arch: x86_64}\n",
+        ] {
+            assert!(
+                matches!(
+                    read_declared_check(entry(yaml), &vocabulary).unwrap(),
+                    DeclaredCheck::Unsupported(_)
+                ),
+                "{yaml}"
+            );
+        }
     }
 
     #[test]

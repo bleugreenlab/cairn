@@ -423,10 +423,7 @@ pub fn detached_candidate_rejection(
             .name
             .as_deref()
             .is_some_and(|name| !executor_names_match(name, &machine.name))
-            || selector
-                .os
-                .as_deref()
-                .is_some_and(|os| !os.eq_ignore_ascii_case(&machine.os))
+            || !selector.admits_platform(&machine.os, &machine.arch)
     }) {
         return PlacementRejectionReason::SelectorMismatch {
             requested: scope
@@ -435,9 +432,10 @@ pub fn detached_candidate_rejection(
                 .unwrap_or_default(),
         };
     }
-    if !native_verdict_platform(scope.verdict_platforms, &machine.os) {
+    if !native_verdict_platform(scope.verdict_platforms, &machine.os, &machine.arch) {
         return PlacementRejectionReason::UntrustedVerdictPlatform {
             os: machine.os.clone(),
+            arch: machine.arch.clone(),
             trusted: scope.verdict_platforms.to_vec(),
         };
     }
@@ -559,9 +557,8 @@ pub fn absent_enrolled_inventory(
             if let Some(name) = selector.and_then(|selector| selector.name.as_deref()) {
                 return machine.name == name;
             }
-            let selector_os = selector.and_then(|selector| selector.os.as_deref());
-            selector_os.is_none_or(|os| os.eq_ignore_ascii_case(&machine.os))
-                && native_verdict_platform(&request.verdict_platforms, &machine.os)
+            selector.is_none_or(|selector| selector.admits_platform(&machine.os, &machine.arch))
+                && native_verdict_platform(&request.verdict_platforms, &machine.os, &machine.arch)
         })
         .map(|machine| {
             let reason = detached_candidate_rejection(machine, request, unix_time_ms());
@@ -588,29 +585,31 @@ pub fn absent_enrolled_inventory(
         return String::new();
     }
     if targeted {
-        if let Some(os) = selector.and_then(|selector| selector.os.as_deref()).or(
-            match request.verdict_platforms.as_slice() {
-                [only] => Some(only.as_str()),
-                _ => None,
-            },
-        ) {
-            let attached_on_os = connections.values().any(|entry| {
+        let selected = selector.filter(|selector| selector.platform_label().is_some());
+        let platform =
+            selected
+                .and_then(ExecutorSelector::platform_label)
+                .or_else(|| match request.verdict_platforms.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                });
+        if let Some(platform) = platform {
+            let attached = connections.values().any(|entry| {
+                let capabilities = &entry.advertisement.capabilities;
                 !entry.sender.is_closed()
-                    && if selector
-                        .and_then(|selector| selector.os.as_deref())
-                        .is_some()
-                    {
-                        entry.advertisement.capabilities.os.eq_ignore_ascii_case(os)
-                    } else {
-                        admits_verdict_platform(
+                    && match selected {
+                        Some(selector) => {
+                            selector.admits_platform(&capabilities.os, &capabilities.arch)
+                        }
+                        None => admits_verdict_platform(
                             &request.verdict_platforms,
                             &request.cross_verdict_targets,
-                            &entry.advertisement.capabilities,
-                        )
+                            capabilities,
+                        ),
                     }
             });
-            if !attached_on_os {
-                return format!("No enrolled machine on {os} exists.");
+            if !attached {
+                return format!("No enrolled machine on {platform} exists.");
             }
         }
     }
@@ -1437,6 +1436,89 @@ mod policy_tests {
     }
 
     #[test]
+    fn a_qualified_verdict_platform_takes_only_its_architecture() {
+        let mut request = spillable_request();
+        let on = |arch: &str| {
+            let (id, mut entry) = fleet_entry("sp1", "linux", 0, &[]);
+            Arc::make_mut(&mut entry.advertisement).capabilities.arch = arch.into();
+            (id, entry)
+        };
+        let attached = |request: &CellRequest, arch: &str| {
+            crate::connection::candidate_rejection(
+                &on(arch).1,
+                crate::eligibility::PlacementScope::of(request),
+                NOW,
+            )
+        };
+        let detached = |request: &CellRequest, arch: &str| {
+            let mut machine = fleet_entry_enrolled("sp1");
+            machine.arch = arch.into();
+            detached_candidate_rejection(&machine, request, NOW)
+        };
+        let untrusted = |reason: &PlacementRejectionReason| {
+            matches!(
+                reason,
+                PlacementRejectionReason::UntrustedVerdictPlatform { .. }
+            )
+        };
+
+        request.verdict_platforms = vec!["linux/x86_64".into()];
+        for reason in [
+            attached(&request, "aarch64").expect("an aarch64 machine cannot answer"),
+            detached(&request, "aarch64"),
+        ] {
+            assert_eq!(
+                reason.describe(),
+                "runs linux/aarch64, and this verdict counts only from linux/x86_64"
+            );
+        }
+        assert!(!attached(&request, "x86_64").is_some_and(|reason| untrusted(&reason)));
+        assert!(!untrusted(&detached(&request, "x86_64")));
+
+        request.verdict_platforms = vec!["linux".into()];
+        for arch in ["x86_64", "aarch64"] {
+            assert!(!attached(&request, arch).is_some_and(|reason| untrusted(&reason)));
+            assert!(!untrusted(&detached(&request, arch)));
+        }
+
+        request.verdict_platforms.clear();
+        request.executor = Some(ExecutorSelector {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            ..ExecutorSelector::default()
+        });
+        let mismatched = |reason: &PlacementRejectionReason| matches!(reason, PlacementRejectionReason::SelectorMismatch { requested } if requested == "os linux/x86_64");
+        assert!(attached(&request, "aarch64").is_some_and(|reason| mismatched(&reason)));
+        assert!(mismatched(&detached(&request, "aarch64")));
+        assert!(!attached(&request, "x86_64").is_some_and(|reason| mismatched(&reason)));
+        assert!(!mismatched(&detached(&request, "x86_64")));
+    }
+
+    #[test]
+    fn a_request_for_an_absent_architecture_never_waits_on_the_other() {
+        let fleet = crate::runtime::FleetRuntime::<()>::default().open_admission_for_test();
+        let (id, mut arm) = fleet_entry("sp1", "linux", 0, &[]);
+        Arc::make_mut(&mut arm.advertisement).capabilities.arch = "aarch64".into();
+        fleet.connections.lock().insert(id, arm);
+        fleet.declare_enrolled_remote("sp2", "sp2", "linux", "aarch64");
+        fleet
+            .connections
+            .lock()
+            .extend([fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[])]);
+        let platforms = ["linux/x86_64".to_string()];
+        assert!(matches!(
+            fleet.unplaceable_reason(None, &platforms, &[]),
+            Some(UnplaceableReason::NoCapableMachine(_))
+        ));
+        assert_eq!(
+            fleet.unplaceable_reason(None, &["linux".to_string()], &[]),
+            None
+        );
+        fleet.declare_enrolled_remote("fedora", "fedora", "linux", "x86_64");
+        assert_eq!(fleet.unplaceable_reason(None, &platforms, &[]), None);
+    }
+
+    #[test]
     fn a_detached_leased_machine_keeps_non_holder_work_waiting_on_the_lease() {
         let mut request = spillable_request();
         request.requesting_job_id = Some("someone-else".into());
@@ -2030,11 +2112,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
         if selector.is_none() && verdict_platforms.is_empty() {
             return None;
         }
-        let admits_os = |os: &str| {
-            selector
-                .and_then(|selector| selector.os.as_deref())
-                .is_none_or(|wanted| wanted.eq_ignore_ascii_case(os))
-                && native_verdict_platform(verdict_platforms, os)
+        let admits_platform = |os: &str, arch: &str| {
+            selector.is_none_or(|selector| selector.admits_platform(os, arch))
+                && native_verdict_platform(verdict_platforms, os, arch)
         };
         let admits_name = |name: &str| {
             selector
@@ -2044,10 +2124,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
         // WHY: read before the connection lock is taken: it takes that lock and the enrollment lock
         // one at a time, and must not nest inside either.
         let unattached = self.unattached_enrolled_remotes();
-        if unattached
-            .iter()
-            .any(|machine| admits_name(&machine.name) && admits_os(&machine.os))
-        {
+        if unattached.iter().any(|machine| {
+            admits_name(&machine.name) && admits_platform(&machine.os, &machine.arch)
+        }) {
             return None;
         }
         let connections = self.connections.lock();
@@ -2064,7 +2143,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         if !self.without_colocated_executor()
             && !connections.values().any(|entry| entry.colocated)
             && admits_name(LOCAL_EXECUTOR_NAME)
-            && admits_os(std::env::consts::OS)
+            && admits_platform(std::env::consts::OS, std::env::consts::ARCH)
         {
             return None;
         }

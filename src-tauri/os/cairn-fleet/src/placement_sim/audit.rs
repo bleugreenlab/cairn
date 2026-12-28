@@ -64,7 +64,11 @@ pub(super) fn hard_violations(
     {
         violations.push("mobility");
     }
-    if !entry.verdict_platforms.is_empty() && !entry.verdict_platforms.contains(&machine.os) {
+    if !crate::eligibility::native_verdict_platform(
+        &entry.verdict_platforms,
+        &machine.os,
+        &machine.arch,
+    ) {
         violations.push("verdict_platform");
     }
     if !era.admits(entry, machine) {

@@ -92,6 +92,7 @@ async fn record_at(
     now_ms: i64,
 ) -> DbResult<Recorded> {
     let report = CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "linux",
         kind: LaneVerdict::PerTest,
@@ -134,6 +135,7 @@ async fn record_verdict_in_home(
     home: Option<&Path>,
 ) -> DbResult<String> {
     let report = CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "linux",
         kind: LaneVerdict::PerTest,
@@ -329,6 +331,7 @@ async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
     assert!(!evidence.contains("Bracket-derived suspected introduction"));
     let bracket = Bracket::default();
     let mut report = CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "linux",
         kind: LaneVerdict::PerTest,
@@ -355,6 +358,7 @@ async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
     exit_row.output_tail = "CONFIG-EXIT-DIAGNOSTIC".into();
     let exit_verdict = CadenceVerdict::Complete(exit_row);
     let exit_report = CadenceReport {
+        counts: &[],
         check: "exit-check",
         kind: LaneVerdict::Exit,
         verdict: &exit_verdict,
@@ -433,6 +437,7 @@ async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
     unrelated_row.input_hash = before.input_hash.clone();
     let unrelated_verdict = CadenceVerdict::Complete(unrelated_row);
     let unrelated_report = CadenceReport {
+        counts: &[],
         verdict: &unrelated_verdict,
         ..report
     };
@@ -499,6 +504,7 @@ async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
     };
     let instrument_verdict = CadenceVerdict::Complete(instrumented);
     let instrument_report = CadenceReport {
+        counts: &[],
         verdict: &instrument_verdict,
         comparison: &instrument_comparison,
         ..report
@@ -553,6 +559,7 @@ async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
         db.execute("INSERT OR REPLACE INTO workspace_config_cadence_passes(project_id,code_sha,config_sha,previous_code_sha,previous_config_sha) VALUES('p',?1,?2,?1,?3)", (row.commit.clone(), after_sha.to_string(), before_sha.to_string())).await.unwrap();
         let baseline = CadenceVerdict::Complete(row);
         let baseline_report = CadenceReport {
+            counts: &[],
             verdict: &baseline,
             comparison: &Comparison::Baseline,
             ..report
@@ -1118,6 +1125,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
         .await,
     );
     let report = CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "linux",
         kind: LaneVerdict::PerTest,
@@ -1142,6 +1150,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
             .is_none()
     );
     let resolved_report = CadenceReport {
+        counts: &[],
         bracket: &resolved,
         ..report
     };
@@ -1174,6 +1183,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
         };
         let verdict = CadenceVerdict::Complete(red);
         let moved = CadenceReport {
+            counts: &[],
             verdict: &verdict,
             comparison: &compared,
             ..report
@@ -1194,6 +1204,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
     }
     let cross = Comparison::OtherExecutor { previous };
     let cross_report = CadenceReport {
+        counts: &[],
         comparison: &cross,
         ..report
     };
@@ -1483,6 +1494,7 @@ async fn generic_lane_prose_does_not_capture_execution_owned_death() {
         .unwrap();
     let spawn = LaneVerdict::Exit.classify(load_row(&db, "proj", "spawn", &names).await.unwrap());
     let report = CadenceReport {
+        counts: &[],
         check: "external-host",
         platform: "linux",
         kind: LaneVerdict::Exit,
@@ -1586,6 +1598,7 @@ async fn record_placement_death(
 ) -> DbResult<String> {
     let verdict = CadenceVerdict::Death { row: None, cause };
     let report = CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "macos",
         kind: LaneVerdict::PerTest,
@@ -1761,6 +1774,7 @@ async fn unchanged_placement_cause_with_moved_inventory_attaches_one_incident_ac
     let comparison = Comparison::Baseline;
     let bracket = Bracket::default();
     let report = CadenceReport {
+        counts: &[],
         check: "ambiguous",
         platform: "linux",
         kind: LaneVerdict::PerTest,
@@ -1882,6 +1896,7 @@ async fn rowless_macos_death(db: &LocalDb, cause: &str, attempt: &str) -> DbResu
         cause: cause.into(),
     };
     let report = CadenceReport {
+        counts: &[],
         check: "rust-tests",
         platform: "macos",
         kind: LaneVerdict::PerTest,

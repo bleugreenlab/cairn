@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector, BATCH_EXECUTOR_ENV};
 use cairn_common::protocol::CallbackRequest;
+use cairn_common::wire_vocabulary::PlatformSpec;
 use cairn_mcp_server::output::assemble_reminders;
 use cairn_mcp_server::schemas::ReadFileInput;
 use cairn_mcp_server::CairnMcpServer;
@@ -442,10 +443,12 @@ fn check_placement(
     inherited: Option<String>,
 ) -> Option<CheckPlacement> {
     if os.is_some() || executor.is_some() {
+        let platform = os.as_deref().map(PlatformSpec::of);
         return Some(CheckPlacement {
             selector: ExecutorSelector {
                 name: executor,
-                os,
+                os: platform.map(|platform| platform.os.to_string()),
+                arch: platform.and_then(|platform| platform.arch.map(str::to_string)),
                 ..ExecutorSelector::default()
             },
             source: CheckSelectorSource::Explicit,
@@ -1524,6 +1527,19 @@ mod tests {
                 "executor": { "os": "linux" },
                 "selectorSource": "explicit"
             })
+        );
+        let qualified = check_placement(Some("linux/x86_64".into()), None, None).unwrap();
+        let request = check_request_filing(
+            &filing_client(),
+            &suites,
+            None,
+            false,
+            false,
+            Some(&qualified),
+        );
+        assert_eq!(
+            request.payload["changes"][0]["payload"]["executor"],
+            serde_json::json!({ "os": "linux", "arch": "x86_64" })
         );
         let inherited = check_placement(None, None, Some(r#"{"name":"fedora"}"#.into())).unwrap();
         let request = check_request_filing(

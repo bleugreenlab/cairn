@@ -683,6 +683,7 @@ note: function defined here
 
         insert_break().await.unwrap();
         let lane = CadenceLane {
+            counts: Vec::new(),
             check: "macos-compile".into(),
             compile_evidence: true,
             platform: host.into(),

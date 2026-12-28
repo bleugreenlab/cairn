@@ -1,5 +1,6 @@
 use crate::check_parsers::{CheckPhases, ParsedCheckResult};
 use crate::failure::CheckFailureKind;
+use cairn_common::wire_vocabulary::{platforms_admit, PlatformSpec};
 use cairn_config::project_settings::CheckCommand;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
@@ -450,20 +451,17 @@ pub async fn latest_lint_tree_findings_conn(
         Value::Text(check_name.to_string()),
         Value::Text(input_hash.to_string()),
     ];
-    values.extend(
-        verdict_platforms
-            .iter()
-            .map(|platform| Value::Text(platform.clone())),
-    );
+    let (platform_predicate, platforms) =
+        cairn_db::sql::verdict_platform_in("", verdict_platforms, 4);
+    values.extend(platforms);
     let sql = format!(
         "SELECT target_results_json
            FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
           WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
-            AND verdict_platform IN ({})
+            AND {platform_predicate}
             AND {} AND failure_kind IS NULL AND target_results_json IS NOT NULL
             {}
           ORDER BY ran_at DESC",
-        numbered_placeholders(4, verdict_platforms.len()),
         RowFamily::Verdict.predicate("row_family"),
         if workspace_provenance {
             "AND config_source = 'workspace' AND config_project_id = ?1"
@@ -885,7 +883,8 @@ pub fn get_exact_check_observation(
                     .query(
                         "SELECT verdict, verdict_result_json, verdict_platform, executor_id,
                                 json_object('source',config_source,'commit',defined_by_commit_sha,
-                                            'project',config_project_id,'store',config_store_sha)
+                                            'project',config_project_id,'store',config_store_sha),
+                                verdict_arch
                            FROM check_result_observations
                           WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
                             AND input_hash=?4 AND tree_hash=?5 AND result_schema_version=?6
@@ -906,9 +905,10 @@ pub fn get_exact_check_observation(
                     )
                     .await?;
                 while let Some(row) = rows.next().await? {
-                    if !row
-                        .opt_text(2)?
-                        .is_some_and(|platform| owned.verdict_platforms.contains(&platform))
+                    let arch = row.opt_text(5)?;
+                    if !row.opt_text(2)?.is_some_and(|os| {
+                        platforms_admit(&owned.verdict_platforms, &os, arch.as_deref())
+                    })
                         || read_revision(&row, 4)?.as_ref() != Some(&owned.governing_revision)
                     {
                         continue;
@@ -929,19 +929,16 @@ pub fn get_exact_check_observation(
 }
 
 fn reusable_check_result_sql(
-    platforms: usize,
+    platforms: &[String],
     executors: Option<usize>,
     config_source: &str,
 ) -> String {
-    let placeholders = (0..platforms)
-        .map(|i| format!("?{}", i + 7))
-        .collect::<Vec<_>>()
-        .join(",");
+    let (platform_predicate, _) = cairn_db::sql::verdict_platform_in("o.", platforms, 7);
     let executor_predicate = match executors {
         Some(executors) => format!(
             "AND o.executor_id IN ({})",
             (0..executors)
-                .map(|i| format!("?{}", i + 7 + platforms))
+                .map(|i| format!("?{}", i + 7 + platforms.len()))
                 .collect::<Vec<_>>()
                 .join(",")
         ),
@@ -960,7 +957,7 @@ fn reusable_check_result_sql(
           WHERE c.project_id=?1 AND c.check_name=?2 AND c.input_hash=?3
             AND c.result_schema_version=?4 AND o.check_semantics_id=?5
             AND o.verdict_environment_hash=?6
-            AND o.verdict_platform IN ({placeholders})
+            AND {platform_predicate}
             {executor_predicate}
             AND {} AND c.failure_kind IS NULL AND o.reusable=1
             AND o.complete=1 AND o.failure_kind IS NULL
@@ -986,7 +983,7 @@ pub async fn get_reusable_check_result_conn(
         return Ok(None);
     }
     let sql = reusable_check_result_sql(
-        lookup.verdict_platforms.len(),
+        lookup.verdict_platforms,
         lookup.executor_ids.map(<[String]>::len),
         revision_source(lookup.governing_revision),
     );
@@ -1105,10 +1102,10 @@ impl InfraScopes {
     }
 
     fn platform_head(&self, platform: Option<&str>) -> Option<String> {
-        let platform = platform?;
+        let platform = PlatformSpec::of(platform?);
         self.platform_heads
             .iter()
-            .find(|(os, _)| os.eq_ignore_ascii_case(platform))
+            .find(|(counted, _)| PlatformSpec::of(counted).covers(platform))
             .map(|(_, scope)| scope.clone())
     }
 
@@ -3766,6 +3763,7 @@ pub async fn get_check_observation_number_conn(
 pub struct ObservationMachine {
     pub executor_id: Option<String>,
     pub verdict_platform: Option<String>,
+    pub verdict_arch: Option<String>,
     pub toolchain_fingerprint: Option<String>,
 }
 
@@ -3780,13 +3778,14 @@ pub fn get_check_observation_machine(
             let keys = keys.clone();
             Box::pin(async move {
                 let mut rows = conn.query(
-                    "SELECT executor_id, verdict_platform, toolchain_fingerprint FROM check_result_observations WHERE project_id=?1 AND id=?2",
+                    "SELECT executor_id, verdict_platform, toolchain_fingerprint, verdict_arch FROM check_result_observations WHERE project_id=?1 AND id=?2",
                     params![keys.0.as_str(), keys.1.as_str()],
                 ).await?;
                 match rows.next().await? {
                     Some(row) => Ok(Some(ObservationMachine {
                         executor_id: row.opt_text(0)?,
                         verdict_platform: row.opt_text(1)?,
+                        verdict_arch: row.opt_text(3)?,
                         toolchain_fingerprint: row.opt_text(2)?,
                     })),
                     None => Ok(None),
@@ -4223,7 +4222,7 @@ pub mod tests {
             ("head rows", head_rows_sql(), 5),
             (
                 "reusable verdict",
-                reusable_check_result_sql(2, Some(1), "in_tree"),
+                reusable_check_result_sql(&["linux".into(), "macos".into()], Some(1), "in_tree"),
                 9,
             ),
             ("passing row", passing_row_sql(), 3),
@@ -5376,6 +5375,21 @@ pub mod tests {
             .map(|scope| scope.platform.as_deref())
             .collect();
         assert_eq!(platforms, vec![Some("linux"), Some("macos")]);
+    }
+    #[test]
+    fn a_qualified_platform_head_is_charged_only_by_its_architecture() {
+        let scopes = platform_scopes(&["linux/x86_64", "macos"]);
+        let charged =
+            |platform| scopes.scope_for(InfraRepairDomain::HeadOnPlatform, None, Some(platform));
+        assert_eq!(
+            charged("linux/x86_64"),
+            infra_platform_head_scope("job-test", "commit-test", "linux/x86_64")
+        );
+        assert_eq!(charged("linux/aarch64"), scopes.head);
+        assert_eq!(
+            charged("macos/aarch64"),
+            infra_platform_head_scope("job-test", "commit-test", "macos")
+        );
     }
     #[test]
     fn a_platform_head_is_charged_and_cleared_only_by_its_own_platform() {
@@ -8633,6 +8647,52 @@ pub mod tests {
         assert_eq!(reused.source_observation_id, "obs-trust");
         assert_eq!(reused.environment_fingerprint, "declared-env");
     }
+    #[tokio::test]
+    async fn a_qualified_platform_is_answered_only_by_its_recorded_architecture() {
+        for (recorded, qualified_answers) in [
+            (Some("x86_64"), true),
+            (Some("aarch64"), false),
+            (None, false),
+        ] {
+            let db = cache_db().await;
+            let mut source = observation("obs-arch", "commit-a", "declared-env");
+            source.verdict_platform = Some("linux".into());
+            source.verdict_arch = recorded.map(str::to_string);
+            record_fresh_check_observation(db.clone(), source).unwrap();
+            let revision = ConfigRevision::InTreeCommit("commit-a".into());
+            let answers = |platforms: &[&str]| {
+                let platforms: Vec<String> = platforms.iter().map(|p| p.to_string()).collect();
+                let lookup = || ReusableCheckLookup {
+                    governing_revision: &revision,
+                    project_id: "project-a",
+                    check_name: "rust",
+                    input_hash: "input-rust",
+                    verdict_platforms: &platforms,
+                    executor_ids: None,
+                    check_semantics_id: cairn_checkenv::check_semantics_identity(),
+                    verdict_environment_hash: "declared-env",
+                    result_schema_version: 1,
+                };
+                (
+                    get_reusable_check_result(db.clone(), lookup())
+                        .unwrap()
+                        .is_some(),
+                    get_exact_check_observation(db.clone(), lookup(), "commit-a", "tree-commit-a")
+                        .unwrap()
+                        .is_some(),
+                )
+            };
+            assert_eq!(answers(&["linux"]), (true, true), "{recorded:?}");
+            for platforms in [&["linux/x86_64"][..], &["linux/x86_64", "macos"]] {
+                assert_eq!(
+                    answers(platforms),
+                    (qualified_answers, qualified_answers),
+                    "{recorded:?} for {platforms:?}"
+                );
+            }
+        }
+    }
+
     async fn reused_by_key_and_exactly(
         runner_build: Option<&str>,
         semantics: Option<&str>,

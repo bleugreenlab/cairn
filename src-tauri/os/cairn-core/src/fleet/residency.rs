@@ -795,11 +795,12 @@ pub(crate) fn refuse_runner_secret_in_start(
 
 pub fn parse_resident_selector(value: &serde_json::Value) -> Result<ExecutorSelector, String> {
     let selector: ExecutorSelector = serde_json::from_value(value.clone()).map_err(|_| {
-        "payload.executor takes `name` (one machine, as cairn://executors lists it) or `os` (any machine on that platform), optionally with `requiredToolchains`".to_string()
+        "payload.executor takes `name` (one machine, as cairn://executors lists it) or `os` (any machine on that platform), optionally with `arch` and `requiredToolchains`".to_string()
     })?;
     if selector.requires_macos_nested_sandbox_write || selector.containment.is_some() {
         return Err(
-            "payload.executor takes `name`, `os`, and `requiredToolchains` only".to_string(),
+            "payload.executor takes `name`, `os`, `arch`, and `requiredToolchains` only"
+                .to_string(),
         );
     }
     selector

@@ -163,7 +163,7 @@ pub(crate) fn parse_selector(value: &serde_json::Value) -> Result<ExecutorSelect
     let selector = crate::fleet::residency::parse_resident_selector(value)?;
     if let Some(name) = &selector.name {
         return Err(format!(
-            "payload.executor: a placement default never names a machine ({{name:\"{name}\"}}), because every later batch would queue behind that one host. Omit the default and let Cairn place each batch, or set {{os:\"...\"}} (optionally with requiredToolchains) when the work genuinely needs a platform. Keep state that must stay on one host in a `cairn:~/terminal/<slug>` or `cairn:~/repl/<slug>`, and name a machine on a single run call (`executor:{{name:\"{name}\"}}`) for host-specific debugging."
+            "payload.executor: a placement default never names a machine ({{name:\"{name}\"}}), because every later batch would queue behind that one host. Omit the default and let Cairn place each batch, or set {{os:\"...\"}} (optionally with arch or requiredToolchains) when the work genuinely needs a platform. Keep state that must stay on one host in a `cairn:~/terminal/<slug>` or `cairn:~/repl/<slug>`, and name a machine on a single run call (`executor:{{name:\"{name}\"}}`) for host-specific debugging."
         ));
     }
     if let Some(os) = &selector.os {

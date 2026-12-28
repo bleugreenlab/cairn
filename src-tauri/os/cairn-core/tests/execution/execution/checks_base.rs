@@ -646,6 +646,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_qualified_lane_is_compared_with_its_own_architecture() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = ledger_db(&temp).await;
+        let insert = |id: &str, commit: &str, arch: &str, ran_at: i64, verdict: &str| {
+            let (exit_code, status) = if verdict == "passed" {
+                (0, "passed")
+            } else {
+                (100, "failed")
+            };
+            format!(
+                "INSERT INTO check_result_observations
+                   (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                    environment_fingerprint, exit_code, verdict, complete, reusable,
+                    parser_version, result_schema_version, ran_at, duration_ms, job_id,
+                    cadence, output_tail, executor_id, verdict_platform, verdict_arch,
+                    public_handle, selection)
+                 VALUES('{id}','p','{commit}','{BASE_TREE}','rust-tests','i-{id}','env',{exit_code},
+                        '{verdict}',1,1,1,1,{ran_at},5,'main:p','main','','host','linux','{arch}',
+                        'h-{id}','full');
+                 INSERT INTO check_test_results (observation_id, test_id, status, failure_excerpt)
+                 VALUES('{id}','core a','{status}','boom');"
+            )
+        };
+        db.execute_script(insert("arm", "base", "aarch64", 9, "failed"))
+            .await
+            .unwrap();
+        let lane = failures(&["core a"]);
+        let on = |trusted: &'static str| {
+            let (db, lane) = (&db, &lane);
+            async move {
+                attribute_trusting(db, "linux", &[trusted], &chain(1), Some(BASE_TREE), lane).await
+            }
+        };
+        assert_eq!(on("linux").await.red_at_base, names(&["core a"]));
+        assert_eq!(
+            on("linux/x86_64").await.base_row,
+            BaseRow::Absent,
+            "an aarch64 red is not this lane's base, by commit or by tree"
+        );
+        db.execute_script(insert("x86", "base", "x86_64", 2, "passed"))
+            .await
+            .unwrap();
+        let qualified = on("linux/x86_64").await;
+        assert_eq!(qualified.green_at_base, names(&["core a"]));
+        assert!(qualified.red_at_base.is_empty());
+    }
+
+    #[tokio::test]
     async fn the_887889f3_pair_reads_red_at_base_on_linux_and_unknown_on_macos() {
         let temp = tempfile::tempdir().unwrap();
         let db = ledger_db(&temp).await;

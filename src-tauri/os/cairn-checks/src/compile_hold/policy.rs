@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use cairn_common::wire_vocabulary::PlatformSpec;
+
 use crate::failure::{CompileTarget, CompileTargets};
 use crate::inputs::RustCompileProof;
 
@@ -63,8 +65,11 @@ pub fn covered_platforms_with_recovery<'a>(
         let Some(failure_depth) = depth.get(failure.commit.as_str()) else {
             return false;
         };
+        // WHY: a recorded compile names only its OS, so any pass on that OS releases a lane that
+        // requires an architecture; a hold must never outlast evidence that may clear it.
+        let os = PlatformSpec::of(platform).os;
         passes.iter().any(|pass| {
-            pass.platform == platform
+            pass.platform == os
                 && (depth
                     .get(pass.commit.as_str())
                     .is_some_and(|d| d < failure_depth)

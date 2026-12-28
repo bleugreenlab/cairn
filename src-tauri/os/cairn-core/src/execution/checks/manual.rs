@@ -854,7 +854,7 @@ pub(super) async fn resolve_revision_contract(
         check_name,
         check,
         placement_override,
-        |name| orch.fleet.executor_os_named(name),
+        |name| orch.fleet.executor_platform_named(name),
         |name| {
             orch.fleet.executor_ids_named(name).iter().any(|id| {
                 orch.fleet.machine_role(id)
@@ -2450,6 +2450,12 @@ pub(super) fn enrich_manual_check_result(
     placement: &crate::execution::check_placement::EffectiveCheckPlacement,
     instruments: &[String],
 ) {
+    let ran_on = machine.as_ref().and_then(|machine| {
+        cairn_common::wire_vocabulary::platform_label(
+            machine.verdict_platform.as_deref(),
+            machine.verdict_arch.as_deref(),
+        )
+    });
     if let Some(machine) = machine {
         result.executor = machine.executor_id.map(|id| CheckMachine {
             name: orch.fleet.executor_name_for_text(&id),
@@ -2474,7 +2480,7 @@ pub(super) fn enrich_manual_check_result(
         result.placement_unmet = unmet_placement(
             placement,
             result.executor.as_ref(),
-            result.verdict_platform.as_deref(),
+            ran_on.as_deref().or(result.verdict_platform.as_deref()),
         );
     }
     if result.placement_unmet.is_some() {
@@ -2496,7 +2502,7 @@ pub(crate) async fn recover_manual_check_result(
             format!("SELECT h.commit_sha,h.tree_hash,h.input_hash,h.disposition,{},
                     o.id,o.number,o.check_name,o.environment_fingerprint,o.reusable,o.ran_at,
                     o.exit_code,o.verdict,o.failure_kind,o.verdict_result_json,o.output_tail,o.duration_ms,
-                    o.executor_id,o.verdict_platform,o.toolchain_fingerprint
+                    o.executor_id,o.verdict_platform,o.toolchain_fingerprint,o.verdict_arch
                FROM check_requests h
                JOIN check_result_observations o ON o.project_id=h.project_id
                 AND o.check_name=h.suite AND o.input_hash=h.input_hash
@@ -2553,7 +2559,8 @@ pub(crate) async fn recover_manual_check_result(
         );
         result.selection = selection;
         let machine = crate::execution::cache::ObservationMachine {
-            executor_id, verdict_platform: row.opt_text(18)?, toolchain_fingerprint: row.opt_text(19)?,
+            executor_id, verdict_platform: row.opt_text(18)?, verdict_arch: row.opt_text(20)?,
+            toolchain_fingerprint: row.opt_text(19)?,
         };
         Ok((result, machine, context))
     })).await.map_err(|error| format!("could not recover recorded manual check: {error}"))?;

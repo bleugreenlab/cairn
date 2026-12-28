@@ -76,6 +76,19 @@ pub fn normalize_executor_shorthand(
             "`{location}` is a blank string: omit it to let Cairn place the batch, or name one platform ({platforms}) or write {{os:\"...\"}}; {{name:\"...\"}} pins one machine for host-specific work"
         ));
     }
+    if trimmed.contains('/') {
+        let platform = crate::wire_vocabulary::parse_platform(trimmed)
+            .map_err(|error| format!("`{location}` {error}"))?;
+        let spec = crate::wire_vocabulary::PlatformSpec::of(&platform);
+        let canonical = serde_json::json!({ "os": spec.os, "arch": spec.arch });
+        let adjustment = crate::adjustment::Adjustment::new(
+            location,
+            value.to_string(),
+            canonical.to_string(),
+            EXECUTOR_SHORTHAND_REASON,
+        );
+        return Ok(Some((canonical, adjustment)));
+    }
     let platform = EXECUTOR_PLATFORMS
         .iter()
         .find(|platform| platform.eq_ignore_ascii_case(trimmed));
@@ -152,6 +165,7 @@ mod tests {
         for (raw, expected) in [
             ("macos", json!({"os": "macos"})),
             ("  Windows ", json!({"os": "windows"})),
+            ("linux/amd64", json!({"os": "linux", "arch": "x86_64"})),
             ("bginf-studio", json!({"name": "bginf-studio"})),
             ("BGInf Studio", json!({"name": "bginf-studio"})),
             ("fedora", json!({"name": "fedora"})),
@@ -166,6 +180,7 @@ mod tests {
         for (raw, refusal) in [
             ("   ", "blank"),
             ("---", "names neither"),
+            ("macos/x86_64", "macos/aarch64"),
             ("nowhere", "known: bginf-studio, fedora, linux, local, twin"),
             ("linux", "{os:\"linux\"}"),
             ("twin", "matches 2 machines"),

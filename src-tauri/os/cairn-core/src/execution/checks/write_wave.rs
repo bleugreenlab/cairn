@@ -1656,7 +1656,7 @@ async fn drive_write_wave_prepared(
                 &keyed,
                 &checks,
                 &miss_indices,
-                crate::execution::check_identity::gating_platform(),
+                &crate::execution::check_identity::this_platform(),
                 &orch
                     .fleet
                     .executor_name_for_text(crate::fleet::COLOCATED_EXECUTOR_ID),
@@ -1738,7 +1738,7 @@ async fn drive_write_wave_prepared(
                 &keyed,
                 &checks,
                 &miss_indices,
-                crate::execution::check_identity::gating_platform(),
+                &crate::execution::check_identity::this_platform(),
                 &orch
                     .fleet
                     .executor_name_for_text(crate::fleet::COLOCATED_EXECUTOR_ID),
@@ -2510,10 +2510,9 @@ pub fn split_write_wave(
             continue;
         };
         let platforms = crate::execution::check_identity::verdict_platforms(check);
+        let cell = cairn_common::wire_vocabulary::PlatformSpec::of(write_cell_platform);
         if platforms.is_empty()
-            || platforms
-                .iter()
-                .any(|platform| platform.eq_ignore_ascii_case(write_cell_platform))
+            || cairn_common::wire_vocabulary::platforms_admit(&platforms, cell.os, cell.arch)
         {
             split.fixers.push(index);
         } else {

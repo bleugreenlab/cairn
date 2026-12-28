@@ -420,3 +420,197 @@ pub struct CommandTeardown {
 }
 
 pub const EXECUTOR_PLATFORMS: [&str; 3] = ["linux", "macos", "windows"];
+
+pub const EXECUTOR_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+
+pub const QUALIFIED_PLATFORMS: [&str; 4] = [
+    "linux/x86_64",
+    "linux/aarch64",
+    "macos/aarch64",
+    "windows/x86_64",
+];
+
+pub fn canonical_arch(arch: &str) -> Option<&'static str> {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformSpec<'a> {
+    pub os: &'a str,
+    pub arch: Option<&'a str>,
+}
+
+impl<'a> PlatformSpec<'a> {
+    pub fn of(entry: &'a str) -> Self {
+        match entry.split_once('/') {
+            Some((os, arch)) => Self {
+                os,
+                arch: Some(arch),
+            },
+            None => Self {
+                os: entry,
+                arch: None,
+            },
+        }
+    }
+
+    pub fn admits(self, os: &str, arch: Option<&str>) -> bool {
+        self.os.eq_ignore_ascii_case(os)
+            && self
+                .arch
+                .is_none_or(|wanted| arch.is_some_and(|arch| wanted.eq_ignore_ascii_case(arch)))
+    }
+
+    pub fn covers(self, other: PlatformSpec<'_>) -> bool {
+        self.admits(other.os, other.arch)
+    }
+
+    pub fn intersect(self, other: PlatformSpec<'a>) -> Option<Self> {
+        if self.covers(other) {
+            Some(other)
+        } else if other.covers(self) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for PlatformSpec<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.arch {
+            Some(arch) => write!(f, "{}/{arch}", self.os),
+            None => f.write_str(self.os),
+        }
+    }
+}
+
+pub fn parse_platform(value: &str) -> Result<String, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let spec = PlatformSpec::of(&normalized);
+    let refusal = || {
+        format!(
+            "{value:?} is not a platform Cairn runs on; expected {}, or one of {} to require an architecture",
+            EXECUTOR_PLATFORMS.join(", "),
+            QUALIFIED_PLATFORMS.join(", ")
+        )
+    };
+    let Some(arch) = spec.arch else {
+        return EXECUTOR_PLATFORMS
+            .contains(&spec.os)
+            .then(|| normalized.clone())
+            .ok_or_else(refusal);
+    };
+    canonical_arch(arch)
+        .map(|arch| format!("{}/{arch}", spec.os))
+        .filter(|platform| QUALIFIED_PLATFORMS.contains(&platform.as_str()))
+        .ok_or_else(refusal)
+}
+
+pub fn platform_label(os: Option<&str>, arch: Option<&str>) -> Option<String> {
+    os.map(|os| PlatformSpec { os, arch }.to_string())
+}
+
+pub fn platforms_admit(platforms: &[String], os: &str, arch: Option<&str>) -> bool {
+    platforms
+        .iter()
+        .any(|platform| PlatformSpec::of(platform).admits(os, arch))
+}
+
+pub fn reduce_platforms(mut platforms: Vec<String>) -> Vec<String> {
+    platforms.sort();
+    platforms.dedup();
+    let all = platforms.clone();
+    platforms.retain(|platform| {
+        !all.iter().any(|other| {
+            other != platform && PlatformSpec::of(other).covers(PlatformSpec::of(platform))
+        })
+    });
+    platforms
+}
+
+pub fn intersect_platforms(left: &[String], right: &[String]) -> Vec<String> {
+    reduce_platforms(
+        left.iter()
+            .flat_map(|left| {
+                right.iter().filter_map(move |right| {
+                    PlatformSpec::of(left)
+                        .intersect(PlatformSpec::of(right))
+                        .map(|platform| platform.to_string())
+                })
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    fn list(platforms: &[&str]) -> Vec<String> {
+        platforms.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn a_platform_is_an_os_with_an_optional_shipped_architecture() {
+        for (raw, canonical) in [
+            (" Linux ", "linux"),
+            ("linux/x86_64", "linux/x86_64"),
+            ("linux/amd64", "linux/x86_64"),
+            ("Linux/X64", "linux/x86_64"),
+            ("macos/arm64", "macos/aarch64"),
+            ("windows/x86_64", "windows/x86_64"),
+        ] {
+            assert_eq!(parse_platform(raw).unwrap(), canonical, "{raw}");
+        }
+        for raw in [
+            "",
+            "plan9",
+            "linux/",
+            "/x86_64",
+            "linux/riscv64",
+            "macos/x86_64",
+            "windows/aarch64",
+            "linux/x86_64/gnu",
+        ] {
+            assert!(parse_platform(raw).unwrap_err().contains("linux/x86_64"));
+        }
+    }
+
+    #[test]
+    fn a_qualified_platform_admits_only_its_architecture() {
+        let qualified = list(&["linux/x86_64"]);
+        assert!(platforms_admit(&qualified, "linux", Some("x86_64")));
+        assert!(!platforms_admit(&qualified, "linux", Some("aarch64")));
+        assert!(!platforms_admit(&qualified, "linux", None));
+        let bare = list(&["linux"]);
+        for arch in [Some("x86_64"), Some("aarch64"), None] {
+            assert!(platforms_admit(&bare, "linux", arch));
+        }
+        assert!(!platforms_admit(&bare, "macos", Some("aarch64")));
+    }
+
+    #[test]
+    fn platform_lists_reduce_and_intersect() {
+        assert_eq!(
+            reduce_platforms(list(&["linux/x86_64", "macos", "linux", "macos"])),
+            list(&["linux", "macos"])
+        );
+        for (left, right, shared) in [
+            (
+                &["linux", "macos"][..],
+                &["linux/x86_64"][..],
+                &["linux/x86_64"][..],
+            ),
+            (&["linux/x86_64"], &["linux"], &["linux/x86_64"]),
+            (&["linux/x86_64"], &["linux/aarch64"], &[]),
+            (&["linux"], &["macos"], &[]),
+        ] {
+            assert_eq!(intersect_platforms(&list(left), &list(right)), list(shared));
+        }
+    }
+}

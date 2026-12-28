@@ -15,7 +15,10 @@ use cairn_common::executor_protocol::{
     needs_build_volume, BuildVolumeReport, EXECUTOR_PROGRESS_FRESHNESS_MS,
 };
 use cairn_common::pipe_health::PipeHealth;
-use cairn_common::{pipe_health::PipeFloorWork, wire_vocabulary::CellAdmissionKind};
+use cairn_common::{
+    pipe_health::PipeFloorWork,
+    wire_vocabulary::{platforms_admit, CellAdmissionKind},
+};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -33,11 +36,8 @@ pub fn project_config_refusal(error: &str) -> String {
     )
 }
 
-pub fn native_verdict_platform(platforms: &[String], os: &str) -> bool {
-    platforms.is_empty()
-        || platforms
-            .iter()
-            .any(|platform| platform.eq_ignore_ascii_case(os))
+pub fn native_verdict_platform(platforms: &[String], os: &str, arch: &str) -> bool {
+    platforms.is_empty() || platforms_admit(platforms, os, Some(arch))
 }
 
 pub fn cross_verdict_target<'a>(
@@ -45,11 +45,7 @@ pub fn cross_verdict_target<'a>(
     targets: &[CrossVerdictTarget],
     capabilities: &'a ExecutorCapabilities,
 ) -> Option<&'a VerdictTarget> {
-    if native_verdict_platform(platforms, &capabilities.os)
-        || !platforms
-            .iter()
-            .any(|platform| platform.eq_ignore_ascii_case("linux"))
-    {
+    if native_verdict_platform(platforms, &capabilities.os, &capabilities.arch) {
         return None;
     }
     targets.iter().find_map(|target| {
@@ -57,7 +53,9 @@ pub fn cross_verdict_target<'a>(
             return None;
         }
         capabilities.cross_linux_targets.iter().find(|advertised| {
-            advertised.linux_arch().is_some()
+            advertised
+                .linux_arch()
+                .is_some_and(|arch| platforms_admit(platforms, "linux", Some(arch)))
                 && advertised.triple == target.triple
                 && advertised.sysroot_digest == target.sysroot_digest
         })
@@ -69,7 +67,7 @@ pub fn admits_verdict_platform(
     targets: &[CrossVerdictTarget],
     capabilities: &ExecutorCapabilities,
 ) -> bool {
-    native_verdict_platform(platforms, &capabilities.os)
+    native_verdict_platform(platforms, &capabilities.os, &capabilities.arch)
         || cross_verdict_target(platforms, targets, capabilities).is_some()
 }
 
@@ -582,13 +580,9 @@ pub fn selector_shortfall(
             wanted: wanted.to_string(),
         });
     }
-    if let Some(wanted) = selector
-        .os
-        .as_deref()
-        .filter(|wanted| !wanted.eq_ignore_ascii_case(&capabilities.os))
-    {
+    if !selector.admits_platform(&capabilities.os, &capabilities.arch) {
         return Some(SelectorShortfall::Platform {
-            wanted: wanted.to_string(),
+            wanted: selector.platform_label().unwrap_or_default(),
         });
     }
     let mut missing = Vec::new();
@@ -987,6 +981,7 @@ pub fn structural_candidate_rejection(
     ) {
         Some(PlacementRejectionReason::UntrustedVerdictPlatform {
             os: facts.capabilities.os.clone(),
+            arch: facts.capabilities.arch.clone(),
             trusted: scope.verdict_platforms.to_vec(),
         })
     } else if let Some(reason) = posix_default_rejection(
@@ -1618,6 +1613,7 @@ mod rejection_log_tests {
             },
             PlacementRejectionReason::UntrustedVerdictPlatform {
                 os: "windows".into(),
+                arch: "x86_64".into(),
                 trusted: vec!["linux".into()],
             },
             PlacementRejectionReason::NotColocated,
