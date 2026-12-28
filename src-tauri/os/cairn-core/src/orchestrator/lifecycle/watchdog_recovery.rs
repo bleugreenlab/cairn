@@ -44,6 +44,7 @@ pub mod test_hooks {
         BeforeSuccessorOwnershipCheck,
         BeforeWarmTurnEnd,
         OutcomeRecorded,
+        ExitReasonRecorded,
         TurnEndTailStep(&'static str),
     }
 

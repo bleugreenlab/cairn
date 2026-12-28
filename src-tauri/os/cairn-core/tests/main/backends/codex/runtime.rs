@@ -11,7 +11,7 @@ use cairn_session::agent_process::completion::{
     SessionTurnCompletion, SessionTurnOutcome, TurnFailureDisposition,
 };
 use cairn_session::backends::codex::runtime::{
-    CodexHost, GoalTurnAdmission, GoalTurnFence, RefusedHandoff,
+    CodexHost, GoalTurnAdmission, GoalTurnFence, IgnoredStart, ProviderTurnStart, RefusedHandoff,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -805,7 +805,9 @@ async fn replayed_terminal_provider_marker_cannot_reattach_over_successor() {
     assert!(orch.process_state.begin_turn("r", "successor"));
     assert!(matches!(
         admit_native_goal_turn(&orch, &db, "r", Some("s"), "p1", &identity).unwrap(),
-        Some(GoalTurnAdmission::Ignored)
+        Some(GoalTurnAdmission::Ignored {
+            reason: IgnoredStart::CairnTurnSettled
+        })
     ));
     assert_eq!(
         orch.process_state.get_current_turn_id("r").as_deref(),
@@ -3117,6 +3119,242 @@ async fn goal_admission_waits_out_its_tails_retries_and_refuses_an_unfinished_on
         }
     }
 }
+const TURNS: &str = "SELECT COUNT(*) FROM turns";
+const MARKERS: &str =
+    "SELECT COUNT(*) FROM events WHERE event_type='system:codex_goal_turn_started'";
+const SETTLE_BY_SHUTDOWN: &str =
+    "UPDATE turns SET state='interrupted', end_reason='host_restart', ended_at=2 WHERE id='t';";
+
+fn delivered_turn_is_over(admission: &Option<GoalTurnAdmission>) -> bool {
+    matches!(
+        admission,
+        Some(GoalTurnAdmission::Ignored {
+            reason: IgnoredStart::DeliveredTurnOver
+        })
+    )
+}
+
+fn usage_then_end() -> Vec<Value> {
+    vec![
+        json!({"method":"thread/tokenUsage/updated","params":{"turnId":"p1","tokenUsage":{
+            "last":{"inputTokens":37,"outputTokens":3,"totalTokens":40},
+            "total":{"inputTokens":37,"outputTokens":3}
+        }}}),
+        json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
+    ]
+}
+
+const COUNTED_USAGE: &str = "SELECT COUNT(*) FROM events WHERE turn_id='t'
+     AND event_type LIKE 'result:%' AND input_tokens=37 AND output_tokens=3";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_turn_announced_while_shutdown_ends_its_run_mints_nothing() {
+    use cairn_core::internal::orchestrator::lifecycle::{
+        stop_agents_for_host_shutdown,
+        test_hooks::{self, Seam},
+    };
+    let (db, orch) = persistent_codex_turn("codex-goal-in-shutdown", "").await;
+    orch.turn_end_tails.set_inline(true);
+    let identity = orch.process_state.capture_process_identity("r").unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let _hook = test_hooks::set(&orch.db.local, Seam::ExitReasonRecorded, {
+        let (orch, db, seen) = (orch.clone(), db.clone(), seen.clone());
+        Arc::new(move || {
+            assert!(orch.process_state.is_process_identity_current(&identity));
+            let admission = admit_native_goal_turn(&orch, &db, "r", Some("s"), "p2", &identity);
+            *seen.lock().unwrap() = Some(admission);
+        })
+    });
+    let stops = stop_agents_for_host_shutdown(&orch, std::time::Duration::from_secs(30)).await;
+    assert_eq!(stops.stopped, 1);
+    let admission = seen
+        .lock()
+        .unwrap()
+        .take()
+        .expect("shutdown reaches the gap");
+    assert!(matches!(
+        admission,
+        Ok(Some(GoalTurnAdmission::Ignored {
+            reason: IgnoredStart::RunEnding
+        }))
+    ));
+    assert_eq!(count(&db, TURNS).await, 1);
+    assert_eq!(count(&db, MARKERS).await, 0);
+    assert_eq!(
+        turn_row(&db).await.as_deref(),
+        Some("interrupted/host_restart")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivered_turn_that_is_over_is_ignored_with_or_without_its_process() {
+    for process_gone in [false, true] {
+        let (db, orch) = persistent_codex_turn("codex-delivered-over", "").await;
+        let identity = orch.process_state.capture_process_identity("r").unwrap();
+        let owner = orch.process_state.capture_turn_owner("r", "t").unwrap();
+        db.execute_script(SETTLE_BY_SHUTDOWN).await.unwrap();
+        if process_gone {
+            orch.process_state.processes.lock().unwrap().remove("r");
+        }
+        let admission = admit_native_goal_turn_for(
+            &orch,
+            &db,
+            "r",
+            Some("s"),
+            "p1",
+            &identity,
+            ProviderTurnStart::Delivered(&owner),
+        )
+        .unwrap();
+        assert!(delivered_turn_is_over(&admission), "gone: {process_gone}");
+        assert_eq!(count(&db, TURNS).await, 1);
+        assert_eq!(count(&db, MARKERS).await, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivered_turn_settled_while_admission_waits_for_the_launch_lock_is_ignored() {
+    let (db, orch) = persistent_codex_turn("codex-delivered-lock-race", "").await;
+    let identity = orch.process_state.capture_process_identity("r").unwrap();
+    let owner = orch.process_state.capture_turn_owner("r", "t").unwrap();
+    let (held_tx, held) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let lock = orch.job_launch_lock("j");
+        std::thread::spawn(move || {
+            let _guard = lock.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    let admission = {
+        let (orch, db) = (orch.clone(), db.clone());
+        std::thread::spawn(move || {
+            admit_native_goal_turn_for(
+                &orch,
+                &db,
+                "r",
+                Some("s"),
+                "p1",
+                &identity,
+                ProviderTurnStart::Delivered(&owner),
+            )
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!admission.is_finished(), "admission waits for the lock");
+    db.execute_script(SETTLE_BY_SHUTDOWN).await.unwrap();
+    orch.process_state.processes.lock().unwrap().remove("r");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(delivered_turn_is_over(&admission.join().unwrap().unwrap()));
+    assert_eq!(count(&db, TURNS).await, 1);
+    assert_eq!(count(&db, MARKERS).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivered_turn_never_attaches_to_another_turn_its_process_holds() {
+    let (db, orch) = persistent_codex_turn("codex-delivered-elsewhere", "").await;
+    let identity = orch.process_state.capture_process_identity("r").unwrap();
+    let owner = orch.process_state.capture_turn_owner("r", "t").unwrap();
+    assert!(orch.process_state.begin_turn("r", "successor"));
+    let admission = admit_native_goal_turn_for(
+        &orch,
+        &db,
+        "r",
+        Some("s"),
+        "p1",
+        &identity,
+        ProviderTurnStart::Delivered(&owner),
+    )
+    .unwrap();
+    assert!(delivered_turn_is_over(&admission));
+    assert_eq!(
+        orch.process_state.get_current_turn_id("r").as_deref(),
+        Some("successor")
+    );
+    assert_eq!(count(&db, TURNS).await, 1);
+    assert_eq!(count(&db, MARKERS).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_delivered_turn_on_a_jobless_run_still_counts_its_usage() {
+    let (db, orch) = persistent_codex_turn("codex-delivered-jobless", "").await;
+    orch.turn_end_tails.set_inline(true);
+    db.execute_script(format!(
+        "UPDATE runs SET job_id=NULL WHERE id='r'; {SETTLE_BY_SHUTDOWN}"
+    ))
+    .await
+    .unwrap();
+    read_notifications(&orch, &db, usage_then_end());
+    assert_eq!(count(&db, COUNTED_USAGE).await, 1);
+    assert_eq!(count(&db, TURNS).await, 1);
+    assert_eq!(count(&db, MARKERS).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_delivered_turn_does_not_wait_on_an_unsettled_tail() {
+    use cairn_core::internal::orchestrator::lifecycle::test_hooks::{self, Seam};
+    use std::time::Duration;
+    let (db, orch) = persistent_codex_turn("codex-delivered-tail", "").await;
+    let identity = orch.process_state.capture_process_identity("r").unwrap();
+    let owner = orch.process_state.capture_turn_owner("r", "t").unwrap();
+    let (held_tx, held) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, release_rx) = (Mutex::new(held_tx), Mutex::new(release_rx));
+    orch.turn_end_tails.inject_failure("recompute", usize::MAX);
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::TurnEndTailStep("recompute"),
+        Arc::new(move || {
+            let _ = held_tx.lock().unwrap().send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+        }),
+    );
+    assert!(
+        cairn_core::internal::orchestrator::lifecycle::transition_owned_completion_to_warm(
+            &orch,
+            &identity,
+            Some(&owner),
+            Some((cairn_core::models::TurnState::Complete, None)),
+        )
+    );
+    held.recv_timeout(Duration::from_secs(10))
+        .expect("the tail is held");
+    assert!(orch.process_state.begin_turn("r", "t"));
+    let reader = {
+        let (orch, db) = (orch.clone(), db.clone());
+        std::thread::spawn(move || read_notifications(&orch, &db, usage_then_end()))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while count(&db, COUNTED_USAGE).await == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader is blocked behind the tail"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        text(&db, "SELECT status FROM runs WHERE id='r'")
+            .await
+            .as_deref(),
+        Some("live")
+    );
+    assert_eq!(count(&db, TURNS).await, 1);
+    drop(release);
+    tokio::task::spawn_blocking(move || reader.join().unwrap())
+        .await
+        .unwrap();
+    let tails = orch.turn_end_tails.clone();
+    tokio::task::spawn_blocking(move || tails.wait_idle())
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_goal_start_cannot_take_a_follow_up_delivered_after_the_handoff() {
     let (db, orch) = persistent_codex_turn("codex-handoff-follow-up-race", "").await;

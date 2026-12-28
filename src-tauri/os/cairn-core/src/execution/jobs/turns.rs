@@ -785,6 +785,21 @@ pub enum CodexGoalTurnAdmission {
         predecessor_turn_id: String,
         fence: cairn_session::backends::codex::runtime::GoalTurnFence,
     },
+    RunEnding,
+}
+
+// WHY: a kill records its exit reason under the launch lock, then releases it before the process and run are gone.
+async fn run_is_ending_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    run_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM runs WHERE id = ?1 AND exit_reason IS NOT NULL",
+            (run_id,),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 async fn terminal_predecessor_fence_conn(
@@ -1040,6 +1055,9 @@ pub fn admit_codex_goal_turn(
                                         fence,
                                     });
                                 }
+                                if run_is_ending_conn(conn, &run_id).await? {
+                                    return Ok(CodexGoalTurnAdmission::RunEnding);
+                                }
                                 let new_turn_id = ids::mint_child(&job_id);
                                 create_successor_turn_conn(
                                     conn,
@@ -1088,6 +1106,9 @@ pub fn admit_codex_goal_turn(
                                 predecessor_turn_id: head.id,
                                 fence,
                             });
+                        }
+                        if run_is_ending_conn(conn, &run_id).await? {
+                            return Ok(CodexGoalTurnAdmission::RunEnding);
                         }
                         let new_turn_id = ids::mint_child(&job_id);
                         create_successor_turn_conn(

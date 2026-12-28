@@ -322,6 +322,77 @@ async fn a_goal_turn_on_an_ended_job_is_fenced_and_on_an_idle_one_admitted() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_ending_run_mints_no_goal_turn() {
+    for (exit_reason, end_reason) in [
+        ("runner_shutdown", "host_restart"),
+        ("issue_merged", "issue_merged"),
+    ] {
+        let db = seeded_db().await;
+        db.execute(
+            "UPDATE runs SET exit_reason=?1 WHERE id='r'",
+            (exit_reason,),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE turns SET state='interrupted', end_reason=?1 WHERE id='t0'",
+            (end_reason,),
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db.clone());
+        for current in [None, Some("t0")] {
+            assert_eq!(
+                admit_codex_goal_turn(&orch, db.clone(), "r", "s", "j", "provider-late", current)
+                    .unwrap(),
+                CodexGoalTurnAdmission::RunEnding,
+                "{exit_reason} with current turn {current:?}"
+            );
+        }
+        assert_eq!(event_count(&db, "system:codex_goal_turn_started").await, 0);
+        assert_eq!(turn_count(&db).await, Some(1), "{exit_reason}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ending_run_still_attaches_its_running_turn() {
+    let db = seeded_db().await;
+    db.execute(
+        "UPDATE runs SET exit_reason='issue_merged' WHERE id='r'",
+        (),
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db.clone());
+    assert_eq!(
+        admit_codex_goal_turn(&orch, db.clone(), "r", "s", "j", "provider", Some("t0")).unwrap(),
+        CodexGoalTurnAdmission::Admitted("t0".to_string())
+    );
+    assert_eq!(turn_count(&db).await, Some(1));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ending_run_still_fences_a_goal_turn_after_a_stop() {
+    let db = seeded_db().await;
+    db.execute_script(
+        "UPDATE runs SET exit_reason='user_stop' WHERE id='r';
+         UPDATE turns SET state='interrupted', end_reason='user_stop' WHERE id='t0';",
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db.clone());
+    for current in [None, Some("t0")] {
+        assert_eq!(
+            admit_codex_goal_turn(&orch, db.clone(), "r", "s", "j", "provider", current).unwrap(),
+            CodexGoalTurnAdmission::Deferred {
+                predecessor_turn_id: "t0".to_string(),
+                fence: GoalTurnFence::UserStop,
+            }
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_goal_turn_after_a_watchdog_cut_turn_is_admitted() {
     let db = seeded_db().await;
     db.execute(

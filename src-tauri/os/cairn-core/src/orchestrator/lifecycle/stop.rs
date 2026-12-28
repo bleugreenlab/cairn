@@ -2469,6 +2469,11 @@ fn kill_session_with_reason_inner(
     }
     set_exit_reason(orch, run_id, exit_reason)?;
     drop(guard);
+    #[cfg(any(test, feature = "test-utils"))]
+    super::watchdog_recovery::test_hooks::reach(
+        &orch.db.local,
+        super::watchdog_recovery::test_hooks::Seam::ExitReasonRecorded,
+    );
     teardown_process(orch, run_id, terminals, exit_reason)?;
     let guard = launch_lock
         .as_ref()

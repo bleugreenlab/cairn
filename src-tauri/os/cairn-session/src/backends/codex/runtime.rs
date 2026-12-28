@@ -5,11 +5,27 @@ pub enum GoalTurnAdmission {
     Admitted {
         owner: ProcessTurnOwner,
     },
-    Ignored,
+    Ignored {
+        reason: IgnoredStart,
+    },
     Deferred {
         predecessor_turn_id: String,
         fence: GoalTurnFence,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoredStart {
+    DeliveredTurnOver,
+    RunEnding,
+    CairnTurnSettled,
+}
+
+#[derive(Clone, Copy)]
+pub enum ProviderTurnStart<'a> {
+    Announced,
+    Delivered(&'a ProcessTurnOwner),
+    Unattached(&'a ProcessTurnOwner),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +72,7 @@ pub trait CodexHost: Send + Sync {
         &self,
         provider_turn_id: &str,
         registration: &ProcessIdentity,
-        unattached: Option<&ProcessTurnOwner>,
+        start: ProviderTurnStart<'_>,
     ) -> Result<Option<GoalTurnAdmission>, String>;
     fn still_unattached(&self, owner: &ProcessTurnOwner) -> bool;
     fn interrupt(
@@ -81,7 +97,6 @@ pub trait CodexHost: Send + Sync {
         registration: &ProcessIdentity,
         evidence: &str,
     ) -> Result<(), String>;
-    fn cairn_turn_is_running(&self, turn_id: &str) -> bool;
 
     fn recover_watchdog(
         &self,
@@ -1584,22 +1599,18 @@ impl TurnStarter<'_> {
         );
     }
 
-    // WHY: a turn settled before its reader began still owes its usage, which admission would refuse.
+    // WHY: a delivered turn that is already over still owes its usage, so its owner stays bound when admission ignores it.
     fn start_delivered(
         &self,
         owners: &mut CodexReaderOwners,
         deferred_goal_turns: &mut HashSet<String>,
         turn_id: &str,
     ) -> TurnStart {
-        let settled = owners
-            .peek(Some(turn_id))
-            .flatten()
-            .is_some_and(|owner| !self.host.host.cairn_turn_is_running(owner.turn_id()));
-        if settled {
-            owners.claim_start(turn_id);
-            return TurnStart::Skipped;
-        }
-        self.start(owners, deferred_goal_turns, turn_id)
+        let owner = owners.peek(Some(turn_id)).flatten();
+        let start = owner
+            .as_ref()
+            .map_or(ProviderTurnStart::Announced, ProviderTurnStart::Delivered);
+        self.start_for(owners, deferred_goal_turns, turn_id, start)
     }
 
     fn start(
@@ -1608,7 +1619,12 @@ impl TurnStarter<'_> {
         deferred_goal_turns: &mut HashSet<String>,
         turn_id: &str,
     ) -> TurnStart {
-        self.start_for(owners, deferred_goal_turns, turn_id, None)
+        self.start_for(
+            owners,
+            deferred_goal_turns,
+            turn_id,
+            ProviderTurnStart::Announced,
+        )
     }
 
     // WHY: only this reader arms the run's leases, so a lease missing here is still missing when it arms one.
@@ -1623,7 +1639,12 @@ impl TurnStarter<'_> {
             return TurnStart::Skipped;
         }
         let claimed = owners.started.remove(turn_id);
-        let outcome = self.start_for(owners, deferred_goal_turns, turn_id, Some(unattached));
+        let outcome = self.start_for(
+            owners,
+            deferred_goal_turns,
+            turn_id,
+            ProviderTurnStart::Unattached(unattached),
+        );
         if outcome == TurnStart::Skipped && !claimed {
             owners.started.remove(turn_id);
         }
@@ -1635,7 +1656,7 @@ impl TurnStarter<'_> {
         owners: &mut CodexReaderOwners,
         deferred_goal_turns: &mut HashSet<String>,
         turn_id: &str,
-        unattached: Option<&ProcessTurnOwner>,
+        start: ProviderTurnStart<'_>,
     ) -> TurnStart {
         let host = self.host;
         if !owners.claim_start(turn_id) {
@@ -1645,10 +1666,7 @@ impl TurnStarter<'_> {
             if is_deferred_goal_turn(deferred_goal_turns, Some(turn_id)) {
                 return TurnStart::Skipped;
             }
-            match host
-                .host
-                .admit_goal_turn(turn_id, self.registration, unattached)
-            {
+            match host.host.admit_goal_turn(turn_id, self.registration, start) {
                 Ok(Some(GoalTurnAdmission::Deferred {
                     predecessor_turn_id,
                     fence,
@@ -1667,8 +1685,17 @@ impl TurnStarter<'_> {
                         .entry(turn_id.to_string())
                         .or_insert(Some(owner));
                 }
-                Ok(Some(GoalTurnAdmission::Ignored)) => {
-                    self.unattached(turn_id, "cairn_turn_settled");
+                Ok(Some(GoalTurnAdmission::Ignored { reason })) => {
+                    match reason {
+                        IgnoredStart::DeliveredTurnOver => {}
+                        IgnoredStart::RunEnding => log::info!(
+                            "codex_turn_ignored run={} provider_turn={turn_id} reason=run_ending",
+                            self.run_id
+                        ),
+                        IgnoredStart::CairnTurnSettled => {
+                            self.unattached(turn_id, "cairn_turn_settled")
+                        }
+                    }
                     return TurnStart::Skipped;
                 }
                 Ok(None) => {}

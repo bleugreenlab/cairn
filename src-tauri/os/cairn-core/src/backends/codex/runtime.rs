@@ -56,20 +56,48 @@ pub fn admit_native_goal_turn(
         session_id,
         provider_turn_id,
         identity,
-        None,
+        ProviderTurnStart::Announced,
     )
 }
 
-fn admit_native_goal_turn_for(
+fn cairn_turn_is_running(db: &Arc<LocalDb>, turn_id: &str) -> bool {
+    let db = db.clone();
+    let turn_id = turn_id.to_string();
+    cairn_core_base::storage::run_db_blocking(move || async move {
+        db.query_opt_text("SELECT state FROM turns WHERE id = ?1", (turn_id,))
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .map_or(true, |state| state.as_deref() == Some("running"))
+}
+
+#[doc(hidden)]
+pub fn admit_native_goal_turn_for(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     run_id: &str,
     session_id: Option<&str>,
     provider_turn_id: &str,
     identity: &crate::agent_process::process::ProcessIdentity,
-    unattached: Option<&crate::agent_process::process::ProcessTurnOwner>,
+    start: ProviderTurnStart<'_>,
 ) -> Result<Option<GoalTurnAdmission>, String> {
+    const DELIVERED_TURN_OVER: GoalTurnAdmission = GoalTurnAdmission::Ignored {
+        reason: IgnoredStart::DeliveredTurnOver,
+    };
+    let delivered = match start {
+        ProviderTurnStart::Delivered(owner) => Some(owner),
+        _ => None,
+    };
+    let delivered_turn_is_over =
+        || delivered.is_some_and(|owner| !cairn_turn_is_running(db, owner.turn_id()));
+    if delivered_turn_is_over() {
+        return Ok(Some(DELIVERED_TURN_OVER));
+    }
     if identity.run_id() != run_id || !orch.process_state.is_process_identity_current(identity) {
+        // WHY: shutdown settles the turn before it removes the process, so a process gone since the check above may mean the turn is over.
+        if delivered_turn_is_over() {
+            return Ok(Some(DELIVERED_TURN_OVER));
+        }
         return Err("Codex reader no longer owns its process registration".to_string());
     }
     let session_id =
@@ -77,13 +105,15 @@ fn admit_native_goal_turn_for(
     let Some(job_id) = goal_job_id_for_run(db, run_id)? else {
         return Ok(None);
     };
-    // WHY: The turn-end tail itself takes launch authority, so wait outside that lock.
-    if crate::execution::jobs::goal_admission_reads_job_status(
-        db.clone(),
-        &job_id,
-        orch.process_state.get_current_turn_id(run_id).as_deref(),
-        provider_turn_id,
-    )? {
+    // WHY: The turn-end tail itself takes launch authority, so wait outside that lock. A delivered turn never becomes a successor, so it reads no job status.
+    if delivered.is_none()
+        && crate::execution::jobs::goal_admission_reads_job_status(
+            db.clone(),
+            &job_id,
+            orch.process_state.get_current_turn_id(run_id).as_deref(),
+            provider_turn_id,
+        )?
+    {
         if let Some(wait) = orch.turn_end_tails.wait_for_job(&job_id) {
             crate::orchestrator::lifecycle::emit_turn_end_step(
                 "goal_admission_waited_on_tail",
@@ -104,13 +134,27 @@ fn admit_native_goal_turn_for(
     let _launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if delivered_turn_is_over() {
+        return Ok(Some(DELIVERED_TURN_OVER));
+    }
     if !orch.process_state.is_process_identity_current(identity) {
         return Err("Codex reader lost its process registration before admission".to_string());
     }
-    if unattached.is_some_and(|owner| !orch.process_state.is_turn_owner_current(owner)) {
-        return Ok(Some(GoalTurnAdmission::Ignored));
+    if matches!(start, ProviderTurnStart::Unattached(owner) if !orch.process_state.is_turn_owner_current(owner))
+    {
+        return Ok(Some(GoalTurnAdmission::Ignored {
+            reason: IgnoredStart::CairnTurnSettled,
+        }));
     }
     let current = orch.process_state.get_current_turn_id(run_id);
+    let held_by_another = |turn: Option<&str>| {
+        delivered
+            .zip(turn)
+            .is_some_and(|(owner, turn)| owner.turn_id() != turn)
+    };
+    if held_by_another(current.as_deref()) {
+        return Ok(Some(DELIVERED_TURN_OVER));
+    }
     // WHY: A queued provider goal start can arrive after a warm delivery already took ownership.
     let delivered = match crate::backends::stdin::delivery_receipt(&orch.process_state, run_id) {
         Some(cairn_models::interface::rewind::DeliveryReceipt::Codex { turn_id, .. }) => {
@@ -136,6 +180,9 @@ fn admit_native_goal_turn_for(
     let loss = crate::runs::durable_suspend::unrecorded_loss_of_run(orch, run_id);
     let mut loss = loss.as_ref().map(|loss| loss.hold());
     let lost_turn = loss.as_ref().and_then(|loss| loss.owed_turn());
+    if current.is_none() && held_by_another(lost_turn.as_deref()) {
+        return Ok(Some(DELIVERED_TURN_OVER));
+    }
     let admission = crate::execution::jobs::admit_codex_goal_turn(
         orch,
         db.clone(),
@@ -158,7 +205,9 @@ fn admit_native_goal_turn_for(
         .ok_or_else(|| format!("admitted Codex turn {turn_id} disappeared before attachment"))?
         .parse::<crate::models::TurnState>()?;
         if state.is_terminal() {
-            return Ok(Some(GoalTurnAdmission::Ignored));
+            return Ok(Some(GoalTurnAdmission::Ignored {
+                reason: IgnoredStart::CairnTurnSettled,
+            }));
         }
         if current.as_deref() != Some(turn_id.as_str())
             && orch
@@ -201,6 +250,9 @@ fn admit_native_goal_turn_for(
         } => GoalTurnAdmission::Deferred {
             predecessor_turn_id,
             fence,
+        },
+        crate::execution::jobs::CodexGoalTurnAdmission::RunEnding => GoalTurnAdmission::Ignored {
+            reason: IgnoredStart::RunEnding,
         },
     }))
 }
@@ -850,7 +902,7 @@ impl CodexHost for CodexReaderHost {
         &self,
         turn_id: &str,
         identity: &crate::agent_process::process::ProcessIdentity,
-        unattached: Option<&crate::agent_process::process::ProcessTurnOwner>,
+        start: ProviderTurnStart<'_>,
     ) -> Result<Option<GoalTurnAdmission>, String> {
         admit_native_goal_turn_for(
             &self.session.orch,
@@ -859,7 +911,7 @@ impl CodexHost for CodexReaderHost {
             self.session.session_id.as_deref(),
             turn_id,
             identity,
-            unattached,
+            start,
         )
     }
     fn still_unattached(&self, owner: &crate::agent_process::process::ProcessTurnOwner) -> bool {
@@ -992,16 +1044,6 @@ impl CodexHost for CodexReaderHost {
             evidence,
         )
         .map(drop)
-    }
-    fn cairn_turn_is_running(&self, turn_id: &str) -> bool {
-        let db = self.session.run_db.clone();
-        let turn_id = turn_id.to_string();
-        cairn_core_base::storage::run_db_blocking(move || async move {
-            db.query_opt_text("SELECT state FROM turns WHERE id = ?1", (turn_id,))
-                .await
-                .map_err(|error| error.to_string())
-        })
-        .map_or(true, |state| state.as_deref() == Some("running"))
     }
     fn recover_watchdog(
         &self,
