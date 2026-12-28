@@ -774,7 +774,6 @@ impl Place {
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
 impl Lexical {
     #[doc(hidden)]
     pub fn uris(&self) -> impl Iterator<Item = &str> {
