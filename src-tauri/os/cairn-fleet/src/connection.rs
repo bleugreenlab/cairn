@@ -30,10 +30,70 @@ use std::{
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
+pub struct HeldAdvertisement {
+    advertisement: Arc<ExecutorAdvertisement>,
+    capabilities_revision: u64,
+}
+
+impl HeldAdvertisement {
+    pub fn new(advertisement: ExecutorAdvertisement) -> Self {
+        Self {
+            advertisement: Arc::new(advertisement),
+            capabilities_revision: Self::next_capabilities_revision(),
+        }
+    }
+
+    fn next_capabilities_revision() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    // WHY: Every heartbeat replaces the advertisement, so an unchanged one must keep its
+    // revision or each beat would re-price the whole queue.
+    pub fn replace(&mut self, advertisement: ExecutorAdvertisement) {
+        if advertisement.capabilities != self.advertisement.capabilities {
+            self.capabilities_revision = Self::next_capabilities_revision();
+        }
+        self.advertisement = Arc::new(advertisement);
+    }
+
+    pub fn make_mut(&mut self) -> &mut ExecutorAdvertisement {
+        self.capabilities_revision = Self::next_capabilities_revision();
+        Arc::make_mut(&mut self.advertisement)
+    }
+
+    pub fn capabilities_revision(&self) -> u64 {
+        self.capabilities_revision
+    }
+
+    pub fn shared(&self) -> Arc<ExecutorAdvertisement> {
+        self.advertisement.clone()
+    }
+
+    pub fn into_inner(self) -> ExecutorAdvertisement {
+        Arc::unwrap_or_clone(self.advertisement)
+    }
+}
+
+impl AsRef<ExecutorAdvertisement> for HeldAdvertisement {
+    fn as_ref(&self) -> &ExecutorAdvertisement {
+        &self.advertisement
+    }
+}
+
+impl std::ops::Deref for HeldAdvertisement {
+    type Target = ExecutorAdvertisement;
+
+    fn deref(&self) -> &ExecutorAdvertisement {
+        &self.advertisement
+    }
+}
+
+#[derive(Clone)]
 pub struct ExecutorConnectionState {
     pub identity: ExecutorIdentity,
     pub host_memory_history: Arc<Mutex<host_memory::History>>,
-    pub advertisement: Arc<ExecutorAdvertisement>,
+    pub advertisement: HeldAdvertisement,
     pub windows_sample_received_at: Option<crate::publishers::WindowsEvidenceReceipt>,
     pub windows_probe_received_at: Option<crate::publishers::WindowsEvidenceReceipt>,
     pub windows_probe_watermark: u64,
@@ -318,7 +378,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         {
             self.remember_remote_advertised_name(executor_id, &advertisement.identity.display_name);
         }
-        entry.advertisement = Arc::new(advertisement);
+        entry.advertisement.replace(advertisement);
         entry.last_progress_unix_ms = unix_time_ms();
         update(entry);
         let recovered = was_stale
@@ -730,7 +790,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
                     &entry.advertisement,
                     captured_at_unix_ms,
                 ),
-                advertisement: Arc::clone(&entry.advertisement),
+                advertisement: entry.advertisement.shared(),
             })
             .collect();
         machines.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2017,7 +2077,9 @@ mod project_eligibility_tests {
         probe: cairn_common::executor_protocol::ToolchainProbe,
     ) {
         let advertised: &[&str] = if probe.detected { &["npm"] } else { &[] };
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .toolchain_detection = Some(cairn_common::executor_protocol::ToolchainDetection {
             account: "dev".into(),
@@ -2067,7 +2129,8 @@ mod project_eligibility_tests {
     fn windows_without_clang_cl() -> ExecutorConnectionState {
         let (_, mut win) = fleet_entry("bgsrv-win", "windows", 0, &[]);
         advertising(&mut win, &["bun", "rust"]);
-        Arc::make_mut(&mut win.advertisement)
+        win.advertisement
+            .make_mut()
             .capabilities
             .build_prerequisites = Some(missing_clang_cl());
         win
@@ -2151,9 +2214,7 @@ mod project_eligibility_tests {
             candidate_rejection(&entry, PlacementScope::of(&request), NOW),
             Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
         ));
-        Arc::make_mut(&mut entry.advertisement)
-            .capabilities
-            .projects_served = vec!["other".into()];
+        entry.advertisement.make_mut().capabilities.projects_served = vec!["other".into()];
         assert!(matches!(
             candidate_rejection(&entry, PlacementScope::of(&request), NOW),
             Some(PlacementRejectionReason::ProjectUnavailable { .. })
@@ -2233,7 +2294,8 @@ mod project_eligibility_tests {
         use cairn_common::executor_protocol::{BuildPrerequisiteCheck, BuildPrerequisiteStatus};
         let (_, mut bbs) = fleet_entry("bbs", "linux", 0, &[]);
         advertising(&mut bbs, &["bun", "rust"]);
-        Arc::make_mut(&mut bbs.advertisement)
+        bbs.advertisement
+            .make_mut()
             .capabilities
             .build_prerequisites = Some(prerequisites(BuildPrerequisiteStatus::Missing));
         let rust_lane = |scripts: &[&str], toolchains: &[&str], setup: &[&str]| {
@@ -2274,7 +2336,8 @@ mod project_eligibility_tests {
             Some(prerequisites(BuildPrerequisiteStatus::Unchecked)),
             None,
         ] {
-            Arc::make_mut(&mut bbs.advertisement)
+            bbs.advertisement
+                .make_mut()
                 .capabilities
                 .build_prerequisites = unknown;
             assert_eq!(
@@ -2285,7 +2348,7 @@ mod project_eligibility_tests {
                 None
             );
         }
-        Arc::make_mut(&mut bbs.advertisement).capabilities.build_prerequisites = Some(BuildPrerequisiteCheck {
+        bbs.advertisement.make_mut().capabilities.build_prerequisites = Some(BuildPrerequisiteCheck {
             detail: "/var/folders/k1/T/cairn-prerequisite-b440083b/setup-self-hosted-runner-linux.sh: line 26: /var/folders/k1/T/cairn-prerequisite-b440083b/lib/runner-isolation.sh: No such file or directory".into(),
             ..prerequisites(BuildPrerequisiteStatus::Missing)
         });
@@ -2296,7 +2359,8 @@ mod project_eligibility_tests {
             ),
             None
         );
-        Arc::make_mut(&mut bbs.advertisement)
+        bbs.advertisement
+            .make_mut()
             .capabilities
             .build_prerequisites = Some(prerequisites(BuildPrerequisiteStatus::Satisfied));
         assert_eq!(
@@ -2415,7 +2479,8 @@ mod project_eligibility_tests {
         lookalike.command = "job:job-1".into();
         assert!(!PlacementScope::of(&lookalike).compiles_rust);
 
-        Arc::make_mut(&mut win.advertisement)
+        win.advertisement
+            .make_mut()
             .capabilities
             .build_prerequisites = Some(cairn_common::executor_protocol::BuildPrerequisiteCheck {
             status: cairn_common::executor_protocol::BuildPrerequisiteStatus::Satisfied,
@@ -2713,7 +2778,9 @@ mod shared_capacity_tests {
             publisher.health.memory_record.standing_bytes,
             Some(110 * GIB)
         );
-        Arc::make_mut(&mut publisher.advertisement)
+        publisher
+            .advertisement
+            .make_mut()
             .capabilities
             .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
             memory_max_bytes: Some(64 * GIB),

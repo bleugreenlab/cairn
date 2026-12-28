@@ -1194,7 +1194,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         let mut connection = ExecutorConnectionState {
             identity,
             host_memory_history: self.host_memory_history.clone(),
-            advertisement: Arc::new(advertisement),
+            advertisement: crate::connection::HeldAdvertisement::new(advertisement),
             windows_sample_received_at: None,
             windows_probe_received_at: None,
             windows_probe_watermark: 0,
@@ -1595,7 +1595,7 @@ mod enrollment_tests {
                 let (_, entry) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
                 fleet
                     .attach_advertised_executor_observed(
-                        ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
+                        ExecutorHello::simulated(entry.advertisement.into_inner()),
                         sender,
                         true,
                         |_| {},
@@ -1819,7 +1819,7 @@ mod enrollment_tests {
 
         assert!(fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
+                ExecutorHello::simulated(entry.advertisement.into_inner()),
                 entry.sender,
                 false,
                 |_| {},
@@ -1839,7 +1839,7 @@ mod enrollment_tests {
         let (_, entry) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
         let generation = fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
+                ExecutorHello::simulated(entry.advertisement.into_inner()),
                 entry.sender,
                 true,
                 |_| {},
@@ -1914,7 +1914,7 @@ mod enrollment_tests {
         let (_, first) = fleet_entry("sp1", "linux", 0, &[]);
         let generation = fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(first.advertisement)),
+                ExecutorHello::simulated(first.advertisement.into_inner()),
                 first.sender,
                 false,
                 |_| {},
@@ -1940,7 +1940,7 @@ mod enrollment_tests {
         let (_, second) = fleet_entry("sp1", "linux", 0, &[]);
         let later = fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(second.advertisement)),
+                ExecutorHello::simulated(second.advertisement.into_inner()),
                 second.sender,
                 false,
                 |_| {},

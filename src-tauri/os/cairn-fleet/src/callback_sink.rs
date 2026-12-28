@@ -860,7 +860,7 @@ mod relay_binding_tests {
     fn attach_colocated(pool: &std::sync::Arc<crate::runtime::FleetRuntime<()>>) -> u64 {
         let (_, link) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
         pool.attach_advertised_executor_observed(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(link.advertisement)),
+            ExecutorHello::simulated(link.advertisement.into_inner()),
             link.sender,
             true,
             |_| {},

@@ -249,7 +249,7 @@ pub fn candidate_hard_key(
 }
 
 use cairn_common::executor_protocol::{
-    ExecutorCapabilities, ReservationFallback, ReservationRationale, ResourceReservation,
+    ReservationFallback, ReservationRationale, ResourceReservation,
 };
 
 pub fn unresolved_rationale(stated: &ResourceReservation) -> ReservationRationale {
@@ -291,12 +291,9 @@ pub fn cargo_slot_width(
     reservation.cargo_jobs(cpu_width, budget_bytes, bound_bytes)
 }
 
-pub fn prior_share_ceiling(capabilities: &ExecutorCapabilities) -> Option<u64> {
-    let budget = capabilities.memory_budget_bytes.map(memory_reservation_cap);
-    let bound = capabilities
-        .service_bounds
-        .and_then(|bounds| bounds.memory_max_bytes)
-        .map(memory_reservation_cap);
+pub fn prior_share_ceiling(pricing: &crate::reservation_plan::PricingFacts) -> Option<u64> {
+    let budget = pricing.memory_budget_bytes.map(memory_reservation_cap);
+    let bound = pricing.memory_max_bytes.map(memory_reservation_cap);
     match (budget, bound) {
         (Some(budget), Some(bound)) => Some(budget.min(bound)),
         (budget, bound) => budget.or(bound),

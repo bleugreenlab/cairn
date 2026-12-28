@@ -12321,6 +12321,18 @@ pub struct LearnedResourceEstimate {
 /// advertises. `arch` is dropped from the selector when a cell request or
 /// residency acquisition is serialized, so an older executor decodes the selector
 /// it always did, and no executor reads a request's verdict platforms.
+///
+/// An executor reports a deployment's stop as failed while its engine still
+/// answers HTTP with any status, where it used to report it stopped on any status
+/// but success. The stop command and both reports keep their forms. An older
+/// executor still reports an engine that refuses the key as stopped, as it
+/// always has, and the runner reads that report as before.
+///
+/// The runner marks each stored advertisement with a local revision that moves
+/// when its capabilities do, and re-prices waiting requests from that instead of
+/// from the formatted capabilities. The revision never leaves the runner, and an
+/// advertisement is read and compared in the form it always had, so an older
+/// executor sends and receives exactly what it did before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

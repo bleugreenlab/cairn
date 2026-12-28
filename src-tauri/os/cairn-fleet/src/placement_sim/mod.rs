@@ -266,8 +266,10 @@ fn class_prior_exposure(
     }))
     .map_err(|e| format!("frozen capabilities of {}: {e}", machine.id))?;
     let process = prior.demand_bytes();
-    let charged = crate::placement_facts::prior_share_ceiling(&capabilities)
-        .map_or(process, |share| process.min(share));
+    let charged = crate::placement_facts::prior_share_ceiling(
+        &crate::reservation_plan::PricingFacts::from(&capabilities),
+    )
+    .map_or(process, |share| process.min(share));
     Ok(if charged > arrival.reservation.memory_charge_bytes() {
         Exposure::Above
     } else {

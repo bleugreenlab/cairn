@@ -73,6 +73,7 @@ pub struct FleetRuntime<H = ()> {
     pub placing: Arc<Mutex<PlacementState<H>>>,
     pub placing_deadline: Arc<tokio::sync::Notify>,
     pub placing_task: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) refigure_queue: Mutex<crate::placement_dispatch::RefigureQueue<H>>,
     pub queue: Arc<queue::ExecutionQueue>,
     pub desired_runtime_policies:
         Arc<Mutex<HashMap<String, cairn_common::executor_protocol::ExecutorRuntimePolicy>>>,
@@ -204,6 +205,7 @@ impl<H> Default for FleetRuntime<H> {
             placing: Default::default(),
             placing_deadline: Default::default(),
             placing_task: Default::default(),
+            refigure_queue: Default::default(),
             queue: Default::default(),
             drain_projection: Default::default(),
             pending_exact_scratch: Default::default(),

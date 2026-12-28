@@ -29,8 +29,56 @@ pub struct ReservationPlan {
     needs_worked_out: std::sync::atomic::AtomicU64,
 }
 
+// WHY: Pricing takes only this struct, so a fact it reads is always part of the cache key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PricingFacts {
+    os: String,
+    arch: String,
+    toolchain_fingerprint: String,
+    pub(crate) concurrency_budget: u32,
+    pub(crate) memory_budget_bytes: Option<u64>,
+    pub(crate) disk_budget_bytes: Option<u64>,
+    pub(crate) memory_max_bytes: Option<u64>,
+    memory_limited_cargo_jobs: bool,
+}
+
+impl PricingFacts {
+    pub fn of(capabilities: &ExecutorCapabilities, concurrency_budget: u32) -> Self {
+        let mut toolchains: Vec<&str> =
+            capabilities.toolchains.iter().map(String::as_str).collect();
+        toolchains.sort_unstable();
+        Self {
+            os: capabilities.os.clone(),
+            arch: capabilities.arch.clone(),
+            toolchain_fingerprint: toolchains.join("\u{1f}"),
+            concurrency_budget,
+            memory_budget_bytes: capabilities.memory_budget_bytes,
+            disk_budget_bytes: capabilities.disk_budget_bytes,
+            memory_max_bytes: capabilities
+                .service_bounds
+                .and_then(|bounds| bounds.memory_max_bytes),
+            memory_limited_cargo_jobs: capabilities.memory_limited_cargo_jobs,
+        }
+    }
+
+    fn context(&self, device_id: &str, executor_id: &str) -> resource_profiles::ProfileContext {
+        resource_profiles::ProfileContext {
+            executor_class: format!("{device_id}:{executor_id}"),
+            os: self.os.clone(),
+            arch: self.arch.clone(),
+            toolchain_fingerprint: self.toolchain_fingerprint.clone(),
+        }
+    }
+}
+
+impl From<&ExecutorCapabilities> for PricingFacts {
+    fn from(capabilities: &ExecutorCapabilities) -> Self {
+        Self::of(capabilities, capabilities.admission_concurrency_budget())
+    }
+}
+
 struct WorkedOutNeeds {
-    capabilities: ExecutorCapabilities,
+    pricing: PricingFacts,
     standing_units: u32,
     stamp: profile_reads::NeedsStamp,
     resolved: resource_profiles::ResolvedResourceProfile,
@@ -272,14 +320,7 @@ impl ReservationPlan {
         executor_id: &str,
         capabilities: &ExecutorCapabilities,
     ) -> resource_profiles::ProfileContext {
-        let mut toolchains = capabilities.toolchains.clone();
-        toolchains.sort();
-        resource_profiles::ProfileContext {
-            executor_class: format!("{device_id}:{executor_id}"),
-            os: capabilities.os.clone(),
-            arch: capabilities.arch.clone(),
-            toolchain_fingerprint: toolchains.join("\u{1f}"),
-        }
+        PricingFacts::from(capabilities).context(device_id, executor_id)
     }
 
     pub async fn resolve_for(
@@ -287,11 +328,12 @@ impl ReservationPlan {
         request: &CellRequest,
         device_id: &str,
         executor_id: &str,
-        capabilities: &ExecutorCapabilities,
+        pricing: impl Into<PricingFacts>,
         standing_units: u32,
         duration_context: resource_profiles::DurationContext,
     ) -> resource_profiles::ResolvedResourceProfile {
-        let context = Self::context_for(device_id, executor_id, capabilities);
+        let pricing = pricing.into();
+        let context = pricing.context(device_id, executor_id);
         let stamp = profile_reads::needs_stamp(&self.db, &self.needs_scopes);
         let held = self
             .needs
@@ -300,7 +342,7 @@ impl ReservationPlan {
             .get(&context.executor_class)
             .filter(|held| {
                 held.stamp == stamp
-                    && held.capabilities == *capabilities
+                    && held.pricing == pricing
                     && held.standing_units == standing_units
             })
             .map(|held| held.resolved.clone());
@@ -311,7 +353,7 @@ impl ReservationPlan {
                     .work_out_needs(
                         request,
                         &context,
-                        capabilities,
+                        &pricing,
                         standing_units,
                         duration_context,
                     )
@@ -324,7 +366,7 @@ impl ReservationPlan {
                     .insert(
                         context.executor_class.clone(),
                         WorkedOutNeeds {
-                            capabilities: capabilities.clone(),
+                            pricing,
                             standing_units,
                             stamp,
                             resolved: resolved.clone(),
@@ -346,26 +388,24 @@ impl ReservationPlan {
         &self,
         request: &CellRequest,
         context: &resource_profiles::ProfileContext,
-        capabilities: &ExecutorCapabilities,
+        pricing: &PricingFacts,
         standing_units: u32,
         duration_context: resource_profiles::DurationContext,
     ) -> resource_profiles::ResolvedResourceProfile {
         let context = context.clone();
         let slot_width = cairn_common::executor_protocol::CompileSlots::net(
-            capabilities.admission_concurrency_budget(),
+            pricing.concurrency_budget,
             standing_units,
         )
         .width;
         let compile = self.command_class.is_compile_class();
-        let budget = capabilities.memory_budget_bytes;
-        let bound = capabilities
-            .service_bounds
-            .and_then(|bounds| bounds.memory_max_bytes);
+        let budget = pricing.memory_budget_bytes;
+        let bound = pricing.memory_max_bytes;
         if !self.resolves {
             let process_evidence = self.process_evidence(&context).await;
             let mut reservation = self.stated.clone();
             if let Some(units) = self.declared_concurrency {
-                reservation.concurrency_units = clamp_declared_concurrency(units, capabilities);
+                reservation.concurrency_units = clamp_declared_concurrency(units, pricing);
             }
             if compile {
                 reservation.concurrency_units = reservation.concurrency_units.max(slot_width);
@@ -380,7 +420,7 @@ impl ReservationPlan {
                 memory_fit_floor_bytes: None,
                 process_evidence,
             };
-            let cargo_width = if compile && capabilities.memory_limited_cargo_jobs {
+            let cargo_width = if compile && pricing.memory_limited_cargo_jobs {
                 cargo_slot_width(
                     &mut resolved.reservation,
                     &resolved.process_evidence,
@@ -397,7 +437,7 @@ impl ReservationPlan {
             }
             return resolved;
         }
-        let prior = resource_profiles::cold_start_prior(self.command_class, capabilities);
+        let prior = resource_profiles::cold_start_prior(self.command_class, pricing);
         let mut resolved = if self.batch_suites.is_empty()
             || (self.parallel_width > 1 && self.known_batch_identities().next().is_none())
         {
@@ -406,7 +446,7 @@ impl ReservationPlan {
                 self.request_identity.as_ref(),
                 &context,
                 prior,
-                capabilities.memory_budget_bytes,
+                pricing.memory_budget_bytes,
                 duration_context,
             )
             .await
@@ -414,9 +454,9 @@ impl ReservationPlan {
             self.resolve_batch(
                 &context,
                 prior,
-                capabilities.memory_budget_bytes,
+                pricing.memory_budget_bytes,
                 duration_context,
-                capabilities,
+                pricing,
                 standing_units,
             )
             .await
@@ -430,11 +470,11 @@ impl ReservationPlan {
                     .concurrency_units
                     .max(1)
                     .saturating_mul(self.parallel_width),
-                capabilities,
+                pricing,
             );
         }
         if let Some(units) = self.declared_concurrency {
-            let clamped = clamp_declared_concurrency(units, capabilities);
+            let clamped = clamp_declared_concurrency(units, pricing);
             resolved.reservation.concurrency_units = clamped;
             resolved.rationale.declared_concurrency_units = Some(clamped);
         }
@@ -444,7 +484,7 @@ impl ReservationPlan {
         }
         if self.batch_suites.is_empty() || self.parallel_width > 1 {
             resolved.process_evidence = self.process_evidence(&context).await;
-            let cargo_width = if compile && capabilities.memory_limited_cargo_jobs {
+            let cargo_width = if compile && pricing.memory_limited_cargo_jobs {
                 cargo_slot_width(
                     &mut resolved.reservation,
                     &resolved.process_evidence,
@@ -461,7 +501,7 @@ impl ReservationPlan {
                 resolved.process_evidence.solo_ooms.clear();
             }
             resolved.charge_measured_peak(budget, cargo_width);
-            if capabilities.memory_limited_cargo_jobs && self.has_managed_cargo_width() {
+            if pricing.memory_limited_cargo_jobs && self.has_managed_cargo_width() {
                 resolved.charge_narrow_remeasurement(
                     cargo_memory_capacity(budget, bound),
                     cargo_width,
@@ -469,7 +509,7 @@ impl ReservationPlan {
                     self.cargo_remeasurement_floor(),
                 );
             }
-            resolved.charge_class_prior(prior_share_ceiling(capabilities));
+            resolved.charge_class_prior(prior_share_ceiling(pricing));
         }
         if let Some(admission) = &self.admission {
             admission.apply(&mut resolved);
@@ -547,7 +587,7 @@ impl ReservationPlan {
         prior: ResourceReservation,
         memory_budget_bytes: Option<u64>,
         duration_context: resource_profiles::DurationContext,
-        capabilities: &ExecutorCapabilities,
+        pricing: &PricingFacts,
         standing_units: u32,
     ) -> resource_profiles::ResolvedResourceProfile {
         let mut reservation = ResourceReservation::default();
@@ -561,7 +601,7 @@ impl ReservationPlan {
         let mut priced_items = Vec::with_capacity(self.batch_suites.len());
         let mut process_evidence = None;
         let slot_width = cairn_common::executor_protocol::CompileSlots::net(
-            capabilities.admission_concurrency_budget(),
+            pricing.concurrency_budget,
             standing_units,
         )
         .width;
@@ -577,7 +617,7 @@ impl ReservationPlan {
                 continue;
             }
             let member_prior = if self.parallel_width == 1 {
-                resource_profiles::cold_start_prior(*class, capabilities)
+                resource_profiles::cold_start_prior(*class, pricing)
             } else {
                 prior.clone()
             };
@@ -619,7 +659,7 @@ impl ReservationPlan {
         let mut evidence = process_evidence.unwrap_or_default();
         let cargo_width = if self.parallel_width == 1
             && self.command_class.is_compile_class()
-            && capabilities.memory_limited_cargo_jobs
+            && pricing.memory_limited_cargo_jobs
         {
             let fallback = priced_items
                 .iter()
@@ -632,9 +672,7 @@ impl ReservationPlan {
                 &evidence,
                 slot_width,
                 memory_budget_bytes,
-                capabilities
-                    .service_bounds
-                    .and_then(|bounds| bounds.memory_max_bytes),
+                pricing.memory_max_bytes,
             );
             reservation.memory_bytes = 0;
             width
@@ -644,20 +682,15 @@ impl ReservationPlan {
         for mut item in priced_items {
             if self.parallel_width == 1 {
                 item.charge_measured_peak(memory_budget_bytes, cargo_width);
-                if capabilities.memory_limited_cargo_jobs && self.has_managed_cargo_width() {
+                if pricing.memory_limited_cargo_jobs && self.has_managed_cargo_width() {
                     item.charge_narrow_remeasurement(
-                        cargo_memory_capacity(
-                            memory_budget_bytes,
-                            capabilities
-                                .service_bounds
-                                .and_then(|bounds| bounds.memory_max_bytes),
-                        ),
+                        cargo_memory_capacity(memory_budget_bytes, pricing.memory_max_bytes),
                         cargo_width,
                         slot_width,
                         self.cargo_remeasurement_floor(),
                     );
                 }
-                item.charge_class_prior(prior_share_ceiling(capabilities));
+                item.charge_class_prior(prior_share_ceiling(pricing));
                 members.push(item.reservation.clone());
             }
             reservation.memory_bytes = reservation.memory_bytes.max(item.reservation.memory_bytes);

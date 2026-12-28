@@ -620,7 +620,9 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
     let pool = Fleet::default().open_admission_for_test();
     let now = unix_time_ms();
     let (id, mut entry) = fleet_entry_at("bgsrv-ub", "linux", 0, &[], now);
-    Arc::make_mut(&mut entry.advertisement)
+    entry
+        .advertisement
+        .make_mut()
         .capabilities
         .memory_budget_bytes = Some(11_042_782_208);
     let kill = |pid: u32, at: u64, command: &str| cairn_common::executor_protocol::OomKillReport {

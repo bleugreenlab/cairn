@@ -820,7 +820,7 @@ mod placement_tests {
         ] {
             let (_, mut entry) = fleet_entry_at(id, "windows", 0, &[], now);
             entry.machine_role = role;
-            let capabilities = &mut Arc::make_mut(&mut entry.advertisement).capabilities;
+            let capabilities = &mut entry.advertisement.make_mut().capabilities;
             capabilities.windows_isolation = Some(WindowsIsolationSample {
                 policy_version: WINDOWS_ISOLATION_POLICY_VERSION,
                 measured_at_unix_ms: now,
@@ -1074,7 +1074,11 @@ mod placement_tests {
         ];
         for (role, evidence, refused) in cases {
             let mut connections = busy_home_and_idle_remote(role);
-            Arc::make_mut(&mut connections.get_mut("sp1").unwrap().advertisement)
+            connections
+                .get_mut("sp1")
+                .unwrap()
+                .advertisement
+                .make_mut()
                 .capabilities
                 .publish_isolation = evidence.clone();
             let mut pinned = publication_leg(true);
@@ -1115,7 +1119,9 @@ mod placement_tests {
             let mut connections = busy_home_and_idle_remote(MachineRole::PublishOnly);
             let entry = connections.get_mut("sp1").unwrap();
             entry.publish_kinds = kinds;
-            Arc::make_mut(&mut entry.advertisement)
+            entry
+                .advertisement
+                .make_mut()
                 .capabilities
                 .publish_isolation = Some(isolation(PublishIsolationVerdict::Pass, age_ms));
             connections
@@ -1165,7 +1171,9 @@ mod placement_tests {
         let mut connections = busy_home_and_idle_remote(MachineRole::PublishOnly);
         let entry = connections.get_mut("sp1").unwrap();
         entry.publish_kinds = vec![PublicationKind::DesktopRelease];
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .publish_isolation = Some(isolation(PublishIsolationVerdict::Pass, 0));
         let mut leg = publication_leg(true);
@@ -1188,7 +1196,11 @@ mod placement_tests {
     #[test]
     fn a_publisher_enrolled_under_another_role_is_refused_all_work() {
         let mut connections = busy_home_and_idle_remote(MachineRole::General);
-        Arc::make_mut(&mut connections.get_mut("sp1").unwrap().advertisement)
+        connections
+            .get_mut("sp1")
+            .unwrap()
+            .advertisement
+            .make_mut()
             .capabilities
             .publish_isolation = Some(isolation(PublishIsolationVerdict::Pass, 0));
         let mut pinned = spillable_request();

@@ -468,16 +468,15 @@ mod placement_forecast_tests {
         );
 
         let unserved = two_remotes();
-        Arc::make_mut(
-            &mut unserved
-                .connections
-                .lock()
-                .get_mut("fast")
-                .unwrap()
-                .advertisement,
-        )
-        .capabilities
-        .projects_served = vec!["another-project".into()];
+        unserved
+            .connections
+            .lock()
+            .get_mut("fast")
+            .unwrap()
+            .advertisement
+            .make_mut()
+            .capabilities
+            .projects_served = vec!["another-project".into()];
         assert_relief_near(
             &unserved.occupancy_for_at(scope, NOW),
             300_000,

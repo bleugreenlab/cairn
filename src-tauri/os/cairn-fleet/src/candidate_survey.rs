@@ -1060,9 +1060,7 @@ mod policy_tests {
             digest: "test".into(),
             inputs: definition.invalidation_inputs.to_vec(),
         };
-        Arc::make_mut(&mut entry.advertisement)
-            .capabilities
-            .containment = Some(ContainmentObservations {
+        entry.advertisement.make_mut().capabilities.containment = Some(ContainmentObservations {
             executor_build_id: "build".into(),
             boot_generation: "boot".into(),
             platform: Some(RemotePlatform::DarwinArm64),
@@ -1440,7 +1438,7 @@ mod policy_tests {
         let mut request = spillable_request();
         let on = |arch: &str| {
             let (id, mut entry) = fleet_entry("sp1", "linux", 0, &[]);
-            Arc::make_mut(&mut entry.advertisement).capabilities.arch = arch.into();
+            entry.advertisement.make_mut().capabilities.arch = arch.into();
             (id, entry)
         };
         let attached = |request: &CellRequest, arch: &str| {
@@ -1498,7 +1496,7 @@ mod policy_tests {
     fn a_request_for_an_absent_architecture_never_waits_on_the_other() {
         let fleet = crate::runtime::FleetRuntime::<()>::default().open_admission_for_test();
         let (id, mut arm) = fleet_entry("sp1", "linux", 0, &[]);
-        Arc::make_mut(&mut arm.advertisement).capabilities.arch = "aarch64".into();
+        arm.advertisement.make_mut().capabilities.arch = "aarch64".into();
         fleet.connections.lock().insert(id, arm);
         fleet.declare_enrolled_remote("sp2", "sp2", "linux", "aarch64");
         fleet
@@ -1974,12 +1972,14 @@ mod selector_tests {
 #[cfg(test)]
 mod candidate_survey_policy_tests {
     use crate::testing::{fleet_entry, place, targeted_request};
-    use std::{collections::HashMap, sync::Arc};
+    use std::collections::HashMap;
 
     #[test]
     fn fenced_work_is_never_offered_to_a_machine_that_cannot_fence() {
         let (id, mut entry) = fleet_entry("bgcar", "linux", 0, &[]);
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .fence_unavailable = Some("its kernel has no Landlock (ABI none)".into());
         let connections = HashMap::from([(id.clone(), entry)]);
@@ -2240,7 +2240,6 @@ mod fleet_placeability_tests {
         runtime::FleetRuntime,
         testing::{fleet_entry, provenance_request, NOW},
     };
-    use std::sync::Arc;
 
     fn windows_check_fleet() -> FleetRuntime<()> {
         let fleet = FleetRuntime::<()>::default().open_admission_for_test();
@@ -2271,7 +2270,7 @@ mod fleet_placeability_tests {
             triple: "aarch64-unknown-linux-gnu".into(),
             sysroot_digest: "matching-digest".into(),
         };
-        let caps = &mut Arc::make_mut(&mut mac.advertisement).capabilities;
+        let caps = &mut mac.advertisement.make_mut().capabilities;
         caps.cross_linux_targets.push(VerdictTarget {
             triple: allowed.triple.clone(),
             sysroot_digest: allowed.sysroot_digest.clone(),
@@ -2353,7 +2352,9 @@ mod fleet_placeability_tests {
     fn an_attached_machine_on_the_platform_without_the_toolchain_leaves_it_unplaceable() {
         let fleet = windows_check_fleet();
         let (id, mut windows) = fleet_entry("bgsrv-win", "windows", 0, &[]);
-        Arc::make_mut(&mut windows.advertisement)
+        windows
+            .advertisement
+            .make_mut()
             .capabilities
             .toolchains
             .clear();

@@ -829,7 +829,7 @@ fn residency_queue_attach_on(
     let (_, advertised) = fleet_entry(id, os, 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(advertised.advertisement.into_inner()),
             sender,
             id == COLOCATED_EXECUTOR_ID,
         )
@@ -1607,7 +1607,9 @@ fn cannot_fence(pool: &Fleet, id: &str, role: MachineRole) {
     let mut connections = pool.lock_connections();
     let entry = connections.get_mut(id).unwrap();
     entry.machine_role = role;
-    Arc::make_mut(&mut entry.advertisement)
+    entry
+        .advertisement
+        .make_mut()
         .capabilities
         .fence_unavailable = Some(NO_LANDLOCK.into());
 }
@@ -4077,7 +4079,7 @@ fn attach_telemetry_test_executor(
 ) -> (u64, ExecutorAdvertisement) {
     fleet.declare_enrolled_remote("fedora", enrolled_name, "linux", "x86_64");
     let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
-    let mut advertisement = Arc::unwrap_or_clone(entry.advertisement);
+    let mut advertisement = entry.advertisement.into_inner();
     advertisement.identity.device_id = "fedora-device".into();
     let generation = fleet
         .attach_advertised_executor(
@@ -4147,7 +4149,9 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
         .unwrap()
     };
     let (id, mut entry) = answering_fleet_entry("bgsrv-ub", "linux", 0, &[]);
-    Arc::make_mut(&mut entry.advertisement)
+    entry
+        .advertisement
+        .make_mut()
         .capabilities
         .memory_budget_bytes = Some(11_042_782_208);
     {
@@ -4453,7 +4457,7 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(advertised.advertisement.into_inner()),
             sender,
             false,
         )
@@ -6006,7 +6010,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(advertised.advertisement.into_inner()),
             sender,
             false,
         )
@@ -6586,7 +6590,7 @@ fn empty_first_snapshot_reconciles_stale_persisted_route_without_public_change()
     let (_, connection) = fleet_entry(&executor_id, "macos", 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(connection.advertisement)),
+            ExecutorHello::simulated(connection.advertisement.into_inner()),
             connection.sender,
             false,
         )
@@ -7109,7 +7113,7 @@ async fn cross_verdict_stamp_on_grant_preserves_physical_placement() {
     {
         let mut connections = orch.fleet.lock_connections();
         let local = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
-        let caps = &mut Arc::make_mut(&mut local.advertisement).capabilities;
+        let caps = &mut local.advertisement.make_mut().capabilities;
         caps.os = "macos".into();
         caps.cross_linux_targets = vec![target.clone()];
     }

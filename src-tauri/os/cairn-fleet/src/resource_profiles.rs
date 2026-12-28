@@ -12,10 +12,10 @@ use cairn_common::executor_protocol::{
     CellCommandClass, CellExecutionMeta, CellProvenance, CellSeed, CommandResourceIdentity,
     CommandStop, ContentionEstimate, ContentionEvidence, ContentionFallback, CrowdedKills,
     DurationEstimate, DurationEvidence, DurationFallback, ExecutionLoadContext, ExecutionWarmth,
-    ExecutorCapabilities, MeasurementQuality, MemoryCeiling, MemoryKill, MemoryKillCause,
-    MemoryKillEvent, ProcessDemandBasis, ReservationFallback, ReservationRationale, SlotPrice,
-    TestPhaseEvidence, TestPhaseMeasurement, DURATION_PROFILE_STALE_AFTER_MS,
-    DURATION_SAMPLE_WINDOW, MEASURED_RESERVATION_HEADROOM_PERCENT, MIN_CONFIDENT_DURATION_SAMPLES,
+    MeasurementQuality, MemoryCeiling, MemoryKill, MemoryKillCause, MemoryKillEvent,
+    ProcessDemandBasis, ReservationFallback, ReservationRationale, SlotPrice, TestPhaseEvidence,
+    TestPhaseMeasurement, DURATION_PROFILE_STALE_AFTER_MS, DURATION_SAMPLE_WINDOW,
+    MEASURED_RESERVATION_HEADROOM_PERCENT, MIN_CONFIDENT_DURATION_SAMPLES,
     MIN_CONFIDENT_RESERVATION_SAMPLES,
 };
 use cairn_common::executor_protocol::{
@@ -2373,7 +2373,7 @@ pub async fn source_committed_at(store: Option<&std::path::Path>, commit: &str) 
 
 pub fn cold_start_prior(
     class: CellCommandClass,
-    capabilities: &ExecutorCapabilities,
+    pricing: &crate::reservation_plan::PricingFacts,
 ) -> ResourceReservation {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -2387,10 +2387,10 @@ pub fn cold_start_prior(
         CellCommandClass::Vitest => (GIB, GIB),
         CellCommandClass::Other => (512 * MIB, GIB),
     };
-    let memory = capabilities
+    let memory = pricing
         .memory_budget_bytes
         .map_or(memory, |budget| memory.min(memory_reservation_cap(budget)));
-    let disk = capabilities
+    let disk = pricing
         .disk_budget_bytes
         .map_or(disk, |budget| disk.min(budget));
     ResourceReservation {
@@ -6858,7 +6858,7 @@ mod memory_class_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_common::executor_protocol::ExecutionMeasurementQuality;
+    use cairn_common::executor_protocol::{ExecutionMeasurementQuality, ExecutorCapabilities};
 
     fn test_duration_context() -> DurationContext {
         DurationContext {
@@ -6908,7 +6908,10 @@ mod tests {
             disk_budget_bytes: Some(512 * 1024 * 1024),
             ..capabilities()
         };
-        let prior = cold_start_prior(CellCommandClass::CargoTest, &small);
+        let prior = cold_start_prior(
+            CellCommandClass::CargoTest,
+            &crate::reservation_plan::PricingFacts::from(&small),
+        );
         assert_eq!(prior.memory_bytes, 192 * 1024 * 1024);
         assert_eq!(prior.disk_growth_bytes, 512 * 1024 * 1024);
     }
@@ -6924,7 +6927,10 @@ mod tests {
             arch: "x86_64".into(),
             toolchain_fingerprint: "rust".into(),
         };
-        let prior = cold_start_prior(CellCommandClass::CargoClippy, &capabilities());
+        let prior = cold_start_prior(
+            CellCommandClass::CargoClippy,
+            &crate::reservation_plan::PricingFacts::from(&capabilities()),
+        );
 
         let anonymous = resolve_reservation(
             db.clone(),
@@ -7222,7 +7228,10 @@ mod tests {
             }
         }
 
-        let prior = cold_start_prior(CellCommandClass::CargoTest, &capabilities());
+        let prior = cold_start_prior(
+            CellCommandClass::CargoTest,
+            &crate::reservation_plan::PricingFacts::from(&capabilities()),
+        );
         let resolved = resolve_reservation(
             db,
             Some(&identity),
@@ -7597,7 +7606,10 @@ mod tests {
             db,
             Some(&identity),
             &context,
-            cold_start_prior(CellCommandClass::CargoTest, &capabilities()),
+            cold_start_prior(
+                CellCommandClass::CargoTest,
+                &crate::reservation_plan::PricingFacts::from(&capabilities()),
+            ),
             Some(SPECIMEN_BUDGET),
             test_duration_context(),
         )
@@ -7648,7 +7660,11 @@ mod tests {
             ceiling_for_local_peak("resource-profile-ceiling-thin.db", 1, 512 * 1024 * 1024).await;
         assert_eq!(
             thin_and_small.reservation.memory_bytes,
-            cold_start_prior(CellCommandClass::CargoTest, &capabilities()).memory_bytes
+            cold_start_prior(
+                CellCommandClass::CargoTest,
+                &crate::reservation_plan::PricingFacts::from(&capabilities())
+            )
+            .memory_bytes
         );
         assert_eq!(
             thin_and_small.memory_fit,
@@ -7693,7 +7709,10 @@ mod tests {
             db,
             Some(&identity),
             &context("bgsrv-ub:bgsrv-ub"),
-            cold_start_prior(CellCommandClass::CargoTest, &capabilities()),
+            cold_start_prior(
+                CellCommandClass::CargoTest,
+                &crate::reservation_plan::PricingFacts::from(&capabilities()),
+            ),
             Some(SPECIMEN_BUDGET),
             test_duration_context(),
         )
@@ -7849,7 +7868,10 @@ mod tests {
             db,
             Some(&identity),
             &context("bgsrv-ub:bgsrv-ub"),
-            cold_start_prior(CellCommandClass::CargoTest, &capabilities()),
+            cold_start_prior(
+                CellCommandClass::CargoTest,
+                &crate::reservation_plan::PricingFacts::from(&capabilities()),
+            ),
             Some(SPECIMEN_BUDGET),
             test_duration_context(),
         )
@@ -7890,7 +7912,10 @@ mod tests {
             db,
             Some(identity),
             context,
-            cold_start_prior(CellCommandClass::CargoTest, &capabilities()),
+            cold_start_prior(
+                CellCommandClass::CargoTest,
+                &crate::reservation_plan::PricingFacts::from(&capabilities()),
+            ),
             Some(SPECIMEN_BUDGET),
             test_duration_context(),
         )

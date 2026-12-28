@@ -901,6 +901,7 @@ impl<H> FleetRuntime<H> {
 }
 
 use crate::{placement_facts::HardKeyFacts, resource_profiles};
+use cairn_common::executor_protocol::{DrainBlocker, MachineModelResident};
 
 pub type Epoch = (u64, Option<u64>, Option<CompileSlots>, u64);
 
@@ -1008,34 +1009,69 @@ pub fn placement_facts(entry: &ExecutorConnectionState) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     entry.capacity_revision.hash(&mut hasher);
     entry.work_policy_pending().hash(&mut hasher);
-    format!(
-        "{:?}|{:?}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-        entry.advertisement.capabilities,
-        entry.machine_role,
-        entry.drained,
-        entry.drain_blockers,
-        entry.update_hold,
-        entry.model_residents,
-        {
-            let mut refused: Vec<&String> = entry.preparation_refusals.keys().collect();
-            refused.sort();
-            refused
-        },
-        entry
-            .health
-            .build_volume
-            .as_ref()
-            .map(|volume| volume.is_absent()),
-        entry
-            .health
-            .machine
-            .memory
-            .value()
-            .map(|memory| memory.total_bytes),
-        entry.health.memory_record.standing_bytes,
-        entry.sender.is_closed(),
-    )
-    .hash(&mut hasher);
+    entry
+        .advertisement
+        .capabilities_revision()
+        .hash(&mut hasher);
+    entry.machine_role.hash(&mut hasher);
+    entry.drained.hash(&mut hasher);
+    entry.drain_blockers.len().hash(&mut hasher);
+    for blocker in &entry.drain_blockers {
+        let DrainBlocker {
+            refs,
+            owner,
+            reason,
+            generation,
+            incarnation,
+            estimate,
+            admission_effect,
+        } = blocker;
+        (refs, owner, reason, generation, incarnation, estimate).hash(&mut hasher);
+        std::mem::discriminant(admission_effect).hash(&mut hasher);
+    }
+    entry.update_hold.hash(&mut hasher);
+    entry.model_residents.len().hash(&mut hasher);
+    for resident in &entry.model_residents {
+        let MachineModelResident {
+            model,
+            deployment,
+            phase,
+            held_bytes,
+            unified,
+            pinned,
+            leased,
+            evictable_at_unix_ms,
+            engine_names,
+            live_usage,
+        } = resident;
+        (model, deployment, phase, held_bytes, unified).hash(&mut hasher);
+        (
+            pinned,
+            leased,
+            evictable_at_unix_ms,
+            engine_names,
+            live_usage,
+        )
+            .hash(&mut hasher);
+    }
+    let mut refused: Vec<&String> = entry.preparation_refusals.keys().collect();
+    refused.sort();
+    refused.hash(&mut hasher);
+    entry
+        .health
+        .build_volume
+        .as_ref()
+        .map(|volume| volume.is_absent())
+        .hash(&mut hasher);
+    entry
+        .health
+        .machine
+        .memory
+        .value()
+        .map(|memory| memory.total_bytes)
+        .hash(&mut hasher);
+    entry.health.memory_record.standing_bytes.hash(&mut hasher);
+    entry.sender.is_closed().hash(&mut hasher);
     // WHY: Shared history can change fit while every raw posted fact stays equal.
     crate::connection::effective_standing_bytes(entry, crate::host_memory::elapsed_ms())
         .hash(&mut hasher);
@@ -1052,7 +1088,7 @@ impl<H> FleetRuntime<H> {
     fn figure_snapshot(
         &self,
         request: &CellRequest,
-        only: Option<&str>,
+        only: Option<&HashSet<String>>,
         now: u64,
     ) -> PlacementSnapshot {
         use crate::candidate_survey::nested_sandbox_preference;
@@ -1062,7 +1098,7 @@ impl<H> FleetRuntime<H> {
             let placing = self.lock_placing();
             connections
                 .keys()
-                .filter(|id| only.is_none_or(|only| only == id.as_str()))
+                .filter(|id| only.is_none_or(|only| only.contains(*id)))
                 .filter_map(|id| epoch(&connections, &placing.facts, id).map(|at| (id.clone(), at)))
                 .collect()
         };
@@ -1076,7 +1112,7 @@ impl<H> FleetRuntime<H> {
             .map(|_| self.windows_publish_hosts.lock().unwrap());
         let machines = connections
             .values()
-            .filter(|entry| only.is_none_or(|id| id == entry.identity.executor_id))
+            .filter(|entry| only.is_none_or(|only| only.contains(&entry.identity.executor_id)))
             .filter(|entry| {
                 !nests_elsewhere
                     || scope.selector.is_none_or(|selector| {
@@ -1281,15 +1317,16 @@ impl<H> FleetRuntime<H> {
                         warmth: candidate_warmth(machine, request, now).for_lookup(),
                         now_unix_ms: now,
                     };
-                    let mut capabilities = machine.advertisement.capabilities.clone();
-                    capabilities.concurrency_capacity =
-                        Some(crate::connection::effective_concurrency_budget(machine));
+                    let pricing = crate::reservation_plan::PricingFacts::of(
+                        &machine.advertisement.capabilities,
+                        crate::connection::effective_concurrency_budget(machine),
+                    );
                     let mut resolved = off_frame(|| {
                         plan.resolve_for(
                             request,
                             &machine.identity.device_id,
                             &executor_id,
-                            &capabilities,
+                            pricing,
                             machine
                                 .room
                                 .as_ref()
@@ -1436,7 +1473,138 @@ impl<H> Drop for JoinedDispatcher<'_, H> {
     }
 }
 
-type SnapshotCallback<H> =
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefigureScope {
+    machines: HashSet<String>,
+    dependents: bool,
+}
+
+impl RefigureScope {
+    pub fn machine(executor_id: &str) -> Self {
+        Self::machines(HashSet::from([executor_id.to_owned()]))
+    }
+
+    pub fn machines(machines: HashSet<String>) -> Self {
+        Self {
+            machines,
+            dependents: false,
+        }
+    }
+
+    // WHY: Restart and nested-sandbox preferences compare every machine, so losing one
+    // re-prices those entries everywhere and leaves the others alone.
+    pub fn dependents() -> Self {
+        Self {
+            machines: HashSet::new(),
+            dependents: true,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.machines.extend(other.machines);
+        self.dependents |= other.dependents;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refigure {
+    Learned,
+    Changed(RefigureScope),
+}
+
+pub(crate) struct RefigureQueue<H> {
+    running: bool,
+    active: Option<(RefigureScope, SnapshotCallback<H>)>,
+    wanted: Option<(RefigureScope, SnapshotCallback<H>)>,
+}
+
+impl<H> Default for RefigureQueue<H> {
+    fn default() -> Self {
+        Self {
+            running: false,
+            active: None,
+            wanted: None,
+        }
+    }
+}
+
+impl<H> RefigureQueue<H> {
+    fn want(&mut self, mut scope: RefigureScope, after_snapshot: SnapshotCallback<H>) {
+        if let Some((held, _)) = self.wanted.take() {
+            scope.merge(held);
+        }
+        self.wanted = Some((scope, after_snapshot));
+    }
+
+    fn claim(&mut self) -> bool {
+        self.wanted.is_some() && !std::mem::replace(&mut self.running, true)
+    }
+
+    fn next(&mut self) -> Option<(RefigureScope, SnapshotCallback<H>)> {
+        self.active = self.wanted.take();
+        self.running = self.active.is_some();
+        self.active.clone()
+    }
+
+    // WHY: The posted fingerprints are already stored, so an identical heartbeat asks for no
+    // re-figure; work a pass did not finish must be wanted again here or it is lost.
+    fn interrupted(&mut self) {
+        if let Some((scope, after_snapshot)) = self.active.take() {
+            self.want(scope, after_snapshot);
+        }
+    }
+}
+
+struct RefigureRunner<H> {
+    fleet: Arc<FleetRuntime<H>>,
+    finished: bool,
+}
+
+impl<H> Drop for RefigureRunner<H> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut queue = self.fleet.refigures();
+            queue.interrupted();
+            queue.running = false;
+        }
+    }
+}
+
+impl<H: Send + 'static> RefigureRunner<H> {
+    async fn run(mut self) {
+        use futures_util::FutureExt;
+        loop {
+            let Some((scope, after_snapshot)) = self.fleet.refigures().next() else {
+                self.finished = true;
+                return;
+            };
+            let pass = self
+                .fleet
+                .refigure_with_host(Refigure::Changed(scope), after_snapshot);
+            if let Err(panic) = std::panic::AssertUnwindSafe(pass).catch_unwind().await {
+                log::error!(
+                    "a placement re-figure panicked ({}); starting it again",
+                    panic_message(panic)
+                );
+                self.fleet.refigures().interrupted();
+                tokio::select! {
+                    _ = self.fleet.runner_stop.stopped() => return,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    }
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|said| (*said).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".into())
+}
+
+pub(crate) type SnapshotCallback<H> =
     fn(&Arc<FleetRuntime<H>>) -> Option<futures_util::future::BoxFuture<'static, ()>>;
 
 impl<H: Send + 'static> FleetRuntime<H> {
@@ -1478,9 +1646,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 self.note_dispatch_room_refusals(rooms)
             });
         }
-        for member in members {
-            self.refigure_after_facts(&member, after_snapshot);
-        }
+        self.refigure_after_facts_of(members, after_snapshot);
     }
 
     pub fn placement_ingress_scope(
@@ -1527,7 +1693,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         if self.post_placement_room(executor_id, generation, seq, room, |machines| {
             self.note_dispatch_room_refusals(machines)
         }) {
-            self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
+            self.spawn_refigure(RefigureScope::machine(executor_id), after_snapshot);
         }
     }
 
@@ -1541,7 +1707,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         if self.dispatcher_attached(executor_id, generation, placement_facts, |rooms| {
             self.note_dispatch_room_refusals(rooms)
         }) {
-            self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
+            self.spawn_refigure(RefigureScope::machine(executor_id), after_snapshot);
         }
     }
 
@@ -1558,7 +1724,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 self.note_dispatch_room_refusals(rooms)
             });
         if dependent {
-            self.spawn_refigure(None, true, after_snapshot);
+            self.spawn_refigure(RefigureScope::dependents(), after_snapshot);
         }
     }
 
@@ -1571,16 +1737,13 @@ impl<H: Send + 'static> FleetRuntime<H> {
             .into_iter()
             .flat_map(|projection| projection.member_ids)
             .collect();
-        for member in members {
-            self.refigure_after_facts(&member, after_snapshot);
-        }
+        self.refigure_after_facts_of(members, after_snapshot);
+        self.ensure_refigure_runner();
     }
 
     pub fn refigure_after_all_facts(self: &Arc<Self>, after_snapshot: SnapshotCallback<H>) {
         let machines: Vec<_> = self.connections.lock().keys().cloned().collect();
-        for executor_id in machines {
-            self.refigure_after_facts(&executor_id, after_snapshot);
-        }
+        self.refigure_after_facts_of(machines, after_snapshot);
     }
 
     pub fn refigure_after_facts(
@@ -1588,36 +1751,54 @@ impl<H: Send + 'static> FleetRuntime<H> {
         executor_id: &str,
         after_snapshot: SnapshotCallback<H>,
     ) {
-        if self.machine_facts_posted(executor_id, |rooms| self.note_dispatch_room_refusals(rooms)) {
-            self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
+        self.refigure_after_facts_of([executor_id.to_owned()], after_snapshot);
+    }
+
+    fn refigure_after_facts_of(
+        self: &Arc<Self>,
+        executor_ids: impl IntoIterator<Item = String>,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        let changed: HashSet<String> = executor_ids
+            .into_iter()
+            .filter(|executor_id| {
+                self.machine_facts_posted(executor_id, |rooms| {
+                    self.note_dispatch_room_refusals(rooms)
+                })
+            })
+            .collect();
+        if !changed.is_empty() {
+            self.spawn_refigure(RefigureScope::machines(changed), after_snapshot);
         }
     }
 
     pub fn spawn_refigure(
         self: &Arc<Self>,
-        only: Option<String>,
-        dependent_only: bool,
+        scope: RefigureScope,
         after_snapshot: SnapshotCallback<H>,
     ) {
-        let fleet = self.clone();
-        self.spawn_placement_task(async move {
-            fleet
-                .refigure_with_host(only.as_deref(), false, dependent_only, after_snapshot)
-                .await;
-        });
+        self.refigures().want(scope, after_snapshot);
+        self.ensure_refigure_runner();
+    }
+
+    fn ensure_refigure_runner(self: &Arc<Self>) {
+        if !self.refigures().claim() {
+            return;
+        }
+        let runner = RefigureRunner {
+            fleet: self.clone(),
+            finished: false,
+        };
+        self.spawn_placement_task(runner.run());
     }
 
     async fn refigure_with_host(
         self: &Arc<Self>,
-        only: Option<&str>,
-        learned: bool,
-        dependent_only: bool,
+        work: Refigure,
         after_snapshot: SnapshotCallback<H>,
     ) {
         self.refigure(
-            only,
-            learned,
-            dependent_only,
+            &work,
             |identity| self.purposes.lock().unwrap().cadence_lane(identity),
             || after_snapshot(self),
             |rooms| self.note_dispatch_room_refusals(rooms),
@@ -1636,12 +1817,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 match cairn_common::task::spawn(task(fleet.clone())).await {
                     Ok(()) => return,
                     Err(error) if error.is_panic() => {
-                        let panic = error.into_panic();
-                        let said = panic
-                            .downcast_ref::<&str>()
-                            .map(|said| (*said).to_string())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "no message".into());
+                        let said = panic_message(error.into_panic());
                         log::error!("the {name} task panicked ({said}); starting it again");
                     }
                     Err(_) => return,
@@ -1672,7 +1848,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
     async fn run_learned_refigures(self: Arc<Self>, after_snapshot: SnapshotCallback<H>) {
         let mut learned = crate::profile_reads::needs_moved();
         learned.borrow_and_update();
-        self.refigure_with_host(None, true, false, after_snapshot)
+        self.refigure_with_host(Refigure::Learned, after_snapshot)
             .await;
         loop {
             tokio::select! {
@@ -1682,7 +1858,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
                     if changed.is_err() {
                         return;
                     }
-                    self.refigure_with_host(None, true, false, after_snapshot).await;
+                    self.refigure_with_host(Refigure::Learned, after_snapshot).await;
                 }
             }
         }
@@ -1807,24 +1983,42 @@ pub type RefigureWork = (
     bool,
     Option<cairn_common::executor_protocol::ResidencyFence>,
     Option<crate::candidate::HostedWork>,
+    bool,
 );
 
 impl<H> FleetRuntime<H> {
-    fn snapshot_refigure_work(&self, learned: bool, dependent_only: bool) -> Vec<RefigureWork> {
+    pub(crate) fn refigures(&self) -> std::sync::MutexGuard<'_, RefigureQueue<H>> {
+        self.refigure_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn snapshot_refigure_work(&self, work: &Refigure) -> Vec<RefigureWork> {
         self.lock_placing()
             .pending
             .iter()
-            .filter(|(_, pending)| {
-                !dependent_only || pending.restart_dependent || needs_nesting(&pending.request)
+            .filter_map(|(entry_id, pending)| {
+                let nesting = needs_nesting(&pending.request);
+                let every_machine = match work {
+                    Refigure::Learned => {
+                        let plan = pending.plan.as_ref()?;
+                        if Some(plan.needs_stamp()) == pending.stamp {
+                            return None;
+                        }
+                        true
+                    }
+                    Refigure::Changed(scope) => {
+                        let compared = scope.dependents && (pending.restart_dependent || nesting);
+                        if !compared && scope.machines.is_empty() {
+                            return None;
+                        }
+                        // WHY: Nested sandbox eligibility on one Mac can depend on every other Mac.
+                        compared || nesting
+                    }
+                };
+                Some((entry_id, pending, every_machine))
             })
-            .filter(|(_, pending)| {
-                !learned
-                    || pending
-                        .plan
-                        .as_ref()
-                        .is_some_and(|plan| Some(plan.needs_stamp()) != pending.stamp)
-            })
-            .map(|(entry_id, pending)| {
+            .map(|(entry_id, pending, every_machine)| {
                 (
                     entry_id.clone(),
                     pending.request.clone(),
@@ -1832,6 +2026,7 @@ impl<H> FleetRuntime<H> {
                     pending.interactive,
                     pending.execution_residency.clone(),
                     pending.hosted_work.clone(),
+                    every_machine,
                 )
             })
             .collect()
@@ -3331,7 +3526,7 @@ impl<H: Send + 'static> crate::execution_lifetime::ExecutorIngressHost
 
     fn placement_room_changed(&self, executor_id: &str) {
         self.fleet
-            .spawn_refigure(Some(executor_id.to_owned()), false, self.after_snapshot);
+            .spawn_refigure(RefigureScope::machine(executor_id), self.after_snapshot);
     }
 
     fn dispatch_room_refusals(&self, machines: Vec<String>) {
@@ -3748,7 +3943,7 @@ pub struct FigureRequest<'a> {
     pub interactive: bool,
     pub execution_residency: Option<&'a cairn_common::executor_protocol::ResidencyFence>,
     pub hosted_work: Option<&'a crate::candidate::HostedWork>,
-    pub only: Option<&'a str>,
+    pub only: Option<&'a HashSet<String>>,
 }
 
 impl<H> FleetRuntime<H> {
@@ -3788,7 +3983,7 @@ impl<H> FleetRuntime<H> {
             .map(|(home, _)| home.clone());
         let returning = returning
             .as_ref()
-            .filter(|home| only.is_none_or(|only| only == *home));
+            .filter(|home| only.is_none_or(|only| only.contains(*home)));
         let home_request = returning.map(|home| {
             let mut request = request.clone();
             request.avoided_executor_ids.retain(|id| id != home);
@@ -3796,10 +3991,9 @@ impl<H> FleetRuntime<H> {
             request.pin_basis = Some(cairn_common::executor_protocol::PinBasis::Warmth);
             request
         });
-        let home_snapshot = home_request
-            .as_ref()
-            .zip(returning)
-            .map(|(request, home)| self.figure_snapshot(request, Some(home), now));
+        let home_snapshot = home_request.as_ref().zip(returning).map(|(request, home)| {
+            self.figure_snapshot(request, Some(&HashSet::from([home.clone()])), now)
+        });
         let PlacementSnapshot { machines, seen } = self.figure_snapshot(request, only, now);
         if let Some(hook) = after_snapshot() {
             hook.await;
@@ -3853,33 +4047,47 @@ impl<H> FleetRuntime<H> {
 
     pub async fn refigure(
         &self,
-        only: Option<&str>,
-        learned: bool,
-        dependent_only: bool,
+        work: &Refigure,
         cadence_lane: impl Fn(&crate::RequestIdentity) -> Option<(String, String)>,
         after_snapshot: impl Fn() -> Option<futures_util::future::BoxFuture<'static, ()>>,
         room_refused: impl Fn(Vec<String>),
     ) {
-        let entries = self.snapshot_refigure_work(learned, dependent_only);
-        for (entry_id, request, plan, interactive, residency, hosted_work) in entries {
-            // WHY: Nested sandbox eligibility on one Mac can depend on every other Mac.
-            let only = only.filter(|_| !needs_nesting(&request));
-            let stamp = plan.as_ref().map(|plan| plan.needs_stamp());
-            let figured = self
-                .figure(
-                    FigureRequest {
-                        request: &request,
-                        plan: plan.as_deref(),
-                        interactive,
-                        execution_residency: residency.as_ref(),
-                        hosted_work: hosted_work.as_ref(),
-                        only,
-                    },
-                    &cadence_lane,
-                    &after_snapshot,
-                )
-                .await;
-            self.commit_refigured(&entry_id, figured, learned, stamp, &room_refused);
+        use futures_util::FutureExt;
+        let entries = self.snapshot_refigure_work(work);
+        let learned = *work == Refigure::Learned;
+        let mut panicked = None;
+        for (entry_id, request, plan, interactive, residency, hosted_work, every_machine) in entries
+        {
+            let only = match work {
+                Refigure::Changed(scope) if !every_machine => Some(&scope.machines),
+                _ => None,
+            };
+            let entry = async {
+                let stamp = plan.as_ref().map(|plan| plan.needs_stamp());
+                let figured = self
+                    .figure(
+                        FigureRequest {
+                            request: &request,
+                            plan: plan.as_deref(),
+                            interactive,
+                            execution_residency: residency.as_ref(),
+                            hosted_work: hosted_work.as_ref(),
+                            only,
+                        },
+                        &cadence_lane,
+                        &after_snapshot,
+                    )
+                    .await;
+                self.commit_refigured(&entry_id, figured, learned, stamp, &room_refused);
+            };
+            if let Err(panic) = std::panic::AssertUnwindSafe(entry).catch_unwind().await {
+                panicked.get_or_insert(panic);
+            }
+        }
+        // WHY: One entry's panic must not keep the rest at old figures, but the caller still
+        // has to run the pass again for that entry.
+        if let Some(panic) = panicked {
+            std::panic::resume_unwind(panic);
         }
     }
 

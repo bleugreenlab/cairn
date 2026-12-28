@@ -404,10 +404,13 @@ pub fn aggregate_batch_learned_estimates(
     Some(aggregate)
 }
 
-pub fn clamp_declared_concurrency(declared: u32, capabilities: &ExecutorCapabilities) -> u32 {
+pub fn clamp_declared_concurrency(
+    declared: u32,
+    pricing: &crate::reservation_plan::PricingFacts,
+) -> u32 {
     // WHY: the executor admits against this same budget; a separately derived
     // one let an exclusive lane share a small host.
-    declared.min(capabilities.admission_concurrency_budget())
+    declared.min(pricing.concurrency_budget)
 }
 
 pub fn waits_on_machine(reason: &PlacementRejectionReason) -> bool {
@@ -1417,7 +1420,10 @@ mod tests {
         let whole_machine = ResourceReservation::WHOLE_MACHINE_CONCURRENCY;
         for logical_cores in [0, 1, 12] {
             let capabilities = capabilities_with_cores(logical_cores);
-            let resolved = clamp_declared_concurrency(whole_machine, &capabilities);
+            let resolved = clamp_declared_concurrency(
+                whole_machine,
+                &crate::reservation_plan::PricingFacts::from(&capabilities),
+            );
             assert_eq!(
                 resolved,
                 capabilities.admission_concurrency_budget(),
@@ -1440,7 +1446,7 @@ mod tests {
         assert_eq!(
             clamp_declared_concurrency(
                 ResourceReservation::WHOLE_MACHINE_CONCURRENCY,
-                &capabilities,
+                &crate::reservation_plan::PricingFacts::from(&capabilities),
             ),
             14
         );

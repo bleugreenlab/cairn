@@ -541,7 +541,7 @@ mod tests {
         let (_, link) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
         fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(link.advertisement)),
+                ExecutorHello::simulated(link.advertisement.into_inner()),
                 sender,
                 true,
                 |_| {},

@@ -278,7 +278,9 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     }
 
     let (_, mut small) = fleet_entry("bginf-sp1", "linux", 0, &[]);
-    Arc::make_mut(&mut small.advertisement)
+    small
+        .advertisement
+        .make_mut()
         .capabilities
         .memory_budget_bytes = Some(32 * GIB);
     let mut demand = floored.reservation.clone();
@@ -790,12 +792,11 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
 
     let (_, mut bounded) = fleet_entry("bounded", "linux", 0, &[]);
     assert!(bounded.health.host.shared_memory.is_none());
-    Arc::make_mut(&mut bounded.advertisement)
-        .capabilities
-        .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
-        memory_max_bytes: Some(20 * GIB),
-        ..Default::default()
-    });
+    bounded.advertisement.make_mut().capabilities.service_bounds =
+        Some(cairn_common::wire_vocabulary::ServiceBounds {
+            memory_max_bytes: Some(20 * GIB),
+            ..Default::default()
+        });
     assert_eq!(
         crate::connection::executor_bound_rejection(&bounded, &request.resource_reservation),
         None,
@@ -1083,4 +1084,59 @@ fn provenance_request() -> CellRequest {
         required_peer_features: Vec::new(),
         fenced_spawn: false,
     }
+}
+
+#[tokio::test]
+async fn needs_are_redone_for_every_fact_pricing_reads_and_for_no_other() {
+    use cairn_common::executor_protocol::ContainmentObservations;
+    use cairn_common::wire_vocabulary::ServiceBounds;
+    type Edit = fn(&mut ExecutorCapabilities);
+
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("pricing-facts.db").await);
+    let request = provenance_request();
+    let plan = ReservationPlan::new(db, &request, None);
+    let duration = resource_profiles::DurationContext {
+        class: request.command_class,
+        warmth: ExecutionWarmth::Cold,
+        now_unix_ms: NOW,
+    };
+    let base = capabilities_with_cores(16);
+    let edits: [(&str, u64, Edit); 10] = [
+        ("os", 1, |caps| caps.os = "plan9".into()),
+        ("arch", 1, |caps| caps.arch = "riscv64".into()),
+        ("toolchains", 1, |caps| caps.toolchains.push("zig".into())),
+        ("concurrency", 1, |caps| caps.concurrency_capacity = Some(3)),
+        ("memory budget", 1, |caps| {
+            caps.memory_budget_bytes = Some(5 * GIB)
+        }),
+        ("disk budget", 1, |caps| {
+            caps.disk_budget_bytes = Some(5 * GIB)
+        }),
+        ("service bound", 1, |caps| {
+            caps.service_bounds = Some(ServiceBounds {
+                memory_max_bytes: Some(5 * GIB),
+                ..Default::default()
+            })
+        }),
+        ("cargo limit", 1, |caps| {
+            caps.memory_limited_cargo_jobs = !caps.memory_limited_cargo_jobs
+        }),
+        ("containment", 0, |caps| {
+            caps.containment = Some(ContainmentObservations::default())
+        }),
+        ("projects served", 0, |caps| {
+            caps.projects_served.push("another".into())
+        }),
+    ];
+    for (name, redone, edit) in edits {
+        let mut changed = base.clone();
+        edit(&mut changed);
+        plan.resolve_for(&request, "device", "executor", &base, 0, duration)
+            .await;
+        plan.take_needs_worked_out();
+        plan.resolve_for(&request, "device", "executor", &changed, 0, duration)
+            .await;
+        assert_eq!(plan.take_needs_worked_out(), redone, "{name}");
+    }
+    assert_eq!(plan.needs_held(), 1);
 }

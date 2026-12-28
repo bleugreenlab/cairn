@@ -1459,16 +1459,18 @@ fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
             "serviceBounds":bound.map(|bytes| json!({"memoryMaxBytes":bytes}))
         }))
         .unwrap();
-        let ceiling = crate::placement_facts::prior_share_ceiling(&caps).unwrap();
+        let ceiling = crate::placement_facts::prior_share_ceiling(
+            &crate::reservation_plan::PricingFacts::from(&caps),
+        )
+        .unwrap();
         if bound.is_some() {
             assert!(
                 ceiling
                     < crate::placement_facts::prior_share_ceiling(
-                        &serde_json::from_value(json!({
-                            "os":"linux", "arch":"x86_64", "logicalCores":8,
-                            "memoryBudgetBytes":32 * GIB
-                        }))
-                        .unwrap()
+                        &crate::reservation_plan::PricingFacts::from(&ExecutorCapabilities {
+                            service_bounds: None,
+                            ..caps.clone()
+                        })
                     )
                     .unwrap()
             );

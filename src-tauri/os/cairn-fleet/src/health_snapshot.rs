@@ -983,9 +983,7 @@ mod diagnostics_tests {
 
         let fleet = FleetRuntime::<()>::default();
         let (remote_id, mut remote) = fleet_entry_at("remote", "linux", 0, &[], NOW);
-        Arc::make_mut(&mut remote.advertisement)
-            .identity
-            .display_name = COLOCATED_EXECUTOR_ID.into();
+        remote.advertisement.make_mut().identity.display_name = COLOCATED_EXECUTOR_ID.into();
         fleet.connections.lock().insert(remote_id, remote);
         assert!(fleet.colocated_maintenance_health().is_none());
 
@@ -1832,7 +1830,7 @@ mod account_tests {
     ) -> (u64, ExecutorAdvertisement) {
         fleet.declare_enrolled_remote("fedora", enrolled_name, "linux", "x86_64");
         let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
-        let mut advertisement = Arc::unwrap_or_clone(entry.advertisement);
+        let mut advertisement = entry.advertisement.into_inner();
         advertisement.identity.device_id = "fedora-device".into();
         let generation = fleet
             .attach_advertised_executor_observed(
@@ -1958,7 +1956,7 @@ mod account_tests {
         let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
         fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
+                ExecutorHello::simulated(entry.advertisement.into_inner()),
                 entry.sender,
                 false,
                 |_| {},
@@ -2008,7 +2006,7 @@ mod account_tests {
         let (_, stray) = fleet_entry("dialed-in", "linux", 0, &[]);
         fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(stray.advertisement)),
+                ExecutorHello::simulated(stray.advertisement.into_inner()),
                 stray.sender,
                 false,
                 |_| {},
@@ -2109,7 +2107,7 @@ mod account_tests {
             let connections = fleet.connections.lock();
             let entry = &connections["fedora"];
             (
-                entry.advertisement.clone(),
+                entry.advertisement.shared(),
                 entry.health.clone(),
                 entry.last_progress_unix_ms,
                 entry.last_update.clone(),
@@ -2138,7 +2136,10 @@ mod account_tests {
             ));
             let connections = fleet.connections.lock();
             let entry = &connections["fedora"];
-            assert!(Arc::ptr_eq(&entry.advertisement, &stored_advertisement));
+            assert!(Arc::ptr_eq(
+                &entry.advertisement.shared(),
+                &stored_advertisement
+            ));
             assert!(Arc::ptr_eq(&entry.health, &stored_health));
             assert_eq!(entry.last_progress_unix_ms, stored_progress);
             assert_eq!(entry.last_update, stored_report);
@@ -2334,9 +2335,7 @@ mod account_tests {
         let mut stale = fleet_entry("remote-a", "linux", 0, &[]).1;
         stale.identity.display_name = "BGLab UB".into();
         stale.generation = 7;
-        Arc::make_mut(&mut stale.advertisement)
-            .capabilities
-            .containment = Some(ContainmentObservations {
+        stale.advertisement.make_mut().capabilities.containment = Some(ContainmentObservations {
             signed_in_accounts: Vec::new(),
             executor_build_id: "build-10".into(),
             boot_generation: "boot-2".into(),
@@ -2375,7 +2374,9 @@ mod account_tests {
             assert_eq!(*machine.advertisement, inspection.health.advertisement);
             assert!(Arc::ptr_eq(
                 &machine.advertisement,
-                &connections[&machine.identity.executor_id].advertisement
+                &connections[&machine.identity.executor_id]
+                    .advertisement
+                    .shared()
             ));
         }
     }
@@ -2499,7 +2500,7 @@ mod account_tests {
             .extend([fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[])]);
         let (_, managed) = fleet_entry("managed", "linux", 0, &[]);
         pool.attach_advertised_executor_observed(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(managed.advertisement)),
+            ExecutorHello::simulated(managed.advertisement.into_inner()),
             managed.sender,
             false,
             |_| {},

@@ -262,7 +262,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
     request.wait_horizon_unix_ms = now + 60_000;
     let make_machine = |name, total, available, bound: Option<u64>| {
         let (_, mut entry) = fleet_entry_at(name, "linux", 0, &[], now);
-        let caps = &mut Arc::make_mut(&mut entry.advertisement).capabilities;
+        let caps = &mut entry.advertisement.make_mut().capabilities;
         caps.memory_budget_bytes = Some(total * 85 / 100);
         caps.service_bounds = bound.map(|bytes| cairn_common::wire_vocabulary::ServiceBounds {
             memory_max_bytes: Some(bytes),
@@ -956,7 +956,7 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
     let pool = cairn_core::internal::fleet::open_test_fleet();
     let now = unix_time_ms();
     let (local_id, mut local) = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
-    let capabilities = &mut Arc::make_mut(&mut local.advertisement).capabilities;
+    let capabilities = &mut local.advertisement.make_mut().capabilities;
     capabilities.concurrency_capacity = Some(14);
     capabilities.sandbox = Some(SandboxCapabilityEvidence {
         cairn_sandboxed_marker: false,
@@ -2943,7 +2943,7 @@ fn residency_queue_attach_on(
     let (_, advertised) = fleet_entry(id, os, 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(advertised.advertisement)),
+            ExecutorHello::simulated(advertised.advertisement.into_inner()),
             sender,
             id == COLOCATED_EXECUTOR_ID,
         )
@@ -4884,12 +4884,10 @@ fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
     fleet.declare_enrolled_remote("halo-id", "bginf-halo", "linux", "x86_64");
     fleet.declare_enrolled_remote("bbs-id", "bbs", "linux", "x86_64");
     let (_, mut entry) = fleet_entry("halo-id", "linux", 0, &[]);
-    Arc::make_mut(&mut entry.advertisement)
-        .identity
-        .display_name = "fedora".into();
+    entry.advertisement.make_mut().identity.display_name = "fedora".into();
     let generation = fleet
         .attach_advertised_executor(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
+            ExecutorHello::simulated(entry.advertisement.into_inner()),
             entry.sender,
             false,
         )

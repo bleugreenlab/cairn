@@ -455,7 +455,7 @@ mod artifact_tests {
         let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
         let generation = fleet
             .attach_advertised_executor_observed(
-                ExecutorHello::simulated(Arc::unwrap_or_clone(entry.advertisement)),
+                ExecutorHello::simulated(entry.advertisement.into_inner()),
                 entry.sender,
                 false,
                 |_| {},

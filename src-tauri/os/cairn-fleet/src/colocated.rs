@@ -308,7 +308,10 @@ impl<H> FleetRuntime<H> {
             db,
             Some(identity),
             &context,
-            resource_profiles::cold_start_prior(class, &selected.capabilities),
+            resource_profiles::cold_start_prior(
+                class,
+                &crate::reservation_plan::PricingFacts::from(&selected.capabilities),
+            ),
             selected.capabilities.memory_budget_bytes,
             resource_profiles::DurationContext {
                 class,
@@ -610,7 +613,7 @@ mod telemetry_stall_tests {
         let mut connections = pool.connections.lock();
         let entry = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
         entry.last_progress_unix_ms = unix_time_ms();
-        Arc::make_mut(&mut entry.advertisement).liveness_observed_at_unix_ms =
+        entry.advertisement.make_mut().liveness_observed_at_unix_ms =
             Some(unix_time_ms().saturating_sub(age_ms));
         entry.link_clock.stage_facts_recomputed(age_ms);
     }
@@ -619,12 +622,11 @@ mod telemetry_stall_tests {
         let mut connections = pool.connections.lock();
         let entry = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
         let began = unix_time_ms().saturating_sub(LIVENESS_REFRESH_BOUND_MS);
-        Arc::make_mut(&mut entry.advertisement).facts_stale_refresh_blocked =
-            Some(LivenessRefreshBlocked {
-                phase,
-                pass_started_unix_ms: began,
-                phase_entered_unix_ms: began,
-            });
+        entry.advertisement.make_mut().facts_stale_refresh_blocked = Some(LivenessRefreshBlocked {
+            phase,
+            pass_started_unix_ms: began,
+            phase_entered_unix_ms: began,
+        });
     }
 
     #[test]
@@ -774,7 +776,7 @@ mod telemetry_stall_tests {
             let mut connections = pool.connections.lock();
             let entry = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
             entry.last_progress_unix_ms = unix_time_ms();
-            Arc::make_mut(&mut entry.advertisement).liveness_observed_at_unix_ms =
+            entry.advertisement.make_mut().liveness_observed_at_unix_ms =
                 Some(unix_time_ms().saturating_sub(900_000));
             entry.link_clock.stage_facts_recomputed(10_000);
         }

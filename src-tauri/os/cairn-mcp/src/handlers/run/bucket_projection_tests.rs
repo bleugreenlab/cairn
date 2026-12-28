@@ -216,17 +216,15 @@ async fn a_nested_run_carries_its_authorized_bucket_files_to_the_machine() {
     let mut machine = orch
         .fleet
         .attach_reported_remote_for_test(MACHINE, "project");
-    Arc::make_mut(
-        &mut orch
-            .fleet
-            .connections
-            .lock()
-            .get_mut(MACHINE)
-            .unwrap()
-            .advertisement,
-    )
-    .capabilities
-    .isolated_bucket_projections = true;
+    orch.fleet
+        .connections
+        .lock()
+        .get_mut(MACHINE)
+        .unwrap()
+        .advertisement
+        .make_mut()
+        .capabilities
+        .isolated_bucket_projections = true;
     let request = child(
         Some("thread-run"),
         json!({

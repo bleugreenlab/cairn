@@ -339,7 +339,9 @@ async fn the_github_credential_floor_holds_against_more_room() {
     let fleet = Fleet::default().open_admission_for_test();
     let credential = |state| {
         move |entry: &mut ExecutorConnectionState| {
-            Arc::make_mut(&mut entry.advertisement)
+            entry
+                .advertisement
+                .make_mut()
                 .capabilities
                 .github_credential = Some(GithubCredentialEvidence {
                 state,
@@ -389,9 +391,8 @@ async fn the_project_setup_gate_holds_against_more_room() {
     let fleet = Fleet::default().open_admission_for_test();
     let toolchains = |names: &'static [&'static str]| {
         move |entry: &mut ExecutorConnectionState| {
-            Arc::make_mut(&mut entry.advertisement)
-                .capabilities
-                .toolchains = names.iter().map(|name| name.to_string()).collect();
+            entry.advertisement.make_mut().capabilities.toolchains =
+                names.iter().map(|name| name.to_string()).collect();
         }
     };
     machine(&fleet, "bare", "linux", toolchains(&[]), room(8, 400));
@@ -451,7 +452,7 @@ fn nesting(capable: bool, floored: bool) -> SandboxCapabilityEvidence {
 
 fn with_sandbox(evidence: SandboxCapabilityEvidence) -> impl FnOnce(&mut ExecutorConnectionState) {
     move |entry| {
-        Arc::make_mut(&mut entry.advertisement).capabilities.sandbox = Some(evidence);
+        entry.advertisement.make_mut().capabilities.sandbox = Some(evidence);
     }
 }
 
@@ -624,7 +625,12 @@ async fn a_request_re_driven_at_boot_before_any_machine_attaches_lands_when_one_
     let (generation, frames) = attach(&fleet, "m", "linux", |_| {});
     assert!(fleet.dispatcher_attached("m", generation, placement_facts, |_| {}));
     fleet
-        .refigure(Some("m"), false, false, |_| None, || None, |_| {})
+        .refigure(
+            &Refigure::Changed(RefigureScope::machine("m")),
+            |_| None,
+            || None,
+            |_| {},
+        )
         .await;
     candidacy(&fleet, &joined.entry_id, &["m"]).await;
     announce(&fleet, "m", room(8, 500));
@@ -704,7 +710,9 @@ async fn process_fit_fleet(
     let mut measured_on = None;
     for (id, total) in [("bgsrv-ub", 13_000_000_000_u64), ("other", other_total)] {
         let (id, mut entry) = fleet_entry_at(id, "linux", 0, &[], now);
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .memory_budget_bytes = Some(total / 100 * 85);
         measured_at(&mut entry, 0.01, total - 3 * GIB, 500 * GIB, now);
@@ -775,8 +783,13 @@ async fn a_process_whose_only_fitting_machine_is_drained_waits_for_it() {
 
     pool.connections.lock().get_mut("other").unwrap().drained = false;
     assert!(pool.machine_facts_posted("other", |_| {}));
-    pool.refigure(Some("other"), false, false, |_| None, || None, |_| {})
-        .await;
+    pool.refigure(
+        &Refigure::Changed(RefigureScope::machine("other")),
+        |_| None,
+        || None,
+        |_| {},
+    )
+    .await;
     let placement = tokio::time::timeout(Duration::from_secs(5), placing)
         .await
         .expect("placed once the drain lifts")
@@ -1004,9 +1017,7 @@ async fn joining_compile_refigures_when_residents_start_or_stop() {
         let pool = Arc::new(Fleet::default().open_admission_for_test());
         let now = unix_time_ms();
         let (id, mut machine) = fleet_entry_at("compile", "linux", 0, &[], now);
-        Arc::make_mut(&mut machine.advertisement)
-            .capabilities
-            .logical_cores = 12;
+        machine.advertisement.make_mut().capabilities.logical_cores = 12;
         measured_at(&mut machine, 0.01, 120 * GIB, 500 * GIB, now);
         pool.connections.lock().insert(id, machine);
         let room = |standing| {
@@ -1081,7 +1092,9 @@ async fn a_cold_compile_waits_for_a_busy_larger_machine_instead_of_taking_deferr
     let mut small = None;
     for (id, total) in [("bgsrv-ub", SMALL), ("bbs", 62 * GIB)] {
         let (id, mut entry) = fleet_entry_at(id, "linux", 0, &[], now);
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .memory_budget_bytes = Some(total / 100 * 85);
         measured_at(&mut entry, 0.01, total - 3 * GIB, 500 * GIB, now);
@@ -1188,7 +1201,9 @@ async fn a_clamped_peak_does_not_wait_for_a_busy_larger_machine() {
         let mut connections = HashMap::new();
         for (id, budget) in [("bgsrv-ub", UB_BUDGET), ("large", other_budget)] {
             let (id, mut entry) = fleet_entry_at(id, "linux", 0, &[], now);
-            Arc::make_mut(&mut entry.advertisement)
+            entry
+                .advertisement
+                .make_mut()
                 .capabilities
                 .memory_budget_bytes = Some(budget);
             measured_at(&mut entry, 0.01, 10 * GIB, 500 * GIB, now);
@@ -1255,7 +1270,9 @@ async fn killed_fleet_in(
         ("fedora", 100 * GIB, 60 * GIB),
     ] {
         let (id, mut entry) = fleet_entry_at(id, "linux", 0, &[], now);
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .memory_budget_bytes = Some(budget);
         measured_at(&mut entry, 0.01, available, 500 * GIB, now);
@@ -2632,17 +2649,16 @@ async fn a_figure_from_before_the_shared_hour_warmed_is_not_committed() {
             warmed.store(true, Ordering::SeqCst);
         }
     }));
-    Arc::make_mut(
-        &mut fleet
-            .connections
-            .lock()
-            .get_mut("publisher")
-            .unwrap()
-            .advertisement,
-    )
-    .capabilities
-    .toolchains
-    .push("bun".into());
+    fleet
+        .connections
+        .lock()
+        .get_mut("publisher")
+        .unwrap()
+        .advertisement
+        .make_mut()
+        .capabilities
+        .toolchains
+        .push("bun".into());
     fleet.refigure_after_facts("publisher", take_snapshot_hook);
     until("the hour to warm inside the re-figure", || {
         warmed.load(Ordering::SeqCst)
@@ -3074,4 +3090,364 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
         );
         pool.runner_stop.begin(unix_time_ms());
     }
+}
+
+#[test]
+fn placement_facts_move_exactly_when_a_machines_placement_facts_do() {
+    use crate::preparation::PreparationRefusal;
+    use cairn_common::executor_protocol::{
+        BuildVolumeReport, BuildVolumeState, ContainmentObservations, DrainBlocker,
+        ExecutorDrainAdmissionEffect,
+    };
+    type Edit = fn(&mut ExecutorConnectionState);
+
+    let refusal = |diagnostic: &str| PreparationRefusal {
+        project_id: "p".into(),
+        environment_identity: "environment".into(),
+        setup_identity: "setup".into(),
+        command: "bun install".into(),
+        program: "bun".into(),
+        diagnostic: diagnostic.into(),
+        recorded_at_unix_ms: 1,
+    };
+    let (_, mut base) = fleet_entry_at("m", "linux", 0, &[], 1);
+    measured_at(&mut base, 0.2, 60 * GIB, 500 * GIB, 1);
+    base.preparation_refusals
+        .insert("held".into(), refusal("first"));
+    base.drain_blockers.push(DrainBlocker {
+        refs: vec!["cairn://p/a/1".into()],
+        owner: "operator".into(),
+        reason: "maintenance".into(),
+        generation: 1,
+        incarnation: None,
+        estimate: None,
+        admission_effect: ExecutorDrainAdmissionEffect::RefuseAllNewAdmission,
+    });
+    base.model_residents
+        .push(crate::testing::model_resident("loaded", 8));
+    let facts = placement_facts(&base);
+
+    let moves: [(&str, Edit); 22] = [
+        ("capacity revision", |entry| entry.capacity_revision += 1),
+        ("work policy", |entry| entry.work_policy = None),
+        ("a replaced capability", |entry| {
+            let mut next = (*entry.advertisement).clone();
+            next.capabilities.toolchains.push("bun".into());
+            entry.advertisement.replace(next);
+        }),
+        ("a replaced observation time", |entry| {
+            let mut next = (*entry.advertisement).clone();
+            next.capabilities.containment = Some(ContainmentObservations::default());
+            entry.advertisement.replace(next);
+        }),
+        ("a capability edited in place", |entry| {
+            entry.advertisement.make_mut().capabilities.logical_cores += 1;
+        }),
+        ("role", |entry| entry.machine_role = MachineRole::BuildsOnly),
+        ("drained", |entry| entry.drained = !entry.drained),
+        ("no drain blocker", |entry| entry.drain_blockers.clear()),
+        ("blocker refs", |entry| entry.drain_blockers[0].refs.clear()),
+        ("blocker owner", |entry| {
+            entry.drain_blockers[0].owner = "agent".into()
+        }),
+        ("blocker reason", |entry| {
+            entry.drain_blockers[0].reason = "update".into()
+        }),
+        ("blocker generation", |entry| {
+            entry.drain_blockers[0].generation += 1
+        }),
+        ("blocker effect", |entry| {
+            entry.drain_blockers[0].admission_effect =
+                ExecutorDrainAdmissionEffect::RefuseNewEnvironments
+        }),
+        ("update hold", |entry| entry.update_hold = true),
+        ("no resident", |entry| entry.model_residents.clear()),
+        ("resident phase", |entry| {
+            entry.model_residents[0].phase = "loading".into()
+        }),
+        ("resident bytes", |entry| {
+            entry.model_residents[0].held_bytes = Some(GIB)
+        }),
+        ("resident pin", |entry| {
+            entry.model_residents[0].pinned = !entry.model_residents[0].pinned
+        }),
+        ("total memory", |entry| {
+            Arc::make_mut(&mut entry.health).machine.memory = Measurement::measured(
+                1,
+                MachineMemory {
+                    total_bytes: 3 * GIB,
+                    available_bytes: GIB,
+                },
+            )
+        }),
+        ("standing memory", |entry| {
+            Arc::make_mut(&mut entry.health)
+                .memory_record
+                .standing_bytes = Some(7 * GIB)
+        }),
+        ("build volume", |entry| {
+            Arc::make_mut(&mut entry.health).build_volume = Some(BuildVolumeReport {
+                root: "/builds".into(),
+                state: BuildVolumeState::Absent {
+                    reason: "not mounted".into(),
+                },
+                since_unix_ms: 1,
+                suspended_cells: Vec::new(),
+                readopted_cells: 0,
+            })
+        }),
+        ("closed link", |entry| {
+            entry.sender = mpsc::unbounded_channel().0
+        }),
+    ];
+    for (name, edit) in moves {
+        let mut entry = base.clone();
+        edit(&mut entry);
+        assert_ne!(placement_facts(&entry), facts, "{name}");
+    }
+
+    let mut refused = base.clone();
+    refused
+        .preparation_refusals
+        .insert("another".into(), refusal("first"));
+    assert_ne!(placement_facts(&refused), facts, "a refusal for a new key");
+
+    let mut beat = base.clone();
+    let mut next = (*beat.advertisement).clone();
+    next.observed_at_unix_ms += 30_000;
+    next.current_load += 1;
+    beat.advertisement.replace(next);
+    assert_eq!(beat.advertisement.observed_at_unix_ms, 30_001);
+    beat.preparation_refusals
+        .insert("held".into(), refusal("second"));
+    assert_eq!(
+        placement_facts(&beat),
+        facts,
+        "a heartbeat with the same capabilities, and a held refusal's new diagnostic"
+    );
+}
+
+fn post_standing(
+    fleet: &Arc<Fleet>,
+    id: &str,
+    standing_bytes: u64,
+    after_snapshot: SnapshotCallback<SnapshotHook>,
+) {
+    Arc::make_mut(&mut fleet.connections.lock().get_mut(id).unwrap().health)
+        .memory_record
+        .standing_bytes = Some(standing_bytes);
+    fleet.refigure_after_facts(id, after_snapshot);
+}
+
+async fn parked_on_three_machines() -> Arc<Fleet> {
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    for id in ["a", "b", "c"] {
+        measured_refusing(&fleet, id, room(0, 500));
+    }
+    fleet
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facts_posted_during_a_re_figure_share_one_following_pass() {
+    static FIGURED: AtomicUsize = AtomicUsize::new(0);
+    static HELD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    fn hold_first(_: &Arc<Fleet>) -> Option<SnapshotHook> {
+        (FIGURED.fetch_add(1, Ordering::SeqCst) == 0)
+            .then(|| -> SnapshotHook { Box::pin(async { HELD.acquire().await.unwrap().forget() }) })
+    }
+
+    let fleet = parked_on_three_machines().await;
+    let (_joined, _waiter, deliveries) = join(&fleet, &movable("burst"), &Host::default()).await;
+    let _deliveries = deliveries.expect("parks");
+    post_standing(&fleet, "a", GIB, hold_first);
+    until("the first pass to hold", || {
+        FIGURED.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    for n in 2..20 {
+        for id in ["a", "b", "c"] {
+            post_standing(&fleet, id, n * GIB, hold_first);
+        }
+    }
+    {
+        let queue = fleet.refigures();
+        let machines = ["a", "b", "c"].map(String::from).into();
+        assert!(queue.running);
+        assert_eq!(
+            queue.wanted.as_ref().map(|(scope, _)| scope),
+            Some(&RefigureScope::machines(machines))
+        );
+    }
+    assert_eq!(FIGURED.load(Ordering::SeqCst), 1, "one pass at a time");
+    HELD.add_permits(1);
+    until("the runner to go idle", || !fleet.refigures().running).await;
+    assert_eq!(
+        FIGURED.load(Ordering::SeqCst),
+        2,
+        "54 posts over three machines cost one more pass"
+    );
+    assert!(fleet.refigures().wanted.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posting_every_machines_facts_takes_one_pass() {
+    static FIGURED: AtomicUsize = AtomicUsize::new(0);
+    fn counted(_: &Arc<Fleet>) -> Option<SnapshotHook> {
+        FIGURED.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    let fleet = parked_on_three_machines().await;
+    let (_joined, _waiter, deliveries) = join(&fleet, &movable("all"), &Host::default()).await;
+    let _deliveries = deliveries.expect("parks");
+    fleet.refigure_after_all_facts(counted);
+    until("the pass to finish", || !fleet.refigures().running).await;
+    assert_eq!(FIGURED.load(Ordering::SeqCst), 1);
+    fleet.refigure_after_all_facts(counted);
+    assert!(!fleet.refigures().running, "unchanged facts start no pass");
+}
+
+#[tokio::test]
+async fn a_lost_machine_re_figures_only_entries_that_compare_every_machine() {
+    let fleet = parked_on_three_machines().await;
+    let host = Host::default();
+    let (plain, _plain_waiter, plain_deliveries) = join(&fleet, &movable("plain"), &host).await;
+    let (compared, _waiter, deliveries) = join(&fleet, &movable("compared"), &host).await;
+    let _deliveries = (plain_deliveries.expect("parks"), deliveries.expect("parks"));
+    fleet
+        .lock_placing()
+        .pending
+        .get_mut(&compared.entry_id)
+        .unwrap()
+        .restart_dependent = true;
+    let work = |scope: RefigureScope| {
+        fleet
+            .snapshot_refigure_work(&Refigure::Changed(scope))
+            .into_iter()
+            .map(|(entry_id, .., every_machine)| (entry_id, every_machine))
+            .collect::<HashMap<_, _>>()
+    };
+    assert_eq!(
+        work(RefigureScope::dependents()),
+        HashMap::from([(compared.entry_id.clone(), true)])
+    );
+    assert_eq!(
+        work(RefigureScope::machine("a")),
+        HashMap::from([
+            (compared.entry_id.clone(), false),
+            (plain.entry_id.clone(), false)
+        ])
+    );
+    let mut both = RefigureScope::machine("a");
+    both.merge(RefigureScope::dependents());
+    assert_eq!(
+        work(both),
+        HashMap::from([
+            (compared.entry_id.clone(), true),
+            (plain.entry_id.clone(), false)
+        ])
+    );
+}
+
+fn attach_unpriced(fleet: &Arc<Fleet>, id: &str) -> u64 {
+    let (generation, frames) = attach_measured(fleet, id);
+    ignore_offers(frames);
+    generation
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicked_re_figure_still_reaches_every_waiting_entry() {
+    static FIGURED: AtomicUsize = AtomicUsize::new(0);
+    fn panics_first(_: &Arc<Fleet>) -> Option<SnapshotHook> {
+        assert!(
+            FIGURED.fetch_add(1, Ordering::SeqCst) > 0,
+            "injected into the first entry of the first pass"
+        );
+        None
+    }
+
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    measured_refusing(&fleet, "a", room(0, 500));
+    let host = Host::default();
+    let (one, _one_waiter, one_deliveries) = join(&fleet, &movable("one"), &host).await;
+    let (two, _two_waiter, two_deliveries) = join(&fleet, &movable("two"), &host).await;
+    let _deliveries = (
+        one_deliveries.expect("parks"),
+        two_deliveries.expect("parks"),
+    );
+
+    let generation = attach_unpriced(&fleet, "b");
+    fleet.placement_link_attached("b", generation, panics_first);
+    until("the first pass to end", || {
+        FIGURED.load(Ordering::SeqCst) == 2 && fleet.refigures().active.is_none()
+    })
+    .await;
+    assert_eq!(
+        FIGURED.load(Ordering::SeqCst),
+        2,
+        "the entry after the panic is still figured"
+    );
+    let mut reached = [&one, &two].map(|joined| candidates(&fleet, &joined.entry_id).len());
+    reached.sort();
+    assert_eq!(reached, [1, 2], "only the panicked entry still lacks b");
+    assert!(
+        !fleet.machine_facts_posted("b", |_| {}),
+        "an identical heartbeat would not ask again"
+    );
+
+    candidacy(&fleet, &one.entry_id, &["a", "b"]).await;
+    candidacy(&fleet, &two.entry_id, &["a", "b"]).await;
+    until("the runner to go idle", || !fleet.refigures().running).await;
+    assert_eq!(FIGURED.load(Ordering::SeqCst), 4, "one retried pass");
+    assert!(fleet.refigures().wanted.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_re_figure_is_run_again_without_another_change() {
+    static FIGURED: AtomicUsize = AtomicUsize::new(0);
+    fn first_never_finishes(_: &Arc<Fleet>) -> Option<SnapshotHook> {
+        (FIGURED.fetch_add(1, Ordering::SeqCst) == 0)
+            .then(|| -> SnapshotHook { Box::pin(std::future::pending()) })
+    }
+
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    measured_refusing(&fleet, "a", room(0, 500));
+    let (joined, _waiter, deliveries) = join(&fleet, &movable("cancelled"), &Host::default()).await;
+    let _deliveries = deliveries.expect("parks");
+    for id in ["b", "c"] {
+        let generation = attach_unpriced(&fleet, id);
+        assert!(fleet.dispatcher_attached(id, generation, placement_facts, |_| {}));
+    }
+
+    fleet
+        .refigures()
+        .want(RefigureScope::machine("b"), first_never_finishes);
+    assert!(fleet.refigures().claim());
+    let runner = RefigureRunner {
+        fleet: fleet.clone(),
+        finished: false,
+    };
+    let mut run = Box::pin(runner.run());
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(FIGURED.load(Ordering::SeqCst), 1, "held inside its pass");
+    fleet
+        .refigures()
+        .want(RefigureScope::machine("c"), first_never_finishes);
+    drop(run);
+    {
+        let queue = fleet.refigures();
+        assert!(!queue.running);
+        assert_eq!(
+            queue.wanted.as_ref().map(|(scope, _)| scope),
+            Some(&RefigureScope::machines(
+                ["b", "c"].map(String::from).into()
+            )),
+            "the active scope and the queued one are both still wanted"
+        );
+    }
+
+    fleet.ensure_placing_task(take_snapshot_hook);
+    candidacy(&fleet, &joined.entry_id, &["a", "b", "c"]).await;
+    until("the runner to go idle", || !fleet.refigures().running).await;
+    fleet.runner_stop.begin(unix_time_ms());
 }

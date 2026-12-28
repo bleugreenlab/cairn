@@ -160,7 +160,9 @@ impl TestingFleetInternal for Fleet {
         granted: &[(&str, &str)],
     ) -> mpsc::UnboundedReceiver<ExecutorMessage> {
         let (id, mut connection) = fleet_entry_at(id, "linux", 0, &[], unix_time_ms());
-        Arc::make_mut(&mut connection.advertisement)
+        connection
+            .advertisement
+            .make_mut()
             .capabilities
             .projects_served = vec![project.into()];
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -192,16 +194,15 @@ impl TestingFleetInternal2 for Fleet {
     fn advertise_containment_for_test(&self, id: &str) {
         let mut links = self.lock_connections();
         let link = links.get_mut(id).expect("the executor is attached");
-        Arc::make_mut(&mut link.advertisement)
-            .capabilities
-            .containment = Some(cairn_common::executor_protocol::ContainmentObservations {
-            signed_in_accounts: Vec::new(),
-            executor_build_id: "build-10".into(),
-            boot_generation: "boot-2".into(),
-            platform: None,
-            current_fingerprints: Vec::new(),
-            observations: Vec::new(),
-        });
+        link.advertisement.make_mut().capabilities.containment =
+            Some(cairn_common::executor_protocol::ContainmentObservations {
+                signed_in_accounts: Vec::new(),
+                executor_build_id: "build-10".into(),
+                boot_generation: "boot-2".into(),
+                platform: None,
+                current_fingerprints: Vec::new(),
+                observations: Vec::new(),
+            });
     }
 
     fn set_test_filing_floor(&self, id: &str, peer: cairn_common::executor_protocol::PeerProtocol) {
@@ -209,7 +210,7 @@ impl TestingFleetInternal2 for Fleet {
         let mut links = self.lock_connections();
         let link = links.get_mut(id).unwrap();
         link.peer_protocol = peer;
-        let caps = &mut Arc::make_mut(&mut link.advertisement).capabilities;
+        let caps = &mut link.advertisement.make_mut().capabilities;
         let edge = EdgeId::OperatorCredentialRead;
         let definition = edge.definition();
         let fingerprint = Fingerprint {
@@ -270,6 +271,6 @@ impl TestsFleetInternal for Fleet {
     ) {
         let mut connections = self.lock_connections();
         let connection = connections.get_mut(id).expect("the executor is attached");
-        change(&mut Arc::make_mut(&mut connection.advertisement).capabilities);
+        change(&mut connection.advertisement.make_mut().capabilities);
     }
 }

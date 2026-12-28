@@ -2500,7 +2500,9 @@ fn attach_job_home_for_test(
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     connection.sender = sender;
     connection.snapshots_received = 1;
-    Arc::make_mut(&mut connection.advertisement)
+    connection
+        .advertisement
+        .make_mut()
         .capabilities
         .terminal_command_hold = true;
     let mut cell = materialization_read_cell("terminal-refresh-home", job_id);
@@ -2532,7 +2534,9 @@ fn attach_job_home_for_test(
 
 fn advertise_terminal_command_hold_for_test(fleet: &cairn_fleet::Fleet<()>, id: &str, holds: bool) {
     if let Some(connection) = fleet.lock_connections().get_mut(id) {
-        Arc::make_mut(&mut connection.advertisement)
+        connection
+            .advertisement
+            .make_mut()
             .capabilities
             .terminal_command_hold = holds;
     }

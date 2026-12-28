@@ -1527,7 +1527,9 @@ mod checkout_preparation_tests {
     }
 
     fn probed(entry: &mut ExecutorConnectionState, bun_detected: bool) {
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .toolchain_detection = Some(cairn_common::executor_protocol::ToolchainDetection {
             account: "dev".into(),
@@ -1568,7 +1570,9 @@ mod checkout_preparation_tests {
         let pool = FleetRuntime::<()>::default().open_admission_for_test();
         let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
         advertising(&mut entry, &[]);
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .projects_served
             .clear();
@@ -1597,7 +1601,9 @@ mod checkout_preparation_tests {
         for (case, identity, recorded, applies) in cases {
             let pool = FleetRuntime::<()>::default().open_admission_for_test();
             let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
-            Arc::make_mut(&mut entry.advertisement)
+            entry
+                .advertisement
+                .make_mut()
                 .capabilities
                 .projects_served
                 .clear();
@@ -1677,7 +1683,9 @@ mod checkout_preparation_tests {
     fn a_preparation_refusal_excludes_the_machine_for_its_project_and_setup_only() {
         let pool = FleetRuntime::<()>::default().open_admission_for_test();
         let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
-        Arc::make_mut(&mut entry.advertisement)
+        entry
+            .advertisement
+            .make_mut()
             .capabilities
             .projects_served
             .clear();

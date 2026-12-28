@@ -50,6 +50,10 @@ tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
 tempfile = "3"
 cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
 
+[[test]]
+name = "refigure_cost"
+required-features = ["test-utils"]
+
 [[example]]
 name = "execution_placement"
 required-features = ["internal-api"]

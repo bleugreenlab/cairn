@@ -68,7 +68,7 @@ fn dial_remote(pool: &Arc<FleetRuntime<()>>, id: &str) -> u64 {
     let (_, connection) = fleet_entry(id, "linux", 0, &[]);
     attach(
         pool,
-        ExecutorHello::simulated(Arc::unwrap_or_clone(connection.advertisement)),
+        ExecutorHello::simulated(connection.advertisement.into_inner()),
         connection.sender,
         false,
     )
@@ -633,7 +633,7 @@ async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() 
         &pool,
         ExecutorHello {
             peer_protocol: older,
-            ..ExecutorHello::simulated(Arc::unwrap_or_clone(connection.advertisement))
+            ..ExecutorHello::simulated(connection.advertisement.into_inner())
         },
         connection.sender,
         false,

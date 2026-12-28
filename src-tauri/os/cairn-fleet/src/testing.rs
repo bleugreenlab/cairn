@@ -108,7 +108,7 @@ pub fn fleet_entry_at(
         windows_probe_watermark: 0,
         windows_sample_boot_id: None,
         windows_sample_watermark: 0,
-        advertisement: Arc::new(ExecutorAdvertisement {
+        advertisement: crate::connection::HeldAdvertisement::new(ExecutorAdvertisement {
             identity,
             capabilities: ExecutorCapabilities {
                 cross_linux_targets: Vec::new(),
@@ -625,9 +625,7 @@ pub fn published_drains_fixture(entry: &mut ExecutorConnectionState, update: boo
 use cairn_common::executor_protocol::ProjectPlacementRequirements;
 
 pub fn advertising(entry: &mut ExecutorConnectionState, toolchains: &[&str]) {
-    Arc::make_mut(&mut entry.advertisement)
-        .capabilities
-        .toolchains = toolchains
+    entry.advertisement.make_mut().capabilities.toolchains = toolchains
         .iter()
         .map(|toolchain| toolchain.to_string())
         .collect();
@@ -700,7 +698,11 @@ pub fn set_sandbox(
     executor_id: &str,
     evidence: Option<SandboxCapabilityEvidence>,
 ) {
-    Arc::make_mut(&mut connections.get_mut(executor_id).unwrap().advertisement)
+    connections
+        .get_mut(executor_id)
+        .unwrap()
+        .advertisement
+        .make_mut()
         .capabilities
         .sandbox = evidence;
 }

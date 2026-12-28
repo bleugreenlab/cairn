@@ -5,7 +5,6 @@ use cairn_common::executor_protocol::ExecutorMessage;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 #[cfg(any(test, feature = "test-utils"))]
-use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub use cairn_fleet::enrollment::{
@@ -48,7 +47,9 @@ impl ListenerFleetExt for Fleet {
     fn attach_executor_ending_output(&self, sender: mpsc::UnboundedSender<ExecutorMessage>) -> u64 {
         let generation = self.attach_executor(sender);
         if let Some(connection) = self.lock_connections().get_mut(COLOCATED_EXECUTOR_ID) {
-            Arc::make_mut(&mut connection.advertisement)
+            connection
+                .advertisement
+                .make_mut()
                 .capabilities
                 .resident_output_end = true;
         }
@@ -66,7 +67,9 @@ impl ListenerFleetExt for Fleet {
             toolchains.iter().map(|name| name.to_string()).collect(),
         );
         if let Some(connection) = self.lock_connections().get_mut(COLOCATED_EXECUTOR_ID) {
-            Arc::make_mut(&mut connection.advertisement)
+            connection
+                .advertisement
+                .make_mut()
                 .capabilities
                 .service_recovery = true;
         }
