@@ -13,7 +13,6 @@ pub(crate) mod models_clients;
 mod not_filed;
 pub mod packs;
 mod projects;
-mod recipes;
 mod responses;
 mod routes;
 pub(crate) mod settings;

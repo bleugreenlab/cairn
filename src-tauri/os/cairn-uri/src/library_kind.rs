@@ -11,7 +11,6 @@ use std::fmt;
 pub enum LibraryKind {
     Addon,
     Agent,
-    Recipe,
     Skill,
     Response,
     Route,
@@ -19,10 +18,9 @@ pub enum LibraryKind {
 }
 
 impl LibraryKind {
-    pub const ALL: [LibraryKind; 7] = [
+    pub const ALL: [LibraryKind; 6] = [
         LibraryKind::Addon,
         LibraryKind::Agent,
-        LibraryKind::Recipe,
         LibraryKind::Skill,
         LibraryKind::Response,
         LibraryKind::Route,
@@ -33,7 +31,6 @@ impl LibraryKind {
         match self {
             LibraryKind::Agent => "agents",
             LibraryKind::Addon => "addons",
-            LibraryKind::Recipe => "recipes",
             LibraryKind::Skill => "skills",
             LibraryKind::Response => "responses",
             LibraryKind::Route => "routes",
@@ -45,7 +42,6 @@ impl LibraryKind {
         match self {
             LibraryKind::Agent => "agent",
             LibraryKind::Addon => "addon",
-            LibraryKind::Recipe => "recipe",
             LibraryKind::Skill => "skill",
             LibraryKind::Response => "response",
             LibraryKind::Route => "route",

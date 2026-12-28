@@ -1,7 +1,7 @@
-use cairn_core::tenets::testing::*;
-use cairn_core::tenets::*;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_core_base::storage::LocalDb;
+use cairn_tenets::testing::*;
+use cairn_tenets::*;
 
 const CHANNELS: &str = "t-channels";
 const REASON: &str = "a finished merge report, not a rule";
@@ -470,4 +470,18 @@ async fn only_an_approved_tenet_is_retired_and_only_with_a_reason() {
         let refused = retire_as(&db, tenet, DESIGN, REASON).await.unwrap_err();
         assert!(refused.contains(expected), "#{tenet}: {refused}");
     }
+}
+
+async fn answer_with(
+    db: &cairn_core_base::storage::LocalDb,
+    number: i64,
+    answer: cairn_tenets::Answer,
+) -> Result<cairn_tenets::Answered, String> {
+    cairn_tenets::testing::answer_with(
+        db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        number,
+        answer,
+    )
+    .await
 }

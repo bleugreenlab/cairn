@@ -185,8 +185,6 @@ pub fn render_unstored_direct_message(
 
 const HEADER_PREFIX: &str = "[Direct message from ";
 const CC_SEPARATOR: &str = ", also sent to ";
-const NO_REPLY_ALL: &str =
-    "A reply reaches only the address it names, not the others this was sent to.";
 
 const HINT_MARKERS: &[&str] = &[
     "(Cite as ",
@@ -197,12 +195,14 @@ const HINT_MARKERS: &[&str] = &[
     "To reply, use the message tool",
 ];
 
-fn without_final_hint(text: &str) -> Option<&str> {
+fn without_final_hint<'a>(text: &'a str, sender: &str) -> Option<&'a str> {
     let (words, last_line) = text.trim_end().rsplit_once('\n')?;
-    HINT_MARKERS
-        .iter()
-        .any(|marker| last_line.starts_with(marker))
-        .then_some(words)
+    let bare_reply = reply_to_uri(sender).map(|reply_to| format!("(Reply to {reply_to}.)"));
+    (bare_reply.as_deref() == Some(last_line)
+        || HINT_MARKERS
+            .iter()
+            .any(|marker| last_line.starts_with(marker)))
+    .then_some(words)
 }
 
 pub fn message_uri(msg: &Message) -> Option<String> {
@@ -297,12 +297,7 @@ fn with_direct_message_hint(
         }
     }
     if let Some(reply_to) = reply_to {
-        hint.push(format!(
-            "Reply with write {{target:\"{reply_to}\", mode:\"append\", payload:{{content}}}}."
-        ));
-        if !others.is_empty() {
-            hint.push(NO_REPLY_ALL.to_string());
-        }
+        hint.push(format!("Reply to {reply_to}."));
     }
     if hint.is_empty() {
         head
@@ -316,8 +311,8 @@ pub fn parse_direct_envelope(body: &str) -> Option<(String, String)> {
     let (header, words) = rest.split_once(']')?;
     let sender = header.split(CC_SEPARATOR).next().unwrap_or(header);
     let references = format!("\n{}\n", cairn_common::references::REFERENCES_HEADING);
-    let words = without_final_hint(words)
-        .or_else(|| without_final_hint(words.rsplit_once(&references)?.0))
+    let words = without_final_hint(words, sender)
+        .or_else(|| without_final_hint(words.rsplit_once(&references)?.0, sender))
         .unwrap_or(words);
     Some((sender.to_string(), words.trim().to_string()))
 }
@@ -542,6 +537,25 @@ mod tests {
     }
 
     #[test]
+    fn a_senders_own_reply_instruction_is_kept() {
+        let words = "The lane is held.\n(Reply to cairn://p/cairn/123 if this still happens.)";
+        for sender in [SYSTEM_SENDER, "cairn://p/rs/main"] {
+            let mut msg = direct_from(sender, words);
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/main")];
+            for rendered in [
+                render_direct_message(&msg, READER),
+                format!("[Direct message from {sender}] {words}"),
+            ] {
+                assert_eq!(
+                    parse_direct_envelope(&rendered),
+                    Some((sender.to_string(), words.to_string())),
+                    "{rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn node_sender_reply_to_targets_messages_collection() {
         let uri = reply_to_uri("cairn://p/cairn/1361/1/builder").unwrap();
         assert_eq!(uri, "cairn://p/cairn/1361/1/builder/messages");
@@ -564,22 +578,21 @@ mod tests {
     }
 
     #[test]
-    fn render_includes_header_content_cite_and_a_write_reply() {
+    fn render_includes_header_content_cite_and_a_reply_address() {
         let mut msg = direct_from("cairn://p/cairn/1361/1/builder", "ship it");
         msg.recipients = vec![recipient(READER, "cairn://p/cairn/1400/1/planner")];
         let rendered = render_direct_message(&msg, READER);
         assert_eq!(
             rendered,
             "[Direct message from cairn://p/cairn/1361/1/builder] ship it\n\
-             (Cite as cairn://p/cairn/messages/1. Reply with write \
-             {target:\"cairn://p/cairn/1361/1/builder/messages\", mode:\"append\", payload:{content}}.)"
+             (Cite as cairn://p/cairn/messages/1. Reply to cairn://p/cairn/1361/1/builder/messages.)"
         );
         assert!(!rendered.contains("message tool"), "{rendered}");
         assert!(!rendered.contains("also sent to"), "{rendered}");
     }
 
     #[test]
-    fn a_cc_envelope_names_the_other_recipients_and_rules_out_reply_all() {
+    fn a_cc_envelope_names_the_other_recipients_and_one_reply_address() {
         let mut msg = direct_from("cairn://p/rs/main", "slot 3 is free");
         msg.recipients = vec![
             recipient("a", "cairn://p/rs/147/1/builder"),
@@ -600,12 +613,8 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("Cite as cairn://p/rs/messages/1."),
-            "{rendered}"
-        );
-        assert!(
             rendered.ends_with(
-                "A reply reaches only the address it names, not the others this was sent to.)"
+                "\n(Cite as cairn://p/rs/messages/1. Reply to cairn://p/rs/main/messages.)"
             ),
             "{rendered}"
         );
@@ -627,6 +636,27 @@ mod tests {
             parse_direct_envelope(
                 "[Direct message from cairn://p/p/x] Take it.\nTo reply, use the message tool with to: \"cairn://p/p/x/messages\""
             ),
+            Some(("cairn://p/p/x".into(), "Take it.".into()))
+        );
+        for stored in [
+            "(Cite as cairn://p/p/messages/1. Reply with write {target:\"cairn://p/p/x/messages\", mode:\"append\", payload:{content}}. A reply reaches only the address it names, not the others this was sent to.)",
+            "(Reply with write {target:\"cairn://p/p/x/messages\", mode:\"append\", payload:{content}}.)",
+        ] {
+            assert_eq!(
+                parse_direct_envelope(&format!(
+                    "[Direct message from cairn://p/p/x] Take it.\n{stored}"
+                )),
+                Some(("cairn://p/p/x".into(), "Take it.".into())),
+                "{stored}"
+            );
+        }
+        let uncited = render_direct_message(&direct_from("cairn://p/p/x", "Take it."), READER);
+        assert_eq!(
+            uncited,
+            "[Direct message from cairn://p/p/x] Take it.\n(Reply to cairn://p/p/x/messages.)"
+        );
+        assert_eq!(
+            parse_direct_envelope(&uncited),
             Some(("cairn://p/p/x".into(), "Take it.".into()))
         );
         let mut msg = direct_from("cairn://p/p/x", "Take it.\nThen tell me.");

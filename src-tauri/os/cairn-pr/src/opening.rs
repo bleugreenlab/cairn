@@ -25,24 +25,37 @@ struct Opening {
     context: Option<MrContext>,
 }
 
-async fn target(db: &LocalDb, job_id: &str) -> Result<Option<Target>, String> {
-    let job_id = job_id.to_owned();
+async fn producing_job(db: &LocalDb, action_run_id: &str) -> Result<Option<String>, String> {
+    db.query_opt_text(
+        "SELECT parent_job_id FROM action_runs WHERE id = ?1",
+        params![action_run_id],
+    )
+    .await
+    .map_err(|e| format!("Could not inspect PR publication: {e}"))
+}
+
+async fn target(db: &LocalDb, owner_id: &str) -> Result<Option<Target>, String> {
+    let owner_id = owner_id.to_owned();
     db.read(|conn| {
-        let job_id = job_id.clone();
+        let owner_id = owner_id.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT j.recipe_node_id,e.id,e.snapshot,p.key,i.number,e.seq
-                 FROM jobs j JOIN executions e ON e.id=j.execution_id
+                    "SELECT o.recipe_node_id,e.id,e.snapshot,p.key,i.number,e.seq,o.is_action
+                 FROM (SELECT execution_id,recipe_node_id,0 AS is_action FROM jobs WHERE id=?1
+                       UNION ALL
+                       SELECT execution_id,recipe_node_id,1 FROM action_runs WHERE id=?1) o
+                 JOIN executions e ON e.id=o.execution_id
                  JOIN projects p ON p.id=e.project_id
-                 JOIN issues i ON i.id=e.issue_id WHERE j.id=?1",
-                    params![job_id.as_str()],
+                 JOIN issues i ON i.id=e.issue_id",
+                    params![owner_id.as_str()],
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
                 return Ok(None);
             };
-            let source = row.opt_text(0)?;
+            let owner_node = row.opt_text(0)?;
+            let owner_is_action = row.i64(6)? != 0;
             let snapshot: ExecutionSnapshot = serde_json::from_str(&row.text(2)?)
                 .map_err(|e| DbError::Row(format!("invalid execution snapshot JSON: {e}")))?;
             let targets: Vec<_> = snapshot
@@ -56,11 +69,15 @@ async fn target(db: &LocalDb, job_id: &str) -> Result<Option<Target>, String> {
                                 .action_config
                                 .as_ref()
                                 .is_some_and(|c| c.action == "create_pr")))
-                        && snapshot.recipe.edges.iter().any(|edge| {
-                            Some(edge.source_node_id.as_str()) == source.as_deref()
-                                && edge.target_node_id == node.id
-                                && edge.edge_type.to_string() == "context"
-                        })
+                        && if owner_is_action {
+                            Some(node.id.as_str()) == owner_node.as_deref()
+                        } else {
+                            snapshot.recipe.edges.iter().any(|edge| {
+                                Some(edge.source_node_id.as_str()) == owner_node.as_deref()
+                                    && edge.target_node_id == node.id
+                                    && edge.edge_type.to_string() == "context"
+                            })
+                        }
                 })
                 .collect();
             if targets.len() != 1 {
@@ -191,7 +208,13 @@ async fn resolve_observing(
             return Ok((context, None));
         }
     }
-    let Some(target) = target(db, job_id).await? else {
+    let mut opener = target(db, job_id).await?;
+    if opener.is_none() {
+        if let Some(producer) = producing_job(db, job_id).await? {
+            opener = target(db, &producer).await?;
+        }
+    }
+    let Some(target) = opener else {
         return existing.map(|context| (context, None)).ok_or_else(||
             "No PR is available. This execution has no unambiguous PR-opening step connected to this producer, so nothing will open its PR. Start a new execution that delivers a PR, then repeat the same call.".into());
     };
@@ -289,17 +312,55 @@ mod tests {
             .unwrap();
         assert_eq!(context.mr_id, "mr-pr-node");
         assert!(note.is_none());
-        let error = resolve_with_timeout(&db, "builder-job", true, Duration::ZERO)
+        let action_run = db
+            .query_opt_text("SELECT id FROM action_runs", ())
             .await
-            .unwrap_err();
-        assert!(error.contains("after waiting"), "{error}");
+            .unwrap()
+            .unwrap();
+        for owner in ["builder-job", &action_run] {
+            let error = resolve_with_timeout(&db, owner, true, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(error.contains("after waiting"), "{owner}: {error}");
+        }
         db.execute("UPDATE action_runs SET status='blocked'", ())
             .await
             .unwrap();
-        let (_, note) = resolve_artifact_pr_context(&db, "builder-job", true)
+        for owner in ["builder-job", &action_run] {
+            let (context, note) = resolve_artifact_pr_context(&db, owner, true).await.unwrap();
+            assert_eq!(context.mr_id, "mr-pr-node", "{owner}");
+            assert!(note.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_addressed_pr_node_waits_when_its_control_parent_is_not_its_producer() {
+        let db = migrated_db().await;
+        seed_pr_node_merge_request_for_artifact_job(&db).await;
+        db.execute_script(
+            "INSERT INTO jobs (id, execution_id, recipe_node_id, status, issue_id, project_id, created_at, updated_at)
+               SELECT 'checkpoint-job', execution_id, 'checkpoint', 'complete', issue_id, project_id, 1, 1
+                 FROM jobs WHERE id='builder-job';
+             UPDATE action_runs SET status='running',parent_job_id='checkpoint-job';
+             UPDATE merge_requests SET job_id='checkpoint-job';",
+        )
+        .await
+        .unwrap();
+        let error = resolve_with_timeout(&db, "pr-action-run", true, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("is still opening") && error.contains("after waiting"),
+            "{error}"
+        );
+        db.execute("UPDATE action_runs SET status='blocked'", ())
             .await
             .unwrap();
-        assert!(note.is_none());
+        let (context, _) = resolve_artifact_pr_context(&db, "pr-action-run", true)
+            .await
+            .unwrap();
+        assert_eq!(context.mr_id, "mr-pr-node");
+        assert_eq!(context.job_id, "checkpoint-job");
     }
 
     #[tokio::test]

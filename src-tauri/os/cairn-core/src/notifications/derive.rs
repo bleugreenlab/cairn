@@ -301,7 +301,7 @@ pub fn tenet_entry(
     created_at: i64,
     resolved_at: Option<i64>,
 ) -> OperatorNotification {
-    let tenet_uri = crate::tenets::tenet_uri(&project.key, number);
+    let tenet_uri = cairn_tenets::tenet_uri(&project.key, number);
     entry(
         project,
         format!("tenet:{}:{number}", project.id),
@@ -324,7 +324,7 @@ pub fn tenet_rewording_entry(
     created_at: i64,
     resolved_at: Option<i64>,
 ) -> OperatorNotification {
-    let tenet_uri = crate::tenets::tenet_uri(&project.key, number);
+    let tenet_uri = cairn_tenets::tenet_uri(&project.key, number);
     let change = if retire { "retirement" } else { "rewording" };
     entry(
         project,
@@ -819,6 +819,7 @@ pub struct ReleaseAttempt {
     pub rehearsal: bool,
     pub ended_at: i64,
     pub succeeded: bool,
+    pub partly_released: bool,
 }
 
 fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
@@ -873,7 +874,10 @@ pub(super) async fn release_failures(
                               AND NOT EXISTS (
                                   SELECT 1 FROM publication_legs l
                                    WHERE l.publication_id = p.id AND l.state <> 'succeeded')
-                    END
+                    END,
+                    p.mode = 'live' AND EXISTS (
+                        SELECT 1 FROM publication_legs l
+                         WHERE l.publication_id = p.id AND l.leg = 'verify' AND l.state = 'succeeded')
                FROM publications p
               WHERE p.project_id = ?1 AND p.kind = 'desktopRelease'
                 AND p.ended_at IS NOT NULL AND p.version IS NOT NULL",
@@ -885,6 +889,7 @@ pub(super) async fn release_failures(
                     rehearsal: row.text(2)? == "shadow",
                     ended_at: row.i64(3)?,
                     succeeded: row.i64(4)? != 0,
+                    partly_released: row.i64(5)? != 0,
                 })
             },
         )
@@ -904,6 +909,11 @@ pub(super) async fn release_failures(
                 failed.ended_at / 1_000,
                 if failed.rehearsal {
                     format!("Rehearsal of Cairn {} failed", failed.version)
+                } else if failed.partly_released {
+                    format!(
+                        "Cairn {} was not released on every platform",
+                        failed.version
+                    )
                 } else {
                     format!("Cairn {} was not released and verified", failed.version)
                 },

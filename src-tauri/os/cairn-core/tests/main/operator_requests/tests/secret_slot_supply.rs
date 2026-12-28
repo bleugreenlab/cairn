@@ -12,7 +12,7 @@ const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYzq81Sv";
 const AUDIENCE: &str = "http://s3.bglab.lan:9000";
 
 async fn installed() -> Orchestrator {
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     cairn_core::security::secret_store::open_for_test();
     let orch = fixture().await;
     orch.operator_requests

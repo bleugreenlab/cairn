@@ -2,15 +2,15 @@ use cairn_common::identity::PrincipalRef;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::gates::sweep::sweep_at;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core::tenets::Answer;
-use cairn_core::tenets::Answered;
-use cairn_core::tenets::Proposal;
-use cairn_core::tenets::Proposer;
-use cairn_core::tenets::TenetOrigin;
-use cairn_core::tenets::Verdict;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_tenets::Answer;
+use cairn_tenets::Answered;
+use cairn_tenets::Proposal;
+use cairn_tenets::Proposer;
+use cairn_tenets::TenetOrigin;
+use cairn_tenets::Verdict;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -144,7 +144,7 @@ async fn answer_at(
     verdict: Verdict,
     comment: Option<&str>,
 ) -> Answered {
-    cairn_core::tenets::answer_and_wake(
+    cairn_tenets::answer_and_wake(
         &env.orch,
         &env.db,
         "p",
@@ -212,7 +212,7 @@ async fn write(env: &Env, run: &str, target: &str, payload: Value) -> Result<Str
 }
 
 async fn proposed_tenet(env: &Env, rationale: Option<&str>) -> i64 {
-    cairn_core::tenets::propose(
+    cairn_tenets::propose(
         &env.db,
         env.orch.services.emitter.as_ref(),
         NOW,
@@ -477,10 +477,7 @@ async fn an_after_tenet_clause_holds_the_filing_on_the_verdict() {
 
     let (execution_id, status) = execution(&env, 1).await;
     assert_eq!(status, "held");
-    let view = cairn_core::tenets::get(&env.db, "p", 1)
-        .await
-        .unwrap()
-        .unwrap();
+    let view = cairn_tenets::get(&env.db, "p", 1).await.unwrap().unwrap();
     assert_eq!(view.gates.len(), 1, "the read projection finds the gate");
     assert!(view.gates[0].held);
 
@@ -590,7 +587,7 @@ async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
     file_on(&env, THREAD_RUN, 1, tenet).await;
     assert_eq!(execution(&env, 1).await.1, "running");
 
-    let amended = cairn_core::tenets::amend(
+    let amended = cairn_tenets::amend(
         &env.db,
         env.orch.services.emitter.as_ref(),
         NOW,
@@ -601,7 +598,7 @@ async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
             node: "cairn://p/prj/plan".into(),
             run_id: Some(THREAD_RUN.into()),
         },
-        cairn_core::tenets::Amendment {
+        cairn_tenets::Amendment {
             statement: Some("Plan the migration this week.".into()),
             reason: "a date, not an ordering".into(),
             ..Default::default()
@@ -686,7 +683,7 @@ async fn withdrawing_the_tenet_forecloses_its_filing() {
     let env = env("tenet-gate-withdraw.db").await;
     let tenet = proposed_tenet(&env, None).await;
     file_on(&env, THREAD_RUN, 1, tenet).await;
-    cairn_core::tenets::withdraw(
+    cairn_tenets::withdraw(
         &env.db,
         env.orch.services.emitter.as_ref(),
         NOW,

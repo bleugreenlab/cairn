@@ -2,10 +2,12 @@ use cairn_checks::cache::CheckReuseScope;
 pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn};
 pub use cairn_checks::check_identity::check_toolchain_identity;
 pub(crate) use cairn_checks::check_identity::{
-    check_platform_identity, is_base_relative, needs_executor_base_content, transport_paths,
-    ChangeBasis, CheckChange,
+    check_platform_identity, is_base_relative, needs_executor_base_content, transport_for_check,
+    transport_paths, ChangeBasis, CheckChange,
 };
-use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
+use cairn_fleet::check_declaration::{
+    ContentTransport, BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,28 +135,18 @@ use cairn_checks::selection::manual_check_plan;
 use cairn_checks::failure::attach_executor_provenance;
 
 #[doc(hidden)]
-pub fn check_transport_env(
+pub fn check_transport(
     changed: &[GraphFileChange],
     base_content: Option<String>,
-) -> Vec<(String, String)> {
+) -> ContentTransport {
     let changed_body = transport_paths(changed)
         .into_iter()
         .collect::<Vec<_>>()
         .join("\n");
-    let mut env = vec![(CHANGED_FILES_CONTENT_ENV.to_string(), changed_body)];
-    if let Some(base_content) = base_content {
-        env.push((BASE_CONTENT_CONTENT_ENV.to_string(), base_content));
-    }
-    env
-}
-
-fn write_check_transport_env(
-    cell_env: &[(String, String)],
-    transport: Vec<(String, String)>,
-) -> Vec<(String, String)> {
-    let mut env = cell_env.to_vec();
-    env.extend(transport);
-    env
+    let mut transport =
+        ContentTransport::from(vec![(CHANGED_FILES_CONTENT_ENV.to_string(), changed_body)]);
+    transport.extend(base_content.map(|content| (BASE_CONTENT_CONTENT_ENV.to_string(), content)));
+    transport
 }
 
 fn write_check_planning_infrastructure_failure(error: &str) -> String {
@@ -205,27 +197,29 @@ impl CommitChecksContractError {
 #[cfg(test)]
 #[test]
 fn write_transport_carries_changed_paths_and_base_content_together() {
-    let env = write_check_transport_env(
-        &[],
-        check_transport_env(
-            &[GraphFileChange {
-                path: "src-tauri/cairn-exec/src/new_wire.rs".to_string(),
-                previous_path: None,
-                status: "added".to_string(),
-                additions: 1,
-                deletions: 0,
-            }],
-            Some("{\"src-tauri/cairn-exec/src/new_wire.rs\":null}".to_string()),
-        ),
+    let transport = check_transport(
+        &[GraphFileChange {
+            path: "src-tauri/cairn-exec/src/new_wire.rs".to_string(),
+            previous_path: None,
+            status: "added".to_string(),
+            additions: 1,
+            deletions: 0,
+        }],
+        Some("{\"src-tauri/cairn-exec/src/new_wire.rs\":null}".to_string()),
     );
-    assert!(env
-        .iter()
-        .any(|(key, value)| key == CHANGED_FILES_CONTENT_ENV
-            && value == "src-tauri/cairn-exec/src/new_wire.rs"));
-    assert!(env
-        .iter()
-        .any(|(key, value)| key == BASE_CONTENT_CONTENT_ENV
-            && value == "{\"src-tauri/cairn-exec/src/new_wire.rs\":null}"));
+    assert_eq!(
+        transport.entries(),
+        [
+            (
+                CHANGED_FILES_CONTENT_ENV,
+                "src-tauri/cairn-exec/src/new_wire.rs"
+            ),
+            (
+                BASE_CONTENT_CONTENT_ENV,
+                "{\"src-tauri/cairn-exec/src/new_wire.rs\":null}"
+            ),
+        ]
+    );
 }
 
 pub(crate) async fn resolve_check_repository(
@@ -784,7 +778,7 @@ pub struct CheckAdoptionRecordingPlan {
     // WHY: process environments may carry credentials; the journal keeps only
     // the verdict-environment hash.
     #[serde(skip)]
-    pub effective_env: Vec<(String, String)>,
+    pub verdict_environment: Vec<(String, String)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -833,9 +827,20 @@ impl TryFrom<StoredCheckAdoptionRecordingPlan> for CheckAdoptionRecordingPlan {
             input_hash: stored.input_hash,
             job_id: stored.job_id,
             tool_use_id: stored.tool_use_id,
-            effective_env: Vec::new(),
+            verdict_environment: Vec::new(),
         })
     }
+}
+
+fn named_verdict_environment(
+    plan: &CheckPlan,
+    effective_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    effective_env
+        .iter()
+        .filter(|(name, _)| plan.verdict_environment_names.contains(name))
+        .cloned()
+        .collect()
 }
 
 impl CheckAdoptionRecordingPlan {
@@ -858,8 +863,12 @@ impl CheckAdoptionRecordingPlan {
             input_hash: coordinate.input_hash().to_string(),
             job_id: job_id.to_string(),
             tool_use_id: tool_use_id.to_string(),
-            effective_env: effective_env.to_vec(),
+            verdict_environment: named_verdict_environment(plan, effective_env),
         }
+    }
+
+    pub(crate) fn bind_environment(&mut self, effective_env: &[(String, String)]) {
+        self.verdict_environment = named_verdict_environment(&self.plan, effective_env);
     }
 }
 
@@ -878,6 +887,8 @@ pub struct PlannedCheckBatchItem {
     pub stream_id: String,
     #[serde(skip)]
     pub env: Vec<(String, String)>,
+    #[serde(skip)]
+    pub transport: ContentTransport,
     pub verdict_environment_names: Vec<String>,
     pub timeout_ms: u64,
     pub executor: Option<ExecutorSelector>,

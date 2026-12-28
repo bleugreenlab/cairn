@@ -54,8 +54,18 @@ impl Folder {
         }
     }
 
-    fn is_link(&self, name: &str) -> bool {
+    pub fn is_link(&self, name: &str) -> bool {
         self.imp.is_link(name)
+    }
+
+    pub fn is_file(&self, name: &str) -> bool {
+        self.imp.is_file(name)
+    }
+
+    pub fn entries(&self) -> Result<Vec<String>, PathError> {
+        self.imp
+            .entries()
+            .map_err(|why| PathError::Io(format!("{}: {why}", self.shown)))
     }
 
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, PathError> {
@@ -119,6 +129,13 @@ pub fn parent_of(
         .and_then(|(mut chain, name)| chain.pop().map(|folder| (folder, name))))
 }
 
+pub fn folder(root: &Path, rel: &str) -> Result<Option<Folder>, PathError> {
+    match parent_of(root, rel, false)? {
+        Some((parent, name)) => parent.child(&name, false),
+        None => Ok(None),
+    }
+}
+
 pub fn ensure_link_free(root: &Path, rel: &str) -> Result<(), PathError> {
     let Some((folder, name)) = parent_of(root, rel, false)? else {
         return Ok(());
@@ -158,7 +175,7 @@ pub fn sweep_temporaries(root: &Path, rel: &str, skip: &[&str]) {
     };
     let mut pending = vec![folder];
     while let Some(folder) = pending.pop() {
-        for name in folder.imp.entries() {
+        for name in folder.imp.entries().unwrap_or_default() {
             if name.starts_with(TEMPORARY_PREFIX) && !folder.is_link(&name) {
                 let _ = folder.remove(&name);
             } else if !skip.contains(&name.as_str()) {
@@ -212,9 +229,17 @@ mod imp {
             }
         }
 
-        pub fn is_link(&self, name: &str) -> bool {
+        fn is_type(&self, name: &str, kind: FileType) -> bool {
             rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode as _) == FileType::Symlink)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode as _) == kind)
+        }
+
+        pub fn is_link(&self, name: &str) -> bool {
+            self.is_type(name, FileType::Symlink)
+        }
+
+        pub fn is_file(&self, name: &str) -> bool {
+            self.is_type(name, FileType::RegularFile)
         }
 
         pub fn child(&self, name: &str, create: bool) -> Result<Folder, Fail> {
@@ -288,14 +313,16 @@ mod imp {
             rustix::fs::unlinkat(&self.0, name, AtFlags::REMOVEDIR).is_ok()
         }
 
-        pub fn entries(&self) -> Vec<String> {
-            let Ok(dir) = rustix::fs::Dir::read_from(&self.0) else {
-                return Vec::new();
-            };
-            dir.filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().to_str().ok().map(str::to_string))
-                .filter(|name| name != "." && name != "..")
-                .collect()
+        pub fn entries(&self) -> Result<Vec<String>, String> {
+            let mut names = Vec::new();
+            for entry in rustix::fs::Dir::read_from(&self.0).map_err(phrase)? {
+                let entry = entry.map_err(phrase)?;
+                match entry.file_name().to_str() {
+                    Ok("." | "..") | Err(_) => {}
+                    Ok(name) => names.push(name.to_string()),
+                }
+            }
+            Ok(names)
         }
     }
 }
@@ -329,6 +356,10 @@ mod imp {
         pub fn is_link(&self, name: &str) -> bool {
             std::fs::symlink_metadata(self.0.join(name))
                 .is_ok_and(|meta| meta.file_type().is_symlink())
+        }
+
+        pub fn is_file(&self, name: &str) -> bool {
+            std::fs::symlink_metadata(self.0.join(name)).is_ok_and(|meta| meta.is_file())
         }
 
         pub fn child(&self, name: &str, create: bool) -> Result<Folder, Fail> {
@@ -378,15 +409,13 @@ mod imp {
             !self.is_link(name) && std::fs::remove_dir(self.0.join(name)).is_ok()
         }
 
-        pub fn entries(&self) -> Vec<String> {
-            std::fs::read_dir(&self.0)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter_map(|entry| entry.file_name().into_string().ok())
-                        .collect()
-                })
-                .unwrap_or_default()
+        pub fn entries(&self) -> Result<Vec<String>, String> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&self.0).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                names.extend(entry.file_name().into_string().ok());
+            }
+            Ok(names)
         }
     }
 }

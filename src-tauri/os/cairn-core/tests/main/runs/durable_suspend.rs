@@ -779,6 +779,139 @@ mod adoption {
             .is_none());
     }
 
+    async fn late_notice(
+        commits: bool,
+        checkout: serde_json::Value,
+        delta: Option<&str>,
+    ) -> (String, String) {
+        use cairn_core::runs::batches::cancel;
+        let (orch, _base, _) = durable_env().await;
+        let db = &orch.db.local;
+        detached::insert(
+            db,
+            &detached::DetachedBatch {
+                job_id: "job-1".into(),
+                run_id: "run-1".into(),
+                commits,
+                lost_evidence: None,
+                ..detached::testing::running("request-1")
+            },
+        )
+        .await
+        .unwrap();
+        let report = cancel::cancel_batch(&orch, db, "request-1", "operator", Duration::ZERO).await;
+        assert_eq!(report, cancel::CancelReport::SettledUnheld);
+
+        let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        adopted::start(&orch);
+        let mut outcome = completed(&orch, "late output", delta);
+        let cairn_common::executor_protocol::CellOutcome::Completed { metadata, .. } = &mut outcome
+        else {
+            unreachable!()
+        };
+        metadata.checkout_settlement = serde_json::from_value(checkout).unwrap();
+        orch.fleet
+            .handle_executor_message("exec-a", 1, result(outcome));
+        assert!(is_ack(&next_frame(&mut frames, is_ack).await));
+        let notice = db
+            .query_opt_text(
+                "SELECT content FROM suppressed_wakes WHERE id='run-batch:request-1:late'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the late result is announced");
+        let row = detached::load(db, "request-1").await.unwrap().unwrap();
+        let page = detached::late_notice_sentence(&row, row.late_report.as_ref().unwrap());
+        (notice, page)
+    }
+
+    #[tokio::test]
+    async fn a_late_result_names_the_commit_its_executor_could_not_save() {
+        let (notice, page) = late_notice(
+            true,
+            serde_json::json!({
+                "publicationFailure": "disk full. Commit abc keeps a copy on this machine only, at `refs/cairn/stranded/job/attempt-1`.",
+                "excludedNestedRepositories": ["vendor/nested"]
+            }),
+            None,
+        )
+        .await;
+        for text in [&notice, &page] {
+            assert!(text.contains("disk full"), "{text}");
+            assert!(text.contains("refs/cairn/stranded/job/attempt-1"), "{text}");
+            assert!(text.contains("vendor/nested"), "{text}");
+            assert!(
+                !text.contains("because the batch had already been settled"),
+                "{text}"
+            );
+        }
+        assert!(notice.contains("cancelled by operator"), "{notice}");
+        assert!(notice.contains("checkout settlement failed"), "{notice}");
+        assert!(!notice.contains("its commit was discarded"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn a_late_result_with_an_unclean_checkout_does_not_claim_nothing_changed() {
+        let cleanup = || serde_json::json!({"cleanupFailure": "index.lock exists"});
+        for commits in [false, true] {
+            let (notice, page) = late_notice(commits, cleanup(), None).await;
+            for text in [&notice, &page] {
+                assert!(
+                    text.contains("Checkout cleanup failed: index.lock exists"),
+                    "{text}"
+                );
+                assert!(text.contains("does not show"), "{text}");
+                assert!(!text.contains("changed nothing"), "{text}");
+            }
+            assert!(notice.contains("checkout settlement failed"), "{notice}");
+        }
+        let sealed = "c".repeat(40);
+        let (notice, _) = late_notice(true, cleanup(), Some(&sealed)).await;
+        assert!(
+            notice.contains("Its commit cccccccccccc was not published"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("its commit was discarded and checkout settlement failed"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn a_stored_late_report_without_checkout_settlement_reads_as_before() {
+        for (commits, commit, publication) in [
+            (
+                true,
+                serde_json::json!("c".repeat(40)),
+                "Its commit cccccccccccc was not published, because the batch had already been settled and its branch released; re-run it if the work still matters.",
+            ),
+            (
+                true,
+                serde_json::Value::Null,
+                "Nothing of it was published, because the batch had already been settled and its branch released; re-run it if the work still matters.",
+            ),
+            (
+                false,
+                serde_json::Value::Null,
+                "It had no commit_msg, so it changed nothing.",
+            ),
+        ] {
+            let batch = detached::testing::batch(detached::DetachedState::Lost, commits, None);
+            let late = serde_json::from_value(serde_json::json!({
+                "verdict": "succeeded", "machine": "exec-a", "receivedMs": 1, "commit": commit
+            }))
+            .unwrap();
+            assert_eq!(
+                detached::late_notice_sentence(&batch, &late),
+                format!(
+                    "Your run batch 'cargo test' ({}), settled lost at an earlier time (its machine's enrolment is gone), reported afterwards from exec-a: succeeded. {publication}",
+                    batch.handle()
+                )
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_result_after_a_lost_settle_is_reported_and_never_published() {
         use cairn_core::runs::batches::{cancel, detached};

@@ -19,8 +19,8 @@ pub fn sandbox_deny_read_paths(config_dir: &std::path::Path) -> Vec<std::path::P
     paths
 }
 
-// WHY: token resolution stays behind the closure because on macOS merely reading a
-// stored token can open a keychain authorization dialog and block headless runners.
+// WHY: token resolution stays behind the closure so a settings save that touches no channel
+// does not fail when the secret store cannot be read.
 fn validate_telegram_channel_update(
     channels: Option<&ChannelsConfig>,
     token: impl FnOnce() -> Result<Option<crate::security::BrokeredSecret>, String>,
@@ -118,11 +118,24 @@ impl Orchestrator {
             &self.config_dir,
             &resource_dir,
         );
-        for account in &report.keys_moved {
-            log::info!("web providers: moved the key at {account} to its pack credential");
-        }
         for pack in &report.installed {
             log::info!("web providers: installed `{pack}`, which this workspace had selected");
+        }
+        for skipped in &report.skipped {
+            log::info!("web providers: left alone: {skipped}");
+        }
+        if report.changed() {
+            self.emit_pack_registry_change();
+        }
+    }
+
+    pub(crate) fn adopt_web_provider_credentials(&self) {
+        let Some(resource_dir) = cairn_packs::source_dir(&self.config_dir) else {
+            return;
+        };
+        let report = crate::web_providers::migrate_credentials(&self.config_dir, &resource_dir);
+        for account in &report.keys_moved {
+            log::info!("web providers: moved the key at {account} to its pack credential");
         }
         for skipped in &report.skipped {
             log::info!("web providers: left alone: {skipped}");
@@ -431,7 +444,7 @@ mod tests {
 
     #[test]
     fn settings_update_with_channels_preserves_token_lookup_failure() {
-        let error = "Keychain unavailable: unlock the login keychain".to_string();
+        let error = "Secret store unavailable: its data key cannot be read".to_string();
         let result = validate_telegram_channel_update(Some(&ChannelsConfig::default()), || {
             Err(error.clone())
         });

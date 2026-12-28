@@ -38,7 +38,6 @@ pub fn file_store(root: std::path::PathBuf) -> BucketBlobStore {
 }
 
 pub fn s3_settings(endpoint: &url::Url) -> StorageSettings {
-    crate::config::secrets::mock_keychain::install();
     crate::security::secret_store::open_for_test();
     StorageSettings {
         backend: StorageBackendSettings::S3 {

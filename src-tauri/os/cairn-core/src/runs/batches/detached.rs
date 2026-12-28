@@ -85,6 +85,8 @@ pub struct LateReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkout_settlement: Option<cairn_common::executor_protocol::CheckoutSettlement>,
 }
 
 const COLUMNS: &str = "request_id,job_id,run_id,label,identity,commits,holds_branch,state,verdict,output,commit_id,reason,lost_evidence,created_ms,settled_ms,notified_ms,settlement_json,waiting_on,late_report";
@@ -1283,6 +1285,21 @@ pub async fn detach_inline(
 }
 
 fn late_publication_sentence(batch: &DetachedBatch, late: &LateReport) -> String {
+    let checkout = late.checkout_settlement.as_ref();
+    if checkout.is_some_and(|checkout| checkout.publication_failure.is_some()) {
+        return "Nothing of it was published, because its executor could not save its changes, as reported below; re-run it if the work still matters.".to_string();
+    }
+    if late.commit.is_none() && checkout.is_some_and(|checkout| checkout.cleanup_failure.is_some())
+    {
+        let committed = if batch.commits {
+            "It returned no commit, so nothing of it was published."
+        } else {
+            "It had no commit_msg, so it committed nothing."
+        };
+        return format!(
+            "{committed} Its checkout cleanup failed, so this result does not show whether it changed files there."
+        );
+    }
     match (late.commit.as_deref(), batch.commits) {
         (Some(commit), _) => format!(
             "Its commit {} was not published, because the batch had already been settled and its branch released; re-run it if the work still matters.",
@@ -1295,7 +1312,7 @@ fn late_publication_sentence(batch: &DetachedBatch, late: &LateReport) -> String
 
 pub fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> String {
     format!(
-        "Your run batch '{}' ({}), settled lost at {} ({}), reported afterwards from {}: {}. {}{}",
+        "Your run batch '{}' ({}), settled lost at {} ({}), reported afterwards from {}: {}. {}{}{}",
         label_of(batch),
         batch.handle(),
         batch
@@ -1309,6 +1326,7 @@ pub fn late_notice_sentence(batch: &DetachedBatch, late: &LateReport) -> String 
         late.machine,
         late.verdict,
         late_publication_sentence(batch, late),
+        super::settlement::bounded_checkout_notes(late.checkout_settlement.as_ref(), false),
         late.compile_footer
     )
 }
@@ -1338,6 +1356,7 @@ pub fn summary_line(batch: &DetachedBatch, home: &str, live: &LiveState) -> Stri
 }
 
 pub const SUCCEEDED_VERDICT: &str = "succeeded";
+pub(crate) const CHECKOUT_SETTLEMENT_FAILED_VERDICT: &str = "checkout settlement failed";
 
 pub fn verdict_from_text(text: &str) -> String {
     use super::records::{RUN_CANCELLED, RUN_NOT_EXECUTED, RUN_NOT_PUBLISHED, RUN_OUTCOME_UNKNOWN};
@@ -2206,10 +2225,20 @@ pub(crate) async fn report_late(
                     "late result for run batch {request_id} discarded ({evidence}): {}",
                     late.verdict
                 );
-                late.verdict = format!(
-                    "{evidence}; its {} was discarded",
-                    if batch.commits { "commit" } else { "result" }
-                );
+                let unsettled = late
+                    .checkout_settlement
+                    .as_ref()
+                    .is_some_and(|checkout| checkout.has_failure());
+                late.verdict = match (unsettled, late.commit.is_some()) {
+                    (true, true) => {
+                        format!("{evidence}; its commit was discarded and {}", late.verdict)
+                    }
+                    (true, false) => format!("{evidence}; {}", late.verdict),
+                    (false, _) => format!(
+                        "{evidence}; its {} was discarded",
+                        if batch.commits { "commit" } else { "result" }
+                    ),
+                };
             }
         }
     }

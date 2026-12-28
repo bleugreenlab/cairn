@@ -9,13 +9,12 @@ use super::packs::{pack_catalog, PackCatalog, PackCatalogEntry, PackItemState};
 use crate::library_scope::LibraryScope;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::pack;
-use cairn_core::config::recipes::FileRecipe;
 use cairn_core::config::{
-    agents as config_agents, recipes as config_recipes, responses as config_responses,
-    routes as config_routes, skills as config_skills, workflows as config_workflows,
+    agents as config_agents, responses as config_responses, routes as config_routes,
+    skills as config_skills, workflows as config_workflows,
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::orchestrator::{DecisionDiagnostic, Orchestrator};
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::library_listing::{item_link, links, origin_lines};
 use cairn_mcp::handlers::skills_resources::{render_skill, SkillScopeUri};
 
@@ -41,9 +40,7 @@ pub(crate) async fn read_pack_item(
         kind,
         name,
     };
-    render_pack_item(&read, &|recipe| {
-        orch.decision_diagnostics(&recipe.recipe.nodes, None)
-    })
+    render_pack_item(&read)
 }
 
 fn shipped_root(config_dir: &Path, pack_id: &str) -> Option<PathBuf> {
@@ -64,9 +61,7 @@ struct PackItemRead<'a> {
     name: &'a str,
 }
 
-type Diagnose<'a> = dyn Fn(&FileRecipe) -> Vec<DecisionDiagnostic> + 'a;
-
-fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, String> {
+fn render_pack_item(read: &PackItemRead) -> Result<String, String> {
     let Some(entry) = read.catalog.find(read.pack_id) else {
         return Err(pack_not_found(read.catalog, read.pack_id));
     };
@@ -103,21 +98,6 @@ fn render_pack_item(read: &PackItemRead, diagnose: &Diagnose) -> Result<String, 
             config_agents::resolve_agent(&pinned_roots, &address),
             || config_agents::resolve_agent(bare, name),
             |resolved, _| Ok(super::agents::render_agent(resolved)),
-        ),
-        LibraryKind::Recipe => compose(
-            read,
-            entry,
-            installed,
-            config_recipes::resolve_recipe(&pinned_roots, &address),
-            || config_recipes::resolve_recipe(bare, name),
-            |resolved, _| match std::fs::read_to_string(&resolved.item.file_path) {
-                Ok(source) => Ok(super::recipes::render_recipe_full_source(
-                    resolved,
-                    &source,
-                    &diagnose(&resolved.item),
-                )),
-                Err(error) => Err(format!("Error reading recipe source: {error}")),
-            },
         ),
         LibraryKind::Skill => compose(
             read,
@@ -343,7 +323,7 @@ fn item_list(entry: &PackCatalogEntry) -> String {
         .collect();
     if rows.is_empty() {
         format!(
-            "Pack `{}` holds no agents, recipes, skills, responses, routes or workflows; read {} \
+            "Pack `{}` holds no addons, agents, skills, responses, routes or workflows; read {} \
              for what it does hold.\n",
             entry.id,
             build_pack_uri(&entry.id)

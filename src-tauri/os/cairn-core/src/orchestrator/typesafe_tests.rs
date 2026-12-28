@@ -1,7 +1,7 @@
-use super::decide::DecisionFailure;
 pub use super::typesafe_testing::*;
 use crate::backends::typesafe::TYPESAFE_BACKEND_KEY;
 use crate::backends::{backend_for_name, launch};
+use crate::models::decision::DecisionFailure;
 use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 #[tokio::test(flavor = "multi_thread")]

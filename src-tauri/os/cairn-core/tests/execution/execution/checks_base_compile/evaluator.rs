@@ -587,6 +587,7 @@ note: function defined here
                     command: plan.command.clone(),
                     stream_id: format!("stream-{name}"),
                     env: Vec::new(),
+                    transport: Default::default(),
                     verdict_environment_names: Vec::new(),
                     timeout_ms: 0,
                     executor: None,

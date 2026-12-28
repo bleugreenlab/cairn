@@ -270,7 +270,7 @@ pub async fn retire_endpoints_off_channel(
         if retired.provider != "first-party" {
             if let Err(error) = custody::forget(&retired.id) {
                 log::warn!(
-                    "retired endpoint {} but could not delete its keychain entry: {error}",
+                    "retired endpoint {} but could not delete its stored secret: {error}",
                     retired.id
                 );
             }
@@ -301,7 +301,7 @@ pub async fn delete_orphaned_endpoint(
     if endpoint.provider != "first-party" {
         if let Err(error) = custody::forget(&endpoint.id) {
             log::warn!(
-                "deleted orphaned endpoint {} but could not delete its keychain entry: {error}",
+                "deleted orphaned endpoint {} but could not delete its stored secret: {error}",
                 endpoint.id
             );
         }

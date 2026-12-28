@@ -128,7 +128,7 @@ impl PackView {
             .unwrap_or("")
     }
 
-    fn notes(&self) -> Vec<String> {
+    fn notes(&self, config_dir: &Path) -> Vec<String> {
         let mut notes = self
             .available
             .as_ref()
@@ -139,6 +139,15 @@ impl PackView {
             if !notes.contains(note) {
                 notes.push(note.clone());
             }
+        }
+        if let Some(dir) = self
+            .installed
+            .as_ref()
+            .and_then(|lock| pack::ignored_recipes_dir(config_dir, lock))
+        {
+            notes.push(format!(
+                "`{dir}/` is ignored: recipes are retired, and the pack's other items still load"
+            ));
         }
         notes
     }
@@ -699,7 +708,7 @@ fn project(
             .or_else(|| view.installed.as_ref().map(|l| l.keywords.clone()))
             .unwrap_or_default(),
         installed_at: view.installed.as_ref().map(|l| l.installed_at.clone()),
-        notes: view.notes(),
+        notes: view.notes(config_dir),
         missing_services: view
             .available
             .as_ref()
@@ -1483,7 +1492,6 @@ const SECTIONS: &[(&str, &str, &str)] = &[
     ("service", "Machine services", "machine service"),
     ("skill", "Skills", "skill"),
     ("agent", "Agents", "agent"),
-    ("recipe", "Recipes", "recipe"),
     ("workflow", "Workflows", "workflow"),
     ("response", "Responses", "response"),
     ("route", "Routes", "route"),

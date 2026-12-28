@@ -476,6 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_ensure_mints_once_and_points_the_app_with_its_url_and_secret() {
+        crate::security::secret_store::open_for_test();
         let temp = tempfile::tempdir().unwrap();
         let world = World::new(temp.path()).await;
         let github = github("https://api.cairn.test/relay/hook/ch-1");
@@ -499,7 +500,10 @@ mod tests {
         assert!(endpoint.is_github_app());
         assert_eq!(endpoint.channel_id, "ch-1");
         assert!(custody::is_registered(&id));
-        assert!(!custody::held(&id), "there is no Copy for the App's secret");
+        assert!(
+            !custody::held(&id).unwrap(),
+            "there is no Copy for the App's secret"
+        );
     }
 
     #[tokio::test]

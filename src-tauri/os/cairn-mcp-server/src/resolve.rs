@@ -205,4 +205,21 @@ mod tests {
             "{message}"
         );
     }
+
+    #[test]
+    fn a_write_to_a_retired_recipe_address_names_the_settings_that_replace_it() {
+        let message = test_server()
+            .check_change_targets(&serde_json::json!({"changes": [
+                {"target": "cairn://recipes/chore?format=json", "mode": "patch"}
+            ]}))
+            .unwrap_err();
+        assert!(
+            message.contains(r#"`execution: {"addons":[],"review":false}`"#),
+            "{message}"
+        );
+        assert!(
+            message.contains("cairn://skills/recipe-authoring"),
+            "{message}"
+        );
+    }
 }

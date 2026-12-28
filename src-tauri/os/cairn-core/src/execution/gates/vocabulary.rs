@@ -1356,7 +1356,7 @@ const TENET_VERDICT_FIELDS: &[(&str, FieldKind)] =
 
 impl GateFact for TenetVerdictFact {
     fn fact(&self) -> &'static str {
-        crate::tenets::TENET_GATE_FACT
+        cairn_tenets::TENET_GATE_FACT
     }
 
     fn fields(&self) -> &'static [(&'static str, FieldKind)] {
@@ -1391,7 +1391,7 @@ impl GateFact for TenetVerdictFact {
         clause: &'a TriggerClause,
     ) -> BoxFuture<'a, DbResult<GateOutcome>> {
         Box::pin(async move {
-            use crate::tenets::{TenetLookup, TenetStatus};
+            use cairn_tenets::{TenetLookup, TenetStatus};
             let TenetLookup::Found(tenet) = tenet_lookup(ctx, clause).await? else {
                 return Ok(GateOutcome::NoEvidence);
             };
@@ -1414,7 +1414,7 @@ impl GateFact for TenetVerdictFact {
         clause: &'a TriggerClause,
     ) -> BoxFuture<'a, DbResult<Option<String>>> {
         Box::pin(async move {
-            use crate::tenets::{TenetLookup, TenetStatus};
+            use cairn_tenets::{TenetLookup, TenetStatus};
             let (_, number) = tenet_address(clause).map_err(DbError::Row)?;
             Ok(match tenet_lookup(ctx, clause).await? {
                 TenetLookup::Found(tenet) if tenet.status == TenetStatus::Declined => {
@@ -1444,37 +1444,21 @@ impl GateFact for TenetVerdictFact {
     }
 }
 
-pub(crate) fn parse_tenet_uri(raw: &str) -> Result<(String, i64), String> {
-    match cairn_uri::parse_uri(raw.trim()) {
-        Some(cairn_uri::CairnResource::ProjectTenet { project, key }) => key
-            .parse::<i64>()
-            .ok()
-            .filter(|number| *number > 0)
-            .map(|number| (project, number))
-            .ok_or_else(|| {
-                format!("tenet '{raw}' must name a tenet by number, like cairn://p/CAIRN/tenets/12")
-            }),
-        _ => Err(format!(
-            "tenet '{raw}' is not a tenet URI like cairn://p/CAIRN/tenets/12"
-        )),
-    }
-}
-
 pub(crate) fn canonicalize_tenet_uri(raw: &str) -> Result<String, String> {
-    let (project, number) = parse_tenet_uri(raw)?;
-    Ok(crate::tenets::tenet_uri(&project, number))
+    let (project, number) = cairn_tenets::parse_tenet_uri(raw)?;
+    Ok(cairn_tenets::tenet_uri(&project, number))
 }
 
 fn tenet_address(clause: &TriggerClause) -> Result<(String, i64), String> {
     let raw = clause_str(clause, "tenet")
         .ok_or_else(|| "a tenet gate needs a 'tenet' field naming the tenet's URI".to_string())?;
-    parse_tenet_uri(raw)
+    cairn_tenets::parse_tenet_uri(raw)
 }
 
 async fn tenet_lookup(
     ctx: &GateContext<'_>,
     clause: &TriggerClause,
-) -> DbResult<crate::tenets::TenetLookup> {
+) -> DbResult<cairn_tenets::TenetLookup> {
     let (project, number) = tenet_address(clause).map_err(DbError::Row)?;
     ctx.orch()
         .db
@@ -1482,7 +1466,7 @@ async fn tenet_lookup(
         .await
         .read(move |conn| {
             let project = project.clone();
-            Box::pin(async move { crate::tenets::lookup_conn(conn, &project, number).await })
+            Box::pin(async move { cairn_tenets::lookup_conn(conn, &project, number).await })
         })
         .await
 }

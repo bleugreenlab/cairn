@@ -176,8 +176,8 @@ mod host_snapshot_tests {
     async fn restart_injects_the_original_skill_and_refuses_a_missing_or_corrupt_package() {
         use cairn_core::config::skills::{capture_execution_skill, pinned_skill_for_job};
         use cairn_core::models::{
-            ExecutionProvenance, ExecutionSettings, ExecutionSource, RecipeDefinition,
-            RecipeSnapshot, RequestedExecution, ResolvedExecution, TriggerContext, TriggerType,
+            ExecutionGraphSpec, ExecutionProvenance, ExecutionSource, RecipeSnapshot,
+            RequestedExecution, ResolvedExecution, TriggerContext, TriggerType,
         };
 
         let fx = fixture("execution-skill-restart.db").await;
@@ -195,16 +195,10 @@ mod host_snapshot_tests {
             ExecutionSource::Preset,
         )
         .unwrap();
-        let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
-            "cairnVersion: 1\nname: Report\nexecution: {deliver: report, review: true, skills: [guide]}",
-        )
-        .unwrap() else {
-            panic!("expected a preset");
-        };
-        let settings = ExecutionSettings::default()
-            .resolve(&preset.execution)
-            .unwrap();
-        let recipe = preset.compile(&settings, None).unwrap();
+        let (settings, recipe) = ExecutionGraphSpec::compiled_for_test(
+            "Report",
+            serde_json::json!({"deliver": "report", "review": true, "skills": ["guide"]}),
+        );
         let mut snapshot = ExecutionSnapshot::new(
             RecipeSnapshot {
                 id: "report".into(),

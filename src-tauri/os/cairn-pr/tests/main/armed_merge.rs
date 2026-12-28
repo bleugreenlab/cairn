@@ -3,8 +3,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use cairn_core::execution::cache::{
-    record_fresh_check_observation, testing::observation, SealedCheckCoordinate,
+    record_fresh_check_observation, testing::observation, FreshCheckObservationWrite,
+    SealedCheckCoordinate,
 };
+use cairn_core::execution::checks::handoff::HANDOFF;
+use cairn_core::execution::checks::requests::{self, CheckRequestAnswer, Coordinate};
+use cairn_core::execution::checks::ManualConfiguredCheckResult;
 use cairn_core::execution::checks_status::{node_check_statuses_at_head, NodeCheckState};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::port::PrPort;
@@ -37,15 +41,28 @@ struct Scenario {
 
 impl Scenario {
     async fn new(with_check: bool, conflicting_edit: bool) -> Option<Self> {
+        Self::with_cadence(with_check.then_some("review"), conflicting_edit).await
+    }
+
+    async fn handoff() -> Option<Self> {
+        Self::with_cadence(Some(HANDOFF), false).await
+    }
+
+    async fn with_cadence(check_when: Option<&str>, conflicting_edit: bool) -> Option<Self> {
+        let check = check_when.map(|when| serde_json::json!({"command": "true", "when": when}));
+        Self::with_check(check, conflicting_edit).await
+    }
+
+    async fn with_check(check: Option<serde_json::Value>, conflicting_edit: bool) -> Option<Self> {
         let bin = common::jj_bin()?;
         let (disk, db) = common::migrated_db().await;
         let repo = temp_jj_project();
         let repo_path = repo.path().to_str().unwrap();
-        if with_check {
+        if let Some(check) = check {
             std::fs::create_dir(repo.path().join(".cairn")).unwrap();
             std::fs::write(
                 repo.path().join(".cairn/config.yaml"),
-                "checks:\n  test-lane:\n    command: 'true'\n    when: review\n",
+                serde_json::json!({"checks": {"test-lane": check}}).to_string(),
             )
             .unwrap();
             for args in [&["add", "-A"][..], &["commit", "-qm", "checks"][..]] {
@@ -219,6 +236,29 @@ impl Scenario {
     }
 
     async fn record_verdict(&self, passed: bool, failing: &[&str]) {
+        self.observe(passed, failing, 100, |_| {}).await;
+        let lanes = node_check_statuses_at_head(&self.orch, &self.context.job_id, &self.head)
+            .await
+            .unwrap();
+        let lane = lanes.iter().find(|lane| lane.name == "test-lane").unwrap();
+        assert_eq!(
+            lane.state,
+            if passed {
+                NodeCheckState::Passed
+            } else {
+                NodeCheckState::Failed
+            },
+            "{lane:?}"
+        );
+    }
+
+    async fn observe(
+        &self,
+        passed: bool,
+        failing: &[&str],
+        ran_at: i64,
+        edit: impl FnOnce(&mut FreshCheckObservationWrite),
+    ) -> FreshCheckObservationWrite {
         let lanes = node_check_statuses_at_head(&self.orch, &self.context.job_id, &self.head)
             .await
             .unwrap();
@@ -238,12 +278,7 @@ impl Scenario {
         result.run_id = None;
         result.tree_hash = keys.tree_hash.clone().unwrap();
         result.input_hash = keys.input_hashes["test-lane"].clone();
-        result.sealed_coordinate = SealedCheckCoordinate::new(
-            &self.head,
-            result.governing_revision.clone(),
-            &result.tree_hash,
-            &result.input_hash,
-        );
+        result.ran_at = ran_at;
         result.cadence = "review".into();
         result.verdict_platform = Some(std::env::consts::OS.into());
         result.verdict_arch = Some(std::env::consts::ARCH.into());
@@ -276,22 +311,130 @@ impl Scenario {
             result.verdict = "failed".into();
             result.reusable = false;
         }
-        record_fresh_check_observation(self.orch.db.local.clone(), result).unwrap();
+        edit(&mut result);
+        result.sealed_coordinate = SealedCheckCoordinate::new(
+            &self.head,
+            result.governing_revision.clone(),
+            &result.tree_hash,
+            &result.input_hash,
+        );
+        record_fresh_check_observation(self.orch.db.local.clone(), result.clone()).unwrap();
         self.orch
             .invalidate_node_check_status(&self.context.job_id, "check settled");
-        let lanes = node_check_statuses_at_head(&self.orch, &self.context.job_id, &self.head)
+        result
+    }
+
+    async fn submit_a_head_that_leaves_the_suite_inputs_unchanged(&mut self) {
+        let config = self.config.path().join("config");
+        seal_feature(&self.bin, &config, "unrelated.txt", "more work");
+        let head = jj_bookmark_commit(&self.bin, &config, self.repo.path(), "feature");
+        assert_ne!(head, self.head);
+        self.head = head;
+        self.db()
+            .execute(
+                "UPDATE merge_requests SET head_sha = ?1 WHERE id = ?2",
+                params![self.head.as_str(), self.context.mr_id.as_str()],
+            )
             .await
             .unwrap();
-        let lane = lanes.iter().find(|lane| lane.name == "test-lane").unwrap();
-        assert_eq!(
-            lane.state,
-            if passed {
-                NodeCheckState::Passed
-            } else {
-                NodeCheckState::Failed
-            },
-            "{lane:?}"
-        );
+    }
+
+    async fn lane_state(&self) -> NodeCheckState {
+        node_check_statuses_at_head(&self.orch, &self.context.job_id, &self.head)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|lane| lane.name == "test-lane")
+            .unwrap()
+            .state
+    }
+
+    async fn file_handoff(&self) -> String {
+        self.file_request(HANDOFF, &self.context.job_id, false)
+            .await
+    }
+
+    async fn file_retry_from_another_execution(&self) -> String {
+        let armory = create_job_with_execution(
+            self.db(),
+            &self.context.project_id,
+            self.context.issue_id.as_deref().unwrap(),
+            None,
+        )
+        .await;
+        self.db()
+            .execute(
+                "UPDATE jobs SET status = 'idle', branch = NULL, uri_segment = ?1 WHERE id = ?1",
+                params![armory.as_str()],
+            )
+            .await
+            .unwrap();
+        self.file_request("requested", &armory, true).await
+    }
+
+    async fn file_request(&self, cadence: &'static str, requester: &str, retry: bool) -> String {
+        let mut spec = requests::testing::spec("test-lane", Some(&self.head));
+        spec.project_id = self.context.project_id.clone();
+        spec.project_key = "armed".into();
+        spec.subject_job_id = self.context.job_id.clone();
+        spec.requester_job_id = Some(requester.into());
+        spec.requester_ref = format!("{cadence}:{requester}");
+        spec.cadence = Some(cadence);
+        spec.retry = retry;
+        let coordinate = Coordinate::Commit(self.head.clone());
+        let accepted = requests::accept(self.db(), &spec, &spec.suite, &coordinate)
+            .await
+            .unwrap();
+        assert!(!accepted.joined);
+        accepted.id
+    }
+
+    async fn settle_request(&self, id: &str, answer: CheckRequestAnswer) {
+        let row = requests::load_request(self.db(), &self.context.project_id, id)
+            .await
+            .unwrap()
+            .unwrap();
+        requests::settle(&self.orch, self.db(), &row, answer).await;
+        let row = requests::load_request(self.db(), &self.context.project_id, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.is_open(), "{row:?}");
+    }
+
+    async fn answer_request(&self, id: &str, passed: bool, failing: &[&str], ran_at: i64) {
+        let observed = self.observe(passed, failing, ran_at, |_| {}).await;
+        self.settle_on(id, &observed).await;
+    }
+
+    async fn settle_on(&self, id: &str, observed: &FreshCheckObservationWrite) {
+        let passed = observed.verdict == "passed";
+        self.db()
+            .execute(
+                "UPDATE check_requests SET state = 'running', input_hash = ?1 WHERE id = ?2",
+                params![observed.input_hash.as_str(), id],
+            )
+            .await
+            .unwrap();
+        let mut result: Box<ManualConfiguredCheckResult> =
+            serde_json::from_value(serde_json::json!({
+                "checkName": "test-lane", "commitSha": self.head,
+                "treeHash": observed.tree_hash, "inputHash": observed.input_hash,
+                "environmentFingerprint": observed.environment_fingerprint,
+                "observationRef": "cairn://p/armed/check-observations/1",
+                "reusable": observed.reusable, "disposition": "fresh",
+                "passed": passed, "verified": passed, "outputTail": ""
+            }))
+            .unwrap();
+        result.observation_id = Some(observed.id.clone());
+        self.settle_request(id, CheckRequestAnswer::Complete { result })
+            .await;
+        let row = requests::load_request(self.db(), &self.context.project_id, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "recorded");
+        assert_eq!(row.observation_id.as_deref(), Some(observed.id.as_str()));
     }
 
     fn advance_base_with_conflict(&self) -> String {
@@ -771,4 +914,208 @@ async fn disarms_when_the_base_moves_into_conflict() {
         jj_bookmark_commit(&s.bin, &config, s.repo.path(), "feature"),
         s.head
     );
+}
+
+#[tokio::test]
+async fn a_failed_handoff_suite_lands_once_another_jobs_retry_passes() {
+    let Some(s) = Scenario::handoff().await else {
+        return;
+    };
+    s.finish_review("approved").await;
+    let handoff = s.file_handoff().await;
+    s.answer_request(&handoff, false, &["a::flaky"], 100).await;
+    let retry = s.file_retry_from_another_execution().await;
+    s.answer_request(&retry, true, &[], 200).await;
+    s.arm().await;
+    s.assert_landed().await;
+}
+
+#[tokio::test]
+async fn a_newer_handoff_failure_outranks_an_older_pass() {
+    let Some(s) = Scenario::handoff().await else {
+        return;
+    };
+    s.finish_review("approved").await;
+    let handoff = s.file_handoff().await;
+    s.answer_request(&handoff, true, &[], 100).await;
+    let retry = s.file_retry_from_another_execution().await;
+    s.answer_request(&retry, false, &["a::broken"], 200).await;
+    s.arm().await;
+    s.assert_disarmed("test-lane").await;
+}
+
+#[tokio::test]
+async fn an_open_retry_of_a_failed_handoff_suite_holds_the_merge_until_it_settles() {
+    for ending in ["passed", "failed", "lost"] {
+        let Some(s) = Scenario::handoff().await else {
+            return;
+        };
+        s.finish_review("approved").await;
+        let handoff = s.file_handoff().await;
+        s.answer_request(&handoff, false, &["a::flaky"], 100).await;
+        let retry = s.file_retry_from_another_execution().await;
+        s.arm().await;
+        s.assert_waiting_for("check `test-lane`").await;
+        match ending {
+            "passed" => s.answer_request(&retry, true, &[], 200).await,
+            "failed" => s.answer_request(&retry, false, &["a::flaky"], 200).await,
+            _ => {
+                let evidence = "the machine went away".to_string();
+                s.settle_request(&retry, CheckRequestAnswer::Lost { evidence })
+                    .await;
+            }
+        }
+        if ending == "passed" {
+            s.assert_landed().await;
+        } else {
+            s.assert_disarmed("test-lane").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_passed_handoff_suite_waits_for_its_own_open_lane_and_for_no_other_request() {
+    let Some(s) = Scenario::handoff().await else {
+        return;
+    };
+    s.finish_review("approved").await;
+    s.observe(true, &[], 100, |_| {}).await;
+    let handoff = s.file_handoff().await;
+    s.file_retry_from_another_execution().await;
+    s.arm().await;
+    s.assert_waiting_for("check `test-lane`").await;
+    s.answer_request(&handoff, true, &[], 200).await;
+    s.assert_landed().await;
+}
+
+#[tokio::test]
+async fn a_handoff_suite_without_a_verified_verdict_holds_the_merge() {
+    let Some(s) = Scenario::handoff().await else {
+        return;
+    };
+    s.finish_review("approved").await;
+    s.arm().await;
+    s.assert_waiting_for("check `test-lane`").await;
+    s.observe(true, &[], 100, |result| {
+        result.target_results_json = Some(
+            serde_json::json!({
+                "parser": "nextest", "complete": true, "selection": "full",
+                "passed": 0, "failed": 0, "skipped": 0, "failures": [],
+            })
+            .to_string(),
+        );
+    })
+    .await;
+    reconcile_affected(&s.orch, &s.context.job_id)
+        .await
+        .unwrap();
+    s.assert_waiting_for("check `test-lane`").await;
+}
+
+#[tokio::test]
+async fn a_pass_that_cannot_answer_the_handoff_suite_leaves_its_failure_standing() {
+    let edits: [fn(&mut FreshCheckObservationWrite); 2] = [
+        |result| result.verdict_platform = Some("unaccepted-platform".into()),
+        |result| result.input_hash = "another-selection".into(),
+    ];
+    for edit in edits {
+        let Some(s) = Scenario::handoff().await else {
+            return;
+        };
+        s.finish_review("approved").await;
+        let handoff = s.file_handoff().await;
+        s.answer_request(&handoff, false, &["a::broken"], 100).await;
+        let retry = s.file_retry_from_another_execution().await;
+        let observed = s
+            .observe(true, &[], 200, |result| {
+                edit(result);
+                result.environment_fingerprint = "another-environment".into();
+            })
+            .await;
+        s.settle_on(&retry, &observed).await;
+        s.arm().await;
+        s.assert_disarmed("test-lane").await;
+    }
+}
+
+#[tokio::test]
+async fn a_handoff_failure_holds_no_merge_only_when_every_failure_is_mains() {
+    for (failing, lands) in [
+        (&["a::main_red"][..], true),
+        (&["a::main_red", "b::own_red"][..], false),
+    ] {
+        let Some(s) = Scenario::handoff().await else {
+            return;
+        };
+        s.open_incident(41, "a::main_red").await;
+        s.finish_review("approved").await;
+        let handoff = s.file_handoff().await;
+        s.answer_request(&handoff, false, failing, 100).await;
+        s.arm().await;
+        if lands {
+            s.assert_landed().await;
+        } else {
+            s.assert_disarmed("test-lane").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_handoff_lane_kept_from_an_older_head_holds_the_merge_until_it_answers() {
+    use cairn_core::execution::check_identity::{
+        expected_verdict_runtime, verdict_environment_names, verdict_runtime,
+    };
+
+    for kept_passes in [true, false] {
+        let check = serde_json::json!({
+            "command": "true", "when": HANDOFF, "impact": ["change.txt"],
+            "executor": {"requiredToolchains": ["bun"]},
+        });
+        let Some(mut s) = Scenario::with_check(Some(check.clone()), false).await else {
+            return;
+        };
+        let check = serde_json::from_value(check).unwrap();
+        let environment = cairn_checkenv::verdict_environment_with_runtime(
+            &cairn_checkenv::verdict_environment_hash(verdict_environment_names(&check), |name| {
+                std::env::var(name).ok()
+            }),
+            &expected_verdict_runtime(
+                &verdict_runtime(&check),
+                &cairn_checkenv::expected_toolchain_identity_in(s.repo.path()),
+            ),
+        );
+        let inherited = s
+            .observe(!kept_passes, &[], 100, |result| {
+                result.reusable = true;
+                result.verdict_environment_hash = Some(environment);
+            })
+            .await;
+        let kept = s.file_handoff().await;
+        s.submit_a_head_that_leaves_the_suite_inputs_unchanged()
+            .await;
+        s.finish_review("approved").await;
+        let (standing, settled) = if kept_passes {
+            (NodeCheckState::Failed, NodeCheckState::Passed)
+        } else {
+            (NodeCheckState::Passed, NodeCheckState::Failed)
+        };
+        assert_eq!(s.lane_state().await, standing);
+        s.arm().await;
+        s.assert_waiting_for("check `test-lane`").await;
+
+        let mut answer = inherited;
+        answer.id = uuid::Uuid::new_v4().simple().to_string();
+        answer.public_handle = answer.id[..24].to_string();
+        answer.ran_at = 200;
+        answer.exit_code = i32::from(!kept_passes);
+        answer.verdict = if kept_passes { "passed" } else { "failed" }.into();
+        record_fresh_check_observation(s.orch.db.local.clone(), answer.clone()).unwrap();
+        assert_eq!(s.lane_state().await, settled);
+        s.settle_on(&kept, &answer).await;
+        if kept_passes {
+            s.assert_landed().await;
+        } else {
+            s.assert_disarmed("test-lane").await;
+        }
+    }
 }

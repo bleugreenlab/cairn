@@ -253,7 +253,7 @@ impl ObjectReader {
     }
 
     pub fn read_subtree_files(&self, tree_id: &str) -> Result<Vec<SubtreeFile>, String> {
-        self.walk_subtree(tree_id, |_| true, |entry| Err(entry.refusal()))
+        self.walk_subtree(tree_id, |_| true, read_file, |entry| Err(entry.refusal()))
     }
 
     pub fn read_supported_subtree(
@@ -262,19 +262,38 @@ impl ObjectReader {
         include: impl Fn(&str) -> bool,
     ) -> Result<Subtree, String> {
         let mut unsupported = Vec::new();
-        let files = self.walk_subtree(tree_id, include, |entry| {
+        let files = self.walk_subtree(tree_id, include, read_file, |entry| {
             unsupported.push(entry);
             Ok(())
         })?;
         Ok(Subtree { files, unsupported })
     }
 
-    fn walk_subtree(
+    pub fn list_supported_subtree(
         &self,
         tree_id: &str,
         include: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<String>, Vec<UnsupportedEntry>), String> {
+        let mut unsupported = Vec::new();
+        let paths = self.walk_subtree(
+            tree_id,
+            include,
+            |path, _| Ok(path),
+            |entry| {
+                unsupported.push(entry);
+                Ok(())
+            },
+        )?;
+        Ok((paths, unsupported))
+    }
+
+    fn walk_subtree<T>(
+        &self,
+        tree_id: &str,
+        include: impl Fn(&str) -> bool,
+        file: impl Fn(String, &gix::object::tree::EntryRef<'_, '_>) -> Result<T, String>,
         mut unsupported: impl FnMut(UnsupportedEntry) -> Result<(), String>,
-    ) -> Result<Vec<SubtreeFile>, String> {
+    ) -> Result<Vec<T>, String> {
         use gix::objs::tree::EntryKind;
 
         let id = gix::ObjectId::from_hex(tree_id.as_bytes())
@@ -306,21 +325,9 @@ impl ObjectReader {
                     })?;
                     continue;
                 }
-                let kind = entry.mode().kind();
-                match kind {
+                match entry.mode().kind() {
                     EntryKind::Tree => pending.push((path, entry.id().detach())),
-                    EntryKind::Blob | EntryKind::BlobExecutable => {
-                        let blob = entry
-                            .object()
-                            .map_err(|error| format!("read blob for {path:?}: {error}"))?
-                            .try_into_blob()
-                            .map_err(|error| format!("read blob for {path:?}: {error}"))?;
-                        files.push(SubtreeFile {
-                            path,
-                            data: blob.data.to_vec(),
-                            executable: kind == EntryKind::BlobExecutable,
-                        });
-                    }
+                    EntryKind::Blob | EntryKind::BlobExecutable => files.push(file(path, &entry)?),
                     EntryKind::Link => unsupported(UnsupportedEntry {
                         path,
                         kind: UnsupportedKind::Link,
@@ -368,6 +375,22 @@ impl ObjectReader {
             .tree()
             .map_err(|error| format!("read tree of {commit}: {error}"))
     }
+}
+
+fn read_file(
+    path: String,
+    entry: &gix::object::tree::EntryRef<'_, '_>,
+) -> Result<SubtreeFile, String> {
+    let blob = entry
+        .object()
+        .map_err(|error| format!("read blob for {path:?}: {error}"))?
+        .try_into_blob()
+        .map_err(|error| format!("read blob for {path:?}: {error}"))?;
+    Ok(SubtreeFile {
+        path,
+        data: blob.data.to_vec(),
+        executable: entry.mode().kind() == gix::objs::tree::EntryKind::BlobExecutable,
+    })
 }
 
 fn named_tree_entry<'repo>(
@@ -737,6 +760,15 @@ mod named_path_tests {
         assert!(reader.commit_subtree_id(&second, "outside").is_err());
         assert!(reader.commit_subtree_id("HEAD", "library").is_err());
         assert!(reader.read_subtree_files(&second).is_err());
+
+        let blob = git(repo, &["rev-parse", "HEAD:library/settings"]);
+        std::fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        let reader = ObjectReader::open(repo).unwrap();
+        assert!(reader.read_supported_subtree(&tree, |_| true).is_err());
+        let (mut paths, unsupported) = reader.list_supported_subtree(&tree, |_| true).unwrap();
+        paths.sort();
+        assert_eq!(paths, ["nested/run", "settings"]);
+        assert!(unsupported.is_empty());
     }
 
     #[test]

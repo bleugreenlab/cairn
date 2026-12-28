@@ -1,7 +1,7 @@
 use super::commit_barrier::{self, run_commit_barrier, CommitBarrierOutcome};
 use super::output::{
     collect_run_data, compose_run_output, failure_envelope, item_statuses, run_budget_for,
-    run_envelope, run_envelope_with_data, run_structure_bytes, RunOutputBudget,
+    run_envelope, run_envelope_with_data, run_structure_bytes, water_fill_budgets, RunOutputBudget,
 };
 use super::records::{
     BatchResidence, PersistedSettlement, RunBatchSettlement, SnapshotAttribution, RUN_CANCELLED,
@@ -18,6 +18,8 @@ use crate::runs::publication::{
     RoutedLanding, SealedPublication, SlotPublication, SlotPublicationError,
     SlotPublicationOutcome,
 };
+use cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+use cairn_common::executor_protocol::CheckoutSettlement;
 use cairn_common::read::run_failure_summary as failure_summary;
 use cairn_core_base::run_context;
 use cairn_platform::stack::off_frame;
@@ -311,12 +313,9 @@ impl SettledRunBatch {
         }
     }
 
-    fn with_checkout_settlement(
-        mut self,
-        settlement: Option<&cairn_common::executor_protocol::CheckoutSettlement>,
-    ) -> Self {
+    fn with_checkout_settlement(mut self, settlement: Option<&CheckoutSettlement>) -> Self {
         if settlement.is_some_and(|settlement| settlement.has_failure()) {
-            self.verdict = "checkout settlement failed".into();
+            self.verdict = detached::CHECKOUT_SETTLEMENT_FAILED_VERDICT.into();
             self.batch = Some(cairn_common::read::RunItemStatus::failed(
                 cairn_common::read::RunItemEnd::Exited,
             ));
@@ -328,6 +327,45 @@ impl SettledRunBatch {
         self.over_ceiling = over_ceiling;
         self
     }
+}
+
+const CHECKOUT_NOTES_BYTES: usize = SMALLEST_DECLARED_DELIVERY_BYTES / 2;
+
+fn checkout_notes(
+    settlement: Option<&CheckoutSettlement>,
+    commit_without_delta: bool,
+) -> Vec<String> {
+    let Some(settlement) = settlement else {
+        return Vec::new();
+    };
+    let mut notes = settlement.notes();
+    if commit_without_delta
+        && settlement.publication_failure.is_none()
+        && !settlement.excluded_nested_repositories.is_empty()
+    {
+        notes.push("No commit was made: there were no other changes to commit.".into());
+    }
+    notes
+}
+
+pub(super) fn bounded_checkout_notes(
+    settlement: Option<&CheckoutSettlement>,
+    commit_without_delta: bool,
+) -> String {
+    const SEPARATOR: &str = "\n\n";
+    let notes = checkout_notes(settlement, commit_without_delta);
+    let natural: Vec<usize> = notes
+        .iter()
+        .map(|note| SEPARATOR.len() + note.len())
+        .collect();
+    notes
+        .iter()
+        .zip(water_fill_budgets(&natural, CHECKOUT_NOTES_BYTES))
+        .map(|(note, share)| {
+            let kept = cairn_common::read::elide_tail_biased(note, share - SEPARATOR.len());
+            format!("{SEPARATOR}{kept}")
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -650,7 +688,17 @@ pub async fn settle_routed_run_batch(
                 let failure = RunFailure::NotPublished(format!(
                     "their result could not be read back ({error})."
                 ));
-                return SettledRunBatch::failure(failure.text(), failure.status());
+                let checkout = metadata.checkout_settlement.as_ref();
+                let mut text = failure.text();
+                for note in checkout_notes(
+                    checkout,
+                    settlement.commit_msg.is_some() && mutation_delta.is_none(),
+                ) {
+                    text.push_str("\n\n");
+                    text.push_str(&note);
+                }
+                return SettledRunBatch::failure(text, failure.status())
+                    .with_checkout_settlement(checkout);
             }
         };
     let notes = PlacementNotes {
@@ -905,16 +953,42 @@ pub(crate) fn compose_adopted_result(
     else {
         unreachable!("failure_without_result answers every outcome but a completion");
     };
+    let checkout = metadata.checkout_settlement.as_ref();
+    let notes = bounded_checkout_notes(checkout, unpublished.is_some() && mutation_delta.is_none());
+    let ran_on = format!("{}\n\n", adopted_ran_on(machine));
+    let failure = unpublished.map(|reason| {
+        let sealed = match mutation_delta.as_deref() {
+            Some(delta) => format!(
+                "the commands ran and sealed commit {} on {machine}",
+                &delta.delta_commit[..delta.delta_commit.len().min(12)]
+            ),
+            None => format!("the commands ran on {machine}"),
+        };
+        let reason = if checkout.is_some_and(|checkout| checkout.publication_failure.is_some()) {
+            "its executor could not save its changes, as reported below"
+        } else {
+            reason
+        };
+        RunFailure::NotPublished(format!(
+            "{sealed}, but it was not published because {reason}. Re-run the batch with its commit_msg to publish its changes; nothing it made is on the branch."
+        ))
+    });
     let (outcomes, mut composed) = match serde_json::from_str::<
         Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>,
     >(output)
     {
         Ok(items) => {
             let (outcomes, _) = pace::time_batch(items, None, metadata.duration_ms, None);
+            let opening = match &failure {
+                Some(failure) => Some(failure.text()),
+                None => failure_summary(&item_statuses(&outcomes, outcomes.len())),
+            };
+            let framing =
+                ran_on.len() + notes.len() + opening.map_or(0, |line| line.len() + "\n\n".len());
             // WHY: this text opens a notice whose reader's backend is unknown
             // here, so it fits the smallest declared delivery limit.
             let budget = RunOutputBudget::Context {
-                byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+                byte_ceiling: SMALLEST_DECLARED_DELIVERY_BYTES.saturating_sub(framing),
             };
             let body = compose_run_output(&outcomes, budget).output();
             (outcomes, body)
@@ -930,33 +1004,24 @@ pub(crate) fn compose_adopted_result(
     if composed.is_empty() {
         composed.push_str("(no output)");
     }
-    composed.prepend(&format!("{}\n\n", adopted_ran_on(machine)));
-    let Some(reason) = unpublished else {
+    composed.prepend(&ran_on);
+    composed.push_str(&notes);
+    let Some(failure) = failure else {
         let count = outcomes.len();
-        let settled = SettledRunBatch::settled(composed, outcomes, count);
+        let settled =
+            SettledRunBatch::settled(composed, outcomes, count).with_checkout_settlement(checkout);
         let verdict = settled.verdict.clone();
         return (
             BatchAnswer::from_envelope(settled_envelope(settled)).resume_text,
             verdict,
         );
     };
-    let sealed = match mutation_delta.as_deref() {
-        Some(delta) => format!(
-            "the commands ran and sealed commit {} on {machine}",
-            &delta.delta_commit[..delta.delta_commit.len().min(12)]
-        ),
-        None => format!("the commands ran on {machine}"),
-    };
-    let text = format!(
-        "{}\n\n{}",
-        RunFailure::NotPublished(format!(
-            "{sealed}, but it was not published because {reason}. Re-run the batch with its commit_msg to publish its changes; nothing it made is on the branch."
-        ))
-        .text(),
-        composed.text()
-    );
-    let verdict = detached::verdict_from_text(&text);
-    (text, verdict)
+    let settled = SettledRunBatch::failure(
+        format!("{}\n\n{}", failure.text(), composed.text()),
+        failure.status(),
+    )
+    .with_checkout_settlement(checkout);
+    (settled.text, settled.verdict)
 }
 
 #[doc(hidden)]
@@ -989,7 +1054,8 @@ fn ran_against_line(
 ) -> String {
     let mut line = match carried {
         Some(commit) => format!(
-            "ran against {commit}, which the cell's checkout carried instead of the requested {label}"
+            "ran against {}, which the cell's checkout carried instead of the requested {label}",
+            crate::merge_requests::snapshot::short_commit(commit)
         ),
         None => format!("ran against {label}"),
     };
@@ -1081,8 +1147,7 @@ pub fn home_discard_message(
     paths: &std::collections::BTreeSet<String>,
     index_restore_failures: &std::collections::BTreeSet<String>,
 ) -> String {
-    let mut message =
-        "Executor changes were discarded because this run batch had no commit_msg".to_string();
+    let mut message = "Discarded (no commit_msg)".to_string();
     if !paths.is_empty() {
         message.push_str(": ");
         message.push_str(&paths.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -1226,20 +1291,14 @@ pub async fn settle_run_batch(
         ),
     );
 
-    if let Some(settlement) = checkout_settlement {
-        for note in settlement.notes() {
-            if !result.is_empty() {
-                result.push_str("\n\n");
-            }
-            result.push_str(&note);
+    for note in checkout_notes(
+        checkout_settlement,
+        s.commit_msg.is_some() && routed_delta.is_none(),
+    ) {
+        if !result.is_empty() {
+            result.push_str("\n\n");
         }
-        if s.commit_msg.is_some()
-            && routed_delta.is_none()
-            && settlement.publication_failure.is_none()
-            && !settlement.excluded_nested_repositories.is_empty()
-        {
-            result.push_str("\n\nNo commit was made: there were no other changes to commit.");
-        }
+        result.push_str(&note);
     }
     if s.discards_tracked_changes(residence) {
         if !modified_paths.is_empty() {

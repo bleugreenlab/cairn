@@ -33,6 +33,7 @@ mod project_services_machine_run;
 mod project_services_thread_db;
 mod projects_default_branch;
 mod read_batch;
+mod roadmaps;
 mod routes_dispatcher;
 mod routes_feedback;
 mod routes_worker;

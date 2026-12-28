@@ -1,4 +1,4 @@
-use cairn_core::internal::orchestrator::decide::DecisionFailure;
+use cairn_core::models::decision::DecisionFailure;
 use cairn_core::models::decision::{
     Decision, DecisionAnswer, DecisionNode, DecisionOption, DecisionQuestion, MeasuredBy,
     OptionProbability, QuestionKind, Thresholds,

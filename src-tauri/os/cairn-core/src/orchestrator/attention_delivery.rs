@@ -244,7 +244,6 @@ pub mod testing {
         let root = temp.keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(db.into(), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());

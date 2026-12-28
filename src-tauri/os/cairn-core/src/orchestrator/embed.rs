@@ -321,11 +321,11 @@ impl cairn_embeddings::resources::ResourceSource for Orchestrator {
             .await?;
         let mut tenets = Vec::new();
         for project_id in projects {
-            let views = crate::tenets::list(
+            let views = cairn_tenets::list(
                 db,
                 &project_id,
-                &crate::tenets::TenetFilter {
-                    statuses: vec![crate::tenets::TenetStatus::Approved],
+                &cairn_tenets::TenetFilter {
+                    statuses: vec![cairn_tenets::TenetStatus::Approved],
                     ..Default::default()
                 },
             )
@@ -339,7 +339,7 @@ impl cairn_embeddings::resources::ResourceSource for Orchestrator {
                         (
                             view.row.created_at,
                             cairn_embeddings::resources::ResourceTarget {
-                                text: crate::tenets::evidence::vectors::tenet_embed_text(&view),
+                                text: cairn_tenets::evidence::vectors::tenet_embed_text(&view),
                                 uri: view.uri,
                             },
                         )

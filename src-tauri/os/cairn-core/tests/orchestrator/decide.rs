@@ -1,9 +1,10 @@
 use cairn_core::credentials::CustomProtocol;
 use cairn_core::internal::orchestrator::decide::testing::*;
 use cairn_core::internal::orchestrator::decide::DecideOutcome;
-use cairn_core::internal::orchestrator::decide::{DecideRequest, DecisionFailure, OfferView};
+use cairn_core::internal::orchestrator::decide::{DecideRequest, OfferView};
+use cairn_core::models::decision::DecisionFailure;
 use cairn_core::models::decision::{DecisionAnswer, MeasuredBy};
-use cairn_core::models::{CreateRecipe, Recipe, RecipeFile, UpdateRecipe, UpdateSettings};
+use cairn_core::models::{Recipe, RecipeFile, UpdateSettings};
 
 use cairn_core::internal::orchestrator::Orchestrator;
 
@@ -813,24 +814,6 @@ async fn the_workspace_decision_default_answers_only_a_node_that_names_no_model(
     assert_eq!(server.calls(), 0, "nothing was probed");
 }
 
-fn create(orch: &Orchestrator, recipe: Recipe) -> Result<Recipe, String> {
-    orch.create_recipe(
-        CreateRecipe {
-            name: recipe.name,
-            description: None,
-            trigger: None,
-            workspace_id: Some("default".into()),
-            project_id: None,
-            is_system: None,
-            nodes: Some(recipe.nodes),
-            edges: Some(recipe.edges),
-            execution: None,
-            branch_targets: None,
-        },
-        None,
-    )
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chat_server_without_logprobs_is_refused_before_any_execution_and_then_not_offered() {
     let (orch, server) = workspace_with_chat_server(vec![without_logprobs()]).await;
@@ -846,7 +829,9 @@ async fn a_chat_server_without_logprobs_is_refused_before_any_execution_and_then
     );
     assert_eq!(server.calls(), 1);
 
-    let refused = create(&orch, yes_no()).unwrap_err();
+    let refused = orch
+        .refuse_unanswerable_decisions(&yes_no().nodes, None)
+        .unwrap_err();
     assert!(refused.contains("can't be answered"), "{refused}");
     assert_eq!(server.calls(), 1);
 
@@ -882,38 +867,25 @@ async fn a_chat_server_seen_to_answer_is_admitted_for_what_logprobs_can_ask() {
     );
     assert_eq!(server.calls(), 0);
 
-    let saved = create(&orch, yes_no()).unwrap();
+    let answerable = yes_no();
+    orch.refuse_unanswerable_decisions(&answerable.nodes, None)
+        .unwrap();
     assert_eq!(server.calls(), 1, "one probe");
-    orch.refuse_unanswerable_decisions(&saved.nodes, None)
+    orch.refuse_unanswerable_decisions(&answerable.nodes, None)
         .unwrap();
     assert_eq!(server.calls(), 1, "the probe's answer stands");
 
     let wide: Vec<String> = (0..21).map(|index| format!("o{index}")).collect();
     let wide = decision_recipe(&wide);
     let refused = orch
-        .update_recipe(
-            &saved.id,
-            UpdateRecipe {
-                name: None,
-                description: None,
-                trigger: None,
-                workspace_id: None,
-                project_id: None,
-                is_system: None,
-                nodes: Some(wide.nodes),
-                edges: Some(wide.edges),
-                execution: None,
-                branch_targets: None,
-            },
-            None,
-            Some("default"),
-            None,
-        )
+        .refuse_unanswerable_decisions(&wide.nodes, None)
         .unwrap_err();
     assert!(refused.contains("at most 20"), "{refused}");
     assert_eq!(server.calls(), 1);
 
-    assert!(orch.decision_diagnostics(&saved.nodes, None).is_empty());
+    assert!(orch
+        .decision_diagnostics(&answerable.nodes, None)
+        .is_empty());
     let wide: Vec<String> = (0..21).map(|index| format!("o{index}")).collect();
     let [wide] = orch
         .decision_diagnostics(&decision_recipe(&wide).nodes, None)
@@ -925,8 +897,6 @@ async fn a_chat_server_seen_to_answer_is_admitted_for_what_logprobs_can_ask() {
         wide.message
     );
     assert_eq!(server.calls(), 1);
-
-    assert!(orch.get_recipe(&saved.id, None).unwrap().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

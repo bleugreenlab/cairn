@@ -2346,7 +2346,6 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
     let root = temp.keep();
     let config_dir = root.join("config");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let sink = ChangeSink::default();
     let services = Arc::new(

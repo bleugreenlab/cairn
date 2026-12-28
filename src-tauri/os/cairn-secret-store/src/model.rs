@@ -279,6 +279,36 @@ pub struct SlotWrite {
     pub value: SlotValue,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupGeneration {
+    pub incarnation: String,
+    pub counter: u64,
+}
+
+impl GroupGeneration {
+    pub fn first() -> Self {
+        Self {
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            counter: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub slot_ref: SecretRef,
+    pub generation: u64,
+}
+
+impl From<&SlotMeta> for Expected {
+    fn from(meta: &SlotMeta) -> Self {
+        Self {
+            slot_ref: meta.slot_ref.clone(),
+            generation: meta.generation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MigrationState {

@@ -919,9 +919,11 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     file(
         "keychain-read-health.json",
-        "cairn-core keychain reads",
+        "cairn-core secret store",
         "models",
-        Singleton("rewritten in place"),
+        Legacy {
+            cleanup: "removed when the secret store opens",
+        },
     ),
     file(
         crate::auth::MCP_SECRET_FILE,

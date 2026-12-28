@@ -1425,14 +1425,10 @@ fn lead_snapshot(project_id: &str) -> (String, String) {
 }
 
 fn build_snapshot(project_id: &str) -> (String, String) {
-    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
+    use cairn_core::models::{default_branch_targets, ExecutionGraphSpec, ExecutionSettings};
 
-    let yaml = include_str!("../../../../packs/core/recipes/build.yaml");
-    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
-        panic!("build must be a preset");
-    };
     let mut settings = ExecutionSettings::default()
-        .resolve(&preset.execution)
+        .resolve(&ExecutionSettings::default())
         .unwrap();
     let home = tempfile::tempdir().unwrap();
     let addons = home.path().join("addons");
@@ -1450,7 +1446,12 @@ fn build_snapshot(project_id: &str) -> (String, String) {
         .unwrap(),
     );
     owner_snapshot(
-        preset.compile(&settings, None).unwrap(),
+        ExecutionGraphSpec {
+            name: "Build".into(),
+            branch_targets: default_branch_targets(),
+        }
+        .compile(&settings, None)
+        .unwrap(),
         project_id,
         "Builder",
         "build",

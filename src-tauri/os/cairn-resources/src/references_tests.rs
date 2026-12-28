@@ -597,7 +597,7 @@ async fn a_direct_message_citing_a_turn_delivers_the_quoted_words_after_the_repl
 
     let rendered = render_push_resolved(&orch, &push("direct:m-1", NODE)).await;
 
-    let reply = "(Reply with write {target:\"cairn://p/proj/execution/messages\", mode:\"append\", payload:{content}}.)";
+    let reply = "(Reply to cairn://p/proj/execution/messages.)";
     let stamp = cairn_core::internal::clock::stamp(100).unwrap();
     let expected_tail = format!(
         "[Direct message from cairn://p/proj/execution] The operator ruled in {TURN} on cairn://p/proj/2; see file:src/lib.rs:12.\n\

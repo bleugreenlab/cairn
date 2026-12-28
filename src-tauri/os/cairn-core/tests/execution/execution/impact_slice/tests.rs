@@ -99,7 +99,7 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().join("tree");
     let files = materialize(repo.path(), &commit, &selector(&["input.txt"]), &root).unwrap();
-    let (_, mut item) = lane_with_env(vec![], vec![]);
+    let (_, mut item) = lane_with_env(vec![], vec![], vec![]);
     item.timeout_ms = 5_000;
     item.command = "test -f input.txt && test -f rust-toolchain.toml && bun --version".into();
     let result = spawn(
@@ -255,6 +255,7 @@ fn only_an_unpinned_or_same_platform_selector_admits_the_runner() {
 fn lane_with_env(
     batch_env: Vec<(String, String)>,
     item_env: Vec<(String, String)>,
+    transport: Vec<(String, String)>,
 ) -> (PlannedCheckBatchRequest, PlannedCheckBatchItem) {
     let item = PlannedCheckBatchItem {
         explicit_executor_name: None,
@@ -270,6 +271,7 @@ fn lane_with_env(
         command: "true".into(),
         stream_id: "stream".into(),
         env: item_env,
+        transport: transport.into(),
         verdict_environment_names: Vec::new(),
         timeout_ms: 1,
         executor: None,
@@ -316,16 +318,12 @@ fn var(key: &str, value: &str) -> (String, String) {
 }
 
 #[test]
-fn a_transport_on_both_batch_and_item_is_spilled_once_with_the_item_winning() {
+fn a_transport_reaches_its_lane_as_a_file_and_never_as_a_variable() {
     let scratch = tempfile::tempdir().unwrap();
     let (batch, item) = lane_with_env(
+        vec![var("SHELL_VAR", "batch")],
+        vec![var("SHELL_VAR", "item")],
         vec![
-            var("SHELL_VAR", "batch"),
-            var("CAIRN_CHECK_BASE_CONTENT_CONTENT", "{\"from\":\"batch\"}"),
-            var("CAIRN_CHECK_CHANGED_FILES_CONTENT", "batch.rs"),
-        ],
-        vec![
-            var("SHELL_VAR", "item"),
             var("CAIRN_CHECK_BASE_CONTENT_CONTENT", "{\"from\":\"item\"}"),
             var("CAIRN_CHECK_CHANGED_FILES_CONTENT", "item.rs"),
         ],

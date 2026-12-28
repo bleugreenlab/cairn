@@ -15,10 +15,6 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 
-const RECIPE_YAML: &str = "cairnVersion: 1\nname: Deploy Flow\ndescription: A deploy recipe\ntrigger: issue\ncontext: issue\n\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n\nedges: []\n";
-
-const RECIPE_YAML_V2: &str = "cairnVersion: 1\nname: Deploy Flow\ndescription: An UPDATED deploy recipe\ntrigger: issue\ncontext: issue\n\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n\nedges: []\n";
-
 async fn action_id_by_name(db: &LocalDb, name: &str) -> Option<String> {
     let name = name.to_string();
     db.read(|conn| {
@@ -39,124 +35,41 @@ async fn action_id_by_name(db: &LocalDb, name: &str) -> Option<String> {
 }
 
 #[tokio::test]
-async fn recipe_workspace_create_read_patch_delete_roundtrip() {
-    let (temp, db) = common::migrated_db().await;
-    let orch = orchestrator(&temp, Arc::new(db));
-    let cfg = config_dir(&temp);
-
-    let created = change(
-        &orch,
-        json!([{ "target": "cairn://recipes", "mode": "create", "payload": { "content": RECIPE_YAML } }]),
-    )
-    .await;
-    assert!(created.contains("\"applied\""), "create: {created}");
-    let file = cfg.join("recipes/deploy-flow.yaml");
-    assert!(file.exists(), "recipe file should exist: {created}");
-
-    let item = read(&orch, "cairn://recipes/deploy-flow").await;
-    assert!(item.contains("Deploy Flow"), "read: {item}");
-
-    let patched = change(
-        &orch,
-        json!([{ "target": "cairn://recipes/deploy-flow", "mode": "patch", "payload": { "content": RECIPE_YAML_V2 } }]),
-    )
-    .await;
-    assert!(patched.contains("\"applied\""), "patch: {patched}");
-    let body = std::fs::read_to_string(&file).unwrap();
-    assert!(body.contains("An UPDATED deploy recipe"), "body: {body}");
-
-    let deleted = change(
-        &orch,
-        json!([{ "target": "cairn://recipes/deploy-flow", "mode": "delete" }]),
-    )
-    .await;
-    assert!(deleted.contains("\"applied\""), "delete: {deleted}");
-    assert!(!file.exists(), "recipe file should be gone");
-}
-
-#[tokio::test]
-async fn recipe_create_rejects_malformed_yaml() {
-    let (temp, db) = common::migrated_db().await;
-    let orch = orchestrator(&temp, Arc::new(db));
-
-    let bad = change(
-        &orch,
-        json!([{ "target": "cairn://recipes", "mode": "create", "payload": { "content": "cairnVersion: 1\nname: Broken\n" } }]),
-    )
-    .await;
-    assert!(!bad.contains("\"applied\":[{"), "should not apply: {bad}");
-}
-
-#[tokio::test]
-async fn recipe_project_scope_roundtrip_and_guard() {
-    let (temp, _db, orch, repo) = project_resource_fixture("proj").await;
-    trust_project_library(&orch, "project-proj").await;
-
-    let created = change(
-        &orch,
-        json!([{ "target": "cairn://p/proj/recipes", "mode": "create", "payload": { "content": RECIPE_YAML } }]),
-    )
-    .await;
-    assert!(created.contains("\"applied\""), "create: {created}");
-    let file = repo.join(".cairn/recipes/deploy-flow.yaml");
-    assert!(file.exists(), "project recipe file should exist");
-
-    let item = read(&orch, "cairn://p/proj/recipes/deploy-flow").await;
-    assert!(item.contains("A deploy recipe"), "read: {item}");
-
-    change(
-        &orch,
-        json!([{ "target": "cairn://recipes", "mode": "create", "payload": { "content": RECIPE_YAML, "id": "ws-only" } }]),
-    )
-    .await;
-    change(
-        &orch,
-        json!([{ "target": "cairn://p/proj/recipes/ws-only", "mode": "delete" }]),
-    )
-    .await;
-    assert!(
-        config_dir(&temp).join("recipes/ws-only.yaml").exists(),
-        "workspace recipe untouched"
-    );
-}
-
-#[tokio::test]
-async fn recipe_project_scope_create_while_untrusted_says_not_in_force() {
-    let (_temp, _db, orch, repo) = project_resource_fixture("proj").await;
-    register_project_library(&orch).await;
-
-    let created = change(
-        &orch,
-        json!([{ "target": "cairn://p/proj/recipes", "mode": "create", "payload": { "content": RECIPE_YAML } }]),
-    )
-    .await;
-    assert!(created.contains("\"applied\""), "create: {created}");
-    let file = repo.join(".cairn/recipes/deploy-flow.yaml");
-    assert!(file.exists(), "the untrusted create still writes");
-
-    let item = read(&orch, "cairn://p/proj/recipes/deploy-flow").await;
-    assert!(
-        item.contains(&untrusted_refusal(
-            "recipe",
-            "deploy-flow",
-            "proj",
-            ".cairn/recipes/deploy-flow.yaml"
-        )),
-        "read: {item}"
-    );
-    assert!(
-        !item.contains("A deploy recipe"),
-        "read shows no content: {item}"
-    );
-
-    let patched = change(
-        &orch,
-        json!([{ "target": "cairn://p/proj/recipes/deploy-flow", "mode": "patch", "payload": { "content": RECIPE_YAML_V2 } }]),
-    )
-    .await;
-    assert!(patched.contains("\"applied\""), "patch: {patched}");
-    let body = std::fs::read_to_string(&file).unwrap();
-    assert!(body.contains("An UPDATED deploy recipe"), "body: {body}");
+async fn a_retired_recipe_address_is_answered_with_the_settings_that_replace_it() {
+    let (_temp, _db, orch, _repo) = project_resource_fixture("proj").await;
+    let general = "{agent?, deliver?, addons?, review?, models?, skills?}";
+    for (address, settings) in [
+        ("cairn://recipes/chore", r#"{"addons":[],"review":false}"#),
+        (
+            "cairn://recipes/chore?format=json",
+            r#"{"addons":[],"review":false}"#,
+        ),
+        (
+            "cairn://packs/core/recipes/report",
+            r#"{"deliver":"report"}"#,
+        ),
+        ("cairn://recipes", general),
+        ("cairn://p/proj/recipes/build", general),
+    ] {
+        let shown = read(&orch, address).await;
+        let refused = change(
+            &orch,
+            json!([{ "target": address, "mode": "patch", "payload": { "content": "x" } }]),
+        )
+        .await;
+        for answer in [shown, refused] {
+            let answer = answer.replace("\\\"", "\"");
+            assert!(
+                answer.contains("recipes are retired"),
+                "{address}: {answer}"
+            );
+            assert!(answer.contains(settings), "{address}: {answer}");
+            assert!(
+                answer.contains("cairn://skills/recipe-authoring"),
+                "{address}: {answer}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -485,7 +398,6 @@ async fn a_project_definition_that_no_longer_parses_can_be_deleted_at_its_addres
             LibraryKind::Agent,
             "---\nname: Old\ndescription: d\ntier: lg\n---\n\np",
         ),
-        (LibraryKind::Recipe, "name: ["),
         (LibraryKind::Skill, "no frontmatter"),
     ] {
         let broken = test_support::write_item(&project, kind, "extra", body);
@@ -511,7 +423,6 @@ async fn a_bare_delete_removes_a_definition_of_any_kind_that_no_longer_parses() 
     let cfg = config_dir(&temp);
     test_support::install_pack_lock(&cfg, "core", &[]);
     for kind in [
-        LibraryKind::Recipe,
         LibraryKind::Skill,
         LibraryKind::Route,
         LibraryKind::Response,

@@ -230,7 +230,7 @@ mod tests {
         use cairn_common::requests::{RequestFilter, RequestKind, SettingsChangeFacts};
         use cairn_uri::SettingsSection;
 
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let orch = crate::test_support::bare_orchestrator().await;
         let (_, _, run_id) = seed_running_node(&orch).await;
         let request = serde_json::from_value(

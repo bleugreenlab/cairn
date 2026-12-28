@@ -1,11 +1,11 @@
-use cairn_core::config::secrets::mock_keychain;
+use cairn_core::security::secret_store::open_for_test;
 use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
 use tempfile::TempDir;
 
 #[tokio::test]
 async fn a_web_search_that_cannot_run_is_a_failed_read_even_under_grep() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
     std::fs::create_dir_all(&config).unwrap();

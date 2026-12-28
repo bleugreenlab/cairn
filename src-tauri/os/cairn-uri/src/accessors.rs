@@ -115,6 +115,8 @@ impl CairnResource {
             | ProjectPullRequests { project }
             | ProjectMetrics { project }
             | ProjectMetric { project, .. }
+            | ProjectRoadmaps { project }
+            | ProjectRoadmap { project, .. }
             | NodeMetrics { project, .. }
             | ProjectTerminal { project, .. }
             | ProjectBrowser { project, .. }
@@ -125,8 +127,6 @@ impl CairnResource {
             | NodePages { project, .. }
             | NodePage { project, .. }
             | NodePageLog { project, .. }
-            | ProjectRecipes { project, .. }
-            | ProjectRecipe { project, .. }
             | ProjectServices { project, .. }
             | ProjectService { project, .. }
             | ProjectServiceStatus { project, .. }
@@ -294,6 +294,8 @@ impl CairnResource {
             | Self::ProjectPullRequests { project }
             | Self::ProjectMetrics { project }
             | Self::ProjectMetric { project, .. }
+            | Self::ProjectRoadmaps { project }
+            | Self::ProjectRoadmap { project, .. }
             | Self::NodeMetrics { project, .. }
             | Self::ProjectTerminal { project, .. }
             | Self::ProjectBrowser { project, .. }
@@ -307,8 +309,6 @@ impl CairnResource {
             | Self::NodePages { project, .. }
             | Self::NodePage { project, .. }
             | Self::NodePageLog { project, .. }
-            | Self::ProjectRecipes { project }
-            | Self::ProjectRecipe { project, .. }
             | Self::ProjectWorkflows { project }
             | Self::ProjectWorkflow { project, .. }
             | Self::ProjectServices { project }
@@ -357,8 +357,6 @@ impl CairnResource {
             | Self::Skill { .. }
             | Self::Labels
             | Self::Label { .. }
-            | Self::Recipes
-            | Self::Recipe { .. }
             | Self::Workflows
             | Self::Workflow { .. }
             | Self::Responses
@@ -584,6 +582,8 @@ impl CairnResource {
             | Self::ProjectPullRequests { .. }
             | Self::ProjectMetrics { .. }
             | Self::ProjectMetric { .. }
+            | Self::ProjectRoadmaps { .. }
+            | Self::ProjectRoadmap { .. }
             | Self::Packs
             | Self::Pack { .. }
             | Self::PackItem { .. }
@@ -595,10 +595,6 @@ impl CairnResource {
             | Self::ProjectReference { .. }
             | Self::Labels
             | Self::Label { .. }
-            | Self::Recipes
-            | Self::Recipe { .. }
-            | Self::ProjectRecipes { .. }
-            | Self::ProjectRecipe { .. }
             | Self::Routes
             | Self::Route { .. }
             | Self::RouteHistory { .. }

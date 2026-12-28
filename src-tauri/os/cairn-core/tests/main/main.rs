@@ -4,6 +4,8 @@ compile_error!(
 );
 
 mod common;
+#[cfg(target_os = "linux")]
+mod keychain_runtime;
 
 #[cfg(unix)]
 pub const LITTER_PROBES: &[&str] = &["effects_checkpoint_loop::rerun_rejects_non_checkpoint"];
@@ -50,8 +52,6 @@ mod issues;
 mod job_continue_recovery;
 mod judgment;
 // WHY: only the Linux Secret Service keychain backend has a runtime to nest inside.
-#[cfg(target_os = "linux")]
-mod keychain_runtime;
 mod lane_capabilities;
 mod lifecycle_stop;
 mod mcp_node_question_answer;

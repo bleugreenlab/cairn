@@ -88,7 +88,7 @@ pub async fn migrate_contextual_disables(
     let rows = list_disabled_configs(db, project_id).await?;
     let contextual: Vec<_> = rows
         .into_iter()
-        .filter(|row| matches!(row.entity_type.as_str(), "skill" | "recipe" | "agent"))
+        .filter(|row| matches!(row.entity_type.as_str(), "skill" | "agent"))
         .collect();
     if contextual.is_empty() {
         return Ok(0);
@@ -99,7 +99,6 @@ pub async fn migrate_contextual_disables(
         for row in &contextual {
             let kind = match row.entity_type.as_str() {
                 "skill" => crate::config::contextual_packages::ContextualPackageKind::Skill,
-                "recipe" => crate::config::contextual_packages::ContextualPackageKind::Recipe,
                 "agent" => crate::config::contextual_packages::ContextualPackageKind::Agent,
                 _ => unreachable!(),
             };

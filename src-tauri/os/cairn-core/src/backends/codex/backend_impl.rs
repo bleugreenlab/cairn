@@ -1210,6 +1210,7 @@ pub(crate) fn reattach_pooled_session(
         .map_err(|refused| refused.to_string())?;
     let client = server.router().client();
     reservation.opened();
+    let unrouted = server.router().hold_unrouted(Some(&identity.thread_id));
     let (_, goal_paused) = cairn_models::session::codex::thread::resume_with_goal_paused(
         &client,
         &identity.thread_id,
@@ -1228,6 +1229,7 @@ pub(crate) fn reattach_pooled_session(
             current_turn.clone(),
         )
         .map_err(|refused| refused.to_string())?;
+    drop(unrouted);
     attachment.keep_for_recovery(context);
     let attachment = Arc::new(attachment);
     let resumed_identity = attachment.identity().clone();
@@ -1569,6 +1571,7 @@ pub fn start_pooled_thread(
         }),
     };
     let opening = std::time::Instant::now();
+    let unrouted = server.router().hold_unrouted(known_thread.as_deref());
     let launched = runtime.codex.open(runtime.host.as_ref(), spec)?;
     server.record_thread_start(opening.elapsed());
     let thread_id = launched
@@ -1618,6 +1621,7 @@ pub fn start_pooled_thread(
         ),
     };
     let (attachment, notification_rx) = attached.map_err(|refused| refused.to_string())?;
+    drop(unrouted);
     if session_kind {
         let approval_policy = cairn_models::session::codex::params::codex_approval_policy(approval);
         let sandbox_mode = cairn_models::session::codex::params::codex_sandbox_mode(approval);

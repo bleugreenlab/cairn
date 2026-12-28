@@ -57,8 +57,8 @@ fn left_anywhere(root: &Path, name: &str) -> bool {
 
 const SERVICE_MAIN: &str = "export default {};\n";
 
-fn recipe(name: &str) -> String {
-    format!("cairnVersion: 1\nname: {name}\ntrigger: manual\nnodes: []\nedges: []\n")
+fn agent(name: &str) -> String {
+    format!("---\nname: {name}\ndescription: Fixture\n---\n\nWork.\n")
 }
 
 fn plant_checkout(root: &Path, markers: &Path) -> (PathBuf, String) {
@@ -74,8 +74,8 @@ fn plant_checkout(root: &Path, markers: &Path) -> (PathBuf, String) {
     );
     write(
         &checkout,
-        ".cairn/recipes/tree-recipe.yaml",
-        &recipe("Tree Recipe"),
+        ".cairn/agents/tree-agent.md",
+        &agent("Tree Agent"),
     );
     write(
         &checkout,
@@ -229,7 +229,7 @@ async fn listed_ids(
     let roots = cairn_core::config::library_roots::load(&orch.db.local, &orch.config_dir, Some(id))
         .await
         .unwrap();
-    let recipes = cairn_core::config::recipes::list_recipe_rows(&roots)
+    let agents = cairn_config::agents::list_agent_rows(&roots)
         .unwrap()
         .into_iter()
         .filter(|row| row.origin.is_project())
@@ -255,7 +255,7 @@ async fn listed_ids(
         .into_iter()
         .map(|listing| listing.id)
         .collect();
-    (recipes, workflows, services)
+    (agents, workflows, services)
 }
 
 async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &Path, commit: &str) {
@@ -347,8 +347,8 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
                     bytes: store_config.clone().into_bytes(),
                 },
                 StoreEffect::Write {
-                    path: "recipes/store-recipe.yaml".into(),
-                    bytes: recipe("Store Recipe").into_bytes(),
+                    path: "agents/store-agent.md".into(),
+                    bytes: agent("Store Agent").into_bytes(),
                 },
                 StoreEffect::Write {
                     path: "workflows/store-flow/workflow.yaml".into(),
@@ -394,15 +394,15 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     assert_eq!(config.population_source_root, None);
 
     assert_store_check_contract(&orch, "ws", &checkout, &commit).await;
-    let (recipes, workflows, services) = listed_ids(&orch, "ws").await;
+    let (agents, workflows, services) = listed_ids(&orch, "ws").await;
     assert_eq!(
-        recipes,
+        agents,
         [(
-            "store-recipe".to_string(),
+            "store-agent".to_string(),
             Origin::Project { key: "ws".into() },
             ListedStatus::Active
         )],
-        "the store recipe is the trusted project layer and the tree's is absent"
+        "the store agent is the trusted project layer and the tree's is absent"
     );
     assert_eq!(workflows, ["store-flow"]);
     assert_eq!(services, ["store-service"]);
@@ -418,8 +418,8 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     assert!(bare_prepared.executor_config.setup_commands.is_empty());
     assert!(bare_prepared.executor_config.populate.is_empty());
     assert_store_check_contract(&orch, "bare", &bare_checkout, &bare_commit).await;
-    let (recipes, workflows, services) = listed_ids(&orch, "bare").await;
-    assert!(recipes.is_empty(), "{recipes:?}");
+    let (agents, workflows, services) = listed_ids(&orch, "bare").await;
+    assert!(agents.is_empty(), "{agents:?}");
     assert!(workflows.is_empty(), "{workflows:?}");
     assert!(services.is_empty(), "{services:?}");
 

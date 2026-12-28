@@ -2266,7 +2266,7 @@ mod backend_turn {
             let callback_orch = orch.clone();
             let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let callback_fired = fired.clone();
-            *emitter.on_db_change.lock().unwrap() = Some(Box::new(move || {
+            *emitter.on_db_change.lock().unwrap() = Some(Box::new(move |_| {
                 let db = callback_orch.db.local.clone();
                 let has_result = cairn_core_base::storage::run_db_blocking({
                     let db = db.clone();
@@ -3729,7 +3729,7 @@ async fn owned_failure_answers_all_calls_before_publication() {
             .capture_turn_owner_for_identity(&identity)
             .unwrap();
         let callback_orch = orch.clone();
-        *emitter.on_db_change.lock().unwrap() = Some(Box::new(move || {
+        *emitter.on_db_change.lock().unwrap() = Some(Box::new(move |_| {
             let lock = callback_orch.job_launch_lock(job);
             let _guard = lock
                 .try_lock()

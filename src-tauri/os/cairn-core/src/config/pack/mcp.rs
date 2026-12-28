@@ -69,7 +69,7 @@ mod tests {
     #[test]
     #[serial_test::serial(store_matlab_keychain)]
     fn a_supplied_value_lands_in_the_namespace_its_declaration_names() {
-        crate::config::secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
         let ws = tempfile::tempdir().unwrap();
         install_pack(ws.path(), "matlab", MATLAB_PACK);
 
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     #[serial_test::serial(store_matlab_keychain)]
     fn a_path_variable_refuses_anything_that_is_not_a_path() {
-        crate::config::secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
         let ws = tempfile::tempdir().unwrap();
         install_pack(ws.path(), "matlab", MATLAB_PACK);
         crate::config::secrets::delete_config_value("store-matlab", "STORE_MATLAB_BIN").unwrap();
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn only_a_pack_servers_own_variables_can_be_supplied_this_way() {
-        crate::config::secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
         let ws = tempfile::tempdir().unwrap();
         install_pack(ws.path(), "matlab", MATLAB_PACK);
 
@@ -149,7 +149,7 @@ mod tests {
     #[test]
     #[serial_test::serial(store_matlab_keychain)]
     fn re_supplying_a_variable_clears_the_other_namespace() {
-        crate::config::secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
         let ws = tempfile::tempdir().unwrap();
         install_pack(ws.path(), "matlab", MATLAB_PACK);
 

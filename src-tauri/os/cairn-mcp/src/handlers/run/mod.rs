@@ -1633,7 +1633,12 @@ fn timeout_summary(payload: &RunPayload) -> String {
             u64::from(RUN_BATCH_CEILING_MS)
         };
         let effective = requested.min(cap);
-        short_tree_bound |= is_tree && effective < 10_000;
+        // WHY: a bound this small is usually seconds sent as milliseconds.
+        let short = effective < 10_000;
+        short_tree_bound |= is_tree && short;
+        if effective == requested && !short {
+            continue;
+        }
         let label = if payload.commands.len() == 1 {
             "Timeout".into()
         } else {
@@ -1649,17 +1654,15 @@ fn timeout_summary(payload: &RunPayload) -> String {
             lines.push(format!("{label}: {effective_text}."));
         }
     }
-    if tree_bound && !lines.is_empty() {
+    if tree_bound && short_tree_bound {
         let queue = declared_need(declared_items(payload), payload.sequential.unwrap_or(false))
             .map_or(u64::from(RUN_BATCH_CEILING_MS), |need| {
                 need.as_millis() as u64
             });
-        if payload.commands.len() > 1 || short_tree_bound {
-            lines.push(format!(
-                "Batch queue wait limit: {}.",
-                format_timeout_ms(queue)
-            ));
-        }
+        lines.push(format!(
+            "Batch queue wait limit: {}.",
+            format_timeout_ms(queue)
+        ));
     }
     if short_tree_bound {
         lines.push("Cell preparation counts toward the item timeout; the command may time out before it starts.".into());
@@ -4268,13 +4271,13 @@ impl BatchPlacement {
 
 fn hermetic_note(occupant: &occupancy::Occupant, home_machine: Option<&str>) -> String {
     if occupant.request_id.starts_with("terminal-refresh:") {
-        return "It ran on a cell of its own: the job's working tree was reconciling its terminal checkout, and a batch without `commit_msg` does not wait for it. It read the branch at its committed tip, and its edits were discarded.".into();
+        return "It ran on a cell of its own at the branch's committed tip; its edits were discarded. The job's working tree was reconciling its terminal checkout.".into();
     }
     let on = home_machine
         .map(|machine| format!(" on {machine}"))
         .unwrap_or_default();
     format!(
-        "It ran on a cell of its own: the job's working tree{on} was running batch `{}`, and a batch without `commit_msg` does not wait for it. It read the branch at its committed tip, and its edits were discarded.",
+        "It ran on a cell of its own at the branch's committed tip; its edits were discarded. The job's working tree{on} was running batch `{}`.",
         occupant.handle
     )
 }
@@ -4838,6 +4841,7 @@ async fn place_and_run_attempts(
             }
         },
     };
+    let hermetic_home = placement.hermetic_pin.clone();
     loop {
         if cancelled.is_stopped() {
             return cancelled_batch(placement.residence);
@@ -4924,7 +4928,10 @@ async fn place_and_run_attempts(
         if let (Some(tenancy), Some(home)) = (tenancy.as_ref(), home.as_ref()) {
             tenancy.located(&home.executor_id);
         }
-        let home_id = home.as_ref().map(|home| home.executor_id.clone());
+        let home_id = home
+            .as_ref()
+            .map(|home| home.executor_id.clone())
+            .or_else(|| hermetic_home.clone());
         let about_home = home_ceiling.clone().or_else(|| {
             last_release
                 .as_ref()
@@ -5009,7 +5016,9 @@ async fn place_and_run_attempts(
             }
             _ => None,
         };
-        let home_name = home_executor_id.map(|id| orch.fleet.executor_name_for_text(id));
+        let home_name = home_executor_id
+            .filter(|_| hermetic_home.is_none() || excluded_home.is_some())
+            .map(|id| orch.fleet.executor_name_for_text(id));
         let mut attempt = batch.clone();
         attempt.execution_residency = match residence {
             BatchResidence::Home => fence,
@@ -5127,6 +5136,7 @@ async fn place_and_run_attempts(
                 home_ceiling = Some(learned.clone());
             }
             last_release = Some((attempt_pin.clone(), learned));
+            placement.hermetic_pin = None;
             let wait = waiting_for_room
                 .as_ref()
                 .expect("the batch began waiting for room before its first presentation");
@@ -7713,11 +7723,10 @@ mod tests {
             "a cell beside the home only prefers the home's machine"
         );
         assert_eq!(request.mutation_policy, MutationPolicy::PureVerdict);
-        assert!(
-            note.contains("working tree on bgsrv-mac was running batch `cairn:~/batches/1`"),
-            "{note}"
+        assert_eq!(
+            note,
+            "It ran on a cell of its own at the branch's committed tip; its edits were discarded. The job's working tree on bgsrv-mac was running batch `cairn:~/batches/1`."
         );
-        assert!(!note.contains("batch-uuid-1"), "{note}");
         let notes = PlacementNotes {
             hermetic: Some(note.clone()),
             ..PlacementNotes::default()
@@ -8192,6 +8201,17 @@ mod tests {
             serde_json::json!({"commands":[{"target":"cairn://models/embed","timeout":900_000}]}),
         ));
         assert!(capped.contains("2 min"));
+        for unremarkable in [
+            serde_json::json!({"commands":[{"command":"true"}]}),
+            serde_json::json!({"commands":[{"command":"true","timeout":120_000}]}),
+            serde_json::json!({"commands":[{"command":"true"},{"command":"true","timeout":900_000}]}),
+        ] {
+            assert_eq!(timeout_summary(&payload(unremarkable)), "");
+        }
+        let mixed = timeout_summary(&payload(
+            serde_json::json!({"commands":[{"command":"true","timeout":900_000},{"command":"true","timeout":900}]}),
+        ));
+        assert!(mixed.starts_with("Item 2 timeout: 0.9 s."), "{mixed}");
         let skill = payload(serde_json::json!({"commands":[{
             "target":"cairn://p/cairn/skills/demo/scripts/check.sh","timeout":900
         }]}));
@@ -11653,16 +11673,13 @@ pub(crate) mod host_batch_tests {
         assert_eq!(notes.ran_elsewhere, None);
     }
 
-    #[tokio::test]
-    #[serial_test::serial(job_home_occupancy)]
-    async fn a_batch_released_from_a_busy_home_rejoins_it_when_peers_are_full() {
+    fn busy_room() -> cairn_common::executor_protocol::AnnouncedRoom {
         use cairn_common::executor_protocol::{
-            Allowance, AnnouncedRoom, CellUnavailableReason, CompileSlots, DeclineReason, DiskRoom,
-            ExecutorMessage, MemoryRoom, ResidencyOperation, ResidencyResult, RoomClosure,
-            RoomScope,
+            Allowance, AnnouncedRoom, CompileSlots, DeclineReason, DiskRoom, MemoryRoom,
+            RoomClosure, RoomScope,
         };
         const GIB: u64 = 1 << 30;
-        let busy_room = || AnnouncedRoom {
+        AnnouncedRoom {
             standing: Default::default(),
             slots: CompileSlots::of(64),
             compiling: 1,
@@ -11697,6 +11714,199 @@ pub(crate) mod host_batch_tests {
                 conditions: Vec::new(),
             }],
             transient_work: Some(1),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum AfterRelease {
+        PeerRunsIt,
+        HomeFreesFirst,
+        LastPeerDisconnects,
+    }
+
+    async fn run_on(
+        orch: &Orchestrator,
+        id: &str,
+        frames: &mut tokio::sync::mpsc::UnboundedReceiver<
+            cairn_common::executor_protocol::ExecutorMessage,
+        >,
+    ) {
+        use cairn_common::executor_protocol::{CellUnavailableReason, ExecutorMessage};
+        loop {
+            match frames.recv().await.unwrap() {
+                ExecutorMessage::Offer { entry_id, .. } => {
+                    orch.fleet
+                        .handle_executor_message(id, 1, ExecutorMessage::Claim { entry_id });
+                }
+                ExecutorMessage::Granted { request, .. } => {
+                    assert_eq!(request.pinned_executor_id, None);
+                    assert_eq!(request.pin_basis, None);
+                    assert_eq!(
+                        request.placement_mobility,
+                        cairn_common::executor_protocol::PlacementMobility::SpillEligible
+                    );
+                    orch.fleet.handle_executor_message(
+                        id,
+                        1,
+                        ExecutorMessage::Result {
+                            request_id: request.request_id,
+                            attempt_id: request.attempt_id,
+                            outcome: CellOutcome::Unavailable {
+                                reason: CellUnavailableReason::Spawn,
+                                diagnostic: format!("ran on {id}"),
+                            },
+                        },
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn released_hermetic_batch(then: AfterRelease) {
+        use cairn_common::executor_protocol::{DeclineReason, ExecutorMessage};
+        let orch = env().await;
+        let mut home = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        let mut peer = orch.fleet.attach_reported_machine_for_test("exec-b", &[]);
+        orch.fleet.record_room("exec-a", 1, 2, busy_room());
+        orch.fleet.record_room("exec-b", 1, 2, busy_room());
+
+        let control = BatchControl::new(false);
+        let mut placement = test_placement(false);
+        placement.template.request_id = control.request_id.clone();
+        placement.template.project_id = "p".into();
+        placement.template.repository = RepositoryLocator::ColocatedPath {
+            project_id: "p".into(),
+            repository_id: "repo".into(),
+            absolute_path: "/repo".into(),
+        };
+        placement.template.executor = None;
+        placement.template.resource_reservation.memory_bytes = 8 << 30;
+        placement.template.wait_horizon_unix_ms = u64::MAX;
+        placement.go_hermetic(
+            &crate::handlers::run::testing::busy_home(),
+            Some("exec-a".into()),
+            Some("exec-a"),
+        );
+        let (settlement, batch) = real_placement_batch(&orch).await;
+        control.set_facts(BatchFacts {
+            store_lock: settlement.store_lock.clone(),
+            host: false,
+            may_park: true,
+            verdict_only: settlement.verdict_only,
+            background: Background::Never,
+        });
+        control.set_persisted(settlement.persist(placement.residence));
+
+        let entries = || orch.fleet.waiting_entries_for_test(&control.request_id);
+        let waits_unpinned_on = |machine: &'static str| {
+            let entries = &entries;
+            async move {
+                eventually(ms(5_000), || async {
+                    let now = entries();
+                    (now.len() == 1
+                        && now[0].contains("pinned None warm home None")
+                        && now[0].contains(machine))
+                    .then_some(())
+                })
+                .await
+                .unwrap_or_else(|| panic!("not waiting unpinned on {machine}: {:?}", entries()));
+            }
+        };
+        let machines = async {
+            eventually(ms(5_000), || async {
+                entries()
+                    .iter()
+                    .any(|entry| entry.contains("warm home Some(\"exec-a\")"))
+                    .then_some(())
+            })
+            .await
+            .expect("the hermetic attempt queues on its busy warm home");
+            orch.fleet.announce_room_for_test("exec-b", 1);
+            if then == AfterRelease::PeerRunsIt {
+                run_on(&orch, "exec-b", &mut peer).await;
+                return;
+            }
+            let entry_id = loop {
+                if let ExecutorMessage::Offer { entry_id, .. } = peer.recv().await.unwrap() {
+                    break entry_id;
+                }
+            };
+            orch.fleet.record_room("exec-b", 1, 4, busy_room());
+            orch.fleet.handle_executor_message(
+                "exec-b",
+                1,
+                ExecutorMessage::Decline {
+                    entry_id,
+                    reason: DeclineReason::Capacity,
+                    detail: None,
+                    disk: None,
+                },
+            );
+            orch.fleet.record_room("exec-b", 1, 5, busy_room());
+            waits_unpinned_on("candidates [\"exec-b\"]").await;
+            if then == AfterRelease::LastPeerDisconnects {
+                peer.close();
+                orch.fleet.record_room("exec-a", 1, 3, busy_room());
+                waits_unpinned_on("exec-a").await;
+            }
+            orch.fleet.announce_room_for_test("exec-a", 1);
+            run_on(&orch, "exec-a", &mut home).await;
+        };
+        let (attempts, ()) = tokio::time::timeout(ms(20_000), async {
+            tokio::join!(
+                place_and_run_batch(&orch, placement, batch, control.clone()),
+                machines,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the released batch never ran: {:?}", entries()));
+        let PlacedBatch::Cell(outcome, residence, notes) = attempts.placed else {
+            panic!("the batch must run");
+        };
+        assert_eq!(residence, BatchResidence::Detached);
+        let ran_on = match then {
+            AfterRelease::PeerRunsIt => "ran on exec-b",
+            _ => "ran on exec-a",
+        };
+        assert!(
+            matches!(&*outcome, CellOutcome::Unavailable { diagnostic, .. } if diagnostic == ran_on),
+            "{outcome:?}"
+        );
+        let note = notes.ran_elsewhere;
+        if then == AfterRelease::PeerRunsIt {
+            assert!(
+                note.as_deref().is_some_and(|note| note.contains("exec-a")),
+                "{note:?}"
+            );
+        } else {
+            assert_eq!(note, None);
+        }
+        assert!(entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hermetic_batch_released_from_its_warm_machine_runs_unpinned_on_a_peer() {
+        released_hermetic_batch(AfterRelease::PeerRunsIt).await;
+    }
+
+    #[tokio::test]
+    async fn a_released_hermetic_batch_returns_unpinned_when_its_warm_machine_frees_first() {
+        released_hermetic_batch(AfterRelease::HomeFreesFirst).await;
+    }
+
+    #[tokio::test]
+    async fn a_released_hermetic_batch_waits_unpinned_when_its_last_peer_disconnects() {
+        released_hermetic_batch(AfterRelease::LastPeerDisconnects).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(job_home_occupancy)]
+    async fn a_batch_released_from_a_busy_home_rejoins_it_when_peers_are_full() {
+        use cairn_common::executor_protocol::{
+            CellUnavailableReason, DeclineReason, ExecutorMessage, ResidencyOperation,
+            ResidencyResult,
         };
 
         let orch = env().await;

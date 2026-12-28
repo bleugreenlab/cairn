@@ -747,12 +747,10 @@ async fn tenet_preview(
     let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .ok()?;
-    let number = cairn_core::tenets::resolve_number(&db, &project_id, key)
+    let number = cairn_tenets::resolve_number(&db, &project_id, key)
         .await
         .ok()??;
-    let tenet = cairn_core::tenets::get(&db, &project_id, number)
-        .await
-        .ok()??;
+    let tenet = cairn_tenets::get(&db, &project_id, number).await.ok()??;
     Some(ReferenceEntry::Preview {
         uri: cite.uri.clone(),
         resource: cite.resource.clone(),

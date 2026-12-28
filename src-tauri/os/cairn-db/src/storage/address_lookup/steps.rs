@@ -340,6 +340,13 @@ pub static METRIC_BY_NAME: KeyStep = KeyStep::point(
     "SELECT id FROM metrics WHERE project_id = ?1 AND name = ?2",
 );
 
+pub static ROADMAP_BY_SLUG: KeyStep = KeyStep::point(
+    "roadmap by slug",
+    "roadmaps",
+    &["project_id", "slug"],
+    "SELECT id FROM roadmaps WHERE project_id = ?1 AND slug = ?2",
+);
+
 pub static IMAGE_BY_ORDINAL: KeyStep = KeyStep::point(
     "image by ordinal",
     "image_refs",

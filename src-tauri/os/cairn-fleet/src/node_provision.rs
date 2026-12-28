@@ -12,6 +12,8 @@ pub struct NodeOptions {
     pub orch_account: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orch_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_reserve_gib: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub package_cache: Vec<SocketAddr>,
 }
@@ -40,6 +42,9 @@ impl NodeOptions {
         }
         if let Some(port) = self.orch_port {
             arguments.extend(["--orch-port".into(), port.to_string()]);
+        }
+        if let Some(reserve) = self.gpu_memory_reserve_gib {
+            arguments.extend(["--gpu-memory-reserve-gib".into(), reserve.to_string()]);
         }
         for cache in &self.package_cache {
             arguments.extend(["--package-cache".into(), cache.to_string()]);
@@ -95,6 +100,8 @@ pub struct NodePlan {
     pub settled: bool,
     pub changes: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,11 +109,44 @@ pub struct NodeCheck {
     pub settled: bool,
     pub changes: Vec<String>,
     pub route_refusal: Option<String>,
+    pub isolation_summary: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_memory_reserve_passes_from_json_to_provisioner_arguments() {
+        use serde_json::json;
+
+        let omitted: NodeOptions = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(omitted.script_arguments("dev"), ["--executor-user", "dev"]);
+        assert!(serde_json::to_value(omitted).unwrap()["gpuMemoryReserveGib"].is_null());
+        for (value, argument) in [(0, "0"), (16, "16")] {
+            let input = json!({ "gpuMemoryReserveGib": value });
+            let options: NodeOptions = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&options).unwrap()["gpuMemoryReserveGib"],
+                input["gpuMemoryReserveGib"]
+            );
+            assert_eq!(
+                options.script_arguments("dev"),
+                [
+                    "--executor-user",
+                    "dev",
+                    "--gpu-memory-reserve-gib",
+                    argument
+                ]
+            );
+        }
+        for invalid in [json!(-1), json!(1.5), json!("16")] {
+            assert!(serde_json::from_value::<NodeOptions>(
+                json!({ "gpuMemoryReserveGib": invalid })
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn untrusted_node_options_are_refused_before_they_reach_a_host() {

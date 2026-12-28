@@ -1,4 +1,4 @@
-use cairn_core::config::secrets::mock_keychain;
+use cairn_core::security::secret_store::open_for_test;
 use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
 use cairn_core_base::services::RealFileSystem;
@@ -63,9 +63,21 @@ impl cairn_core::internal::gateway::McpGateway for MockGateway {
     async fn close_session(&self, _: &str) {}
 }
 
+fn migrate_all(
+    config: &std::path::Path,
+    resources: &std::path::Path,
+) -> cairn_core::web_providers::MigrationReport {
+    let mut report = migrate_workspace(&RealGitClient, &RealFileSystem, config, resources);
+    let credentials = cairn_core::web_providers::migrate_credentials(config, resources);
+    report.keys_moved = credentials.keys_moved;
+    report.oauth_moved = credentials.oauth_moved;
+    report.skipped.extend(credentials.skipped);
+    report
+}
+
 #[tokio::test]
 async fn a_fetch_fills_its_blank_choice_from_the_credential_or_says_why_not() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     std::fs::create_dir_all(&config).unwrap();
@@ -122,7 +134,7 @@ async fn bmd_pdf_workspace(
 ) {
     let config = temp.path().join("home");
     settings(&config, "activePdf: bmd\n");
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
+    let report = migrate_all(&config, &app_resources());
     assert!(report.installed.contains(&"bmd".to_string()), "{report:?}");
     let orch = orchestrator(&config).await;
     let gateway = std::sync::Arc::new(MockGateway::default());
@@ -132,7 +144,7 @@ async fn bmd_pdf_workspace(
 
 #[tokio::test]
 async fn a_remote_pdf_read_goes_through_the_bmd_pack_and_returns_its_text_verbatim() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (config, orch, gateway) = bmd_pdf_workspace(&temp).await;
     settings(
@@ -161,7 +173,7 @@ async fn a_remote_pdf_read_goes_through_the_bmd_pack_and_returns_its_text_verbat
 
 #[tokio::test]
 async fn a_remote_pdf_read_with_bmd_unconnected_is_guidance() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (_config, orch, gateway) = bmd_pdf_workspace(&temp).await;
 
@@ -173,7 +185,7 @@ async fn a_remote_pdf_read_with_bmd_unconnected_is_guidance() {
 
 #[tokio::test]
 async fn a_remote_pdf_read_with_its_pack_missing_is_guidance_not_local() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
     settings(&config, "activePdf: wp-pdf-gone\n");

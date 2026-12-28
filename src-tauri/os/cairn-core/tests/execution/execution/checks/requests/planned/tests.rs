@@ -88,10 +88,8 @@ fn request() -> PlannedCheckRequest {
                 },
             command: plan.command.clone(),
             stream_id: "opaque".into(),
-            env: vec![
-                ("SECRET".into(), "credential-must-not-persist".into()),
-                ("CAIRN_CHECK_CHANGED_FILES_CONTENT".into(), "file.rs".into()),
-            ],
+            env: vec![("SECRET".into(), "credential-must-not-persist".into())],
+            transport: vec![("CAIRN_CHECK_CHANGED_FILES_CONTENT".into(), "file.rs".into())].into(),
             verdict_environment_names: plan.verdict_environment_names,
             timeout_ms: 0,
             executor: None,
@@ -512,7 +510,7 @@ async fn a_verifier_recorded_and_settled_answers_its_result_not_its_settlement()
 async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let mut request = request();
-    request.item.env.push(base_content());
+    request.item.transport.extend([base_content()]);
     let id = accepted_with(&orch, "wave:verdict", WriteLanePhase::Fixer, request).await;
     let open = context(&orch.db.local, &id).await.unwrap().unwrap();
     let transport = open
@@ -524,10 +522,9 @@ async fn a_recorded_write_request_stores_kilobytes_not_its_launch_transport() {
     assert!(
         relaunch
             .item
-            .env
-            .iter()
-            .any(|(name, value)| name == "CAIRN_CHECK_BASE_CONTENT_CONTENT"
-                && value.len() == 2 << 20),
+            .transport
+            .get("CAIRN_CHECK_BASE_CONTENT_CONTENT")
+            .is_some_and(|value| value.len() == 2 << 20),
         "an open request relaunches with its whole transport"
     );
     checkpoint(&orch.db.local, &id, "returned", &returned())
@@ -591,7 +588,7 @@ async fn the_boot_sweep_releases_ended_rows_and_leaves_open_ones_whole() {
     let mut ids = Vec::new();
     for key in ["old-retired", "old-held", "open"] {
         let mut request = request();
-        request.item.env.push(base_content());
+        request.item.transport.extend([base_content()]);
         let id = accepted_with(&orch, key, WriteLanePhase::Fixer, request).await;
         checkpoint(db, &id, "returned", &returned()).await.unwrap();
         ids.push(id);
@@ -661,6 +658,7 @@ async fn the_boot_sweep_releases_ended_rows_and_leaves_open_ones_whole() {
             .launch_transport(db, "p")
             .await
             .unwrap()
+            .to_env()
             .contains(&base_content()),
         "an open request keeps what its relaunch needs"
     );
@@ -1436,7 +1434,7 @@ async fn a_waves_requests_store_its_bundle_once_and_stay_small_in_flight() {
     let mut ids = Vec::new();
     for suite in ["executor-protocol", "rust-lint", "typecheck", "frontend"] {
         let mut request = request();
-        request.item.env.push(base_content());
+        request.item.transport.extend([base_content()]);
         ids.push(
             accepted_with(
                 &orch,
@@ -1497,28 +1495,15 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
     let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = &orch.db.local;
     let mut filing = request();
-    filing.item.env = std::iter::once(("SECRET".into(), "credential-must-not-persist".into()))
-        .chain(exact_transport())
-        .collect();
+    filing.item.transport = exact_transport().into();
     let id = accepted_with(&orch, "wave:exact", WriteLanePhase::Verifier, filing).await;
 
     let open = context(db, &id).await.unwrap().unwrap();
     assert!(open.write_lane.transport_ref.is_some());
     let transport = open.write_lane.launch_transport(db, "p").await.unwrap();
-    assert_eq!(transport, exact_transport());
+    assert_eq!(transport, exact_transport().into());
     let relaunch = open.write_lane.restore(&orch, &id, transport);
-    let launched: Vec<_> = relaunch
-        .item
-        .env
-        .iter()
-        .filter(|(name, _)| {
-            cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
-                .iter()
-                .any(|(content, _)| name == content)
-        })
-        .cloned()
-        .collect();
-    assert_eq!(launched, exact_transport());
+    assert_eq!(relaunch.item.transport, exact_transport().into());
     assert!(!relaunch
         .item
         .env
@@ -1527,7 +1512,7 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
 
     let filed = open.write_lane.transport_ref.clone();
     let mut refiled = request();
-    refiled.item.env.push(base_content());
+    refiled.item.transport.extend([base_content()]);
     assert_eq!(
         accepted_with(&orch, "wave:exact", WriteLanePhase::Verifier, refiled).await,
         id
@@ -1562,37 +1547,60 @@ async fn an_open_request_relaunches_with_the_exact_bytes_it_was_filed_with() {
 }
 
 #[tokio::test]
+async fn a_restart_returns_each_suite_of_a_wave_its_own_transport() {
+    let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
+    let db = &orch.db.local;
+    let wave = exact_transport().into();
+    let mut filed = Vec::new();
+    for suite in ["executor-protocol", "rust-fmt"] {
+        let mut filing = request();
+        filing.item.name = suite.into();
+        filing.item.recording_plan.as_mut().unwrap().plan.name = suite.into();
+        filing.item.transport = cairn_checks::check_identity::transport_for_check(suite, &wave);
+        let id = accepted_with(
+            &orch,
+            &format!("wave:{suite}"),
+            WriteLanePhase::Verifier,
+            filing,
+        )
+        .await;
+        filed.push((suite, id));
+    }
+    for (suite, id) in filed {
+        let lane = context(db, &id).await.unwrap().unwrap().write_lane;
+        let transport = lane.launch_transport(db, "p").await.unwrap();
+        let relaunch = lane.restore(&orch, &id, transport);
+        assert_eq!(relaunch.item.name, suite);
+        assert_eq!(
+            relaunch.item.transport,
+            cairn_checks::check_identity::transport_for_check(suite, &wave)
+        );
+        assert_eq!(
+            relaunch
+                .item
+                .transport
+                .get("CAIRN_CHECK_BASE_CONTENT_CONTENT")
+                .is_some(),
+            suite == "executor-protocol"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_refiling_launches_the_filed_transport_not_its_recomputation() {
     let (_root, orch) = crate::execution::checks::requests::tests::row_fixture().await;
     let db = &orch.db.local;
     let mut filing = request();
-    filing.item.env = std::iter::once(("SECRET".into(), "credential-must-not-persist".into()))
-        .chain(exact_transport())
-        .collect();
+    filing.item.transport = exact_transport().into();
     let id = accepted_with(&orch, "wave:refile", WriteLanePhase::Verifier, filing).await;
     let filed = context(db, &id).await.unwrap().unwrap().write_lane;
 
     let mut recomputed = request();
-    recomputed.item.env.push(base_content());
+    recomputed.item.transport.extend([base_content()]);
     launch_as_filed(&mut recomputed, &filed, db, "p")
         .await
         .unwrap();
-    let launched: Vec<_> = recomputed
-        .item
-        .env
-        .iter()
-        .filter(|(name, _)| {
-            cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
-                .iter()
-                .any(|(content, _)| name == content)
-        })
-        .cloned()
-        .collect();
-    assert_eq!(launched, exact_transport());
-    assert_eq!(
-        recomputed.item.recording_plan.unwrap().effective_env,
-        recomputed.item.env
-    );
+    assert_eq!(recomputed.item.transport, exact_transport().into());
     assert!(recomputed.item.env.iter().any(|(name, _)| name == "SECRET"));
 }
 

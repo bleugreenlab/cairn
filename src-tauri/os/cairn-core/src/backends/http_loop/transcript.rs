@@ -8,7 +8,7 @@ use cairn_models::interface::session::{InputAuthor, OperatorQuote};
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 const ATTENTION_TYPES: [&str; 2] = ["attention:briefing", "attention:delivery"];
@@ -49,14 +49,64 @@ impl DeliveryItem {
 
 type TurnKey = (String, String);
 
-fn opening_deliveries(
-    rows: &[HistoryRow],
-    start: usize,
-) -> HashMap<TurnKey, (String, Vec<DeliveryItem>)> {
+#[derive(Default)]
+struct Delivery {
+    event_id: String,
+    items: Vec<DeliveryItem>,
+}
+
+impl Delivery {
+    fn speak(self) -> Option<String> {
+        let mut spoken = SeededOpening {
+            run_id: String::new(),
+            turn_id: None,
+            quote: OperatorQuote::for_stored_event(&self.event_id),
+            has_operator: false,
+            text: String::new(),
+        };
+        spoken.append_deliveries(self);
+        (!spoken.text.is_empty()).then(|| spoken.render())
+    }
+}
+
+struct OpeningDeliveries {
+    answered: HashMap<TurnKey, Delivery>,
+    unanswered: BTreeMap<usize, (TurnKey, Delivery)>,
+}
+
+impl OpeningDeliveries {
+    fn end_turns_before(
+        &mut self,
+        index: usize,
+        opening: &mut Option<SeededOpening>,
+    ) -> Vec<String> {
+        let later = self.unanswered.split_off(&index);
+        let ended = std::mem::replace(&mut self.unanswered, later);
+        let mut texts = Vec::new();
+        for ((run_id, turn_id), delivery) in ended.into_values() {
+            match opening.take() {
+                Some(mut seed)
+                    if seed.run_id == run_id && seed.turn_id.as_ref() == Some(&turn_id) =>
+                {
+                    seed.append_deliveries(delivery);
+                    texts.push(seed.render());
+                }
+                earlier => {
+                    texts.extend(earlier.map(SeededOpening::render));
+                    texts.extend(delivery.speak());
+                }
+            }
+        }
+        texts
+    }
+}
+
+// WHY: Returning a push or notice to its queue deletes the row that carried it, so a
+// stored receipt is owed to replay however its turn ended.
+fn opening_deliveries(rows: &[HistoryRow], start: usize) -> OpeningDeliveries {
     let mut replied = HashSet::new();
-    let mut deliveries = HashMap::<TurnKey, (String, Vec<DeliveryItem>)>::new();
-    // WHY: A receipt is stored before sending the prompt. A later response is the
-    // durable evidence that this turn reached the provider.
+    let mut ends = HashMap::<TurnKey, usize>::new();
+    let mut deliveries = HashMap::<TurnKey, Delivery>::new();
     for (index, row) in rows.iter().enumerate().rev() {
         let event = &row.event;
         if index < start {
@@ -70,6 +120,7 @@ fn opening_deliveries(
         }
         let Some(turn) = &event.turn_id else { continue };
         let key = (event.run_id.clone(), turn.clone());
+        ends.entry(key.clone()).or_insert(index);
         let kind = event.event_type.as_str();
         if matches!(kind, "assistant" | SUCCESS) {
             replied.insert(key.clone());
@@ -77,9 +128,7 @@ fn opening_deliveries(
             deliveries.remove(&key);
             continue;
         }
-        if !(ATTENTION_TYPES.contains(&kind) || kind == RELAYED_EVENT_TYPE)
-            || !replied.contains(&key)
-        {
+        if !(ATTENTION_TYPES.contains(&kind) || kind == RELAYED_EVENT_TYPE) {
             continue;
         }
         let Ok(decoded) = serde_json::from_str::<TranscriptEvent>(&event.data) else {
@@ -125,15 +174,24 @@ fn opening_deliveries(
             }
         };
         if !items.is_empty() {
-            let (id, collected) = deliveries.entry(key).or_default();
-            id.clone_from(&event.id);
-            collected.extend(items);
+            let delivery = deliveries.entry(key).or_default();
+            delivery.event_id.clone_from(&event.id);
+            delivery.items.extend(items);
         }
     }
-    for (_, items) in deliveries.values_mut() {
-        items.reverse();
+    let mut opening = OpeningDeliveries {
+        answered: HashMap::new(),
+        unanswered: BTreeMap::new(),
+    };
+    for (key, mut delivery) in deliveries {
+        delivery.items.reverse();
+        if replied.contains(&key) {
+            opening.answered.insert(key, delivery);
+        } else {
+            opening.unanswered.insert(ends[&key], (key, delivery));
+        }
     }
-    deliveries
+    opening
 }
 
 fn is_opening_notice(raw: &Value) -> bool {
@@ -162,6 +220,12 @@ impl SeededOpening {
             self.text.push_str(&self.quote.quote(&text));
         } else {
             self.text.push_str(&text);
+        }
+    }
+
+    fn append_deliveries(&mut self, delivery: Delivery) {
+        for item in delivery.items {
+            self.append_delivery(item);
         }
     }
 
@@ -285,7 +349,10 @@ pub fn load_prior_rows(
         let mut deliveries = opening_deliveries(&rows, start);
         let mut out = Vec::new();
         let mut opening = None::<SeededOpening>;
-        for row in rows.into_iter().skip(start) {
+        for (index, row) in rows.into_iter().enumerate().skip(start) {
+            for text in deliveries.end_turns_before(index, &mut opening) {
+                out.push(resolve_user(orch, &project_id, &project_key, text).await?);
+            }
             let stored = row.event;
             let event_type = stored.event_type;
             if ATTENTION_TYPES.contains(&event_type.as_str()) {
@@ -328,35 +395,23 @@ pub fn load_prior_rows(
             }
             if let Some(mut seed) = opening.take() {
                 if let Some(turn_id) = &seed.turn_id {
-                    if let Some((_, items)) =
-                        deliveries.remove(&(seed.run_id.clone(), turn_id.clone()))
+                    if let Some(delivery) = deliveries
+                        .answered
+                        .remove(&(seed.run_id.clone(), turn_id.clone()))
                     {
-                        for item in items {
-                            seed.append_delivery(item);
-                        }
+                        seed.append_deliveries(delivery);
                     }
                 }
                 out.push(resolve_user(orch, &project_id, &project_key, seed.render()).await?);
             }
             if matches!(event_type.as_str(), "assistant" | SUCCESS) {
                 if let Some(turn_id) = stored.turn_id {
-                    if let Some((id, items)) = deliveries.remove(&(stored.run_id, turn_id)) {
-                        let mut spoken = SeededOpening {
-                            run_id: String::new(),
-                            turn_id: None,
-                            quote: OperatorQuote::for_stored_event(&id),
-                            has_operator: false,
-                            text: String::new(),
-                        };
-                        for item in items {
-                            spoken.append_delivery(item);
-                        }
-                        if !spoken.text.is_empty() {
-                            out.push(
-                                resolve_user(orch, &project_id, &project_key, spoken.render())
-                                    .await?,
-                            );
-                        }
+                    let spoken = deliveries
+                        .answered
+                        .remove(&(stored.run_id, turn_id))
+                        .and_then(Delivery::speak);
+                    if let Some(text) = spoken {
+                        out.push(resolve_user(orch, &project_id, &project_key, text).await?);
                     }
                 }
                 if event_type == SUCCESS {
@@ -380,6 +435,9 @@ pub fn load_prior_rows(
                     event: Box::new(event.into()),
                 });
             }
+        }
+        for text in deliveries.end_turns_before(usize::MAX, &mut opening) {
+            out.push(resolve_user(orch, &project_id, &project_key, text).await?);
         }
         if let Some(seed) = opening {
             out.push(resolve_user(orch, &project_id, &project_key, seed.render()).await?);

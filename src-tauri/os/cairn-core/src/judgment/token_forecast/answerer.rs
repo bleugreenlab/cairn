@@ -9,8 +9,9 @@ use super::{
     AnswerError, AnswerInput, AnswerProvenance, ScoreAnswer, ScoreAnswerer, ANSWERER_VERSION,
     DECIDE_MODEL, DECIDE_PROVIDER,
 };
+use crate::models::decision::DecisionFailure;
 use crate::models::decision::{Decision, DecisionAnswer};
-use crate::orchestrator::{DecideRequest, DecisionFailure, Orchestrator};
+use crate::orchestrator::{DecideRequest, Orchestrator};
 
 // WHY: Calibration is valid only for the model used to fit it.
 #[doc(hidden)]

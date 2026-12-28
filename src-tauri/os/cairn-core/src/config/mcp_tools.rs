@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::credential_witness::CredentialMutationGuard;
+use super::catalog_lock::CatalogGuard;
 use crate::gateway::McpToolCatalog;
 
 const STORE_FILENAME: &str = "mcp_tools.json";
@@ -295,7 +295,7 @@ pub struct CatalogCapture<'a> {
 }
 
 pub fn record_catalog(
-    _guard: &CredentialMutationGuard,
+    _guard: &CatalogGuard,
     config_dir: &Path,
     scope: ToolScope<'_>,
     server: &str,
@@ -511,7 +511,7 @@ pub fn inspect_catalog(config_dir: &Path, scope: ToolScope<'_>, server: &str) ->
 }
 
 pub fn remove_server(config_dir: &Path, scope: ToolScope<'_>, server: &str) -> Result<(), String> {
-    let guard = super::credential_witness::acquire()?;
+    let guard = super::catalog_lock::acquire()?;
     withdraw(&guard, config_dir, scope, server)
 }
 
@@ -521,13 +521,13 @@ pub fn withdraw_and_unregister(
     server: &str,
     unregister: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let guard = super::credential_witness::acquire()?;
+    let guard = super::catalog_lock::acquire()?;
     withdraw(&guard, config_dir, scope, server)?;
     unregister()
 }
 
 fn withdraw(
-    _guard: &CredentialMutationGuard,
+    _guard: &CatalogGuard,
     config_dir: &Path,
     scope: ToolScope<'_>,
     server: &str,
@@ -571,8 +571,8 @@ mod tests {
         }
     }
 
-    fn lock() -> CredentialMutationGuard {
-        super::super::credential_witness::acquire().unwrap()
+    fn lock() -> CatalogGuard {
+        super::super::catalog_lock::acquire().unwrap()
     }
 
     fn context_of(binding: &CatalogBinding) -> CatalogContext {

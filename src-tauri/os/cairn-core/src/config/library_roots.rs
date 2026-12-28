@@ -5,6 +5,7 @@ use cairn_config::library::LibraryRoots;
 use super::project_source_context::ProjectSourceContext;
 use cairn_core_base::storage::{run_db_blocking, LocalDb};
 
+pub(crate) mod recipe_files;
 mod recorded;
 #[cfg(any(test, feature = "test-utils"))]
 pub use recorded::{take_view_stats, LibraryViewStats};

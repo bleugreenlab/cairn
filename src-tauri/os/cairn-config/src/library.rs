@@ -22,7 +22,6 @@ impl LibraryKindLayout for LibraryKind {
         match self {
             LibraryKind::Addon => PackItemKind::Addon,
             LibraryKind::Agent => PackItemKind::Agent,
-            LibraryKind::Recipe => PackItemKind::Recipe,
             LibraryKind::Skill => PackItemKind::Skill,
             LibraryKind::Response => PackItemKind::Response,
             LibraryKind::Route => PackItemKind::Route,
@@ -35,7 +34,7 @@ impl LibraryKindLayout for LibraryKind {
             LibraryKind::Addon | LibraryKind::Agent | LibraryKind::Response => {
                 format!("{}/{name}.md", self.dir())
             }
-            LibraryKind::Recipe | LibraryKind::Route => format!("{}/{name}.yaml", self.dir()),
+            LibraryKind::Route => format!("{}/{name}.yaml", self.dir()),
             LibraryKind::Skill => format!("skills/{name}/SKILL.md"),
             LibraryKind::Workflow => format!("workflows/{name}/workflow.yaml"),
         }
@@ -56,7 +55,6 @@ impl LibraryKindLayout for LibraryKind {
             | LibraryKind::Agent
             | LibraryKind::Response
             | LibraryKind::Skill => extension == "md",
-            LibraryKind::Recipe => matches!(extension, "yaml" | "yml"),
             LibraryKind::Route => extension == "yaml",
             LibraryKind::Workflow => false,
         };

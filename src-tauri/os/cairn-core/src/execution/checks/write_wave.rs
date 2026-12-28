@@ -311,7 +311,7 @@ pub struct PlannedWriteWave {
     #[serde(default)]
     pub(super) governing_revision: Option<ConfigRevision>,
     #[serde(skip)]
-    pub transport: Vec<(String, String)>,
+    pub transport: ContentTransport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) transport_ref: Option<String>,
 }
@@ -551,7 +551,7 @@ pub(super) fn write_wave_transport(
     change: &WaveChange<'_>,
     planned: &[&str],
     base_findings: Option<&crate::execution::lint_baseline::LintBaselines>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<ContentTransport, String> {
     let base_content = if planned.iter().any(|name| needs_executor_base_content(name)) {
         Some(executor_base_content_bundle(
             change.jj,
@@ -563,7 +563,7 @@ pub(super) fn write_wave_transport(
     } else {
         None
     };
-    let mut transport = check_transport_env(change.changed, base_content);
+    let mut transport = check_transport(change.changed, base_content);
     transport.extend(base_findings.map(crate::execution::lint_baseline::lint_baseline_env));
     Ok(transport)
 }
@@ -1564,7 +1564,7 @@ async fn drive_write_wave_prepared(
         mut keyed,
         tree_hash,
         sealed_commit,
-        transport,
+        mut transport,
         ..
     } = match planned {
         Ok(planned) => planned,
@@ -1608,8 +1608,6 @@ async fn drive_write_wave_prepared(
                 .and_then(|check| check.executor.as_ref()),
         )
     };
-    let saved_transport = transport.clone();
-    let mut process_env = write_check_transport_env(&cell_env, transport);
     let miss_indices: Vec<usize> = recovered
         .as_ref()
         .map(|snapshot| snapshot.misses.clone())
@@ -1626,7 +1624,7 @@ async fn drive_write_wave_prepared(
                             &governing_revision,
                             plan,
                             input_hash,
-                            &process_env,
+                            &cell_env,
                         ))
                     .then_some(index)
                 })
@@ -1648,7 +1646,7 @@ async fn drive_write_wave_prepared(
                 tree_hash: tree_hash.clone(),
                 sealed_commit: sealed_commit.clone(),
                 governing_revision: Some(governing_revision.clone()),
-                transport: saved_transport,
+                transport: transport.clone(),
                 transport_ref: None,
             },
             misses: miss_indices.clone(),
@@ -1820,7 +1818,7 @@ async fn drive_write_wave_prepared(
                     commit: &commit,
                     tree_hash: &tree_hash,
                     keyed: &keyed,
-                    process_env: &process_env,
+                    transport: &transport,
                 },
                 keyed[index].0.command.clone(),
                 crate::runs::batches::checks::check_stream_id(tool_use_id, index),
@@ -1933,7 +1931,7 @@ async fn drive_write_wave_prepared(
             .await;
             let rekeyed = if let Some(cached) = cached_rekey {
                 match cached {
-                    Ok(cached) => cached.restore(&cell_env),
+                    Ok(cached) => cached.restore(),
                     Err(error) => {
                         return Some(format!(
                             "Checks: \u{2717} write-check recovery: fold {index}'s plan cannot relaunch as it was planned ({error})"
@@ -1950,7 +1948,6 @@ async fn drive_write_wave_prepared(
                         governing_revision: &governing_revision,
                         workspace_policy: workspace_policy.as_ref(),
                         keyed: &keyed,
-                        cell_env: &cell_env,
                         repository: &repository_path,
                         object_repository: &object_repository,
                         base: &planning_base,
@@ -1995,7 +1992,7 @@ async fn drive_write_wave_prepared(
             );
             keyed = rekeyed.keyed;
             tree_hash = rekeyed.tree_hash;
-            process_env = rekeyed.process_env;
+            transport = rekeyed.transport;
             commit = published.commit.clone();
             claims.claim(
                 split.fixers[position + 1..]
@@ -2035,7 +2032,7 @@ async fn drive_write_wave_prepared(
                 },
                 &keyed,
                 &candidates,
-                &process_env,
+                &cell_env,
                 FOLD_HANDOFF_WAIT,
             )
             .await;
@@ -2081,7 +2078,7 @@ async fn drive_write_wave_prepared(
             commit: &observation_commit,
             tree_hash: &tree_hash,
             keyed: &keyed,
-            process_env: &process_env,
+            transport: &transport,
         };
         let reruns = futures_util::future::join_all(rerun_fixers.iter().map(|&index| {
             let request = requests.request(
@@ -2148,7 +2145,7 @@ async fn drive_write_wave_prepared(
             commit: &observation_commit,
             tree_hash: &tree_hash,
             keyed: &keyed,
-            process_env: &process_env,
+            transport: &transport,
         };
         for &index in &split.fixers {
             let original = format!("{wave_id}:{index}:fixer");
@@ -2201,7 +2198,7 @@ async fn drive_write_wave_prepared(
     let lane_commit = observation_commit.clone();
     let lane_tree = tree_hash.clone();
     let lane_keyed = Arc::new(keyed.clone());
-    let lane_env = Arc::new(process_env.clone());
+    let lane_transport = transport.clone();
     let sealed_coordinates = sealed_coordinates(
         CheckRunCommit {
             evaluated: &observation_commit,
@@ -2231,7 +2228,7 @@ async fn drive_write_wave_prepared(
         CheckExecMode::Isolated,
         Some(orch),
         Some(status_board),
-        &process_env,
+        &cell_env,
         only_suite.is_some(),
         move |index, command, stream_id| {
             let wave_id = lane_wave_id.clone();
@@ -2241,7 +2238,7 @@ async fn drive_write_wave_prepared(
             let commit = lane_commit.clone();
             let tree_hash = lane_tree.clone();
             let keyed = lane_keyed.clone();
-            let process_env = lane_env.clone();
+            let transport = lane_transport.clone();
             async move {
                 if !command.starts_with(UNCACHED_RETRY_PREFIX) {
                     if let Some(result) = ran.lock().unwrap().remove(&index) {
@@ -2261,7 +2258,7 @@ async fn drive_write_wave_prepared(
                         commit: &commit,
                         tree_hash: &tree_hash,
                         keyed: &keyed,
-                        process_env: &process_env,
+                        transport: &transport,
                     },
                     command,
                     stream_id,
@@ -2403,7 +2400,7 @@ pub struct LaneAt<'a> {
     pub commit: &'a str,
     pub tree_hash: &'a str,
     pub keyed: &'a [(CheckPlan, String)],
-    pub process_env: &'a [(String, String)],
+    pub transport: &'a ContentTransport,
 }
 
 impl WriteWaveRequests {
@@ -2457,7 +2454,7 @@ impl WriteWaveRequests {
                     ),
                     &context.job_id,
                     &self.tool_use_id,
-                    at.process_env,
+                    &self.cell_env,
                     &CheckProducer::new(CheckConsumer::Write, &self.tool_use_id),
                 )),
                 index,
@@ -2470,7 +2467,8 @@ impl WriteWaveRequests {
                 },
                 command,
                 stream_id,
-                env: at.process_env.to_vec(),
+                env: self.cell_env.clone(),
+                transport: transport_for_check(&plan.name, at.transport),
                 verdict_environment_names: plan.verdict_environment_names.clone(),
                 timeout_ms: self.timeouts[index].into(),
                 executor: configured.executor.clone(),
@@ -2755,7 +2753,7 @@ pub(super) struct FixedWave {
     pub(super) keyed: Vec<(CheckPlan, String)>,
     pub(super) tree_hash: String,
     pub(super) invalidated: Vec<usize>,
-    pub(super) process_env: Vec<(String, String)>,
+    pub(super) transport: ContentTransport,
 }
 
 pub(super) const FOLD_HANDOFF_WAIT: std::time::Duration =
@@ -2858,7 +2856,7 @@ pub(super) type Replan = (
     Vec<(CheckPlan, String)>,
     Vec<usize>,
     String,
-    Vec<(String, String)>,
+    ContentTransport,
 );
 
 #[doc(hidden)]
@@ -2998,7 +2996,6 @@ pub(super) struct FoldRekey<'a> {
     pub(super) workspace_policy:
         Option<&'a crate::config::project_settings::ExecutionProjectPolicy>,
     pub(super) keyed: &'a [(CheckPlan, String)],
-    pub(super) cell_env: &'a [(String, String)],
     pub(super) repository: &'a Path,
     pub(super) object_repository: &'a Path,
     pub(super) base: &'a str,
@@ -3042,7 +3039,7 @@ pub(super) async fn rekey_wave_onto_fix(
         keyed,
         tree_hash,
         invalidated,
-        process_env: write_check_transport_env(fold.cell_env, transport),
+        transport,
     })
 }
 

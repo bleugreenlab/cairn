@@ -141,14 +141,7 @@ fn stage_plugin_snapshot(
         .map_err(|e| e.to_string())?;
     cairn_core_base::services::guarded_copy_tree(&canonical, stage.path())?;
 
-    for dir in [
-        "addons",
-        "agents",
-        "recipes",
-        "responses",
-        "routes",
-        "workflows",
-    ] {
+    for dir in ["addons", "agents", "responses", "routes", "workflows"] {
         let source = stage
             .path()
             .join(pack::agent_plugin::CAIRN_EXTENSION)
@@ -826,7 +819,6 @@ pub fn apply_pack_item_removal(
         PackItemKind::Agent
         | PackItemKind::Addon
         | PackItemKind::Skill
-        | PackItemKind::Recipe
         | PackItemKind::Response
         | PackItemKind::Route
         | PackItemKind::Workflow => {
@@ -962,7 +954,6 @@ mod tests {
         );
         let core = source_pack(resources, "core");
         write(&core.join("agents/explore.md"), "bundle agent\n");
-        write(&core.join("recipes/default.yaml"), "name: default\n");
         write(&core.join("responses/conveyor.md"), "response\n");
         write(&core.join("routes/ping.yaml"), PING_ROUTE);
         write(
@@ -989,7 +980,7 @@ mod tests {
     async fn workspace_with(
         library: Option<cairn_core::internal::library::LibraryContext>,
     ) -> Workspace {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let resources = temp.path().join("resources");
@@ -1311,14 +1302,8 @@ mod tests {
         let ws = workspace().await;
         apply_pack_action(&ws.orch, "install", "matlab").unwrap();
 
-        let cases: [(&str, PackItemKind, &str, &str); 8] = [
+        let cases: [(&str, PackItemKind, &str, &str); 7] = [
             ("core", PackItemKind::Agent, "explore", "agents/explore.md"),
-            (
-                "core",
-                PackItemKind::Recipe,
-                "default",
-                "recipes/default.yaml",
-            ),
             (
                 "core",
                 PackItemKind::Response,
@@ -1573,9 +1558,9 @@ mod tests {
         assert_eq!(result.action, "uninstall");
         assert!(result
             .removed_paths
-            .contains(&"packs/core/recipes/default.yaml".to_string()));
+            .contains(&"packs/core/routes/ping.yaml".to_string()));
         assert!(ws.home.join("agents/explore.md").exists());
-        assert!(!ws.home.join("packs/core/recipes").exists());
+        assert!(!ws.home.join("packs/core/routes").exists());
 
         let catalog = pack_catalog(
             &ws.home,
@@ -1865,7 +1850,7 @@ mod tests {
         assert_eq!(core.source.kind, "bundled");
         assert_eq!(
             core.counts.iter().map(|c| c.count).sum::<usize>(),
-            7,
+            6,
             "one of every file-backed kind"
         );
 

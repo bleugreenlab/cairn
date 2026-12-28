@@ -1,9 +1,7 @@
 use cairn_common::identity::PrincipalRef;
 use cairn_core::config::agents::resolve_agent;
-use cairn_core::config::library::LibraryKind;
+use cairn_core::config::library::ResolveError;
 use cairn_core::config::library::{self, LibraryRoots, ProjectTrust};
-use cairn_core::config::library::{test_support, ResolveError};
-use cairn_core::config::recipes::resolve_recipe;
 use cairn_core::projects::library_trust::*;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::RowExt;
@@ -76,49 +74,6 @@ async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too
     assert!(journal
         .iter()
         .all(|(_, _, actor)| actor.as_deref().is_some_and(|a| a.contains("desk-1"))));
-}
-
-#[tokio::test]
-async fn a_recipe_pinning_models_resolves_once_its_project_is_trusted() {
-    let fx = fixture().await;
-    test_support::write_item(
-        &test_support::project_root(&fx.repo),
-        LibraryKind::Recipe,
-        "autoresearch",
-        "cairnVersion: 1\nname: Autoresearch\ndescription: One experiment.\ntrigger: manual\nnodes:\n- id: trigger-1\n  type: trigger\n  name: Trigger\n  position: 240@90\n  config:\n    triggerType: manual\n    scope: issue\n- id: builder-1\n  type: agent\n  name: Builder\n  position: 240@260\n  config:\n    agent: build\n    models: [claude/sonnet]\nedges:\n- from: trigger-1@control-out\n  to: builder-1@control-in\n  type: control\n",
-    );
-    refresh(&fx.dbs, None).await.unwrap();
-    let roots = || LibraryRoots::at(&fx.workspace, Some(&fx.repo));
-
-    let refusal = resolve_recipe(&roots(), "autoresearch").unwrap_err();
-    assert!(
-        matches!(refusal, ResolveError::Untrusted { .. }),
-        "{refusal:?}"
-    );
-    assert!(
-        refusal.to_string().contains(library::TRUST_SETTINGS_PLACE),
-        "{refusal}"
-    );
-
-    let trusted = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
-        .await
-        .unwrap();
-    let listed = trusted
-        .definitions
-        .iter()
-        .find(|definition| definition.name == "autoresearch")
-        .unwrap();
-    assert_eq!(listed.status, "active");
-    assert!(
-        serde_json::to_string(&listed.authority)
-            .unwrap()
-            .contains("claude/sonnet"),
-        "the models pin is shown among what the recipe grants: {listed:?}"
-    );
-
-    let resolved = resolve_recipe(&roots(), "autoresearch").unwrap();
-    assert!(resolved.origin.is_project());
-    assert_eq!(resolved.item.recipe.name, "Autoresearch");
 }
 
 #[tokio::test]

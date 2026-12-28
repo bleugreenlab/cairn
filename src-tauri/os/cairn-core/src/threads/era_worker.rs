@@ -201,13 +201,13 @@ pub async fn record_generated_summary(
                 if changed == 0 {
                     return Ok((0, None));
                 }
-                let event = crate::tenets::evidence::events::era_event_conn(
+                let event = cairn_tenets::evidence::events::era_event_conn(
                     conn, &job_id, seq, &summary, &device, now,
                 )
                 .await?;
                 match event {
                     Some(event) if same_db => {
-                        crate::tenets::evidence::events::insert_event_conn(conn, &event).await?;
+                        cairn_tenets::evidence::events::insert_event_conn(conn, &event).await?;
                         Ok((changed, None))
                     }
                     event => Ok((changed, event)),
@@ -221,7 +221,7 @@ pub async fn record_generated_summary(
             .write(move |conn| {
                 let event = event.clone();
                 Box::pin(async move {
-                    crate::tenets::evidence::events::insert_event_conn(conn, &event).await
+                    cairn_tenets::evidence::events::insert_event_conn(conn, &event).await
                 })
             })
             .await;

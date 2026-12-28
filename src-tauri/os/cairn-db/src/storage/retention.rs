@@ -587,6 +587,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("operator_messages", AUTHORED),
     keep("post_comments", AUTHORED),
     keep("tenets", AUTHORED),
+    keep("roadmaps", AUTHORED),
+    owned("roadmap_slices", "roadmaps"),
+    owned("roadmap_slice_dependencies", "roadmap_slices"),
+    owned("roadmap_slice_issues", "roadmap_slices"),
     keep("tenet_ruling_imports", AUTHORED),
     keep("tenet_evidence_events", AUTHORED),
     keep(

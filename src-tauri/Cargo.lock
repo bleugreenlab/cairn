@@ -1034,6 +1034,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-box-setup"
+version = "0.14.14"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "cairn-common",
+ "chrono",
+ "getrandom 0.3.4",
+ "hex",
+ "p256",
+ "pake-cpace",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "cairn-build-id"
 version = "0.14.14"
 dependencies = [
@@ -1178,6 +1202,7 @@ dependencies = [
  "cairn-uri",
  "chacha20poly1305",
  "dirs 6.0.0",
+ "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "globset",
@@ -1186,6 +1211,7 @@ dependencies = [
  "libc",
  "log",
  "memchr",
+ "p256",
  "process-wrap",
  "quick-xml",
  "reflink-copy",
@@ -1277,6 +1303,7 @@ dependencies = [
  "cairn-session",
  "cairn-storage",
  "cairn-symbols",
+ "cairn-tenets",
  "cairn-tls",
  "cairn-tokenize",
  "cairn-uri",
@@ -1323,6 +1350,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "rustix 1.1.4",
+ "secret-service",
  "security-framework 3.5.1",
  "serde",
  "serde_json",
@@ -1892,6 +1920,7 @@ dependencies = [
  "cairn-search",
  "cairn-session",
  "cairn-symbols",
+ "cairn-tenets",
  "cairn-tls",
  "cairn-tokenize",
  "cairn-uri",
@@ -2104,6 +2133,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-tenets"
+version = "0.14.14"
+dependencies = [
+ "cairn-attention",
+ "cairn-checkenv",
+ "cairn-codec",
+ "cairn-common",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-embeddings",
+ "cairn-platform",
+ "cairn-uri",
+ "cairn-vcs",
+ "cairn-workflow",
+ "chrono",
+ "ctor",
+ "diffy",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-tls"
 version = "0.14.14"
 dependencies = [
@@ -2289,6 +2347,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-domain",
  "cairn-embeddings",
  "cairn-fleet",
  "cairn-inference",
@@ -2303,6 +2362,7 @@ dependencies = [
  "cairn-secret-store",
  "cairn-session",
  "cairn-storage",
+ "cairn-tenets",
  "cairn-uri",
  "cairn-vcs",
  "cairn-workflow",
@@ -2316,6 +2376,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "crypto-common 0.1.7",
+ "curve25519-dalek 4.1.3",
  "deranged",
  "digest 0.10.7",
  "digest 0.11.3",
@@ -2401,6 +2462,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "schemars 1.2.0",
+ "secret-service",
  "security-framework-sys",
  "semver",
  "serde",
@@ -5067,6 +5129,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac-sha512"
+version = "1.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec31d929d1a810c65d402e1872cf28affc83857caca8fd1430db6cb2d5c39e97"
+
+[[package]]
 name = "home"
 version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6848,6 +6916,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3b7bb0ecf2e447b1f20ee94ee79ef6eed1e9d4b3c36ce1903b9dea3bf205523"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "pake-cpace"
+version = "0.1.0"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "getrandom 0.2.16",
+ "hmac-sha512",
+ "subtle",
 ]
 
 [[package]]

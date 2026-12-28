@@ -248,7 +248,7 @@ pub struct RunHandle {
     correlates_mcp_callbacks: bool,
     pub owns_turn_loop: bool,
     pending_suspend: Arc<Mutex<Option<SuspendKind>>>,
-    seen_affordances: Arc<Mutex<HashSet<u64>>>,
+    pub(crate) seen_affordances: Arc<Mutex<HashSet<u64>>>,
     read_sections: Arc<Mutex<HashMap<String, Vec<cairn_common::read::ReadSectionFormat>>>>,
     admission_claim: Option<ProcessAdmissionClaim>,
     leader: Option<ProcessAnchor>,
@@ -856,6 +856,7 @@ pub struct AgentProcessState {
     pending_admission_claims: Mutex<HashMap<String, ProcessAdmissionClaim>>,
     pub host_calls: super::host_calls::HostCallWitnesses,
     pub turn_settles: super::host_calls::TurnSettleWitnesses,
+    pub attach_requests: super::attach_requests::AttachRequests,
 }
 
 impl AgentProcessState {
@@ -1600,38 +1601,39 @@ impl AgentProcessState {
         sections
     }
 
-    pub fn mark_affordances_seen(&self, run_id: &str, hashes: &[u64]) -> HashSet<u64> {
+    pub fn affordances_seen(&self, run_id: &str) -> HashSet<u64> {
         let Ok(processes) = self.processes.lock() else {
             return HashSet::new();
         };
         let Some(process) = processes.get(run_id) else {
             return HashSet::new();
         };
-        let Ok(mut seen) = process.seen_affordances.lock() else {
-            return HashSet::new();
-        };
-        let mut already = HashSet::new();
-        for &hash in hashes {
-            if !seen.insert(hash) {
-                already.insert(hash);
-            }
-        }
-        already
+        let seen = process.seen_affordances.lock();
+        seen.map(|seen| seen.clone()).unwrap_or_default()
     }
 
-    pub fn forget_affordances_seen(&self, run_id: &str, hashes: &[u64]) {
+    pub fn mark_affordances_seen(&self, run_id: &str, hashes: &[u64]) {
         let Ok(processes) = self.processes.lock() else {
             return;
         };
         let Some(process) = processes.get(run_id) else {
             return;
         };
-        let Ok(mut seen) = process.seen_affordances.lock() else {
+        if let Ok(mut seen) = process.seen_affordances.lock() {
+            seen.extend(hashes);
+        };
+    }
+
+    pub fn forget_all_affordances_seen(&self, run_id: &str) {
+        let Ok(processes) = self.processes.lock() else {
             return;
         };
-        for hash in hashes {
-            seen.remove(hash);
-        }
+        let Some(process) = processes.get(run_id) else {
+            return;
+        };
+        if let Ok(mut seen) = process.seen_affordances.lock() {
+            seen.clear();
+        };
     }
 
     pub fn recommend_pos_changed(&self, run_id: &str, pos: &[u8]) -> bool {
@@ -1985,6 +1987,7 @@ impl Default for AgentProcessState {
             pending_admission_claims: Mutex::new(HashMap::new()),
             host_calls: Default::default(),
             turn_settles: Default::default(),
+            attach_requests: Default::default(),
         }
     }
 }
@@ -2600,7 +2603,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mark_affordances_seen_collapses_repeats_per_run() {
+    fn affordances_seen_are_kept_per_run_until_forgotten() {
         let state = state_with_run("run-1");
         {
             let mut processes = state.processes.lock().unwrap();
@@ -2610,16 +2613,18 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            state.mark_affordances_seen("run-1", &[10, 20]),
-            HashSet::new()
-        );
-        assert_eq!(
-            state.mark_affordances_seen("run-1", &[10, 20, 30]),
-            HashSet::from([10, 20])
-        );
-        assert_eq!(state.mark_affordances_seen("run-2", &[10]), HashSet::new());
-        assert_eq!(state.mark_affordances_seen("ghost", &[10]), HashSet::new());
+        assert_eq!(state.affordances_seen("run-1"), HashSet::new());
+        state.mark_affordances_seen("run-1", &[10, 20]);
+        state.mark_affordances_seen("run-1", &[20, 30]);
+        state.mark_affordances_seen("run-2", &[10]);
+        state.mark_affordances_seen("ghost", &[10]);
+        assert_eq!(state.affordances_seen("run-1"), HashSet::from([10, 20, 30]));
+        assert_eq!(state.affordances_seen("run-2"), HashSet::from([10]));
+        assert_eq!(state.affordances_seen("ghost"), HashSet::new());
+
+        state.forget_all_affordances_seen("run-1");
+        assert_eq!(state.affordances_seen("run-1"), HashSet::new());
+        assert_eq!(state.affordances_seen("run-2"), HashSet::from([10]));
     }
 
     #[test]

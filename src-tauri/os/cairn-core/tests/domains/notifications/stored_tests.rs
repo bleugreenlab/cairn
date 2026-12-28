@@ -121,7 +121,6 @@ async fn retired_agent_upgrade_defers_cleanup_and_keeps_notice_identity() {
     .await
     .unwrap();
 
-    std::fs::create_dir_all(checkout.join(".cairn/recipes")).unwrap();
     test_support::write_item(
         &checkout.join(".cairn"),
         LibraryKind::Agent,
@@ -133,13 +132,6 @@ async fn retired_agent_upgrade_defers_cleanup_and_keeps_notice_identity() {
         "prj",
         cairn_config::library::ProjectTrust::Trusted,
     );
-    for (id, reference) in [("plan-coord", "TaskPlanner"), ("alias-only", "Pr-Review")] {
-        std::fs::write(
-            checkout.join(".cairn/recipes").join(format!("{id}.yaml")),
-            format!("cairnVersion: 1\nname: {id}\nexecution:\n  agent: {reference}\n"),
-        )
-        .unwrap();
-    }
     test_support::install_pack_lock(home, "core", &[]);
     let stale =
         test_support::write_pack_item(home, "core", LibraryKind::Agent, "report", custom_agent);
@@ -166,17 +158,6 @@ async fn retired_agent_upgrade_defers_cleanup_and_keeps_notice_identity() {
     assert!(workspace.iter().any(|entry| {
         entry.summary.contains("no direct replacement") && entry.summary.contains("report")
     }));
-    let project = list_operator_notifications(&orch, NotificationView::Open, Some("p"))
-        .await
-        .unwrap();
-    let recipes = project
-        .iter()
-        .find(|entry| entry.kind == NotificationKind::Notice)
-        .unwrap();
-    assert_eq!(recipes.source_uri, "cairn://p/prj/recipes");
-    assert!(recipes.summary.contains("plan-coord") && recipes.summary.contains("addons"));
-    assert!(!recipes.summary.contains("alias-only"));
-
     let all = list_operator_notifications(&orch, NotificationView::All, Some("workspace"))
         .await
         .unwrap();
@@ -655,8 +636,8 @@ async fn review_visibility_and_deferral_follow_the_pending_version() {
     assert_reviews(&db, None).await;
 }
 
-fn proposer() -> cairn_core::tenets::Proposer {
-    cairn_core::tenets::Proposer {
+fn proposer() -> cairn_tenets::Proposer {
+    cairn_tenets::Proposer {
         project_id: "p".into(),
         thread_id: "t-design".into(),
         principal: cairn_common::identity::PrincipalRef::Agent {
@@ -667,16 +648,16 @@ fn proposer() -> cairn_core::tenets::Proposer {
 }
 
 async fn propose(orch: &Orchestrator, n: usize) -> i64 {
-    cairn_core::tenets::propose(
+    cairn_tenets::propose(
         &orch.db.local,
         &*orch.services.emitter,
         chrono::Utc::now().timestamp(),
         &proposer(),
-        cairn_core::tenets::Proposal {
+        cairn_tenets::Proposal {
             statement: format!("Tenet number {n} holds."),
             rationale: None,
             supersedes: Vec::new(),
-            origin: cairn_core::tenets::TenetOrigin::Standing,
+            origin: cairn_tenets::TenetOrigin::Standing,
         },
     )
     .await
@@ -685,7 +666,7 @@ async fn propose(orch: &Orchestrator, n: usize) -> i64 {
 }
 
 async fn withdraw_tenet(orch: &Orchestrator, number: i64) {
-    let _ = cairn_core::tenets::withdraw(
+    let _ = cairn_tenets::withdraw(
         &orch.db.local,
         &*orch.services.emitter,
         chrono::Utc::now().timestamp(),

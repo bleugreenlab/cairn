@@ -17,7 +17,7 @@ async fn completion_publication_cannot_erase_an_attention_successors_occupancy()
            VALUES('r','j','p','s','live',2,'fresh',1,3);
          INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
            VALUES('t','s','r','j',1,'running','initial',1,2,3);
-         UPDATE jobs SET current_turn_id='t' WHERE id='j';
+         UPDATE jobs SET current_turn_id='t',head_turn='running' WHERE id='j';
          INSERT INTO messages(id,channel_type,sender_run_id,sender_name,content,created_at)
            VALUES('m','direct','peer','peer','please inspect the successor',2);
          INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at)
@@ -68,7 +68,11 @@ async fn completion_publication_cannot_erase_an_attention_successors_occupancy()
     let launched = Arc::new(Mutex::new(None));
     let callback_launch = launched.clone();
     let callback_orch = orch.clone();
-    *emitter.on_db_change.lock().unwrap() = Some(Box::new(move || {
+    *emitter.on_db_change.lock().unwrap() = Some(Box::new(move |change| {
+        // WHY: the settling commit also announces the stored status, still under launch authority.
+        if change["table"] != "turns" || change["turnId"] != "t" {
+            return false;
+        }
         if cairn_core::internal::orchestrator::lifecycle::common::turn_state(&callback_orch, "t")
             .as_deref()
             != Some("complete")

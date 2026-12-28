@@ -213,7 +213,7 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
         subject: "operator".into(),
         organization: None,
     };
-    let appearance = cairn_core::tenets::testing::remote_appearance(human.clone());
+    let appearance = cairn_tenets::testing::remote_appearance(human.clone());
     let moved = mark_seen_with_appearance(&db, &human, thread, 2, None, 100, Some(&appearance))
         .await
         .unwrap();

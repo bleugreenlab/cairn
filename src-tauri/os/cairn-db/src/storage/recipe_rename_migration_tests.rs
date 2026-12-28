@@ -13,10 +13,10 @@ fn snapshot(id: &str, name: &str, planner: bool) -> String {
         .to_string()
 }
 
-async fn migrate(db: &LocalDb) -> Vec<String> {
+async fn migrate(db: &LocalDb, name: &str) -> Vec<String> {
     let migration = *TURSO_MIGRATIONS
         .iter()
-        .find(|migration| migration.name() == "recipe_build_chore")
+        .find(|migration| migration.name() == name)
         .unwrap();
     MigrationRunner::new(vec![migration]).run(db).await.unwrap()
 }
@@ -93,7 +93,7 @@ async fn executions_are_relabelled_by_what_they_ran_and_the_rest_by_the_mapping(
     let graphs = "SELECT json_extract(snapshot, '$.recipe.nodes') FROM executions ORDER BY id";
     let graphs_before = texts(&db, graphs).await;
 
-    assert_eq!(migrate(&db).await.len(), 1);
+    assert_eq!(migrate(&db, "recipe_build_chore").await.len(), 1);
 
     let relabelled = "SELECT id || ' ' || recipe_id || ' ' || json_extract(snapshot, '$.recipe.id')
                         || ' ' || json_extract(snapshot, '$.recipe.name')
@@ -161,7 +161,7 @@ async fn executions_are_relabelled_by_what_they_ran_and_the_rest_by_the_mapping(
         ]
     );
 
-    assert!(migrate(&db).await.is_empty());
+    assert!(migrate(&db, "recipe_build_chore").await.is_empty());
     assert_eq!(texts(&db, relabelled).await, after);
     assert_eq!(
         texts(
@@ -170,5 +170,31 @@ async fn executions_are_relabelled_by_what_they_ran_and_the_rest_by_the_mapping(
         )
         .await,
         ["build"]
+    );
+}
+
+#[tokio::test]
+async fn retiring_recipes_clears_their_notices_and_queued_index_work_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = LocalDb::open(temp.path().join("retired-recipes.db"))
+        .await
+        .unwrap();
+    db.execute_batch(
+        "CREATE TABLE operator_upgrade_notices(entry_key TEXT PRIMARY KEY, category TEXT);
+         CREATE TABLE search_outbox(id INTEGER PRIMARY KEY, content_type TEXT);
+         INSERT INTO operator_upgrade_notices VALUES
+             ('old', 'refused-recipes'), ('kept', 'custom-overrides');
+         INSERT INTO search_outbox VALUES (1, 'recipe'), (2, 'agent');",
+    )
+    .await
+    .unwrap();
+    assert_eq!(migrate(&db, "retire_recipe_rows").await.len(), 1);
+    assert_eq!(
+        texts(&db, "SELECT entry_key FROM operator_upgrade_notices").await,
+        ["kept"]
+    );
+    assert_eq!(
+        texts(&db, "SELECT content_type FROM search_outbox").await,
+        ["agent"]
     );
 }

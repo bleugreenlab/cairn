@@ -176,16 +176,6 @@ impl Orchestrator {
                 .1,
             );
         }
-        if entity_type.is_none() || entity_type == Some("recipe") {
-            invalid.extend(
-                list_configs_with_invalid::<super::recipes::RecipeResource>(
-                    self,
-                    workspace_id,
-                    project_id,
-                )?
-                .1,
-            );
-        }
         if entity_type.is_none() || entity_type == Some("skill") {
             invalid.extend(
                 list_configs_with_invalid::<super::skills::SkillResource>(

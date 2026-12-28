@@ -926,6 +926,18 @@ mod tests {
         assert_eq!(requests[0].payload["paths"][0], uri);
         assert!(requests[0].is_model_facing());
 
+        let invalid_uri = "cairn://recipes/chore?x=1";
+        let retired = client
+            .read_resource(ReadResourceRequestParams::new(invalid_uri))
+            .await
+            .expect_err("a retired address is refused")
+            .to_string();
+        assert!(
+            retired.contains(r#"`execution: {"addons":[],"review":false}`"#),
+            "{retired}"
+        );
+        assert_eq!(sink.requests().len(), 1, "refused before the host");
+
         client.cancel().await.expect("classic client should cancel");
         server.await.expect("server task");
     }

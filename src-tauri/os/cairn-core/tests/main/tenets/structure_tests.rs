@@ -1,7 +1,8 @@
-use cairn_core::tenets::testing::*;
-use cairn_core::tenets::*;
+use super::answer_with;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_core_base::storage::LocalDb;
+use cairn_tenets::testing::*;
+use cairn_tenets::*;
 
 const CHANNELS: &str = "t-channels";
 
@@ -323,6 +324,7 @@ async fn superseding_a_parent_moves_its_children_to_the_successor_for_review() {
     let later_child = approved(&db, "Later child.", under(later)).await;
     let (_, wakes) = add_supersedes_waking(
         &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         &CapturingEmitter::new(),
         50,
         PROJECT,

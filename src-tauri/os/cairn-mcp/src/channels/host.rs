@@ -18,9 +18,7 @@ fn channel_token_error(
 ) -> Option<String> {
     match token {
         Err(error) => Some(error.clone()),
-        Ok(None) => Some(format!(
-            "{channel} channel token is missing from the keychain"
-        )),
+        Ok(None) => Some(format!("{channel} channel token is not set")),
         Ok(Some(_)) => None,
     }
 }
@@ -28,7 +26,7 @@ fn channel_token_error(
 #[cfg(test)]
 #[test]
 fn channel_token_validation_preserves_unavailability() {
-    let error = "Keychain unavailable: unlock the login keychain".to_string();
+    let error = "Secret store unavailable: its data key cannot be read".to_string();
     assert_eq!(
         channel_token_error("Telegram", &Err(error.clone())),
         Some(error)

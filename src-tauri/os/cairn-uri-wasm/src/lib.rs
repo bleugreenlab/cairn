@@ -98,7 +98,8 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
             return checked_thread_uri(project, &home);
         }
         "project-home" | "project-threads" | "project-pages" | "project-posts"
-        | "project-tenets" | "project-settings" | "project-metrics" | "project-vcs-log" => {
+        | "project-tenets" | "project-settings" | "project-metrics" | "project-roadmaps"
+        | "project-vcs-log" => {
             let (project,): (String,) = serde_json::from_str(args).ok()?;
             let project = canonical_project(project);
             match operation {
@@ -109,6 +110,7 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
                 "project-tenets" => CairnResource::ProjectTenets { project },
                 "project-settings" => CairnResource::ProjectSettings { project },
                 "project-metrics" => CairnResource::ProjectMetrics { project },
+                "project-roadmaps" => CairnResource::ProjectRoadmaps { project },
                 "project-vcs-log" => CairnResource::ProjectVcsLog { project },
                 _ => unreachable!(),
             }
@@ -133,12 +135,13 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
                 _ => unreachable!(),
             }
         }
-        "project-terminal" | "project-browser" | "project-addon" => {
+        "project-terminal" | "project-browser" | "project-addon" | "project-roadmap" => {
             let (project, slug): (String, String) = serde_json::from_str(args).ok()?;
             let project = canonical_project(project);
             match operation {
                 "project-terminal" => CairnResource::ProjectTerminal { project, slug },
                 "project-browser" => CairnResource::ProjectBrowser { project, slug },
+                "project-roadmap" => CairnResource::ProjectRoadmap { project, slug },
                 "project-addon" => CairnResource::ProjectAddon {
                     project,
                     addon_id: slug,
@@ -259,13 +262,6 @@ fn library_resource(
         (LibraryKind::Addon, Some(project), Some(name)) => CairnResource::ProjectAddon {
             project,
             addon_id: name,
-        },
-        (LibraryKind::Recipe, None, None) => CairnResource::Recipes,
-        (LibraryKind::Recipe, None, Some(name)) => CairnResource::Recipe { recipe_id: name },
-        (LibraryKind::Recipe, Some(project), None) => CairnResource::ProjectRecipes { project },
-        (LibraryKind::Recipe, Some(project), Some(name)) => CairnResource::ProjectRecipe {
-            project,
-            recipe_id: name,
         },
         (LibraryKind::Workflow, None, None) => CairnResource::Workflows,
         (LibraryKind::Workflow, None, Some(name)) => CairnResource::Workflow { workflow_id: name },

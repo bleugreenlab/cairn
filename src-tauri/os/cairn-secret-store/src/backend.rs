@@ -1,6 +1,6 @@
 use crate::model::{
-    Family, Locator, Presence, Scope, SecretRef, SlotMeta, SlotValue, SlotWrite, StoreError,
-    Unavailable,
+    Expected, Family, GroupGeneration, Locator, Presence, Scope, SecretRef, SlotMeta, SlotValue,
+    SlotWrite, StoreError, Unavailable,
 };
 use crate::store::StoreState;
 
@@ -34,7 +34,9 @@ pub trait SecretBackend: Send + Sync {
 
     fn presence(&self, locator: &Locator) -> Result<Presence, Unavailable>;
 
-    fn group_generation(&self, group: &str) -> Result<u64, Unavailable>;
+    fn group_generation(&self, group: &str) -> Result<Option<GroupGeneration>, Unavailable>;
+
+    fn ensure_group(&self, group: &str) -> Result<GroupGeneration, StoreError>;
 
     fn unseal_slot(
         &self,
@@ -43,6 +45,13 @@ pub trait SecretBackend: Send + Sync {
     ) -> Result<Option<Unsealed>, Unavailable>;
 
     fn put(&self, write: SlotWrite, groups: &[&str]) -> Result<SlotMeta, StoreError>;
+
+    fn put_if(
+        &self,
+        write: SlotWrite,
+        groups: &[&str],
+        expected: &Expected,
+    ) -> Result<Option<SlotMeta>, StoreError>;
 
     fn delete(&self, locator: &Locator, groups: &[&str]) -> Result<bool, StoreError>;
 }

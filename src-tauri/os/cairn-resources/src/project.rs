@@ -910,7 +910,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
         issue_stats.closed
     ));
 
-    if let Ok(pending) = cairn_core::tenets::pending_count(db, &project_id).await {
+    if let Ok(pending) = cairn_tenets::pending_count(db, &project_id).await {
         let inbox = format!(
             "{}?status=pending",
             cairn_uri::build_project_tenets_uri(&canonical_key)

@@ -1,12 +1,25 @@
 use cairn_packs::server_config::{CatalogOAuthContext, CredentialGeneration};
-use keyring::Entry;
+use cairn_secret_store::{Expected, Provenance, SlotKind, SlotState, SlotValue, SlotWrite, Via};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::{
     fetch_auth_server_metadata, refresh_access_token, resource_covers, revoke_token, RevokeError,
     TokenKind, TokenRequestError, TokenSet, EXPIRY_SKEW_SECS,
 };
-use crate::config::credential_witness::{self, CredentialMutationGuard};
+use crate::config::secrets::{generation, place, Place};
+use crate::security::broker::{store as slots, CredentialSource};
+
+pub(crate) const AUTH_FIELD: &str = "auth";
+pub(crate) const PENDING_FIELD: &str = "pending";
+pub(crate) const PENDING_MAX_AGE_SECS: i64 = 600;
+
+const PENDING_SUFFIX: &str = "/pending";
+const RECORD: &str = "record";
+const ACCESS_TOKEN: &str = "access_token";
+const REFRESH_TOKEN: &str = "refresh_token";
+const CLIENT_SECRET: &str = "client_secret";
+const PURPOSE: &str = "mcp sign-in";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PendingAuthorization {
@@ -15,28 +28,95 @@ pub struct PendingAuthorization {
     pub created_at: i64,
 }
 
-pub fn save_pending(key: &str, pending: &PendingAuthorization) -> Result<(), String> {
-    let blob = serde_json::to_string(pending)
+fn source(key: &str) -> CredentialSource {
+    CredentialSource::McpOAuth {
+        credential_key: key.to_string(),
+    }
+}
+
+fn secret(value: &str) -> Zeroizing<String> {
+    Zeroizing::new(value.to_string())
+}
+
+pub(crate) fn pending_slot(
+    place: &Place,
+    key: &str,
+    pending: &PendingAuthorization,
+    provenance: Provenance,
+) -> Result<SlotWrite, String> {
+    let record = serde_json::to_string(pending)
         .map_err(|e| format!("Failed to serialize pending OAuth authorization: {e}"))?;
-    let _mutation = KeychainMutation::new(key);
-    entry(key)?
-        .set_password(&blob)
+    Ok(SlotWrite {
+        locator: place.oauth(PENDING_FIELD)?,
+        kind: SlotKind::Secret,
+        label: format!("Unfinished sign-in for {key}"),
+        provenance,
+        audience: None,
+        value: SlotValue::single(RECORD, Zeroizing::new(record))
+            .with("code_verifier", secret(&pending.code_verifier)),
+    })
+}
+
+pub(crate) fn auth_slot(
+    place: &Place,
+    key: &str,
+    auth: &StoredAuth,
+    provenance: Provenance,
+) -> Result<SlotWrite, String> {
+    let record = StoredAuth {
+        access_token: String::new(),
+        refresh_token: None,
+        client_secret: None,
+        ..auth.clone()
+    };
+    let record = serde_json::to_string(&record)
+        .map_err(|e| format!("Failed to serialize OAuth record: {e}"))?;
+    let mut value = SlotValue::single(RECORD, Zeroizing::new(record));
+    for (field, token) in [
+        (ACCESS_TOKEN, Some(&auth.access_token)),
+        (REFRESH_TOKEN, auth.refresh_token.as_ref()),
+        (CLIENT_SECRET, auth.client_secret.as_ref()),
+    ] {
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            value = value.with(field, secret(token));
+        }
+    }
+    Ok(SlotWrite {
+        locator: place.oauth(AUTH_FIELD)?,
+        kind: SlotKind::Secret,
+        label: format!("Sign-in for {key}"),
+        provenance,
+        audience: None,
+        value,
+    })
+}
+
+fn pending_place(key: &str) -> Result<(Place, &str), String> {
+    let key = key.strip_suffix(PENDING_SUFFIX).unwrap_or(key);
+    Ok((place(key)?, key))
+}
+
+pub fn save_pending(key: &str, pending: &PendingAuthorization) -> Result<(), String> {
+    let (place, key) = pending_place(key)?;
+    let write = pending_slot(&place, key, pending, slots::from_this_machine(Via::Minted)?)?;
+    slots::put(&source(key), write, &[])
+        .map(|_| ())
         .map_err(|e| format!("Failed to store pending OAuth authorization: {e}"))
 }
 
 pub fn take_pending(key: &str) -> Result<Option<PendingAuthorization>, String> {
-    let Some(raw) = crate::config::keychain_read::read(&service(), key)
-        .map_err(|e| format!("Failed to read pending OAuth authorization: {e}"))?
-    else {
-        return Ok(None);
-    };
-    let _mutation = KeychainMutation::new(key);
-    entry(key)?
-        .delete_credential()
+    let (place, key) = pending_place(key)?;
+    let locator = place.oauth(PENDING_FIELD)?;
+    let record = slots::resolve_at(&locator, &source(key), RECORD, PURPOSE)
+        .map_err(|e| format!("Failed to read pending OAuth authorization: {e}"))?;
+    let deleted = slots::delete(&locator, &[])
         .map_err(|e| format!("Failed to clear pending OAuth authorization: {e}"))?;
-    serde_json::from_str(&raw)
-        .map(Some)
-        .map_err(|e| format!("Stored pending OAuth authorization is corrupt: {e}"))
+    match record.filter(|_| deleted) {
+        None => Ok(None),
+        Some(record) => serde_json::from_str(record.expose())
+            .map(Some)
+            .map_err(|_| "Stored pending OAuth authorization is corrupt".to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -155,147 +235,80 @@ impl OAuthStatus {
     }
 }
 
-fn service() -> String {
-    format!(
-        "computer.cairn.mcp-oauth.{}",
-        cairn_common::paths::env_str()
-    )
-}
-
-fn entry(server: &str) -> Result<Entry, String> {
-    Entry::new(&service(), server).map_err(|e| format!("Failed to open keychain entry: {e}"))
-}
-
-// WHY: a keychain read already in flight may hold the pre-mutation value, so active
-// in-flight reads are invalidated before the write and again on drop, even on unwind.
-struct KeychainMutation<'a>(&'a str);
-
-impl<'a> KeychainMutation<'a> {
-    fn new(account: &'a str) -> Self {
-        crate::config::keychain_read::invalidate(&service(), account);
-        Self(account)
-    }
-}
-
-impl Drop for KeychainMutation<'_> {
-    fn drop(&mut self) {
-        crate::config::keychain_read::invalidate(&service(), self.0);
-    }
-}
-
-// WHY: untagged so unwrapped legacy keychain records still parse; the envelopes deny
-// unknown fields so a malformed or combined envelope fails as corrupt instead of
-// matching another variant.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum StoredEntry {
-    Tombstone(Tombstone),
-    Witnessed(WitnessedAuth),
-    Legacy(StoredAuth),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tombstone {
-    tombstone: CredentialGeneration,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WitnessedAuth {
-    auth: StoredAuth,
-    generation: CredentialGeneration,
-}
-
 enum Current {
     Absent,
-    Tombstone(CredentialGeneration),
-    Witnessed(StoredAuth, CredentialGeneration),
-    Legacy(StoredAuth),
-    Corrupt,
+    Auth(Box<StoredAuth>, Expected),
+    Corrupt(String),
     Unavailable(String),
 }
 
-fn read_current(server: &str) -> (Current, Option<String>) {
-    let raw = match crate::config::keychain_read::read(&service(), server)
-        .map_err(|e| format!("Failed to read OAuth tokens for {server} from keychain: {e}"))
-    {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return (Current::Absent, None),
-        Err(e) => return (Current::Unavailable(e), None),
-    };
-    let current = match serde_json::from_str::<StoredEntry>(&raw) {
-        Ok(StoredEntry::Tombstone(Tombstone { tombstone })) => Current::Tombstone(tombstone),
-        Ok(StoredEntry::Witnessed(WitnessedAuth { auth, generation })) => {
-            Current::Witnessed(auth, generation)
-        }
-        Ok(StoredEntry::Legacy(auth)) => Current::Legacy(auth),
-        Err(_) => Current::Corrupt,
-    };
-    (current, Some(raw))
+fn corrupt(server: &str) -> Current {
+    Current::Corrupt(format!("Stored OAuth record for {server} is corrupt"))
 }
 
-fn next_generation(server: &str, current: &Current) -> Result<CredentialGeneration, String> {
-    match current {
-        Current::Tombstone(generation) | Current::Witnessed(_, generation) => {
-            Ok(CredentialGeneration {
-                incarnation: generation.incarnation.clone(),
-                counter: generation.counter.checked_add(1).ok_or_else(|| {
-                    format!("OAuth credential generation for `{server}` is exhausted")
-                })?,
-            })
-        }
-        Current::Absent | Current::Legacy(_) | Current::Corrupt => Ok(CredentialGeneration {
-            incarnation: credential_witness::new_incarnation(),
-            counter: 0,
-        }),
-        Current::Unavailable(e) => Err(e.clone()),
+fn read_current(server: &str) -> Current {
+    let unavailable =
+        |e: String| Current::Unavailable(format!("Failed to read OAuth tokens for {server}: {e}"));
+    let locator = match place(server).and_then(|place| place.oauth(AUTH_FIELD)) {
+        Ok(locator) => locator,
+        Err(e) => return unavailable(e),
+    };
+    let meta = match slots::lookup(&locator) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Current::Absent,
+        Err(e) => return unavailable(e.to_string()),
+    };
+    if meta.state == SlotState::Unrecoverable {
+        return corrupt(server);
     }
-}
-
-fn write_entry(
-    _guard: &CredentialMutationGuard,
-    server: &str,
-    value: &StoredEntry,
-) -> Result<(), String> {
-    let blob = serde_json::to_string(value)
-        .map_err(|e| format!("Failed to serialize OAuth record: {e}"))?;
-    let _mutation = KeychainMutation::new(server);
-    entry(server)?
-        .set_password(&blob)
-        .map_err(|e| format!("Failed to store OAuth tokens in keychain: {e}"))
-}
-
-fn write_auth(
-    guard: &CredentialMutationGuard,
-    server: &str,
-    current: &Current,
-    auth: &StoredAuth,
-) -> Result<(), String> {
-    let generation = next_generation(server, current)?;
-    write_entry(
-        guard,
-        server,
-        &StoredEntry::Witnessed(WitnessedAuth {
-            auth: auth.clone(),
+    let fields = [RECORD, ACCESS_TOKEN, REFRESH_TOKEN, CLIENT_SECRET];
+    let (generation, mut values) =
+        match slots::resolve_fields(&meta.slot_ref, &fields, None, &|_| source(server), PURPOSE) {
+            Ok(slots::SlotFields::Resolved { generation, values }) => (generation, values),
+            Ok(_) => return Current::Absent,
+            Err(e) => return unavailable(e.to_string()),
+        };
+    let record = values
+        .remove(RECORD)
+        .and_then(|record| serde_json::from_str::<StoredAuth>(record.expose()).ok());
+    let Some(record) = record else {
+        return corrupt(server);
+    };
+    let mut take = |field| values.remove(field).map(|value| value.expose().to_string());
+    let auth = StoredAuth {
+        access_token: take(ACCESS_TOKEN).unwrap_or_default(),
+        refresh_token: take(REFRESH_TOKEN),
+        client_secret: take(CLIENT_SECRET),
+        ..record
+    };
+    Current::Auth(
+        Box::new(auth),
+        Expected {
+            slot_ref: meta.slot_ref,
             generation,
-        }),
+        },
     )
 }
 
 pub fn load(server: &str) -> Result<Option<StoredAuth>, String> {
-    match read_current(server).0 {
-        Current::Witnessed(auth, _) | Current::Legacy(auth) => Ok(Some(auth)),
-        Current::Absent | Current::Tombstone(_) => Ok(None),
-        Current::Corrupt => Err(format!("Stored OAuth record for {server} is corrupt")),
-        Current::Unavailable(e) => Err(e),
+    match read_current(server) {
+        Current::Auth(auth, _) => Ok(Some(*auth)),
+        Current::Absent => Ok(None),
+        Current::Corrupt(e) | Current::Unavailable(e) => Err(e),
     }
 }
 
 pub fn save(server: &str, auth: &StoredAuth) -> Result<(), String> {
-    let guard = credential_witness::acquire()?;
-    let (current, _) = read_current(server);
-    write_auth(&guard, server, &current, auth)
+    let place = place(server)?;
+    let write = auth_slot(
+        &place,
+        server,
+        auth,
+        slots::from_this_machine(Via::Settings)?,
+    )?;
+    slots::put(&source(server), write, &[&place.oauth_group()])
+        .map(|_| ())
+        .map_err(|e| format!("Failed to store OAuth tokens: {e}"))
 }
 
 pub fn delete(server: &str) -> Result<(), String> {
@@ -309,22 +322,22 @@ enum Removed {
 }
 
 fn remove(server: &str) -> Result<Removed, String> {
-    let guard = credential_witness::acquire()?;
-    let (current, _) = read_current(server);
-    let removed = match &current {
-        Current::Absent | Current::Tombstone(_) => return Ok(Removed::Nothing),
-        Current::Unavailable(e) => return Err(e.clone()),
-        Current::Corrupt => Removed::Unreadable,
-        Current::Witnessed(auth, _) | Current::Legacy(auth) => {
-            Removed::Auth(Box::new(auth.clone()))
+    let place = place(server)?;
+    let removed = match read_current(server) {
+        Current::Absent => return Ok(Removed::Nothing),
+        Current::Auth(auth, _) => Removed::Auth(auth),
+        Current::Corrupt(_) => Removed::Unreadable,
+        Current::Unavailable(e) => {
+            // WHY: a sign-in still waiting to leave the keychain cannot be read, but signing
+            // out of it is recorded so it is never moved in later.
+            return match slots::delete(&place.oauth(AUTH_FIELD)?, &[&place.oauth_group()]) {
+                Ok(true) => Ok(Removed::Unreadable),
+                Ok(false) | Err(_) => Err(e),
+            };
         }
     };
-    let tombstone = next_generation(server, &current)?;
-    write_entry(
-        &guard,
-        server,
-        &StoredEntry::Tombstone(Tombstone { tombstone }),
-    )?;
+    slots::delete(&place.oauth(AUTH_FIELD)?, &[&place.oauth_group()])
+        .map_err(|e| format!("Failed to delete OAuth tokens: {e}"))?;
     Ok(removed)
 }
 
@@ -433,33 +446,40 @@ async fn revoke_grant(auth: &StoredAuth) -> ProviderRevocation {
     }
 }
 
-fn update(server: &str, change: impl FnOnce(&mut StoredAuth)) -> Result<(), String> {
-    let guard = credential_witness::acquire()?;
-    let (current, _) = read_current(server);
-    let mut auth = match &current {
-        Current::Witnessed(auth, _) | Current::Legacy(auth) => auth.clone(),
-        Current::Absent | Current::Tombstone(_) | Current::Corrupt => return Ok(()),
-        Current::Unavailable(e) => return Err(e.clone()),
-    };
-    change(&mut auth);
-    write_auth(&guard, server, &current, &auth)
+fn update(server: &str, change: impl Fn(&mut StoredAuth)) -> Result<(), String> {
+    loop {
+        let (mut auth, expected) = match read_current(server) {
+            Current::Auth(auth, expected) => (*auth, expected),
+            Current::Absent | Current::Corrupt(_) => return Ok(()),
+            Current::Unavailable(e) => return Err(e),
+        };
+        change(&mut auth);
+        if commit_unless_superseded(server, &expected, &auth)? {
+            return Ok(());
+        }
+    }
 }
 
 fn commit_unless_superseded(
     server: &str,
-    started_from: &str,
+    started_from: &Expected,
     auth: &StoredAuth,
 ) -> Result<bool, String> {
-    let guard = credential_witness::acquire()?;
-    let (current, raw) = read_current(server);
-    if let Current::Unavailable(error) = &current {
-        return Err(error.clone());
-    }
-    if raw.as_deref() != Some(started_from) {
-        return Ok(false);
-    }
-    write_auth(&guard, server, &current, auth)?;
-    Ok(true)
+    let place = place(server)?;
+    let write = auth_slot(
+        &place,
+        server,
+        auth,
+        slots::from_this_machine(Via::Refresh)?,
+    )?;
+    slots::put_fields_if(
+        &|_| source(server),
+        write,
+        &[&place.oauth_group()],
+        started_from,
+    )
+    .map(|written| written.is_some())
+    .map_err(|e| format!("Failed to store OAuth tokens: {e}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,26 +487,42 @@ pub enum OAuthWitness {
     Never,
     SignedOut(CredentialGeneration),
     SignedIn(CatalogOAuthContext),
-    Unwitnessed,
     Unavailable(String),
 }
 
 pub fn witness(server: &str) -> OAuthWitness {
-    match read_current(server).0 {
-        Current::Absent => OAuthWitness::Never,
-        Current::Tombstone(generation) => OAuthWitness::SignedOut(generation),
-        Current::Witnessed(auth, generation) => OAuthWitness::SignedIn(CatalogOAuthContext {
-            issuer: auth.issuer,
-            resource: auth.resource,
-            client_id: auth.client_id,
-            scopes: auth.scopes,
-            generation,
-        }),
-        Current::Legacy(_) => OAuthWitness::Unwitnessed,
-        Current::Corrupt => {
-            OAuthWitness::Unavailable(format!("Stored OAuth record for {server} is corrupt"))
+    let group = || {
+        let group = place(server)?.oauth_group();
+        slots::group_generation(&group).map_err(|e| e.to_string())
+    };
+    loop {
+        let before = match group() {
+            Ok(group) => group,
+            Err(e) => return OAuthWitness::Unavailable(e),
+        };
+        let current = read_current(server);
+        match group() {
+            Ok(after) if after == before => {}
+            Ok(_) => continue,
+            Err(e) => return OAuthWitness::Unavailable(e),
         }
-        Current::Unavailable(e) => OAuthWitness::Unavailable(e),
+        return match (current, before.map(generation)) {
+            (Current::Corrupt(e) | Current::Unavailable(e), _) => OAuthWitness::Unavailable(e),
+            (Current::Absent, None) => OAuthWitness::Never,
+            (Current::Absent, Some(generation)) => OAuthWitness::SignedOut(generation),
+            (Current::Auth(..), None) => {
+                OAuthWitness::Unavailable(format!("The sign-in history for {server} is missing"))
+            }
+            (Current::Auth(auth, _), Some(generation)) => {
+                OAuthWitness::SignedIn(CatalogOAuthContext {
+                    issuer: auth.issuer,
+                    resource: auth.resource,
+                    client_id: auth.client_id,
+                    scopes: auth.scopes,
+                    generation,
+                })
+            }
+        };
     }
 }
 
@@ -533,12 +569,11 @@ pub enum Rejection {
 
 pub async fn reject(server: &str, presented: Option<&str>, may_refresh: bool) -> Rejection {
     let (mut auth, started_from) = match read_current(server) {
-        (Current::Witnessed(auth, _) | Current::Legacy(auth), Some(raw)) => (auth, raw),
-        (Current::Unavailable(error), _) => return Rejection::Unavailable(error),
-        (Current::Corrupt, _) => {
-            return Rejection::Unavailable(format!("Stored OAuth record for {server} is corrupt"))
+        Current::Auth(auth, expected) => (*auth, expected),
+        Current::Corrupt(error) | Current::Unavailable(error) => {
+            return Rejection::Unavailable(error)
         }
-        _ => return Rejection::Unchanged,
+        Current::Absent => return Rejection::Unchanged,
     };
     if auth.rejected_at.is_some() {
         return Rejection::Unchanged;
@@ -612,18 +647,16 @@ pub async fn get_valid_access_token(
         )),
         _ => Ok(()),
     };
-    let (current, raw) = read_current(server);
-    let mut auth = match current {
-        Current::Witnessed(auth, _) | Current::Legacy(auth) if auth.rejected_at.is_none() => auth,
-        Current::Unavailable(error) => return Err(error),
-        Current::Corrupt => return Err(format!("Stored OAuth record for {server} is corrupt")),
-        _ => return Ok(None),
+    let (mut auth, started_from) = match read_current(server) {
+        Current::Auth(auth, expected) if auth.rejected_at.is_none() => (*auth, expected),
+        Current::Corrupt(error) | Current::Unavailable(error) => return Err(error),
+        Current::Auth(..) | Current::Absent => return Ok(None),
     };
     bound(&auth)?;
     if !auth.is_expired() {
         return Ok(Some(auth.access_token));
     }
-    let (Some(started_from), Some(refresh_token)) = (raw, auth.refresh_token.clone()) else {
+    let Some(refresh_token) = auth.refresh_token.clone() else {
         return Ok(None);
     };
     match refresh_access_token(
@@ -672,53 +705,7 @@ fn scope_param(scopes: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::secrets::mock_keychain;
-
-    #[tokio::test]
-    async fn unavailable_reads_are_not_missing_authorization() {
-        mock_keychain::install();
-        let server = "oauth-unavailable-read";
-        entry(server).unwrap().set_secret(&[255]).unwrap();
-        assert!(load(server).unwrap_err().contains("Keychain unavailable"));
-        let status = status(server);
-        assert_eq!(status.state, "error");
-        assert!(status.detail.unwrap().contains("Keychain unavailable"));
-        assert!(get_valid_access_token(server, None)
-            .await
-            .unwrap_err()
-            .contains("Keychain unavailable"));
-        assert!(matches!(
-            reject(server, Some("token"), false).await,
-            Rejection::Unavailable(_)
-        ));
-        assert!(commit_unless_superseded(server, "old", &sample("new")).is_err());
-        assert!(save(server, &sample("new")).is_err());
-        assert!(delete(server).is_err());
-    }
-
-    #[test]
-    fn sign_out_invalidates_a_read_that_started_after_its_comparison() {
-        use std::time::Duration;
-        mock_keychain::install();
-        let server = "oauth-signout-inflight-read";
-        save(server, &sample("old-token")).unwrap();
-        let guard = credential_witness::acquire().unwrap();
-        let (current, _) = read_current(server);
-        let tombstone = next_generation(server, &current).unwrap();
-        let svc = service();
-        let gate = mock_keychain::block_reads(&svc, server);
-        let reader = std::thread::spawn(move || load(server));
-        assert!(gate.wait_for_reads(1, Duration::from_secs(2)));
-        write_entry(
-            &guard,
-            server,
-            &StoredEntry::Tombstone(Tombstone { tombstone }),
-        )
-        .unwrap();
-        assert!(load(server).unwrap_err().contains("changed"));
-        assert!(reader.join().unwrap().unwrap_err().contains("changed"));
-        gate.release();
-    }
+    use crate::security::secret_store::open_for_test;
 
     fn sample(server_token: &str) -> StoredAuth {
         StoredAuth {
@@ -741,7 +728,7 @@ mod tests {
 
     #[test]
     fn pending_authorization_is_consumed_once() {
-        mock_keychain::install();
+        open_for_test();
         let key = "pending-consumed-once";
         let pending = PendingAuthorization {
             state: "state".to_string(),
@@ -756,7 +743,7 @@ mod tests {
 
     #[test]
     fn save_load_delete_roundtrip() {
-        mock_keychain::install();
+        open_for_test();
         let server = "store-roundtrip";
         assert!(load(server).unwrap().is_none());
 
@@ -773,7 +760,7 @@ mod tests {
 
     #[test]
     fn status_reflects_token_usability_not_mere_presence() {
-        mock_keychain::install();
+        open_for_test();
 
         let server = "store-status-expired-refreshable";
         let mut auth = sample("stale");
@@ -792,7 +779,7 @@ mod tests {
 
     #[test]
     fn records_are_scoped_per_server() {
-        mock_keychain::install();
+        open_for_test();
         let mut first = sample("a-token");
         first.issuer = Some("https://issuer-a.example.com".to_string());
         let mut second = sample("b-token");
@@ -851,7 +838,7 @@ mod tests {
 
     #[test]
     fn step_up_records_only_missing_scopes() {
-        mock_keychain::install();
+        open_for_test();
         let server = "store-stepup";
         save(server, &sample("t")).unwrap();
         record_scope_step_up(server, &["read".to_string(), "admin".to_string()]);
@@ -862,7 +849,7 @@ mod tests {
 
     #[tokio::test]
     async fn valid_token_returned_without_refresh() {
-        mock_keychain::install();
+        open_for_test();
         let server = "store-valid";
         save(server, &sample("still-good")).unwrap();
         assert_eq!(
@@ -876,7 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_server_yields_none() {
-        mock_keychain::install();
+        open_for_test();
         assert!(get_valid_access_token("store-absent", None)
             .await
             .unwrap()
@@ -892,7 +879,7 @@ mod tests {
 
     #[test]
     fn every_save_advances_the_generation_even_with_identical_context() {
-        mock_keychain::install();
+        open_for_test();
         let server = "witness-refresh-identical";
         save(server, &sample("token-1")).unwrap();
         let first = signed_in(server);
@@ -908,7 +895,7 @@ mod tests {
 
     #[test]
     fn sign_out_keeps_history_so_signing_in_again_never_reuses_a_generation() {
-        mock_keychain::install();
+        open_for_test();
         let server = "witness-sign-out";
         assert_eq!(witness(server), OAuthWitness::Never);
         save(server, &sample("account-a")).unwrap();
@@ -934,7 +921,7 @@ mod tests {
 
     #[test]
     fn concurrent_saves_publish_distinct_generations() {
-        mock_keychain::install();
+        open_for_test();
         let server = "witness-concurrent-saves";
         save(server, &sample("seed")).unwrap();
         let seed = signed_in(server).generation.counter;
@@ -953,57 +940,29 @@ mod tests {
         assert_eq!(signed_in(server).generation.counter, seed + 80);
     }
 
+    fn started_from(server: &str) -> Expected {
+        match read_current(server) {
+            Current::Auth(_, expected) => expected,
+            _ => panic!("expected a stored sign-in"),
+        }
+    }
+
     #[test]
-    fn a_refresh_that_finishes_after_a_new_sign_in_is_discarded() {
-        mock_keychain::install();
+    fn a_refresh_that_finishes_after_a_new_sign_in_or_a_sign_out_is_discarded() {
+        open_for_test();
         let server = "witness-stale-refresh";
         save(server, &sample("account-a")).unwrap();
-        let (_, started_from) = read_current(server);
-        let started_from = started_from.unwrap();
+        let started = started_from(server);
         save(server, &sample("account-b")).unwrap();
         let b = signed_in(server);
-        let mut refreshed = sample("account-a");
-        refreshed.access_token = "account-a-refreshed".into();
-        assert!(!commit_unless_superseded(server, &started_from, &refreshed).unwrap());
+        let refreshed = sample("account-a-refreshed");
+        assert!(!commit_unless_superseded(server, &started, &refreshed).unwrap());
         assert_eq!(load(server).unwrap().unwrap().access_token, "account-b");
         assert_eq!(signed_in(server), b);
-        let (_, started_from) = read_current(server);
+        let started = started_from(server);
         delete(server).unwrap();
-        assert!(!commit_unless_superseded(server, &started_from.unwrap(), &refreshed).unwrap());
+        assert!(!commit_unless_superseded(server, &started, &refreshed).unwrap());
         assert!(matches!(witness(server), OAuthWitness::SignedOut(_)));
-    }
-
-    #[test]
-    fn legacy_records_stay_usable_but_are_not_witnesses() {
-        mock_keychain::install();
-        let server = "witness-legacy";
-        let legacy = sample("legacy-token");
-        entry(server)
-            .unwrap()
-            .set_password(&serde_json::to_string(&legacy).unwrap())
-            .unwrap();
-        assert_eq!(load(server).unwrap(), Some(legacy.clone()));
-        assert_eq!(witness(server), OAuthWitness::Unwitnessed);
-        save(server, &legacy).unwrap();
-        assert!(matches!(witness(server), OAuthWitness::SignedIn(_)));
-    }
-
-    #[test]
-    fn a_corrupt_record_is_no_witness_and_sign_out_starts_a_new_incarnation() {
-        mock_keychain::install();
-        let server = "witness-corrupt-oauth";
-        save(server, &sample("token")).unwrap();
-        let original = signed_in(server);
-        entry(server).unwrap().set_password("{corrupt").unwrap();
-        assert!(matches!(witness(server), OAuthWitness::Unavailable(_)));
-        assert!(load(server).is_err());
-        assert_eq!(status(server).state, "error");
-        delete(server).unwrap();
-        save(server, &sample("token")).unwrap();
-        assert_ne!(
-            signed_in(server).generation.incarnation,
-            original.generation.incarnation
-        );
     }
 
     async fn token_endpoint(
@@ -1046,7 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_token_that_cannot_refresh_needs_auth_until_authorized_again() {
-        mock_keychain::install();
+        open_for_test();
         let server = "reject-no-refresh";
         let mut auth = sample("revoked");
         auth.refresh_token = None;
@@ -1085,7 +1044,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejection_of_a_token_no_longer_stored_is_a_retry_and_never_a_write() {
-        mock_keychain::install();
+        open_for_test();
         let server = "reject-superseded";
         let mut auth = sample("current");
         auth.refresh_token = None;
@@ -1112,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refreshable_rejection_renews_before_it_demotes() {
-        mock_keychain::install();
+        open_for_test();
         let server = "reject-renews";
         let (endpoint, requests) = token_endpoint(
             200,
@@ -1139,7 +1098,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_refresh_demotes_and_a_failed_one_changes_nothing() {
-        mock_keychain::install();
+        open_for_test();
 
         let refused = "reject-refresh-refused";
         let (endpoint, requests) = token_endpoint(400, r#"{"error":"invalid_grant"}"#).await;
@@ -1166,7 +1125,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_is_only_resolved_for_a_url_its_resource_covers() {
-        mock_keychain::install();
+        open_for_test();
         let server = "bound-to-resource";
         save(server, &sample("bound-token")).unwrap();
         assert_eq!(
@@ -1233,7 +1192,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_out_revokes_both_tokens_with_the_client_authentication_and_deletes() {
-        mock_keychain::install();
+        open_for_test();
         let server = "sign-out-revokes";
         let (issuer, forms) = authorization_server(true, 200).await;
         save(
@@ -1282,7 +1241,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_record_that_predates_the_stored_endpoint_rediscovers_it_from_its_issuer() {
-        mock_keychain::install();
+        open_for_test();
         let server = "sign-out-rediscovers";
         let (issuer, forms) = authorization_server(true, 200).await;
         save(
@@ -1299,7 +1258,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_revocation_endpoint_nothing_is_sent_and_the_grant_is_reported_live() {
-        mock_keychain::install();
+        open_for_test();
         let server = "sign-out-unsupported";
         let (issuer, forms) = authorization_server(false, 200).await;
         save(
@@ -1319,7 +1278,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_deletion_happens_even_when_revocation_fails() {
-        mock_keychain::install();
+        open_for_test();
         let server = "sign-out-revocation-fails";
         let (issuer, forms) = authorization_server(true, 503).await;
         save(
@@ -1343,7 +1302,7 @@ mod tests {
 
     #[test]
     fn the_witness_projection_carries_no_token_material() {
-        mock_keychain::install();
+        open_for_test();
         let server = "witness-token-free";
         let mut auth = sample("access-Zx91Qw82");
         auth.client_secret = Some("client-secret-Ab12".into());

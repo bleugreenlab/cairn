@@ -1,3 +1,4 @@
+use crate::models::decision::DecisionFailure;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -102,20 +103,6 @@ pub struct DecisionDiagnostic {
     pub node_name: String,
     pub blocking: bool,
     pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum DecisionFailure {
-    Unanswerable(String),
-    Failed(String),
-}
-
-impl std::fmt::Display for DecisionFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unanswerable(text) | Self::Failed(text) => f.write_str(text),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -678,6 +665,7 @@ impl Orchestrator {
             .decision_route(self, project_id, offer, admitted)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn decision_diagnostics(
         &self,
         nodes: &[RecipeNode],
@@ -686,7 +674,7 @@ impl Orchestrator {
         self.diagnose_decisions(
             &recipe_decisions(nodes),
             project_id,
-            "Saving or launching the recipe",
+            "Launching the execution",
         )
     }
 

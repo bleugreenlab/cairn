@@ -21,6 +21,7 @@ enum StatusProvider {
     CheckRequest,
     Tenet,
     Metric,
+    Roadmap,
     ThreadRow,
     Batch,
     Call,
@@ -61,6 +62,7 @@ fn status_source(kind: K) -> StatusSource {
         K::ProjectCheckRequest => StatusSource::Provider(StatusProvider::CheckRequest),
         K::ProjectTenet => StatusSource::Provider(StatusProvider::Tenet),
         K::ProjectMetric => StatusSource::Provider(StatusProvider::Metric),
+        K::ProjectRoadmap => StatusSource::Provider(StatusProvider::Roadmap),
         K::ThreadDbRow => StatusSource::Provider(StatusProvider::ThreadRow),
         K::NodeBatch | K::TaskBatch => StatusSource::Provider(StatusProvider::Batch),
         K::NodeCall | K::TaskCall => StatusSource::Provider(StatusProvider::Call),
@@ -134,6 +136,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectMessages
         | K::ProjectPreviews
         | K::ProjectMetrics
+        | K::ProjectRoadmaps
         | K::ProjectThreads
         | K::ThreadChildren
         | K::ThreadQueue
@@ -204,8 +207,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::NodeEras
         | K::ProjectPages
         | K::NodePages
-        | K::Recipes
-        | K::ProjectRecipes
         | K::Workflows
         | K::ProjectWorkflows
         | K::ProjectServices
@@ -299,8 +300,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectReference
         | K::Label
         | K::NodePage
-        | K::Recipe
-        | K::ProjectRecipe
         | K::Workflow
         | K::ProjectWorkflow
         | K::ProjectService
@@ -769,6 +768,9 @@ fn scoped_address(resource: CairnResource, provider: StatusProvider) -> (String,
         (StatusProvider::Metric, CairnResource::ProjectMetric { project, name }) => {
             (project, Key::Text(name))
         }
+        (StatusProvider::Roadmap, CairnResource::ProjectRoadmap { project, slug }) => {
+            (project, Key::Text(slug))
+        }
         (StatusProvider::Request, CairnResource::Request { id }) => {
             (String::new(), numbered_key(id))
         }
@@ -1078,6 +1080,7 @@ async fn read_scoped(
         StatusProvider::Issue => K::Issue,
         StatusProvider::Tenet => K::ProjectTenet,
         StatusProvider::Metric => K::ProjectMetric,
+        StatusProvider::Roadmap => K::ProjectRoadmap,
         StatusProvider::Request => K::Request,
         StatusProvider::CheckRequest => K::ProjectCheckRequest,
         StatusProvider::Observation => K::ProjectCheckObservation,
@@ -1092,7 +1095,8 @@ async fn read_scoped(
     use cairn_db::storage::address_lookup::{
         CHECK_OBSERVATION_BY_HANDLE, CHECK_OBSERVATION_BY_ID, CHECK_OBSERVATION_BY_NUMBER,
         CHECK_REQUEST_BY_ID, CHECK_REQUEST_BY_NUMBER, ISSUE_BY_NUMBER, METRIC_BY_NAME,
-        OPERATOR_REQUEST_BY_ID, OPERATOR_REQUEST_BY_NUMBER, TENET_BY_NUMBER, TENET_BY_SLUG,
+        OPERATOR_REQUEST_BY_ID, OPERATOR_REQUEST_BY_NUMBER, ROADMAP_BY_SLUG, TENET_BY_NUMBER,
+        TENET_BY_SLUG,
     };
     let declared = lookup(kind).statements();
     type StepGroup = (&'static KeyStep, Vec<usize>, Vec<Vec<Value>>);
@@ -1118,6 +1122,9 @@ async fn read_scoped(
                 (&ISSUE_BY_NUMBER, vec![project, key.bind()])
             }
             (StatusProvider::Metric, Key::Text(_)) => (&METRIC_BY_NAME, vec![project, key.bind()]),
+            (StatusProvider::Roadmap, Key::Text(_)) => {
+                (&ROADMAP_BY_SLUG, vec![project, key.bind()])
+            }
             (StatusProvider::Observation, Key::Number(_)) => {
                 (&CHECK_OBSERVATION_BY_NUMBER, vec![key.bind(), project])
             }
@@ -1231,6 +1238,11 @@ async fn read_scoped(
                 .map(|(id, fact)| (Key::Number(id), fact))
                 .collect()
         }
+        StatusProvider::Roadmap => crate::roadmaps::dated_rows(conn, text_ids(by_id.keys()))
+            .await?
+            .into_iter()
+            .map(|(id, fact)| (Key::Text(id), fact))
+            .collect(),
         StatusProvider::Request => {
             crate::requests::dated_lifecycle_rows(conn, text_ids(by_id.keys()))
                 .await?

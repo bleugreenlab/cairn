@@ -126,16 +126,10 @@ async fn cut_with_config(config: &str) -> Option<Open> {
         sources: vec![source.clone()],
         onto: None,
     };
-    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
-
-    let yaml = include_str!("../../../../../../packs/core/recipes/build.yaml");
-    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
-        panic!("build must be a preset");
-    };
-    let settings = ExecutionSettings::default()
-        .resolve(&preset.execution)
-        .unwrap();
-    let recipe = preset.compile(&settings, None).unwrap();
+    let (_, recipe) = cairn_core::models::ExecutionGraphSpec::compiled_for_test(
+        "Build",
+        serde_json::json!({"deliver": "pr", "addons": "auto", "review": true}),
+    );
     let mut snapshot = cairn_core::models::ExecutionSnapshot::new(
         cairn_core::models::RecipeSnapshot {
             id: recipe.id,

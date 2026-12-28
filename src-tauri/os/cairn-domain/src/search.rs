@@ -25,7 +25,6 @@ pub enum SearchContentType {
     Skill,
     Agent,
     Addon,
-    Recipe,
     Workflow,
     Response,
     Route,
@@ -34,7 +33,7 @@ pub enum SearchContentType {
 }
 
 impl SearchContentType {
-    pub const ALL: [SearchContentType; 23] = [
+    pub const ALL: [SearchContentType; 22] = [
         SearchContentType::Issue,
         SearchContentType::Comment,
         SearchContentType::Artifact,
@@ -53,18 +52,16 @@ impl SearchContentType {
         SearchContentType::Skill,
         SearchContentType::Agent,
         SearchContentType::Addon,
-        SearchContentType::Recipe,
         SearchContentType::Workflow,
         SearchContentType::Response,
         SearchContentType::Route,
         SearchContentType::DbTable,
     ];
 
-    pub const LIBRARY: [SearchContentType; 7] = [
+    pub const LIBRARY: [SearchContentType; 6] = [
         SearchContentType::Skill,
         SearchContentType::Agent,
         SearchContentType::Addon,
-        SearchContentType::Recipe,
         SearchContentType::Workflow,
         SearchContentType::Response,
         SearchContentType::Route,
@@ -100,7 +97,6 @@ impl SearchContentType {
             SearchContentType::Skill => "skill",
             SearchContentType::Agent => "agent",
             SearchContentType::Addon => "addon",
-            SearchContentType::Recipe => "recipe",
             SearchContentType::Workflow => "workflow",
             SearchContentType::Response => "response",
             SearchContentType::Route => "route",
@@ -137,7 +133,6 @@ impl std::fmt::Display for SearchContentType {
             SearchContentType::Skill => write!(f, "skill"),
             SearchContentType::Agent => write!(f, "agent"),
             SearchContentType::Addon => write!(f, "addon"),
-            SearchContentType::Recipe => write!(f, "recipe"),
             SearchContentType::Workflow => write!(f, "workflow"),
             SearchContentType::Response => write!(f, "response"),
             SearchContentType::Route => write!(f, "route"),
@@ -169,7 +164,6 @@ impl std::str::FromStr for SearchContentType {
             "skill" => Ok(SearchContentType::Skill),
             "agent" => Ok(SearchContentType::Agent),
             "addon" => Ok(SearchContentType::Addon),
-            "recipe" => Ok(SearchContentType::Recipe),
             "workflow" => Ok(SearchContentType::Workflow),
             "response" => Ok(SearchContentType::Response),
             "route" => Ok(SearchContentType::Route),

@@ -11276,6 +11276,12 @@ pub struct LearnedResourceEstimate {
 /// the filing note is advisory, and the executor's own hold, announced as
 /// before, is what admission obeys.
 ///
+/// cairn/11255 does not move the number. The shell jobs classifier proves a
+/// bound for more literal Cargo commands, so the executor can share a compile
+/// slot instead of announcing an alone hold. The request and report shapes and
+/// the existing jobs provenance values are unchanged. An older executor may
+/// still hold the command alone; admission follows the executor's own decision.
+///
 /// Version 203 (cairn/9088) carries a cited standing grant's widening to the
 /// executor ([`ProcessBatch::grant_widening`],
 /// [`ResidentSandboxPolicy::grant_widening`]) and has the executor report the
@@ -12269,6 +12275,12 @@ pub struct LearnedResourceEstimate {
 /// produced by the runner in its local wait outcome; no executor sends or
 /// receives it, and the existing offer and reply messages are unchanged.
 ///
+/// Dedicated Linux executors may attach a resource isolation summary to the
+/// existing optional node profile. Older executors omit the summary, so the
+/// runner shows no configured slice policy for them. Older runners ignore the
+/// new profile member. Both peers still exchange the same effective capacity
+/// and service bounds fields; no admission or command depends on the summary.
+///
 /// A publisher on a dedicated node also measures the orchestrator's account and
 /// root's report of sudo and SSH keys before it advertises its isolation, and the
 /// node report may name the account holding each key. The verdict, its evidence
@@ -12279,6 +12291,25 @@ pub struct LearnedResourceEstimate {
 /// compile break. A withdrawn offer still answers a racing claim with `Lost`;
 /// a shared offer still follows the ordinary claim path. The hold is local to
 /// the runner, so an older executor receives no new message, field, or meaning.
+///
+/// An executor that cannot fence runs cell setup in the admitted work's own
+/// unfenced mode when every item is branch code or credential-floor work, and
+/// removes the withheld login variables from it. Setup stays confined everywhere
+/// else. No message or field changes: an older executor receives the same batch
+/// and, on a machine without a fence, still reports the preparation failure it
+/// reports today.
+///
+/// The runner sends a check batch the base-content and lint-baseline files only
+/// when its suite reads them, and leaves the copy no batch process receives out
+/// of a review check's cell environment. Batch files were always optional and are
+/// written by the same rule, so an older executor writes fewer of them and hands
+/// every suite the inputs it reads.
+///
+/// The runner withdraws a peer reservation held for a batch released from its
+/// warm machine as soon as that batch's retry does not take it over, where it
+/// used to wait for the reservation to expire. An executor holding headroom for
+/// it receives the existing release message, only sooner, and every offer keeps
+/// its form, so an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

@@ -9,7 +9,8 @@ pub fn is_recipe_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub const RECIPE_ID_SHAPE: &str = "a recipe id is a plain name of ASCII letters, digits, `-` and `_` (the recipe file's name without its extension), never a path or a file name";
+pub const RECIPE_ID_SHAPE: &str =
+    "an id is a plain name of ASCII letters, digits, `-` and `_`, never a path or a file name";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -244,8 +245,6 @@ pub struct Recipe {
     pub child_recipe_id: Option<String>,
     pub nodes: Vec<RecipeNode>,
     pub edges: Vec<RecipeEdge>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<crate::ExecutionSettings>,
     #[serde(default = "default_branch_targets")]
     pub branch_targets: Vec<BranchTarget>,
     pub created_at: i64,
@@ -261,36 +260,6 @@ impl Recipe {
             .and_then(|tc| tc.scope.clone())
             .unwrap_or(TriggerScope::Issue)
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateRecipe {
-    pub name: String,
-    pub description: Option<String>,
-    pub trigger: Option<RecipeTrigger>,
-    pub workspace_id: Option<String>,
-    pub project_id: Option<String>,
-    pub is_system: Option<bool>,
-    pub nodes: Option<Vec<RecipeNode>>,
-    pub edges: Option<Vec<RecipeEdge>>,
-    pub execution: Option<crate::ExecutionSettings>,
-    pub branch_targets: Option<Vec<BranchTarget>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateRecipe {
-    pub name: Option<String>,
-    pub description: Option<Option<String>>,
-    pub trigger: Option<RecipeTrigger>,
-    pub workspace_id: Option<Option<String>>,
-    pub project_id: Option<Option<String>>,
-    pub is_system: Option<bool>,
-    pub nodes: Option<Vec<RecipeNode>>,
-    pub edges: Option<Vec<RecipeEdge>>,
-    pub execution: Option<crate::ExecutionSettings>,
-    pub branch_targets: Option<Vec<BranchTarget>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -725,15 +694,6 @@ pub struct RecipeEdge {
     pub target_handle: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecipeVersionInfo {
-    pub id: String,
-    pub version: i32,
-    pub created_at: i64,
-    pub is_current: bool,
-}
-
 // WHY: the recipe editor stored condition handles as port-<name>; a handle that is
 // itself a port, such as an option named port-yes, keeps its meaning.
 pub fn legacy_port_handle<'a>(handle: &'a str, ports: &[String]) -> Option<&'a str> {
@@ -1010,7 +970,6 @@ mod tests {
     #[test]
     fn recipe_scope_returns_trigger_node_scope() {
         let recipe = Recipe {
-            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "r1".into(),
             name: "Test".into(),
@@ -1052,7 +1011,6 @@ mod tests {
     #[test]
     fn recipe_scope_defaults_to_issue_when_no_trigger_node() {
         let recipe = Recipe {
-            execution: None,
             branch_targets: crate::default_branch_targets(),
             id: "r1".into(),
             name: "Test".into(),

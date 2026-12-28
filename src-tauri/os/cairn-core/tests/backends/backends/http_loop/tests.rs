@@ -333,7 +333,6 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
     let root = tempfile::tempdir().unwrap().keep();
     let config_dir = root.join("config");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
@@ -518,7 +517,6 @@ async fn each_familys_usage_persists_as_its_golden() {
     let root = tempfile::tempdir().unwrap().keep();
     let config_dir = root.join("config");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let services = Arc::new(TestServicesBuilder::new().build());

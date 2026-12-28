@@ -550,7 +550,6 @@ mod failed_resolution_integration_tests {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let state = Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search));
         let services =

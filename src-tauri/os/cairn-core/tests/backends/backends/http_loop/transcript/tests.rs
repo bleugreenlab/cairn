@@ -17,7 +17,6 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
     let root = tempfile::tempdir().unwrap().keep();
     let config_dir = root.join("config");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let orch = OrchestratorBuilder::new(
@@ -489,14 +488,11 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
             "SEEDED-OWED-RESULT",
             "TOOL-INLINE-REMINDER",
             "TOOL-REFERENCE-REMINDER",
+            "UNSENT-PUSH",
         ] {
             assert_eq!(wire.matches(delivered).count(), 1, "{wire}");
         }
-        for undelivered in [
-            "LEGACY-TOOL-RECEIPT",
-            "UNSENT-PUSH",
-            "REFERENCE-BODY-NOT-SENT",
-        ] {
+        for undelivered in ["LEGACY-TOOL-RECEIPT", "REFERENCE-BODY-NOT-SENT"] {
             assert!(!wire.contains(undelivered), "{wire}");
         }
         assert!(
@@ -512,6 +508,137 @@ async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
         assert!(!wire.contains("SUPERSEDED-SEED"), "{wire}");
         assert!(!wire.contains("STALE-OPENING"), "{wire}");
     }
+}
+
+async fn replayed_texts(name: &str, rows: &[(&str, &str, &str)]) -> Vec<String> {
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
+    db.execute_script(
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+         INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES('p','w','P','proj','/tmp/repo',1,1);
+         INSERT INTO jobs(id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES('job-1','p','running','sess-1',1,1);
+         INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+           VALUES('sess-1','job-1','active',1,1);",
+    )
+    .await
+    .unwrap();
+    for (seq, (turn, event_type, content)) in rows.iter().enumerate() {
+        let seq = seq as i64;
+        let run = format!("run-{turn}");
+        db.execute(
+            "INSERT OR IGNORE INTO runs(id, project_id, job_id, session_id, status, created_at, updated_at)
+             VALUES(?1,'p','job-1','sess-1','exited',?2,?2)",
+            params![run.as_str(), seq],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
+             VALUES(?1,'sess-1',?2,'job-1',?3,'failed',?3,?3)",
+            params![*turn, run.as_str(), seq],
+        )
+        .await
+        .unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_str(&event_json(event_type, Some(content), None)).unwrap();
+        data["raw"] = match *event_type {
+            "attention:briefing" => serde_json::json!({
+                "attention_delivery_origin": "opening",
+                "delivery_items": [{"event_type": "system:message", "content": content}],
+            }),
+            "system:message" => serde_json::json!({
+                "side_channel_notice_id": content,
+                "continuation_queue_claim": true,
+            }),
+            _ => serde_json::Value::Null,
+        };
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,turn_id)
+             VALUES(?1,?2,'sess-1',?3,?3,?4,?5,?3,?6)",
+            params![
+                format!("e{seq}"),
+                run.as_str(),
+                seq,
+                *event_type,
+                data.to_string(),
+                *turn
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    let orch = test_orchestrator(db);
+    load_prior_rows(&orch, "sess-1", "run-next", "p", "proj")
+        .unwrap()
+        .into_iter()
+        .map(|row| match row {
+            ReplayRow::User(input) => input.text,
+            ReplayRow::Event { event, .. } => event.content.unwrap_or_default(),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_turn_replays_its_deliveries_where_it_ended() {
+    let relayed = |text: &str| InputAuthor::Cairn.label_text(text.to_string());
+    assert_eq!(
+        replayed_texts(
+            "http-unanswered-order.db",
+            &[
+                ("a", "attention:briefing", "PUSH-A"),
+                ("b", "system:message", "NOTICE-B"),
+                ("c", "system:message", "NOTICE-C"),
+                ("c", "attention:briefing", "PUSH-C"),
+                ("c", "user", "WORDS-C"),
+                ("d", "attention:briefing", "PUSH-D"),
+                ("d", "assistant", "REPLY-D"),
+                ("e", "attention:briefing", "PUSH-E"),
+            ],
+        )
+        .await,
+        [
+            relayed("PUSH-A"),
+            relayed("NOTICE-B"),
+            "WORDS-C".to_string(),
+            relayed("NOTICE-C\n\nPUSH-C"),
+            relayed("PUSH-D"),
+            "REPLY-D".to_string(),
+            relayed("PUSH-E"),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_seeded_turn_replays_its_deliveries_with_its_seed() {
+    let relayed = |text: &str| InputAuthor::Cairn.label_text(text.to_string());
+    let seeded = [
+        ("a", "system:message", "NOTICE-A"),
+        ("a", "user:seed", "SEED"),
+        ("a", "attention:briefing", "PUSH-A"),
+    ];
+    let opening = relayed("SEED\n\nNOTICE-A\n\nPUSH-A");
+    assert_eq!(
+        replayed_texts("http-unanswered-seed-last.db", &seeded).await,
+        std::slice::from_ref(&opening)
+    );
+    let mut followed = seeded.to_vec();
+    followed.push(("b", "attention:briefing", "PUSH-B"));
+    assert_eq!(
+        replayed_texts("http-unanswered-seed-followed.db", &followed).await,
+        [opening, relayed("PUSH-B")]
+    );
+    assert_eq!(
+        replayed_texts(
+            "http-unanswered-bare-seed.db",
+            &[
+                ("a", "user:seed", "SEED"),
+                ("b", "attention:briefing", "PUSH-B"),
+            ],
+        )
+        .await,
+        [relayed("SEED"), relayed("PUSH-B")]
+    );
 }
 
 fn shape(rows: &[ReplayRow]) -> Vec<String> {

@@ -15,18 +15,6 @@ fn write_agent(root: &Path, id: &str, name: &str) {
     .unwrap();
 }
 
-fn write_recipe(root: &Path, id: &str, name: &str) {
-    let dir = root.join("recipes");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join(format!("{id}.yaml")),
-        format!(
-            "cairnVersion: 1\nname: {name}\ndescription: About {id}\ntrigger: issue\ncontext: issue\n\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n\nedges: []\n"
-        ),
-    )
-    .unwrap();
-}
-
 fn write_skill(root: &Path, id: &str, body: &str, references: bool) {
     let dir = root.join("skills").join(id);
     std::fs::create_dir_all(&dir).unwrap();
@@ -49,14 +37,13 @@ fn library() -> LibraryContext {
 }
 
 fn workspace() -> (tempfile::TempDir, PathBuf) {
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     let temp = tempdir().unwrap();
     let config_dir = temp.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     install_pack_lock(&config_dir, "core", &[]);
     let pack = pack_root(&config_dir, "core");
     write_agent(&pack, "build", "Pack Build");
-    write_recipe(&pack, "build", "Pack Recipe");
     write_skill(&pack, "matlab", "Pack body for matlab.", true);
     (temp, config_dir)
 }
@@ -64,18 +51,15 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
 fn read(config_dir: &Path, pack_id: &str, kind: LibraryKind, name: &str) -> Result<String, String> {
     let roots = LibraryRoots::workspace(config_dir);
     let catalog = pack_catalog(config_dir, &library(), &MachineServiceSnapshot::empty());
-    render_pack_item(
-        &PackItemRead {
-            roots: &roots,
-            catalog: &catalog,
-            shipped_root: None,
-            project_key: None,
-            pack_id,
-            kind,
-            name,
-        },
-        &|_| Vec::new(),
-    )
+    render_pack_item(&PackItemRead {
+        roots: &roots,
+        catalog: &catalog,
+        shipped_root: None,
+        project_key: None,
+        pack_id,
+        kind,
+        name,
+    })
 }
 
 #[test]
@@ -90,13 +74,6 @@ fn an_unshadowed_pack_item_reads_as_its_definition_and_says_it_is_in_force() {
     );
     assert!(agent.contains("Origin: pack:core"), "{agent}");
     assert!(agent.contains("Prompt of Pack Build."), "{agent}");
-
-    let recipe = read(&config_dir, "core", LibraryKind::Recipe, "build").unwrap();
-    assert!(recipe.contains("Resolution: in force"), "{recipe}");
-    assert!(
-        recipe.contains("## source\n\ncairnVersion: 1\nname: Pack Recipe"),
-        "{recipe}"
-    );
 
     let skill = read(&config_dir, "core", LibraryKind::Skill, "matlab").unwrap();
     assert!(skill.contains("Pack body for matlab."), "{skill}");
@@ -202,11 +179,6 @@ fn every_link_the_library_listings_render_parses() {
         ),
         page(
             &roots,
-            LibraryKind::Recipe,
-            config_recipes::list_recipe_rows(&roots).unwrap(),
-        ),
-        page(
-            &roots,
             LibraryKind::Skill,
             config_skills::list_skill_rows(&roots).unwrap(),
         ),
@@ -238,9 +210,9 @@ fn every_link_the_library_listings_render_parses() {
             })
             .count();
     }
-    assert!(pack_items >= 3, "{pages:#?}");
+    assert!(pack_items >= 2, "{pages:#?}");
 
-    for kind in [LibraryKind::Agent, LibraryKind::Recipe, LibraryKind::Skill] {
+    for kind in [LibraryKind::Agent, LibraryKind::Skill] {
         let name = if kind == LibraryKind::Skill {
             "matlab"
         } else {
@@ -302,18 +274,15 @@ fn listings_disclose_project_provenance_without_hiding_farther_layers() {
     assert!(project_page.contains("No agents found."), "{project_page}");
 
     let catalog = pack_catalog(&config_dir, &library(), &MachineServiceSnapshot::empty());
-    let pack_item = render_pack_item(
-        &PackItemRead {
-            roots: &roots,
-            catalog: &catalog,
-            shipped_root: None,
-            project_key: Some("cairn"),
-            pack_id: "core",
-            kind: LibraryKind::Agent,
-            name: "build",
-        },
-        &|_| Vec::new(),
-    )
+    let pack_item = render_pack_item(&PackItemRead {
+        roots: &roots,
+        catalog: &catalog,
+        shipped_root: None,
+        project_key: Some("cairn"),
+        pack_id: "core",
+        kind: LibraryKind::Agent,
+        name: "build",
+    })
     .unwrap();
     assert!(pack_item.contains("Prompt of Pack Build."), "{pack_item}");
     assert!(pack_item.contains(error), "{pack_item}");

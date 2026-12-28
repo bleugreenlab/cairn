@@ -91,8 +91,7 @@ fn inference_recipes_hint(uri: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Inference recipes are now called profiles: use cairn://inference/profiles{rest}. \
-         Workflow recipes are at cairn://recipes."
+        "Inference recipes are now called profiles: use cairn://inference/profiles{rest}."
     ))
 }
 

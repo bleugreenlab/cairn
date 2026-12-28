@@ -32,9 +32,7 @@ mod subscription_periods;
 #[cfg(any(test, feature = "test-utils"))]
 pub use decide::testing as decide_fixtures;
 pub use decide::DecideRequest;
-pub(crate) use decide::{
-    DecideOutcome, DecisionAccounting, DecisionBudget, DecisionFailure, NamedDecision,
-};
+pub(crate) use decide::{DecideOutcome, DecisionAccounting, DecisionBudget, NamedDecision};
 pub use decide_adapters::{AdapterBinding, AdapterStaging, AdapterUse, DecideCaller};
 pub mod base_branch_sync;
 pub mod complete;
@@ -92,7 +90,6 @@ pub mod parent_wake;
 #[doc(hidden)]
 pub mod pipe_floor;
 pub mod provider_pool;
-pub mod recipes;
 pub mod replay_base;
 pub mod served_api;
 pub mod session;
@@ -2448,7 +2445,7 @@ impl Orchestrator {
 
     pub fn start_background_workers(&self) {
         crate::threads::era_worker::spawn(self.clone(), &self.era_summary_tx);
-        crate::tenets::evidence::spawn(self.clone());
+        crate::tenet_host::spawn_evidence_worker(self.clone());
         if let Err(error) = crate::fleet::lift_drain::install(self) {
             tracing::error!(%error, "lift_drain adapter registration failed");
         }
@@ -3796,12 +3793,11 @@ impl Orchestrator {
             self.credential_store.clone(),
         ));
         self.register_hold_source(sign_in_notices.clone());
-        self.register_hold_source(crate::config::keychain_read::health_source(
-            self.services.emitter.clone(),
-        ));
+        let adopting = self.clone();
         self.register_hold_source(crate::security::secret_store::start(
             self.services.emitter.clone(),
             self.db.local.clone(),
+            move || adopting.adopt_web_provider_credentials(),
         ));
         self.spawn_pipe_floor();
         {
@@ -3819,6 +3815,26 @@ impl Orchestrator {
                     .await
                     {
                         log::error!("Owed execution sweep repair pass panicked: {error}");
+                    }
+                }
+            });
+        }
+        // WHY: this sweep waits on Codex, so it keeps its own loop, one probe at a time, off the shared tick.
+        {
+            let orch = self.clone();
+            cairn_common::task::spawn(async move {
+                let mut interval = tokio::time::interval(SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let orch = orch.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        lifecycle::sweep_unattached_codex_turns(&orch)
+                    })
+                    .await
+                    {
+                        log::error!("Unattached Codex turn sweep panicked: {error}");
                     }
                 }
             });

@@ -624,7 +624,7 @@ pub(super) async fn apply_mcp_delete(
             outcome.describe()
         ),
         Err(error) => format!(
-            "{removed}, but its OAuth tokens could not be removed from the keychain ({error}). \
+            "{removed}, but its OAuth tokens could not be removed ({error}). \
              They are only ever sent to the URL they were issued for."
         ),
     })
@@ -662,8 +662,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_server_removes_its_oauth_credential_from_the_keychain() {
-        cairn_core::config::secrets::mock_keychain::install();
+    async fn removing_a_server_removes_its_stored_sign_in() {
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::TempDir::new().unwrap();
         let orch = test_orchestrator(temp.path()).await;
         let name = "oauth-removed";
@@ -702,7 +702,7 @@ mod tests {
         use cairn_core::config::mcp_tools::{
             record_catalog, withdrawal_epoch, CatalogCapture, CatalogContext, CatalogOrigin,
         };
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::TempDir::new().unwrap();
         let orch = test_orchestrator(temp.path()).await;
         let config_dir = orch.config_dir.clone();
@@ -754,7 +754,7 @@ mod tests {
             ..Default::default()
         };
         let published = record_catalog(
-            &cairn_core::config::credential_witness::acquire().unwrap(),
+            &cairn_core::config::catalog_lock::acquire().unwrap(),
             &config_dir,
             ToolScope::Workspace,
             "plain",
@@ -823,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_drops_the_calling_runs_connection_and_edits_nothing() {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::TempDir::new().unwrap();
         let orch = test_orchestrator(temp.path()).await;
         let config = stdio("plain-tool", &[]);

@@ -8,8 +8,10 @@ use cairn_common::identity::{
     VerificationMethod, VerificationRecord, VerificationStatus,
 };
 use cairn_common::mac_key;
+use cairn_common::mac_key_verification::{self as mac_verifier, EnrolledMacKey};
 use cairn_common::remote_approval::{self, Shown};
 use cairn_common::security_key::{ActAssertion, ActChallenge, KeyAlgorithm};
+use cairn_common::security_key_verification::{self as verifier, Rejected};
 use cairn_core_base::account::executor_host::{admit, ExecutorHosts, HostFacts, MAX_HOST_FACTS};
 use cairn_db::storage::mac_keys;
 use cairn_db::storage::security_key_ceremonies::{
@@ -22,9 +24,6 @@ use cairn_db::storage::LocalDb;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
-
-use super::mac_key_verification::{self as mac_verifier, EnrolledMacKey};
-use super::security_key_verification::{self as verifier, Rejected};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]

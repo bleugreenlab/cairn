@@ -170,7 +170,28 @@ fn a_backup_and_its_code_restore_onto_a_fresh_install() {
     assert!(restored.generation > old_meta.generation);
     assert!(!outcome.recovery_code_kept);
     assert!(fresh.escrow_status().unwrap().recovery_code.is_none());
-    assert!(fresh.group_generation("mcp/workspace/servers").unwrap() > 2);
+    let group = "mcp/workspace/servers";
+    assert!(fresh.group_generation(group).unwrap().unwrap().counter > 2);
+}
+
+#[test]
+fn a_restore_with_no_local_store_never_repeats_a_used_witness() {
+    let home = tempfile::tempdir().unwrap();
+    let custody = Arc::new(MemoryCustody::new());
+    let (store, code, backup) = source(home.path(), custody.clone());
+    let group = "mcp/workspace/servers";
+    put(&store, "linear", "lin_api_after_backup_5Vb2");
+    let used = store.group_generation(group).unwrap().unwrap();
+    let path = store.path();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+
+    let lost = ready(home.path(), custody);
+    lost.restore(open(&backup, &code).unwrap(), RestoreOptions::default())
+        .unwrap();
+    let restored = lost.group_generation(group).unwrap().unwrap();
+    assert_eq!(restored.counter, used.counter, "the counter alone repeats");
+    assert_ne!(restored, used);
 }
 
 #[test]
@@ -474,7 +495,7 @@ fn every_refusal_changes_nothing_local() {
     );
     assert_eq!(
         open(
-            &text.replace("version: 2", "version: 9").into_bytes(),
+            &text.replace("version: 3", "version: 9").into_bytes(),
             &code
         )
         .unwrap_err(),
@@ -624,14 +645,15 @@ fn a_v1_store_reads_and_is_upgraded_on_the_next_write() {
     ));
     let store = ready(home.path(), custody);
     assert_eq!(value_of(&store, "linear").as_deref(), Some(VALUE));
-    assert_eq!(store.group_generation("mcp/workspace/linear").unwrap(), 2);
+    let group = store.group_generation("mcp/workspace/linear").unwrap();
+    assert_eq!(group.unwrap().counter, 2);
     let status = store.escrow_status().unwrap();
     assert_eq!((status.epoch, status.written_at), (3, None));
 
     store.issue_recovery_code(&issuer(), None).unwrap();
     let text = std::fs::read_to_string(store.path()).unwrap();
-    assert!(text.contains("\nversion: 2\n"), "{text}");
-    assert!(text.contains("cairn-secret-store v2"));
+    assert!(text.contains("\nversion: 3\n"), "{text}");
+    assert!(text.contains("cairn-secret-store v3"));
     assert_eq!(value_of(&store, "linear").as_deref(), Some(VALUE));
     assert_eq!(
         store
@@ -704,13 +726,14 @@ fn print_v1_fixture() {
     file.slots.push(slot);
     file.groups.push(GroupRecord {
         group: "mcp/workspace/linear".into(),
+        incarnation: None,
         generation: 2,
     });
     file.manifest = keys.manifest_tag(&format::manifest_aad(&file));
     print!(
         "{}",
         format::render(&file).unwrap().replace(
-            "format cairn-secret-store v2",
+            "format cairn-secret-store v3",
             "format cairn-secret-store v1"
         )
     );

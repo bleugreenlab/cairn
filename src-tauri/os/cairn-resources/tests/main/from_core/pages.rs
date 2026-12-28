@@ -1492,7 +1492,7 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
     for change in [
         json!({"target": "cairn://p/prj/tenets/1", "mode": "patch", "payload": {"verdict": "approved"}}),
         json!({"target": "cairn://settings", "mode": "patch", "payload": {"models": {}}}),
-        json!({"target": "cairn://recipes/build", "mode": "patch", "payload": {"description": "x"}}),
+        json!({"target": "cairn://agents/build", "mode": "patch", "payload": {"description": "x"}}),
         json!({"target": "cairn://p/prj/roadmap/db", "mode": "patch", "payload": {"sql": "DELETE FROM attempts"}}),
         json!({"target": "cairn:~/db/attempts", "mode": "append", "payload": {"problem": "p"}}),
         json!({"target": "file:x", "mode": "create", "payload": {"content": ""}}),

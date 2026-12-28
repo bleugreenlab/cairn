@@ -8,7 +8,7 @@ use cairn_db::storage::LocalDb;
 use cairn_db::turso::params;
 use std::sync::Arc;
 
-pub(crate) struct CoreRecipients;
+pub struct CoreRecipients;
 impl cairn_attention::runtime::RecipientHost for CoreRecipients {
     fn ensure_thread_session<'a>(
         &'a self,

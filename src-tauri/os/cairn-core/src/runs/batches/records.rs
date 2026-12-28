@@ -1,5 +1,6 @@
 use crate::callback::types::McpCallbackRequest;
 use crate::fleet::CellRequest;
+use crate::merge_requests::snapshot::short_commit;
 use crate::orchestrator::Orchestrator;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13,12 +14,13 @@ pub struct SnapshotAttribution {
 
 impl SnapshotAttribution {
     pub(crate) fn line(&self) -> String {
+        let ran_commit = short_commit(&self.ran_commit);
         let ran = match self.requested_commit.as_deref() {
             Some(requested) => format!(
-                "Ran against {}, which the cell's checkout carried instead of the requested {requested}",
-                self.ran_commit
+                "Ran against {ran_commit}, which the cell's checkout carried instead of the requested {}",
+                short_commit(requested)
             ),
-            None => format!("Ran against {}", self.ran_commit),
+            None => format!("Ran against {ran_commit}"),
         };
         match self.current_commit.as_deref() {
             Some(current) if current == self.ran_commit => format!("{ran}."),
@@ -26,7 +28,11 @@ impl SnapshotAttribution {
                 format!("{ran}, the head of the branch `{}`.", self.branch)
             }
             Some(current) => {
-                format!("{ran}; the branch `{}` is now at {current}.", self.branch)
+                format!(
+                    "{ran}; the branch `{}` is now at {}.",
+                    self.branch,
+                    short_commit(current)
+                )
             }
             None => format!("{ran}. The branch head at settlement could not be resolved."),
         }

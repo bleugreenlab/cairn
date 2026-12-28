@@ -13,12 +13,11 @@ use cairn_platform::services::{guarded_copy_file, guarded_copy_tree, FileSystem,
 
 const LEGACY_BUNDLE_SYNC_MARKER: &str = ".bundle-sync";
 
-pub const STAGED_DIRS: [&str; 9] = [
+pub const STAGED_DIRS: [&str; 8] = [
     "addons",
     "agents",
     "credentials",
     "providers",
-    "recipes",
     "responses",
     "routes",
     "skills",
@@ -80,7 +79,6 @@ fn has_bare_address(kind: PackItemKind) -> bool {
         kind,
         PackItemKind::Addon
             | PackItemKind::Agent
-            | PackItemKind::Recipe
             | PackItemKind::Response
             | PackItemKind::Route
             | PackItemKind::Skill
@@ -396,7 +394,7 @@ pub fn sync_workspace_packs(
         if lock.source.kind == PackSourceKind::Bundled
             || pack_lock::is_uninstalled(config_dir, &lock.id)
             || (lock.cairn_version >= pack_lock::LOCK_VERSION
-                && staged_is_current(config_dir, &lock))
+                && staged_is_current(fs, config_dir, &lock))
         {
             continue;
         }
@@ -531,7 +529,9 @@ fn apply_plans(
                 pack_lock::LOCK_FILE
             ));
             outcome.notes.extend(migration.notes);
-        } else if startup && lock.content_hash == plan.hash && staged_is_current(config_dir, &lock)
+        } else if startup
+            && lock.content_hash == plan.hash
+            && staged_is_current(fs, config_dir, &lock)
         {
             continue;
         }
@@ -735,9 +735,17 @@ fn stage_items(
 const INCLUDE_OS_METADATA: bool = false;
 
 pub fn staged_hash(config_dir: &Path, pack_id: &str) -> Result<String, String> {
+    hash_staged_dirs(config_dir, pack_id, STAGED_DIRS)
+}
+
+fn hash_staged_dirs(
+    config_dir: &Path,
+    pack_id: &str,
+    dirs: impl IntoIterator<Item = &'static str>,
+) -> Result<String, String> {
     let pack_dir = pack_lock::pack_dir(config_dir, pack_id);
     let mut entries = Vec::new();
-    for dir in STAGED_DIRS {
+    for dir in dirs {
         entries.extend(pack::tree_entries(
             &pack_dir.join(dir),
             &format!("{dir}/"),
@@ -747,11 +755,26 @@ pub fn staged_hash(config_dir: &Path, pack_id: &str) -> Result<String, String> {
     Ok(pack::hash_entries(entries))
 }
 
-fn staged_is_current(config_dir: &Path, lock: &PackLock) -> bool {
-    match (&lock.staged_hash, staged_hash(config_dir, &lock.id)) {
-        (Some(recorded), Ok(current)) => *recorded == current,
-        _ => false,
+fn staged_is_current(fs: &dyn FileSystem, config_dir: &Path, lock: &PackLock) -> bool {
+    let (Some(recorded), Ok(current)) = (&lock.staged_hash, staged_hash(config_dir, &lock.id))
+    else {
+        return false;
+    };
+    if *recorded == current {
+        return true;
     }
+    // WHY: locks written while recipes were staged hash that folder too. Once the files verify
+    // against such a hash, the lock takes the current form, so nothing is staged again.
+    let with_recipes = STAGED_DIRS.into_iter().chain(["recipes"]);
+    if hash_staged_dirs(config_dir, &lock.id, with_recipes).as_ref() != Ok(recorded) {
+        return false;
+    }
+    let mut lock = lock.clone();
+    lock.staged_hash = Some(current);
+    if let Err(error) = pack_lock::write_lock(fs, config_dir, &lock) {
+        log::warn!("Pack `{}` kept its earlier staged hash: {error}", lock.id);
+    }
+    true
 }
 
 pub fn installed_item_hash(
@@ -1160,6 +1183,67 @@ mod tests {
             shipped,
             "a newer source version must not be staged at startup"
         );
+    }
+
+    #[test]
+    fn a_lock_whose_staged_hash_covered_recipes_is_updated_without_restaging() {
+        for tampered in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let config = temp.path().join("home");
+            let mut manifest = incoming(temp.path(), "kit", "kit", "kit-server");
+            write(&manifest.root.join("recipes/ship.yaml"), "name: Ship\n");
+            let snapshot = snapshot_root(&config, "kit");
+            guarded_copy_tree(&manifest.root, &snapshot).unwrap();
+            manifest.root = snapshot;
+            sync_resolved_pack(
+                &RealGitClient,
+                &RealFileSystem,
+                &config,
+                manifest,
+                library_source(),
+            )
+            .unwrap();
+
+            let pack_dir = config.join("packs/kit");
+            write(&pack_dir.join("recipes/ship.yaml"), "name: Ship\n");
+            let entries = ["recipes", "skills"]
+                .into_iter()
+                .flat_map(|dir| {
+                    pack::tree_entries(&pack_dir.join(dir), &format!("{dir}/"), false).unwrap()
+                })
+                .collect();
+            let earlier_hash = pack::hash_entries(entries);
+            let current_hash = staged_hash(&config, "kit").unwrap();
+            assert_ne!(earlier_hash, current_hash);
+            let lock_path = pack_lock::lock_path(&config, "kit");
+            let earlier_lock = std::fs::read_to_string(&lock_path)
+                .unwrap()
+                .replace(&current_hash, &earlier_hash)
+                .replace(
+                    "items:\n",
+                    "items:\n- kind: recipe\n  id: ship\n  path: recipes/ship.yaml\n",
+                );
+            std::fs::write(&lock_path, &earlier_lock).unwrap();
+            assert!(earlier_lock.contains(&earlier_hash) && earlier_lock.contains("kind: recipe"));
+
+            let staged = pack_dir.join("skills/kit/SKILL.md");
+            let shipped = std::fs::read_to_string(&staged).unwrap();
+            if tampered {
+                std::fs::write(&staged, "tampered\n").unwrap();
+            }
+            let lost_if_restaged = pack_dir.join("skills/.DS_Store");
+            write(&lost_if_restaged, "");
+
+            let resources = temp.path().join("no-bundle");
+            std::fs::create_dir_all(resources.join("packs")).unwrap();
+            let result = sync(&resources, &config);
+            assert_eq!(result.updated, tampered, "{result:?}");
+            assert_eq!(lost_if_restaged.exists(), !tampered);
+            assert_eq!(std::fs::read_to_string(&staged).unwrap(), shipped);
+            let lock = pack_lock::read_lock(&config, "kit").unwrap();
+            assert_eq!(lock.staged_hash, Some(current_hash));
+            assert!(pack_dir.join("recipes/ship.yaml").is_file());
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ checks:
     when: review                         # write (default) | review | handoff | main
     policy: advisory                     # advisory (default) | gate
 
-# Which bundled skills, agents and recipes this project sees.
+# Which bundled skills and agents this project sees.
 contextualPackages:
   bundles: [core, coding]
 ```

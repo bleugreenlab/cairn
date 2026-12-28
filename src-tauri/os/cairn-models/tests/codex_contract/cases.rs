@@ -698,6 +698,69 @@ pub fn a_goal_set_active_mid_turn_starts_no_second_turn(env: &ContractEnv) -> Ca
     env.no_egress(c)
 }
 
+pub fn a_prompt_sent_into_a_goal_turn_joins_it(env: &ContractEnv) -> CaseResult {
+    use crate::fake_responses::Gate;
+    let c = Check("a_prompt_sent_into_a_goal_turn_joins_it");
+    let mcp = fixture_mcp();
+    let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
+    let mut session = c.ok(env.open(&client, Open::new().mcp(mcp)), "opening a thread")?;
+    let mut stream = env.stream(&client);
+    let thread = session.thread_id.clone();
+
+    let gate = Gate::default();
+    env.fake.queue([
+        Mode::Held(
+            gate.clone(),
+            Box::new(Mode::Tool {
+                needle: "update_goal",
+                arguments: r#"{"status":"complete"}"#,
+            }),
+        ),
+        Mode::Normal,
+        Mode::Normal,
+    ]);
+    c.ok(
+        reconcile_goal(&client, &thread, Some("Say hello once"), false),
+        "reconcile_goal setting an objective on an idle thread",
+    )?;
+    let started = c.some(
+        stream.until(TURN, |message| {
+            thread_of(message) == Some(thread.as_str())
+                && method_of(message) == Some("turn/started")
+        }),
+        "the goal's own turn starting before any prompt",
+    )?;
+    let turn = c.ok(
+        session.turn("say hi"),
+        "sending a prompt into the goal turn",
+    )?;
+    c.that(
+        notification_turn_id(&started) == Some(turn.as_str()),
+        || {
+            format!(
+                "turn/start answered {turn} while the goal's turn {started} ran, so a prompt no longer \
+                 joins it; revisit how the reader starts the turn turn/start names"
+            )
+        },
+    )?;
+    gate.open();
+    let next = c.some(
+        stream.until(TURN, |message| {
+            thread_of(message) == Some(thread.as_str())
+                && matches!(method_of(message), Some("turn/started" | "turn/completed"))
+        }),
+        "the joined turn ending",
+    )?;
+    c.that(turn_completed(&turn)(&next), || {
+        format!("the joined turn was announced or replaced before it ended: {next}")
+    })?;
+    c.ok(
+        reconcile_goal(&client, &thread, None, true),
+        "reconcile_goal clearing the goal",
+    )?;
+    env.no_egress(c)
+}
+
 pub fn pausing_a_budget_limited_goal_answers_budget_limited(env: &ContractEnv) -> CaseResult {
     let c = Check("pausing_a_budget_limited_goal_answers_budget_limited");
     let mcp = fixture_mcp();

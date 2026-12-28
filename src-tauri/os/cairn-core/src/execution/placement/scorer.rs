@@ -214,7 +214,7 @@ impl PairwiseScorer {
         };
         let parse = |outcome: Result<
             crate::orchestrator::DecideOutcome,
-            crate::orchestrator::DecisionFailure,
+            crate::models::decision::DecisionFailure,
         >| {
             match outcome {
                 Ok(o) => {

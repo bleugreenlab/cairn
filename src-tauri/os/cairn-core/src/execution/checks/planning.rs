@@ -423,6 +423,7 @@ pub async fn job_verdict_request(
             command: command.to_string(),
             stream_id: format!("checkpoint:{job_id}"),
             env: Vec::new(),
+            transport: Default::default(),
             verdict_environment_names: Vec::new(),
             timeout_ms: 0,
             executor: None,
@@ -3711,8 +3712,8 @@ pub(super) async fn run_prospective_tree_checks(
         None
     };
     // WHY: Coordinator-local comparison paths cannot be read by a remote cell.
-    let mut env = check_transport_env(attributed_changed, base_content);
-    env.extend(
+    let mut transport = check_transport(attributed_changed, base_content);
+    transport.extend(
         base_findings
             .as_ref()
             .map(crate::execution::lint_baseline::lint_baseline_env),
@@ -3812,7 +3813,6 @@ pub(super) async fn run_prospective_tree_checks(
     }
     let keyed_ref = &keyed;
     let outcomes = {
-        let execution_env = env.clone();
         let commit_coordinate = CheckRunCommit {
             evaluated: commit_id,
             governing_revision: &governing_revision,
@@ -3827,7 +3827,7 @@ pub(super) async fn run_prospective_tree_checks(
                     coordinate,
                     requesting_job_id,
                     &format!("merge-gate:{requesting_job_id}"),
-                    &execution_env,
+                    &[],
                     &CheckProducer::new(CheckConsumer::Requested, requesting_job_id),
                 )
             })
@@ -3845,14 +3845,14 @@ pub(super) async fn run_prospective_tree_checks(
             &CheckProducer::new(CheckConsumer::Requested, requesting_job_id),
             CheckExecMode::Isolated,
             Some(orch),
-            &env,
+            &[],
             move |index, command, _| {
                 let project = project.clone();
                 let repository = repository.clone();
                 let commit = commit.clone();
                 let job = job.clone();
                 let owner = resolved_owner.clone();
-                let env = execution_env.clone();
+                let env = transport_for_check(&keyed_ref[index].0.name, &transport).to_env();
                 let timeout_ms = timeouts[index];
                 let executor = executors[index].clone();
                 let verdict_platforms = verdict_platforms[index].clone();

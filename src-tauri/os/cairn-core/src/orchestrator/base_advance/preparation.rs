@@ -14,7 +14,9 @@ use super::{
     release_timeout_cooldown_at, ReconcileItemUpdate, DELEGATOR_ON_BRANCH_JOIN, LIVE_JOB_PREDICATE,
     OWNS_BRANCH,
 };
-use crate::messages::delivery::{latest_run_for_job, queue_system_direct_once};
+use crate::messages::delivery::{
+    latest_run_for_job, queue_latest_system_direct, queue_system_direct_once,
+};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::conflict_session::{
     close_open_sessions_for_branch, load_active_session, record_conflict_session,
@@ -5917,15 +5919,15 @@ impl Context<'_> {
             let notices =
                 crate::resource_notices::render_for_job(self.orch, self.db, &job.id).await;
             let note = format!("{note}\n{notices}");
-            let key = clean_delivery_key(
-                &request.project_id,
-                &request.branch,
-                &job.id,
+            let family = clean_delivery_family(&request.project_id, &request.branch, &job.id);
+            if let Err(error) = queue_latest_system_direct(
+                self.orch,
+                &run_id,
+                &note,
+                DeliveryUrgency::Passive,
+                &family,
                 &installed.coordinate.base,
-            );
-            if let Err(error) =
-                queue_system_direct_once(self.orch, &run_id, &note, DeliveryUrgency::Passive, &key)
-            {
+            ) {
                 log::warn!("note the prepared base to job {}: {error}", job.id);
             }
         }
@@ -6586,8 +6588,8 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-fn clean_delivery_key(project_id: &str, branch: &str, job_id: &str, base_commit: &str) -> String {
-    format!("prepare:{project_id}:{branch}:{job_id}:clean:{base_commit}")
+fn clean_delivery_family(project_id: &str, branch: &str, job_id: &str) -> String {
+    format!("prepare:{project_id}:{branch}:{job_id}:clean:")
 }
 
 fn sharer_conflict_delivery_key(
@@ -6608,10 +6610,8 @@ fn build_preparation_clean_note(
     trigger: &str,
 ) -> String {
     format!(
-        "[Base branch update] Your branch `{branch}` was carried onto base `{base_branch}` at {} \
-         when {trigger} needed the current base (head {} -> {}). Nothing to resolve, and no manual \
-         rebase or force-push is needed. A clean advance is not a green build: rebuild and \
-         re-run the checks that cover what the base changed.",
+        "[Base branch update] `{branch}` carried onto `{base_branch}` at {} for {trigger}: head \
+         {} -> {}, no conflicts. Earlier check results do not cover the new base.",
         short(base_commit),
         short(head_before),
         short(head_after),

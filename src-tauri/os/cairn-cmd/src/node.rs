@@ -35,6 +35,9 @@ pub(crate) struct NodeAddArgs {
     /// The orchestrator's port, which agent commands are refused.
     #[arg(long, value_name = "PORT")]
     orch_port: Option<u16>,
+    /// Host memory to reserve for GPU workloads on a dedicated co-host.
+    #[arg(long, value_name = "GIB")]
+    gpu_memory_reserve_gib: Option<u64>,
     /// Package cache that agent commands may reach. Repeat for several.
     #[arg(long, value_name = "IP:PORT")]
     package_cache: Vec<std::net::SocketAddr>,
@@ -58,6 +61,10 @@ impl NodeAddArgs {
         set("buildDevice", self.build_device.clone().map(Value::from));
         set("orchPort", self.orch_port.map(Value::from));
         set(
+            "gpuMemoryReserveGib",
+            self.gpu_memory_reserve_gib.map(Value::from),
+        );
+        set(
             "packageCache",
             (!self.package_cache.is_empty()).then(|| json!(self.package_cache)),
         );
@@ -73,6 +80,7 @@ struct NodePlan {
     settled: bool,
     changes: Vec<String>,
     warnings: Vec<String>,
+    isolation_summary: Option<String>,
 }
 
 impl NodePlan {
@@ -102,6 +110,7 @@ impl NodePlan {
                 .iter()
                 .map(|warning| format!("WARNING: {warning}")),
         );
+        lines.extend(self.isolation_summary.iter().cloned());
         lines.join("\n")
     }
 }
@@ -188,6 +197,8 @@ mod tests {
             "--orch-account",
             "--orch-port",
             "3847",
+            "--gpu-memory-reserve-gib",
+            "16",
             "--package-cache",
             "10.0.0.5:80",
             "--package-cache",
@@ -204,6 +215,7 @@ mod tests {
                     "buildDevice": "/dev/nvme1n1",
                     "orchAccount": true,
                     "orchPort": 3847,
+                    "gpuMemoryReserveGib": 16,
                     "packageCache": ["10.0.0.5:80", "[fd00::5]:80"]
                 }
             })
@@ -214,6 +226,29 @@ mod tests {
         );
         assert!(parse(&["halo", "--package-cache", "cache:80"]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn node_add_gpu_memory_reserve_accepts_only_nonnegative_integers() {
+        let flag = "--gpu-memory-reserve-gib";
+        let args = parse(&["halo", flag, "0"]).unwrap();
+        assert_eq!(args.request(false)["options"]["gpuMemoryReserveGib"], 0);
+        for invalid in ["-1", "1.5", "16GiB"] {
+            assert!(parse(&["halo", flag, invalid]).is_err(), "{invalid}");
+        }
+        assert!(parse(&["halo", flag]).is_err());
+    }
+
+    #[test]
+    fn a_settled_plan_still_reports_pending_isolation_activation() {
+        let plan: NodePlan = serde_json::from_value(json!({
+            "name": "halo", "enrolled": true, "settled": true,
+            "changes": [], "warnings": [],
+            "isolationSummary": "Resource isolation is not active. Reboot to activate it."
+        }))
+        .unwrap();
+        assert!(plan.settled);
+        assert!(plan.describe().contains("Reboot to activate it."));
     }
 
     #[test]

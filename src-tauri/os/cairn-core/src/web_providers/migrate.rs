@@ -22,12 +22,7 @@ impl MigrationReport {
     }
 }
 
-pub fn migrate_workspace(
-    git: &dyn GitClient,
-    fs: &dyn FileSystem,
-    config_dir: &Path,
-    resource_dir: &Path,
-) -> MigrationReport {
+pub fn migrate_credentials(config_dir: &Path, resource_dir: &Path) -> MigrationReport {
     let mut report = MigrationReport::default();
     let servers = crate::config::mcp_servers::load_workspace_mcp_servers(config_dir);
     for manifest in cairn_packs::discover_available_packs(resource_dir) {
@@ -78,7 +73,16 @@ pub fn migrate_workspace(
             }
         }
     }
+    report
+}
 
+pub fn migrate_workspace(
+    git: &dyn GitClient,
+    fs: &dyn FileSystem,
+    config_dir: &Path,
+    resource_dir: &Path,
+) -> MigrationReport {
+    let mut report = MigrationReport::default();
     for slot in Slot::ALL {
         let Some(name) = super::active_name(config_dir, slot) else {
             continue;

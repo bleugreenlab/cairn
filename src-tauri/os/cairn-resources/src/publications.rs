@@ -1,7 +1,9 @@
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::publications::{leg_log_path, Publication, PublicationLeg};
+use cairn_core::publications::{
+    leg_log_path, platform_status, Publication, PublicationLeg, RELEASE_PLATFORMS,
+};
 use cairn_uri::{
     build_project_publication_leg_log_uri, build_project_publication_uri, build_project_publish_uri,
 };
@@ -200,28 +202,34 @@ pub(crate) fn render_publication(
     if let Some(act_id) = &row.act_id {
         out.push_str(&format!("- accepting request attempt: {}\n", cell(act_id)));
     }
+    if row.kind == "desktopRelease" && row.mode == "live" && row.channel == "stable" {
+        for platform in &RELEASE_PLATFORMS {
+            out.push_str(&format!(
+                "- {}: {}\n",
+                platform.label,
+                cell(&platform_status(legs, platform).to_string())
+            ));
+        }
+    }
     out.push('\n');
 
     let mut legs: Vec<_> = legs.iter().collect();
     if row.kind == "desktopRelease" {
         legs.sort_by_key(|&leg| {
-            let stage = match (leg.leg.as_str(), leg.target.as_str()) {
-                ("plan", _) => 0,
-                ("tag", _) => 1,
-                ("build" | "sign", _) => 2,
-                ("publish", "all") => 5,
-                ("publish", _) => 2,
-                ("mirror", _) => 3,
-                ("combine", _) => 4,
-                ("verify", _) => 6,
-                _ => 7,
+            let built = matches!(leg.leg.as_str(), "build" | "sign")
+                || (leg.leg == "publish"
+                    && RELEASE_PLATFORMS
+                        .iter()
+                        .any(|platform| platform.triple == leg.target));
+            let stage = match leg.leg.as_str() {
+                "plan" => 0,
+                "tag" => 1,
+                _ if built => 2,
+                "mirror" => 3,
+                _ => 4,
             };
-            let target_stage = match leg.leg.as_str() {
-                "build" => 0,
-                "sign" => 1,
-                _ => 2,
-            };
-            (stage, leg.target.as_str(), target_stage, leg.seq)
+            let target = if built { leg.target.as_str() } else { "" };
+            (stage, target, leg.seq)
         });
     }
     out.push_str("| target | leg | mode | builder | builder kind | state | reason | started | ended | assets (sha256) | location | signer | verifier | build jobs | log |\n");
@@ -497,24 +505,37 @@ mod tests {
         let stages = [
             ("all", "plan"),
             ("all", "tag"),
-            ("mac", "build"),
-            ("mac", "sign"),
-            ("mac", "publish"),
+            ("aarch64-apple-darwin", "build"),
+            ("aarch64-apple-darwin", "sign"),
+            ("aarch64-apple-darwin", "publish"),
             ("all", "mirror"),
+            ("macos-linux", "combine"),
+            ("macos-linux", "publish"),
+            ("macos-linux", "verify"),
             ("all", "combine"),
             ("all", "publish"),
             ("all", "verify"),
         ];
         let legs: Vec<_> = stages
             .iter()
+            .enumerate()
             .rev()
-            .map(|&(target, stage)| PublicationLeg {
+            .map(|(seq, &(target, stage))| PublicationLeg {
+                seq: seq as i64,
                 target: target.into(),
                 leg: stage.into(),
                 ..leg.clone()
             })
             .collect();
+        assert!(!render_publication("cairn", &desktop, &legs).contains("- macOS:"));
+        let desktop = Publication {
+            mode: "live".into(),
+            ..desktop
+        };
         let rendered = render_publication("cairn", &desktop, &legs);
+        for platform in ["macOS", "Linux", "Windows"] {
+            assert!(rendered.contains(&format!("- {platform}: ")), "{rendered}");
+        }
         assert!(headline("cairn", &desktop).contains("desktopRelease 0.14.1"));
         assert!(rendered.contains("- version: 0.14.1\n"));
         assert!(rendered.contains("- accepting request attempt: act-123\n"));

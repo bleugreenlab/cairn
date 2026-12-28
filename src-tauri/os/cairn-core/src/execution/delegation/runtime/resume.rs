@@ -1799,7 +1799,6 @@ pub mod background_completion_testing {
         let root = temp.keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         cairn_core_base::identity::local::save_local_identity(
             &config_dir,
             &cairn_core_base::identity::UserIdentity {

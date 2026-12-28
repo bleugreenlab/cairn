@@ -839,6 +839,24 @@ fn open_writer_with_retry(index: &Index) -> DbResult<IndexWriter<TantivyDocument
     }
 }
 
+// WHY: a hit whose kind no longer decodes fails the whole search, so these rows must be gone
+// before the index serves its first query.
+fn purge_recipe_documents(index: &Index, fields: &SearchFields) -> DbResult<()> {
+    let retired = Term::from_field_text(fields.content_type, "recipe");
+    let found = index.reader()?.searcher().search(
+        &TermQuery::new(retired.clone(), IndexRecordOption::Basic),
+        &tantivy::collector::Count,
+    )?;
+    if found == 0 {
+        return Ok(());
+    }
+    let mut writer = open_writer_with_retry(index)?;
+    writer.delete_term(retired);
+    writer.commit()?;
+    log::info!("search: removed {found} documents of retired recipes");
+    Ok(())
+}
+
 impl SearchIndex {
     pub fn open_or_create(path: impl AsRef<Path>) -> DbResult<Self> {
         Self::open(path.as_ref(), false)
@@ -875,6 +893,9 @@ impl SearchIndex {
         };
         let needs_rebuild = needs_rebuild || !metadata_path.exists();
         let fields = search_fields(&index.schema())?;
+        if existed {
+            purge_recipe_documents(&index, &fields)?;
+        }
 
         let reader = index
             .reader_builder()
@@ -5171,6 +5192,62 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("i", 0b011)]
         );
+    }
+
+    #[tokio::test]
+    async fn opening_an_index_drops_the_recipes_an_older_build_left_in_it() {
+        let (dir, index) = ranking_fixture(&[("kept", "a kestrel issue")]).await;
+        index
+            .with_writer(|writer| {
+                let fields = &index.fields;
+                let mut document = TantivyDocument::default();
+                for (field, value) in [
+                    (fields.source_key, "recipe:build"),
+                    (fields.source_id, "build"),
+                    (fields.content_type, "recipe"),
+                    (fields.project_id, "p"),
+                    (fields.title, "kestrel"),
+                    (fields.body, "a kestrel recipe"),
+                ] {
+                    document.add_text(field, value);
+                }
+                document.add_i64(fields.created_at, 1);
+                writer.add_document(document)?;
+                writer.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        drop(index);
+
+        let index = SearchIndex::open_for_serving(dir.path().join("index")).unwrap();
+        assert!(!index.needs_rebuild());
+        assert_eq!(ranked_ids(&index, "kestrel"), ["kept"]);
+        assert_eq!(index.reader.searcher().num_docs(), 2_001);
+    }
+
+    #[tokio::test]
+    async fn the_metadata_upgrade_drops_recipe_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(dir.path().join("search.db"))
+            .await
+            .unwrap();
+        let (before, upgrade) = SEARCH_MIGRATIONS.split_at(4);
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        for kind in ["recipe", "agent"] {
+            db.execute(
+                "INSERT INTO search_documents(key, kind, project_id, role, title, uri_base, uri_tail, created_at)
+                 VALUES (?1 || ':build', ?1, 'p', '', 't', 'project', '/x', 1)",
+                (kind,),
+            )
+            .await
+            .unwrap();
+        }
+        MigrationRunner::new(upgrade).run(&db).await.unwrap();
+        let left = db
+            .query_all("SELECT kind FROM search_documents", (), |row| row.text(0))
+            .await
+            .unwrap();
+        assert_eq!(left, ["agent"]);
     }
 
     async fn ranking_fixture(docs: &[(&str, &str)]) -> (tempfile::TempDir, SearchIndex) {

@@ -1154,10 +1154,10 @@ checks:
     - scripts/lib/fence-violation-stream.sudoers-command
     - src-tauri/build-assets.json
     - src-tauri/packs/axon/services/**
-    - src-tauri/packs/core/recipes/**
     - src-tauri/resources/schemas/**
     - src-tauri/thread_migrations/**
     - src-tauri/turso_migrations/**
+    - src-tauri/vendor/cpace/**
     - scripts/mirror-os.ts
     - scripts/mirror-os.allow
     - scripts/check-mirror-guard.ts
@@ -1215,13 +1215,24 @@ checks:
     - examples/llm-host/**
     # The check builds the whole public mirror, so any published crate or any
     # file MIRROR_ASSETS (scripts/mirror-os.ts) carries can break it.
+    # scripts/mirror-os.test.ts holds this list to them.
     - src-tauri/build-assets.json
     - src-tauri/os/**
+    - src-tauri/vendor/cpace/**
+    - src-tauri/packs/axon/services/**
+    - src-tauri/*/Cargo.toml
+    - docs/search.md
+    - docs/security/operator-act-encoding.md
     - fixtures/approvals/**
+    - fixtures/executor-protocol-ledger-cases.json
+    - fixtures/executor-protocol-peers/**
     - fixtures/pq/**
+    - fixtures/run-admission/**
+    - packages/runtime-files.json
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
-    - src-tauri/packs/core/recipes/**
+    - packages/ui/src/generated/query-keys.json
+    - scripts/cache-wrapper.sh
     - src-tauri/resources/schemas/**
     - src-tauri/thread_migrations/**
     - src-tauri/turso_migrations/**
@@ -1703,7 +1714,7 @@ checks:
     # so two evaluations of one tree against different bases can run different
     # tests: the change is part of the verdict, and the key must name it.
     baseRelative: true
-    # What the main cadence and manual runs execute. The scoped form selects
+    # What the main cadence and whole-suite requests execute. The scoped form selects
     # from the branch's changed files; on main's tip there are none, and its
     # empty selection would never qualify as main's row.
     fullCommand: bun run test:frontend
@@ -2437,8 +2448,9 @@ approvedCommands:
       lands that one commit on main, then rebuilds and reinstalls the desktop app
       at exactly that commit. After the landing it also tags v{version}, builds, signs and
       notarizes Cairn {version} on Cairn's publisher machines (Windows in GitHub Actions on
-      the tag), and publishes it publicly at github.com/bleugreenlab/cairn as the latest
-      release, which macOS and Windows installs on the stable update channel can then update to.
+      the tag), and publishes each platform publicly at github.com/bleugreenlab/cairn as it
+      finishes, without waiting for the others. It becomes the latest release, which macOS
+      and Windows installs on the stable update channel can then update to.
     params:
       version:
         type: releaseVersion
@@ -2455,10 +2467,11 @@ approvedCommands:
     label: Publish Cairn's release
     consequence: >-
       Releases Cairn v{version} from its tag on main, or else from the accepted "Bump version
-      to {version}" commit. Rebuilds only the targets not already on the release's draft; a
-      failed Windows build needs its GitHub job re-run for the tag first. Then publishes
-      Cairn {version} publicly at github.com/bleugreenlab/cairn as the latest release, which
-      macOS and Windows installs on the stable update channel can then update to.
+      to {version}" commit. Rebuilds only the targets not already on the release; a failed
+      Windows build needs its GitHub job re-run for the tag first. Publishes each platform of
+      Cairn {version} publicly at github.com/bleugreenlab/cairn as it finishes. It becomes the
+      latest release unless a newer one is out, and macOS and Windows installs on the stable
+      update channel can then update to it.
     params:
       version:
         type: releaseVersion

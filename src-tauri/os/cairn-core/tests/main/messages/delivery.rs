@@ -227,6 +227,74 @@ async fn replayed_system_direct_retains_wake_only_for_a_pending_push() {
     assert_eq!(send().await.unwrap(), (id, Wake::Passive, false));
 }
 
+#[tokio::test]
+async fn a_newer_notice_replaces_only_undelivered_ones_of_its_family() {
+    let db = migrated_db().await;
+    seed_thread_session_run(&db).await;
+    let send = |family: &'static str, member: &'static str| {
+        let db = &db;
+        async move {
+            db.write(|conn| {
+                Box::pin(async move {
+                    insert_latest_system_direct_push_conn(
+                        conn,
+                        "job-thread",
+                        None,
+                        member,
+                        DeliveryUrgency::Passive,
+                        family,
+                        member,
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap()
+            .2
+        }
+    };
+    let pending = || {
+        let db = &db;
+        async move {
+            db.query_all(
+                "SELECT \"key\" FROM attention_pushes WHERE delivered_event_id IS NULL ORDER BY \"key\"",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let key = |suffix: &str| system_direct_once_push_key(suffix);
+
+    assert!(send("carry:a_b:clean:", "base-0").await);
+    db.execute("UPDATE attention_pushes SET delivered_event_id='event'", ())
+        .await
+        .unwrap();
+    assert!(send("carry:a_b:clean:", "base-1").await);
+    assert!(send("carry:axb:clean:", "base-1").await);
+    assert!(send("carry:a_b:conflicted:", "base-1").await);
+    assert!(send("carry:a_b:clean:", "base-2").await);
+    let expected = vec![
+        key("carry:a_b:clean:base-2"),
+        key("carry:a_b:conflicted:base-1"),
+        key("carry:axb:clean:base-1"),
+    ];
+    assert_eq!(pending().await, expected);
+
+    assert!(!send("carry:a_b:clean:", "base-1").await);
+    assert_eq!(pending().await, expected, "a replay replaces nothing");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM attention_pushes WHERE delivered_event_id='event'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM messages").await, 5);
+}
+
 async fn seed_thread_session_run(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)

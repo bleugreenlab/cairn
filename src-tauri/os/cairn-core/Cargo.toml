@@ -12,6 +12,7 @@ keywords = ["agent", "orchestration", "mcp"]
 [dependencies]
 anyhow = "1.0"
 cairn-embeddings = { path = "../cairn-embeddings" }
+cairn-tenets = { path = "../cairn-tenets" }
 cairn-domain = { path = "../cairn-domain" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-checks = { path = "../cairn-checks" }
@@ -93,7 +94,7 @@ bytes = "1"
 # copy: TLS features are declared here, never inherited.
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 async-trait = "0.1"
-cairn-common = { path = "../cairn-common", features = ["pq-sig"] }
+cairn-common = { path = "../cairn-common", features = ["approval-verification", "pq-sig"] }
 cairn-uri = { path = "../cairn-uri" }
 # Every TLS client this crate builds takes its trust config from here: the
 # platform root store is loaded once per process, never inside a task's poll.
@@ -156,9 +157,8 @@ lsp-types = "0.97"
 matfile = "0.5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 
-# OS keychain access for MCP server secrets. Backend is selected per target so a
-# Finder-launched app (minimal process env) still resolves token-bearing
-# servers. Declared per-target to avoid pulling secret-service/dbus deps into
+# OS keychain access for the secret store migration and inference deployment
+# keys. Declared per-target to avoid pulling secret-service/dbus deps into
 # the macOS/Windows builds.
 # sha2 0.10 gates ARM SHA instructions behind asm; sha2-asm rejects Windows.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
@@ -175,12 +175,14 @@ security-framework = "3"
 # timeout ends git's transport and credential helpers too.
 process-wrap = { version = "10.0.1", default-features = false, features = ["job-object", "kill-on-drop", "process-group", "process-session", "tokio1"] }
 keyring = { version = "3", features = ["windows-native"] }
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation"] }
 
-# Linux: keyring (secret-service) for MCP secrets + landlock for the OS-level
+# Linux: keyring (secret-service) for the same, + landlock for the OS-level
 # worktree-fence sandbox (origin/main).
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["async-secret-service", "crypto-rust", "async-io"] }
+# Lists the items the secret store migration moves, which `keyring` cannot do.
+secret-service = { version = "4", features = ["rt-async-io-crypto-rust"] }
 
 # Process enumeration for the worktree process reaper (execution::teardown /
 # worktree_gc): resolve each pid's cwd to SIGKILL detached process trees rooted
@@ -196,6 +198,7 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+cairn-tenets = { path = "../cairn-tenets", features = ["test-utils"] }
 cairn-checks = { path = "../cairn-checks", features = ["test-utils"] }
 cairn-fleet = { path = "../cairn-fleet", features = ["test-utils"] }
 cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
@@ -237,7 +240,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [features]
 internal-api = ["cairn-fleet/internal-api", "cairn-embeddings/internal-api"]
-test-utils = ["cairn-embeddings/test-utils", "cairn-checks/test-utils", "cairn-config/test-utils", "cairn-core-base/test-utils", "cairn-fleet/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils", "cairn-storage/test-utils"]
+test-utils = ["cairn-embeddings/test-utils", "cairn-tenets/test-utils", "cairn-domain/test-utils", "cairn-checks/test-utils", "cairn-config/test-utils", "cairn-core-base/test-utils", "cairn-fleet/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils", "cairn-storage/test-utils"]
 
 [[example]]
 name = "compute_vibe_axes"

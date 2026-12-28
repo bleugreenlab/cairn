@@ -1,6 +1,10 @@
 use super::*;
 use cairn_common::executor_protocol::PublicationKind;
-use cairn_db::storage::publications::CarriedPublish;
+use cairn_db::storage::publications::{
+    platform_status, platforms_summary, CarriedPublish, RELEASE_PLATFORMS,
+};
+use futures_util::{FutureExt as _, StreamExt as _};
+use std::collections::BTreeSet;
 
 use crate::config::project_settings::{DesktopBuilder, DesktopPublishSettings};
 use crate::messages::queued::DeliveryUrgency;
@@ -33,7 +37,7 @@ pub fn release_lag(
         return None;
     }
     Some(format!(
-        "main has been at Cairn {version} for {} hours since its bump landed, and no desktop release of it is verified public or running. Accept the declared `release` for {version} to publish it.",
+        "main has been at Cairn {version} for {} hours since its bump landed, and no desktop release of it is verified public on every platform or running. Accept the declared `release` for {version} to publish it.",
         waited.as_secs() / 3600
     ))
 }
@@ -283,6 +287,120 @@ pub(super) struct Release<'a> {
     pub windows_bound: Duration,
 }
 
+struct Carried {
+    target: String,
+    from: String,
+    assets: Vec<LegAsset>,
+    artifact_location: Option<String>,
+}
+
+impl From<CarriedPublish> for Carried {
+    fn from(earlier: CarriedPublish) -> Self {
+        Self {
+            from: format!("publication {}", earlier.publication_id),
+            target: earlier.target,
+            assets: earlier.assets,
+            artifact_location: earlier.artifact_location,
+        }
+    }
+}
+
+struct PublicTarget {
+    triple: &'static str,
+    assets: Vec<LegAsset>,
+    live: bool,
+}
+
+#[derive(Default)]
+struct PublicRelease {
+    url: Option<String>,
+    targets: Vec<PublicTarget>,
+}
+
+impl PublicRelease {
+    fn read(plan: &Value) -> Result<Option<Self>, String> {
+        if plan["published"] != true {
+            return Ok(None);
+        }
+        let mut targets = Vec::new();
+        for entry in plan["targets"].as_array().into_iter().flatten() {
+            let Some(triple) = DESKTOP_TARGETS
+                .into_iter()
+                .find(|triple| entry["target"] == *triple)
+            else {
+                continue;
+            };
+            if entry["published"].is_null() {
+                continue;
+            }
+            targets.push(PublicTarget {
+                triple,
+                assets: serde_json::from_value(entry["published"]["assets"].clone())
+                    .map_err(|error| format!("the plan's published {triple} assets: {error}"))?,
+                live: entry["published"]["live"] == true,
+            });
+        }
+        Ok(Some(Self {
+            url: plan["releaseUrl"].as_str().map(str::to_string),
+            targets,
+        }))
+    }
+
+    // WHY: A tag cut before releases could be partial has a plan that names no published targets,
+    // and its release was only ever made public whole.
+    fn complete(&self) -> bool {
+        self.targets.is_empty()
+            || DESKTOP_TARGETS.iter().all(|triple| {
+                self.targets
+                    .iter()
+                    .any(|held| held.triple == *triple && held.live)
+            })
+    }
+
+    fn live(&self) -> BTreeMap<&'static str, Vec<LegAsset>> {
+        self.targets
+            .iter()
+            .filter(|held| held.live)
+            .map(|held| (held.triple, held.assets.clone()))
+            .collect()
+    }
+
+    fn carried(&self) -> Vec<Carried> {
+        self.targets
+            .iter()
+            .map(|held| Carried {
+                target: held.triple.into(),
+                from: "the public release".into(),
+                assets: held.assets.clone(),
+                artifact_location: self.url.clone(),
+            })
+            .collect()
+    }
+}
+
+fn pass_name<'a>(targets: impl Iterator<Item = &'a &'static str>) -> String {
+    let held: BTreeSet<&str> = targets.copied().collect();
+    if held.len() == RELEASE_PLATFORMS.len() {
+        return ALL_TARGETS.into();
+    }
+    RELEASE_PLATFORMS
+        .iter()
+        .filter(|platform| held.contains(platform.triple))
+        .map(|platform| platform.name)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn label_of(triple: &str) -> &str {
+    RELEASE_PLATFORMS
+        .iter()
+        .find(|platform| platform.triple == triple)
+        .map_or(triple, |platform| platform.label)
+}
+
+const FIRST_PASS_SEQ: i64 = 100;
+const COMPLETE_PASS_SEQ: i64 = 1_000;
+
 struct TargetOutcome {
     published: bool,
     assets: Vec<LegAsset>,
@@ -389,31 +507,54 @@ impl Release<'_> {
                 .await
                 .map_err(|error| error.to_string())?;
             }
-            let published =
-                !self.rehearsal() && document.is_some_and(|document| document["published"] == true);
-            if published && self.dev() {
-                self.lay_out(&[(ALL_TARGETS, "verify")], 1).await?;
-                self.verify().await?
-            } else if published {
-                self.lay_out(&[(ALL_TARGETS, "tag"), (ALL_TARGETS, "verify")], 1)
-                    .await?;
-                self.resume().await?
-            } else {
-                let carried = if self.rehearsal() {
-                    Vec::new()
-                } else {
-                    ledger::earlier_desktop_publishes(
-                        &self.actor.db,
-                        &self.publication.project_id,
-                        self.version(),
-                        self.commit,
-                        &self.publication.id,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                };
-                self.lay_out(&self.layout(&carried), 1).await?;
-                self.legs(&carried).await?
+            let public = match document.filter(|_| !self.rehearsal()) {
+                Some(document) => PublicRelease::read(document)?,
+                None => None,
+            };
+            match public {
+                Some(_) if self.dev() => {
+                    self.lay_out(&[(ALL_TARGETS, "verify")], 1).await?;
+                    self.verify(ALL_TARGETS).await?
+                }
+                Some(public) if public.complete() => {
+                    self.lay_out(&[(ALL_TARGETS, "tag"), (ALL_TARGETS, "verify")], 1)
+                        .await?;
+                    self.resume().await?
+                }
+                public => {
+                    let carried: Vec<Carried> = match &public {
+                        Some(public) => public.carried(),
+                        None if self.rehearsal() => Vec::new(),
+                        None => ledger::earlier_desktop_publishes(
+                            &self.actor.db,
+                            &self.publication.project_id,
+                            self.version(),
+                            self.commit,
+                            &self.publication.id,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(Carried::from)
+                        .collect(),
+                    };
+                    self.lay_out(&self.layout(&carried, public.as_ref()), 1)
+                        .await?;
+                    if self.rehearsal() || self.dev() {
+                        self.legs(&carried).await?
+                    } else {
+                        self.lay_out(
+                            &[
+                                (ALL_TARGETS, "combine"),
+                                (ALL_TARGETS, "publish"),
+                                (ALL_TARGETS, "verify"),
+                            ],
+                            COMPLETE_PASS_SEQ,
+                        )
+                        .await?;
+                        self.release_as_ready(&carried, public).await?
+                    }
+                }
             }
         };
         if self.actor.interrupted.load(Ordering::SeqCst) {
@@ -431,17 +572,13 @@ impl Release<'_> {
             None => {
                 if !self.rehearsal() {
                     let published = if self.dev() {
-                        "published to the dev channel"
+                        "published to the dev channel and verified"
                     } else {
-                        "published as the latest release"
+                        "published and verified for macOS, Linux and Windows"
                     };
                     self.effects
                         .notify(
-                            format!(
-                                "Cairn {} is {published} and verified: {}",
-                                self.version(),
-                                self.uri()
-                            ),
+                            format!("Cairn {} is {published}: {}", self.version(), self.uri()),
                             DeliveryUrgency::Passive,
                             self.notice_key("released"),
                         )
@@ -451,9 +588,7 @@ impl Release<'_> {
             }
             Some(stop) => {
                 let deferred = LegVerdict::Deferred(format!("deferred: {stop}"));
-                let legs = ledger::legs(&self.actor.db, &self.publication.id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let legs = self.recorded_legs().await?;
                 for row in legs.iter().filter(|row| row.state == "queued") {
                     settle_leg(
                         self.actor,
@@ -464,9 +599,28 @@ impl Release<'_> {
                     )
                     .await?;
                 }
+                if !self.rehearsal() && !self.dev() {
+                    let legs = self.recorded_legs().await?;
+                    if RELEASE_PLATFORMS
+                        .iter()
+                        .any(|platform| platform_status(&legs, platform).is_public())
+                    {
+                        return Ok(format!(
+                            "Cairn {} partially released: {} ({stop})",
+                            self.version(),
+                            platforms_summary(&legs)
+                        ));
+                    }
+                }
                 Ok(format!("Cairn {} {what} stopped: {stop}", self.version()))
             }
         }
+    }
+
+    async fn recorded_legs(&self) -> Result<Vec<PublicationLeg>, String> {
+        ledger::legs(&self.actor.db, &self.publication.id)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn lay_out(&self, rows: &[(&str, &str)], first: i64) -> Result<(), String> {
@@ -484,7 +638,11 @@ impl Release<'_> {
         Ok(())
     }
 
-    fn layout(&self, carried: &[CarriedPublish]) -> Vec<(&'static str, &'static str)> {
+    fn layout(
+        &self,
+        carried: &[Carried],
+        public: Option<&PublicRelease>,
+    ) -> Vec<(&'static str, &'static str)> {
         let mut rows = Vec::new();
         if self.rehearsal() {
             for target in self.fleet_targets() {
@@ -526,12 +684,12 @@ impl Release<'_> {
                 rows.extend(target.phases.iter().map(|leg| (target.spec.triple, *leg)));
             }
         }
-        rows.push((WINDOWS, "build"));
-        rows.extend(
-            ["mirror", "combine", "publish", "verify"]
-                .into_iter()
-                .map(|leg| (ALL_TARGETS, leg)),
-        );
+        if !public.is_some_and(|public| public.live().contains_key(WINDOWS)) {
+            rows.push((WINDOWS, "build"));
+        }
+        if public.is_none() {
+            rows.push((ALL_TARGETS, "mirror"));
+        }
         rows
     }
 
@@ -539,16 +697,16 @@ impl Release<'_> {
         if self.tag(false).await?.is_none() {
             return Ok(Some("the tag was not pushed".into()));
         }
-        self.verify().await
+        self.verify(ALL_TARGETS).await
     }
 
-    async fn verify(&self) -> Result<Option<String>, String> {
+    async fn verify(&self, pass: &str) -> Result<Option<String>, String> {
         let (verify, _) = self
             .place(
-                ALL_TARGETS,
+                pass,
                 "verify",
                 &[],
-                self.command("verify", None),
+                self.pass_command("verify", pass),
                 SHORT_TIMEOUT_MS,
                 Vec::new(),
             )
@@ -557,7 +715,7 @@ impl Release<'_> {
             .then(|| "the public release did not verify".to_string()))
     }
 
-    async fn legs(&self, carried: &[CarriedPublish]) -> Result<Option<String>, String> {
+    async fn legs(&self, carried: &[Carried]) -> Result<Option<String>, String> {
         if self.rehearsal() {
             let outcomes = futures_util::future::join_all(
                 self.fleet_targets()
@@ -572,44 +730,179 @@ impl Release<'_> {
             }
             return Ok(None);
         }
-        if self.dev() {
-            let mut expectation = BTreeMap::new();
-            for target in self.fleet_targets() {
-                let outcome = self.fleet_target(target, carried).await?;
-                if !outcome.published {
-                    return Ok(Some("a target did not publish".into()));
-                }
-                expectation.insert(target.spec.triple, outcome.assets);
+        let mut expectation = BTreeMap::new();
+        for target in self.fleet_targets() {
+            let outcome = self.fleet_target(target, carried).await?;
+            if !outcome.published {
+                return Ok(Some("a target did not publish".into()));
             }
-            return self.combine_and_verify(&expectation).await;
+            expectation.insert(target.spec.triple, outcome.assets);
         }
-        let Some(tag_bytes) = self.tag(true).await? else {
+        self.combine_and_verify(ALL_TARGETS, &expectation).await
+    }
+
+    async fn release_as_ready(
+        &self,
+        carried: &[Carried],
+        public: Option<PublicRelease>,
+    ) -> Result<Option<String>, String> {
+        let Some(tag_bytes) = self.tag(public.is_none()).await? else {
             return Ok(Some("the release tag was not ready for mirroring".into()));
         };
-        let (fleet, windows) = futures_util::future::join(
-            futures_util::future::join_all(
-                FLEET_TARGETS
-                    .iter()
-                    .map(|target| self.fleet_target(target, carried)),
-            ),
-            self.windows(),
+        let mut to_mirror = public.is_none().then_some(tag_bytes);
+        let mut ready = public.map(|public| public.live()).unwrap_or_default();
+        let mut attempted = ready.len();
+        let mut seq = FIRST_PASS_SEQ;
+        let mut announced = false;
+        let halted = AtomicBool::new(false);
+
+        let mut targets = futures_util::stream::FuturesUnordered::new();
+        for target in &FLEET_TARGETS {
+            let triple = target.spec.triple;
+            if ready.contains_key(triple) {
+                self.fleet_target(target, carried).await?;
+                continue;
+            }
+            targets.push(async move { (triple, self.fleet_target(target, carried).await) }.boxed());
+        }
+        if !ready.contains_key(WINDOWS) {
+            targets.push(async { (WINDOWS, self.windows(&halted).await) }.boxed());
+        }
+
+        let mut running = None;
+        if !ready.is_empty() {
+            let pass = pass_name(ready.keys());
+            self.lay_out(&[(pass.as_str(), "verify")], seq).await?;
+            seq += 1;
+            running = Some(async move { (self.verify(&pass).await, pass) }.boxed());
+        }
+        let mut unpublished: Vec<&str> = Vec::new();
+        let mut pass_stop: Option<String> = None;
+        let mut broken: Option<String> = None;
+        loop {
+            let mut arrived = Vec::new();
+            // WHY: targets that finished together share one pass.
+            while let Some(Some(next)) = targets.next().now_or_never() {
+                arrived.push(next);
+            }
+            if arrived.is_empty() {
+                let stopping = broken.is_some()
+                    || halted.load(Ordering::SeqCst)
+                    || self.actor.interrupted.load(Ordering::SeqCst);
+                if running.is_none() && ready.len() > attempted && !stopping {
+                    attempted = ready.len();
+                    let expectation = ready.clone();
+                    let pass = pass_name(expectation.keys());
+                    let mirror = to_mirror.take();
+                    if pass != ALL_TARGETS {
+                        self.lay_out(
+                            &[
+                                (pass.as_str(), "combine"),
+                                (pass.as_str(), "publish"),
+                                (pass.as_str(), "verify"),
+                            ],
+                            seq,
+                        )
+                        .await?;
+                        seq += 3;
+                    }
+                    let halted = &halted;
+                    running = Some(
+                        async move {
+                            if let Some(bytes) = mirror {
+                                match self.mirror(bytes).await {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        halted.store(true, Ordering::SeqCst);
+                                        return (Ok(Some("mirror did not succeed".into())), pass);
+                                    }
+                                    Err(error) => return (Err(error), pass),
+                                }
+                            }
+                            (self.combine_and_verify(&pass, &expectation).await, pass)
+                        }
+                        .boxed(),
+                    );
+                }
+                if running.is_none() && targets.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    Some(next) = targets.next(), if !targets.is_empty() => arrived.push(next),
+                    (outcome, pass) = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
+                        running = None;
+                        match outcome {
+                            Ok(stop) => {
+                                let verified = stop.is_none();
+                                pass_stop = stop.map(|stop| {
+                                    if pass == ALL_TARGETS { stop } else { format!("{pass}: {stop}") }
+                                });
+                                if pass != ALL_TARGETS {
+                                    self.report_progress(verified && !announced).await?;
+                                    announced |= verified;
+                                }
+                            }
+                            Err(error) => {
+                                halted.store(true, Ordering::SeqCst);
+                                broken.get_or_insert(error);
+                            }
+                        }
+                    }
+                }
+            }
+            for (triple, outcome) in arrived {
+                match outcome {
+                    Ok(outcome) if outcome.published => {
+                        ready.insert(triple, outcome.assets);
+                    }
+                    Ok(_) => unpublished.push(label_of(triple)),
+                    Err(error) => {
+                        halted.store(true, Ordering::SeqCst);
+                        broken.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = broken {
+            return Err(error);
+        }
+        unpublished.sort_unstable();
+        let mut stops: Vec<String> = pass_stop.into_iter().collect();
+        if !unpublished.is_empty() {
+            stops.push(format!("{} did not publish", unpublished.join(" and ")));
+        }
+        Ok((!stops.is_empty()).then(|| stops.join("; ")))
+    }
+
+    async fn report_progress(&self, announce: bool) -> Result<(), String> {
+        if self.actor.interrupted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let state = platforms_summary(&self.recorded_legs().await?);
+        ledger::record_progress(
+            &self.actor.db,
+            &self.publication.id,
+            &format!("Cairn {} so far: {state}", self.version()),
         )
-        .await;
-        let mut expectation = BTreeMap::new();
-        let mut published = true;
-        for (target, outcome) in FLEET_TARGETS
-            .iter()
-            .map(|target| target.spec.triple)
-            .zip(fleet)
-            .chain(std::iter::once((WINDOWS, windows)))
-        {
-            let outcome = outcome?;
-            published &= outcome.published;
-            expectation.insert(target, outcome.assets);
+        .await
+        .map_err(|error| error.to_string())?;
+        if announce {
+            self.effects
+                .notify(
+                    format!(
+                        "Cairn {} is public on its first platforms: {state}: {}",
+                        self.version(),
+                        self.uri()
+                    ),
+                    DeliveryUrgency::Passive,
+                    self.notice_key("partial"),
+                )
+                .await;
         }
-        if !published {
-            return Ok(Some("a target did not publish".into()));
-        }
+        Ok(())
+    }
+
+    async fn mirror(&self, tag_bytes: Vec<u8>) -> Result<bool, String> {
         let (mirror, _) = self
             .place(
                 ALL_TARGETS,
@@ -627,23 +920,21 @@ impl Release<'_> {
                 )],
             )
             .await?;
-        if mirror[0] != LegVerdict::Succeeded {
-            return Ok(Some("mirror did not succeed".into()));
-        }
-        self.combine_and_verify(&expectation).await
+        Ok(mirror[0] == LegVerdict::Succeeded)
     }
 
     async fn combine_and_verify<A: serde::Serialize>(
         &self,
+        pass: &str,
         expectation: &BTreeMap<&str, A>,
     ) -> Result<Option<String>, String> {
         let expectation = serde_json::to_string(expectation).map_err(|error| error.to_string())?;
         let (combined, _) = self
             .place(
-                ALL_TARGETS,
+                pass,
                 "combine",
                 &["publish"],
-                self.command("combine", None),
+                self.pass_command("combine", pass),
                 SHORT_TIMEOUT_MS,
                 vec![(EXPECT_ENV.into(), expectation)],
             )
@@ -652,9 +943,26 @@ impl Release<'_> {
             .iter()
             .any(|verdict| *verdict != LegVerdict::Succeeded)
         {
+            settle_leg(
+                self.actor,
+                self.publication,
+                pass,
+                "verify",
+                &LegVerdict::Deferred("deferred: the release was not published".into()),
+            )
+            .await?;
             return Ok(Some("the release was not published".into()));
         }
-        self.verify().await
+        self.verify(pass).await
+    }
+
+    fn pass_command(&self, leg: &str, pass: &str) -> String {
+        let command = self.command(leg, None);
+        if pass == ALL_TARGETS {
+            command
+        } else {
+            format!("{command} --pass {pass}")
+        }
     }
 
     fn command(&self, leg: &str, target: Option<&str>) -> String {
@@ -790,10 +1098,10 @@ impl Release<'_> {
         } else {
             "release"
         };
-        // WHY: The tag already stands; retrying polls the draft, but does not trigger another GitHub build.
+        // WHY: The tag already stands; retrying polls the release, but does not trigger another GitHub build.
         let retry = if target == WINDOWS {
             format!(
-                "\nTo retry: rerun the Windows GitHub job for v{0} (it uploads to the draft; a complete set of assets supersedes its failure marker), then accept `release` for {0}.",
+                "\nTo retry: rerun the Windows GitHub job for v{0} (it uploads to the release; a complete set of assets supersedes its failure marker), then accept `release` for {0}.",
                 self.version()
             )
         } else {
@@ -880,7 +1188,7 @@ impl Release<'_> {
     async fn fleet_target(
         &self,
         target: &FleetTarget,
-        carried: &[CarriedPublish],
+        carried: &[Carried],
     ) -> Result<TargetOutcome, String> {
         let triple = target.spec.triple;
         if let Some(carried) = carried.iter().find(|carried| carried.target == triple) {
@@ -914,7 +1222,7 @@ impl Release<'_> {
         })
     }
 
-    async fn carry(&self, carried: &CarriedPublish) -> Result<(), String> {
+    async fn carry(&self, carried: &Carried) -> Result<(), String> {
         let target = carried.target.as_str();
         let log = leg_log_path(
             &self.actor.config_dir,
@@ -923,9 +1231,9 @@ impl Release<'_> {
             "publish",
         );
         let text = format!(
-            "{}carried from publication {}, which published these assets to the draft at this commit\n",
+            "{}carried from {}, which already holds these assets at this commit\n",
             progress::CAIRN_LINE,
-            carried.publication_id
+            carried.from
         );
         if let Err(error) = tokio::fs::write(&log, text).await {
             log::warn!(
@@ -958,7 +1266,7 @@ impl Release<'_> {
         .map_err(|error| error.to_string())
     }
 
-    async fn windows(&self) -> Result<TargetOutcome, String> {
+    async fn windows(&self, halted: &AtomicBool) -> Result<TargetOutcome, String> {
         let started = tokio::time::Instant::now();
         loop {
             let (verdicts, documents) = self
@@ -982,22 +1290,29 @@ impl Release<'_> {
             let probed = !documents.is_empty();
             let waiting = matches!(verdict, LegVerdict::Deferred(_)) && probed;
             let interrupted = self.actor.interrupted.load(Ordering::SeqCst);
-            if waiting && !interrupted && started.elapsed() < self.windows_bound {
+            let stopped = halted.load(Ordering::SeqCst);
+            if waiting && !interrupted && !stopped && started.elapsed() < self.windows_bound {
                 tokio::time::sleep(self.windows_poll).await;
                 continue;
             }
             let verdict = match verdict {
                 LegVerdict::Deferred(reason) if waiting && !interrupted => {
-                    let bounded = LegVerdict::Deferred(format!(
-                        "deferred: the Windows GitHub job did not finish within {} minutes: {reason}",
-                        self.windows_bound.as_secs() / 60
-                    ));
+                    let bounded = LegVerdict::Deferred(if stopped {
+                        format!("deferred: the release stopped before Windows finished: {reason}")
+                    } else {
+                        format!(
+                            "deferred: the Windows GitHub job did not finish within {} minutes: {reason}",
+                            self.windows_bound.as_secs() / 60
+                        )
+                    });
                     settle_leg(self.actor, self.publication, WINDOWS, "build", &bounded).await?;
                     bounded
                 }
                 verdict => verdict,
             };
-            self.note(WINDOWS, "build", &verdict).await;
+            if !stopped {
+                self.note(WINDOWS, "build", &verdict).await;
+            }
             return Ok(TargetOutcome {
                 published: verdict == LegVerdict::Succeeded,
                 assets: assets_of(&target_documents(&documents, WINDOWS, "build"))

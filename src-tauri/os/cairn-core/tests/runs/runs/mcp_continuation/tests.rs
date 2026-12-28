@@ -51,7 +51,7 @@ fn state() -> McpContinuationState {
 
 #[test]
 fn the_persisted_row_holds_the_reference_and_never_the_resolved_value() {
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     let secret = "cont-Rt48Km19Zc03Qb";
     cairn_core::config::secrets::set_secret("mock", "CONT_TOKEN", secret).unwrap();
 

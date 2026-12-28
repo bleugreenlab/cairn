@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use cairn_platform::services::process::{ChildProcess, ProcessSpawner, SpawnConfig};
 
 use crate::codex::stack_sample::{PendingSample, SAMPLE_AFTER};
+use crate::codex::thread_progress::ThreadProgress;
 use crate::interface::session::{InputError, InterruptCause, ServerReply};
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
@@ -58,6 +59,7 @@ pub struct AppServerClient {
     log_dir: Option<PathBuf>,
     interrupt_causes: Arc<Mutex<HashMap<String, InterruptCause>>>,
     server_version: Option<String>,
+    thread_progress: ThreadProgress,
     write_failed: std::sync::atomic::AtomicBool,
 }
 
@@ -184,8 +186,13 @@ impl AppServerClient {
             log_dir,
             interrupt_causes: Arc::new(Mutex::new(HashMap::new())),
             server_version: None,
+            thread_progress: ThreadProgress::default(),
             write_failed: Default::default(),
         }
+    }
+
+    pub fn thread_progress(&self) -> &ThreadProgress {
+        &self.thread_progress
     }
 
     pub fn with_server_version(mut self, version: Option<String>) -> Self {

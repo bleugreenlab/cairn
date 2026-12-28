@@ -1,9 +1,10 @@
+use super::answer_with;
 use cairn_common::identity::PrincipalRef;
-use cairn_core::tenets::testing::*;
-use cairn_core::tenets::*;
 use cairn_core_base::run_context::AuthenticatedAgent;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_embeddings as embeddings;
+use cairn_tenets::testing::*;
+use cairn_tenets::*;
 const CHANNELS: &str = "t-channels";
 fn with_rationale(statement: &str, rationale: &str) -> Proposal {
     Proposal {
@@ -219,7 +220,11 @@ async fn only_the_proposing_thread_withdraws_and_only_before_a_verdict() {
 const STILL_PRIVATE: &str = "conditional tenet; the repo is still private";
 #[tokio::test]
 async fn only_the_proposing_thread_dismisses_evidence_once_and_with_a_reason() {
-    let db = judged_tenet("tenets-dismiss.db").await;
+    let db = judged_tenet(
+        "tenets-dismiss.db",
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+    )
+    .await;
     let source = "cairn://p/prj/5984";
 
     dismiss_as(&db, 1, CHANNELS, source, STILL_PRIVATE)
@@ -442,7 +447,19 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
         let db = &db;
         let emitter = &emitter;
         let number = both.number;
-        async move { add_supersedes(db, emitter, 30, PROJECT, number, &numbers, &principal).await }
+        async move {
+            add_supersedes(
+                db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                emitter,
+                30,
+                PROJECT,
+                number,
+                &numbers,
+                &principal,
+            )
+            .await
+        }
     };
     add(vec![missed.number], who.principal.clone())
         .await
@@ -1124,6 +1141,7 @@ async fn superseding_a_tenet_withdraws_its_waiting_rewording() {
 
     add_supersedes(
         &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         &CapturingEmitter::new(),
         40,
         PROJECT,

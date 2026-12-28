@@ -50,7 +50,6 @@ use super::project::{
     produce_project_issues, read_project, read_project_issues, read_project_reference,
     read_project_references, read_project_settings, read_projects,
 };
-use super::recipes::{read_recipe, read_recipes_collection};
 use super::settings::read_settings;
 use super::workflows::{read_workflow, read_workflows_collection};
 
@@ -2065,6 +2064,7 @@ pub async fn produce_cairn_resource(
                 | CairnResource::ProjectMetrics { .. }
                 | CairnResource::ThreadMetrics { .. }
                 | CairnResource::ProjectMetric { .. }
+                | CairnResource::ProjectRoadmaps { .. }
                 | CairnResource::ProjectImpact { .. }
                 | CairnResource::NodeImpact { .. }
         );
@@ -4186,6 +4186,14 @@ async fn render_resource_body(
             super::metrics::read_metric(orch, &project, &name, &params).await
         })
         .await?,
+        CairnResource::ProjectRoadmaps { project } => off_frame(|| async move {
+            super::roadmaps::read_project_roadmaps(orch, &project, &params).await
+        })
+        .await?,
+        CairnResource::ProjectRoadmap { project, slug } => off_frame(|| async move {
+            super::roadmaps::read_roadmap(orch, &project, &slug, &params).await
+        })
+        .await?,
         CairnResource::ThreadMetrics { project, home } => off_frame(|| async move {
             super::metrics::read_thread_metrics(orch, &project, &home, &params).await
         })
@@ -4503,34 +4511,6 @@ async fn render_resource_body(
                 ReadLimits::for_request(request),
             )
             .await
-        }).await?,
-        CairnResource::Recipes => off_frame(|| async move {
-            if let Some(error) = reject_query_params("recipes", &params) {
-                Err(error)
-            } else {
-                read_recipes_collection(orch, request, None).await
-            }
-        }).await?,
-        CairnResource::Recipe { recipe_id } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("recipe", &params) {
-                Err(error)
-            } else {
-                read_recipe(orch, request, &recipe_id, None).await
-            }
-        }).await?,
-        CairnResource::ProjectRecipes { project } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("project recipes", &params) {
-                Err(error)
-            } else {
-                read_recipes_collection(orch, request, Some(&project)).await
-            }
-        }).await?,
-        CairnResource::ProjectRecipe { project, recipe_id } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("project recipe", &params) {
-                Err(error)
-            } else {
-                read_recipe(orch, request, &recipe_id, Some(&project)).await
-            }
         }).await?,
         CairnResource::Workflows => off_frame(|| async move {
             if let Some(error) = reject_query_params("workflows", &params) {
@@ -5541,7 +5521,7 @@ async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -
     let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .ok()?;
-    cairn_core::tenets::proposing_thread_id(&db, &project_id, key)
+    cairn_tenets::proposing_thread_id(&db, &project_id, key)
         .await
         .ok()
         .flatten()
@@ -5853,7 +5833,6 @@ mod tests {
             ("posts.rs", include_str!("posts.rs")),
             ("project_map.rs", include_str!("project_map.rs")),
             ("publications.rs", include_str!("publications.rs")),
-            ("recipes.rs", include_str!("recipes.rs")),
             ("spend.rs", include_str!("spend.rs")),
             ("tenets.rs", include_str!("tenets.rs")),
             ("threads.rs", include_str!("threads.rs")),
@@ -5981,6 +5960,12 @@ mod tests {
                 "pid_line",
                 1,
                 "one unavailable instance in a PID listing",
+            ),
+            (
+                "event_endpoints.rs",
+                "secret_line",
+                1,
+                "whether one endpoint's secret is held, on a page that is otherwise readable",
             ),
         ];
         let function =
@@ -7446,7 +7431,7 @@ line2', X'0001020AFF', 2.5),
             crate::test_support::test_surface_ports(),
         )
         .build();
-        let imported = cairn_core::tenets::import_thread_rulings(
+        let imported = cairn_tenets::import_thread_rulings(
             &orch.db,
             &*orch.services.emitter,
             orch.services.clock.now(),

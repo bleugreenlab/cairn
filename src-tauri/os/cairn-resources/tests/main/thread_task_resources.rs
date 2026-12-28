@@ -140,3 +140,138 @@ async fn an_unknown_thread_task_is_refused_by_its_own_address() {
         "a missing task should be named under its thread: {result}"
     );
 }
+
+#[tokio::test]
+async fn thread_refusal_links_open_the_addressed_contract() {
+    use cairn_mcp::handlers::read::batch::testing::read_batch_text;
+
+    let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
+    seed_thread_with_task(&db).await;
+    db.execute_script(
+        "INSERT INTO threads (id, project_id, parent_thread_id, name, status, attention, created_at, updated_at)
+         VALUES ('child', 'project-cairn', 'th', 'latency', 'active', 'none', 1, 1);
+         INSERT INTO jobs (id, thread_id, project_id, status, uri_segment, node_name, created_at, updated_at)
+         VALUES ('child-session', 'child', 'project-cairn', 'running', 'thread', 'Thread', 1, 1);
+         INSERT INTO jobs (id, parent_job_id, project_id, status, uri_segment, node_name, created_at, updated_at)
+         VALUES ('child-task', 'child-session', 'project-cairn', 'running', 'probe', 'Explore', 2, 2);"
+            .to_string(),
+    )
+    .await
+    .unwrap();
+
+    let parent = format!("cairn://p/{PROJECT}/{THREAD}");
+    let child = format!("{parent}/latency");
+    for thread in [&parent, &child] {
+        let task = format!("{thread}/task/{TASK}");
+        for root in [thread, &task] {
+            let mut cases = vec![
+                (
+                    "messages",
+                    "replace",
+                    json!({}),
+                    "Unsupported resource mutation",
+                    "send direct message",
+                ),
+                (
+                    "messages",
+                    "append",
+                    json!({}),
+                    "Missing required payload key",
+                    "send direct message",
+                ),
+                (
+                    "messages",
+                    "append",
+                    json!({"content":"hi","zqxj":true}),
+                    "Unknown payload key",
+                    "send direct message",
+                ),
+                (
+                    "terminal/never-created",
+                    "create",
+                    json!({}),
+                    "Missing required payload key",
+                    "start terminal",
+                ),
+            ];
+            cases.push((
+                "browser/never-created",
+                "create",
+                json!({"zqxj":true}),
+                "Unknown payload key",
+                "open/ensure browser",
+            ));
+            if root == thread {
+                cases.push((
+                    "wakes",
+                    "append",
+                    json!({"subscribe":{"kind":"posts","zqxj":true}}),
+                    "not a wake filter key",
+                    "mode:\"append\"",
+                ));
+                for path in [
+                    "pages/never-created",
+                    "tools/never-created",
+                    "services/never-created",
+                    "scratch/never-created.txt",
+                ] {
+                    cases.push((
+                        path,
+                        "create",
+                        json!({}),
+                        "Missing required payload key",
+                        "mode:\"create\"",
+                    ));
+                }
+                cases.push((
+                    "repl/never-created",
+                    "create",
+                    json!({"zqxj":true}),
+                    "Unknown payload key",
+                    "start or resume REPL",
+                ));
+                cases.push((
+                    "db/intent/999999",
+                    "replace",
+                    json!({}),
+                    "Unsupported resource mutation",
+                    "delete this row",
+                ));
+            } else {
+                cases.push((
+                    "never-created",
+                    "delete",
+                    json!({}),
+                    "Unsupported resource mutation",
+                    "mode:\"create\"",
+                ));
+            }
+            for (path, mode, payload, reason, label) in cases {
+                let target = format!("{root}/{path}");
+                let raw = crate::callback_fixtures::change_resource(
+                    &orch,
+                    json!([{ "target": target, "mode": mode, "payload": payload }]),
+                )
+                .await;
+                let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let error = report["failures"][0]["error"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{raw}"));
+                assert!(error.contains(reason), "{error}");
+                for placeholder in ["PROJECT/NUMBER/EXEC/NODE", "{number}/{exec}/{node}"] {
+                    assert!(!error.contains(placeholder), "{error}");
+                }
+                let (examples, reference) = error
+                    .split_once(" Full contract: ")
+                    .unwrap_or_else(|| panic!("{error}"));
+                let reference = reference.split_once("?affordance=full.").unwrap().0;
+                let reference = format!("{reference}?affordance=full");
+                assert_eq!(reference, format!("{target}?affordance=full"));
+                assert!(examples.contains(&format!("target:{target:?}")), "{error}");
+                let read = read_batch_text(&orch, json!([reference])).await;
+                assert!(read.contains(label), "{read}");
+                assert!(read.contains(&format!("target:{target:?}")), "{read}");
+            }
+        }
+    }
+}

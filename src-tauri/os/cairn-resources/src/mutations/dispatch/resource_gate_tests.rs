@@ -615,3 +615,29 @@ fn a_post_comment_watch_uses_one_canonical_clause_for_its_lifecycle() {
             .contains(r#"{subscribe:{kind:"post",ref:"cairn://posts/1"}}"#));
     }
 }
+
+#[test]
+fn issue_artifact_refusals_keep_the_written_relative_contract_link() {
+    for address in [
+        "cairn://p/cairn/1/1/builder/result",
+        "cairn://p/cairn/1/1/builder/task/probe/result",
+    ] {
+        let resource = cairn_uri::parse_uri(address).unwrap();
+        let change = item("cairn:~/result", ChangeMode::Delete, None);
+        let refusal = gate_resource_change(0, &change, &resource)
+            .unwrap_err()
+            .error;
+        assert!(refusal.contains("See cairn://help for the full (resource, mode) mutation matrix."));
+        let contract = contract_for(resource.kind()).unwrap();
+        for spec in contract.mutations {
+            assert!(refusal.contains(spec.example), "{refusal}");
+        }
+        assert_eq!(
+            cairn_core::internal::resource_support::payload_keys::full_contract_ref(
+                &resource,
+                &change.target
+            ),
+            "cairn:~/result?affordance=full"
+        );
+    }
+}

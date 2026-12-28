@@ -1,10 +1,10 @@
-use cairn_core::config::secrets::mock_keychain;
+use cairn_core::security::secret_store::open_for_test;
 use cairn_core::web_providers::{store_credential, testing::*};
 use tempfile::TempDir;
 
 #[tokio::test]
 async fn a_search_from_no_run_does_not_initialize_the_provider() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     std::fs::create_dir_all(&config).unwrap();

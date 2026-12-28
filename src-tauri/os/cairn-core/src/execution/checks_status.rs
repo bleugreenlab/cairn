@@ -286,76 +286,56 @@ pub async fn armed_merge_checks_at_head(
     let (declared, applicable) = declared_and_applicable_at(orch, &db, job_id, &coords, head)
         .await
         .ok_or_else(|| format!("the checks contract at {head} is unreadable"))?;
-    let mut lanes = node_check_statuses_at_head(orch, job_id, head)
+    let suites = handoff::handoff_suites(&declared, applicable.as_ref());
+    // WHY: Open requests are read before the ledger: a request closes only after its verdict is
+    // recorded, so the reverse order could pair a closed retry with the failure it replaced.
+    let open = if suites.is_empty() {
+        Vec::new()
+    } else {
+        requests::open_requests_answering(&db, &coords.project_id, job_id, head).await?
+    };
+    let lanes = node_check_statuses_at_head(orch, job_id, head)
         .await
         .ok_or_else(|| format!("the check ledger at {head} is unavailable"))?;
-    lanes.retain(|lane| lane.when != CheckWhen::Handoff.as_str());
     let incidents = incidents_for_reds(&db, &coords.project_id, &lanes).await?;
+    let (handoff_lanes, lanes): (Vec<_>, Vec<_>) = lanes
+        .into_iter()
+        .partition(|lane| lane.when == CheckWhen::Handoff.as_str());
     let mut checks = armed_merge_checks(&lanes, &incidents);
-
-    let suites = handoff::handoff_suites(&declared, applicable.as_ref());
-    if suites.is_empty() {
-        return Ok(checks);
-    }
-    let receipts = requests::requests_of_cadence_at(&db, job_id, handoff::HANDOFF, head).await?;
-    let mut latest = HashMap::new();
-    for row in &receipts {
-        latest.entry(row.suite.as_str()).or_insert(row);
-    }
     for suite in suites {
-        let mut verdict = VerdictState::Unverified;
-        if let Some(row) = latest.get(suite.as_str()) {
-            if let Some(mut answer) = settled_handoff_answer(row) {
-                if let requests::CheckRequestAnswer::Complete { result } = &mut answer {
-                    result.observation_id = row.observation_id.clone();
-                }
-                let answer = requests::judged_answer(&db, &row.project_id, answer).await;
-                verdict = handoff_receipt(&suite, head, &answer);
-            }
-        }
-        match verdict {
-            VerdictState::Passed => {}
-            VerdictState::Failed => checks.failed.push(suite),
-            VerdictState::Unverified => checks.unverified.push(suite),
+        let mut requests = open.iter().filter(|row| row.suite == suite);
+        let lane = handoff_lanes.iter().find(|lane| lane.name == suite);
+        let gate = lane.map_or_else(
+            || GateLane::NoVerdict(LaneExistence::Absent.describe()),
+            handoff_gate_lane,
+        );
+        let red = matches!(gate, GateLane::Failed)
+            && !lane.is_some_and(|lane| red_is_mains(lane, &incidents));
+        let waits = match gate {
+            GateLane::NoVerdict(_) => true,
+            _ if red => requests.next().is_some(),
+            _ => requests.any(|row| {
+                row.cadence.as_deref() == Some(handoff::HANDOFF)
+                    && row.requester_job_id.as_deref() == Some(job_id)
+            }),
+        };
+        if waits {
+            checks.unverified.push(suite);
+        } else if red {
+            checks.failed.push(suite);
         }
     }
     Ok(checks)
 }
 
-fn settled_handoff_answer(
-    row: &crate::execution::checks::requests::CheckRequestRow,
-) -> Option<crate::execution::checks::requests::CheckRequestAnswer> {
-    use crate::execution::checks::requests::CheckRequestAnswer;
-
-    if row.state != "recorded" || row.cancel_requested_by.is_some() {
-        return None;
-    }
-    CheckRequestAnswer::of_settled(row)
-}
-
-fn handoff_receipt(
-    suite: &str,
-    head: &str,
-    answer: &crate::execution::checks::requests::CheckRequestAnswer,
-) -> VerdictState {
-    use crate::execution::checks::requests::CheckRequestAnswer;
-
-    let CheckRequestAnswer::Complete { result } = answer else {
-        return VerdictState::Unverified;
-    };
-    if result.commit_sha != head
-        || result.check_name != suite
-        || result.no_verdict.is_some()
-        || result.placement_unmet.is_some()
-    {
-        return VerdictState::Unverified;
-    }
-    if !result.passed {
-        VerdictState::Failed
-    } else if result.verified && result.not_recorded.is_none() && result.observation_ref.is_some() {
-        VerdictState::Passed
-    } else {
-        VerdictState::Unverified
+fn handoff_gate_lane(lane: &NodeCheckStatus) -> GateLane {
+    match gate_lane(lane) {
+        GateLane::Clear
+            if lane.state != NodeCheckState::Passed || lane.observation_id.is_none() =>
+        {
+            GateLane::NoVerdict(LaneExistence::Absent.describe())
+        }
+        gate => gate,
     }
 }
 
@@ -2713,7 +2693,7 @@ pub fn assemble_statuses(
                 .or(wave_board)
                 .and_then(|board| board.lane_phase(&name).executor);
             let notice = main_only
-                .then(|| main_only_notice(&name))
+                .then(|| MAIN_ONLY_NOTICE.to_string())
                 .or(handoff_notice);
             NodeCheckStatus {
                 observation_id: None,
@@ -2756,22 +2736,10 @@ pub fn assemble_statuses(
 }
 
 #[doc(hidden)]
-pub fn main_only_notice(name: &str) -> String {
-    format!(
-        "main cadence only: runs on the default branch after merges; \
-         a check request answers it on demand: append {{suite:\"{name}\",revision:\"<ref>\"}} \
-         to cairn:~/checks, then run waitFor on the request URI"
-    )
-}
+pub const MAIN_ONLY_NOTICE: &str = "main cadence only: runs on the default branch after merges";
 
 pub(crate) fn main_only_rollup(names: &[&str]) -> String {
-    format!(
-        "main cadence only ({}): {} \u{2014} these run on the default branch after merges; \
-         a check request answers one on demand: append {{suite:\"<name>\",revision:\"<ref>\"}} \
-         to cairn:~/checks, then run waitFor on the request URI",
-        names.len(),
-        names.join(", ")
-    )
+    format!("main cadence only ({}): {}", names.len(), names.join(", "))
 }
 
 #[doc(hidden)]
@@ -3963,96 +3931,79 @@ mod armed_merge_check_tests {
     use super::*;
 
     #[tokio::test]
-    async fn armed_merge_handoff_receipts_are_scoped_to_job_head_and_cadence() {
+    async fn open_requests_answer_at_the_exact_head_or_as_the_jobs_own_kept_handoff() {
         use crate::execution::checks::requests::{self, testing};
 
         let (_root, orch) = testing::row_fixture().await;
-        let exact = testing::insert_request(
-            &orch,
-            "running",
-            "cadence='handoff', commit_sha='head', number=1",
-        )
-        .await;
-        testing::insert_request(
-            &orch,
-            "recorded",
-            "cadence='handoff', commit_sha='other', number=2",
-        )
-        .await;
-        testing::insert_request(
-            &orch,
-            "recorded",
-            "cadence='carried', commit_sha='head', number=3",
-        )
-        .await;
-        testing::insert_request(
-            &orch,
-            "recorded",
-            "cadence='handoff', commit_sha='head', requester_job_id='x', number=4",
-        )
-        .await;
-        let rows = requests::requests_of_cadence_at(&orch.db.local, "j", "handoff", "head")
+        let mut expected = Vec::new();
+        for (state, set, counts) in [
+            ("running", "cadence='handoff', commit_sha='head'", true),
+            (
+                "queued",
+                "cadence='requested', commit_sha='head', requester_job_id='x'",
+                true,
+            ),
+            ("queued", "commit_sha='other'", false),
+            ("running", "cadence='handoff', commit_sha='other'", true),
+            (
+                "running",
+                "cadence='handoff', commit_sha='other', cancel_requested_by='newer'",
+                false,
+            ),
+            (
+                "running",
+                "cadence='handoff', commit_sha='other', requester_job_id='x'",
+                false,
+            ),
+            ("recorded", "commit_sha='head'", false),
+            ("queued", "commit_sha='head', project_id='q'", false),
+        ] {
+            let id = testing::insert_request(&orch, state, set).await;
+            if counts {
+                expected.push(id);
+            }
+        }
+        let mut open = requests::open_requests_answering(&orch.db.local, "p", "j", "head")
             .await
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, exact);
-        assert!(settled_handoff_answer(&rows[0]).is_none());
-        assert!(
-            requests::requests_of_cadence_at(&orch.db.local, "j", "handoff", "missing")
-                .await
-                .unwrap()
-                .is_empty()
-        );
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        open.sort();
+        expected.sort();
+        assert_eq!(open, expected);
     }
 
     #[test]
-    fn armed_merge_handoff_green_requires_verified_recorded_evidence_at_the_exact_head() {
-        use crate::execution::checks::requests::CheckRequestAnswer;
-
-        let answer_for = |passed, verified, observation: Option<&str>| {
-            serde_json::from_value::<CheckRequestAnswer>(serde_json::json!({
-                "state": "complete",
-                "result": {
-                    "checkName": "handoff-check",
-                    "commitSha": "head",
-                    "treeHash": "tree",
-                    "inputHash": "input",
-                    "environmentFingerprint": "environment",
-                    "observationRef": observation,
-                    "reusable": true,
-                    "disposition": "fresh",
-                    "passed": passed,
-                    "verified": verified,
-                    "outputTail": ""
-                }
-            }))
-            .unwrap()
+    fn a_handoff_lane_clears_only_on_a_verified_pass_that_cites_an_observation() {
+        let lane = |state, observation: Option<&str>| {
+            let mut lane = empty_status(
+                "heavy",
+                CheckPolicy::Advisory.as_str(),
+                CheckWhen::Handoff.as_str(),
+                state,
+            );
+            lane.observation_id = observation.map(str::to_string);
+            handoff_gate_lane(&lane)
         };
-        let green = answer_for(true, true, Some("cairn://p/project/check-observations/1"));
-        assert_eq!(
-            handoff_receipt("handoff-check", "head", &green),
-            VerdictState::Passed
-        );
-        assert_eq!(
-            handoff_receipt("handoff-check", "other", &green),
-            VerdictState::Unverified
-        );
-        assert_eq!(
-            handoff_receipt("other-suite", "head", &green),
-            VerdictState::Unverified
-        );
-        assert_eq!(
-            handoff_receipt("handoff-check", "head", &answer_for(true, true, None)),
-            VerdictState::Unverified
-        );
-        assert_eq!(
-            handoff_receipt(
-                "handoff-check",
-                "head",
-                &answer_for(false, false, Some("cairn://p/project/check-observations/1"))
-            ),
-            VerdictState::Failed
-        );
+        assert!(matches!(
+            lane(NodeCheckState::Passed, Some("observation")),
+            GateLane::Clear
+        ));
+        assert!(matches!(
+            lane(NodeCheckState::Failed, Some("observation")),
+            GateLane::Failed
+        ));
+        for (state, observation) in [
+            (NodeCheckState::Passed, None),
+            (NodeCheckState::NotApplicable, None),
+            (NodeCheckState::Unverified, Some("observation")),
+        ] {
+            assert!(
+                matches!(lane(state, observation), GateLane::NoVerdict(_)),
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

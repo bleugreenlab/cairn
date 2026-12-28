@@ -609,15 +609,10 @@ fn compile_execution(
         }
         None => ("declarative", settings.label()),
     };
-    let mut recipe = cairn_domain::ExecutionPresetFile {
-        cairn_version: 1,
+    let mut recipe = cairn_domain::ExecutionGraphSpec {
         name,
-        description: None,
-        bundles: Vec::new(),
-        system: worker.is_some(),
         branch_targets: branch_target
             .map_or_else(cairn_domain::default_branch_targets, |target| vec![target]),
-        execution: Default::default(),
     }
     .compile(&settings, worker)?;
     recipe.id = id.into();

@@ -39,7 +39,7 @@ struct LegacyItem {
 
 #[derive(Debug, Deserialize)]
 struct LegacyLock {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::skip_recipe_items")]
     items: Vec<LegacyItem>,
 }
 

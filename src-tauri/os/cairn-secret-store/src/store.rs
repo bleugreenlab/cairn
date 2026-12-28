@@ -9,11 +9,12 @@ use crate::custody::{KeyCustody, KeyRead};
 use crate::escrow::{
     EscrowKind, EscrowRecord, EscrowStatus, IssuedBy, RecoveryCodeRecord, RecoveryCodeStatus,
 };
-use crate::format::{self, GroupRecord, SlotRecord, StoreFile};
+use crate::format::{self, DeletedRecord, GroupRecord, SlotRecord, StoreFile};
 use crate::lease::{acquire_credential_lease, DEFAULT_LEASE_WAIT};
+use crate::migrate::Gates;
 use crate::model::{
-    Family, Locator, MigrationState, Presence, Scope, SecretRef, SlotMeta, SlotState, SlotValue,
-    SlotWrite, StoreError, Unavailable,
+    Expected, Family, GroupGeneration, Locator, MigrationState, Presence, Scope, SecretRef,
+    SlotMeta, SlotState, SlotValue, SlotWrite, StoreError, Unavailable,
 };
 use crate::recovery::{RecoveryCode, RecoveryKey};
 use crate::restore::{
@@ -79,7 +80,7 @@ struct Cached {
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 
-struct Shared {
+pub(crate) struct Shared {
     home: PathBuf,
     custody: Arc<dyn KeyCustody>,
     deadline: Duration,
@@ -87,10 +88,13 @@ struct Shared {
     changed: Condvar,
     cache: Mutex<Option<Cached>>,
     listener: Mutex<Option<Listener>>,
+    pub(crate) gates: Gates,
+    #[cfg(test)]
+    pub(crate) before_read_back: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub struct SealedFileStore {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 enum Outcome {
@@ -99,7 +103,7 @@ enum Outcome {
     KeyLost,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -128,6 +132,9 @@ impl SealedFileStore {
                 changed: Condvar::new(),
                 cache: Mutex::new(None),
                 listener: Mutex::new(None),
+                gates: Gates::default(),
+                #[cfg(test)]
+                before_read_back: Mutex::new(None),
             }),
         };
         let _ = store.shared.keys();
@@ -469,9 +476,46 @@ impl Shared {
         self.notify(changed);
     }
 
-    fn snapshot(self: &Arc<Self>) -> Result<Arc<StoreFile>, Unavailable> {
+    pub(crate) fn snapshot(self: &Arc<Self>) -> Result<Arc<StoreFile>, Unavailable> {
         let keys = self.keys()?;
         self.read_file(&keys)
+    }
+
+    pub(crate) fn read_back(self: &Arc<Self>) -> Result<ReadBack, Unavailable> {
+        #[cfg(test)]
+        if let Some(fault) = lock(&self.before_read_back).take() {
+            fault();
+        }
+        *lock(&self.cache) = None;
+        let keys = self.keys()?;
+        let file = self.read_file(&keys)?;
+        Ok(ReadBack {
+            shared: self.clone(),
+            keys,
+            file,
+        })
+    }
+
+    fn open_record(
+        &self,
+        keys: &Keys,
+        record: &SlotRecord,
+    ) -> Result<(SlotMeta, SlotValue), Unavailable> {
+        let meta = record.meta();
+        let Some(sealed) = record.sealed.as_deref() else {
+            return Err(needs_reentry(&meta));
+        };
+        let aad = format::value_aad(&keys.key_id, record);
+        let value = keys
+            .open_value(&aad, sealed)
+            .and_then(|plaintext| SlotValue::decode(&plaintext))
+            .ok_or_else(|| {
+                self.corrupt(&format!(
+                    "the value of slot {} does not open",
+                    meta.slot_ref
+                ))
+            })?;
+        Ok((meta, value))
     }
 
     fn read_file(&self, keys: &Keys) -> Result<Arc<StoreFile>, Unavailable> {
@@ -781,6 +825,24 @@ fn restrict(_file: &std::fs::File) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) struct ReadBack {
+    shared: Arc<Shared>,
+    keys: Arc<Keys>,
+    pub(crate) file: Arc<StoreFile>,
+}
+
+impl ReadBack {
+    pub(crate) fn open(
+        &self,
+        locator: &Locator,
+    ) -> Result<Option<(SlotMeta, SlotValue)>, Unavailable> {
+        match self.file.slots.iter().find(|slot| slot.is_at(locator)) {
+            None => Ok(None),
+            Some(record) => self.shared.open_record(&self.keys, record).map(Some),
+        }
+    }
+}
+
 struct LocalFile {
     exists: bool,
     metadata: Option<StoreFile>,
@@ -819,7 +881,7 @@ fn guidance() -> &'static str {
 
 pub struct Transaction<'a> {
     keys: &'a Keys,
-    file: StoreFile,
+    pub(crate) file: StoreFile,
     changed: bool,
 }
 
@@ -921,25 +983,55 @@ impl Transaction<'_> {
         true
     }
 
-    pub fn bump_group(&mut self, group: &str) -> u64 {
-        self.changed = true;
-        match self
+    pub fn bump_group(&mut self, group: &str) -> Result<GroupGeneration, StoreError> {
+        let bumped = match self
             .file
             .groups
             .iter_mut()
             .find(|record| record.group == group)
         {
             Some(record) => {
-                record.generation += 1;
-                record.generation
+                record.generation = record.generation.checked_add(1).ok_or_else(|| {
+                    StoreError::Invalid(format!("the generation of {group} is exhausted"))
+                })?;
+                let incarnation = record
+                    .incarnation
+                    .get_or_insert_with(|| GroupGeneration::first().incarnation);
+                GroupGeneration {
+                    incarnation: incarnation.clone(),
+                    counter: record.generation,
+                }
             }
             None => {
-                self.file.groups.push(GroupRecord {
-                    group: group.to_string(),
-                    generation: 1,
-                });
-                1
+                let first = GroupGeneration {
+                    counter: 1,
+                    ..GroupGeneration::first()
+                };
+                self.seed_group(group, first.clone());
+                first
             }
+        };
+        self.changed = true;
+        Ok(bumped)
+    }
+
+    pub fn seed_group(&mut self, group: &str, seed: GroupGeneration) -> bool {
+        if self.file.group(group).is_some() {
+            return false;
+        }
+        self.file.groups.push(GroupRecord {
+            group: group.to_string(),
+            incarnation: Some(seed.incarnation),
+            generation: seed.counter,
+        });
+        self.changed = true;
+        true
+    }
+
+    pub(crate) fn record_deleted(&mut self, source: &str, locator: &Locator) {
+        if !self.file.is_deleted(source, locator) {
+            self.file.deleted.push(DeletedRecord::new(source, locator));
+            self.changed = true;
         }
     }
 
@@ -967,6 +1059,11 @@ impl Transaction<'_> {
     }
 
     pub fn set_migration(&mut self, family: &str, state: MigrationState) {
+        if state == MigrationState::Done {
+            let before = self.file.deleted.len();
+            self.file.deleted.retain(|record| record.source != family);
+            self.changed |= self.file.deleted.len() != before;
+        }
         if self.file.migrations.get(family) != Some(&state) {
             self.file.migrations.insert(family.to_string(), state);
             self.changed = true;
@@ -981,11 +1078,15 @@ impl SecretBackend for SealedFileStore {
 
     fn lookup(&self, locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
         let file = self.shared.snapshot()?;
-        Ok(file
+        let found = file
             .slots
             .iter()
             .find(|slot| slot.is_at(locator))
-            .map(SlotRecord::meta))
+            .map(SlotRecord::meta);
+        if found.is_none() {
+            self.shared.gates.check_absent_slot(&file, locator)?;
+        }
+        Ok(found)
     }
 
     fn lookup_ref(&self, slot: &SecretRef) -> Result<Option<SlotMeta>, Unavailable> {
@@ -999,6 +1100,7 @@ impl SecretBackend for SealedFileStore {
 
     fn list(&self, family: Family, scope: Option<&Scope>) -> Result<Vec<SlotMeta>, Unavailable> {
         let file = self.shared.snapshot()?;
+        self.shared.gates.check_family(&file, family, scope)?;
         Ok(file
             .slots
             .iter()
@@ -1015,13 +1117,24 @@ impl SecretBackend for SealedFileStore {
         }
     }
 
-    fn group_generation(&self, group: &str) -> Result<u64, Unavailable> {
+    fn group_generation(&self, group: &str) -> Result<Option<GroupGeneration>, Unavailable> {
         let file = self.shared.snapshot()?;
-        Ok(file
-            .groups
-            .iter()
-            .find(|record| record.group == group)
-            .map_or(0, |record| record.generation))
+        let found = file.group(group).map(generation_of);
+        if found.is_none() {
+            self.shared.gates.check_absent_group(&file, group)?;
+        }
+        Ok(found)
+    }
+
+    fn ensure_group(&self, group: &str) -> Result<GroupGeneration, StoreError> {
+        if let Some(found) = self.group_generation(group)? {
+            return Ok(found);
+        }
+        self.write(|tx| {
+            self.shared.gates.check_absent_group(&tx.file, group)?;
+            tx.seed_group(group, GroupGeneration::first());
+            Ok(generation_of(tx.file.group(group).expect("a seeded group")))
+        })
     }
 
     fn unseal_slot(
@@ -1034,20 +1147,7 @@ impl SecretBackend for SealedFileStore {
         let Some(record) = file.slots.iter().find(|record| &record.slot_ref == slot) else {
             return Ok(None);
         };
-        let meta = record.meta();
-        let Some(sealed) = record.sealed.as_deref() else {
-            return Err(needs_reentry(&meta));
-        };
-        let aad = format::value_aad(&keys.key_id, record);
-        let value = keys
-            .open_value(&aad, sealed)
-            .and_then(|plaintext| SlotValue::decode(&plaintext))
-            .ok_or_else(|| {
-                self.shared.corrupt(&format!(
-                    "the value of slot {} does not open",
-                    meta.slot_ref
-                ))
-            })?;
+        let (meta, value) = self.shared.open_record(&keys, record)?;
         Ok(Some(Unsealed { meta, value }))
     }
 
@@ -1055,22 +1155,52 @@ impl SecretBackend for SealedFileStore {
         self.write(|tx| {
             let meta = tx.put(write)?;
             for group in groups {
-                tx.bump_group(group);
+                tx.bump_group(group)?;
             }
             Ok(meta)
         })
     }
 
+    fn put_if(
+        &self,
+        write: SlotWrite,
+        groups: &[&str],
+        expected: &Expected,
+    ) -> Result<Option<SlotMeta>, StoreError> {
+        self.write(|tx| {
+            let current = tx.lookup(&write.locator);
+            if current.as_ref().map(Expected::from).as_ref() != Some(expected) {
+                return Ok(None);
+            }
+            let meta = tx.put(write)?;
+            for group in groups {
+                tx.bump_group(group)?;
+            }
+            Ok(Some(meta))
+        })
+    }
+
     fn delete(&self, locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
         self.write(|tx| {
-            let removed = tx.delete(locator);
+            let mut removed = tx.delete(locator);
+            for (source, held) in self.shared.gates.originals_of(&tx.file, locator) {
+                tx.record_deleted(source, locator);
+                removed |= held;
+            }
             if removed {
                 for group in groups {
-                    tx.bump_group(group);
+                    tx.bump_group(group)?;
                 }
             }
             Ok(removed)
         })
+    }
+}
+
+fn generation_of(record: &GroupRecord) -> GroupGeneration {
+    GroupGeneration {
+        incarnation: record.incarnation.clone().unwrap_or_default(),
+        counter: record.generation,
     }
 }
 

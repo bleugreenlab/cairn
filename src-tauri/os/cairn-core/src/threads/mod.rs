@@ -212,7 +212,7 @@ pub(crate) async fn live_session_job_id_conn(
 pub(crate) const THREAD_KEEPS_NO_ARTIFACTS: &str = "A thread keeps no artifacts: its intent is `cairn:~/db/intent/1`, its running record `cairn:~/db/journal` (cairn://skills/thread-db); broadcast goes to `cairn://posts`.";
 
 pub fn thread_artifact_refusal(name: Option<&str>) -> String {
-    if name == Some(intent_import::RETIRED_ARC_NAME) {
+    if name == Some(cairn_core_base::threads::RETIRED_ARC_NAME) {
         format!("`cairn:~/arc` is retired. {THREAD_KEEPS_NO_ARTIFACTS}")
     } else {
         THREAD_KEEPS_NO_ARTIFACTS.to_string()

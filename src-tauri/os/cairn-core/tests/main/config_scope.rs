@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::models::{AgentConfig, CreateProject, Recipe, SkillConfig};
+use cairn_core::models::{AgentConfig, CreateProject, SkillConfig};
 use cairn_core_base::db::DbState;
 use cairn_core_base::projects::crud as project_crud;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -81,7 +81,6 @@ fn assert_err_contains<T>(result: Result<T, String>, expected: &str) {
 enum ConfigKind {
     Agent,
     Skill,
-    Recipe,
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +117,6 @@ macro_rules! impl_config_resource_result {
 
 impl_config_resource_result!(AgentConfig);
 impl_config_resource_result!(SkillConfig);
-impl_config_resource_result!(Recipe);
 
 fn normalize_config_result<T>(result: Result<T, String>) -> Result<ConfigResourceResult, String>
 where
@@ -157,14 +155,6 @@ impl ConfigKind {
                 None,
                 None,
             )),
-            ConfigKind::Recipe => normalize_config_result(ctx.orch.copy_recipe_config(
-                source_id,
-                source_project_id,
-                target_id,
-                target_project_id,
-                None,
-                None,
-            )),
         }
     }
 
@@ -191,7 +181,6 @@ impl ConfigKind {
         match self {
             ConfigKind::Agent => root.join(format!("agents/{id}.md")),
             ConfigKind::Skill => root.join(format!("skills/{id}/SKILL.md")),
-            ConfigKind::Recipe => root.join(format!("recipes/{id}.yaml")),
         }
     }
 
@@ -213,15 +202,6 @@ impl ConfigKind {
                 };
                 format!(
                     "---\nname: {id}\ndescription: {description}\nmetadata:\n  display-name: {name}\n---\n\nSkill content for {name}.\n"
-                )
-            }
-            ConfigKind::Recipe => {
-                let description = match scope {
-                    ConfigScope::Workspace => "test recipe",
-                    ConfigScope::Project => "project recipe",
-                };
-                format!(
-                    "cairnVersion: 1\nname: {name}\ndescription: {description}\ntrigger: issue\ncontext: issue\nnodes:\n  - id: t1\n    type: trigger\n    name: Trigger\n    position: 0@0\nedges: []\n"
                 )
             }
         }
@@ -279,11 +259,6 @@ async fn copy_skill_from_workspace_additive_and_shadow() {
 }
 
 #[tokio::test]
-async fn copy_recipe_from_workspace_additive_and_shadow() {
-    assert_copy_from_workspace_source(ConfigKind::Recipe).await;
-}
-
-#[tokio::test]
 async fn copy_agent_rejects_existing_target() {
     assert_copy_rejects_existing_target(ConfigKind::Agent).await;
 }
@@ -291,9 +266,4 @@ async fn copy_agent_rejects_existing_target() {
 #[tokio::test]
 async fn copy_skill_rejects_existing_target() {
     assert_copy_rejects_existing_target(ConfigKind::Skill).await;
-}
-
-#[tokio::test]
-async fn copy_recipe_rejects_existing_target() {
-    assert_copy_rejects_existing_target(ConfigKind::Recipe).await;
 }

@@ -41,8 +41,26 @@ async fn desktop_release_failure_stays_open_until_dismissed_or_verified_public()
     assert_eq!(failure.kind, NotificationKind::ReleaseFailed);
     assert_eq!(failure.key, "release_failed:failed");
     assert_eq!(failure.at, 4);
+    assert_eq!(
+        failure.summary,
+        "Cairn 0.14.1 was not released and verified"
+    );
     assert_eq!(failure.source_uri, "cairn://p/cairn/publish/failed");
     assert_eq!(failure.state, NotificationState::Open);
+
+    db.execute(
+        "INSERT INTO publication_legs (publication_id, target, leg, seq, builder_kind, state, ended_at)
+           VALUES ('failed', 'macos-linux', 'verify', 3, 'fleet', 'succeeded', 3700)",
+        (),
+    )
+    .await
+    .unwrap();
+    let partial = read(NotificationView::Open, &undismissed).await.unwrap();
+    assert_eq!(partial.len(), 1);
+    assert_eq!(
+        partial[0].summary,
+        "Cairn 0.14.1 was not released on every platform"
+    );
 
     let dismissed = read(NotificationView::Open, &dismissals).await.unwrap();
     let [dismissed] = dismissed.as_slice() else {
@@ -81,6 +99,7 @@ fn release_failures_resolve_when_verified_or_superseded() {
             rehearsal,
             ended_at,
             succeeded,
+            partly_released: false,
         };
     let resolved = |attempts: &[ReleaseAttempt], id: &str| {
         release_resolutions(attempts)

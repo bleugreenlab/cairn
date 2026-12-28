@@ -3,6 +3,9 @@ use std::collections::HashMap;
 
 use crate::inputs::InputSelector;
 use cairn_config::project_settings::CheckCommand;
+use cairn_fleet::check_declaration::{
+    ContentTransport, BASE_CONTENT_CONTENT_ENV, LINT_BASELINE_CONTENT_ENV,
+};
 
 pub const CHECK_RESULT_SCHEMA_VERSION: u32 = 1;
 pub const CHECK_PARSER_VERSION: u32 = 2;
@@ -837,6 +840,48 @@ pub fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
 
 pub fn needs_executor_base_content(check_name: &str) -> bool {
     check_name == EXECUTOR_PROTOCOL_CHECK
+}
+
+pub fn transport_for_check(check_name: &str, transport: &ContentTransport) -> ContentTransport {
+    transport.only(|content_env| match content_env {
+        BASE_CONTENT_CONTENT_ENV => needs_executor_base_content(check_name),
+        LINT_BASELINE_CONTENT_ENV => crate::lint_baseline::subtracts_base_findings(check_name),
+        _ => true,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn each_check_is_sent_only_the_transports_it_reads() {
+    use cairn_fleet::check_declaration::CHANGED_FILES_CONTENT_ENV;
+    let whole: ContentTransport = [
+        CHANGED_FILES_CONTENT_ENV,
+        BASE_CONTENT_CONTENT_ENV,
+        LINT_BASELINE_CONTENT_ENV,
+    ]
+    .map(|name| (name.to_string(), "payload".to_string()))
+    .to_vec()
+    .into();
+    for (check, sent) in [
+        (
+            EXECUTOR_PROTOCOL_CHECK,
+            vec![CHANGED_FILES_CONTENT_ENV, BASE_CONTENT_CONTENT_ENV],
+        ),
+        (
+            "lint",
+            vec![CHANGED_FILES_CONTENT_ENV, LINT_BASELINE_CONTENT_ENV],
+        ),
+        (
+            "rust-lint",
+            vec![CHANGED_FILES_CONTENT_ENV, LINT_BASELINE_CONTENT_ENV],
+        ),
+        ("rust-lint-macos", vec![CHANGED_FILES_CONTENT_ENV]),
+        ("rust-fmt", vec![CHANGED_FILES_CONTENT_ENV]),
+    ] {
+        let scoped = transport_for_check(check, &whole);
+        let names: Vec<_> = scoped.entries().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, sent, "{check}");
+    }
 }
 
 pub fn check_platform_identity() -> String {

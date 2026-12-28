@@ -262,18 +262,15 @@ fn lane_env(
     item: &PlannedCheckBatchItem,
     scratch: &Path,
 ) -> Result<Vec<(String, String)>, String> {
-    // WHY: each variable reaches `execve` once; a second copy of the executor
-    // base-content transport alone exceeds ARG_MAX.
     let mut env: Vec<(String, String)> = Vec::new();
     for (key, value) in batch.env.iter().chain(&item.env) {
         overlay(&mut env, key, value.clone());
     }
     cairn_fleet::check_declaration::default_check_compile_env(&mut env);
     for (content_env, file_env) in cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS {
-        if let Some(position) = env.iter().position(|(key, _)| key == content_env) {
-            let (_, contents) = env.remove(position);
+        if let Some(contents) = item.transport.get(content_env) {
             let path = scratch.join(file_env.to_ascii_lowercase());
-            std::fs::write(&path, contents)
+            std::fs::write(&path, contents.as_bytes())
                 .map_err(|error| format!("write {file_env} for the slice: {error}"))?;
             overlay(&mut env, file_env, path.to_string_lossy().into_owned());
         }

@@ -49,6 +49,26 @@ pub fn admit_native_goal_turn(
     provider_turn_id: &str,
     identity: &crate::agent_process::process::ProcessIdentity,
 ) -> Result<Option<GoalTurnAdmission>, String> {
+    admit_native_goal_turn_for(
+        orch,
+        db,
+        run_id,
+        session_id,
+        provider_turn_id,
+        identity,
+        None,
+    )
+}
+
+fn admit_native_goal_turn_for(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    run_id: &str,
+    session_id: Option<&str>,
+    provider_turn_id: &str,
+    identity: &crate::agent_process::process::ProcessIdentity,
+    unattached: Option<&crate::agent_process::process::ProcessTurnOwner>,
+) -> Result<Option<GoalTurnAdmission>, String> {
     if identity.run_id() != run_id || !orch.process_state.is_process_identity_current(identity) {
         return Err("Codex reader no longer owns its process registration".to_string());
     }
@@ -86,6 +106,9 @@ pub fn admit_native_goal_turn(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !orch.process_state.is_process_identity_current(identity) {
         return Err("Codex reader lost its process registration before admission".to_string());
+    }
+    if unattached.is_some_and(|owner| !orch.process_state.is_turn_owner_current(owner)) {
+        return Ok(Some(GoalTurnAdmission::Ignored));
     }
     let current = orch.process_state.get_current_turn_id(run_id);
     // WHY: A queued provider goal start can arrive after a warm delivery already took ownership.
@@ -827,14 +850,23 @@ impl CodexHost for CodexReaderHost {
         &self,
         turn_id: &str,
         identity: &crate::agent_process::process::ProcessIdentity,
+        unattached: Option<&crate::agent_process::process::ProcessTurnOwner>,
     ) -> Result<Option<GoalTurnAdmission>, String> {
-        admit_native_goal_turn(
+        admit_native_goal_turn_for(
             &self.session.orch,
             &self.session.run_db,
             &self.session.run_id,
             self.session.session_id.as_deref(),
             turn_id,
             identity,
+            unattached,
+        )
+    }
+    fn still_unattached(&self, owner: &crate::agent_process::process::ProcessTurnOwner) -> bool {
+        crate::orchestrator::lifecycle::codex_turn_still_unattached(
+            &self.session.orch,
+            &self.session.run_db,
+            owner,
         )
     }
     fn interrupt(
@@ -948,18 +980,28 @@ impl CodexHost for CodexReaderHost {
             RefusedHandoff::ProcessGone
         }
     }
-    fn watchdog_arm_failed(&self, evidence: &str) -> Result<(), String> {
-        crate::orchestrator::lifecycle::record_run_cause_if_active(
+    fn watchdog_arm_failed(
+        &self,
+        registration: &crate::agent_process::process::ProcessIdentity,
+        evidence: &str,
+    ) -> Result<(), String> {
+        crate::orchestrator::lifecycle::end_unwatched_codex_run(
             &self.session.orch,
-            &self.session.run_id,
+            &self.session.run_db,
+            registration,
             evidence,
-        );
-        crate::orchestrator::lifecycle::kill_session_with_reason(
-            &self.session.orch,
-            &self.session.run_id,
-            crate::orchestrator::lifecycle::WATCHDOG_ARM_FAILED_EXIT_REASON,
-            crate::orchestrator::lifecycle::TerminalPolicy::Keep,
         )
+        .map(drop)
+    }
+    fn cairn_turn_is_running(&self, turn_id: &str) -> bool {
+        let db = self.session.run_db.clone();
+        let turn_id = turn_id.to_string();
+        cairn_core_base::storage::run_db_blocking(move || async move {
+            db.query_opt_text("SELECT state FROM turns WHERE id = ?1", (turn_id,))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .map_or(true, |state| state.as_deref() == Some("running"))
     }
     fn recover_watchdog(
         &self,

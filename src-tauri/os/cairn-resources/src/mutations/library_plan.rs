@@ -22,12 +22,6 @@ fn address(r: &CairnResource) -> Option<(LibraryKind, Option<&str>, Option<&str>
         ProjectAgents { project } => (LibraryKind::Agent, Some(project), None),
         Agent { agent_id } => (LibraryKind::Agent, None, Some(agent_id)),
         ProjectAgent { project, agent_id } => (LibraryKind::Agent, Some(project), Some(agent_id)),
-        Recipes => (LibraryKind::Recipe, None, None),
-        ProjectRecipes { project } => (LibraryKind::Recipe, Some(project), None),
-        Recipe { recipe_id } => (LibraryKind::Recipe, None, Some(recipe_id)),
-        ProjectRecipe { project, recipe_id } => {
-            (LibraryKind::Recipe, Some(project), Some(recipe_id))
-        }
         Skills => (LibraryKind::Skill, None, None),
         ProjectSkills { project } => (LibraryKind::Skill, Some(project), None),
         Skill { skill_id, path } if path.is_empty() => (LibraryKind::Skill, None, Some(skill_id)),
@@ -81,19 +75,6 @@ pub(super) fn definition_exists(dir: &std::path::Path, kind: LibraryKind, id: &s
     path.exists()
         || path.with_extension("yml").exists()
         || (kind == LibraryKind::Skill && dir.join(format!("{id}.md")).exists())
-        || (kind == LibraryKind::Recipe
-            && std::fs::read_dir(dir).ok().is_some_and(|entries| {
-                entries.flatten().any(|entry| {
-                    let path = entry.path();
-                    path.file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
-                        && path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| matches!(ext, "yaml" | "yml"))
-                })
-            }))
 }
 fn existing_path(
     files: &BTreeMap<String, String>,
@@ -102,7 +83,7 @@ fn existing_path(
 ) -> Result<Option<String>, String> {
     if matches!(
         kind,
-        LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Recipe | LibraryKind::Skill
+        LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Skill
     ) {
         return definitions::existing_path(kind, id, files);
     }
@@ -360,7 +341,7 @@ pub(crate) async fn plan(
         }
         let mut planned = if matches!(
             kind,
-            LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Recipe | LibraryKind::Skill
+            LibraryKind::Agent | LibraryKind::Addon | LibraryKind::Skill
         ) {
             definitions::plan(
                 kind,
@@ -697,15 +678,10 @@ fn inherited_definition(
                 .map(|(_, tail)| tail)
                 .unwrap_or(&relative);
             let mut path = dir.join(relative);
-            if matches!(kind, LibraryKind::Recipe | LibraryKind::Agent) {
-                let found = if kind == LibraryKind::Agent {
-                    cairn_config::library::matching_definition(dir, name, |path| {
-                        cairn_config::library::file_definition(path, "md")
-                    })
-                } else {
-                    cairn_core::config::recipes::recipe_file_in(dir, name)
-                };
-                match found {
+            if kind == LibraryKind::Agent {
+                match cairn_config::library::matching_definition(dir, name, |path| {
+                    cairn_config::library::file_definition(path, "md")
+                }) {
                     Ok(Some(found)) => path = found,
                     Ok(None) => return None,
                     Err(error) => {

@@ -32,6 +32,7 @@ pub(crate) use turn_end_tail::{emit_step as emit_turn_end_step, replay_owed_turn
 pub use watchdog_recovery::test_hooks;
 #[doc(hidden)]
 pub mod unanswered_calls;
+mod unattached_codex;
 #[doc(hidden)]
 pub mod unowned_running;
 #[doc(hidden)]
@@ -130,6 +131,12 @@ pub(crate) use unanswered_calls::{
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ENDED_REASON,
     USER_STOP_AFTER_WRITE_EFFECT_REASON, USER_STOP_REASON,
 };
+#[doc(hidden)]
+pub use unattached_codex::end_unwatched_codex_run;
+pub(crate) use unattached_codex::{codex_turn_still_unattached, sweep_unattached_codex_turns};
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use unattached_codex::{sweep_unattached_codex_turns_at, STALLED_AFTER, UNATTACHED_GRACE_SECS};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use unowned_running::sweep_unowned_running_in;
@@ -273,7 +280,6 @@ pub mod review_push_testing {
         let root = temp.keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());

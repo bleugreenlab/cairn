@@ -1,8 +1,26 @@
-use cairn_core::tenets::testing::*;
+use cairn_tenets::testing::*;
+
+async fn answer_with(
+    db: &cairn_core_base::storage::LocalDb,
+    number: i64,
+    answer: cairn_tenets::Answer,
+) -> Result<cairn_tenets::Answered, String> {
+    cairn_tenets::testing::answer_with(
+        db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        number,
+        answer,
+    )
+    .await
+}
 
 #[tokio::test]
 async fn a_dismissed_row_reads_with_who_dismissed_it_when_and_why() {
-    let db = judged_tenet("tenets-dismiss-read.db").await;
+    let db = judged_tenet(
+        "tenets-dismiss-read.db",
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+    )
+    .await;
     dismiss_as(
         &db,
         1,
@@ -47,8 +65,9 @@ async fn a_dismissed_row_reads_with_who_dismissed_it_when_and_why() {
 }
 
 mod amendments {
-    use cairn_core::tenets::testing::*;
-    use cairn_core::tenets::{Amendment, Proposal, Verdict};
+    use super::answer_with;
+    use cairn_tenets::testing::*;
+    use cairn_tenets::{Amendment, Proposal, Verdict};
 
     const CHANNELS: &str = "t-channels";
 
@@ -182,9 +201,10 @@ mod amendments {
 }
 
 mod place {
-    use cairn_core::tenets::testing::*;
-    use cairn_core::tenets::{parse_structure, propose_structured, Verdict};
+    use super::answer_with;
     use cairn_core_base::services::testing::CapturingEmitter;
+    use cairn_tenets::testing::*;
+    use cairn_tenets::{parse_structure, propose_structured, Verdict};
 
     async fn approved(
         db: &cairn_core_base::storage::LocalDb,

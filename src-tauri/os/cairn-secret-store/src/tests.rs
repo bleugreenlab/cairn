@@ -203,10 +203,10 @@ fn an_unknown_format_or_version_refuses() {
 
     edit_store_file(
         &path,
-        &text.replace("version: 2", "version: 3\nnewField: true"),
+        &text.replace("version: 3", "version: 4\nnewField: true"),
     );
     let newer = store.lookup(&locator("a", "b")).unwrap_err();
-    assert!(newer.reason().contains("version 3"), "{newer}");
+    assert!(newer.reason().contains("version 4"), "{newer}");
 
     edit_store_file(
         &path,
@@ -277,7 +277,7 @@ fn concurrent_writers_in_separate_stores_lose_no_update() {
     }
     let store = ready(home.path(), custody);
     assert_eq!(store.list(Family::Mcp, None).unwrap().len(), 30);
-    assert_eq!(store.group_generation("g").unwrap(), 30);
+    assert_eq!(store.group_generation("g").unwrap().unwrap().counter, 30);
 }
 
 #[test]
@@ -300,17 +300,24 @@ fn witness_groups_move_with_the_write_and_never_reuse_a_generation() {
     let home = tempfile::tempdir().unwrap();
     let store = ready(home.path(), Arc::new(MemoryCustody::new()));
     let at = locator("linear", "KEY");
-    assert_eq!(store.group_generation("mcp/workspace/linear").unwrap(), 0);
+    let group = || store.group_generation("mcp/workspace/linear").unwrap();
+    assert_eq!(group(), None);
     store
         .put(write(at.clone(), VALUE), &["mcp/workspace/linear"])
         .unwrap();
-    assert_eq!(store.group_generation("mcp/workspace/linear").unwrap(), 1);
+    let first = group().unwrap();
+    assert_eq!(first.counter, 1);
     store.delete(&at, &["mcp/workspace/linear"]).unwrap();
-    assert_eq!(store.group_generation("mcp/workspace/linear").unwrap(), 2);
+    assert_eq!(group().unwrap().counter, 2);
     store
         .put(write(at, VALUE), &["mcp/workspace/linear"])
         .unwrap();
-    assert_eq!(store.group_generation("mcp/workspace/linear").unwrap(), 3);
+    let third = group().unwrap();
+    assert_eq!((third.counter, third.incarnation), (3, first.incarnation));
+    assert_eq!(
+        store.ensure_group("mcp/workspace/linear").unwrap(),
+        group().unwrap()
+    );
 }
 
 #[test]

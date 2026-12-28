@@ -1,9 +1,0 @@
-cairnVersion: 1
-bundles: [coding]
-name: Setup
-description: Configure Cairn for a new project
-execution:
-  deliver: pr
-  addons: []
-  review: false
-  skills: [setup, project-config]

@@ -314,10 +314,13 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
     .await;
     assert_eq!(verdict, "succeeded");
     assert!(
-        text.contains(&format!("Ran against {}", fx.request.base_commit)),
+        text.contains(&format!("Ran against {};", &fx.request.base_commit[..12])),
         "{text}"
     );
-    assert!(text.contains(&format!("is now at {landed}")), "{text}");
+    assert!(
+        text.contains(&format!("is now at {}.", &landed[..12])),
+        "{text}"
+    );
 
     let carried = |output: &str| {
         let mut outcome = completed(&orch, output, None);
@@ -346,8 +349,9 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
     .await;
     assert!(
         text.contains(&format!(
-            "Ran against {}, which the cell's checkout carried instead of the requested {landed}, the head of the branch `feature`.",
-            fx.delta.delta_commit
+            "Ran against {}, which the cell's checkout carried instead of the requested {}, the head of the branch `feature`.",
+            &fx.delta.delta_commit[..12],
+            &landed[..12]
         )),
         "{text}"
     );
@@ -389,7 +393,7 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
     )
     .await;
     assert!(
-        pinned_text.contains(&format!("ran against {}", fx.delta.delta_commit)),
+        pinned_text.contains(&format!("ran against {},", &fx.delta.delta_commit[..12])),
         "{pinned_text}"
     );
     assert_eq!(fx.bookmark(), landed, "comparison never changes the branch");

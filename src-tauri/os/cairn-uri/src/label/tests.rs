@@ -256,10 +256,7 @@ fn the_wider_style_holds_for_kinds_the_frontend_never_labelled() {
         ("cairn://executors", "Executors"),
         ("cairn://executors/bbs", "Executor bbs"),
         ("cairn://skills/testing", "Skill testing"),
-        (
-            "cairn://packs/core/recipes/build",
-            "Recipe build (pack core)",
-        ),
+        ("cairn://packs/core/agents/build", "Agent build (pack core)"),
         (
             "cairn://packs/matlab/skills/matlab",
             "Skill matlab (pack matlab)",

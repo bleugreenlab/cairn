@@ -582,23 +582,27 @@ pub async fn requests_of_cadence(
     .map_err(|error| format!("read the {cadence} requests of job {requester_job_id}: {error}"))
 }
 
-pub(crate) async fn requests_of_cadence_at(
+pub(crate) async fn open_requests_answering(
     db: &LocalDb,
+    project_id: &str,
     job_id: &str,
-    cadence: &str,
     head: &str,
 ) -> Result<Vec<CheckRequestRow>, String> {
+    // WHY: A handoff at a newer head cancels the job's older lanes whose inputs changed, so one
+    // still open and uncancelled was kept to answer that head too.
     db.query_all(
         format!(
             "SELECT {ROW_COLUMNS} FROM check_requests
-              WHERE requester_job_id=?1 AND cadence=?2 AND commit_sha=?3
-              ORDER BY number DESC"
+              WHERE project_id=?1 AND state IN {OPEN_STATES}
+                AND (commit_sha=?2 OR (requester_job_id=?3 AND cadence='{}'
+                                       AND cancel_requested_by IS NULL))",
+            super::handoff::HANDOFF
         ),
-        (job_id.to_string(), cadence.to_string(), head.to_string()),
+        (project_id.to_string(), head.to_string(), job_id.to_string()),
         CheckRequestRow::from_row,
     )
     .await
-    .map_err(|error| format!("read the {cadence} requests of job {job_id} at {head}: {error}"))
+    .map_err(|error| format!("read the open check requests at {head}: {error}"))
 }
 
 #[doc(hidden)]
@@ -2445,13 +2449,30 @@ pub async fn settle_row(
         }
     }
     super::handoff::on_settled(orch, row, &answer).await;
-    if row.cadence.as_deref() == Some(super::handoff::HANDOFF) {
-        if let Some(job_id) = row.requester_job_id.as_deref() {
-            orch.pr().merge_inputs_changed(orch, job_id);
-        }
-    }
+    signal_armed_merges(orch, db, row).await;
     delivery::announce(orch, db, row, &answer, requester_parked).await;
     true
+}
+
+async fn signal_armed_merges(orch: &Orchestrator, db: &LocalDb, row: &CheckRequestRow) {
+    let mut jobs = cairn_core_base::merge_intents::outstanding_at_request_head(db, &row.id)
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!(
+                "check request {}: its armed merges are unreadable: {error}",
+                row.id
+            );
+            Vec::new()
+        });
+    // WHY: A handoff lane kept across a head change answers the new head from the older commit.
+    if row.cadence.as_deref() == Some(super::handoff::HANDOFF) {
+        jobs.extend(row.requester_job_id.clone());
+    }
+    jobs.sort();
+    jobs.dedup();
+    for job_id in jobs {
+        orch.pr().merge_inputs_changed(orch, &job_id);
+    }
 }
 
 fn fleet_cancelled(answer: &CheckRequestAnswer) -> Option<String> {

@@ -52,6 +52,8 @@ pub mod lock_proof;
 pub mod log_capture;
 pub mod logging;
 pub mod mac_key;
+#[cfg(any(test, feature = "approval-verification"))]
+pub mod mac_key_verification;
 pub mod machine;
 pub mod maintenance;
 pub mod mcp_readiness;
@@ -68,6 +70,7 @@ pub mod paths;
 pub mod pinned_tls;
 pub mod pipe_health;
 pub mod pq;
+pub mod pr_action;
 pub mod preview_shell;
 
 pub const SANDBOXED_DOCUMENT_JS: &str = include_str!("sandboxed_document.js");
@@ -92,6 +95,8 @@ pub mod secret_slot;
 pub mod secret_store_backup_index;
 pub mod security;
 pub mod security_key;
+#[cfg(any(test, feature = "approval-verification"))]
+pub mod security_key_verification;
 pub mod service;
 pub mod service_protocol;
 pub mod shell_words;

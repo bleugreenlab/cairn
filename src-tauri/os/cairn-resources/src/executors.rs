@@ -8525,6 +8525,22 @@ fn render_node_profile(capabilities: &ExecutorCapabilities) -> String {
                 orchestrator.account, orchestrator.uid
             ));
         }
+        if let Some(policy) = &profile.resource_isolation {
+            let allowed_cpus = policy
+                .work_allowed_cpus
+                .as_deref()
+                .map_or_else(|| "no configured restriction".into(), one_line);
+            out.push_str(&format!(
+                "  - Resource isolation (configured):\n    - cairn-control.slice: MemoryMin {}, MemoryLow {}\n    - cairn-work.slice: MemoryHigh {}, MemoryMax {}, AllowedCPUs {}, TasksMax {}; GPU memory reservation {} GiB\n",
+                bytes(policy.control_memory_min_bytes),
+                bytes(policy.control_memory_low_bytes),
+                bytes(policy.work_memory_high_bytes),
+                bytes(policy.work_memory_max_bytes),
+                allowed_cpus,
+                policy.work_tasks_max,
+                policy.gpu_memory_reserve_gib,
+            ));
+        }
     }
     out.push_str(&format!(
         "  - Commands can read the executor's credential: {}\n",
@@ -8583,10 +8599,13 @@ fn render_node_profile(capabilities: &ExecutorCapabilities) -> String {
     for reason in &report.ssh_unmeasured {
         out.push_str(&format!("  - SSH reach unmeasured: {}\n", one_line(reason)));
     }
+    if !report.settings.is_empty() {
+        out.push_str("  - Host settings (root probe):\n");
+    }
     for setting in &report.settings {
         out.push_str(&format!(
-            "  - {}: {} ({})\n",
-            setting.name,
+            "    - {}: {} ({})\n",
+            one_line(&setting.name),
             answer(setting.applied),
             one_line(&setting.detail)
         ));
@@ -12249,6 +12268,37 @@ pub(crate) mod tests {
             assert!(rendered.contains(line), "{line:?} missing from {rendered}");
         }
 
+        assert!(!rendered.contains("Resource isolation"), "{rendered}");
+        node.profile.as_mut().unwrap().resource_isolation =
+            Some(cairn_common::node_profile::ResourceIsolation {
+                control_memory_min_bytes: 1 << 30,
+                control_memory_low_bytes: 2 << 30,
+                work_memory_high_bytes: 8 << 30,
+                work_memory_max_bytes: 10 << 30,
+                work_allowed_cpus: Some("2-5,8".into()),
+                gpu_memory_reserve_gib: 3,
+                work_tasks_max: 4096,
+            });
+        node.report
+            .as_mut()
+            .unwrap()
+            .settings
+            .push(cairn_common::node_profile::HostSetting {
+                name: "cairn-work.slice MemoryMax".into(),
+                applied: Measured::No,
+                detail: "live limit is max".into(),
+            });
+        executor.health.advertisement.capabilities.node = Some(Box::new(node.clone()));
+        let rendered = render_executor(&executor);
+        for line in [
+            "Resource isolation (configured):",
+            "cairn-control.slice: MemoryMin 1.0 GiB, MemoryLow 2.0 GiB",
+            "cairn-work.slice: MemoryHigh 8.0 GiB, MemoryMax 10.0 GiB, AllowedCPUs 2-5,8, TasksMax 4096; GPU memory reservation 3 GiB",
+            "Host settings (root probe):\n    - cairn-work.slice MemoryMax: no (live limit is max)",
+        ] {
+            assert!(rendered.contains(line), "{line:?} missing from {rendered}");
+        }
+
         node.command_identity = CommandIdentity::Active;
         node.commands_read_executor_credential = Measured::No;
         node.report = None;
@@ -12261,6 +12311,14 @@ pub(crate) mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("fenced ("), "{rendered}");
+        assert!(
+            rendered.contains("Resource isolation (configured):"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("Host settings (root probe):"),
+            "{rendered}"
+        );
     }
 
     #[test]

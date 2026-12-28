@@ -1012,7 +1012,7 @@ pub(crate) async fn resolve_recording_appearance(
                 .await?;
             }
 
-            crate::tenets::evidence::events::insert_issue_event_conn(
+            cairn_tenets::evidence::events::insert_issue_event_conn(
                 conn, &id, resolution, &device_id, now,
             )
             .await?;
@@ -1277,6 +1277,11 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<
             conn.execute(
                 "DELETE FROM execution_trigger_sources
                  WHERE triggered_execution_id IN (SELECT id FROM executions WHERE issue_id = ?1)",
+                params![issue_id.as_str()],
+            )
+            .await?;
+            conn.execute(
+                "DELETE FROM roadmap_slice_issues WHERE issue_id = ?1",
                 params![issue_id.as_str()],
             )
             .await?;

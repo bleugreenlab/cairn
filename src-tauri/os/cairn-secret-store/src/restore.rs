@@ -319,6 +319,12 @@ pub(crate) fn rebuild(
     let mut file = StoreFile::empty(&target.key_id);
     file.migrations = backup.file.migrations.clone();
     file.cleanup_pending = backup.file.cleanup_pending.clone();
+    file.deleted = backup.file.deleted.clone();
+    for record in local.into_iter().flat_map(|local| &local.deleted) {
+        if !file.deleted.contains(record) {
+            file.deleted.push(record.clone());
+        }
+    }
     for mark in &backup.file.slot_high_water {
         file.raise_mark(mark);
     }
@@ -364,8 +370,16 @@ pub(crate) fn rebuild(
     groups.dedup();
     for group in groups {
         let seen = local.map_or(0, |local| local.group_generation(group));
+        // WHY: with no readable local store the raised generation can be one this machine
+        // already used for another value, so only a new incarnation keeps them apart.
+        let carried = [local, Some(&backup.file)]
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file.group(group))
+            .any(|record| record.incarnation.is_some());
         file.groups.push(format::GroupRecord {
             group: group.to_string(),
+            incarnation: carried.then(|| crate::GroupGeneration::first().incarnation),
             generation: next(seen.max(backup.file.group_generation(group)))?,
         });
     }

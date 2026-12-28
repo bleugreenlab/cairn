@@ -3,19 +3,24 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use cairn_config::agent_pins::{self, RetiredPinUpgrade};
-use cairn_config::agents::{list_agent_rows, resolve_launch_agent, RetiredAgent, RETIRED_AGENTS};
+use cairn_config::agents::{list_agent_rows, RETIRED_AGENTS};
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use super::{derive, NotificationKind, OperatorNotification, ProjectRef};
-use crate::config::{recipes, ConfigResult};
+use crate::config::ConfigResult;
 use crate::orchestrator::Orchestrator;
+
+mod recipe_files;
 
 pub(super) const WORKSPACE_ID: &str = "workspace";
 const NAMESPACE: &str = "retired-core-agents";
 
 pub(crate) fn migrate(orch: &Orchestrator) -> Result<(), String> {
+    if let Err(error) = recipe_files::migrate(orch) {
+        log::warn!("Recipe file notice deferred: {error}");
+    }
     let home = &orch.config_dir;
     let local = &orch.db.local;
     let now = orch.services.clock.now();
@@ -205,49 +210,7 @@ async fn record_scope(
         .collect::<Vec<_>>();
     record(db, project_id, "custom-overrides", "agents", &custom, now).await?;
 
-    let mut recipes = BTreeSet::new();
-    for row in recipes::list_recipe_rows(roots)? {
-        if row.origin != *origin || !row.status.is_active() {
-            continue;
-        }
-        let ConfigResult::Ok(recipe) = row.entry else {
-            continue;
-        };
-        let preset = recipe
-            .preset
-            .as_ref()
-            .and_then(|preset| preset.execution.agent.as_deref());
-        let bindings = recipe.recipe.nodes.iter().filter_map(|node| {
-            if node.node_type != crate::models::RecipeNodeType::Agent {
-                return None;
-            }
-            node.agent_config.as_ref()?.agent_config_id.as_deref()
-        });
-        for reference in preset.into_iter().chain(bindings) {
-            if let Some(replacement) = refused_binding(roots, reference) {
-                recipes.insert(format!(
-                    "{}: {reference} is retired; {replacement}.",
-                    row.name
-                ));
-            }
-        }
-    }
-    if !recipes.is_empty() {
-        let mut notes = vec!["Update these recipes before launching them again:".to_owned()];
-        notes.extend(recipes);
-        record(db, project_id, "refused-recipes", "recipes", &notes, now).await?;
-    }
     Ok(())
-}
-
-fn refused_binding(roots: &LibraryRoots, reference: &str) -> Option<&'static str> {
-    let (_, RetiredAgent::Refuse(replacement)) = cairn_config::agents::retired_agent(reference)?
-    else {
-        return None;
-    };
-    let refused = format!("Agent '{reference}' is retired; {replacement}.");
-    matches!(resolve_launch_agent(roots, reference), Err(error) if error == refused)
-        .then_some(replacement)
 }
 
 async fn record(
@@ -303,7 +266,9 @@ pub(super) async fn entries(
             if pending {
                 return None;
             }
-            let source = if project.id == WORKSPACE_ID {
+            let source = if resource.starts_with("cairn://") {
+                resource
+            } else if project.id == WORKSPACE_ID {
                 format!("cairn://{resource}")
             } else {
                 format!("cairn://p/{}/{resource}", project.key)

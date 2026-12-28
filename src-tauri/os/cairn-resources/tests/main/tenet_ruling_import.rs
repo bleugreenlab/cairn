@@ -2,9 +2,9 @@ use crate::common;
 use crate::common::orchestrator;
 use crate::tenet_ruling_import_fixtures::*;
 use cairn_common::identity::PrincipalRef;
-use cairn_core::tenets::{AnswerSource, TenetOrigin, TenetStatus};
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_tenets::{AnswerSource, TenetOrigin, TenetStatus};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -106,7 +106,7 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
     let fx = fixture().await;
     let emitter = Recorder::default();
 
-    let report = cairn_core::tenets::import_thread_rulings(&fx.state, &emitter, NOW).await;
+    let report = cairn_tenets::import_thread_rulings(&fx.state, &emitter, NOW).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.inserted(), 7);
     assert_eq!(report.projects.len(), 1);
@@ -204,7 +204,7 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
         5
     );
 
-    let again = cairn_core::tenets::import_thread_rulings(&fx.state, &emitter, NOW + 1).await;
+    let again = cairn_tenets::import_thread_rulings(&fx.state, &emitter, NOW + 1).await;
     assert!(again.errors.is_empty(), "{:?}", again.errors);
     assert_eq!(again.inserted(), 0);
     assert_eq!(imported(&fx.db).await.len(), 7);
@@ -235,7 +235,7 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
         "the store's open question is a journal row once the starter record lands"
     );
 
-    let third = cairn_core::tenets::import_thread_rulings(&fx.state, &emitter, NOW + 2).await;
+    let third = cairn_tenets::import_thread_rulings(&fx.state, &emitter, NOW + 2).await;
     assert_eq!(third.inserted(), 0);
 
     let orch = orchestrator(&fx.temp, fx.db.clone());

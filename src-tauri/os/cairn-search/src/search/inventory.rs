@@ -77,7 +77,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::Skill => Indexed(T::Skill),
         ResourceKind::Agent => Indexed(T::Agent),
         ResourceKind::Addon => Indexed(T::Addon),
-        ResourceKind::Recipe => Indexed(T::Recipe),
         ResourceKind::Workflow => Indexed(T::Workflow),
         ResourceKind::Response => Indexed(T::Response),
         ResourceKind::Route => Indexed(T::Route),
@@ -99,7 +98,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::ProjectSkill => Indexed(T::Skill),
         ResourceKind::ProjectAgent => Indexed(T::Agent),
         ResourceKind::ProjectAddon => Indexed(T::Addon),
-        ResourceKind::ProjectRecipe => Indexed(T::Recipe),
         ResourceKind::ProjectWorkflow => Indexed(T::Workflow),
         ResourceKind::ProjectResponse => Indexed(T::Response),
         ResourceKind::ProjectRoute => Indexed(T::Route),
@@ -130,6 +128,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectAttachments
         | ResourceKind::ProjectMessages
         | ResourceKind::ProjectMetrics
+        | ResourceKind::ProjectRoadmaps
         | ResourceKind::ProjectPullRequests
         | ResourceKind::ProjectThreads
         | ResourceKind::ThreadChildren
@@ -169,8 +168,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::NodeEras
         | ResourceKind::ProjectPages
         | ResourceKind::NodePages
-        | ResourceKind::Recipes
-        | ResourceKind::ProjectRecipes
         | ResourceKind::Workflows
         | ResourceKind::ProjectWorkflows
         | ResourceKind::ProjectServices
@@ -259,6 +256,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectSettings => NotIndexed(LIVE_STATE),
         ResourceKind::ProjectMetric => NotIndexed(
             "Readings are numbers read live; what a metric measures is written in its issue and thread, which are indexed.",
+        ),
+        ResourceKind::ProjectRoadmap => NotIndexed(
+            "A project has few roadmaps, listed at its collection; the issues their slices hold are indexed.",
         ),
         ResourceKind::ProjectHeadlines => {
             NotIndexed("Headlines are thread-database rows, indexed as `thread_row`.")

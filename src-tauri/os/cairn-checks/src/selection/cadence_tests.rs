@@ -809,6 +809,137 @@ fn the_head_projections_whole_suite_key_is_the_full_manual_runs_key() {
 }
 
 #[test]
+fn a_related_manual_run_of_a_placeholder_free_check_is_its_review_lane() {
+    let checks: HashMap<String, CheckCommand> = serde_yaml::from_str(
+        "rust-lint: {command: 'bun run check:rust', fullCommand: 'CAIRN_CHECK_RAW=1 bun run check:rust', when: review, impact: ['src/**']}\n\
+         frontend-tests: {command: 'bun run test:frontend:scoped', fullCommand: 'bun run test:frontend', baseRelative: true, when: review, impact: ['src/**']}",
+    )
+    .unwrap();
+    let resolved = inputs(&checks);
+    let entries = [("src/app".to_string(), "blob".to_string())];
+    let temp = TempDir::new().unwrap();
+    let changed = [change("src/app")];
+    let basis = ChangeBasis::Against {
+        changed: &changed,
+        base_entries: None,
+        base_findings: None,
+    };
+    let lanes = check_input_hashes(&checks, &resolved, Some(&entries), "tree", basis);
+    let whole_suite = whole_suite_input_hashes(&checks, &resolved, Some(&entries), "tree", basis);
+    let review = key_review_tree_plans(
+        plan_checks(
+            &checks,
+            &resolved,
+            &changed,
+            &crate::check_identity::expected_planning_toolchain(&checks, temp.path()),
+        ),
+        &checks,
+        &resolved,
+        &entries,
+        "tree",
+        &check_platform_identity(),
+        check_toolchain_identity(),
+        basis,
+    );
+    assert_eq!(review.len(), 2);
+    for (review_plan, review_key) in review {
+        let name = review_plan.name.as_str();
+        let plan_for = |related: Option<&[GraphFileChange]>| {
+            manual_check_plan(
+                &checks,
+                &resolved,
+                Some(&entries),
+                "tree",
+                name,
+                temp.path(),
+                basis,
+                related,
+            )
+            .unwrap()
+        };
+        let (plan, key) = plan_for(Some(&changed));
+        assert_eq!(plan.command, checks[name].command, "{name}");
+        assert_eq!(plan.scope, review_plan.scope, "{name}");
+        assert_eq!(plan.memory_class, review_plan.memory_class, "{name}");
+        assert_eq!(key, review_key, "{name}");
+        assert_eq!(key, lanes[name], "{name}");
+        assert_ne!(key, whole_suite[name], "{name}");
+
+        for whole in [None, Some(&[][..])] {
+            let (plan, key) = plan_for(whole);
+            assert_eq!(
+                Some(plan.command.as_str()),
+                checks[name].full_command.as_deref(),
+                "{name}"
+            );
+            assert_eq!(key, whole_suite[name], "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_related_manual_run_widened_to_every_target_keeps_its_lanes_key() {
+    let mut configured = check("cargo test {targets}", Some(&["src/**"]), CheckWhen::Review);
+    configured.full_command = Some("cargo test --workspace".to_string());
+    let checks = HashMap::from([("rust".to_string(), configured)]);
+    let resolved = inputs(&checks);
+    let entries = [("src/app".to_string(), "blob".to_string())];
+    let temp = TempDir::new().unwrap();
+    let (plan, key) = manual_check_plan(
+        &checks,
+        &resolved,
+        Some(&entries),
+        "tree",
+        "rust",
+        temp.path(),
+        ChangeBasis::Unknown,
+        Some(&[change("src/app")]),
+    )
+    .unwrap();
+    assert_eq!(plan.scope, CheckScope::Full);
+    assert_eq!(plan.command, "cargo test");
+    let lanes = check_input_hashes(
+        &checks,
+        &resolved,
+        Some(&entries),
+        "tree",
+        ChangeBasis::Unknown,
+    );
+    assert_eq!(key, lanes["rust"]);
+}
+
+#[test]
+fn a_related_manual_run_reports_its_lanes_config_error() {
+    let mut configured = check(
+        "tool {changedFiles} --after",
+        Some(&["src/**"]),
+        CheckWhen::Review,
+    );
+    configured.full_command = Some("tool --all".to_string());
+    let checks = HashMap::from([("tool".to_string(), configured)]);
+    let resolved = inputs(&checks);
+    let temp = TempDir::new().unwrap();
+    let plan_for = |related: Option<&[GraphFileChange]>| {
+        manual_check_plan(
+            &checks,
+            &resolved,
+            None,
+            "tree",
+            "tool",
+            temp.path(),
+            ChangeBasis::Unknown,
+            related,
+        )
+    };
+    let refusal = plan_for(Some(&[change("src/app")]))
+        .expect_err("the lane cannot expand its command either");
+    assert!(refusal.contains("is unrunnable"), "{refusal}");
+    assert!(refusal.contains("{changedFiles}"), "{refusal}");
+    let (full, _) = plan_for(None).expect("the whole suite has its own command");
+    assert_eq!(full.command, "tool --all");
+}
+
+#[test]
 fn manual_plan_whose_change_misses_the_inputs_runs_nothing() {
     let checks = rust_tests_shaped_checks();
     let resolved = inputs(&checks);

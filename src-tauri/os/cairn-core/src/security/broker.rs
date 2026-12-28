@@ -67,6 +67,9 @@ pub enum CredentialSource {
         name: String,
         field: String,
     },
+    IngressEndpoint {
+        endpoint_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,10 @@ impl CredentialSource {
             Self::SecretSlot { .. } => AuthorityPlace::Workspace {
                 workspace_id: workspace_id(),
             },
+            Self::IngressEndpoint { endpoint_id } => AuthorityPlace::ExternalAccount {
+                provider: "ingress".to_string(),
+                account_id: endpoint_id.clone(),
+            },
         };
         AuthorityScope::new(place, AuthorityAction::Run)
     }
@@ -169,6 +176,9 @@ impl CredentialSource {
             Self::SecretSlot { scope, name, field } => {
                 format!("secret-slot:{scope}/{name}:{field}")
             }
+            Self::IngressEndpoint { endpoint_id } => {
+                crate::ingress::custody::credential_ref(endpoint_id)
+            }
         })
     }
 
@@ -188,7 +198,8 @@ impl CredentialSource {
             | Self::PackOAuth { .. }
             | Self::ModelBackend { .. }
             | Self::AccountDevice
-            | Self::SecretSlot { .. } => LeasedValueEnds::Unknown,
+            | Self::SecretSlot { .. }
+            | Self::IngressEndpoint { .. } => LeasedValueEnds::Unknown,
         }
     }
 
@@ -206,6 +217,7 @@ impl CredentialSource {
             Self::RunMcpBearer { .. } | Self::CodexPoolMcpBearer { .. } => {
                 SecretCategory::CallbackCredential
             }
+            Self::IngressEndpoint { .. } => SecretCategory::IngressEndpointSecret,
         }
     }
 }
@@ -222,14 +234,6 @@ impl BrokeredMcpConfig {
     pub fn transport(&self) -> &str {
         &self.resolved.transport
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Origin {
-    Override,
-    Keychain,
-    KeychainConfig,
-    Environment,
 }
 
 pub(super) fn register(
@@ -286,91 +290,50 @@ impl Unregistered {
     }
 }
 
-fn keychain(credential_key: &str, var: &str) -> Result<Option<String>, String> {
-    crate::config::secrets::get_secret(credential_key, var)
+fn stored_secret(
+    credential_key: &str,
+    var: &str,
+    source: &CredentialSource,
+    purpose: &str,
+) -> Result<Option<BrokeredSecret>, String> {
+    stored_value(
+        credential_key,
+        var,
+        cairn_secret_store::SlotKind::Secret,
+        source,
+        purpose,
+    )
 }
 
-fn keychain_config(credential_key: &str, var: &str) -> Result<Option<String>, String> {
-    crate::config::secrets::get_config_value(credential_key, var)
+fn stored_value(
+    credential_key: &str,
+    var: &str,
+    kind: cairn_secret_store::SlotKind,
+    source: &CredentialSource,
+    purpose: &str,
+) -> Result<Option<BrokeredSecret>, String> {
+    let locator = crate::config::secrets::place(credential_key)?.value(var, kind)?;
+    store::resolve_at(
+        &locator,
+        source,
+        crate::config::secrets::VALUE_FIELD,
+        purpose,
+    )
+    .map_err(|error| error.to_string())
 }
 
-const MCP_VALUE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
-
-type McpValue = Option<(String, Origin)>;
-
-struct CachedMcpValue {
-    value: Option<(Zeroizing<String>, Origin)>,
-    expires: std::time::Instant,
-}
-
-#[derive(Default)]
-struct McpValueCache {
-    values: HashMap<(String, String), CachedMcpValue>,
-    epochs: HashMap<String, u64>,
-}
-
-fn mcp_values() -> &'static std::sync::Mutex<McpValueCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<McpValueCache>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-pub(crate) struct McpValueMutation<'a>(&'a str);
-
-fn advance_mcp_epoch(server: &str) {
-    let mut cache = mcp_values().lock().unwrap_or_else(|e| e.into_inner());
-    *cache.epochs.entry(server.to_string()).or_default() += 1;
-    cache.values.retain(|(key, _), _| key != server);
-}
-
-pub(crate) fn invalidate_mcp_values(server: &str) -> McpValueMutation<'_> {
-    advance_mcp_epoch(server);
-    McpValueMutation(server)
-}
-
-impl Drop for McpValueMutation<'_> {
-    fn drop(&mut self) {
-        advance_mcp_epoch(self.0);
-    }
-}
-
-fn cached_mcp_value(server: &str, var: &str) -> Result<McpValue, String> {
-    let key = (server.to_string(), var.to_string());
-    let epoch = {
-        let mut cache = mcp_values().lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .values
-            .retain(|_, entry| entry.expires > std::time::Instant::now());
-        if let Some(entry) = cache.values.get(&key) {
-            return Ok(entry
-                .value
-                .as_ref()
-                .map(|(value, origin)| (value.to_string(), *origin)));
-        }
-        *cache.epochs.get(server).unwrap_or(&0)
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn stored_text_for_test(
+    credential_key: &str,
+    var: &str,
+    kind: cairn_secret_store::SlotKind,
+) -> Result<Option<String>, String> {
+    let source = CredentialSource::McpVar {
+        credential_key: credential_key.to_string(),
+        var: var.to_string(),
     };
-    let value = match keychain(server, var)? {
-        Some(value) => Some((value, Origin::Keychain)),
-        None => match keychain_config(server, var)? {
-            Some(value) => Some((value, Origin::KeychainConfig)),
-            None => std::env::var(var)
-                .ok()
-                .map(|value| (value, Origin::Environment)),
-        },
-    };
-    let mut cache = mcp_values().lock().unwrap_or_else(|e| e.into_inner());
-    let mutation_in_flight = epoch % 2 == 1;
-    if !mutation_in_flight && *cache.epochs.get(server).unwrap_or(&0) == epoch {
-        cache.values.insert(
-            key,
-            CachedMcpValue {
-                value: value
-                    .as_ref()
-                    .map(|(value, origin)| (Zeroizing::new(value.clone()), *origin)),
-                expires: std::time::Instant::now() + MCP_VALUE_TTL,
-            },
-        );
-    }
-    Ok(value)
+    Ok(stored_value(credential_key, var, kind, &source, "test")?
+        .map(|value| value.expose().to_string()))
 }
 
 fn resolve_mcp_var(
@@ -385,23 +348,31 @@ fn resolve_mcp_var(
             "`${{{var}}}` is a secret slot and resolves only under its grant"
         ));
     }
-    let resolved = match overrides.get(var).filter(|value| !value.is_empty()) {
-        Some(value) => Some((value.clone(), Origin::Override)),
-        None => cached_mcp_value(credential_key, var)
-            .map_err(|cause| format!("Cannot resolve MCP variable `{var}`: {cause}"))?,
-    };
-    let Some((value, origin)) = resolved else {
-        return Ok(None);
-    };
-    let declared = match origin {
-        Origin::Override | Origin::Keychain => Declared::Secret,
-        Origin::KeychainConfig => Declared::Configuration,
-        Origin::Environment if authored.declares_secret(var) => Declared::Secret,
-        Origin::Environment => Declared::Configuration,
-    };
     let source = CredentialSource::McpVar {
         credential_key: credential_key.to_string(),
         var: var.to_string(),
+    };
+    let (value, declared) = match overrides.get(var).filter(|value| !value.is_empty()) {
+        Some(value) => (value.clone(), Declared::Secret),
+        None => {
+            use cairn_secret_store::SlotKind;
+            for kind in [SlotKind::Secret, SlotKind::Configuration] {
+                let stored = stored_value(credential_key, var, kind, &source, purpose)
+                    .map_err(|cause| format!("Cannot resolve MCP variable `{var}`: {cause}"))?;
+                if let Some(stored) = stored {
+                    return Ok(Some(stored.expose().to_string()));
+                }
+            }
+            let Ok(value) = std::env::var(var) else {
+                return Ok(None);
+            };
+            let declared = if authored.declares_secret(var) {
+                Declared::Secret
+            } else {
+                Declared::Configuration
+            };
+            (value, declared)
+        }
     };
     register(&source, declared, purpose, value.clone()).unwrap_or_else(Unregistered::logged);
     Ok(Some(value))
@@ -439,16 +410,7 @@ pub async fn mcp_server(
 }
 
 pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String> {
-    let Some(value) = keychain(credential_key, var)? else {
-        return Ok(false);
-    };
-    let source = CredentialSource::McpVar {
-        credential_key: credential_key.to_string(),
-        var: var.to_string(),
-    };
-    register(&source, Declared::Secret, "mcp secret status", value)
-        .unwrap_or_else(Unregistered::logged);
-    Ok(true)
+    crate::config::secrets::has_secret(credential_key, var)
 }
 
 pub fn mcp_var_is_set(
@@ -499,17 +461,13 @@ pub fn pack_credential(
     purpose: &str,
 ) -> Result<Option<BrokeredSecret>, String> {
     let credential_key = crate::config::secrets::pack_credential_key(pack, credential);
-    let Some(value) = keychain(&credential_key, var)?.filter(|key| !key.trim().is_empty()) else {
-        return Ok(None);
-    };
     let source = CredentialSource::PackCredential {
         pack: pack.to_string(),
         credential: credential.to_string(),
         var: var.to_string(),
     };
-    register(&source, Declared::Secret, purpose, value.clone())
-        .unwrap_or_else(Unregistered::logged);
-    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    Ok(stored_secret(&credential_key, var, &source, purpose)?
+        .filter(|key| !key.expose().trim().is_empty()))
 }
 
 pub async fn pack_oauth_token(
@@ -545,16 +503,21 @@ pub(crate) fn adopt_legacy_key(
     credential: &str,
     var: &str,
 ) -> Result<LegacyKeyAdoption, String> {
+    const PURPOSE: &str = "web provider key adoption";
     let legacy = crate::config::secrets::credential_key(owner, None);
-    let Some(value) = keychain(&legacy, var)? else {
+    let source = CredentialSource::WebProvider {
+        provider: owner.to_string(),
+        var: var.to_string(),
+    };
+    let Some(value) = stored_secret(&legacy, var, &source, PURPOSE)? else {
         return Ok(LegacyKeyAdoption::Absent);
     };
     let target = crate::config::secrets::pack_credential_key(pack, credential);
-    let outcome = match keychain(&target, var)?.filter(|v| !v.trim().is_empty()) {
+    let outcome = match pack_credential(pack, credential, var, PURPOSE)? {
         Some(_) => LegacyKeyAdoption::Superseded,
-        None if value.trim().is_empty() => LegacyKeyAdoption::Superseded,
+        None if value.expose().trim().is_empty() => LegacyKeyAdoption::Superseded,
         None => {
-            crate::config::secrets::set_secret(&target, var, &value)?;
+            crate::config::secrets::set_secret(&target, var, value.expose())?;
             LegacyKeyAdoption::Moved
         }
     };
@@ -568,16 +531,25 @@ pub fn web_provider_key(
     purpose: &str,
 ) -> Result<Option<BrokeredSecret>, String> {
     let credential_key = crate::config::secrets::credential_key(provider, None);
-    let Some(value) = keychain(&credential_key, var)?.filter(|key| !key.trim().is_empty()) else {
-        return Ok(None);
-    };
     let source = CredentialSource::WebProvider {
         provider: provider.to_string(),
         var: var.to_string(),
     };
-    register(&source, Declared::Secret, purpose, value.clone())
-        .unwrap_or_else(Unregistered::logged);
-    Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
+    Ok(stored_secret(&credential_key, var, &source, purpose)?
+        .filter(|key| !key.expose().trim().is_empty()))
+}
+
+pub(crate) fn ingress_secret(
+    endpoint_id: &str,
+    purpose: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let locator = crate::ingress::custody::locator(endpoint_id)?;
+    let source = CredentialSource::IngressEndpoint {
+        endpoint_id: endpoint_id.to_string(),
+    };
+    store::resolve_at(&locator, &source, &locator.field, purpose)
+        .map(|found| found.map(|secret| Zeroizing::new(secret.expose().to_string())))
+        .map_err(|error| error.to_string())
 }
 
 pub mod github {
@@ -1862,16 +1834,82 @@ pub mod slot {
         let path = credential_key
             .strip_prefix("project/")
             .and_then(|rest| rest.rsplit_once('/'))
-            .map(|(path, _)| path.to_string())
+            .map(|(path, _)| path)
             .ok_or("a project slot is referenced only by a project MCP server")?;
-        db.query_opt(
-            "SELECT id FROM projects WHERE repo_path=?1 LIMIT 1".to_string(),
-            (path,),
+        project_id_at(db, path)
+            .await?
+            .ok_or_else(|| "the project of this MCP server is not known".to_string())
+    }
+
+    // WHY: a test build has no installation of its own, and the one database a test process
+    // installs may outlive the test that made it.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn installation_id() -> Result<String, String> {
+        Ok("test-installation".into())
+    }
+
+    #[cfg(not(any(test, feature = "test-utils")))]
+    pub(crate) fn installation_id() -> Result<String, String> {
+        static ID: OnceLock<String> = OnceLock::new();
+        if let Some(id) = ID.get() {
+            return Ok(id.clone());
+        }
+        let db = authority().ok_or("this installation's id has not been opened yet")?;
+        let id = cairn_core_base::storage::run_db_blocking(move || async move {
+            cairn_core_base::account::device::installation_device_id(&db).await
+        })
+        .map_err(|error| format!("this installation's id could not be read: {error}"))?;
+        Ok(ID.get_or_init(|| id).clone())
+    }
+
+    // WHY: `repo_path` has no unique constraint, and taking the first match could hand one
+    // project another's credentials.
+    async fn project_id_at(db: &LocalDb, path: &str) -> Result<Option<String>, String> {
+        only_project(path, project_ids_at(db, path).await?)
+    }
+
+    async fn project_ids_at(db: &LocalDb, path: &str) -> Result<Vec<String>, String> {
+        db.query_all(
+            "SELECT id FROM projects WHERE repo_path=?1 ORDER BY id".to_string(),
+            (path.to_string(),),
             |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "the project of this MCP server is not known".to_string())
+        .map_err(|e| e.to_string())
+    }
+
+    fn only_project(path: &str, mut ids: Vec<String>) -> Result<Option<String>, String> {
+        match ids.len() {
+            0 | 1 => Ok(ids.pop()),
+            _ => Err(shared_checkout(path)),
+        }
+    }
+
+    pub(crate) fn shared_checkout(path: &str) -> String {
+        format!(
+            "More than one project uses the checkout {path}, so its credentials cannot be told apart until only one does"
+        )
+    }
+
+    pub(crate) fn project_at(path: &str) -> Result<Option<String>, String> {
+        only_project(path, projects_at(path)?)
+    }
+
+    pub(crate) fn projects_at(path: &str) -> Result<Vec<String>, String> {
+        let db = authority().ok_or("The project list has not been opened yet")?;
+        cairn_core_base::storage::run_db_blocking(
+            move || async move { project_ids_at(&db, path).await },
+        )
+    }
+
+    #[cfg(not(any(test, feature = "test-utils")))]
+    pub(crate) fn endpoint_is_live(endpoint_id: &str) -> Result<bool, String> {
+        let db = authority().ok_or("The endpoint list has not been opened yet")?;
+        cairn_core_base::storage::run_db_blocking(move || async move {
+            Ok(crate::ingress::get_endpoint(&db, endpoint_id)
+                .await?
+                .is_some_and(|endpoint| endpoint.is_active()))
+        })
     }
 
     struct McpSlot {
@@ -2170,8 +2208,9 @@ pub mod store {
     use std::sync::{Arc, OnceLock};
 
     use cairn_secret_store::{
-        BrokerKey, Locator, Presence, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta,
-        SlotValue, SlotWrite, StoreError, Unavailable,
+        BrokerKey, Expected, GroupGeneration, LegacySource, Locator, MigrationObserver, Presence,
+        Provenance, SealedFileStore, SecretBackend, SecretRef, SlotKind, SlotMeta, SlotValue,
+        SlotWrite, StoreError, Unavailable, Via,
     };
 
     use super::{register, CredentialSource, Declared, Unregistered};
@@ -2243,12 +2282,67 @@ pub mod store {
         backend()?.presence(locator)
     }
 
+    pub(crate) fn list(
+        family: cairn_secret_store::Family,
+        scope: &cairn_secret_store::Scope,
+    ) -> Result<Vec<SlotMeta>, Unavailable> {
+        backend()?.list(family, Some(scope))
+    }
+
     pub fn lookup(locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
         backend()?.lookup(locator)
     }
 
-    pub fn group_generation(group: &str) -> Result<u64, Unavailable> {
+    pub fn group_generation(group: &str) -> Result<Option<GroupGeneration>, Unavailable> {
         backend()?.group_generation(group)
+    }
+
+    pub fn ensure_group(group: &str) -> Result<GroupGeneration, StoreError> {
+        backend()?.ensure_group(group)
+    }
+
+    pub(crate) fn from_this_machine(via: Via) -> Result<Provenance, String> {
+        super::slot::installation_id().map(|id| from_installation(id, via))
+    }
+
+    pub(crate) fn from_installation(device_id: String, via: Via) -> Provenance {
+        let machine = cairn_common::identity::PrincipalRef::Machine { device_id };
+        Provenance {
+            requester: None,
+            supplier: (via != Via::Migration).then(|| machine.clone()),
+            supplier_appearance: None,
+            writer: machine,
+            supplied_at: chrono::Utc::now().timestamp(),
+            via,
+        }
+    }
+
+    pub(crate) fn migrate(
+        store: &SealedFileStore,
+        source: &dyn LegacySource,
+        retry_failed: bool,
+        changed: &dyn Fn(),
+    ) -> Result<(), StoreError> {
+        struct Observer<'a>(&'a dyn Fn());
+
+        impl MigrationObserver for Observer<'_> {
+            fn sealing(&self, write: &SlotWrite) {
+                register_fields(
+                    &|field| CredentialSource::SecretSlot {
+                        scope: "migration".into(),
+                        name: format!("{}/{}", write.locator.owner, write.locator.field),
+                        field: field.to_string(),
+                    },
+                    write,
+                );
+            }
+
+            fn changed(&self) {
+                (self.0)();
+            }
+        }
+
+        store.migrate(broker_key(), source, retry_failed, &Observer(changed))
     }
 
     pub fn put(
@@ -2264,11 +2358,25 @@ pub mod store {
         write: SlotWrite,
         groups: &[&str],
     ) -> Result<SlotMeta, StoreError> {
-        put_with(&*backend()?, source_of, write, groups)
+        let stored = put_with(&*backend()?, source_of, write, groups);
+        crate::security::secret_store::nudge_migration();
+        stored
+    }
+
+    pub(crate) fn put_fields_if(
+        source_of: &dyn Fn(&str) -> CredentialSource,
+        write: SlotWrite,
+        groups: &[&str],
+        expected: &Expected,
+    ) -> Result<Option<SlotMeta>, StoreError> {
+        register_fields(source_of, &write);
+        backend()?.put_if(write, groups, expected)
     }
 
     pub fn delete(locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
-        backend()?.delete(locator, groups)
+        let deleted = backend()?.delete(locator, groups);
+        crate::security::secret_store::nudge_migration();
+        deleted
     }
 
     pub enum SlotFields {
@@ -2291,6 +2399,19 @@ pub mod store {
         resolve_one(&*backend()?, source, slot, field, purpose)
     }
 
+    pub(crate) fn resolve_at(
+        locator: &Locator,
+        source: &CredentialSource,
+        field: &str,
+        purpose: &str,
+    ) -> Result<Option<BrokeredSecret>, Unavailable> {
+        let backend = backend()?;
+        match backend.lookup(locator)? {
+            Some(meta) => resolve_one(&*backend, source, &meta.slot_ref, field, purpose),
+            None => Ok(None),
+        }
+    }
+
     pub fn resolve_fields(
         slot: &SecretRef,
         fields: &[&str],
@@ -2307,19 +2428,22 @@ pub mod store {
         write: SlotWrite,
         groups: &[&str],
     ) -> Result<SlotMeta, StoreError> {
-        let declared = declared(write.kind);
+        register_fields(source_of, &write);
+        backend.put(write, groups)
+    }
+
+    fn register_fields(source_of: &dyn Fn(&str) -> CredentialSource, write: &SlotWrite) {
         for name in write.value.field_names() {
             if let Some(value) = write.value.field(name) {
                 register(
                     &source_of(name),
-                    declared,
+                    declared(write.kind),
                     "secret store write",
                     value.to_string(),
                 )
                 .unwrap_or_else(Unregistered::logged);
             }
         }
-        backend.put(write, groups)
     }
 
     fn resolve_one(
@@ -2369,6 +2493,20 @@ pub mod store {
             generation: held,
             values,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_for_test(
+        backend: &dyn SecretBackend,
+        slot: &SecretRef,
+        field: &str,
+    ) -> Option<String> {
+        backend
+            .unseal_slot(broker_key(), slot)
+            .unwrap()?
+            .value
+            .field(field)
+            .map(str::to_string)
     }
 
     pub struct BrokerAccountSecrets;
@@ -2451,7 +2589,7 @@ pub mod store {
                 );
             }
             let writer = PrincipalRef::Machine {
-                device_id: cairn_models::accounts::crypto::get_machine_id(),
+                device_id: super::slot::installation_id()?,
             };
             put_fields(
                 &|field| self.source(field),
@@ -2686,7 +2824,7 @@ pub mod store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::secrets::mock_keychain::install as use_mock_keychain;
+    use crate::security::secret_store::open_for_test;
     use crate::security::{registry, Sanitizer};
 
     fn authored(secrets: &[&str]) -> McpServerConfig {
@@ -2701,125 +2839,39 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_keychain_refuses_even_with_an_environment_value() {
-        use_mock_keychain();
+    fn an_unavailable_store_refuses_even_with_an_environment_value() {
+        open_for_test();
         let server = "broker-unavailable-env";
-        let var = "CAIRN_TEST_UNAVAILABLE_KEYCHAIN_TOKEN";
+        let var = "CAIRN_TEST_UNAVAILABLE_STORE_TOKEN";
         // SAFETY: this test alone owns this unique name, which is never removed.
         unsafe { std::env::set_var(var, "must-not-reach-the-server") };
-        let service = format!("computer.cairn.mcp.{}", cairn_common::paths::env_str());
-        let gate = crate::config::secrets::mock_keychain::block_reads(
-            &service,
-            &format!("{server}/{var}"),
-        );
-        let witnessed =
-            std::thread::spawn(move || crate::config::secrets::has_witnessed_value(server, var));
-        let settings_status = std::thread::spawn(move || mcp_secret_is_set(server, var));
-        let provider_key = std::thread::spawn(move || web_provider_key(server, var, "test"));
         let mut config = authored(&[var]);
         config.env.insert(var.to_string(), format!("${{{var}}}"));
-        match futures_util::FutureExt::now_or_never(mcp_server(
+        let _broken = crate::security::secret_store::break_for_test();
+        let refused = futures_util::FutureExt::now_or_never(mcp_server(
             server,
             &config,
             &HashMap::new(),
             "test",
         ))
         .expect("expansion without a slot completes at once")
-        {
-            Ok(_) => panic!("an unavailable keychain must not connect using the environment"),
-            Err(error) => error,
-        };
-        assert!(witnessed
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .contains("Keychain unavailable"));
-        assert!(settings_status
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .contains("Keychain unavailable"));
-        assert!(
-            matches!(provider_key.join().unwrap(), Err(cause) if cause.contains("Keychain unavailable"))
-        );
+        .err()
+        .expect("an unavailable store must not connect using the environment");
+        let unavailable = "Secret store unavailable";
+        assert!(refused.contains(unavailable), "{refused}");
+        for error in [
+            crate::config::secrets::has_stored_value(server, var).unwrap_err(),
+            mcp_secret_is_set(server, var).unwrap_err(),
+            web_provider_key(server, var, "test").err().unwrap(),
+        ] {
+            assert!(error.contains(unavailable), "{error}");
+        }
         assert!(!is_registered(&format!("mcp-server:{server}:{var}")));
-        gate.release();
-    }
-
-    #[test]
-    fn cairn_mutation_invalidates_a_pending_resolution_before_it_can_fill_the_cache() {
-        use_mock_keychain();
-        let (server, var) = (
-            "broker-pending-mutation",
-            "CAIRN_TEST_PENDING_MUTATION_TOKEN",
-        );
-        crate::config::secrets::set_secret(server, var, "before-mutation-token").unwrap();
-        let service = format!("computer.cairn.mcp.{}", cairn_common::paths::env_str());
-        let gate = crate::config::secrets::mock_keychain::block_reads(
-            &service,
-            &format!("{server}/{var}"),
-        );
-        let caller = std::thread::spawn(move || {
-            resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test")
-        });
-        assert!(gate.wait_for_reads(1, std::time::Duration::from_secs(5)));
-        crate::config::secrets::set_secret(server, var, "after-mutation-token").unwrap();
-        assert!(caller.join().unwrap().unwrap_err().contains("changed"));
-        assert!(resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test").is_err());
-        gate.release();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Ok(value) = resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test")
-            {
-                assert_eq!(value.as_deref(), Some("after-mutation-token"));
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "invalidated backend did not recover"
-            );
-            std::thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn mcp_value_cache_is_memory_only_expires_and_mutations_invalidate() {
-        use_mock_keychain();
-        let (server, var) = (
-            "broker-cache-invalidation",
-            "CAIRN_TEST_CACHE_INVALIDATION_TOKEN",
-        );
-        let config = authored(&[]);
-        let resolve = || resolve_mcp_var(server, &config, &HashMap::new(), var, "test").unwrap();
-        let secrets = crate::config::secrets::set_secret;
-        secrets(server, var, "cache-first-token").unwrap();
-        assert_eq!(resolve().as_deref(), Some("cache-first-token"));
-        let service = format!("computer.cairn.mcp.{}", cairn_common::paths::env_str());
-        keyring::Entry::new(&service, &format!("{server}/{var}"))
-            .unwrap()
-            .set_password("external-second-token")
-            .unwrap();
-        assert_eq!(resolve().as_deref(), Some("cache-first-token"));
-        {
-            let mut cache = mcp_values().lock().unwrap();
-            let entry = cache.values.get_mut(&(server.into(), var.into())).unwrap();
-            assert!(entry.expires <= std::time::Instant::now() + MCP_VALUE_TTL);
-            entry.expires = std::time::Instant::now();
-        }
-        assert_eq!(resolve().as_deref(), Some("external-second-token"));
-        secrets(server, var, "cairn-third-token").unwrap();
-        assert_eq!(resolve().as_deref(), Some("cairn-third-token"));
-        crate::config::secrets::delete_secret(server, var).unwrap();
-        assert_eq!(resolve(), None);
-        crate::config::secrets::set_config_value(server, var, "/opt/cache-test").unwrap();
-        assert_eq!(resolve().as_deref(), Some("/opt/cache-test"));
-        crate::config::secrets::delete_config_value(server, var).unwrap();
-        assert_eq!(resolve(), None);
     }
 
     #[test]
     fn a_declared_environment_value_is_registered() {
-        use_mock_keychain();
+        open_for_test();
         let (server, var) = ("broker-declared-server", "CAIRN_TEST_DECLARED_TOKEN");
         let value = "env-Rt48Km19Zc03Qb";
         // SAFETY: a process-unique variable name, set once and never removed, so
@@ -2838,7 +2890,7 @@ mod tests {
 
     #[test]
     fn an_undeclared_environment_value_resolves_without_being_registered() {
-        use_mock_keychain();
+        open_for_test();
         let (server, var) = ("broker-plain-server", "CAIRN_TEST_UNDECLARED_PATH");
         let value = "/Users/somebody/Documents";
         // SAFETY: a process-unique variable name, set once and never removed.
@@ -2858,7 +2910,7 @@ mod tests {
 
     #[test]
     fn a_declared_configuration_value_is_never_registered_whatever_the_disk_says() {
-        use_mock_keychain();
+        open_for_test();
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("matlab-mcp-server");
         let (server, var) = ("broker-path-server", "MATLAB_MCP_SERVER");
@@ -2894,7 +2946,7 @@ mod tests {
 
     #[test]
     fn a_stored_secret_is_protected_even_when_it_looks_like_a_path() {
-        use_mock_keychain();
+        open_for_test();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("looks-like-config");
         std::fs::write(&file, b"x").unwrap();
@@ -2911,7 +2963,7 @@ mod tests {
 
     #[test]
     fn a_secret_wins_over_a_configuration_value_of_the_same_name() {
-        use_mock_keychain();
+        open_for_test();
         let (server, var) = ("broker-both-server", "CONTESTED");
         crate::config::secrets::set_secret(server, var, "secret-Zx91Qw82Lm").unwrap();
         crate::config::secrets::set_config_value(server, var, "/opt/thing").unwrap();
@@ -2922,8 +2974,8 @@ mod tests {
     }
 
     #[test]
-    fn an_override_and_a_cache_hit_keep_every_resolved_value_scrubbed() {
-        use_mock_keychain();
+    fn an_override_keeps_every_resolved_value_scrubbed() {
+        open_for_test();
         let (server, var) = ("broker-rotation-server", "ROTATION_TOKEN");
         let stored = "stored-Rq83Lx27Vb";
         let typed = "typed-Mw46Tz19Kc";
@@ -2948,7 +3000,7 @@ mod tests {
 
     #[test]
     fn a_pack_credential_is_scrubbed_before_use_and_blank_is_unset() {
-        use_mock_keychain();
+        open_for_test();
         let (pack, credential, var) = ("broker-pack", "api-key", "BROKER_PACK_KEY");
         let key = crate::config::secrets::pack_credential_key(pack, credential);
         assert_eq!(key, "pack:broker-pack/api-key");
@@ -2975,7 +3027,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pack_oauth_token_is_scrubbed_before_use() {
-        use_mock_keychain();
+        open_for_test();
         let (pack, credential) = ("broker-oauth-pack", "login");
         assert!(pack_oauth_token(pack, credential, "test")
             .await
@@ -3016,7 +3068,7 @@ mod tests {
 
     #[test]
     fn a_legacy_provider_key_moves_once_and_never_overwrites() {
-        use_mock_keychain();
+        open_for_test();
         let (owner, var) = ("broker-legacy", "BROKER_LEGACY_KEY");
         let target = crate::config::secrets::pack_credential_key(owner, "api-key");
         assert_eq!(

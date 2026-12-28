@@ -11,12 +11,12 @@ use cairn_common::executor_protocol::{AdapterStageOutcome, EdgeId, StageFile};
 use cairn_models::interface::decide::DecisionRoute;
 use serde::{Deserialize, Serialize};
 
-use super::decide::DecisionFailure;
 use super::inference_route::AdapterHost;
 use super::Orchestrator;
 use crate::buckets::{BucketActor, BucketError, GrantHolder, TicketTarget, Transfer};
 use crate::callback::types::McpCallbackRequest;
 use crate::fleet::containment_gate::{self, EdgeWitness};
+use crate::models::decision::DecisionFailure;
 use crate::models::decision::DecisionQuestion;
 use cairn_common::identity::PrincipalRef;
 use cairn_fleet::model_room::{AdapterStageRequest, AdapterStageTarget};

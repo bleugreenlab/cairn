@@ -1,3 +1,4 @@
+use crate::fenced_command_direct_run::await_declared_timeout;
 use crate::mcp_run_execution_fixtures::{request, setup};
 use crate::scoped_tool_resources::change;
 use cairn_common::js_call::CellEnvelope;
@@ -87,7 +88,7 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
     initial["pinned_metrics"] = json!(["fixture"]);
     let first = call(json!({"commands": [initial]})).await;
     assert_shell(&first);
-    assert!(first.contains("Timeout: 90 s"), "{first}");
+    await_declared_timeout(&db, 90_000).await;
     let pins = db
         .query_one(
             "SELECT pinned_metrics_json FROM run_batch_requests WHERE run_id = ?1 AND scoped_tool = 1",
@@ -145,7 +146,7 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
     );
     let replay = call(json!({"from": handle, "timeout": "15m"})).await;
     assert_shell(&replay);
-    assert!(replay.contains("Timeout: 15 min"), "{replay}");
+    await_declared_timeout(&db, 900_000).await;
     change(&orch, &caller, &shell, ChangeMode::Delete, json!({}))
         .await
         .unwrap();

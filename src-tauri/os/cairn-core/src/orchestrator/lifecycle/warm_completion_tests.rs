@@ -7,7 +7,7 @@ use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-type DbChangeHook = Box<dyn FnMut() -> bool + Send>;
+type DbChangeHook = Box<dyn FnMut(&Value) -> bool + Send>;
 #[derive(Clone, Default)]
 pub struct SharedCaptureEmitter {
     #[doc(hidden)]
@@ -30,7 +30,7 @@ impl EventEmitter for SharedCaptureEmitter {
         if event == "db-change" {
             let callback = self.on_db_change.lock().unwrap().take();
             if let Some(mut callback) = callback {
-                if !callback() {
+                if !callback(&payload) {
                     *self.on_db_change.lock().unwrap() = Some(callback);
                 }
             }
@@ -64,7 +64,6 @@ pub fn test_orchestrator_with_emitter(
     let root = temp.keep();
     let config_dir = root.join("config");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
     let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
     let emitter = emitter.unwrap_or_default();

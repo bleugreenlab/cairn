@@ -39,9 +39,7 @@ fn a_threads_questions_advertise_the_threads_address() {
         for action in &spec.actions {
             assert_eq!(action.uri.as_deref(), Some(question.as_str()));
             assert!(
-                action
-                    .example
-                    .contains("cairn://p/PROJ/topic/latency/questions/q-1"),
+                action.example.contains(&format!("target:{question:?}")),
                 "{}",
                 action.example
             );
@@ -346,6 +344,24 @@ fn delegated_resources_advertise_addresses_under_their_own_thread() {
                     "{address}: {block}"
                 );
             }
+            for action in &spec.actions {
+                let Some(bound) = &action.uri else { continue };
+                if !bound.starts_with(root) {
+                    continue;
+                }
+                for target in action
+                    .example
+                    .match_indices(r#"{target:""#)
+                    .map(|(i, prefix)| {
+                        action.example[i + prefix.len()..]
+                            .split('"')
+                            .next()
+                            .unwrap()
+                    })
+                {
+                    assert_eq!(target, bound, "{address}: {}", action.example);
+                }
+            }
             for (template, bound) in spec
                 .links
                 .iter()
@@ -544,4 +560,44 @@ fn thread_contract_links_skip_refusals_but_keep_issue_targets() {
     let issue = links.iter().find(|link| link.label == "an issue").unwrap();
     assert_eq!(issue.uri_template, "cairn://p/{project}/{number}");
     assert_eq!(issue.uri, None);
+}
+
+#[test]
+fn a_thread_example_binds_each_change_but_not_payload_targets() {
+    use cairn_core::internal::resource_support::affordance::mutation_example;
+    use cairn_uri::{delegate_thread_descendant, parse_uri, ResourceKind};
+
+    let uri = "cairn://p/cairn/design-review/latency/task/probe/result";
+    let resource = delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
+    let contract = cairn_common::contract::contract_for(ResourceKind::TaskArtifact).unwrap();
+    let patch = contract
+        .mutations
+        .iter()
+        .find(|spec| spec.mode.as_str() == "patch")
+        .unwrap();
+    let bound = mutation_example(&resource, patch);
+    assert_eq!(
+        bound.matches(&format!("target:{uri:?}")).count(),
+        2,
+        "{bound}"
+    );
+
+    let patch = cairn_common::contract::MutationSpec {
+        example: r#"write({changes:[{target:"cairn:~/result",payload:{target:"cairn:~/other",text:"escaped \"quote"}},{mode:"patch",target:"cairn:~/result",payload:{target:"cairn:~/third"}}]})"#,
+        ..*patch
+    };
+    let bound = mutation_example(&resource, &patch);
+    assert_eq!(
+        bound.matches(&format!("target:{uri:?}")).count(),
+        2,
+        "{bound}"
+    );
+    assert!(
+        bound.contains(r#"payload:{target:"cairn:~/other""#),
+        "{bound}"
+    );
+    assert!(
+        bound.contains(r#"payload:{target:"cairn:~/third""#),
+        "{bound}"
+    );
 }

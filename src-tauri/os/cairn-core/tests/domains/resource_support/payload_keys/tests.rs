@@ -14,7 +14,12 @@ fn normalize(
         mode,
         payload: Some(payload),
     };
-    let outcome = normalize_payload_keys(0, &mut item, kind);
+    let resource = cairn_uri::samples::every_resource_variant()
+        .into_iter()
+        .map(|sample| sample.resource)
+        .find(|resource| resource.kind() == kind)
+        .unwrap_or_else(|| panic!("no sample for {kind:?}"));
+    let outcome = normalize_payload_keys(0, &mut item, &resource);
     (outcome, item.payload.unwrap())
 }
 
@@ -266,7 +271,12 @@ fn create_on_todos_is_carried_out_as_replace() {
         mode: ChangeMode::Create,
         payload: Some(json!({"todos": [{"content": "a", "status": "pending"}]})),
     };
-    let adjustments = normalize_payload_keys(0, &mut item, ResourceKind::JobTodos).unwrap();
+    let adjustments = normalize_payload_keys(
+        0,
+        &mut item,
+        &cairn_uri::parse_uri("cairn://p/cairn/1/1/builder/todos").unwrap(),
+    )
+    .unwrap();
     assert_eq!(item.mode, ChangeMode::Replace);
     assert_eq!(
             cairn_common::adjustment::render(&adjustments),

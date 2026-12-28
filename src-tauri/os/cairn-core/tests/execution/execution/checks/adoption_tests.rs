@@ -3147,6 +3147,7 @@ async fn install_granted_write_for_test(
         command: plan.command.clone(),
         stream_id: recording.tool_use_id.clone(),
         env: Vec::new(),
+        transport: Default::default(),
         verdict_environment_names: plan.verdict_environment_names.clone(),
         timeout_ms: 0,
         executor: None,
@@ -3158,7 +3159,7 @@ async fn install_granted_write_for_test(
         ),
         avoid_executor_ids: Vec::new(),
     };
-    let payload = check_transports::TransportPayload::encode(&[]);
+    let payload = check_transports::TransportPayload::encode::<String>(&[]);
     let snapshot = Snapshot {
         project_caches: None,
         project_id: claim.project_id.clone(),

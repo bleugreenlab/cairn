@@ -704,7 +704,7 @@ async fn enrich(
     }
     const MAX_GENERAL_TENET_POSTINGS: usize = 12;
     let tenet_context = context.clone();
-    let (postings, partial) = cairn_core::tenets::fold_approved_passages(
+    let (postings, partial) = cairn_tenets::fold_approved_passages(
         db,
         project_id,
         BTreeMap::new(),

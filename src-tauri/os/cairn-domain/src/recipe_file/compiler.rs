@@ -17,32 +17,26 @@ impl SystemWorker {
     }
 }
 
-impl ExecutionPresetFile {
+impl ExecutionGraphSpec {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn compiled_for_test(name: &str, execution: Value) -> (EffectiveExecutionSettings, Recipe) {
+        let requested: crate::ExecutionSettings = serde_json::from_value(execution).unwrap();
+        let settings = crate::ExecutionSettings::default()
+            .resolve(&requested)
+            .unwrap();
+        let spec = Self {
+            name: name.into(),
+            branch_targets: default_branch_targets(),
+        };
+        let recipe = spec.compile(&settings, None).unwrap();
+        (settings, recipe)
+    }
+
     pub fn compile(
         &self,
         settings: &EffectiveExecutionSettings,
         system: Option<SystemWorker>,
     ) -> Result<Recipe, String> {
-        self.compile_graph(settings, system, false)
-    }
-
-    pub fn compile_projection(
-        &self,
-        settings: &EffectiveExecutionSettings,
-        system: Option<SystemWorker>,
-    ) -> Result<Recipe, String> {
-        self.compile_graph(settings, system, true)
-    }
-
-    fn compile_graph(
-        &self,
-        settings: &EffectiveExecutionSettings,
-        system: Option<SystemWorker>,
-        stable_graph_ids: bool,
-    ) -> Result<Recipe, String> {
-        if self.system != system.is_some() {
-            return Err("A system preset requires a trusted worker binding".into());
-        }
         let (owner, owner_name, worker) = match system {
             Some(worker @ SystemWorker::InferenceProfiler) => {
                 ("profiler-1", "Profiler", worker.agent_id())
@@ -50,12 +44,10 @@ impl ExecutionPresetFile {
             None => ("builder-1", "Builder", settings.agent.as_str()),
         };
         let mut file = RecipeFile {
-            cairn_version: self.cairn_version,
             name: self.name.clone(),
-            description: self.description.clone(),
-            bundles: self.bundles.clone(),
+            description: None,
             trigger: RecipeTrigger::Manual,
-            system: self.system,
+            system: system.is_some(),
             branch_targets: self.branch_targets.clone(),
             context: None,
             nodes: Vec::new(),
@@ -301,7 +293,7 @@ impl ExecutionPresetFile {
                 validation.errors.join(", ")
             ));
         }
-        Ok(file.into_recipe_with_graph_ids(None, None, stable_graph_ids))
+        Ok(file.into_recipe(None, None))
     }
 }
 
@@ -354,7 +346,6 @@ impl RecipeFile {
 
     fn connect(&mut self, from: &str, out: &str, to: &str, input: &str, edge_type: RecipeEdgeType) {
         self.edges.push(RecipeFileEdge {
-            id: None,
             from: format!("{from}@{out}"),
             to: format!("{to}@{input}"),
             edge_type,
@@ -368,56 +359,28 @@ mod tests {
     use crate::ExecutionSettings;
 
     #[test]
-    fn named_presets_compile_with_their_declared_roles() {
-        for (yaml, binding, owner) in [
+    fn every_retired_recipe_name_maps_to_settings_that_compile() {
+        let shipped = cairn_common::retired_recipes::names().map(|name| {
             (
-                include_str!("../../../../packs/core/recipes/build.yaml"),
+                cairn_common::retired_recipes::equivalent(name).unwrap(),
                 None,
                 "agent",
-            ),
-            (
-                include_str!("../../../../packs/core/recipes/chore.yaml"),
-                None,
-                "agent",
-            ),
-            (
-                include_str!("../../../../packs/core/recipes/report.yaml"),
-                None,
-                "agent",
-            ),
-            (
-                include_str!("../../../../packs/core/recipes/coordinator.yaml"),
-                None,
-                "agent",
-            ),
-            (
-                include_str!("../../../../packs/core/recipes/setup.yaml"),
-                None,
-                "agent",
-            ),
-            (
-                "cairnVersion: 1\nname: Lead\nexecution: {team: true, plan: true, review: true}",
-                None,
-                "agent",
-            ),
-            (
-                include_str!("../../../../packs/core/recipes/inference-generate.yaml"),
-                Some(SystemWorker::InferenceProfiler),
-                "inference-profiler",
-            ),
-            (
-                include_str!("../../tests/fixtures/autoresearch.yaml"),
-                None,
-                "agent",
-            ),
-        ] {
-            let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
-                panic!("expected a declarative preset");
-            };
-            let effective = ExecutionSettings::default()
-                .resolve(&preset.execution)
-                .unwrap();
-            let recipe = preset.compile(&effective, binding).unwrap();
+            )
+        });
+        let profiler = (
+            r#"{"deliver":{"artifact":"profile","confirm":true},"addons":[],"review":false}"#,
+            Some(SystemWorker::InferenceProfiler),
+            "inference-profiler",
+        );
+        for (settings, binding, owner) in shipped.chain([profiler]) {
+            let requested: ExecutionSettings = serde_json::from_str(settings).unwrap();
+            let effective = ExecutionSettings::default().resolve(&requested).unwrap();
+            let recipe = ExecutionGraphSpec {
+                name: "Example".into(),
+                branch_targets: default_branch_targets(),
+            }
+            .compile(&effective, binding)
+            .unwrap();
             assert_eq!(recipe.is_system, binding.is_some());
             let agents: Vec<_> = recipe
                 .nodes
@@ -444,24 +407,18 @@ mod tests {
             json!({"artifact": "memo", "schema": {"type": "object"}}),
             json!({"pr": true, "artifact": {"artifact": "memo"}}),
         ] {
-            let preset = ExecutionPresetFile {
-                cairn_version: CURRENT_CAIRN_VERSION,
+            let requested: ExecutionSettings = serde_json::from_value(json!({
+                "deliver": delivery,
+                "review": {"rounds": 1},
+                "plan": true,
+                "models": ["lg"],
+            }))
+            .unwrap();
+            let spec = ExecutionGraphSpec {
                 name: "Example".into(),
-                description: None,
-                bundles: vec![],
-                system: false,
                 branch_targets: default_branch_targets(),
-                execution: serde_json::from_value(json!({
-                    "deliver": delivery,
-                    "review": {"rounds": 1},
-                    "plan": true,
-                    "models": ["lg"],
-                }))
-                .unwrap(),
             };
-            let mut effective = ExecutionSettings::default()
-                .resolve(&preset.execution)
-                .unwrap();
+            let mut effective = ExecutionSettings::default().resolve(&requested).unwrap();
             effective.addons_pinned.push(crate::PinnedAddon {
                 id: "plan".into(),
                 address: "cairn://addons/plan".into(),
@@ -476,7 +433,7 @@ mod tests {
                     ..Default::default()
                 },
             });
-            let recipe = preset.compile(&effective, None).unwrap();
+            let recipe = spec.compile(&effective, None).unwrap();
             let owner = recipe
                 .nodes
                 .iter()

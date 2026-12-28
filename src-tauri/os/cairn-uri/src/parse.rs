@@ -385,17 +385,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["labels", label_id] => Some(CairnResource::Label {
             label_id: (*label_id).to_string(),
         }),
-        ["recipes"] => Some(CairnResource::Recipes),
-        ["recipes", recipe_id] => Some(CairnResource::Recipe {
-            recipe_id: (*recipe_id).to_string(),
-        }),
-        [PROJECT_SCOPE, project, "recipes"] => Some(CairnResource::ProjectRecipes {
-            project: canonical_project(project),
-        }),
-        [PROJECT_SCOPE, project, "recipes", recipe_id] => Some(CairnResource::ProjectRecipe {
-            project: canonical_project(project),
-            recipe_id: (*recipe_id).to_string(),
-        }),
         ["workflows"] => Some(CairnResource::Workflows),
         ["workflows", workflow_id] => Some(CairnResource::Workflow {
             workflow_id: (*workflow_id).to_string(),
@@ -655,6 +644,13 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "metrics", name] => Some(CairnResource::ProjectMetric {
             project: canonical_project(project),
             name: decode_path_segment(name).ok()?,
+        }),
+        [PROJECT_SCOPE, project, "roadmaps"] => Some(CairnResource::ProjectRoadmaps {
+            project: canonical_project(project),
+        }),
+        [PROJECT_SCOPE, project, "roadmaps", slug] => Some(CairnResource::ProjectRoadmap {
+            project: canonical_project(project),
+            slug: decode_path_segment(slug).ok()?,
         }),
         [PROJECT_SCOPE, project, "threads"] => Some(CairnResource::ProjectThreads {
             project: canonical_project(project),

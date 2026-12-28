@@ -1,10 +1,11 @@
 use super::super::{build_failure, payload_str};
+use cairn_common::pr_action::PrAction;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-use super::resolution_attribution;
+use super::pr_actions;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -13,6 +14,7 @@ pub(super) async fn dispatch(
     item: &ChangeItem,
     dry_run: bool,
     resource: &CairnResource,
+    held_store: Option<&JjStoreGuard>,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
         (
@@ -46,13 +48,47 @@ pub(super) async fn dispatch(
                 .map(Some)
                 .map_err(|error| build_failure(index, item, error));
             }
+            let owner_id =
+                crate::resolve_node_owner_id(&orch.db.local, project, *number, *exec_seq, node_id)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+            let node_actions = node_only_actions(orch, &owner_id)
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+            let expected = PrAction::accepted_beside(node_actions);
             let action = payload_str(payload, "action", &[]).ok_or_else(|| {
                 build_failure(
                     index,
                     item,
-                    "payload.action must be a string (stop|defer|retry|merge|close|refresh|publish)",
+                    format!("payload.action must be a string ({expected})"),
                 )
             })?;
+            if let Some(pr_action) = PrAction::parse(action) {
+                return pr_actions::run(
+                    pr_actions::PrActionWrite {
+                        orch,
+                        request,
+                        index,
+                        item,
+                        payload,
+                        dry_run,
+                        held_store,
+                        project,
+                        owner_id: &owner_id,
+                        subject: node_id,
+                    },
+                    pr_action,
+                )
+                .await
+                .map(Some);
+            }
+            if !node_actions.contains(&action) {
+                return Err(build_failure(
+                    index,
+                    item,
+                    format!("unknown node action '{action}'; expected {expected}"),
+                ));
+            }
             if action == "defer" {
                 let until = payload_str(payload, "until", &[]).ok_or_else(|| {
                     build_failure(
@@ -61,15 +97,6 @@ pub(super) async fn dispatch(
                         "action:defer needs payload.until: a duration such as `4h` or an RFC 3339 time",
                     )
                 })?;
-                let owner_id = crate::resolve_node_owner_id(
-                    &orch.db.local,
-                    project,
-                    *number,
-                    *exec_seq,
-                    node_id,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
                 let writer = super::writer(orch, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
@@ -89,15 +116,11 @@ pub(super) async fn dispatch(
                 .map(Some)
                 .map_err(|error| build_failure(index, item, error));
             }
-            let precondition = cairn_core::merge_requests::resolution::parse_merge_precondition(
+            cairn_core::merge_requests::resolution::parse_merge_precondition(
                 payload.get("precondition"),
                 action,
             )
             .map_err(|error| build_failure(index, item, error))?;
-            let owner_id =
-                crate::resolve_node_owner_id(&orch.db.local, project, *number, *exec_seq, node_id)
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
             if action == "stop" {
                 match cairn_core::internal::orchestrator::lifecycle::live_run_id_for_job(
                     orch, &owner_id,
@@ -139,7 +162,7 @@ pub(super) async fn dispatch(
                         }
                     }
                 }
-            } else if action == "retry" {
+            } else {
                 cairn_core::internal::execution::advancement::validate_pr_publish_retry(
                     orch, &owner_id,
                 )
@@ -152,102 +175,6 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
                     format!("Queued PR publication retry for {node_id} on the same node")
-                }
-            } else {
-                let mr_context =
-                    cairn_pr::actions::try_resolve_mr_context_for_job(&orch.db.local, &owner_id)
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
-                let Some(mr_context) = mr_context else {
-                    return Err(build_failure(
-                        index,
-                        item,
-                        format!(
-                            "node {node_id} has no PR yet; merge/close/refresh/publish require a merge_requests row for the node"
-                        ),
-                    ));
-                };
-                let owner_id = mr_context.job_id;
-                match action {
-                    "merge" => {
-                        let method =
-                            payload_str(payload, "method", &[]).map(|value| value.to_string());
-                        if dry_run {
-                            let suffix = method
-                                .as_deref()
-                                .map(|m| format!(" (method={m})"))
-                                .unwrap_or_default();
-                            let gate = precondition
-                                .map(|_| " (precondition=pinBump)")
-                                .unwrap_or_default();
-                            format!("Would merge PR for {node_id}{suffix}{gate}")
-                        } else {
-                            cairn_pr::actions::merge_pr_for_job_preserving_run(
-                                orch,
-                                &owner_id,
-                                method,
-                                resolution_attribution(orch, request).await,
-                                precondition,
-                                request.run_id.as_deref(),
-                                None,
-                            )
-                            .await
-                            .map_err(|error| build_failure(index, item, error))?
-                        }
-                    }
-                    "close" => {
-                        if dry_run {
-                            cairn_pr::close::close_preview(
-                                cairn_pr::close::assess_close(orch, &owner_id).await,
-                                &node_id.to_string(),
-                            )
-                        } else {
-                            cairn_pr::close::close_pr_for_job(
-                                orch,
-                                &owner_id,
-                                resolution_attribution(orch, request).await,
-                            )
-                            .await
-                            .map_err(|error| build_failure(index, item, error))?
-                        }
-                    }
-                    "refresh" => {
-                        if dry_run {
-                            format!("Would refresh PR for {node_id}")
-                        } else {
-                            let barrier =
-                                cairn_core::internal::runs::batches::held::job_commit_barrier(orch, &owner_id)
-                                    .await;
-                            let cache =
-                                cairn_pr::actions::refresh_pr_for_job(orch, &owner_id)
-                                    .await
-                                    .map_err(|error| {
-                                        build_failure(index, item, barrier.prefix(error))
-                                    })?;
-                            barrier.prefix(format!(
-                                "Refreshed {} for {node_id}",
-                                cairn_core::merge_requests::snapshot::refreshed_summary(&cache)
-                            ))
-                        }
-                    }
-                    "publish" => {
-                        if dry_run {
-                            format!("Would publish the PR branch for {node_id}")
-                        } else {
-                            cairn_pr::actions::publish_pr_branch_for_job(orch, &owner_id)
-                                .await
-                                .map_err(|error| build_failure(index, item, error))?
-                        }
-                    }
-                    other => {
-                        return Err(build_failure(
-                            index,
-                            item,
-                            format!(
-                                "unknown node action '{other}'; expected stop|defer|retry|merge|close|refresh|publish"
-                            ),
-                        ))
-                    }
                 }
             }
         }
@@ -304,6 +231,26 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
+}
+
+async fn node_only_actions(
+    orch: &Orchestrator,
+    owner_id: &str,
+) -> Result<&'static [&'static str], String> {
+    let action_config = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT action_config_id FROM action_runs WHERE id = ?1",
+            (owner_id.to_owned(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match action_config.as_deref() {
+        None => &["stop", "defer"],
+        Some("builtin:pr") => &["retry"],
+        Some(_) => &[],
+    })
 }
 
 struct TaskAddress<'a> {

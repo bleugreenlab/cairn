@@ -9,6 +9,7 @@ homepage = "https://cairn.computer"
 
 [dependencies]
 cairn-embeddings = { path = "../cairn-embeddings" }
+cairn-tenets = { path = "../cairn-tenets" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-core-base = { path = "../cairn-core-base" }
 # The engine, reached through its unstable host-facing facade.
@@ -61,6 +62,7 @@ cairn-search = { path = "../cairn-search" }
 libc = "0.2"
 
 [dev-dependencies]
+cairn-tenets = { path = "../cairn-tenets", features = ["test-utils"] }
 cairn-mcp = { path = "../cairn-mcp", features = ["test-utils"] }
 cairn-pr = { path = "../cairn-pr", features = ["test-utils"] }
 # The shared integration fixtures serve the executor relay over HTTP.

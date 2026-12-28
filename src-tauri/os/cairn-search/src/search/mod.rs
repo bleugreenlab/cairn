@@ -188,7 +188,6 @@ fn build_uri(
         | SearchContentType::Skill
         | SearchContentType::Addon
         | SearchContentType::Agent
-        | SearchContentType::Recipe
         | SearchContentType::Workflow
         | SearchContentType::Response
         | SearchContentType::Route => build_project_uri(project_key),

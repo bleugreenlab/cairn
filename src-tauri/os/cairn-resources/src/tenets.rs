@@ -2,11 +2,11 @@ use cairn_common::query::QueryParam;
 use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::tenets::{
+use cairn_core_base::storage::LocalDb;
+use cairn_tenets::{
     Placement, RevisionState, TenetFilter, TenetPlace, TenetRevision, TenetStatus, TenetTree,
     TenetView, TreeParent, Verdict,
 };
-use cairn_core_base::storage::LocalDb;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -424,7 +424,7 @@ pub(crate) async fn collection_page(
             ));
         }
         let parent = parent.unwrap_or(TreeParent::Root);
-        let tree = cairn_core::tenets::tree(db, &project_id, parent, offset, limit).await?;
+        let tree = cairn_tenets::tree(db, &project_id, parent, offset, limit).await?;
         let body = if json {
             serde_json::to_string(&tree).map_err(|error| error.to_string())?
         } else {
@@ -448,11 +448,11 @@ pub(crate) async fn collection_page(
         Some("true") => true,
         Some(other) => return Err(format!("needs_review must be true or false, not {other}")),
     };
-    let selection = cairn_core::tenets::status_filter(value(params, "status"))?;
+    let selection = cairn_tenets::status_filter(value(params, "status"))?;
     let thread_id = match value(params, "thread") {
         None => None,
         Some(name) => Some(
-            cairn_core::tenets::thread_for_home(db, &project_id, &cairn_uri::ThreadHome::top(name))
+            cairn_tenets::thread_for_home(db, &project_id, &cairn_uri::ThreadHome::top(name))
                 .await?,
         ),
     };
@@ -467,7 +467,7 @@ pub(crate) async fn collection_page(
         limit,
         ..selection
     };
-    let (views, total) = cairn_core::tenets::list_counted(db, &project_id, &filter).await?;
+    let (views, total) = cairn_tenets::list_counted(db, &project_id, &filter).await?;
     let page = |body: String, unit_ends: Option<Vec<usize>>| RecordPage {
         body,
         noun: "tenets",
@@ -484,8 +484,8 @@ pub(crate) async fn collection_page(
         let body = serde_json::to_string(&views).map_err(|error| error.to_string())?;
         return Ok(page(body, None));
     }
-    let policy = cairn_core::tenets::load_policy(db, &project_id).await?;
-    let pending = cairn_core::tenets::pending_count(db, &project_id).await?;
+    let policy = cairn_tenets::load_policy(db, &project_id).await?;
+    let pending = cairn_tenets::pending_count(db, &project_id).await?;
     let collection_uri = build_project_tenets_uri(project_key);
     let mut out = format!(
         "# Tenets\n\n{} · {}. Inbox: [{collection_uri}?status=pending]({collection_uri}?status=pending)\n\n",
@@ -576,13 +576,13 @@ pub(super) async fn dated_verdict_rows(
     ids: Vec<String>,
 ) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
     use cairn_core::internal::clock::stamp;
-    use cairn_core::tenets::TenetStatus;
+    use cairn_tenets::TenetStatus;
     let mut facts = Vec::new();
-    for row in cairn_core::tenets::rows_by_ids(conn, ids).await? {
+    for row in cairn_tenets::rows_by_ids(conn, ids).await? {
         let at = match row.status {
             TenetStatus::Proposed => Some(row.created_at),
             TenetStatus::Approved | TenetStatus::Declined => row.answered_at,
-            TenetStatus::Retired => cairn_core::tenets::retired_at_conn(conn, &row.id).await?,
+            TenetStatus::Retired => cairn_tenets::retired_at_conn(conn, &row.id).await?,
             TenetStatus::Withdrawn | TenetStatus::Superseded => None,
         };
         let fact = match at.and_then(stamp) {
@@ -621,10 +621,10 @@ async fn entity(
         ),
     };
     let project_id = project_id(db, project_key).await?;
-    let number = cairn_core::tenets::resolve_number(db, &project_id, key)
+    let number = cairn_tenets::resolve_number(db, &project_id, key)
         .await?
         .ok_or_else(|| format!("No tenet `{key}` in project {project_key}."))?;
-    let view = cairn_core::tenets::get(db, &project_id, number)
+    let view = cairn_tenets::get(db, &project_id, number)
         .await?
         .ok_or_else(|| format!("No tenet #{number} in project {project_key}."))?;
     if let Some(revision) = revision {
@@ -717,7 +717,7 @@ fn amendment_diff(previous: &TenetRevision, revision: &TenetRevision) -> String 
     let mut block = |label: &str, from: &str, to: &str| {
         out.push_str(&format!(
             "{label}:\n\n~~~diff\n{}~~~\n\n",
-            cairn_core::tenets::revision_diff(from, to, previous.revision, revision.revision)
+            cairn_tenets::revision_diff(from, to, previous.revision, revision.revision)
         ));
     };
     if previous.statement != revision.statement {
@@ -836,7 +836,7 @@ pub async fn read_judgement(
             ));
         }
         let project_id = project_id(db, project_key).await?;
-        let number = cairn_core::tenets::resolve_number(db, &project_id, key)
+        let number = cairn_tenets::resolve_number(db, &project_id, key)
             .await?
             .ok_or_else(|| format!("No tenet `{key}` in project {project_key}."))?;
         let issue_id = db
@@ -848,9 +848,9 @@ pub async fn read_judgement(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("No issue {source}."))?;
+        let host = cairn_core::tenet_host::EvidenceHost::new(orch.clone()).await?;
         let answer =
-            cairn_core::tenets::evidence::judgement(orch, db, &project_id, &issue_id, number)
-                .await?;
+            cairn_tenets::evidence::judgement(&host, db, &project_id, &issue_id, number).await?;
         serde_json::to_string_pretty(&answer).map_err(|error| error.to_string())
     };
     answer.await
@@ -1051,7 +1051,7 @@ fn render_entity(view: &TenetView) -> String {
         ));
     }
     for evidence in &view.evidence {
-        let date = |at| cairn_core::tenets::evidence::utc_date(at, "%Y-%m-%d");
+        let date = |at| cairn_tenets::evidence::utc_date(at, "%Y-%m-%d");
         let dismissed = match &evidence.dismissal {
             Some(dismissal) => format!(
                 " · dismissed by {} {}: {}",

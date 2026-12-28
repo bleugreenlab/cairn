@@ -5,9 +5,7 @@ use cairn_core::agents::{agent_to_markdown, AgentExportData};
 use cairn_core::config::agents::FileAgent;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::models::slugify;
-use cairn_core::models::RecipeFile;
 use cairn_core::skills::{parse_skill_markdown, replace_section_in_prompt, validate_skill_name};
-use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use serde_json::{json, Value};
 
 use super::super::{payload_str, payload_trimmed_non_empty_str, payload_value};
@@ -36,12 +34,6 @@ pub(super) fn plan(
             LibraryKind::Addon => payload_str(payload, "id", &[])
                 .ok_or("payload.id is required")?
                 .to_string(),
-            LibraryKind::Recipe => {
-                let recipe = recipe(required_content(payload)?)?;
-                payload_trimmed_non_empty_str(payload, "id", &[])
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| slugify(&recipe.name))
-            }
             LibraryKind::Skill => required_name(payload)?.to_string(),
             _ => return Err("Not a library definition kind".into()),
         }
@@ -62,9 +54,6 @@ pub(super) fn plan(
     let path = existing.unwrap_or_else(|| match kind {
         LibraryKind::Agent => cairn_config::project_source::tree_rel(&format!("agents/{id}.md")),
         LibraryKind::Addon => cairn_config::project_source::tree_rel(&format!("addons/{id}.md")),
-        LibraryKind::Recipe => {
-            cairn_config::project_source::tree_rel(&format!("recipes/{id}.yaml"))
-        }
         LibraryKind::Skill => {
             cairn_config::project_source::tree_rel(&format!("skills/{id}/SKILL.md"))
         }
@@ -105,7 +94,6 @@ pub(super) fn plan(
             cairn_core::config::addons::parse_addon(canonical, content, Origin::Workspace)?;
             content.to_string()
         }
-        LibraryKind::Recipe => recipe_content(source, payload)?,
         LibraryKind::Skill => skill(&id, source, payload)?,
         _ => unreachable!(),
     };
@@ -146,12 +134,6 @@ fn required_name(payload: &Value) -> Result<&str, String> {
         .ok_or_else(|| "payload.name is required and must be a non-empty string".into())
 }
 
-fn required_content(payload: &Value) -> Result<&str, String> {
-    payload_str(payload, "content", &[])
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| "payload.content is required and must be the recipe YAML body".into())
-}
-
 fn validate_id(kind: LibraryKind, id: &str) -> Result<(), String> {
     if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '\0']) || id.trim() != id
     {
@@ -160,9 +142,7 @@ fn validate_id(kind: LibraryKind, id: &str) -> Result<(), String> {
     if kind == LibraryKind::Skill {
         validate_skill_name(id)?;
     }
-    if matches!(kind, LibraryKind::Recipe | LibraryKind::Addon)
-        && !cairn_core::config::recipes::is_recipe_id(id)
-    {
+    if kind == LibraryKind::Addon && !cairn_core::models::is_recipe_id(id) {
         return Err(format!(
             "Invalid {kind} id {id:?}: {}",
             cairn_core::models::RECIPE_ID_SHAPE
@@ -205,41 +185,6 @@ pub(super) fn existing_path(
             }
             let legacy = cairn_config::project_source::tree_rel(&format!("skills/{id}.md"));
             Ok(files.contains_key(&legacy).then_some(legacy))
-        }
-        LibraryKind::Recipe => {
-            let mut candidates = Vec::new();
-            for path in files.keys() {
-                let Some(name) =
-                    path.strip_prefix(&cairn_config::project_source::tree_rel("recipes/"))
-                else {
-                    continue;
-                };
-                if name.contains('/') {
-                    continue;
-                }
-                let Some((stem, extension)) = name.rsplit_once('.') else {
-                    continue;
-                };
-                let rank = match extension {
-                    "yaml" => 0,
-                    "yml" => 1,
-                    _ => continue,
-                };
-                if stem.eq_ignore_ascii_case(id) {
-                    candidates.push((stem != id, rank, stem, path));
-                }
-            }
-            candidates.sort();
-            if let Some((inexact, _, stem, path)) = candidates.first() {
-                if *inexact && candidates.iter().any(|candidate| candidate.2 != *stem) {
-                    return Err(format!(
-                        "Recipe id {id:?} matches multiple definitions; name one exactly"
-                    ));
-                }
-                Ok(Some((*path).clone()))
-            } else {
-                Ok(None)
-            }
         }
         _ => Err("Not a library definition kind".into()),
     }
@@ -322,35 +267,6 @@ fn agent(
     });
     parse_agent_markdown_in(&markdown, Some(id), &Origin::Workspace)?;
     Ok(markdown)
-}
-
-fn recipe(content: &str) -> Result<RecipeFile, String> {
-    let mut recipe = RecipeFile::from_yaml(content)?;
-    cairn_core::config::contextual_packages::normalize_bundles(&mut recipe.bundles)?;
-    let validation = recipe.validate();
-    if !validation.valid {
-        return Err(format!("Invalid recipe: {}", validation.errors.join(", ")));
-    }
-    Ok(recipe)
-}
-
-fn recipe_content(source: Option<&str>, payload: &Value) -> Result<String, String> {
-    if let Some(source) = source {
-        recipe(source)?;
-    }
-    if let Some(edit) = TextReplacement::from_payload(payload)? {
-        if payload_str(payload, "content", &[]).is_some_and(|s| !s.trim().is_empty()) {
-            return Err("payload.content cannot be combined with old_string/new_string".into());
-        }
-        let updated = edit.apply(source.ok_or("Text replacement requires an existing recipe")?)?;
-        recipe(&updated)?;
-        return Ok(updated);
-    }
-    let parsed = recipe(required_content(payload)?)?;
-    let bundles = parsed.bundles.clone();
-    let mut normalized: RecipeFile = parsed.into_recipe(None, None).into();
-    normalized.bundles = bundles;
-    normalized.to_yaml()
 }
 
 fn string_array(payload: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
@@ -510,37 +426,6 @@ fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recipe_resolution_retains_branch_spelling_and_refuses_ambiguous_names() {
-        let files = BTreeMap::from([
-            (".cairn/recipes/Build.yml".into(), String::new()),
-            (".cairn/recipes/Build.yaml".into(), String::new()),
-        ]);
-        let changes = plan(
-            LibraryKind::Recipe,
-            ChangeMode::Delete,
-            Some("build"),
-            &Value::Null,
-            &files,
-            &Origin::Workspace,
-            None,
-        )
-        .unwrap();
-        assert_eq!(changes[0].target, "file:.cairn/recipes/Build.yaml");
-        let mut ambiguous = files;
-        ambiguous.insert(".cairn/recipes/BUILD.yml".into(), String::new());
-        assert!(plan(
-            LibraryKind::Recipe,
-            ChangeMode::Delete,
-            Some("build"),
-            &Value::Null,
-            &ambiguous,
-            &Origin::Workspace,
-            None,
-        )
-        .is_err());
-    }
 
     #[test]
     fn skill_delete_removes_only_the_addressed_package() {

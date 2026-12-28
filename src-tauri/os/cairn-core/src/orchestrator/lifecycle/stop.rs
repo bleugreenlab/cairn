@@ -2401,6 +2401,28 @@ pub(crate) fn kill_session_with_reason_launch_locked(
     kill_session_with_reason_inner(orch, run_id, exit_reason, terminals, Some(locked_job_id))
 }
 
+pub(crate) fn kill_session_if(
+    orch: &Orchestrator,
+    run_id: &str,
+    exit_reason: &str,
+    terminals: TerminalPolicy,
+    still_owed: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let launch_lock = job_id_for_run(orch, run_id).map(|id| orch.job_launch_lock(&id));
+    let guard = launch_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    if orch.has_terminal_completion_claim(run_id) || !still_owed() {
+        return Ok(false);
+    }
+    set_exit_reason(orch, run_id, exit_reason)?;
+    // WHY: the process leaves the registry under the launch lock, so no newer turn can start on it and be ended too.
+    teardown_process(orch, run_id, terminals, exit_reason)?;
+    drop(guard);
+    finalize_torn_down_run(orch, run_id, exit_reason, None)?;
+    Ok(true)
+}
+
 fn kill_session_with_reason_inner(
     orch: &Orchestrator,
     run_id: &str,
@@ -2456,7 +2478,15 @@ fn kill_session_with_reason_inner(
     if completion_claimed {
         return Ok(());
     }
+    finalize_torn_down_run(orch, run_id, exit_reason, locked_job_id)
+}
 
+fn finalize_torn_down_run(
+    orch: &Orchestrator,
+    run_id: &str,
+    exit_reason: &str,
+    locked_job_id: Option<&str>,
+) -> Result<(), String> {
     let final_status = if matches!(
         exit_reason,
         "crash"

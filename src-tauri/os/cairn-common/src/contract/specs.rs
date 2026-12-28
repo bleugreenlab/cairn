@@ -48,7 +48,7 @@ pub(crate) const EXECUTOR_NODE_PROFILE: KeySpec = KeySpec::with_aliases(
     "nodeProfile",
     &["node_profile"],
     KeyType::Object,
-    "alone, remotely enrolled general Linux machines only: {admin?:\"user@host\", buildDevice?:\"/dev/...\" (formatted), orchAccount?, orchPort?, packageCache?:[\"IP:PORT\"]} ({} for defaults) makes it a dedicated node: drains it, waits for its work, applies the profile as root, restarts its executor and re-measures. preview:true lists what is pending without asking. The page shows its progress",
+    "alone, remotely enrolled general Linux machines only: {admin?:\"user@host\", buildDevice?:\"/dev/...\" (formatted), orchAccount?, orchPort?, packageCache?:[\"IP:PORT\"], gpuMemoryReserveGib?: integer (co-hosts only; 0 clears the reserve)} ({} for defaults) makes it a dedicated node: drains it, waits for its work, applies the profile as root, restarts its executor and re-measures. preview:true lists what is pending without asking. The page shows its progress",
 );
 pub(crate) const EXECUTOR_REPAIRED: KeySpec = KeySpec::new(
     "repaired",
@@ -386,7 +386,7 @@ pub(crate) const PR_ARTIFACT_ACTION: KeySpec = KeySpec::new(
 pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "stop|defer|retry|merge|close|refresh|publish — defer (with until) holds the reminders a child node idle without handoff raises to its parent and, later, the operator; only a job off the node's own issue, or the operator, may defer it; retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|close|refresh|publish operate on the PR a `pr` action node produced; close abandons the attempt on the first call: it closes the PR, resolves its issue as closed (stopping the issue's live work) and retires the issue's branch, and the reply names the branch and head it retired; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing the work takes a successor issue; no route sets a PR aside while keeping its issue, because every close resolves it (mutually exclusive with confirmed)",
+    "stop|defer|retry|merge|merge_when_ready|cancel_merge|close|refresh|publish — defer (with until) holds the reminders a child node idle without handoff raises to its parent and, later, the operator; only a job off the node's own issue, or the operator, may defer it; retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|merge_when_ready|cancel_merge|close|refresh|publish act on the node's PR exactly as they do at its create-pr artifact; close abandons the attempt on the first call: it closes the PR, resolves its issue as closed (stopping the issue's live work) and retires the issue's branch, and the reply names the branch and head it retired; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing the work takes a successor issue; no route sets a PR aside while keeping its issue, because every close resolves it (mutually exclusive with confirmed)",
 );
 pub(crate) const ATTACHMENT_ACTION: KeySpec = KeySpec::new(
     "action",
@@ -631,31 +631,6 @@ pub(crate) const ANSWERS: KeySpec = KeySpec::new(
 pub const BUG_CATEGORY_VALUES: &str = "tool_bug|prompt_issue|harness_friction|suggestion";
 pub(crate) const BUG_CATEGORY: KeySpec =
     KeySpec::new("category", KeyType::Str, BUG_CATEGORY_VALUES);
-pub(crate) const RECIPE_CONTENT: KeySpec = KeySpec::new(
-    "content",
-    KeyType::Str,
-    "recipe YAML body (cairnVersion, name, trigger, nodes, edges); validated like the file loader",
-);
-pub(crate) const RECIPE_ID: KeySpec = KeySpec::new(
-    "id",
-    KeyType::Str,
-    "filename id (ASCII letters, digits, `-`, `_`); defaults to an ASCII slug of the YAML name",
-);
-pub(crate) const RECIPE_OLD_STRING: KeySpec = KeySpec::new(
-    "old_string",
-    KeyType::Str,
-    "exact text in the recipe YAML source to replace (targeted edit; pair with new_string)",
-);
-pub(crate) const RECIPE_NEW_STRING: KeySpec = KeySpec::new(
-    "new_string",
-    KeyType::Str,
-    "replacement for old_string; the resulting YAML is re-validated like the file loader",
-);
-pub(crate) const RECIPE_REPLACE_ALL: KeySpec = KeySpec::new(
-    "replace_all",
-    KeyType::Bool,
-    "replace every occurrence of old_string instead of requiring a unique match",
-);
 pub(crate) const LIBRARY_LAYER: KeySpec = KeySpec::new(
     "layer",
     KeyType::Str,

@@ -875,22 +875,101 @@ async fn only_a_commit_the_node_owns_is_measured_from_the_nodes_base() {
 #[test]
 #[serial_test::serial(jj)]
 fn related_rust_request_answers_the_branch_head_and_review_lane() {
-    related_rust_wave_fixture(true, "filtered");
+    related_wave_fixture(true, RUST_TESTS_LANE);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn related_rust_lint_request_answers_the_branch_head_and_review_lane() {
+    related_wave_fixture(true, RUST_LINT_LANE);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn related_rust_lint_request_answers_the_branch_head_over_an_inherited_finding() {
+    related_wave_fixture(
+        true,
+        RelatedLane {
+            inherited_finding: Some("clippy|clippy::fixture|a/x|inherited from the base"),
+            ..RUST_LINT_LANE
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn related_frontend_request_answers_the_branch_head_and_review_lane() {
+    related_wave_fixture(
+        true,
+        RelatedLane {
+            suite: "frontend-tests",
+            definition: "command: bun run test:frontend:scoped
+    fullCommand: bun run test:frontend
+    baseRelative: true",
+            executed: "bun run test:frontend:scoped",
+            full_command: None,
+            parser: "vitest",
+            parsed_selection: "filtered",
+            names_selection: true,
+            inherited_finding: None,
+        },
+    );
 }
 
 #[test]
 #[serial_test::serial(jj)]
 fn related_rust_review_observation_answers_the_settled_branch_head() {
-    related_rust_wave_fixture(false, "filtered");
+    related_wave_fixture(false, RUST_TESTS_LANE);
 }
 
 #[test]
 #[serial_test::serial(jj)]
 fn related_rust_review_observation_answers_a_check_verdict_gate() {
-    related_rust_wave_fixture(false, "full");
+    related_wave_fixture(
+        false,
+        RelatedLane {
+            parsed_selection: "full",
+            ..RUST_TESTS_LANE
+        },
+    );
 }
 
-fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str) {
+#[derive(Clone, Copy)]
+struct RelatedLane {
+    suite: &'static str,
+    definition: &'static str,
+    executed: &'static str,
+    full_command: Option<&'static str>,
+    parser: &'static str,
+    parsed_selection: &'static str,
+    names_selection: bool,
+    inherited_finding: Option<&'static str>,
+}
+
+const RUST_LINT_LANE: RelatedLane = RelatedLane {
+    suite: "rust-lint",
+    definition: "command: bun run check:rust
+    fullCommand: CAIRN_CHECK_RAW=1 bun run check:rust",
+    executed: "bun run check:rust",
+    full_command: Some("CAIRN_CHECK_RAW=1"),
+    parser: "rust-lint",
+    parsed_selection: "unknown",
+    names_selection: false,
+    inherited_finding: None,
+};
+
+const RUST_TESTS_LANE: RelatedLane = RelatedLane {
+    suite: "rust-tests",
+    definition: "command: bun run test:rust {changedFiles}",
+    executed: "bun run test:rust a/x",
+    full_command: None,
+    parser: "nextest",
+    parsed_selection: "filtered",
+    names_selection: true,
+    inherited_finding: None,
+};
+
+fn related_wave_fixture(manual_first: bool, lane: RelatedLane) {
     use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
     use cairn_common::wire_vocabulary::CellPriority;
     use cairn_core::execution::checks::manual::{
@@ -904,18 +983,25 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };
-    cairn_core::stack_headroom::within_budget("related Rust request", move || async move {
-        let suite = "rust-tests";
+    cairn_core::stack_headroom::within_budget("related check request", move || async move {
+        let RelatedLane {
+            suite,
+            definition,
+            parsed_selection,
+            ..
+        } = lane;
         let f = fixture_with(
             &bin,
-            "checks:
-  rust-tests:
-    command: bun run test:rust {changedFiles}
-    executor: {requiredToolchains: [bun]}
+            &format!(
+                "checks:
+  {suite}:
+    {definition}
+    executor: {{requiredToolchains: [bun]}}
     when: review
     policy: gate
     impact: [a/**]
-",
+"
+            ),
         )
         .await;
         let head = &f.agent;
@@ -934,7 +1020,11 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
         .await
         .unwrap();
         assert_eq!(contract.change.base, f.main);
-        assert!(contract.related.is_some());
+        assert_eq!(contract.plan.command, lane.executed);
+        assert_eq!(
+            contract.related.as_ref().map(|related| related.files),
+            lane.names_selection.then_some(1)
+        );
         use cairn_checks::selection::{
             effective_verdict_environment_hash, plan_checks, turn_end_plans,
         };
@@ -980,9 +1070,27 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
         assert_eq!(review_key, &contract.context.input_hash);
         let review_environment =
             effective_verdict_environment_hash(review_plan, TURN_END_EFFECTIVE_ENV);
+        let mut lint_findings = serde_json::json!({"tree": []});
+        if let Some(finding) = lane.inherited_finding {
+            let base = change
+                .base_findings
+                .as_ref()
+                .and_then(|baselines| baselines.for_check(suite))
+                .unwrap();
+            land_base_finding(&f, suite, base, finding).await;
+            lint_findings = serde_json::json!({
+                "tree": [finding],
+                "baseline": {
+                    "base": base.base, "commit": base.commit, "tree": base.tree,
+                    "inputHash": base.input_hash, "inherited": 1, "resolved": 0
+                }
+            });
+        }
         crate::execution::arm(&f.orch);
         let grants = Arc::new(AtomicUsize::new(0));
         let machine_grants = grants.clone();
+        let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let machine_submitted = submitted.clone();
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         let generation = f
             .orch
@@ -1008,6 +1116,7 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
                     } => {
                         machine_grants.fetch_add(1, Ordering::Relaxed);
                         let item = &batch.items[0];
+                        machine_submitted.lock().unwrap().push(format!("{item:?}"));
                         let mut outcome = passed_batch(&request, &item.header, generation);
                         let CellOutcome::Completed { output, .. } = &mut outcome else {
                             unreachable!()
@@ -1022,16 +1131,25 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
                                 item.verdict_environment_names.clone(),
                                 |name| std::env::var(name).ok(),
                             ));
-                        let artifact = serde_json::json!({
-                            "schemaVersion": 1, "parser": "nextest", "complete": true,
-                            "selection": parsed_selection, "undeclaredSkips": 0,
-                            "tests": [{
-                                "id": "fixture::passes", "status": "passed", "durationMs": 1,
-                                "attempts": 1, "retried": false, "flaky": false
-                            }]
-                        });
+                        let artifact = if lane.parser == "rust-lint" {
+                            serde_json::json!({
+                                "schemaVersion": 1, "parser": lane.parser, "complete": true,
+                                "selection": parsed_selection, "undeclaredSkips": 0,
+                                "tests": [], "failures": [], "report": "ok",
+                                "lintFindings": lint_findings
+                            })
+                        } else {
+                            serde_json::json!({
+                                "schemaVersion": 1, "parser": lane.parser, "complete": true,
+                                "selection": parsed_selection, "undeclaredSkips": 0,
+                                "tests": [{
+                                    "id": "fixture::passes", "status": "passed", "durationMs": 1,
+                                    "attempts": 1, "retried": false, "flaky": false
+                                }]
+                            })
+                        };
                         items[0].body = format!(
-                            "Summary [ 1s] 1 test run: 1 passed, 0 skipped\n{}{artifact}",
+                            "{}{artifact}",
                             cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER,
                         );
                         *output = serde_json::to_string(&items).unwrap();
@@ -1050,7 +1168,7 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
             }
         });
         if !manual_first {
-            run_related_review_wave(&f, review_key).await;
+            run_related_review_wave(&f, suite, review_key).await;
             assert_eq!(grants.load(Ordering::Relaxed), 1);
             let (recorded_key, recorded_environment, reusable) = f
                 .local
@@ -1139,18 +1257,63 @@ fn related_rust_wave_fixture(manual_first: bool, parsed_selection: &'static str)
         assert_eq!(keys.0, keys.2);
         assert_eq!(keys.1, review_environment);
         assert_eq!(keys.1, keys.3);
-        assert_eq!(keys.4, 1);
+        assert_eq!(keys.4, i64::from(lane.inherited_finding.is_none()));
+
+        {
+            let submitted = submitted.lock().unwrap();
+            let [item] = submitted.as_slice() else {
+                panic!("expected one submitted lane: {submitted:?}");
+            };
+            assert!(item.contains(lane.executed), "{item}");
+            assert!(
+                lane.full_command.is_none_or(|full| !item.contains(full)),
+                "{item}"
+            );
+        }
 
         assert_related_head_passes(&f, suite, &keys.0).await;
         assert_eq!(grants.load(Ordering::Relaxed), 1);
-        run_related_review_wave(&f, &keys.0).await;
+        if lane.inherited_finding.is_some() {
+            executor.abort();
+            return;
+        }
+        run_related_review_wave(&f, suite, &keys.0).await;
         assert_eq!(
             grants.load(Ordering::Relaxed),
             1,
-            "the actual review wave must not submit the covered Rust lane"
+            "the actual review wave must not submit the covered lane"
         );
         executor.abort();
     });
+}
+
+async fn land_base_finding(
+    f: &Fixture,
+    suite: &str,
+    base: &cairn_checks::lint_baseline::LintBaselineTransport,
+    finding: &str,
+) {
+    let document = serde_json::json!({
+        "schemaVersion": 1, "parser": "rust-lint", "complete": true,
+        "selection": "unknown", "passed": 0, "failed": 0, "skipped": 0,
+        "failures": [], "lintFindings": { "tree": [finding] }
+    });
+    f.local
+        .execute(
+            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
+                    environment_fingerprint, exit_code, passed, output_tail, duration_ms, ran_at,
+                    target_results_json, verdict_platform)
+             VALUES ('p', ?1, ?2, ?3, 'env-base', 1, 0, '', 1, 1, ?4, ?5)",
+            (
+                base.tree.clone(),
+                base.input_hash.clone(),
+                suite.to_owned(),
+                document.to_string(),
+                cairn_checks::check_identity::gating_platform().to_string(),
+            ),
+        )
+        .await
+        .unwrap();
 }
 
 async fn check_gate(f: &Fixture, verdict: &str) -> GateOutcome {
@@ -1219,7 +1382,7 @@ async fn assert_gate_reads_related_and_template_keys(
     );
 }
 
-async fn run_related_review_wave(f: &Fixture, key: &str) {
+async fn run_related_review_wave(f: &Fixture, suite: &str, key: &str) {
     use cairn_core::execution::checks_turn_end::{
         request_turn_end_attempt, run_turn_end_checks, transition_turn_end_attempt,
     };
@@ -1236,9 +1399,9 @@ async fn run_related_review_wave(f: &Fixture, key: &str) {
     let (wave_key, reason) = f
         .local
         .query_one(
-            "SELECT json_extract(plan_json, '$.inputHashes.rust-tests'), reason
+            "SELECT json_extract(plan_json, '$.inputHashes.' || ?2), reason
              FROM turn_end_check_attempts WHERE id = ?1",
-            (attempt,),
+            (attempt, suite.to_owned()),
             |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
         )
         .await

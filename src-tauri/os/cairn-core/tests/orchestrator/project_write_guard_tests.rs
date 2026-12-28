@@ -202,7 +202,7 @@ fn every_project_library_write_plan_reaches_the_reviewed_branch_guard() {
         }
     }
     assert!(
-        planners >= 8,
+        planners >= 7,
         "the scan found {planners} functions calling project_write; it has stopped seeing them"
     );
     assert!(

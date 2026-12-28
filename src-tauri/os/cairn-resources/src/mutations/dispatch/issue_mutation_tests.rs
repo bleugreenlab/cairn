@@ -3271,6 +3271,8 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::IssuePreview => "cairn://p/cairn/1/preview",
         K::ProjectMetrics => "cairn://p/cairn/metrics",
         K::ProjectMetric => "cairn://p/cairn/metrics/execution.queue-wait-p95",
+        K::ProjectRoadmaps => "cairn://p/cairn/roadmaps",
+        K::ProjectRoadmap => "cairn://p/cairn/roadmaps/device-pairing",
         K::NodeArtifact => "cairn://p/cairn/1/1/builder/plan",
         K::NodePage => "cairn://p/cairn/1/1/builder/pages/board",
         K::NodeTerminal => "cairn://p/cairn/1/1/builder/terminal/dev",
@@ -3307,10 +3309,6 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::Pack => "cairn://packs/matlab",
         K::Labels => "cairn://labels",
         K::Label => "cairn://labels/bug",
-        K::Recipes => "cairn://recipes",
-        K::Recipe => "cairn://recipes/build",
-        K::ProjectRecipes => "cairn://p/cairn/recipes",
-        K::ProjectRecipe => "cairn://p/cairn/recipes/build",
         K::Agents => "cairn://agents",
         K::Agent => "cairn://agents/build",
         K::ProjectAgents => "cairn://p/cairn/agents",
@@ -3470,7 +3468,7 @@ async fn gate_parity_mismatches(
 ) -> Vec<String> {
     const UNSUPPORTED: &str = "Unsupported resource mutation";
     let pre_gate_refusal = |kind| match kind {
-        cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::WHOLE_TENET_REFUSAL),
+        cairn_uri::ResourceKind::ProjectTenet => Some(cairn_tenets::WHOLE_TENET_REFUSAL),
         cairn_uri::ResourceKind::NodePreview | cairn_uri::ResourceKind::IssuePreview => {
             Some(cairn_common::contract::PREVIEW_LIVE_RETIRED)
         }
@@ -4589,7 +4587,7 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
         &tenet_item(
             "cairn://p/cairn/tenets",
             ChangeMode::Append,
-            serde_json::json!({"statement": "x".repeat(cairn_core::tenets::MAX_STATEMENT_CHARS + 1)}),
+            serde_json::json!({"statement": "x".repeat(cairn_tenets::MAX_STATEMENT_CHARS + 1)}),
         ),
         &run,
     )
@@ -4616,11 +4614,11 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
         }),
     );
     apply_as_run(&orch, &propose, &run).await.unwrap();
-    let tenet = cairn_core::tenets::get(&orch.db.local, &project_id, 1)
+    let tenet = cairn_tenets::get(&orch.db.local, &project_id, 1)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(tenet.row.origin, cairn_core::tenets::TenetOrigin::Standing);
+    assert_eq!(tenet.row.origin, cairn_tenets::TenetOrigin::Standing);
     assert_eq!(tenet.row.statement, "X ships via Y.");
     assert_eq!(
         tenet.row.rationale.as_deref(),
@@ -4653,9 +4651,7 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
         apply(&orch, &verdict).await.unwrap_err(),
     ] {
         assert!(
-            refusal
-                .error
-                .contains(cairn_core::tenets::AGENT_VERDICT_REFUSAL),
+            refusal.error.contains(cairn_tenets::AGENT_VERDICT_REFUSAL),
             "{}",
             refusal.error
         );
@@ -4722,15 +4718,16 @@ async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
     )
     .await
     .unwrap();
-    cairn_core::tenets::answer(
+    cairn_tenets::answer(
         &orch.db.local,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         orch.services.emitter.as_ref(),
         5,
         &project_id,
         1,
-        cairn_core::tenets::Answer {
+        cairn_tenets::Answer {
             appearance: None,
-            verdict: cairn_core::tenets::Verdict::Yes,
+            verdict: cairn_tenets::Verdict::Yes,
             comment: None,
             principal: cairn_common::identity::PrincipalRef::Machine {
                 device_id: "dev".into(),
@@ -4740,7 +4737,7 @@ async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
     )
     .await
     .unwrap();
-    let tenet_id = cairn_core::tenets::get(&orch.db.local, &project_id, 1)
+    let tenet_id = cairn_tenets::get(&orch.db.local, &project_id, 1)
         .await
         .unwrap()
         .unwrap()
@@ -4805,9 +4802,9 @@ async fn any_thread_asks_to_retire_an_approved_tenet_and_reads_say_so() {
     let patch = |payload: serde_json::Value| {
         tenet_item("cairn://p/cairn/tenets/1", ChangeMode::Patch, payload)
     };
-    let answer = |revision: i64| cairn_core::tenets::Answer {
+    let answer = |revision: i64| cairn_tenets::Answer {
         appearance: None,
-        verdict: cairn_core::tenets::Verdict::Yes,
+        verdict: cairn_tenets::Verdict::Yes,
         comment: None,
         principal: cairn_common::identity::PrincipalRef::Machine {
             device_id: "dev".into(),
@@ -4827,8 +4824,9 @@ async fn any_thread_asks_to_retire_an_approved_tenet_and_reads_say_so() {
     .unwrap();
     let retire = patch(serde_json::json!({"retire": true, "reason": "a finished measurement"}));
     apply_as_run(&orch, &retire, &other).await.unwrap_err();
-    cairn_core::tenets::answer(
+    cairn_tenets::answer(
         &orch.db.local,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         orch.services.emitter.as_ref(),
         5,
         &project_id,
@@ -4898,8 +4896,9 @@ async fn any_thread_asks_to_retire_an_approved_tenet_and_reads_say_so() {
     assert!(withdrawn.contains("Withdrew the retirement"), "{withdrawn}");
 
     apply_as_run(&orch, &retire, &other).await.unwrap();
-    cairn_core::tenets::answer(
+    cairn_tenets::answer(
         &orch.db.local,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         orch.services.emitter.as_ref(),
         1_796_083_200,
         &project_id,

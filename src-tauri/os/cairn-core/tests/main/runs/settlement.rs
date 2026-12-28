@@ -58,9 +58,7 @@ mod discard_report_tests {
         let message = home_discard_message(&paths, &failures);
 
         assert!(
-            message.starts_with(
-                "Executor changes were discarded because this run batch had no commit_msg: patched.txt, tracked.txt"
-            ),
+            message.starts_with("Discarded (no commit_msg): patched.txt, tracked.txt\n\n"),
             "{message}"
         );
         assert!(
@@ -220,6 +218,51 @@ mod compile_footer_tests {
             "{}",
             result.text
         );
+    }
+
+    #[tokio::test]
+    async fn unreadable_output_keeps_the_checkout_settlement_on_live_and_adopted_results() {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, _) =
+            cairn_core::runs::batches::adopted::parked_cancel_testing::fixture(root.path()).await;
+        let mut record = PersistedSettlement::for_test(None, None, None);
+        record.verdict_only = true;
+        let items = [ProcessBatchItemOutcome {
+            exit_code: Some(0),
+            succeeded: true,
+            ..failed_item("command output")
+        }];
+        let mut unreadable = completed(&items);
+        let CellOutcome::Completed {
+            metadata, output, ..
+        } = &mut unreadable
+        else {
+            unreachable!()
+        };
+        *output = "not json".into();
+        metadata.checkout_settlement = Some(cairn_common::executor_protocol::CheckoutSettlement {
+            cleanup_failure: Some("index.lock exists".into()),
+            ..Default::default()
+        });
+        let mut readable = unreadable.clone();
+        if let CellOutcome::Completed { output, .. } = &mut readable {
+            *output = serde_json::to_string(&items).unwrap();
+        }
+        for outcome in [unreadable, readable] {
+            let live =
+                testing::settle_routed_result(&orch, "compile-run", &record, 1, outcome.clone())
+                    .await;
+            let (text, verdict) =
+                settle_adopted_result(&orch, "compile-run", &record, 0, outcome, "remote").await;
+            assert_eq!(live.verdict, "checkout settlement failed");
+            assert_eq!(verdict, live.verdict);
+            for text in [&live.text, &text] {
+                assert!(
+                    text.contains("Checkout cleanup failed: index.lock exists"),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod operator;
 mod packs;
 mod pages;
 mod posts;
+mod pr_actions;
 mod previews;
 mod progress;
 mod projects;
@@ -45,10 +46,10 @@ mod rebase;
 pub(crate) use rebase::{acceptance_debt_section, authorize_branch_owner, rebase_authority};
 mod broadcast;
 mod headlines;
-mod recipes;
 mod repls;
 mod requests;
 mod responses;
+mod roadmaps;
 mod routes;
 mod services;
 mod settings;
@@ -149,7 +150,12 @@ fn append_payload(index: usize, item: &ChangeItem) -> ResourceMutationResult<&se
         .ok_or_else(|| build_failure(index, item, "mode=append requires payload"))
 }
 
-fn render_unsupported(kind: ResourceKind, mode: ChangeMode) -> String {
+use cairn_core::internal::resource_support::affordance::{
+    mutation_example, thread_full_contract_ref,
+};
+
+fn render_unsupported(resource: &CairnResource, mode: ChangeMode) -> String {
+    let kind = resource.kind();
     let mut out = format!(
         "Unsupported resource mutation: mode '{}' is not valid for this resource.",
         mode_name(mode)
@@ -162,17 +168,26 @@ fn render_unsupported(kind: ResourceKind, mode: ChangeMode) -> String {
                     "\n- {} (mode={}): {}",
                     spec.label,
                     mode_name(spec.mode),
-                    spec.example
+                    mutation_example(resource, spec)
                 ));
             }
         }
         _ => out.push_str(" This resource is read-only."),
     }
-    out.push_str(" See cairn://help for the full (resource, mode) mutation matrix.");
+    if let Some(reference) = thread_full_contract_ref(resource) {
+        out.push_str(&format!(" Full contract: {reference}."));
+    } else {
+        out.push_str(" See cairn://help for the full (resource, mode) mutation matrix.");
+    }
     out
 }
 
-fn render_missing_keys(spec: &MutationSpec, missing: &[&str], full_ref: &str) -> String {
+fn render_missing_keys(
+    resource: &CairnResource,
+    spec: &MutationSpec,
+    missing: &[&str],
+    full_ref: &str,
+) -> String {
     let accepted = spec
         .accepted_keys_display()
         .map(|keys| format!(" Accepted keys: {keys}."))
@@ -181,7 +196,7 @@ fn render_missing_keys(spec: &MutationSpec, missing: &[&str], full_ref: &str) ->
         "Missing required payload key(s) for '{}': {}.{accepted} Example: {} Full contract: {full_ref}.",
         spec.label,
         missing.join(", "),
-        spec.example
+        mutation_example(resource, spec)
     )
 }
 
@@ -203,7 +218,12 @@ fn missing_required_keys<'a>(
         .collect()
 }
 
-fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str], full_ref: &str) -> String {
+fn render_unknown_keys(
+    resource: &CairnResource,
+    spec: &MutationSpec,
+    unknown: &[&str],
+    full_ref: &str,
+) -> String {
     let accepted = match spec.accepted_keys_display() {
         Some(keys) => format!("Accepted keys: {keys}."),
         None => "This mutation takes no payload keys.".to_string(),
@@ -226,7 +246,7 @@ fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str], full_ref: &str) ->
             .collect::<Vec<_>>()
             .join(", "),
         accepted,
-        spec.example
+        mutation_example(resource, spec)
     )
 }
 
@@ -266,7 +286,7 @@ pub(super) fn gate_resource_change(
     }
     if kind == ResourceKind::IssueExecutions && item.mode == ChangeMode::Append {
         if let Some(refusal) =
-            cairn_core::tenets::filing_tenet_keys_refusal(item.payload.as_ref(), "payload.")
+            cairn_tenets::filing_tenet_keys_refusal(item.payload.as_ref(), "payload.")
         {
             return Err(build_failure(index, item, refusal));
         }
@@ -275,9 +295,7 @@ pub(super) fn gate_resource_change(
         kind,
         ResourceKind::Projects | ResourceKind::Project | ResourceKind::ProjectSettings
     ) {
-        if let Some(refusal) =
-            cairn_core::tenets::operator_only_policy_refusal(item.payload.as_ref())
-        {
+        if let Some(refusal) = cairn_tenets::operator_only_policy_refusal(item.payload.as_ref()) {
             return Err(build_failure(index, item, refusal));
         }
     }
@@ -314,7 +332,7 @@ pub(super) fn gate_resource_change(
         return Err(build_failure(
             index,
             item,
-            render_unsupported(kind, item.mode),
+            render_unsupported(resource, item.mode),
         ));
     }
     let schema_resolved = cairn_common::contract::payload_keys_are_schema_resolved(kind);
@@ -339,18 +357,20 @@ pub(super) fn gate_resource_change(
     }
 
     let (_, spec, missing, unknown) = closest.expect("candidates is non-empty");
-    let full_ref =
-        cairn_core::internal::resource_support::payload_keys::full_contract_ref(kind, &item.target);
+    let full_ref = cairn_core::internal::resource_support::payload_keys::full_contract_ref(
+        resource,
+        &item.target,
+    );
     let mut error = if missing.is_empty() {
-        render_unknown_keys(spec, &unknown, &full_ref)
+        render_unknown_keys(resource, spec, &unknown, &full_ref)
     } else {
-        render_missing_keys(spec, &missing, &full_ref)
+        render_missing_keys(resource, spec, &missing, &full_ref)
     };
     if candidates.len() > 1 {
         error.push_str(&render_alternatives(&candidates, spec));
     }
     if missing.len() == spec.required.len() && !missing.is_empty() {
-        error.push_str(&render_other_modes(kind, item.mode));
+        error.push_str(&render_other_modes(resource, item.mode));
     }
     Err(build_failure(
         index,
@@ -380,8 +400,8 @@ fn with_issue_message_hint(kind: ResourceKind, item: &ChangeItem, mut error: Str
     error
 }
 
-fn render_other_modes(kind: ResourceKind, mode: ChangeMode) -> String {
-    let Some(contract) = contract_for(kind) else {
+fn render_other_modes(resource: &CairnResource, mode: ChangeMode) -> String {
+    let Some(contract) = contract_for(resource.kind()) else {
         return String::new();
     };
     let mut out = String::new();
@@ -393,7 +413,7 @@ fn render_other_modes(kind: ResourceKind, mode: ChangeMode) -> String {
             "\n- {} (mode={}): {}",
             spec.label,
             mode_name(spec.mode),
-            spec.example
+            mutation_example(resource, spec)
         ));
     }
     out
@@ -420,7 +440,7 @@ pub(crate) async fn normalize_resource_payloads(
             Err(_) => continue,
         };
         let mut normalized = item.clone();
-        match normalize_payload_keys(index, &mut normalized, resource.kind()) {
+        match normalize_payload_keys(index, &mut normalized, &resource) {
             Ok(changes) => {
                 *item = normalized;
                 adjustments.extend(changes.into_iter().map(|a| (index, a)));
@@ -733,6 +753,10 @@ pub async fn dispatch_resource_change_under_store(
         off_frame(|| metrics::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
+    } else if let Some(summary) =
+        off_frame(|| roadmaps::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    {
+        summary
     } else if let Some(summary) = {
         let (resource, applied_data) = (&resource, &mut applied_data);
         off_frame(move || {
@@ -747,7 +771,8 @@ pub async fn dispatch_resource_change_under_store(
     {
         summary
     } else if let Some(summary) =
-        off_frame(|| nodes::dispatch(orch, request, index, item, dry_run, &resource)).await?
+        off_frame(|| nodes::dispatch(orch, request, index, item, dry_run, &resource, held_store))
+            .await?
     {
         summary
     } else if let Some(summary) =
@@ -879,10 +904,6 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) =
         off_frame(|| prompts::dispatch(orch, request, index, item, dry_run, &resource)).await?
-    {
-        summary
-    } else if let Some(summary) =
-        off_frame(|| recipes::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
     } else if let Some(summary) =

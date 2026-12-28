@@ -1986,61 +1986,6 @@ fn parses_and_round_trips_node_eras_resources() {
 }
 
 #[test]
-fn parses_and_round_trips_recipe_resources() {
-    let cases = [
-        ("cairn://recipes", CairnResource::Recipes),
-        (
-            "cairn://recipes/default-flow",
-            CairnResource::Recipe {
-                recipe_id: "default-flow".to_string(),
-            },
-        ),
-        (
-            "cairn://p/cairn/recipes",
-            CairnResource::ProjectRecipes {
-                project: "cairn".to_string(),
-            },
-        ),
-        (
-            "cairn://p/cairn/recipes/default-flow",
-            CairnResource::ProjectRecipe {
-                project: "cairn".to_string(),
-                recipe_id: "default-flow".to_string(),
-            },
-        ),
-    ];
-    for (uri, expected) in cases {
-        assert_eq!(parse_uri(uri), Some(expected.clone()));
-        assert_eq!(expected.to_uri(), uri);
-        assert_eq!(expected.kind(), expected.clone().kind());
-    }
-    assert_eq!(
-        parse_uri("cairn://p/cairn/recipes"),
-        Some(CairnResource::ProjectRecipes {
-            project: "cairn".to_string(),
-        })
-    );
-    assert_eq!(
-        parse_uri("cairn://p/cairn/recipes/default-flow"),
-        Some(CairnResource::ProjectRecipe {
-            project: "cairn".to_string(),
-            recipe_id: "default-flow".to_string(),
-        })
-    );
-    assert_eq!(CairnResource::Recipes.project(), None);
-    assert_eq!(CairnResource::Recipes.issue_number(), None);
-    assert_eq!(
-        CairnResource::ProjectRecipe {
-            project: "cairn".to_string(),
-            recipe_id: "x".to_string(),
-        }
-        .project(),
-        Some("cairn")
-    );
-    assert_eq!(CairnResource::Recipes.kind(), ResourceKind::Recipes);
-}
-
-#[test]
 fn skill_resources_have_no_project_or_route() {
     assert_eq!(CairnResource::Skills.project(), None);
     assert_eq!(
@@ -2291,9 +2236,9 @@ fn project_parser_literals_are_reserved_thread_names() {
         "metrics",
         "publish",
         "pull-requests",
-        "recipes",
         "references",
         "responses",
+        "roadmaps",
         "routes",
         "services",
         "settings",
@@ -2845,6 +2790,24 @@ fn retired_merge_queue_address_does_not_parse_as_a_thread() {
     assert!(parse_uri(&format!("{uri}/chat")).is_none());
     assert!(parse_uri("cairn://p/cairn/threads/merge-queue").is_none());
     assert!(crate::thread_name::validate_thread_name("merge-queue").is_err());
+}
+
+#[test]
+fn retired_recipe_addresses_do_not_parse() {
+    let uri = "cairn://p/cairn/recipes";
+    for retired in [
+        uri.to_string(),
+        format!("{uri}?format=json"),
+        format!("{uri}/build"),
+        format!("{uri}/build/chat"),
+        "cairn://p/cairn/threads/recipes".to_string(),
+        "cairn://recipes".to_string(),
+        "cairn://recipes/build".to_string(),
+        "cairn://packs/core/recipes/build".to_string(),
+    ] {
+        assert_eq!(parse_uri(&retired), None, "{retired}");
+    }
+    assert!(crate::thread_name::validate_thread_name("recipes").is_err());
 }
 
 #[test]

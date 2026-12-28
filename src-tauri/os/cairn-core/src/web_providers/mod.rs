@@ -13,7 +13,7 @@ use cairn_packs::server_config::NotReady;
 
 use crate::security::BrokeredSecret;
 
-pub use migrate::{migrate_workspace, MigrationReport};
+pub use migrate::{migrate_credentials, migrate_workspace, MigrationReport};
 
 pub const LIBRARY_LOCATION: &str = "the Library";
 

@@ -106,6 +106,7 @@ pub async fn check_node(
             settled: false,
             changes: Vec::new(),
             warnings: node_warnings(reference, options),
+            isolation_summary: None,
         });
     }
     let target = node_target(orch, reference)?;
@@ -123,6 +124,7 @@ pub async fn check_node(
         enrolled: true,
         settled: check.settled,
         changes: check.changes,
+        isolation_summary: check.isolation_summary,
     })
 }
 
@@ -206,6 +208,22 @@ pub fn node_authority_request(
             encoder.field(&format!("arguments[{index}]"), argument);
         }
     });
+    AuthorityRequest::new(
+        AuthorityScope::new(
+            AuthorityPlace::Executor {
+                runner_device_id: runner,
+                executor_id: target.executor_id.clone(),
+                device_id: target.device_id.clone(),
+            },
+            AuthorityAction::Enroll,
+        ),
+        AuthorityMutation::Update,
+        node_approval_summary(target, options),
+    )
+    .with_act(act)
+}
+
+fn node_approval_summary(target: &NodeTarget, options: &NodeOptions) -> String {
     let route = match &options.admin {
         Some(admin) => format!("root through {admin}"),
         None => format!(
@@ -231,23 +249,18 @@ pub fn node_authority_request(
             .collect::<Vec<_>>();
         summary.push_str(&format!(" Commands may reach {}.", caches.join(", ")));
     }
+    match options.gpu_memory_reserve_gib {
+        Some(0) => summary.push_str(" This clears the GPU memory reserve (0 GiB)."),
+        Some(reserve) => summary.push_str(&format!(
+            " This keeps {reserve} GiB of system RAM outside the co-host's resource partition for GPU use."
+        )),
+        None => {}
+    }
     for warning in node_warnings(&target.name, options) {
         summary.push(' ');
         summary.push_str(&warning);
     }
-    AuthorityRequest::new(
-        AuthorityScope::new(
-            AuthorityPlace::Executor {
-                runner_device_id: runner,
-                executor_id: target.executor_id.clone(),
-                device_id: target.device_id.clone(),
-            },
-            AuthorityAction::Enroll,
-        ),
-        AuthorityMutation::Update,
-        summary,
-    )
-    .with_act(act)
+    summary
 }
 
 pub fn provision_node(
@@ -361,4 +374,34 @@ pub fn release_node(orch: &Orchestrator, hold: &NodeHold) -> Result<(), String> 
             .clear_own_operator(&hold.executor_id, principal, *generation)
     })
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_approval_summary_describes_explicit_gpu_memory_reserve() {
+        let target = NodeTarget {
+            executor_id: "executor-id".into(),
+            device_id: "device-id".into(),
+            name: "cohost".into(),
+            host: "cohost.example".into(),
+            ssh_user: "dev".into(),
+        };
+        let summary = |gpu_memory_reserve_gib| {
+            node_approval_summary(
+                &target,
+                &NodeOptions {
+                    gpu_memory_reserve_gib,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(!summary(None).contains("GPU"));
+        assert!(summary(Some(96)).contains(
+            "This keeps 96 GiB of system RAM outside the co-host's resource partition for GPU use."
+        ));
+        assert!(summary(Some(0)).contains("This clears the GPU memory reserve (0 GiB)."));
+    }
 }

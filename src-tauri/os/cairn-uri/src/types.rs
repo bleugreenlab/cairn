@@ -1418,6 +1418,14 @@ pub enum CairnResource {
         project: String,
         name: String,
     },
+    /// The project's roadmaps: goals split into slices that threads own.
+    ProjectRoadmaps {
+        project: String,
+    },
+    ProjectRoadmap {
+        project: String,
+        slug: String,
+    },
     /// `metrics` under an issue node (or its task, which folds to the node).
     /// An issue node owns no metrics; this address exists so `cairn:~/metrics`
     /// from a node reads an explanation rather than an artifact named metrics.
@@ -1527,21 +1535,6 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
         name: String,
-    },
-    /// Contextual recipes collection (workspace + current project).
-    Recipes,
-    /// A single recipe addressed by id (resolves project-first, then workspace).
-    Recipe {
-        recipe_id: String,
-    },
-    /// Explicit project recipes collection.
-    ProjectRecipes {
-        project: String,
-    },
-    /// Explicit project-scoped recipe.
-    ProjectRecipe {
-        project: String,
-        recipe_id: String,
     },
     /// Contextual workflows collection (workspace + current project).
     Workflows,
@@ -2044,6 +2037,8 @@ impl CairnResource {
             Self::NodePreview { .. } => ResourceKind::NodePreview,
             Self::ProjectMetrics { .. } => ResourceKind::ProjectMetrics,
             Self::ProjectMetric { .. } => ResourceKind::ProjectMetric,
+            Self::ProjectRoadmaps { .. } => ResourceKind::ProjectRoadmaps,
+            Self::ProjectRoadmap { .. } => ResourceKind::ProjectRoadmap,
             Self::NodeMetrics { .. } => ResourceKind::NodeMetrics,
             Self::Issue { .. } => ResourceKind::Issue,
             Self::ProjectThreads { .. } => ResourceKind::ProjectThreads,
@@ -2218,10 +2213,6 @@ impl CairnResource {
             Self::NodePages { .. } => ResourceKind::NodePages,
             Self::NodePage { .. } => ResourceKind::NodePage,
             Self::NodePageLog { .. } => ResourceKind::NodePageLog,
-            Self::Recipes => ResourceKind::Recipes,
-            Self::Recipe { .. } => ResourceKind::Recipe,
-            Self::ProjectRecipes { .. } => ResourceKind::ProjectRecipes,
-            Self::ProjectRecipe { .. } => ResourceKind::ProjectRecipe,
             Self::Workflows => ResourceKind::Workflows,
             Self::Workflow { .. } => ResourceKind::Workflow,
             Self::ProjectWorkflows { .. } => ResourceKind::ProjectWorkflows,

@@ -131,6 +131,7 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectMetrics
         | K::ProjectMetric
         | K::ThreadMetrics
+        | K::ProjectRoadmaps
         | K::ProjectImpact
         | K::NodeImpact
         | K::NodeSymbols

@@ -1,5 +1,4 @@
 use cairn_config::library::LibraryRoots;
-use cairn_core::config::contextual_packages::ContextualPackagesConfig;
 use cairn_core::config::library_roots;
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -67,15 +66,5 @@ impl LibraryScope {
         self.source
             .as_ref()
             .map(|source| source.project_key.as_str())
-    }
-
-    pub(crate) fn project_id(&self) -> Option<&str> {
-        self.source
-            .as_ref()
-            .map(|source| source.project_id.as_str())
-    }
-
-    pub(crate) fn contextual_packages(&self) -> ContextualPackagesConfig {
-        library_roots::contextual_packages(self.source.as_ref())
     }
 }

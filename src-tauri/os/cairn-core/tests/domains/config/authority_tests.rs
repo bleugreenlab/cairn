@@ -238,62 +238,6 @@ fn route_authority_fields_change_the_projection_and_prose_does_not() {
 }
 
 #[test]
-fn recipe_authority_fields_change_the_projection_and_prose_does_not() {
-    const P: &str = "recipes/r.yaml";
-    let base: Files = vec![(
-        P,
-        "cairnVersion: 1\nname: R\ndescription: d\ntrigger: manual\nnodes:\n- id: trigger-1\n  type: trigger\n  name: Trigger\n  position: 0@0\n  config:\n    triggerType: manual\n    scope: issue\n- id: build-1\n  type: agent\n  name: Build\n  position: 0@100\n  config:\n    agent: build\nedges:\n- from: trigger-1@control-out\n  to: build-1@control-in\n  type: control\n"
-            .into(),
-    )];
-    check(Table {
-        kind: LibraryKind::Recipe,
-        name: "r",
-        authority: vec![
-            ("agent", edit(&base, P, "agent: build", "agent: explore")),
-            (
-                "node models",
-                edit(
-                    &base,
-                    P,
-                    "agent: build\n",
-                    "agent: build\n    models: [sm]\n",
-                ),
-            ),
-            (
-                "branchTargets",
-                edit(
-                    &base,
-                    P,
-                    "trigger: manual\n",
-                    "trigger: manual\nbranchTargets: [new, base]\n",
-                ),
-            ),
-            (
-                "edges",
-                edit(&base, P, "type: control\n", "type: context\n"),
-            ),
-            (
-                "trigger scope",
-                edit(&base, P, "scope: issue", "scope: project"),
-            ),
-        ],
-        prose: vec![
-            (
-                "description",
-                edit(&base, P, "description: d", "description: e"),
-            ),
-            ("name", edit(&base, P, "name: R", "name: Q")),
-            ("node name", edit(&base, P, "name: Build", "name: Builder")),
-            (
-                "position",
-                edit(&base, P, "position: 0@100", "position: 40@180"),
-            ),
-        ],
-        base: base.clone(),
-    });
-}
-
-#[test]
 fn workflow_authority_fields_change_the_projection_and_prose_does_not() {
     const M: &str = "workflows/w/workflow.yaml";
     const S: &str = "workflows/w/main.ts";

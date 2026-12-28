@@ -29,12 +29,15 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "publish",
     "pull-requests",
     "queue",
+    // WHY: retired, and reserved for good: transcripts and stored links still hold
+    // `cairn://p/<P>/recipes`, which must never parse as a thread.
     "recipes",
     "references",
     "repl",
     "requests",
     "home",
     "responses",
+    "roadmaps",
     "routes",
     "search",
     "services",

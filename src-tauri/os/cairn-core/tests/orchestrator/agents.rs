@@ -97,10 +97,6 @@ async fn the_library_deletes_definitions_that_no_longer_parse() {
         "Packed"
     );
 
-    let recipe = write(LibraryKind::Recipe, "name: [");
-    orch.delete_recipe("extra", None, None, None).unwrap();
-    assert!(!recipe.exists());
-
     let skill = write(LibraryKind::Skill, "no frontmatter");
     orch.delete_skill_config("extra", None, None, None).unwrap();
     assert!(!skill.exists());

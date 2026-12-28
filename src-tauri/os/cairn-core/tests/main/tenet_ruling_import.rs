@@ -64,7 +64,7 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
 
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("retry-search")).unwrap());
     let state = DbState::new(db.clone(), search);
-    let report = cairn_core::tenets::import_thread_rulings(&state, &Recorder::default(), NOW).await;
+    let report = cairn_tenets::import_thread_rulings(&state, &Recorder::default(), NOW).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let slugs = db
         .query_all(

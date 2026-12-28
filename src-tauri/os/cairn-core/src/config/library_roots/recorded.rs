@@ -23,10 +23,10 @@ pub(super) fn views_root(config_dir: &Path) -> PathBuf {
     config_dir.join("project-library-views")
 }
 
-pub(super) fn load(
+pub(super) fn store(
     config_dir: &Path,
     ctx: &ProjectSourceContext,
-) -> Result<Option<(RecordedProjectLibrary, PathBuf)>, String> {
+) -> Result<Option<PathBuf>, String> {
     let store = jj::project_store_dir(config_dir, &ctx.checkout);
     if !jj::is_jj_dir(&store) {
         let has_git_checkout = ctx
@@ -39,14 +39,23 @@ pub(super) fn load(
         }
         return Ok(None);
     }
+    Ok(Some(store))
+}
 
-    load_from(
-        config_dir,
-        &ctx.checkout,
-        store,
-        ctx.effective_default_branch(),
-    )
-    .map(Some)
+pub(super) fn load(
+    config_dir: &Path,
+    ctx: &ProjectSourceContext,
+) -> Result<Option<(RecordedProjectLibrary, PathBuf)>, String> {
+    store(config_dir, ctx)?
+        .map(|store| {
+            load_from(
+                config_dir,
+                &ctx.checkout,
+                store,
+                ctx.effective_default_branch(),
+            )
+        })
+        .transpose()
 }
 
 pub(super) fn load_from(

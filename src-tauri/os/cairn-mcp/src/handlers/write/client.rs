@@ -1,5 +1,5 @@
 use cairn_common::protocol::ApiClientOrigin;
-use cairn_uri::parse_uri;
+use cairn_uri::{delegate_thread_descendant, parse_uri};
 
 use cairn_core::internal::callback::api_client;
 use cairn_core::internal::callback::types::{
@@ -38,7 +38,9 @@ fn item_refusal(
             api_client::ITEM_NOT_APPLIED,
         )
     };
-    let Some(resource) = parse_uri(&item.target) else {
+    let Some(resource) =
+        parse_uri(&item.target).and_then(|resource| delegate_thread_descendant(resource).ok())
+    else {
         return Some(outside());
     };
     if item.mode != ChangeMode::Append
@@ -54,9 +56,7 @@ fn item_refusal(
     }
     let mut probe = item.clone();
     if let Err(error) = cairn_core::internal::resource_support::payload_keys::normalize_payload_keys(
-        index,
-        &mut probe,
-        resource.kind(),
+        index, &mut probe, &resource,
     ) {
         return Some(error);
     }
@@ -305,7 +305,7 @@ mod tests {
                 cairn_core::internal::resource_support::payload_keys::normalize_payload_keys(
                     0,
                     &mut read,
-                    parse_uri(target).unwrap().kind(),
+                    &delegate_thread_descendant(parse_uri(target).unwrap()).unwrap(),
                 );
             (read.payload, verdict)
         };
@@ -333,6 +333,14 @@ mod tests {
         let unmapped = serde_json::json!({"content": "hello", "zqxj": 1});
         let agent_refusal = agents(unmapped.clone()).1.unwrap_err();
         assert!(agent_refusal.contains("zqxj"), "{agent_refusal}");
+        assert!(
+            agent_refusal.contains(&format!("target:{target:?}")),
+            "{agent_refusal}"
+        );
+        assert!(
+            agent_refusal.contains(&format!("Full contract: {target}?affordance=full.")),
+            "{agent_refusal}"
+        );
         assert_eq!(clients(unmapped), Some(agent_refusal));
     }
 }

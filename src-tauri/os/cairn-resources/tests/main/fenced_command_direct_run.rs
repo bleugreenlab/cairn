@@ -27,6 +27,24 @@ async fn requests_filed(db: &cairn_core_base::storage::LocalDb) -> i64 {
     count(db, "SELECT COUNT(*) FROM requests").await
 }
 
+pub(crate) async fn await_declared_timeout(db: &cairn_core_base::storage::LocalDb, ms: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while db
+            .query_opt_i64(
+                "SELECT 1 FROM run_batch_requests WHERE declared_timeout_ms = ?1 LIMIT 1",
+                cairn_db::turso::params![ms],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no run batch declared a timeout of {ms} ms"));
+}
+
 #[tokio::test]
 async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
     let run_id = "direct-run-allow";
@@ -45,10 +63,11 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
         "executor:{name:",
         "your fence is `allow`",
         "hi-from-direct-run",
-        "Timeout: 90 s",
     ] {
         assert!(report.contains(said), "{said}: {report}");
     }
+    assert!(!report.contains("Timeout:"), "{report}");
+    await_declared_timeout(&db, 90_000).await;
     assert_eq!(requests_filed(&db).await, 0, "{report}");
 
     let report = file(
@@ -65,7 +84,7 @@ async fn a_fence_allow_filing_runs_through_run_and_files_nothing() {
         "{report}"
     );
     assert!(report.contains("Exit code"), "{report}");
-    assert!(report.contains("Timeout: 15 min"), "{report}");
+    await_declared_timeout(&db, 900_000).await;
     assert!(!report.contains("\nunreachable"), "{report}");
 
     let report = file(
@@ -104,7 +123,8 @@ async fn wait_false_answers_with_the_batch_handle_at_once() {
     assert_eq!(data["ranBy"], "run", "{report}");
     assert_eq!(data["posture"], "fence_allow", "{report}");
     assert!(data["batch"].is_string(), "{report}");
-    assert!(report.contains("Timeout: 15 min"), "{report}");
+    assert!(!report.contains("Timeout:"), "{report}");
+    await_declared_timeout(&db, 900_000).await;
     assert_eq!(
         count(
             &db,
@@ -134,7 +154,8 @@ async fn wait_false_answers_with_the_batch_handle_at_once() {
     })
     .await
     .expect("the detached fixture settles");
-    assert!(settled.contains("Timeout: 15 min"), "{settled}");
+    assert!(settled.contains("later"), "{settled}");
+    assert!(!settled.contains("Timeout:"), "{settled}");
 }
 
 async fn reached_filing(db: &cairn_core_base::storage::LocalDb, report: &str) -> bool {

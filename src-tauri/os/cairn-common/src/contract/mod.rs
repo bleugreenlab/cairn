@@ -17,6 +17,7 @@ mod publish;
 mod registry;
 mod requests;
 mod responses;
+mod roadmaps;
 mod routes;
 mod scratch;
 mod search;
@@ -189,6 +190,8 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     metrics::PROJECT_METRIC_CONTRACT,
     metrics::THREAD_METRICS_CONTRACT,
     metrics::NODE_METRICS_CONTRACT,
+    roadmaps::PROJECT_ROADMAPS_CONTRACT,
+    roadmaps::PROJECT_ROADMAP_CONTRACT,
     issues::ISSUE_CONTRACT,
     issues::PROJECT_THREADS_CONTRACT,
     issues::THREAD_CONTRACT,
@@ -278,10 +281,6 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     workspace::PROJECT_SYMBOLS_CONTRACT,
     workspace::NODE_ERAS_CONTRACT,
     workspace::NODE_ERA_CONTRACT,
-    registry::RECIPES_CONTRACT,
-    registry::RECIPE_CONTRACT,
-    registry::PROJECT_RECIPES_CONTRACT,
-    registry::PROJECT_RECIPE_CONTRACT,
     registry::WORKFLOWS_CONTRACT,
     registry::WORKFLOW_CONTRACT,
     registry::PROJECT_WORKFLOWS_CONTRACT,
@@ -452,10 +451,6 @@ mod tests {
             K::Addon,
             K::ProjectAddons,
             K::ProjectAddon,
-            K::Recipes,
-            K::Recipe,
-            K::ProjectRecipes,
-            K::ProjectRecipe,
             K::Skills,
             K::Skill,
             K::ProjectSkills,

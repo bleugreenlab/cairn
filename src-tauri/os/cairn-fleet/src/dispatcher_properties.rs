@@ -1637,6 +1637,134 @@ async fn detached_handoff_after_peer_loss(other_peer: bool) {
     assert!(placing.warm_handoffs.is_empty());
 }
 
+async fn released_with_a_competitor<'a>(
+    fleet: &'a Arc<Fleet>,
+    host: &Host,
+) -> (
+    String,
+    CellRequest,
+    Joined<'a>,
+    mpsc::UnboundedReceiver<crate::placement_state::Delivery>,
+) {
+    use cairn_common::executor_protocol::{CellUnavailableReason, PinBasis};
+
+    announce_and_refigure(fleet, "home", room(0, 500));
+    announce_and_refigure(fleet, "peer", room(8, 500));
+    let mut request = movable("warm-handoff");
+    request.pinned_executor_id = Some("home".into());
+    request.pin_basis = Some(PinBasis::Warmth);
+    let (joined, _waiter, deliveries) = join(fleet, &request, host).await;
+    let warm = joined.entry_id.clone();
+    let outcome = fleet
+        .await_assignment(&warm, &request, None, &mut Some(deliveries.unwrap()), host)
+        .await
+        .expect_err("the home is busy");
+    assert!(matches!(
+        outcome,
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::HomeCannotPlace { .. },
+            ..
+        }
+    ));
+    fleet.queue.withdraw(
+        &(request.request_id.clone(), request.attempt_id.clone()),
+        "released".into(),
+        unix_time_ms(),
+    );
+    drop(joined);
+
+    let mut competitor = movable("warm-handoff-competitor");
+    competitor.pinned_executor_id = Some("peer".into());
+    competitor.resource_reservation.concurrency_units = 8;
+    let (competitor, _waiter, offers) = join(fleet, &competitor, host).await;
+    let mut offers = offers.unwrap();
+    assert!(matches!(
+        offers.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let placing = fleet.lock_placing();
+    assert!(placing.core.contains(&warm));
+    assert_eq!(placing.warm_handoffs.get("warm-handoff"), Some(&warm));
+    drop(placing);
+    (warm, request, competitor, offers)
+}
+
+fn handoff_gave_its_room_up(
+    fleet: &Fleet,
+    warm: &str,
+    offers: &mut mpsc::UnboundedReceiver<crate::placement_state::Delivery>,
+) {
+    let placing = fleet.lock_placing();
+    assert!(!placing.core.contains(warm));
+    assert!(!placing.pending.contains_key(warm));
+    assert_ne!(
+        placing
+            .warm_handoffs
+            .get("warm-handoff")
+            .map(String::as_str),
+        Some(warm)
+    );
+    drop(placing);
+    assert!(matches!(
+        offers.try_recv(),
+        Ok(crate::placement_state::Delivery::Assigned(assignment))
+            if assignment.executor_id == "peer"
+    ));
+}
+
+#[tokio::test]
+async fn a_retry_still_pinned_to_its_warm_home_withdraws_the_handoff_it_cannot_resume() {
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    let (_, _peer_frames) = attach_measured(&fleet, "peer");
+    let host = Host::default();
+    let (warm, mut request, _competitor, mut offers) =
+        released_with_a_competitor(&fleet, &host).await;
+    request.attempt_id = "repinned".into();
+    let (_retry, _waiter, deliveries) = join(&fleet, &request, &host).await;
+    assert!(deliveries.is_ok());
+    handoff_gave_its_room_up(&fleet, &warm, &mut offers);
+    assert!(fleet.lock_placing().warm_handoffs.is_empty());
+}
+
+#[tokio::test]
+async fn a_retry_refused_as_it_joins_withdraws_its_handoff() {
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    let (_, _peer_frames) = attach_measured(&fleet, "peer");
+    let host = Host::default();
+    let (warm, mut request, _competitor, mut offers) =
+        released_with_a_competitor(&fleet, &host).await;
+    request.attempt_id = "too-large".into();
+    request.pinned_executor_id = None;
+    request.pin_basis = None;
+    request.avoided_executor_ids.push("home".into());
+    request.resource_reservation.memory_bytes = 1 << 50;
+    let (_retry, _waiter, deliveries) = join(&fleet, &request, &host).await;
+    assert!(deliveries.is_err(), "no machine can ever hold it");
+    handoff_gave_its_room_up(&fleet, &warm, &mut offers);
+    assert!(fleet.lock_placing().warm_handoffs.is_empty());
+}
+
+#[tokio::test]
+async fn a_second_release_withdraws_the_handoff_it_displaces() {
+    let fleet = Arc::new(Fleet::default().open_admission_for_test());
+    let (_, _home_frames) = attach_measured(&fleet, "home");
+    let (_, _peer_frames) = attach_measured(&fleet, "peer");
+    let host = Host::default();
+    let (warm, _request, _competitor, mut offers) = released_with_a_competitor(&fleet, &host).await;
+    let mut second = movable("second-release");
+    second.pinned_executor_id = Some("home".into());
+    let (second, _waiter, deliveries) = join(&fleet, &second, &host).await;
+    assert!(deliveries.is_ok());
+    fleet.hold_warm_handoff("warm-handoff", &second.entry_id);
+    handoff_gave_its_room_up(&fleet, &warm, &mut offers);
+    assert_eq!(
+        fleet.lock_placing().warm_handoffs.get("warm-handoff"),
+        Some(&second.entry_id)
+    );
+}
+
 #[tokio::test]
 async fn a_burst_of_profile_writes_refigures_each_named_entry_once_and_no_other() {
     const EACH: usize = 3;

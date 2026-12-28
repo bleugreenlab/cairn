@@ -146,9 +146,13 @@ pub struct PackLock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_hash: Option<String>,
     pub source: PackSource,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::skip_recipe_items")]
     pub items: Vec<PackLockItem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::skip_recipe_items",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub removed: Vec<PackItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -561,6 +565,32 @@ mod tests {
             !written.contains("forked") && !written.contains("abc"),
             "{written}"
         );
+    }
+
+    #[test]
+    fn a_lock_naming_recipes_keeps_everything_else() {
+        let temp = TempDir::new().unwrap();
+        let path = lock_path(temp.path(), "acme");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "cairnVersion: 3\nid: acme\nname: Acme\nversion: 1.0.0\ninstalledAt: now\ncontentHash: abc\nsource:\n  kind: url\nitems:\n- kind: agent\n  id: helper\n  path: agents/helper.md\n- kind: recipe\n  id: ship\n  path: recipes/ship.yaml\nremoved:\n- kind: recipe\n  id: old\n  path: recipes/old.yaml\n- kind: skill\n  id: gone\n  path: skills/gone\n",
+        )
+        .unwrap();
+        let lock = read_lock(temp.path(), "acme").unwrap();
+        assert_eq!(lock.item_paths(), ["agents/helper.md"]);
+        assert_eq!(lock.removed_paths(), ["skills/gone"]);
+        assert_eq!(installed_packs(temp.path()).len(), 1);
+
+        assert_eq!(crate::ignored_recipes_dir(temp.path(), &lock), None);
+        std::fs::create_dir_all(temp.path().join("packs/acme/recipes")).unwrap();
+        assert_eq!(
+            crate::ignored_recipes_dir(temp.path(), &lock).as_deref(),
+            Some("packs/acme/recipes")
+        );
+
+        let unknown = "cairnVersion: 3\nid: x\nname: X\nversion: 1.0.0\ninstalledAt: now\ncontentHash: abc\nsource:\n  kind: url\nitems:\n- kind: gadget\n  id: g\n";
+        assert!(serde_yaml::from_str::<PackLock>(unknown).is_err());
     }
 
     #[test]

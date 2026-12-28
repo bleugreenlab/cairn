@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use crate::common::orchestrator;
+use cairn_common::pr_action::PrAction;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{
@@ -177,6 +178,225 @@ async fn pr_action_node_fixture_wired(
 }
 
 const MERGE_SURFACES: [&str; 2] = ["cairn://p/pra/1/1/builder/pr", "cairn://p/pra/1/1/pr"];
+
+const PR_NODE: &str = "cairn://p/pra/1/1/pr";
+const PR_ARTIFACT: &str = "cairn://p/pra/1/1/builder/create-pr";
+const SUBMITTED_HEAD: &str = "ddeedd112233445566778899aabbccddeeff0011";
+
+async fn open_pr_fixture() -> (tempfile::TempDir, Arc<LocalDb>, Orchestrator) {
+    let (temp, db, project_id, issue_id) = pr_action_node_fixture().await;
+    insert_local_merge_request(&db, &project_id, &issue_id).await;
+    insert_pr_action_run(&db, &project_id, &issue_id).await;
+    db.execute(
+        "UPDATE merge_requests SET head_sha = ?1",
+        params![SUBMITTED_HEAD],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO artifacts(id, job_id, artifact_type, output_name, data, confirmed, created_at, updated_at)
+         VALUES ('handoff', 'job-builder', 'create-pr', 'create-pr', '{\"title\":\"PR\",\"body\":\"Body\"}', 1, 1, 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let orch = orchestrator(&temp, db.clone());
+    (temp, db, orch)
+}
+
+async fn operator_change(
+    orch: &Orchestrator,
+    target: &str,
+    payload: serde_json::Value,
+    preview: bool,
+) -> String {
+    let mut request = write_request(target, payload, preview);
+    request.origin = Some(cairn_common::protocol::DispatchOrigin::DesktopOperator);
+    handle_write(orch, &request).await
+}
+
+fn between<'a>(text: &'a str, open: &str, close: &str) -> &'a str {
+    let (_, rest) = text.split_once(open).unwrap();
+    rest.split_once(close).unwrap().0
+}
+
+fn listed_actions(page: &str) -> Vec<(String, String, serde_json::Value)> {
+    let (_, actions) = page.split_once("## actions\n").expect(page);
+    actions
+        .lines()
+        .take_while(|line| line.starts_with("- ["))
+        .map(|line| {
+            let payload = between(line, "payload:{", "}")
+                .split(',')
+                .map(|pair| {
+                    let (key, value) = pair.split_once(':').unwrap();
+                    (key.to_string(), json!(value.trim_matches('"')))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            (
+                between(line, "- [", "]").to_string(),
+                between(line, "target:\"", "\"").to_string(),
+                payload.into(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_example_a_pr_page_lists_is_accepted_at_the_address_it_names() {
+    let (_temp, _db, orch) = open_pr_fixture().await;
+    for uri in [PR_NODE, PR_ARTIFACT] {
+        let page = crate::callback_fixtures::read_resource(&orch, uri).await;
+        let listed = listed_actions(&page);
+        assert!(listed.len() >= 5, "{uri}: {page}");
+        for (label, target, payload) in listed {
+            assert_eq!(target, uri, "{label}");
+            assert_eq!(payload["action"], label);
+            let reply = operator_change(&orch, &target, payload, true).await;
+            assert!(reply.contains("Would "), "{label} at {uri}: {reply}");
+        }
+    }
+}
+
+fn names(list: &str) -> std::collections::BTreeSet<&str> {
+    list.split('|').collect()
+}
+
+#[tokio::test]
+async fn unknown_actions_are_refused_with_what_each_address_accepts() {
+    use cairn_uri::ResourceKind;
+    let (_temp, _db, orch) = open_pr_fixture().await;
+    let mut accepted_by_nodes = std::collections::BTreeSet::new();
+    for (uri, others) in [
+        (PR_NODE, &["retry"][..]),
+        ("cairn://p/pra/1/1/builder", &["stop", "defer"][..]),
+        (PR_ARTIFACT, &[][..]),
+    ] {
+        let expected = PrAction::accepted_beside(others);
+        for payload in [json!({"action": "bogus"}), json!({"action": 1})] {
+            let reply = operator_change(&orch, uri, payload, false).await;
+            assert!(
+                reply.contains(&format!("expected {expected}\""))
+                    || reply.contains(&format!("must be a string ({expected})")),
+                "{uri}: {reply}"
+            );
+        }
+        for action in names(&expected) {
+            let reply = operator_change(&orch, uri, json!({"action": action}), true).await;
+            assert!(!reply.contains("unknown "), "{action} at {uri}: {reply}");
+        }
+        if uri != PR_ARTIFACT {
+            accepted_by_nodes.extend(names(&expected).into_iter().map(str::to_owned));
+        }
+    }
+    let stop = operator_change(&orch, PR_NODE, json!({"action": "stop"}), true).await;
+    assert!(stop.contains("unknown node action 'stop'"), "{stop}");
+
+    let documented = |kind| {
+        cairn_common::contract::contract_for(kind)
+            .unwrap()
+            .mutations
+            .iter()
+            .flat_map(|mutation| mutation.required.iter().chain(mutation.optional))
+            .find(|spec| spec.key == "action")
+            .unwrap()
+            .note()
+    };
+    let (nodes, _) = documented(ResourceKind::Node).split_once(' ').unwrap();
+    assert_eq!(
+        names(nodes),
+        accepted_by_nodes.iter().map(String::as_str).collect()
+    );
+    assert_eq!(
+        names(between(
+            documented(ResourceKind::NodeArtifact),
+            "only: ",
+            "."
+        )),
+        names(&PrAction::accepted_beside(&[]))
+    );
+}
+
+#[tokio::test]
+async fn arming_and_cancelling_act_the_same_at_both_addresses() {
+    use cairn_core_base::merge_intents::{self, MergeIntentState};
+    for uri in [PR_NODE, PR_ARTIFACT] {
+        let (_temp, db, orch) = open_pr_fixture().await;
+        db.execute_script(
+            "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+               SELECT 'job-armer', execution_id, issue_id, project_id, 'armer', 'running', 1, 1, 'armer'
+                 FROM jobs WHERE id = 'job-builder';
+             INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
+               SELECT 'run-armer', issue_id, project_id, id, 'live', 1, 1
+                 FROM jobs WHERE id = 'job-armer';",
+        )
+        .await
+        .unwrap();
+
+        for action in ["merge_when_ready", "cancel_merge"] {
+            let reply = change_target(&orch, uri, json!({"action": action}), false).await;
+            assert!(
+                reply.contains("requires the desktop operator or an authenticated run"),
+                "{action} at {uri}: {reply}"
+            );
+        }
+        assert!(merge_intents::get(&db, "mr-1").await.unwrap().is_none());
+
+        let mut arm = write_request(uri, json!({"action": "merge_when_ready"}), false);
+        arm.run_id = Some("run-armer".into());
+        let reply = handle_write(&orch, &arm).await;
+        assert!(
+            reply.contains(&format!("Merge armed for `{SUBMITTED_HEAD}`")),
+            "{uri}: {reply}"
+        );
+        let intent = merge_intents::get(&db, "mr-1").await.unwrap().unwrap();
+        assert_eq!(intent.state, MergeIntentState::Armed, "{uri}");
+        assert_eq!(intent.request.head_sha, SUBMITTED_HEAD);
+        assert_eq!(
+            intent.request.actor_identity.as_deref(),
+            Some("cairn://p/pra/1/1/armer")
+        );
+        assert_eq!(intent.request.notification_destination, "job-armer");
+
+        let reply = operator_change(&orch, uri, json!({"action": "cancel_merge"}), false).await;
+        assert!(reply.contains("cancelled"), "{uri}: {reply}");
+        let intent = merge_intents::get(&db, "mr-1").await.unwrap().unwrap();
+        assert_eq!(intent.state, MergeIntentState::Settled, "{uri}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_node_actions_wait_for_the_opener_and_then_land() {
+    let fixture = RetryFixture::new().await;
+    fixture.repair_head();
+    cairn_core::projects::library_trust::trust_for_test(&fixture.db, &fixture.project_id).await;
+    let operator = |action: &str| {
+        let mut request = write_request(PR_NODE, json!({"action": action}), false);
+        request.origin = Some(cairn_common::protocol::DispatchOrigin::DesktopOperator);
+        request
+    };
+    let result = action_during_opening(&fixture, operator("refresh"), "blocked").await;
+    assert!(
+        result.contains("Waited for cairn://p/pra/1/1/pr") && result.contains("Refreshed"),
+        "{result}"
+    );
+    let head = feature_head(&fixture).unwrap();
+    fixture
+        .db
+        .execute("UPDATE merge_requests SET head_sha = ?1", params![head])
+        .await
+        .unwrap();
+    let result = action_during_opening(&fixture, operator("merge_when_ready"), "blocked").await;
+    assert!(
+        result.contains("Waited for cairn://p/pra/1/1/pr"),
+        "{result}"
+    );
+    assert_eq!(
+        close_state(&fixture.db).await,
+        ("merged".into(), "merged".into()),
+        "{result}"
+    );
+}
 
 #[tokio::test]
 async fn pin_bump_precondition_passes_through_every_merge_surface() {
@@ -1103,17 +1323,22 @@ async fn artifact_action_during_opening(
     action: &str,
     settled_status: &str,
 ) -> String {
+    let request = write_request(PR_ARTIFACT, json!({"action": action}), false);
+    action_during_opening(fixture, request, settled_status).await
+}
+
+async fn action_during_opening(
+    fixture: &RetryFixture,
+    request: McpCallbackRequest,
+    settled_status: &str,
+) -> String {
+    let action = &request.payload["changes"][0]["payload"]["action"];
     fixture
         .db
         .execute("UPDATE action_runs SET status = 'running'", ())
         .await
         .unwrap();
-    let write = change_target(
-        &fixture.orch,
-        "cairn://p/pra/1/1/builder/create-pr",
-        json!({"action": action}),
-        false,
-    );
+    let write = handle_write(&fixture.orch, &request);
     tokio::pin!(write);
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), &mut write)
@@ -1160,7 +1385,7 @@ async fn artifact_action_during_opening(
 }
 
 #[tokio::test]
-async fn artifact_action_after_failed_opening_names_retry_node() {
+async fn pr_actions_after_failed_opening_name_the_retry_node() {
     let (temp, db, project_id, issue_id) = pr_action_node_fixture().await;
     insert_pr_action_run(&db, &project_id, &issue_id).await;
     db.execute(
@@ -1170,20 +1395,16 @@ async fn artifact_action_after_failed_opening_names_retry_node() {
     .await
     .unwrap();
     let orch = orchestrator(&temp, db.clone());
-    for action in ["merge", "close", "refresh", "publish"] {
-        let result = change_target(
-            &orch,
-            "cairn://p/pra/1/1/builder/create-pr",
-            json!({"action": action}),
-            false,
-        )
-        .await;
-        assert!(
-            result.contains("cairn://p/pra/1/1/pr")
-                && result.contains("push lease rejected")
-                && result.contains("Retry"),
-            "{action}: {result}"
-        );
+    for uri in [PR_ARTIFACT, PR_NODE] {
+        for action in PrAction::ALL.map(PrAction::as_str) {
+            let result = change_target(&orch, uri, json!({"action": action}), false).await;
+            assert!(
+                result.contains("PR publication at cairn://p/pra/1/1/pr")
+                    && result.contains("push lease rejected")
+                    && result.contains("Retry"),
+                "{action} at {uri}: {result}"
+            );
+        }
     }
     assert_eq!(
         common::query_i64(&db, "SELECT COUNT(*) FROM merge_requests")

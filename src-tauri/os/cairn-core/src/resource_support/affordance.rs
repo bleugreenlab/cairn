@@ -270,17 +270,34 @@ fn short_action_line(action: &ActionSpec) -> String {
 }
 
 pub fn full_ref_for(spec: &AffordanceSpec, block: &str, address: &str) -> String {
-    if parse_uri(address.split('?').next().unwrap_or(address))
-        .as_ref()
-        .and_then(thread_home_path)
-        .is_some()
-    {
+    if is_thread_address(address.split('?').next().unwrap_or(address)) {
         return self_full_ref(address);
     }
     let help = ResourceKind::from_slug(&spec.kind)
         .filter(|kind| affordance_for_kind(*kind) == block)
         .map(|kind| format!("cairn://help?kind={}", kind.slug()));
     help.unwrap_or_else(|| self_full_ref(address))
+}
+
+fn is_thread_address(address: &str) -> bool {
+    parse_uri(address)
+        .as_ref()
+        .and_then(thread_home_path)
+        .is_some()
+}
+
+pub fn thread_full_contract_ref(resource: &CairnResource) -> Option<String> {
+    let address = resource.to_uri();
+    is_thread_address(&address).then(|| self_full_ref(&address))
+}
+
+pub fn mutation_example(resource: &CairnResource, spec: &MutationSpec) -> String {
+    contract_for(resource.kind())
+        .and_then(|contract| affordance_address(contract, Some(resource)))
+        .map_or_else(
+            || spec.example.to_string(),
+            |address| address.example(spec.example),
+        )
 }
 
 const SELF_FULL_PARAM: &str = "affordance=full";
@@ -453,15 +470,73 @@ impl AffordanceAddress {
         let Some((root, uri)) = self.thread_root.as_ref().zip(self.uri.as_ref()) else {
             return example.to_string();
         };
-        let example = example.replace("cairn://p/PROJECT/NUMBER/EXEC/NODE", root);
-        let Some((head, tail)) = example.split_once("target:\"") else {
-            return example;
-        };
-        let Some((_, tail)) = tail.split_once('"') else {
-            return example;
-        };
-        format!("{head}target:{}{tail}", serde_json::json!(uri))
+        let replacement = serde_json::json!(uri).to_string();
+        let mut out = String::new();
+        let mut cursor = 0;
+        for (start, end) in change_example_targets(example) {
+            out.push_str(&example[cursor..start]);
+            out.push_str(&replacement);
+            cursor = end;
+        }
+        out.push_str(&example[cursor..]);
+        out.replace("cairn://p/PROJECT/NUMBER/EXEC/NODE", root)
     }
+}
+
+fn change_example_targets(example: &str) -> Vec<(usize, usize)> {
+    let mut targets = Vec::new();
+    let mut depth = 0usize;
+    let mut in_changes = false;
+    let mut property = false;
+    let mut chars = example.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '"' {
+            let mut end = i + 1;
+            while let Some((j, ch)) = chars.next() {
+                end = j + ch.len_utf8();
+                match ch {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' => break,
+                    _ => {}
+                }
+            }
+            if in_changes && depth == 2 && property {
+                targets.push((i, end));
+            }
+            property = false;
+            continue;
+        }
+        if !in_changes {
+            if ch == '[' && example[..i].ends_with("changes:") {
+                in_changes = true;
+                depth = 1;
+            }
+            continue;
+        }
+        match ch {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
+                depth -= 1;
+                in_changes = depth != 0;
+            }
+            ':' if depth == 2
+                && example[..i]
+                    .trim_end()
+                    .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .next()
+                    == Some("target") =>
+            {
+                property = true;
+                continue;
+            }
+            ch if ch.is_whitespace() => continue,
+            _ => {}
+        }
+        property = false;
+    }
+    targets
 }
 
 fn affordance_address(
@@ -491,6 +566,13 @@ fn affordance_address(
                     .is_some_and(|resource| resource.kind() == target.kind)
             });
         }
+        address.thread_root = address
+            .uri
+            .as_deref()
+            .and_then(parse_uri)
+            .as_ref()
+            .and_then(thread_home_path)
+            .map(|(project, home, _)| cairn_uri::build_thread_uri(&project, &home));
         return Some(address);
     };
 

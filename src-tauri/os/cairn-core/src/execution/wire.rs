@@ -252,6 +252,7 @@ pub fn build_check_batch_wire(
                             .map(|sealed| sealed.runner_inputs.as_str()),
                     );
                     env.extend(memory_class_hint(&item.resource_identity));
+                    env.extend(item.transport.to_env());
                     env
                 },
                 stdin: None,

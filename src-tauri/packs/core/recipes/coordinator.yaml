@@ -1,9 +1,0 @@
-cairnVersion: 1
-bundles: [coding]
-name: Coordinator
-description: Coordinate child issues on an integration branch and deliver one pull request.
-branchTargets: [new]
-execution:
-  deliver: pr
-  addons: [coordinate]
-  review: false

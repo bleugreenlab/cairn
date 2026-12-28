@@ -58,6 +58,19 @@ pub struct NodeGroup {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ResourceIsolation {
+    pub control_memory_min_bytes: u64,
+    pub control_memory_low_bytes: u64,
+    pub work_memory_high_bytes: u64,
+    pub work_memory_max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_allowed_cpus: Option<String>,
+    pub gpu_memory_reserve_gib: u64,
+    pub work_tasks_max: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeProfile {
     pub version: u32,
     pub executor: NodeAccount,
@@ -67,6 +80,8 @@ pub struct NodeProfile {
     pub checkout_group: NodeGroup,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_cache: Vec<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_isolation: Option<ResourceIsolation>,
 }
 
 fn invalid(reason: impl std::fmt::Display) -> io::Error {
@@ -346,6 +361,37 @@ mod tests {
 
     fn parse(value: &Value) -> io::Result<NodeProfile> {
         NodeProfile::parse(value.to_string().as_bytes())
+    }
+
+    #[test]
+    fn resource_isolation_is_optional_and_round_trips() {
+        let mut value = profile();
+        let legacy = parse(&value).unwrap();
+        assert!(legacy.resource_isolation.is_none());
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("resourceIsolation")
+            .is_none());
+
+        let mut policy = json!({
+            "controlMemoryMinBytes": 1073741824_u64,
+            "controlMemoryLowBytes": 2147483648_u64,
+            "workMemoryHighBytes": 8589934592_u64,
+            "workMemoryMaxBytes": 10737418240_u64,
+            "gpuMemoryReserveGib": 3,
+            "workTasksMax": 4096
+        });
+        for cpus in [None, Some("2-5,8")] {
+            if let Some(cpus) = cpus {
+                policy["workAllowedCpus"] = json!(cpus);
+            }
+            value["resourceIsolation"] = policy.clone();
+            let parsed = parse(&value).unwrap();
+            let configured = parsed.resource_isolation.as_ref().unwrap();
+            assert_eq!(configured.work_allowed_cpus.as_deref(), cpus);
+            assert_eq!(configured.work_memory_max_bytes, 10737418240);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        }
     }
 
     #[test]

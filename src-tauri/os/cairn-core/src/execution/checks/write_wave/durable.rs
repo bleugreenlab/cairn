@@ -98,12 +98,13 @@ pub(super) async fn launch_planned(
         &snapshot.run.project_id,
         planned.transport_ref.as_deref(),
     )
-    .await?;
+    .await?
+    .into();
     Ok(planned)
 }
 
 pub(super) async fn save(db: &Arc<LocalDb>, id: &str, snapshot: &Snapshot) -> Result<(), String> {
-    let payload = TransportPayload::encode(&snapshot.planned.transport);
+    let payload = TransportPayload::encode(&snapshot.planned.transport.entries());
     let mut stored = snapshot.clone();
     stored.planned.transport_ref = Some(payload.digest().to_string());
     let json = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
@@ -331,40 +332,30 @@ pub(super) struct Rekey {
     tree_hash: String,
     invalidated: Vec<usize>,
     #[serde(skip)]
-    transport: Vec<(String, String)>,
+    transport: ContentTransport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport_ref: Option<String>,
 }
 
 impl Rekey {
     pub(super) fn capture(fixed: &FixedWave) -> (Self, TransportPayload) {
-        let transport: Vec<(String, String)> = fixed
-            .process_env
-            .iter()
-            .filter(|(name, _)| {
-                cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
-                    .iter()
-                    .any(|(content, _)| name == content)
-            })
-            .cloned()
-            .collect();
-        let payload = TransportPayload::encode(&transport);
+        let payload = TransportPayload::encode(&fixed.transport.entries());
         let rekey = Self {
             keyed: fixed.keyed.clone(),
             tree_hash: fixed.tree_hash.clone(),
             invalidated: fixed.invalidated.clone(),
             transport_ref: Some(payload.digest().to_string()),
-            transport,
+            transport: fixed.transport.clone(),
         };
         (rekey, payload)
     }
 
-    pub(super) fn restore(self, cell_env: &[(String, String)]) -> FixedWave {
+    pub(super) fn restore(self) -> FixedWave {
         FixedWave {
             keyed: self.keyed,
             tree_hash: self.tree_hash,
             invalidated: self.invalidated,
-            process_env: write_check_transport_env(cell_env, self.transport),
+            transport: self.transport,
         }
     }
 }
@@ -387,7 +378,7 @@ pub(super) async fn rekey(
     };
     let mut rekey: Rekey = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     match check_transports::load_named(db, &project_id, rekey.transport_ref.as_deref()).await {
-        Ok(transport) => rekey.transport = transport,
+        Ok(transport) => rekey.transport = transport.into(),
         Err(TransportReadError::Db { source, .. }) => return Err(source.to_string()),
         Err(error) => return Ok(Some(Err(error.to_string()))),
     }
@@ -742,7 +733,7 @@ mod tests {
                 tree_hash: "t".into(),
                 sealed_commit: "c".into(),
                 governing_revision: None,
-                transport,
+                transport: transport.into(),
                 transport_ref: None,
             },
             misses: Vec::new(),
@@ -758,7 +749,7 @@ mod tests {
             keyed: Vec::new(),
             tree_hash: "folded".into(),
             invalidated: vec![1],
-            process_env: write_check_transport_env(&[("SLOT".into(), "cell".into())], transport),
+            transport: transport.into(),
         }
     }
 
@@ -796,10 +787,10 @@ mod tests {
         assert_eq!(count(&db, "check_transport_owners").await, 2);
         assert!(wave_bytes(&db, "older").await < SMALL_WAVE_BYTES);
         let older = stored(&db, "older").await;
-        assert!(older.planned.transport.is_empty());
+        assert_eq!(older.planned.transport, ContentTransport::default());
         assert_eq!(
             launch_planned(&db, &older).await.unwrap().transport,
-            bundle(""),
+            bundle("").into(),
             "a stored wave relaunches with what it was first saved with"
         );
 
@@ -818,12 +809,7 @@ mod tests {
         assert!(wave_bytes(&db, "older").await < SMALL_WAVE_BYTES);
         for (index, base) in [(0, ""), (1, "folded")] {
             let replayed = rekey(&db, "older", index).await.unwrap().unwrap().unwrap();
-            assert_eq!(
-                replayed
-                    .restore(&[("SLOT".into(), "cell".into())])
-                    .process_env,
-                fixed(bundle(base)).process_env
-            );
+            assert_eq!(replayed.restore().transport, bundle(base).into());
         }
 
         db.write(|conn| {
@@ -941,7 +927,7 @@ mod tests {
                 .await
                 .unwrap()
                 .transport,
-            bundle(""),
+            bundle("").into(),
             "a pending wave keeps what its relaunch needs"
         );
         assert_eq!(

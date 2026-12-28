@@ -171,46 +171,8 @@ pub async fn compose_read(
         .as_deref()
         .filter(|_| request.is_model_facing());
 
-    let mut first_shown: Vec<u64> = Vec::new();
     if let Some(run_id) = model_run {
-        // WHY: deciding per distinct hash, not per segment, keeps `assemble`'s
-        // batch-local `(kind, block)` dedup from emitting a full block and a
-        // pointer for one kind.
-        let mut hashes: Vec<u64> = Vec::new();
-        for segment in &segments {
-            if let Some(affordance) = segment
-                .affordance
-                .as_ref()
-                .filter(|affordance| !affordance.full_requested)
-            {
-                let hash = crate::dispatch::hash_content(&affordance.block);
-                if !hashes.contains(&hash) {
-                    hashes.push(hash);
-                }
-            }
-        }
-        if !hashes.is_empty() {
-            let already_seen = orch.process_state.mark_affordances_seen(run_id, &hashes);
-            first_shown = hashes
-                .iter()
-                .copied()
-                .filter(|hash| !already_seen.contains(hash))
-                .collect();
-            for segment in &mut segments {
-                if let Some(affordance) = &mut segment.affordance {
-                    let hash = crate::dispatch::hash_content(&affordance.block);
-                    if already_seen.contains(&hash) {
-                        if let Some(pointer) =
-                            cairn_core::internal::resource_support::affordance::pointer_affordance_block(
-                                affordance,
-                            )
-                        {
-                            affordance.block = pointer;
-                        }
-                    }
-                }
-            }
-        }
+        omit_shown_affordances(&orch.process_state, run_id, &mut segments);
     }
 
     cairn_core_base::durable_content::images::promote_read_images(&orch.db, request, &mut segments)
@@ -222,16 +184,7 @@ pub async fn compose_read(
         .map(|run_id| cairn_core::token_meters::meter_for_process(&orch.process_state, run_id))
         .unwrap_or(&cairn_core::token_meters::CLAUDE_TOKEN_METER);
     let budget = framed_budget(orch, &segments, options.budget, meter).await;
-    let shed = shed_affordances_before_content(&mut segments, budget, meter);
-    if let Some(run_id) = model_run {
-        let unshown: Vec<u64> = shed
-            .into_iter()
-            .filter(|hash| first_shown.contains(hash))
-            .collect();
-        if !unshown.is_empty() {
-            orch.process_state.forget_affordances_seen(run_id, &unshown);
-        }
-    }
+    shed_affordances_before_content(&mut segments, budget, meter);
     let compose = |segments: Vec<ReadSegment>| {
         if options.include_bodies {
             view::assemble_with_bodies(segments, budget, meter)
@@ -240,7 +193,7 @@ pub async fn compose_read(
         }
     };
     let mut envelope = compose(segments.clone());
-    for _ in 0..UNCOUNTED_REREAD_PASSES {
+    'passes: for _ in 0..UNCOUNTED_REREAD_PASSES {
         let rereads: Vec<(usize, String)> = envelope
             .segments
             .iter()
@@ -257,14 +210,54 @@ pub async fn compose_read(
             })
             .await
             else {
-                return Composed::Envelope(envelope);
+                break 'passes;
             };
             smaller.affordance = segments[index].affordance.clone();
             segments[index] = smaller;
         }
         envelope = compose(segments.clone());
     }
+    if let Some(run_id) = model_run {
+        mark_carried_affordances(&orch.process_state, run_id, &envelope);
+    }
     Composed::Envelope(envelope)
+}
+
+fn omit_shown_affordances(
+    process_state: &cairn_core::internal::agent_process::process::AgentProcessState,
+    run_id: &str,
+    segments: &mut [ReadSegment],
+) {
+    let seen = process_state.affordances_seen(run_id);
+    for segment in segments {
+        if segment
+            .affordance
+            .as_ref()
+            .and_then(displayed_affordance)
+            .is_some_and(|hash| seen.contains(&hash))
+        {
+            segment.affordance = None;
+        }
+    }
+}
+
+fn displayed_affordance(affordance: &cairn_common::read::Affordance) -> Option<u64> {
+    (!affordance.full_requested).then(|| crate::dispatch::hash_content(&affordance.block))
+}
+
+// WHY: marked from the composed envelope, never on entry: a concurrent read would
+// omit a block this one goes on to shed, and neither response would carry it.
+fn mark_carried_affordances(
+    process_state: &cairn_core::internal::agent_process::process::AgentProcessState,
+    run_id: &str,
+    envelope: &ReadBatchEnvelope,
+) {
+    let carried: Vec<u64> = envelope
+        .affordances
+        .iter()
+        .filter_map(displayed_affordance)
+        .collect();
+    process_state.mark_affordances_seen(run_id, &carried);
 }
 
 pub(crate) async fn framed_budget(
@@ -379,11 +372,10 @@ fn shed_affordances_before_content(
     segments: &mut [ReadSegment],
     budget: view::ReadBudget,
     meter: &dyn cairn_common::token_meter::TokenMeter,
-) -> Vec<u64> {
+) {
     if view::composes_whole(segments, budget, meter) {
-        return Vec::new();
+        return;
     }
-    let mut shed = Vec::new();
     for affordance in segments
         .iter_mut()
         .filter_map(|segment| segment.affordance.as_mut())
@@ -391,14 +383,9 @@ fn shed_affordances_before_content(
         if let Some(pointer) =
             cairn_core::internal::resource_support::affordance::pointer_affordance_block(affordance)
         {
-            let hash = crate::dispatch::hash_content(&affordance.block);
-            if !shed.contains(&hash) {
-                shed.push(hash);
-            }
             affordance.block = pointer;
         }
     }
-    shed
 }
 
 async fn produce_segment(
@@ -1099,12 +1086,12 @@ async fn produce_resource_segment_at(
         .map(|split| split.identity)
         .unwrap_or_else(|_| resolved_target.clone());
     let terminal_resource =
-        cairn_core::internal::execution::terminal_refs::terminal_resource(&identity).is_some();
+        cairn_core::internal::execution::terminal_refs::terminal_resource(&identity);
     let window_note = split_target_query(&resolved_target)
         .ok()
         .and_then(|split| cairn_common::query::windowed_grep_adjustment_for(&split.params))
         .filter(|_| {
-            terminal_resource
+            terminal_resource.is_some()
                 || classify_resource(&resolved_target).is_some_and(|(resource, _)| {
                     cairn_core::internal::resource_support::paging::grep_offset_is_line_window(
                         resource.kind(),
@@ -1112,8 +1099,14 @@ async fn produce_resource_segment_at(
                 })
         })
         .map(|note| note.to_string());
-    if terminal_resource {
+    if let Some(resource) = terminal_resource {
+        use cairn_core::internal::resource_support::affordance::{
+            affordance_from_spec, affordance_spec_for_kind,
+        };
+
         let mut segment = produce_terminal_segment(orch, request, target, &resolved_target).await;
+        segment.affordance = affordance_spec_for_kind(resource.kind(), Some(&resource))
+            .map(|spec| affordance_from_spec(spec, &resolved_target));
         segment.meta.adjustments.extend(window_note);
         return segment;
     }
@@ -1730,8 +1723,7 @@ mod tests {
         );
         assert!(control.text.contains("## Issue"), "{}", control.text);
 
-        let shed = shed_affordances_before_content(&mut segments, budget, meter);
-        assert_eq!(shed.len(), 2);
+        shed_affordances_before_content(&mut segments, budget, meter);
         let envelope = view::assemble(segments, budget, meter);
         for segment in &envelope.segments {
             assert!(!segment.truncated, "{}", envelope.text);
@@ -1760,7 +1752,9 @@ mod tests {
             cairn_uri::ResourceKind::Issue,
             "cairn://p/X/2",
         ));
-        assert!(shed_affordances_before_content(&mut small, budget, meter).is_empty());
+        let whole = small[0].affordance.clone();
+        shed_affordances_before_content(&mut small, budget, meter);
+        assert_eq!(small[0].affordance, whole);
 
         let mut asked = vec![file_segment("cairn://p/X/1", 220)];
         asked[0].meta.kind = SegmentKind::Resource;
@@ -1770,7 +1764,9 @@ mod tests {
         let tiny = view::ReadBudget::Context {
             byte_ceiling: 2_000,
         };
-        assert!(shed_affordances_before_content(&mut asked, tiny, meter).is_empty());
+        let whole = asked[0].affordance.clone();
+        shed_affordances_before_content(&mut asked, tiny, meter);
+        assert_eq!(asked[0].affordance, whole);
     }
 
     fn full_affordance(kind: cairn_uri::ResourceKind, uri: &str) -> Affordance {
@@ -2767,6 +2763,155 @@ omega-24')",
         ] {
             assert_eq!(target_family(target), family, "{target}");
         }
+    }
+
+    fn register_run(
+        state: &cairn_core::internal::agent_process::process::AgentProcessState,
+        run_id: &str,
+    ) {
+        state.processes.lock().unwrap().register(
+            run_id.to_string(),
+            cairn_core::internal::agent_process::process::RunHandle::test_handle(None, None),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_is_shown_once_until_it_changes_or_the_context_is_compacted() {
+        let orch = seeded_orch().await;
+        let state = &orch.process_state;
+        register_run(state, "run");
+        let issue = |uri: &str| {
+            let mut segment = file_segment(uri, 1);
+            segment.affordance = Some(full_affordance(cairn_uri::ResourceKind::Issue, uri));
+            segment
+        };
+
+        let meter = &cairn_core::token_meters::O200K_TOKEN_METER;
+        let respond = |segments: Vec<ReadSegment>| {
+            let envelope = view::assemble(segments, view::ReadBudget::Whole, meter);
+            mark_carried_affordances(state, "run", &envelope);
+        };
+
+        let mut first = vec![issue("cairn://p/X/1"), issue("cairn://p/X/2")];
+        omit_shown_affordances(state, "run", &mut first);
+        assert!(first.iter().all(|segment| segment.affordance.is_some()));
+        respond(first);
+
+        let mut changed = issue("cairn://p/X/4");
+        changed
+            .affordance
+            .as_mut()
+            .unwrap()
+            .block
+            .push_str("warning");
+        let mut asked = issue("cairn://p/X/5");
+        asked.affordance.as_mut().unwrap().full_requested = true;
+        let mut repeat = vec![issue("cairn://p/X/3"), changed, asked];
+        omit_shown_affordances(state, "run", &mut repeat);
+        assert!(repeat[0].affordance.is_none());
+        assert!(repeat[1].affordance.is_some());
+        assert!(repeat[2].affordance.is_some());
+
+        state.forget_all_affordances_seen("run");
+        let mut after = vec![issue("cairn://p/X/6")];
+        omit_shown_affordances(state, "run", &mut after);
+        assert!(after[0].affordance.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_read_overlapping_one_that_loses_its_block_still_carries_it() {
+        let orch = seeded_orch().await;
+        let state = &orch.process_state;
+        let meter = &cairn_core::token_meters::O200K_TOKEN_METER;
+        let mut issue = file_segment("cairn://p/X/1", 220);
+        issue.affordance = Some(full_affordance(
+            cairn_uri::ResourceKind::Issue,
+            "cairn://p/X/1",
+        ));
+        let mut web = file_segment("https://example.com", 2);
+        web.affordance = Some(Affordance::text(SegmentKind::Web, "x".repeat(20_000)));
+        let shed_budget = issue.body.len() + issue.affordance.as_ref().unwrap().block.len() / 2;
+
+        for (run, segment, byte_ceiling) in [("shed", issue, shed_budget), ("dropped", web, 4_000)]
+        {
+            register_run(state, run);
+            let block = segment.affordance.as_ref().unwrap().block.clone();
+            let tight = view::ReadBudget::Context { byte_ceiling };
+            let mut limited = vec![segment.clone()];
+            let mut roomy = vec![segment.clone()];
+            omit_shown_affordances(state, run, &mut limited);
+            omit_shown_affordances(state, run, &mut roomy);
+
+            shed_affordances_before_content(&mut limited, tight, meter);
+            let limited = view::assemble(limited, tight, meter);
+            mark_carried_affordances(state, run, &limited);
+            assert!(!limited.text.contains(&block), "{run}");
+            let mut next = vec![segment.clone()];
+            omit_shown_affordances(state, run, &mut next);
+            assert!(
+                next[0].affordance.is_some(),
+                "{run}: nothing has carried it"
+            );
+
+            let roomy = view::assemble(roomy, view::ReadBudget::Whole, meter);
+            assert!(roomy.text.contains(block.trim_end()), "{run}");
+            mark_carried_affordances(state, run, &roomy);
+            omit_shown_affordances(state, run, &mut next);
+            assert!(next[0].affordance.is_none(), "{run}: the roomy read did");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_web_read_in_a_run_carries_no_affordance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let pdf = crate::handlers::pdf::text_pdf("remote-pdf-text");
+        let server = cairn_common::task::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    pdf.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&pdf).await.unwrap();
+            }
+        });
+
+        let orch = seeded_orch().await;
+        register_run(&orch.process_state, "run");
+        let mut request = McpCallbackRequest {
+            cwd: "/".to_string(),
+            run_id: Some("run".to_string()),
+            tool: "read_batch".to_string(),
+            payload: serde_json::json!({}),
+            ..Default::default()
+        };
+        request.payload[cairn_common::protocol::CALLBACK_ORIGIN_KEY] =
+            serde_json::json!(cairn_common::protocol::MODEL_FACING_ORIGIN);
+        let mut texts = Vec::new();
+        for page in ["one", "two"] {
+            let options = ReadOptions {
+                budget: view::ReadBudget::Whole,
+                include_bodies: false,
+                fence_ask: FenceAsk::Ask,
+            };
+            let target = [format!("http://{address}/{page}.pdf")];
+            match compose_read(&orch, &request, &target, options).await {
+                Composed::Envelope(envelope) => texts.push(envelope.text),
+                _ => panic!("{page} did not compose"),
+            }
+        }
+        server.abort();
+        assert!(texts[0].contains("remote-pdf-text"), "{}", texts[0]);
+        assert!(texts[0].contains("## Web page"), "{}", texts[0]);
+        assert!(texts[1].contains("remote-pdf-text"), "{}", texts[1]);
+        assert!(!texts[1].contains("## Web page"), "{}", texts[1]);
+        assert!(!texts[1].contains("\u{2014} ref:"), "{}", texts[1]);
     }
 
     #[tokio::test]

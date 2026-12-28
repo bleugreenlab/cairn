@@ -5,6 +5,7 @@ members = [
   "os/ast-grep-outline",
   "os/cairn-analytics",
   "os/cairn-attention",
+  "os/cairn-box-setup",
   "os/cairn-build-id",
   "os/cairn-cell",
   "os/cairn-cfg-gates",
@@ -46,6 +47,7 @@ members = [
   "os/cairn-speech-wire",
   "os/cairn-storage",
   "os/cairn-symbols",
+  "os/cairn-tenets",
   "os/cairn-tls",
   "os/cairn-tokenize",
   "os/cairn-toks",
@@ -59,6 +61,7 @@ members = [
   "os/cairn-workflow-types",
   "os/cairn-workspace-hack",
 ]
+exclude = ["vendor/cpace"]
 resolver = "2"
 
 [workspace.package]

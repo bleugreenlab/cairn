@@ -18,7 +18,6 @@ mod tests {
         );
         let config = dir.path().join("config");
         std::fs::create_dir_all(config.join("agents")).unwrap();
-        std::fs::create_dir_all(config.join("recipes")).unwrap();
         let search = std::sync::Arc::new(
             cairn_core_base::storage::SearchIndex::open_or_create(dir.path().join("search"))
                 .unwrap(),

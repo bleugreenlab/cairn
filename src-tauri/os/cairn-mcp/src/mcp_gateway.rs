@@ -1700,7 +1700,7 @@ function handle(msg){
     }
 
     fn brokered(config: McpServerConfig) -> BrokeredMcpConfig {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         use futures_util::FutureExt;
         broker::mcp_server("test-server", &config, &HashMap::new(), "gateway test")
             .now_or_never()
@@ -2621,7 +2621,7 @@ function handle(msg){
     }
 
     fn store_unrefreshable_credential(key: &str, access_token: &str, resource: &str) {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         oauth::store::save(
             key,
             &oauth::store::StoredAuth {
@@ -3850,7 +3850,7 @@ function handle(msg){
 
     #[tokio::test]
     async fn resolve_headers_without_oauth_passes_configured_headers_through() {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let config = McpServerConfig {
             transport: "http".to_string(),
             command: None,
@@ -3876,7 +3876,7 @@ function handle(msg){
 
     #[tokio::test]
     async fn resolve_headers_with_oauth_but_no_stored_token_degrades_gracefully() {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let config = McpServerConfig {
             transport: "http".to_string(),
             command: None,

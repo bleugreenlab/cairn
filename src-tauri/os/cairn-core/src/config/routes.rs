@@ -245,7 +245,7 @@ mod tests {
     const SHIPPED: [&str; 2] = [GITHUB_MENTION_ID, POST_RELEVANCE_ID];
 
     fn synced_workspace(root: &Path) -> PathBuf {
-        crate::config::secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
         let src_tauri = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)

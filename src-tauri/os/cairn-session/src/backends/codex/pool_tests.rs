@@ -546,6 +546,42 @@ fn unresponsive_release_server() -> Arc<PooledAppServer> {
 }
 
 #[test]
+fn an_open_whose_held_messages_were_lost_is_refused_and_its_thread_released() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let server = PooledAppServer::for_test(Arc::new(AppServerClient::for_test_responding(
+        |request| {
+            Ok(match request["method"].as_str() {
+                Some("thread/goal/get") => serde_json::json!({ "result": { "goal": null } }),
+                Some("thread/unsubscribe") => {
+                    serde_json::json!({ "result": { "status": "unsubscribed" } })
+                }
+                _ => serde_json::json!({ "result": {} }),
+            })
+        },
+        requests.clone(),
+    )));
+    let _opening = server.router().hold_unrouted(None);
+    server.router().deliver(serde_json::json!({
+        "method": "item/completed",
+        "params": { "threadId": "thread-loud", "item": { "text": "x".repeat(9 * 1024 * 1024) } }
+    }));
+    let refused = server
+        .attach_for_test(
+            "thread-loud",
+            AttachmentKind::Session,
+            Some("run-loud"),
+            None,
+            turn("turn-1"),
+        )
+        .err();
+    assert!(matches!(refused, Some(AttachRefused::OpeningLost(_))));
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    assert!(lock(&requests)
+        .iter()
+        .any(|request| request["method"] == "thread/unsubscribe"));
+}
+
+#[test]
 fn a_closed_or_drained_server_confirms_no_release() {
     let server = unresponsive_release_server();
     let (session, _rx) = call(&server, "thread-open", "run-open");

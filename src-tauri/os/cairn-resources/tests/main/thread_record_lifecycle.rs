@@ -1,7 +1,7 @@
 use crate::common;
 
-use cairn_core::tenets::{AnswerSource, NewTenet, TenetOrigin, TenetStatus};
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use cairn_tenets::{AnswerSource, NewTenet, TenetOrigin, TenetStatus};
 use serde_json::json;
 
 const PROJECT: &str = "rec";
@@ -162,7 +162,7 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
             .into(),
         rationale: Some(rationale.to_string()),
         status: TenetStatus::Approved,
-        verdict: Some(cairn_core::tenets::Verdict::Yes),
+        verdict: Some(cairn_tenets::Verdict::Yes),
         comment: None,
         answered_by: None,
         answer_source: Some(AnswerSource::Migrated),
@@ -184,7 +184,7 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
     db.write(move |conn| {
         let tenet = tenet.clone();
         Box::pin(async move {
-            cairn_core::tenets::insert_conn(conn, &tenet).await?;
+            cairn_tenets::insert_conn(conn, &tenet).await?;
             Ok::<_, DbError>(())
         })
     })

@@ -285,7 +285,6 @@ fn discover_extension(
     for (dir, kind, suffix, marker) in [
         ("addons", PackItemKind::Addon, "md", None),
         ("agents", PackItemKind::Agent, "md", None),
-        ("recipes", PackItemKind::Recipe, "yaml", None),
         ("responses", PackItemKind::Response, "md", None),
         ("routes", PackItemKind::Route, "yaml", None),
         (
@@ -505,9 +504,6 @@ pub fn export(
                 .join(source.file_name().unwrap()),
             PackItemKind::Agent => PathBuf::from(CAIRN_EXTENSION)
                 .join("agents")
-                .join(source.file_name().unwrap()),
-            PackItemKind::Recipe => PathBuf::from(CAIRN_EXTENSION)
-                .join("recipes")
                 .join(source.file_name().unwrap()),
             PackItemKind::Response => PathBuf::from(CAIRN_EXTENSION)
                 .join("responses")

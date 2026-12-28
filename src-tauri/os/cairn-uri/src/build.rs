@@ -339,6 +339,18 @@ pub fn build_project_metric_uri(project: &str, name: &str) -> String {
     )
 }
 
+pub fn build_project_roadmaps_uri(project: &str) -> String {
+    format!("{}/roadmaps", build_project_uri(project))
+}
+
+pub fn build_project_roadmap_uri(project: &str, slug: &str) -> String {
+    format!(
+        "{}/{}",
+        build_project_roadmaps_uri(project),
+        encode_path_segment(slug)
+    )
+}
+
 pub fn build_issue_executions_uri(project: &str, number: i32) -> String {
     format!("{}/executions", build_issue_uri(project, number))
 }
@@ -1152,22 +1164,6 @@ pub fn build_node_page_log_uri(
         "{}/log",
         build_node_page_uri(project, number, exec_seq, node_id, name)
     )
-}
-
-fn build_recipes_uri() -> String {
-    "cairn://recipes".to_string()
-}
-
-pub fn build_recipe_uri(recipe_id: &str) -> String {
-    format!("cairn://recipes/{}", recipe_id)
-}
-
-fn build_project_recipes_uri(project: &str) -> String {
-    format!("{}/recipes", build_project_uri(project))
-}
-
-pub fn build_project_recipe_uri(project: &str, recipe_id: &str) -> String {
-    format!("{}/recipes/{}", build_project_uri(project), recipe_id)
 }
 
 fn build_workflows_uri() -> String {
@@ -2049,6 +2045,8 @@ impl CairnResource {
             Self::ProjectPullRequests { project } => build_project_pull_requests_uri(project),
             Self::ProjectMetrics { project } => build_project_metrics_uri(project),
             Self::ProjectMetric { project, name } => build_project_metric_uri(project, name),
+            Self::ProjectRoadmaps { project } => build_project_roadmaps_uri(project),
+            Self::ProjectRoadmap { project, slug } => build_project_roadmap_uri(project, slug),
             Self::NodeMetrics {
                 project,
                 number,
@@ -2217,12 +2215,6 @@ impl CairnResource {
                 node_id,
                 name,
             } => build_node_page_log_uri(project, *number, *exec_seq, node_id, name),
-            Self::Recipes => build_recipes_uri(),
-            Self::Recipe { recipe_id } => build_recipe_uri(recipe_id),
-            Self::ProjectRecipes { project } => build_project_recipes_uri(project),
-            Self::ProjectRecipe { project, recipe_id } => {
-                build_project_recipe_uri(project, recipe_id)
-            }
             Self::Workflows => build_workflows_uri(),
             Self::Workflow { workflow_id } => build_workflow_uri(workflow_id),
             Self::ProjectWorkflows { project } => build_project_workflows_uri(project),

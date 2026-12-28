@@ -506,6 +506,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_recipe_execution_decodes() {
+        let stored: ExecutionProvenance = serde_json::from_str(
+            r#"{"requested":{"preset":"chore"},"resolved":{"path":"legacy_dag","allocator_version":"legacy-dag-v1","recipe":"chore"}}"#,
+        )
+        .unwrap();
+        assert_eq!(stored.requested.preset.as_deref(), Some("chore"));
+        assert_eq!(
+            stored.resolved,
+            ExecutionProvenance::legacy("chore".into()).resolved
+        );
+    }
+
+    #[test]
     fn stored_v1_and_extensible_v2_provenance_decode() {
         let old = json!({
             "requested": {"preset": "build", "team": false},

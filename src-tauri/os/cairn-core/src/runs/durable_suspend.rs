@@ -2284,6 +2284,7 @@ async fn resolve_inner(
         return Ok(());
     }
 
+    wait_for_single_turn_run(orch, db, r).await?;
     let (prompt, carried_batches, _) =
         resume_delivery_for_turn(db, r, result, result_budget(orch, r)).await;
     let mut backoff = COLLISION_POLL_INITIAL;
@@ -3145,6 +3146,52 @@ enum SuccessorOutcome {
         start_reason: String,
         state: TurnState,
     },
+}
+
+async fn wait_for_single_turn_run(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+) -> Result<(), String> {
+    if orch.process_state.has_process(&record.run_id) != Some(true) {
+        return Ok(());
+    }
+    let backend = db
+        .query_opt_text(
+            "SELECT backend FROM sessions WHERE id = ?1",
+            (record.session_id.clone(),),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    if crate::backends::backend_for_name(backend.as_deref()).supports_warm_processes() {
+        return Ok(());
+    }
+
+    // WHY: The predecessor's finalizer must not see the wait's successor as a turn on its run.
+    let mut completions = orch.run_completions.subscribe();
+    loop {
+        let status = db
+            .query_opt_text(
+                "SELECT status FROM runs WHERE id = ?1",
+                (record.run_id.clone(),),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        if !matches!(status.as_deref(), Some("starting" | "live"))
+            || orch.process_state.has_process(&record.run_id) != Some(true)
+            || overtaken(db, &record.id).await
+        {
+            return Ok(());
+        }
+        let _ = tokio::time::timeout(COLLISION_POLL_MAX, async {
+            while let Ok(run_id) = completions.recv().await {
+                if run_id == record.run_id {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
 }
 
 async fn ensure_successor(

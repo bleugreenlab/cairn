@@ -6,7 +6,8 @@ engine, published from Cairn's private source repository.
 This repository is a path-preserving subset of that one. It holds every crate
 under `src-tauri/os/`, and, at their original paths, exactly the files outside
 `os/` those crates compile in: database migrations, output schemas, bundled
-recipes and routes, two frontend action manifests, and test fixtures. Because
+pack definitions, two frontend action manifests, test fixtures, and the
+vendored crate `src-tauri/vendor/cpace`. Because
 the paths are the source repository's own, every crate builds here unchanged.
 The workspace root at `src-tauri/Cargo.toml` and its `Cargo.lock` are generated
 for this repository: every crate under `src-tauri/os/` is a member, pinned to
@@ -20,6 +21,7 @@ the dependency versions Cairn ships.
 |---|---|
 | [`cairn-core`](src-tauri/os/cairn-core/README.md) | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
 | `cairn-embeddings` | Embedding provider admission, vector spaces and storage, corpus sweeps, semantic retrieval, position and vibe computation |
+| `cairn-tenets` | Tenet proposals, verdicts, revisions, the tenet tree, and tenet evidence |
 | [`cairn-core-base`](src-tauri/os/cairn-core-base/README.md) | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
 | [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, and lane bookkeeping |
 | [`cairn-fleet`](src-tauri/os/cairn-fleet/README.md) | Executor connections and admission, executor and model placement, execution queue and journal, durable check recovery, and project service infrastructure below the engine |
@@ -44,6 +46,7 @@ the dependency versions Cairn ships.
 | [`cairn-pr`](src-tauri/os/cairn-pr/README.md) | The pull-request host: serves the engine's PR port and starts forge reconciliation |
 | [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |
 | [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared contracts and host utilities for resources, authentication, callback and executor protocols, and processes |
+| [`cairn-box-setup`](src-tauri/os/cairn-box-setup/README.md) | Installer-linkable TLS pairing, signed image staging and box approval verification |
 | [`cairn-uri`](src-tauri/os/cairn-uri/README.md) | Grammar, parser, and typed representation of `cairn://` resource addresses |
 | [`cairn-uri-wasm`](src-tauri/os/cairn-uri-wasm/README.md) | WebAssembly bindings for the shared URI grammar and resource address projections |
 
@@ -145,4 +148,6 @@ The legal text is each crate's `LICENSE` file, and [LICENSE](LICENSE) for the
 repository as a whole. Two exceptions are MIT-licensed: `ast-grep-outline`, and
 the portion of `cairn-tokenize` derived from ctok (`LICENSE-ctok`). `cairn-toks`
 links the prebuilt toks library, which is Apache-2.0; its `LICENSE` and `NOTICE`
-ship beside the crate as `LICENSE-toks` and `NOTICE-toks`.
+ship beside the crate as `LICENSE-toks` and `NOTICE-toks`. The vendored
+`pake-cpace` crate in `src-tauri/vendor/cpace` is 1Password's, under MIT or
+Apache-2.0; both license texts ship beside it.

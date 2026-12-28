@@ -486,7 +486,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_and_thin_local_search_share_paging_and_record_attribution() {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("home");
         let repo = dir.path().join("repo");

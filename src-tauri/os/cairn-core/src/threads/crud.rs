@@ -677,6 +677,16 @@ pub async fn delete(
                 }
                 drop(rows);
                 deleted.push(id);
+                for thread in &deleted {
+                    crate::roadmaps::release_deleted_thread_conn(
+                        conn,
+                        thread,
+                        parent.as_deref(),
+                        &deleted,
+                        now,
+                    )
+                    .await?;
+                }
                 let mut released_tenets = Vec::new();
                 let mut released_endorsements = false;
                 for thread in &deleted {
@@ -709,8 +719,8 @@ async fn delete_thread_rows_conn(
     id: &str,
     now: i64,
     device_id: &str,
-) -> DbResult<(crate::tenets::ReleasedTenets, bool)> {
-    let released_tenets = crate::tenets::release_deleted_thread_conn(conn, id).await?;
+) -> DbResult<(cairn_tenets::ReleasedTenets, bool)> {
+    let released_tenets = cairn_tenets::release_deleted_thread_conn(conn, id).await?;
     let released_endorsements = cairn_core_base::issues::endorsement::release_for_thread(
         conn,
         id,

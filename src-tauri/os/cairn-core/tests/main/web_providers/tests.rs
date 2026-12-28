@@ -1,5 +1,6 @@
-use cairn_core::config::secrets::{self, mock_keychain};
+use cairn_core::config::secrets;
 use cairn_core::security::mcp_oauth::store::{self as oauth_store, StoredAuth};
+use cairn_core::security::secret_store::open_for_test;
 use cairn_core::web_providers::choices::Settled;
 use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
@@ -62,9 +63,25 @@ fn stored_auth(token: &str) -> StoredAuth {
         rejected_at: None,
     }
 }
+// WHY: one store serves the whole test process, and moving every bundled pack's credentials
+// takes the ones another such test has just stored.
+static BUNDLED_PACKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn migrate_all(
+    config: &std::path::Path,
+    resources: &std::path::Path,
+) -> cairn_core::web_providers::MigrationReport {
+    let mut report = migrate_workspace(&RealGitClient, &RealFileSystem, config, resources);
+    let credentials = cairn_core::web_providers::migrate_credentials(config, resources);
+    report.keys_moved = credentials.keys_moved;
+    report.oauth_moved = credentials.oauth_moved;
+    report.skipped.extend(credentials.skipped);
+    report
+}
+
 #[test]
 fn resolution_follows_the_scalar_and_what_is_installed() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     fixture_pack(&resources, "wp-resolve", "WP_RESOLVE_KEY");
@@ -108,7 +125,7 @@ fn regular_is_the_fetch_slot_builtin() {
 }
 #[test]
 fn readiness_is_needs_key_until_the_credential_is_stored() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     fixture_pack(&resources, "wp-ready", "WP_READY_KEY");
@@ -147,7 +164,8 @@ fn a_credential_reaches_only_its_declared_hosts() {
 }
 #[test]
 fn a_configured_workspace_keeps_working_after_upgrade() {
-    mock_keychain::install();
+    open_for_test();
+    let _alone = BUNDLED_PACKS.blocking_lock();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
     settings(
@@ -158,7 +176,7 @@ fn a_configured_workspace_keeps_working_after_upgrade() {
     secrets::set_secret("jina", "JINA_API_KEY", "jn-Hc72Rb").unwrap();
     secrets::set_secret("exa", "EXA_API_KEY", "ex-Bd04Ws").unwrap();
 
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
+    let report = migrate_all(&config, &app_resources());
     assert_eq!(report.installed, vec!["tavily", "jina"]);
     for moved in [
         "tavily/TAVILY_API_KEY",
@@ -207,12 +225,13 @@ fn a_configured_workspace_keeps_working_after_upgrade() {
     );
     assert_eq!(readiness(&config, &fetch.provider), None);
 
-    let again = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
+    let again = migrate_all(&config, &app_resources());
     assert!(!again.changed(), "{again:?}");
 }
 #[test]
 fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
-    mock_keychain::install();
+    open_for_test();
+    let _alone = BUNDLED_PACKS.blocking_lock();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
     settings(
@@ -230,7 +249,7 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     )
     .unwrap();
 
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
+    let report = migrate_all(&config, &app_resources());
     assert!(
         report.installed.contains(&"cloudflare".to_string()),
         "{report:?}"
@@ -258,7 +277,7 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
     let body: serde_json::Value = serde_json::from_str(prepared.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["gotoOptions"]["waitUntil"], "domcontentloaded");
 
-    let again = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
+    let again = migrate_all(&config, &app_resources());
     assert!(!again.changed(), "{again:?}");
 
     let view = slot_view(&config, Slot::WebFetch);
@@ -339,7 +358,7 @@ fn a_connected_cloudflare_keeps_fetching_after_upgrade() {
 // WHY: Cloudflare rejects missing or undeclared scopes; pin the client's dotted spellings.
 #[tokio::test]
 async fn authorizing_an_oauth_credential_follows_its_declaration() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
     install(&app_resources(), &config, "cloudflare");
@@ -415,12 +434,13 @@ fn an_installed_old_cloudflare_gains_browser_run_at_the_boot_sync() {
 
 #[tokio::test]
 async fn a_bmd_workspace_binds_the_bmd_server_fetch_tool() {
-    mock_keychain::install();
+    open_for_test();
+    let _alone = BUNDLED_PACKS.lock().await;
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
     settings(&config, "activeWebFetch: bmd\n");
 
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &app_resources());
+    let report = migrate_all(&config, &app_resources());
     assert!(report.installed.contains(&"bmd".to_string()), "{report:?}");
     let fetch = provider_of(resolve(&config, Slot::WebFetch));
     assert_eq!(
@@ -441,20 +461,20 @@ async fn a_bmd_workspace_binds_the_bmd_server_fetch_tool() {
 }
 #[test]
 fn an_uninstalled_pack_is_not_reinstalled() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     fixture_pack(&resources, "wp-gone", "WP_GONE_KEY");
     settings(&config, "activeWebSearch: wp-gone\n");
     cairn_packs::lock::record_uninstall(&RealFileSystem, &config, "wp-gone").unwrap();
 
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &resources);
+    let report = migrate_all(&config, &resources);
     assert!(report.installed.is_empty());
     assert!(cairn_packs::lock::read_lock(&config, "wp-gone").is_none());
 }
 #[test]
 fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
-    mock_keychain::install();
+    open_for_test();
     for (slot, id) in [
         (Slot::WebSearch, "wp-service"),
         (Slot::Pdf, "wp-pdf-service"),
@@ -486,7 +506,7 @@ fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
         );
         settings(&config, &format!("{}: {id}\n", scalar_key(slot)));
 
-        let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &resources);
+        let report = migrate_all(&config, &resources);
         assert!(report.installed.is_empty(), "{id}: {report:?}");
         assert!(cairn_packs::lock::read_lock(&config, id).is_none(), "{id}");
         assert_eq!(
@@ -498,7 +518,7 @@ fn a_pack_carrying_a_machine_service_is_never_installed_by_the_migration() {
 }
 #[test]
 fn a_key_an_mcp_server_of_the_same_name_uses_stays_put() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     fixture_pack(&resources, "wp-mcp", "WP_MCP_KEY");
@@ -508,7 +528,7 @@ fn a_key_an_mcp_server_of_the_same_name_uses_stays_put() {
     );
     secrets::set_secret("wp-mcp", "WP_MCP_KEY", "mcp-Yt55").unwrap();
 
-    let report = migrate_workspace(&RealGitClient, &RealFileSystem, &config, &resources);
+    let report = migrate_all(&config, &resources);
     assert!(report.keys_moved.is_empty(), "{report:?}");
     assert!(secrets::has_secret("wp-mcp", "WP_MCP_KEY").unwrap());
     assert!(!secret_present("wp-mcp", "api-key", "WP_MCP_KEY"));
@@ -556,7 +576,7 @@ fn accounts(items: &str) -> String {
 }
 #[test]
 fn a_fetched_choice_settles_by_one_rule() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
     choices_pack(&resources, "wp-settle", "WP_SETTLE_KEY");
@@ -666,7 +686,7 @@ async fn connect_settles(
 }
 #[tokio::test(start_paused = true)]
 async fn a_connected_cloudflare_login_settles_its_account_or_says_what_it_still_needs() {
-    mock_keychain::install();
+    open_for_test();
     let temp = TempDir::new().unwrap();
     let resources = temp.path().join("res");
     cloudflare_copy(&resources, "wp-cf");

@@ -417,18 +417,11 @@ fn catalog_context(
         };
         let generation = match witness {
             StaticWitness::Stable(generation) => generation,
-            StaticWitness::Updating(_) => {
-                return Err(
-                    "its credentials were left mid-update by an interrupted change; \
-                            reconcile them in Settings"
-                        .to_string(),
-                )
-            }
             StaticWitness::Absent => return Err("its credential witness is missing".to_string()),
-            StaticWitness::Corrupt(e) | StaticWitness::Unavailable(e) => return Err(e),
+            StaticWitness::Unavailable(e) => return Err(e),
         };
         for var in &vars {
-            if !secrets::has_witnessed_value(&target.credential_key, var)? {
+            if !secrets::has_stored_value(&target.credential_key, var)? {
                 return Err(format!(
                     "${{{var}}} is not stored in Cairn, and values from the process environment \
                      are not witnessed"
@@ -442,13 +435,6 @@ fn catalog_context(
         OAuthWitness::Never => CatalogOAuthState::Never,
         OAuthWitness::SignedOut(generation) => CatalogOAuthState::SignedOut(generation),
         OAuthWitness::SignedIn(context) => CatalogOAuthState::SignedIn(context),
-        OAuthWitness::Unwitnessed => {
-            return Err(
-                "its OAuth sign-in predates credential witnesses; it becomes cacheable \
-                        after its next token refresh"
-                    .to_string(),
-            )
-        }
         OAuthWitness::Unavailable(e) => return Err(e),
     };
     Ok(CatalogContext {
@@ -504,7 +490,7 @@ fn publish(
         .protocol_version
         .as_deref()
         .ok_or("the connection reported no negotiated protocol version")?;
-    let guard = cairn_core::config::credential_witness::acquire()?;
+    let guard = cairn_core::config::catalog_lock::acquire()?;
     let source = read.project.map(|project| project.source());
     let registry = resolve_mcp_server_entries(read.config_dir, source.as_ref(), read.machines);
     let current = registry
@@ -1165,7 +1151,7 @@ mod tests {
             }
 
             fn with_config(name: &str, config: serde_json::Value) -> Self {
-                secrets::mock_keychain::install();
+                cairn_core::security::secret_store::open_for_test();
                 let config: McpServerConfig = serde_json::from_value(config).unwrap();
                 let dir = tempfile::tempdir().unwrap();
                 cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
@@ -1244,11 +1230,7 @@ mod tests {
             let f = Fixture::new("discovery-unavailable");
             let mut gateway = ScriptedGateway::new();
             gateway.protocols.clear();
-            let service = format!("computer.cairn.mcp.{}", cairn_common::paths::env_str());
-            let _gate = secrets::mock_keychain::block_reads(
-                &service,
-                &format!("{}/DISCOVERY_TOKEN", f.name),
-            );
+            let _broken = cairn_core::security::secret_store::break_for_test();
             let read = f.read();
             let target = read.target(&f.name, &f.entry);
 
@@ -1282,7 +1264,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_credential_change_during_the_fetch_is_never_recorded() {
-            for (suffix, change) in [("secret", 0_u8), ("oauth-sign-in", 1), ("interrupted", 2)] {
+            for (suffix, change) in [("secret", 0_u8), ("oauth-sign-in", 1)] {
                 let fixture = Fixture::new(&format!("discovery-mid-fetch-{suffix}"));
                 secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
                 let gateway = ScriptedGateway::new();
@@ -1290,12 +1272,11 @@ mod tests {
                 *gateway.during_fresh_fetch.lock().unwrap() =
                     Some(Box::new(move || match change {
                         0 => secrets::set_secret(&key, "DISCOVERY_TOKEN", "account-b").unwrap(),
-                        1 => cairn_core::internal::security::mcp_oauth::store::save(
+                        _ => cairn_core::internal::security::mcp_oauth::store::save(
                             &key,
                             &oauth_record(),
                         )
                         .unwrap(),
-                        _ => secrets::interrupt_mutation_for_test(&key),
                     }));
                 let discovered = fixture.discover(&gateway).await;
                 live_reason(&discovered);
@@ -1387,10 +1368,8 @@ mod tests {
         #[tokio::test]
         async fn an_uncached_listing_never_dispatches_to_the_pooled_api() {
             let fixture = Fixture::new("discovery-no-pool");
-            secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
             let gateway = ScriptedGateway::new();
             fixture.discover(&gateway).await;
-            secrets::interrupt_mutation_for_test(&fixture.name);
             fixture.discover(&gateway).await;
             assert_eq!(gateway.counts(), (0, 2), "the pooled path must not be used");
         }
@@ -1405,23 +1384,6 @@ mod tests {
                 "access_token": "token"
             }))
             .unwrap()
-        }
-
-        #[tokio::test]
-        async fn updating_credentials_are_served_live_and_only_reconcile_restores_caching() {
-            let fixture = Fixture::new("discovery-updating");
-            secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
-            secrets::interrupt_mutation_for_test(&fixture.name);
-            let gateway = ScriptedGateway::new();
-            for _ in 0..2 {
-                let discovered = fixture.discover(&gateway).await;
-                live_reason(&discovered);
-                assert_eq!(discovered.tools.len(), 1);
-                assert!(!fixture.recorded());
-            }
-            secrets::reconcile_static_witness(&fixture.name).unwrap();
-            let discovered = fixture.discover(&gateway).await;
-            assert!(matches!(discovered.source, CatalogSource::Captured(_)));
         }
 
         #[tokio::test]

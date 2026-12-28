@@ -1,11 +1,11 @@
 use std::io::Write;
 
-use cairn_core::tenets::evidence::candidates::prepare;
-use cairn_core::tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
-use cairn_core::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core::transitions::Resolution;
 use cairn_core_base::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 use cairn_embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
+use cairn_tenets::evidence::candidates::prepare;
+use cairn_tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
+use cairn_tenets::{TenetFilter, TenetStatus, TenetView};
 
 struct QuietEmitter;
 
@@ -28,8 +28,8 @@ async fn import_rulings(db: &LocalDb) {
     if real.as_deref().and_then(canonical) == canonical(&home) {
         panic!("CAIRN_HOME is the real Cairn home; point it at a copy");
     }
-    let mut report = cairn_core::tenets::ImportReport::default();
-    cairn_core::tenets::import_database(db, &QuietEmitter, 0, &mut report).await;
+    let mut report = cairn_tenets::ImportReport::default();
+    cairn_tenets::import_database(db, &QuietEmitter, 0, &mut report).await;
     eprintln!(
         "ruling import into the copy: {} tenet(s) inserted, {} error(s)",
         report.inserted(),
@@ -156,7 +156,7 @@ async fn main() {
         .await
         .expect("read project")
         .unwrap_or_else(|| panic!("no project with key {key}"));
-    let approved: Vec<TenetView> = cairn_core::tenets::list(
+    let approved: Vec<TenetView> = cairn_tenets::list(
         &db,
         &project_id,
         &TenetFilter {

@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 #[serial_test::serial(jj)]
-async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publish() {
+async fn project_agent_writes_are_branch_transactions_and_threads_cannot_publish() {
     let repo = ChangeTestRepo::try_new()
         .await
         .expect("the integration lane provisions jj");
@@ -52,15 +52,14 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         assert!(!repo
             .project
             .path()
-            .join(".cairn/recipes/branch-only.yaml")
+            .join(".cairn/agents/branch-only.md")
             .exists());
-        assert!(!repo.config.path().join("recipes/branch-only.yaml").exists());
+        assert!(!repo.config.path().join("agents/branch-only.md").exists());
         assert!(git(repo.project.path(), &["status", "--porcelain"]).is_empty());
     };
-    let recipe = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
     let create = json!({
-        "changes": [{"target":"cairn://p/chg/recipes", "mode":"create",
-            "payload":{"id":"branch-only", "content":recipe}}]
+        "changes": [{"target":"cairn://p/chg/agents", "mode":"create",
+            "payload":{"name":"Branch only","description":"Fixture","prompt":"Original prompt"}}]
     });
     let head_before = repo.branch_head();
     let created = repo.change_report(create.clone()).await;
@@ -69,35 +68,29 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     assert_ne!(created_head, head_before, "{created}");
     assert_eq!(created["commit"]["sha"], created_head);
     assert_eq!(created["commit"]["branch"], "agent/CHG-1-builder-0");
-    let path = ".cairn/recipes/branch-only.yaml";
-    let branch_recipe = repo.read(path);
-    assert!(
-        cairn_core::models::RecipeFile::from_yaml(&branch_recipe)
-            .unwrap()
-            .validate()
-            .valid
-    );
+    let path = ".cairn/agents/branch-only.md";
+    let branch_agent = repo.read(path);
+    assert!(branch_agent.contains("Original prompt"), "{branch_agent}");
     assert_main_untouched();
 
     let patched = repo
         .change_report(json!({
             "changes":[
                 {"target":format!("file:{path}"),"mode":"replace",
-                    "payload":{"content":branch_recipe.replacen("\nname: Report\n", "\nname: Intermediate\n", 1)}},
-                {"target":"cairn://p/chg/recipes/branch-only","mode":"patch",
-                    "payload":{"old_string":"name: Intermediate","new_string":"name: Branch report"}}
+                    "payload":{"content":branch_agent.replacen("Original", "Intermediate", 1)}},
+                {"target":"cairn://p/chg/agents/branch-only","mode":"patch",
+                    "payload":{"description":"Branch report"}}
             ],
-            "commit_msg":"patch branch-only recipe"
+            "commit_msg":"patch branch-only agent"
         }))
         .await;
     assert_successful_change(&patched, 2);
     let patched_head = repo.branch_head();
     assert_ne!(patched_head, created_head);
-    assert_eq!(
-        cairn_core::models::RecipeFile::from_yaml(&repo.read(path))
-            .unwrap()
-            .name,
-        "Branch report"
+    let patched_agent = repo.read(path);
+    assert!(
+        patched_agent.contains("Intermediate prompt") && patched_agent.contains("Branch report"),
+        "{patched_agent}"
     );
     assert_main_untouched();
 
@@ -112,18 +105,14 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         "SELECT COUNT(*) FROM file_changes WHERE job_id = 'job-change'",
     )
     .await;
-    for (id, content, valid) in [
-        ("preview-valid", recipe, true),
-        ("preview-yaml", "name: [unterminated", false),
-        (
-            "preview-invalid",
-            "cairnVersion: 1\nname: Invalid\ntrigger: manual\nnodes: []\nedges: []\n",
-            false,
-        ),
+    for (id, fence, valid) in [
+        ("preview-valid", "deny", true),
+        ("preview-unknown", "sometimes", false),
+        ("preview-widening", "allow", false),
     ] {
         let payload = json!({
-            "changes":[{"target":"cairn://p/chg/recipes","mode":"create",
-                "payload":{"id":id,"content":content}}],
+            "changes":[{"target":"cairn://p/chg/agents","mode":"create",
+                "payload":{"name":id,"description":"Fixture","prompt":"Preview","fence":fence}}],
             "preview":true
         });
         record_branch_write_call(&repo.orch.db.local, id, &payload).await;
@@ -135,17 +124,13 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
             assert!(report["applied"].as_array().unwrap().is_empty(), "{report}");
         }
         assert_eq!(repo.branch_head(), patched_head, "{report}");
-        assert!(!repo.logical_exists(&format!(".cairn/recipes/{id}.yaml")));
+        assert!(!repo.logical_exists(&format!(".cairn/agents/{id}.md")));
         assert!(!repo
             .project
             .path()
-            .join(format!(".cairn/recipes/{id}.yaml"))
+            .join(format!(".cairn/agents/{id}.md"))
             .exists());
-        assert!(!repo
-            .config
-            .path()
-            .join(format!("recipes/{id}.yaml"))
-            .exists());
+        assert!(!repo.config.path().join(format!("agents/{id}.md")).exists());
         assert_main_untouched();
     }
     assert_eq!(
@@ -165,7 +150,7 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         .await
         .unwrap();
     let mut refused_create = create;
-    refused_create["changes"][0]["payload"]["id"] = json!("thread-only");
+    refused_create["changes"][0]["payload"]["name"] = json!("Thread only");
     let mut thread_preview = refused_create.clone();
     thread_preview["preview"] = json!(true);
     record_branch_write_call(&repo.orch.db.local, "thread-preview", &thread_preview).await;
@@ -183,12 +168,12 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
         assert!(report["applied"].as_array().unwrap().is_empty(), "{report}");
     }
     assert_eq!(repo.branch_head(), patched_head, "{refused}");
-    assert!(!repo.logical_exists(".cairn/recipes/thread-only.yaml"));
-    assert!(!repo.config.path().join("recipes/thread-only.yaml").exists());
+    assert!(!repo.logical_exists(".cairn/agents/thread-only.md"));
+    assert!(!repo.config.path().join("agents/thread-only.md").exists());
     assert!(!repo
         .project
         .path()
-        .join(".cairn/recipes/thread-only.yaml")
+        .join(".cairn/agents/thread-only.md")
         .exists());
     assert_main_untouched();
     exercise_workspace_library_writes(&repo).await;
@@ -610,10 +595,9 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .unwrap();
     let before = store.snapshot().unwrap().sha().to_string();
     let code_before = repo.branch_head();
-    let recipe = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml");
     let payload = json!({"changes":[
-        {"target":"cairn://p/chg/recipes", "mode":"create", "payload":{"id":"workspace-only","content":recipe}},
-        {"target":"cairn://p/chg/recipes/workspace-only", "mode":"patch", "payload":{"old_string":"\nname: Report\n","new_string":"\nname: Workspace report\n"}},
+        {"target":"cairn://p/chg/agents", "mode":"create", "payload":{"name":"Workspace only","description":"Fixture","prompt":"Stored prompt"}},
+        {"target":"cairn://p/chg/agents/workspace-only", "mode":"patch", "payload":{"description":"Workspace report"}},
         {"target":"cairn://p/chg/skills/binary-skill", "mode":"patch", "payload":{"description":"Stored inherited skill"}}
     ], "commit_msg":"Workspace library atomic group"});
     let mut preview_payload = payload.clone();
@@ -636,14 +620,11 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         assert_eq!(item["data"]["configSource"], "workspace");
         assert_eq!(item["data"]["storeCommit"], snapshot.sha());
     }
-    assert!(String::from_utf8(
-        snapshot
-            .file("recipes/workspace-only.yaml")
+    assert!(
+        String::from_utf8(snapshot.file("agents/workspace-only.md").unwrap().unwrap())
             .unwrap()
-            .unwrap()
-    )
-    .unwrap()
-    .contains("name: Workspace report"));
+            .contains("Workspace report")
+    );
     assert!(snapshot
         .file("skills/binary-skill/SKILL.md")
         .unwrap()
@@ -687,11 +668,11 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         "Cairn agent"
     );
     assert_eq!(repo.branch_head(), code_before);
-    assert!(!repo.logical_exists(".cairn/recipes/workspace-only.yaml"));
+    assert!(!repo.logical_exists(".cairn/agents/workspace-only.md"));
     assert!(!repo
         .project
         .path()
-        .join(".cairn/recipes/workspace-only.yaml")
+        .join(".cairn/agents/workspace-only.md")
         .exists());
     assert!(!repo
         .project
@@ -699,22 +680,26 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .join(".cairn/skills/binary-skill")
         .exists());
 
-    let planted = repo.project.path().join(".cairn/recipes/global-only.yaml");
+    let planted = repo.project.path().join(".cairn/agents/global-only.md");
     std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
     std::fs::write(&planted, "planted checkout bytes").unwrap();
-    let global = repo.config.path().join("recipes/global-only.yaml");
+    let global = repo.config.path().join("agents/global-only.md");
     std::fs::create_dir_all(global.parent().unwrap()).unwrap();
-    std::fs::write(&global, recipe).unwrap();
+    std::fs::write(
+        &global,
+        "---\nname: Global only\ndescription: Fixture\n---\n\nGlobal prompt",
+    )
+    .unwrap();
     let global_patch = repo
         .change_report(json!({"changes":[{
-            "target":"cairn://recipes/global-only", "mode":"patch",
-            "payload":{"old_string":"\nname: Report\n","new_string":"\nname: Global patched\n"}
+            "target":"cairn://agents/global-only", "mode":"patch",
+            "payload":{"description":"Global patched"}
         }]}))
         .await;
     assert_successful_change(&global_patch, 1);
     assert!(std::fs::read_to_string(&global)
         .unwrap()
-        .contains("name: Global patched"));
+        .contains("Global patched"));
     assert_eq!(
         std::fs::read_to_string(&planted).unwrap(),
         "planted checkout bytes"
@@ -723,9 +708,9 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     std::fs::remove_file(planted).unwrap();
 
     let interleaved = repo.change_report(json!({"changes":[
-        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: A"}},
+        {"target":"cairn://p/chg/agents/workspace-only","mode":"patch","payload":{"description":"A"}},
         {"target":"cairn://p/chg","mode":"patch","payload":{"name":"Must not run"}},
-        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: A","new_string":"name: B"}}
+        {"target":"cairn://p/chg/agents/workspace-only","mode":"patch","payload":{"description":"B"}}
     ], "atomic":true})).await;
     assert!(
         interleaved["applied"].as_array().unwrap().is_empty(),
@@ -746,8 +731,8 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
 
     let refused = json!({"preview":true,"changes":[
-        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: Mixed"}},
-        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Mixed","new_string":"name: Refused","zzqx":1}}
+        {"target":"cairn://p/chg/agents/workspace-only","mode":"patch","payload":{"description":"Mixed"}},
+        {"target":"cairn://p/chg/agents/workspace-only","mode":"patch","payload":{"description":"Refused","zzqx":1}}
     ]});
     record_branch_write_call(&repo.orch.db.local, "refused-preview", &refused).await;
     let refused_preview = repo
@@ -762,7 +747,7 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
 
     let mixed = json!({"preview":true,"changes":[
-        {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: Mixed","replace_all":"true"}}
+        {"target":"cairn://p/chg/agents/workspace-only","mode":"patch","payload":{"description":"Mixed"}}
     ]});
     record_branch_write_call(&repo.orch.db.local, "mixed-preview", &mixed).await;
     let mixed_preview = repo.change_report_as_tool_use("mixed-preview", mixed).await;
@@ -775,15 +760,15 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     assert_successful_change(&mixed_applied, 1);
     let after_mixed = store.snapshot().unwrap();
     assert_ne!(after_mixed.sha(), snapshot.sha());
-    let mixed_recipe = String::from_utf8(
+    let mixed_agent = String::from_utf8(
         after_mixed
-            .file("recipes/workspace-only.yaml")
+            .file("agents/workspace-only.md")
             .unwrap()
             .unwrap(),
     )
     .unwrap();
-    assert!(mixed_recipe.contains("name: Mixed"), "{mixed_recipe}");
-    assert!(!mixed_recipe.contains("name: Refused"), "{mixed_recipe}");
+    assert!(mixed_agent.contains("Mixed"), "{mixed_agent}");
+    assert!(!mixed_agent.contains("Refused"), "{mixed_agent}");
 
     let deleted = repo
         .change_report(

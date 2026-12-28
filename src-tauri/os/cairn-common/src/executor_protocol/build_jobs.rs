@@ -84,10 +84,17 @@ pub enum ShellJobs {
 
 impl ShellJobs {
     pub fn of(text: &str) -> Self {
-        if !shell_sets_cargo_jobs(text) {
+        let stages = shell_tokens(text).and_then(shell_stages);
+        let controls_jobs = stages
+            .as_deref()
+            .map_or_else(|| opaque_jobs_control(text), shell_controls_jobs);
+        if !controls_jobs {
             return Self::Unset;
         }
-        literal_bound(text).map_or(Self::Unbounded, Self::AtMost)
+        stages
+            .as_deref()
+            .and_then(literal_bound)
+            .map_or(Self::Unbounded, Self::AtMost)
     }
 
     pub fn runs_alone(self, width: Option<u32>) -> Option<AloneReason> {
@@ -99,63 +106,349 @@ impl ShellJobs {
     }
 }
 
-fn literal_bound(text: &str) -> Option<u32> {
-    const UNFOLLOWED: [char; 17] = [
-        '\'', '"', '`', '\\', '$', '(', ')', '{', '}', '<', '>', '#', '*', '?', '[', ']', '~',
-    ];
-    if text.contains(UNFOLLOWED) {
+const JOBS_ENV: &str = "CARGO_BUILD_JOBS";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Separator {
+    Then,
+    And,
+    Or,
+    Pipe,
+}
+
+#[derive(Default)]
+struct Stage {
+    words: Vec<String>,
+    redirected: bool,
+}
+
+enum Token {
+    Word(String, bool),
+    Redirect,
+    Separator(Separator),
+}
+
+fn shell_tokens(text: &str) -> Option<Vec<Token>> {
+    let mut chars = text.chars().peekable();
+    let mut tokens = Vec::new();
+    while let Some(c) = chars.next() {
+        let separator = match c {
+            ' ' | '\t' => continue,
+            '\n' | ';' => Some(Separator::Then),
+            '&' if chars.next_if_eq(&'&').is_some() => Some(Separator::And),
+            '|' if chars.next_if_eq(&'|').is_some() => Some(Separator::Or),
+            '|' => Some(Separator::Pipe),
+            '>' => {
+                if chars.next_if_eq(&'&').is_some() {
+                    chars.next_if(|c| matches!(c, '0' | '1' | '2'))?;
+                    if chars.peek().is_some_and(|c| !" \t\n;|&".contains(*c)) {
+                        return None;
+                    }
+                } else {
+                    chars.next_if_eq(&'>');
+                    tokens.push(Token::Redirect);
+                    continue;
+                }
+                tokens.push(Token::Redirect);
+                tokens.push(Token::Word(String::new(), false));
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(separator) = separator {
+            tokens.push(Token::Separator(separator));
+            continue;
+        }
+        let mut word = String::new();
+        let mut quoted = false;
+        let mut c = c;
+        loop {
+            match c {
+                '\'' | '"' => {
+                    quoted |= !word.contains('=');
+                    loop {
+                        let inner = chars.next()?;
+                        if inner == c {
+                            break;
+                        }
+                        if c == '"' && matches!(inner, '$' | '\x60' | '\\' | '!') {
+                            return None;
+                        }
+                        word.push(inner);
+                    }
+                }
+                '$' | '\x60' | '\\' | '(' | ')' | '{' | '}' | '<' | '#' | '*' | '?' | '[' | ']'
+                | '~' | '!' | '\r' | '\0' | '&' => return None,
+                _ => word.push(c),
+            }
+            if chars.peek().is_none_or(|c| " \t\n;|&>".contains(*c)) {
+                break;
+            }
+            c = chars.next()?;
+        }
+        if !quoted
+            && chars.peek() == Some(&'>')
+            && !word.is_empty()
+            && word.bytes().all(|b| b.is_ascii_digit())
+        {
+            if !matches!(word.as_str(), "0" | "1" | "2") {
+                return None;
+            }
+            continue;
+        }
+        tokens.push(Token::Word(word, quoted));
+    }
+    Some(tokens)
+}
+
+fn shell_stages(tokens: Vec<Token>) -> Option<Vec<(Stage, Separator)>> {
+    let mut stages = Vec::new();
+    let mut stage = Stage::default();
+    let mut redirect = false;
+    let mut continuation = false;
+    for token in tokens {
+        match token {
+            Token::Word(word, quoted) => {
+                continuation = false;
+                if redirect {
+                    redirect = false;
+                } else {
+                    if quoted && assignment(&word).is_some() {
+                        return None;
+                    }
+                    stage.words.push(word);
+                }
+            }
+            Token::Redirect if !redirect => {
+                continuation = false;
+                redirect = true;
+                stage.redirected = true;
+            }
+            Token::Separator(Separator::Then) if stage.words.is_empty() && !redirect => {}
+            Token::Separator(separator) if !redirect && !stage.words.is_empty() => {
+                stages.push((std::mem::take(&mut stage), separator));
+                continuation = separator != Separator::Then;
+            }
+            _ => return None,
+        }
+    }
+    if redirect || continuation {
         return None;
     }
-    let in_turn = text.replace("&&", ";").replace("||", ";");
-    if in_turn.contains(['&', '|']) {
-        return None;
+    if !stage.words.is_empty() {
+        stages.push((stage, Separator::Then));
     }
+    Some(stages)
+}
+
+#[derive(Clone, Copy, Default)]
+struct JobEnv {
+    value: Option<u32>,
+    exported: bool,
+}
+
+fn join_env(left: Option<JobEnv>, right: Option<JobEnv>) -> Option<JobEnv> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(JobEnv {
+            value: left
+                .value
+                .zip(right.value)
+                .map(|(left, right)| left.max(right)),
+            exported: left.exported && right.exported,
+        }),
+        (left, right) => left.or(right),
+    }
+}
+
+enum Command {
+    Set(u32),
+    Export(Option<u32>),
+    Unset,
+    Cargo(Option<u32>),
+    Filter,
+    Setup,
+    Status(bool),
+}
+
+fn literal_bound(stages: &[(Stage, Separator)]) -> Option<u32> {
+    let mut success = Some(JobEnv::default());
+    let mut failure = None;
+    let mut previous = Separator::Then;
     let mut widest = None;
-    for command in in_turn.split([';', '\n']) {
-        let words: Vec<&str> = command.split_whitespace().collect();
-        widest = widest.max(command_bound(&words)?);
+    let mut at = 0;
+    while at < stages.len() {
+        let start = at;
+        while stages[at].1 == Separator::Pipe {
+            at += 1;
+        }
+        let (input, skip_success, skip_failure) = match previous {
+            Separator::Then => (join_env(success, failure), None, None),
+            Separator::And => (success, None, failure),
+            Separator::Or => (failure, success, None),
+            Separator::Pipe => return None,
+        };
+        let mut success_here = input;
+        let mut failure_here = input;
+        let mut saw_cargo = false;
+        for (index, (stage, _)) in stages[start..=at].iter().enumerate() {
+            match command_bound(stage)? {
+                Command::Cargo(jobs) if index == 0 => {
+                    saw_cargo = true;
+                    if let Some(env) = input {
+                        let inherited = env.value.filter(|_| env.exported);
+                        widest = widest.max(Some(jobs.max(inherited)?));
+                    }
+                }
+                Command::Filter if at == start || saw_cargo => {}
+                Command::Setup if at == start => {}
+                Command::Status(ok) if at == start => {
+                    if ok && !stage.redirected {
+                        failure_here = None;
+                    } else if !ok {
+                        success_here = None;
+                    }
+                }
+                command @ (Command::Set(_) | Command::Export(_) | Command::Unset)
+                    if at == start && !stage.redirected =>
+                {
+                    success_here = input.map(|mut env| {
+                        match command {
+                            Command::Set(jobs) => env.value = Some(jobs),
+                            Command::Export(value) => {
+                                env.value = value.or(env.value);
+                                env.exported = true;
+                            }
+                            Command::Unset => env = JobEnv::default(),
+                            _ => unreachable!(),
+                        }
+                        env
+                    });
+                    failure_here = None;
+                }
+                _ => return None,
+            }
+        }
+        success = join_env(skip_success, success_here);
+        failure = join_env(skip_failure, failure_here);
+        previous = stages[at].1;
+        at += 1;
     }
     widest
 }
 
-fn command_bound(words: &[&str]) -> Option<Option<u32>> {
-    let mut widest = None;
-    let mut at = 0;
-    while let Some((name, value)) = words.get(at).and_then(|word| assignment(word)) {
-        if name == "CARGO_BUILD_JOBS" {
-            widest = widest.max(Some(literal_jobs(value)?));
-        } else if words[at].contains("CARGO_BUILD_JOBS") {
-            return None;
+fn command_bound(stage: &Stage) -> Option<Command> {
+    let words: Vec<_> = stage.words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["export", JOBS_ENV] => return Some(Command::Export(None)),
+        ["export", value] if assignment(value).is_some_and(|(name, _)| name == JOBS_ENV) => {
+            return Some(Command::Export(Some(literal_jobs(assignment(value)?.1)?)));
         }
-        at += 1;
+        ["unset", JOBS_ENV] => return Some(Command::Unset),
+        ["export", vars @ ..]
+            if vars
+                .iter()
+                .all(|var| assignment(var).is_some_and(|(name, _)| ordinary_variable(name))) =>
+        {
+            return Some(Command::Setup);
+        }
+        ["set", flag] if passive_shell_flags(flag) => return Some(Command::Setup),
+        ["set", flag, "pipefail" | "errexit" | "nounset"]
+            if flag.strip_suffix('o').is_some_and(passive_shell_flags) =>
+        {
+            return Some(Command::Setup);
+        }
+        _ => {}
     }
-    if words.get(at) == Some(&"env") {
-        at += 1;
-        while let Some((name, value)) = words.get(at).and_then(|word| assignment(word)) {
-            if name == "CARGO_BUILD_JOBS" {
+    let mut rest = words.as_slice();
+    let mut widest = None;
+    let mut wrapped = false;
+    for env_wrapper in [false, true] {
+        if env_wrapper {
+            if rest.first() != Some(&"env") {
+                break;
+            }
+            rest = &rest[1..];
+            wrapped = true;
+        }
+        while let Some((name, value)) = rest.first().and_then(|word| assignment(word)) {
+            if name == JOBS_ENV {
                 widest = widest.max(Some(literal_jobs(value)?));
-            } else if words[at].contains("CARGO_BUILD_JOBS") {
+            } else if rest[0].contains(JOBS_ENV) || !ordinary_variable(name) {
                 return None;
             }
-            at += 1;
+            rest = &rest[1..];
         }
     }
-    let rest = &words[at..];
+    if rest.is_empty() && words.len() == 1 && !wrapped {
+        return Some(widest.map_or(Command::Setup, Command::Set));
+    }
     let Some(program) = cargo_after_wrapper(rest) else {
-        let foreign = rest
-            .iter()
-            .any(|word| is_cargo(word) || word.contains("CARGO_BUILD_JOBS"));
-        return (widest.is_none() && !foreign).then_some(None);
-    };
-    let mut args = rest[program + 1..].iter();
-    while let Some(arg) = args.next() {
-        if arg.contains("CARGO_BUILD_JOBS") {
+        if rest.len() != words.len()
+            || rest.iter().any(|word| word.contains(JOBS_ENV))
+            || (!data_program(rest) && contains_cargo_word(rest))
+        {
             return None;
         }
-        if *arg == "--" {
+        return match rest.first().copied()? {
+            "grep" | "cut" | "tail" | "head" | "tee" | "wc" => Some(Command::Filter),
+            "true" | ":" => Some(Command::Status(true)),
+            "false" => Some(Command::Status(false)),
+            "sed" if print_only_sed(rest) => Some(Command::Filter),
+            "awk" if print_only_awk(rest) => Some(Command::Filter),
+            program if ordinary_command(program) => Some(Command::Setup),
+            _ => None,
+        };
+    };
+    let mut args = rest[program + 1..].iter().copied();
+    let subcommand = args.clone().find(|arg| {
+        !arg.starts_with('+')
+            && !matches!(
+                *arg,
+                "-q" | "--quiet"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--locked"
+                    | "--offline"
+                    | "--frozen"
+            )
+    })?;
+    if matches!(
+        subcommand,
+        "fmt" | "tree" | "metadata" | "clean" | "-V" | "--version"
+    ) && !args.clone().any(jobs_control)
+    {
+        return Some(Command::Setup);
+    }
+    if !matches!(
+        subcommand,
+        "build"
+            | "b"
+            | "check"
+            | "c"
+            | "test"
+            | "t"
+            | "run"
+            | "r"
+            | "install"
+            | "nextest"
+            | "llvm-cov"
+            | "clippy"
+            | "doc"
+            | "bench"
+            | "rustc"
+            | "rustdoc"
+    ) {
+        return None;
+    }
+    while let Some(arg) = args.next() {
+        if arg.contains(JOBS_ENV) {
+            return None;
+        }
+        if arg == "--" {
             break;
         }
-        let jobs = if *arg == "-j" || *arg == "--jobs" {
+        let jobs = if matches!(arg, "-j" | "--jobs") {
             literal_jobs(args.next()?)?
         } else if let Some(value) = arg.strip_prefix("--jobs=") {
             literal_jobs(value)?
@@ -168,10 +461,103 @@ fn command_bound(words: &[&str]) -> Option<Option<u32>> {
         };
         widest = widest.max(Some(jobs));
     }
-    if args.any(|arg| arg.contains("CARGO_BUILD_JOBS")) {
-        return None;
-    }
-    Some(widest)
+    Some(Command::Cargo(widest))
+}
+
+fn ordinary_variable(name: &str) -> bool {
+    !matches!(
+        name,
+        JOBS_ENV
+            | "PATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "CARGO_HOME"
+            | "CARGO"
+            | "RUSTUP_TOOLCHAIN"
+    ) && !name.starts_with("CARGO_ALIAS_")
+}
+
+fn passive_shell_flags(flag: &str) -> bool {
+    flag.strip_prefix('-')
+        .is_some_and(|flags| flags.bytes().all(|flag| matches!(flag, b'e' | b'u')))
+}
+
+fn ordinary_command(program: &str) -> bool {
+    !program.contains(['/', '\\', '.'])
+        && !matches!(
+            program,
+            "eval"
+                | "source"
+                | "alias"
+                | "unalias"
+                | "set"
+                | "unset"
+                | "export"
+                | "declare"
+                | "typeset"
+                | "local"
+                | "readonly"
+                | "trap"
+                | "read"
+                | "enable"
+                | "builtin"
+                | "exec"
+                | "command"
+                | "env"
+                | "sh"
+                | "bash"
+                | "dash"
+                | "zsh"
+                | "fish"
+                | "ksh"
+                | "xargs"
+                | "if"
+                | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+                | "in"
+                | "function"
+        )
+}
+
+fn print_only_sed(words: &[&str]) -> bool {
+    let ["sed", "-n", range] = words else {
+        return false;
+    };
+    range.strip_suffix('p').is_some_and(|range| {
+        let (first, last) = range.split_once(',').unwrap_or((range, range));
+        literal_jobs(first).is_some() && literal_jobs(last).is_some()
+    })
+}
+
+fn print_only_awk(words: &[&str]) -> bool {
+    let ["awk", program] = words else {
+        return false;
+    };
+    program
+        .strip_prefix('{')
+        .and_then(|program| program.strip_suffix('}'))
+        .is_some_and(|body| {
+            let mut words = body.split_ascii_whitespace();
+            words.next() == Some("print")
+                && words.next().is_none_or(|field| {
+                    field
+                        .strip_prefix('$')
+                        .is_some_and(|index| index.parse::<u32>().is_ok())
+                })
+                && words.next().is_none()
+        })
 }
 
 // WHY: cargo reads `-j-1` as cores less one, and `--config` (`build.jobs`)
@@ -238,34 +624,194 @@ pub fn cargo_sets_jobs<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
         .any(is_jobs_flag)
 }
 
-fn shell_sets_cargo_jobs(text: &str) -> bool {
-    let words_of = |text: &str| {
-        text.split(|c: char| c.is_whitespace() || ";|&()<>{}`".contains(c))
-            .map(|word| word.replace(['\'', '"', '\\'], ""))
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-    };
-    let words = words_of(text);
-    if !words.iter().any(|word| is_cargo(word)) {
-        return false;
+fn jobs_control(arg: &str) -> bool {
+    arg.starts_with('-') && (arg.starts_with("-j") || may_set_jobs(arg))
+}
+
+fn shell_controls_jobs(stages: &[(Stage, Separator)]) -> bool {
+    let mut cargo_stages = 0;
+    let mut piped_cargo_text = false;
+    for (stage, separator) in stages {
+        let words: Vec<_> = stage.words.iter().map(String::as_str).collect();
+        if command_controls_jobs(&words, false)
+            || (piped_cargo_text
+                && !data_program(&words)
+                && words.iter().any(|word| script_consumer(word)))
+        {
+            return true;
+        }
+        cargo_stages += usize::from(cargo_position(&words).is_some());
+        if cargo_stages > 1 {
+            return true;
+        }
+        if *separator == Separator::Pipe {
+            piped_cargo_text |= contains_cargo_word(&words);
+        } else {
+            cargo_stages = 0;
+            piped_cargo_text = false;
+        }
     }
-    if words.iter().any(|word| word.contains("CARGO_BUILD_JOBS")) {
+    false
+}
+
+fn cargo_position(words: &[&str]) -> Option<usize> {
+    let prefix = words
+        .iter()
+        .take_while(|word| assignment(word).is_some())
+        .count();
+    let rest = words.get(prefix..)?;
+    if let Some(at) = cargo_after_wrapper(rest) {
+        return Some(prefix + at);
+    }
+    if matches!(
+        rest.first(),
+        Some(&("env" | "nice" | "time" | "command" | "exec" | "xargs"))
+    ) {
+        return rest
+            .iter()
+            .position(|word| is_cargo(word))
+            .map(|at| prefix + at);
+    }
+    None
+}
+
+fn command_controls_jobs(words: &[&str], opaque: bool) -> bool {
+    let prefix = words
+        .iter()
+        .take_while(|word| {
+            matches!(
+                **word,
+                "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!"
+            )
+        })
+        .count();
+    let words = &words[prefix..];
+    let assignments = words.iter().take_while(|word| assignment(word).is_some());
+    if assignments.clone().any(|word| is_jobs_assignment(word)) {
         return true;
     }
-    if !words.iter().any(|word| is_jobs_flag(word)) {
-        return false;
+    let rest = &words[assignments.count()..];
+    match rest {
+        ["export" | "unset" | "declare" | "typeset" | "readonly", args @ ..] => {
+            return args
+                .iter()
+                .any(|arg| *arg == JOBS_ENV || is_jobs_assignment(arg));
+        }
+        ["env", args @ ..]
+            if args
+                .iter()
+                .any(|arg| *arg == JOBS_ENV || is_jobs_assignment(arg)) =>
+        {
+            return cargo_position(words).is_some();
+        }
+        [program, args @ ..]
+            if matches!(
+                program.rsplit('/').next(),
+                Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "eval")
+            ) =>
+        {
+            return args
+                .iter()
+                .any(|arg| opaque_words(arg).iter().any(|word| is_cargo(word)))
+        }
+        _ => {}
     }
-    if text.contains(['\'', '"', '`', '\\', '$', '(', ')', '{', '}', '<', '>']) {
-        return true;
-    }
-    text.split(['\n', ';', '|', '&']).any(|command| {
-        let words = words_of(command);
-        let Some(at) = words.iter().position(|word| is_cargo(word)) else {
+    let Some(at) = cargo_position(words) else {
+        if data_program(rest) {
             return false;
-        };
-        words[..at].iter().any(|word| is_jobs_flag(word))
-            || cargo_sets_jobs(words[at + 1..].iter().map(String::as_str))
-    })
+        }
+        return coarse_jobs_control(rest.iter().flat_map(|arg| opaque_words(arg)))
+            || (opaque
+                && rest.first().is_some_and(|program| program.starts_with('$'))
+                && rest.iter().skip(1).any(|arg| jobs_control(arg)));
+    };
+    rest.first() == Some(&"xargs")
+        || words[..at].iter().any(|arg| is_jobs_flag(arg))
+        || words[at + 1..]
+            .iter()
+            .take_while(|arg| **arg != "--")
+            .any(|arg| jobs_control(arg) || (opaque && arg.contains(['$', '\x60'])))
+}
+
+fn data_program(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [
+            "echo" | "printf" | "grep" | "ls" | "cat" | "cut" | "head" | "tail" | "tee" | "wc",
+            ..
+        ] | [
+            "git",
+            "commit" | "status" | "diff" | "fetch" | "log" | "show",
+            ..
+        ]
+    )
+}
+
+fn script_consumer(program: &str) -> bool {
+    matches!(
+        program.rsplit('/').next(),
+        Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "eval" | "xargs")
+    )
+}
+
+fn contains_cargo_word(words: &[&str]) -> bool {
+    words
+        .iter()
+        .flat_map(|word| opaque_words(word))
+        .any(|word| is_cargo(&word))
+}
+
+fn is_jobs_assignment(word: &str) -> bool {
+    assignment(word).is_some_and(|(name, _)| name == JOBS_ENV)
+}
+
+fn coarse_jobs_control(words: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    let mut cargo = false;
+    let mut control = false;
+    for word in words {
+        let word = word.as_ref();
+        cargo |= is_cargo(word);
+        control |= word == JOBS_ENV
+            || is_jobs_assignment(word)
+            || word.starts_with("-j")
+            || word.starts_with("--jobs")
+            || word.starts_with("--config")
+            || word.starts_with("--build-jobs");
+    }
+    cargo && control
+}
+
+fn opaque_words(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_ascii_whitespace() || ";|&()<>{}\x60".contains(c))
+        .map(|word| word.replace(['\'', '"', '\\'], ""))
+        .collect()
+}
+
+fn opaque_jobs_control(text: &str) -> bool {
+    if coarse_jobs_control(opaque_words(text).iter().map(String::as_str)) {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let background = bytes.iter().enumerate().any(|(at, byte)| {
+        *byte == b'&'
+            && !matches!(
+                bytes.get(at.wrapping_sub(1)),
+                Some(b'&' | b'<' | b'>' | b'|')
+            )
+            && !matches!(bytes.get(at + 1), Some(b'&' | b'>'))
+    });
+    text.split([';', '|', '&', '\n', '(', ')', '{', '}', '<', '>'])
+        .map(str::trim_start)
+        .filter(|command| !command.starts_with('#'))
+        .any(|command| {
+            let words: Vec<_> = command
+                .split_ascii_whitespace()
+                .map(|word| word.replace(['\'', '"', '\\', '\x60'], ""))
+                .collect();
+            let words: Vec<_> = words.iter().map(String::as_str).collect();
+            command_controls_jobs(&words, true)
+                || (cargo_position(&words).is_some() && (background || command.contains('\x60')))
+        })
 }
 
 #[cfg(test)]
@@ -347,15 +893,63 @@ mod tests {
                 "cargo build -j 3 || cargo build -j 1; date\ncargo test -j 2",
                 3,
             ),
+            ("echo ready && cargo build -j 2", 2),
             ("make -j64 && cargo build -j 2", 2),
+            ("mkdir -p out && cargo check -j 4", 4),
+            ("git fetch && cargo check -j 4", 4),
+            ("git diff --stat; cargo check -j 4", 4),
+            ("cargo check -j 4; cat log", 4),
+            ("bun run build && CARGO_BUILD_JOBS=4 cargo check", 4),
+            ("export RUST_LOG=debug && cargo test -j 4", 4),
+            ("set -euo pipefail; cargo check -j 4", 4),
+            ("set -e; cargo check -j 4", 4),
+            ("cargo run -p x -j 4", 4),
+            ("cargo t -j 4", 4),
+            ("cargo install --path x -j 4", 4),
+            ("cargo llvm-cov -j 4", 4),
+            ("cargo -q check -j 4", 4),
+            ("cargo clean && cargo check -j 4", 4),
+            ("cargo --version && cargo check -j 4", 4),
+            ("git status && cargo check -j 4", 4),
+            ("ls && CARGO_BUILD_JOBS=4 cargo check", 4),
+            ("export RUST_BACKTRACE=1 && cargo test -j 4", 4),
+            ("cargo fmt && CARGO_BUILD_JOBS=4 cargo clippy", 4),
+            ("set -o pipefail; export CARGO_BUILD_JOBS=4; cargo check | tail -5", 4),
             ("cargo test -j 2 -- --test-threads 99 -j 99", 2),
             ("cargo build -j 06", 6),
+            ("export CARGO_BUILD_JOBS=4; cargo build", 4),
+            ("CARGO_BUILD_JOBS=4\nexport CARGO_BUILD_JOBS && cargo check", 4),
+            ("export CARGO_BUILD_JOBS='4' && cargo check && export CARGO_BUILD_JOBS=12 && cargo test", 12),
+            ("export CARGO_BUILD_JOBS=4; cargo check || cargo test", 4),
+            ("false || export CARGO_BUILD_JOBS=4; cargo check", 4),
+            (
+                "cd crate && export CARGO_BUILD_JOBS=4 || export CARGO_BUILD_JOBS=8; cargo check",
+                8,
+            ),
+            ("cargo check -j4 | sed -n '1,20p' | awk '{print $1}'", 4),
+            ("export CARGO_BUILD_JOBS=4; CARGO_BUILD_JOBS=12; cargo check", 12),
+            ("CARGO_BUILD_JOBS=4 cargo nextest run -E 'test(foo) | test(bar)'", 4),
+            ("cargo nextest run -j 4 -E \"test(foo) | test(bar)\"", 4),
+            ("\"cargo\" test -j \"2\" >/dev/null", 2),
+            ("'cargo' test -j2 >> log | tee copy", 2),
+            ("cargo build -j 2 -p 'x' | tee log", 2),
         ] {
             assert_eq!(ShellJobs::of(text), ShellJobs::AtMost(jobs), "{text}");
         }
         let mixed = "CARGO_BUILD_JOBS=4 cargo build && cargo test -j 16";
         assert!(!shares(mixed, 14));
         assert!(shares(mixed, 16));
+    }
+
+    #[test]
+    fn redirected_cargo_with_output_filters_shares_at_the_exported_width() {
+        let text = r"cd src-tauri && export CARGO_BUILD_JOBS=4 && cargo check -p cairn-resources -p cairn-mcp -p cairn-pr -p cairn-workflow -p cairn-transport --lib --message-format short 2>&1 | grep -vE '^\s*(Compiling|Checking|Blocking|Downloaded|Downloading)' | cut -c1-300 | tail -90";
+        assert_eq!(ShellJobs::of(text), ShellJobs::AtMost(4));
+        assert_eq!(runs_alone(text, Some(8)), None);
+        assert_eq!(
+            runs_alone(text, Some(2)),
+            Some(AloneReason::CommandSetsJobs)
+        );
     }
 
     #[test]
@@ -377,7 +971,6 @@ mod tests {
             "cargo build -j $N",
             "CARGO_BUILD_JOBS=$N cargo build",
             "cargo build -j `nproc`",
-            "export CARGO_BUILD_JOBS=4; cargo build",
             "CARGO_BUILD_JOBS=4; cargo build",
             "env -i CARGO_BUILD_JOBS=4 cargo build",
             "CARGO_BUILD_JOBS=4 make release && cargo build",
@@ -386,7 +979,6 @@ mod tests {
             "xargs cargo build -j 2",
             "nice -j2 cargo build",
             "nice -n x cargo build -j 2",
-            "rg -j 4 cargo",
             "CARGO_BUILD_JOBS=2 cargo build -qj20",
             "CARGO_BUILD_JOBS=2 cargo build -vj 20",
             "CARGO_BUILD_JOBS=2 cargo build -j-1",
@@ -395,18 +987,61 @@ mod tests {
             "CARGO_BUILD_JOBS=2 cargo build --config=fast.toml",
             "cargo build -j 2 --config profile.toml",
             "cargo build --config build.jobs=2 CARGO_BUILD_JOBS=2",
-            "\"cargo\" test -j20",
-            "'cargo' test -j2",
-            "cargo test -j \"2\"",
             "c\\argo test -j2",
             "(cargo test --jobs=2)",
             "{ cargo test -j 2; }",
-            "cargo build -j 2 > log",
             "cargo build -j 2 # quick",
-            "cargo build -j 2 -p 'x'",
-            "cargo build -j 2 | tee log",
             "cargo build -j 2 & cargo test -j 2",
             "cargo build -j 2 &",
+            "cargo check -j-1",
+            "cargo check $FLAGS",
+            "timeout 600 cargo test -j 64",
+            r#"timeout 600 bash -c "cargo test -j 64""#,
+            "nohup sh -c 'cargo build -j 64'",
+            "nice -n 10 bash -c 'cargo build -j 64'",
+            "env RUST_LOG=x bash -c 'cargo build -j 64'",
+            "time bash -c 'cargo build -j 64'",
+            "timeout 600 bash -c 'export CARGO_BUILD_JOBS=64; cargo test'",
+            "echo 'cargo test -j 64' | sh",
+            "git bisect run cargo test -j 64",
+            "timeout 600 bash -c 'cargo test -j 64' && cargo check -j 4",
+            "timeout 600 env CARGO_BUILD_JOBS=64 cargo test",
+            "nohup cargo build -j 64",
+            "if cargo test -j 64; then echo ok; fi",
+            "if true; then cargo test -j 64; fi",
+            "for p in a b; do cargo test -j 64 -p $p; done",
+            "! cargo test -j 64",
+            r#"/bin/sh -c "cargo test -j 64""#,
+            "declare -x CARGO_BUILD_JOBS=64; cargo build",
+            "if true; then export CARGO_BUILD_JOBS=64; fi; cargo build",
+            "cargo test \\\n-p x \\\n-j 64",
+            r#"cargo nextest run -E 'test(foo)' -j 64; echo "exit $?""#,
+            "cargo nextest run --build-jobs 64",
+            "cargo custom-plugin -j 4",
+            "export PATH=bin; cargo check -j4",
+            "set -a; CARGO_BUILD_JOBS=32; cargo check",
+            "cargo check $(options)",
+            "cargo check &",
+            "cargo check & cargo test",
+            "cargo check | cargo test",
+            "sh -c 'cargo check'",
+            "cargo check --config build.jobs=16",
+            "export CARGO_BUILD_JOBS=0",
+            "export CARGO_BUILD_JOBS=$N",
+            "export CARGO_BUILD_JOBS=$(nproc)",
+            "export CARGO_BUILD_JOBS=4 && unset CARGO_BUILD_JOBS && cargo check",
+            "export CARGO_BUILD_JOBS=4; CARGO_BUILD_JOBS=$N; cargo check",
+            "cd crate && export CARGO_BUILD_JOBS=4; cargo check",
+            "cargo check || export CARGO_BUILD_JOBS=4; cargo test",
+            "cargo check -j4 | cargo test -j4",
+            "cargo check -j4 | xargs cargo test",
+            "cargo check -j4 | ./filter",
+            "cargo check -j4 | sed -n '1e sh script'",
+            "cargo check -j4 | awk 'BEGIN { system(\"sh script\") }'",
+            "cargo check -j4 | grep CARGO_BUILD_JOBS",
+            "CARGO_BUILD_JOBS=4 sh -c 'cargo check -j 32'",
+            "eval 'cargo check -j 32'",
+            "cargo check -j4 && ./script",
         ] {
             assert_eq!(ShellJobs::of(text), ShellJobs::Unbounded, "{text}");
             assert_eq!(
@@ -421,6 +1056,21 @@ mod tests {
             "cargo test -- -j 8",
             "cargo build --release | tee log",
             "date; ls; tail -n 5 log",
+            r#"cargo test -p x; echo "exit $?""#,
+            r#"cargo test -p x 2>&1 | grep -E "^error\[""#,
+            "cargo check -p x &> log",
+            "# check it\ncargo check -p x",
+            "cargo test -p x | sort",
+            "cargo tree | head",
+            "cargo metadata --format-version 1 | jq .packages",
+            "cargo fmt --check | head",
+            "git commit -m 'run cargo test in CI'",
+            "git commit -m 'cap cargo test -j 4'",
+            "grep -rn 'cargo test' docs",
+            "grep -rn CARGO_BUILD_JOBS src-tauri",
+            "ls ~/.cargo/bin/cargo",
+            "cat log | grep cargo",
+            "cargo check | grep sh",
         ] {
             assert_eq!(ShellJobs::of(text), ShellJobs::Unset, "{text}");
         }

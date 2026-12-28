@@ -2423,7 +2423,7 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
 #[test]
 fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_run() {
     use cairn_core::execution::checks_settlement::{classify, ChecksSnapshot};
-    use cairn_core::execution::checks_status::{main_only_notice, NodeCheckState, NodeCheckStatus};
+    use cairn_core::execution::checks_status::{NodeCheckState, NodeCheckStatus, MAIN_ONLY_NOTICE};
     use cairn_core::messages::delivery::HeadTurn;
 
     let lane = |name: &str, state: NodeCheckState, when: &str| NodeCheckStatus {
@@ -2452,7 +2452,7 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         failure_kind: None,
         suppressed_after: None,
         executor: None,
-        notice: (when == "main").then(|| main_only_notice(name)),
+        notice: (when == "main").then(|| MAIN_ONLY_NOTICE.to_string()),
         lint_findings: None,
         declared_unverified: None,
         unverified_reason: None,
@@ -2498,15 +2498,13 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         at("- rust-tests [no verdict recorded at this head]") < passed,
         "{message}"
     );
-    let main_only = at("- main cadence only (3): agy-pin, macos-compile, windows-tests \u{2014} ");
+    let main_only = at("- main cadence only (3): agy-pin, macos-compile, windows-tests");
     let excluded = at("- not applicable to this diff (2): benchmark-ladder, dead-code");
     assert!(passed < main_only && main_only < excluded, "{message}");
-    assert_eq!(
-        message.matches("a check request answers").count(),
-        1,
-        "the remedy is said once: {message}"
+    assert!(
+        !message.contains("cairn:~/checks"),
+        "the standing prompt teaches check requests: {message}"
     );
-    assert_eq!(message.matches("to cairn:~/checks").count(), 1, "{message}");
     assert!(!message.contains("[not applicable]"), "{message}");
     for name in names {
         assert!(

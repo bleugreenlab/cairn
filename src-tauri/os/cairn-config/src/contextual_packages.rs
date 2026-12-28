@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all = "lowercase")]
 pub enum ContextualPackageKind {
     Skill,
-    Recipe,
     Agent,
 }
 
@@ -21,9 +20,17 @@ pub struct ContextualPackageRef {
 pub struct ContextualPackagesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bundles: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "super::pack::skip_recipe_items",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     enabled: Vec<ContextualPackageRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "super::pack::skip_recipe_items",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub disabled: Vec<ContextualPackageRef>,
     #[serde(skip)]
     owning_packs: BTreeMap<ContextualPackageRef, String>,
@@ -47,7 +54,6 @@ pub fn pack_ownership_index(
         for item in &lock.items {
             let kind = match item.kind {
                 super::pack::PackItemKind::Agent => ContextualPackageKind::Agent,
-                super::pack::PackItemKind::Recipe => ContextualPackageKind::Recipe,
                 super::pack::PackItemKind::Skill => ContextualPackageKind::Skill,
                 _ => continue,
             };
@@ -232,6 +238,21 @@ impl ContextualPackagesConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_config_naming_recipes_keeps_its_other_settings() {
+        let (settings, _) = crate::project_settings::parse_project_settings(
+            "defaultBranch: trunk\ncontextualPackages:\n  enabled:\n  - {kind: recipe, id: ship}\n  - {kind: skill, id: inspect}\n  disabled:\n  - {kind: recipe, id: build}\n",
+        )
+        .unwrap();
+        assert_eq!(settings.default_branch.as_deref(), Some("trunk"));
+        let policy = settings.contextual_packages.unwrap();
+        assert_eq!(
+            policy.enabled,
+            [reference(ContextualPackageKind::Skill, "inspect")]
+        );
+        assert!(policy.disabled.is_empty());
+    }
 
     fn reference(kind: ContextualPackageKind, id: &str) -> ContextualPackageRef {
         ContextualPackageRef {

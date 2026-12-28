@@ -185,6 +185,12 @@ mod tests {
         };
 
         async fn parked(stored: bool) -> (Orchestrator, Record) {
+            let (orch, record) = parked_gate_producer(stored).await;
+            register_warm(&orch);
+            (orch, record)
+        }
+
+        async fn parked_gate_producer(stored: bool) -> (Orchestrator, Record) {
             let (orch, mut record, _) = durable_env().await;
             crate::execution::arm(&orch);
             record.condition = Condition::ArtifactGate {
@@ -208,7 +214,6 @@ mod tests {
                     .await
                     .unwrap();
             }
-            register_warm(&orch);
             (orch, record)
         }
 
@@ -402,6 +407,176 @@ mod tests {
                 .unwrap();
             assert_eq!(resumed, (parked.session_id, parked.job_id));
             assert!(feedback(&orch).await.is_none(), "nothing is left to answer");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn confirming_a_live_http_gate_resumes_on_a_fresh_run() {
+            use cairn_core::credentials::{ApiProvider, ProviderAuth};
+            use cairn_core::execution::checkpoints::{
+                confirm_gated_artifact_as, ConfirmTarget, Confirmed, Confirmer,
+            };
+            use cairn_core::internal::agent_process::process::RunHandle;
+            use cairn_core::internal::backends::http_loop::{
+                scripted::{chat_text, ScriptedComplete},
+                HttpTurnControl,
+            };
+            use cairn_core::internal::orchestrator::{lifecycle, provider_test_key_store};
+            use cairn_core::models::RunStatus;
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc, Mutex,
+            };
+
+            let (mut orch, record) = parked_gate_producer(true).await;
+            let (complete, requests) = ScriptedComplete::new(vec![chat_text("Gate received.")]);
+            let mut runtime = orch.models_runtime().clone();
+            runtime.complete = Arc::new(complete);
+            orch.set_models_runtime_for_test(runtime);
+            let mut credentials = provider_test_key_store();
+            credentials.add_account(
+                ApiProvider::OpenRouter,
+                "Gate fixture".into(),
+                ProviderAuth::ApiKey {
+                    value: "test-openrouter-key".into(),
+                },
+                None,
+                1,
+            );
+            orch.save_credential_store(credentials).unwrap();
+
+            let db = &orch.db.local;
+            db.execute(
+                "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
+                (orch.config_dir.to_string_lossy().into_owned(),),
+            )
+            .await
+            .unwrap();
+            db.execute_script(
+                "UPDATE jobs SET model = 'openrouter/auto', recipe_node_id = 'builder' WHERE id = 'job-1';
+                 UPDATE sessions SET backend = 'openrouter', backend_id = id WHERE id = 'session-1';",
+            )
+            .await
+            .unwrap();
+            let snapshot = serde_json::json!({
+                "recipe": {
+                    "id": "recipe", "name": "Gate", "trigger": "manual",
+                    "nodes": [
+                        {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0, "y": 0}}
+                    ],
+                    "edges": []
+                },
+                "agents": {}, "skills": {},
+                "triggerContext": {"issueId": "i", "projectId": "p", "triggerType": "manual"},
+                "delegatedPackets": [], "createdAt": 1
+            });
+            db.execute(
+                "UPDATE executions SET snapshot = ?1 WHERE id = 'e'",
+                (snapshot.to_string(),),
+            )
+            .await
+            .unwrap();
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut handle = RunHandle::new(
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(Some(Box::new(HttpTurnControl {
+                    cancel: cancel.clone(),
+                    provider: "OpenRouter".into(),
+                })))),
+                Some(record.session_id.clone()),
+                Some(record.job_id.clone()),
+            );
+            handle.backend = Some("openrouter".into());
+            handle.model = Some("openrouter/auto".into());
+            handle.owns_turn_loop = true;
+            orch.process_state
+                .register_process(record.run_id.clone(), handle)
+                .unwrap();
+            let identity = orch
+                .process_state
+                .capture_process_identity(&record.run_id)
+                .unwrap();
+
+            let subscribers = orch.run_completions.receiver_count();
+            let operator = Confirmer::Operator(cairn_common::identity::PrincipalRef::Machine {
+                device_id: "desk".into(),
+            });
+            assert!(matches!(
+                confirm_gated_artifact_as(
+                    &orch,
+                    &record.job_id,
+                    &operator,
+                    ConfirmTarget {
+                        artifact_id: Some("g1".into()),
+                        ..ConfirmTarget::default()
+                    },
+                )
+                .await,
+                Ok(Confirmed::Now { version: 1 })
+            ));
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    assert!(
+                        wait_resolved_turns(&orch).await.is_empty(),
+                        "approval created a successor before the HTTP predecessor finalized"
+                    );
+                    if orch.run_completions.receiver_count() > subscribers {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the resolver should wait for the predecessor's completion edge");
+            assert!(
+                !cancel.load(Ordering::SeqCst),
+                "approval interrupted the HTTP run"
+            );
+            assert!(requests.lock().unwrap().is_empty());
+
+            let finalizing = orch.clone();
+            assert!(tokio::task::spawn_blocking(move || {
+                lifecycle::finalize_owned_completion(
+                    &finalizing,
+                    &identity,
+                    None,
+                    RunStatus::Exited,
+                    None,
+                    None,
+                    || {},
+                )
+            })
+            .await
+            .unwrap());
+
+            let answer = the_one_answer(&orch).await;
+            assert!(answer.contains("confirmed"), "{answer}");
+            let (run, session, predecessor) = db
+                .query_one(
+                    "SELECT run_id, session_id, predecessor_id FROM turns WHERE start_reason = 'wait_resolved'",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+                )
+                .await
+                .unwrap();
+            assert_ne!(run, record.run_id);
+            assert_eq!(session, record.session_id);
+            assert_eq!(predecessor, record.turn_id);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while requests.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the fresh HTTP run should deliver the approval to the model");
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = requests[0]["messages"].to_string();
+            assert!(
+                request.contains("confirmed") && request.contains("/builder/proposal"),
+                "{request}"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]

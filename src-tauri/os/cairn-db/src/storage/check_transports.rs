@@ -11,7 +11,7 @@ pub struct TransportPayload {
 }
 
 impl TransportPayload {
-    pub fn encode(entries: &[(String, String)]) -> Self {
+    pub fn encode<S: serde::Serialize>(entries: &[(S, S)]) -> Self {
         let json = serde_json::to_string(entries).expect("string pairs always serialize");
         Self {
             digest: digest_of(&json),

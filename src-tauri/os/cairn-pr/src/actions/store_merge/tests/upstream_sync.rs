@@ -141,12 +141,6 @@ async fn sync(fx: &MergeFixture) {
 
     test_support::write_item(
         &fx.orch.config_dir,
-        LibraryKind::Recipe,
-        "chore",
-        include_str!("../../../../../../packs/core/recipes/chore.yaml"),
-    );
-    test_support::write_item(
-        &fx.orch.config_dir,
         LibraryKind::Agent,
         "agent",
         include_str!("../../../../../../packs/core/agents/agent.md"),

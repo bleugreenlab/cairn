@@ -28,6 +28,8 @@ dirs = "6"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 libc = "0.2"
 sha2 = "0.10"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"], optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"], optional = true }
 hex = "0.4"
 # The per-card salt of an authority act binding (`authorization::ActBinding`).
 getrandom = "0.3"
@@ -93,11 +95,14 @@ test-utils = []
 # The release-signature keyset and its ML-DSA-65/Ed25519 verifier (`pq::sig`,
 # `pq::keyset`, `pq::release_keys`).
 pq-sig = ["dep:aws-lc-rs"]
+approval-verification = ["pq-sig", "dep:p256", "dep:ed25519-dalek"]
 # The pin-only runner TLS verifier (`pinned_tls`); aws-lc-rs is named so its
 # prebuilt-nasm feature applies and no build needs NASM.
 pinned-tls = ["dep:rustls", "dep:aws-lc-rs"]
 
 [dev-dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 tempfile = "3"
 # Integration tests see only the public API plus these, and the cross-language
 # approvals fixtures are JSON carrying base64 bytes and SHA-256 digests.

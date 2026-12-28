@@ -99,6 +99,8 @@ mod drift_tests {
 }
 
 pub(super) mod tests {
+    mod http_unanswered;
+
     use super::apply_prepared_identity_metadata;
     use cairn_core::internal::agent_process::process::ProcessAdmissionClaim;
 

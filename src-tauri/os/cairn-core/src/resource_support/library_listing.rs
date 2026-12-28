@@ -18,10 +18,6 @@ pub fn links(kind: LibraryKind) -> Links {
             bare: build_agent_uri,
             project: build_project_agent_uri,
         },
-        LibraryKind::Recipe => Links {
-            bare: build_recipe_uri,
-            project: build_project_recipe_uri,
-        },
         LibraryKind::Skill => Links {
             bare: |id| build_skill_uri(id, &[]),
             project: |project, id| build_project_skill_uri(project, id, &[]),

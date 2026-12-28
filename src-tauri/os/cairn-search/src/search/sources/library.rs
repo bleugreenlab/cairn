@@ -21,7 +21,6 @@ pub fn content_type(kind: LibraryKind) -> SearchContentType {
         LibraryKind::Skill => SearchContentType::Skill,
         LibraryKind::Agent => SearchContentType::Agent,
         LibraryKind::Addon => SearchContentType::Addon,
-        LibraryKind::Recipe => SearchContentType::Recipe,
         LibraryKind::Workflow => SearchContentType::Workflow,
         LibraryKind::Response => SearchContentType::Response,
         LibraryKind::Route => SearchContentType::Route,
@@ -117,12 +116,6 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
                 agent.file_path.clone(),
             )
         },
-        &mut out,
-    );
-    in_force(
-        LibraryKind::Recipe,
-        cairn_core::config::recipes::list_recipe_rows(roots),
-        |recipe| (recipe.library_id().to_string(), recipe.file_path.clone()),
         &mut out,
     );
     in_force(

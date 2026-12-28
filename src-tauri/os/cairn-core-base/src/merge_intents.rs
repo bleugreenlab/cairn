@@ -132,6 +132,22 @@ pub async fn pending(
     .map_err(|e| e.to_string())
 }
 
+pub async fn outstanding_at_request_head(
+    db: &LocalDb,
+    check_request_id: &str,
+) -> Result<Vec<String>, String> {
+    db.query_all(
+        "SELECT DISTINCT mr.job_id
+         FROM merge_intents i JOIN merge_requests mr ON mr.id = i.merge_request_id
+         JOIN check_requests r ON r.project_id = mr.project_id AND r.commit_sha = i.head_sha
+         WHERE r.id = ?1 AND i.notified = 0 AND i.state <> 'settled'",
+        params![check_request_id],
+        |row| row.text(0),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 pub async fn claim(db: &LocalDb, merge_request_id: &str, intent_id: &str) -> Result<bool, String> {
     db.execute(
         "UPDATE merge_intents SET state = 'landing'
@@ -205,6 +221,45 @@ pub async fn mark_notified_conn(
 mod tests {
     use super::*;
     use cairn_db::storage::TEST_PROJECT_SQL;
+
+    #[tokio::test]
+    async fn a_check_request_finds_only_outstanding_merges_at_its_project_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(&dir.path().join("merge-intents.db"))
+            .await
+            .unwrap();
+        db.execute(TEST_PROJECT_SQL, ()).await.unwrap();
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             SELECT 'elsewhere', workspace_id, 'Elsewhere', 'elsewhere', '/elsewhere', 1, 1
+             FROM projects WHERE id = 'project';
+             INSERT INTO merge_requests
+                 (id, job_id, project_id, title, source_branch, target_branch, head_sha, opened_at, updated_at)
+             VALUES ('here', 'armed', 'project', 'PR', 'a', 'main', 'head', 1, 1),
+                    ('settled', 'settled', 'project', 'PR', 'b', 'main', 'head', 1, 1),
+                    ('other-head', 'other-head', 'project', 'PR', 'c', 'main', 'other', 1, 1),
+                    ('elsewhere', 'elsewhere', 'elsewhere', 'PR', 'd', 'main', 'head', 1, 1);
+             INSERT INTO merge_intents
+                 (merge_request_id, intent_id, head_sha, actor_kind, surface, notification_destination, method)
+             SELECT id, id, head_sha, 'operator-ui', 'operator-ui', '', 'squash' FROM merge_requests;
+             INSERT INTO check_requests
+                 (id, project_id, suite, consumer, requester_ref, priority, state, commit_sha,
+                  accepted_at_ms, state_since_ms, updated_ms)
+             VALUES ('request', 'project', 'heavy', 'requested', 'thread', 'review_check', 'recorded',
+                     'head', 1, 1, 1);",
+        )
+        .await
+        .unwrap();
+        assert!(
+            settle(&db, "settled", "settled", MergeIntentState::Armed, "done")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            outstanding_at_request_head(&db, "request").await.unwrap(),
+            ["armed"]
+        );
+    }
 
     #[tokio::test]
     async fn restart_preserves_intent_phase_and_owed_outcome() {

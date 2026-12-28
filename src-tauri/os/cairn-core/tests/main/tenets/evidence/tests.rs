@@ -5,23 +5,23 @@ use std::sync::{Arc, Mutex};
 use cairn_platform::stack::BoxFuture;
 use serde_json::{json, Value};
 
-use cairn_core::internal::orchestrator::decide::DecisionFailure;
 use cairn_core::issues::crud;
+use cairn_core::models::decision::DecisionFailure;
 use cairn_core::models::decision::{
     choice_confidence, Decision, DecisionAnswer, DecisionNode, DecisionQuestion, MeasuredBy,
     OptionProbability, QuestionKind,
 };
-use cairn_core::tenets::evidence::events::{self, NewEvent, PendingEvent};
-use cairn_core::tenets::evidence::wake::{self, decayed};
-use cairn_core::tenets::evidence::worker::{
-    self, EvidenceDeps, Processed, RefusalInputs, RefusalSignal, RefusalWatch,
-};
-use cairn_core::tenets::evidence::*;
 use cairn_core::transitions::Resolution;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_core_base::services::{Clock, EventEmitter};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_embeddings::{EmbedFailure as Outcome, Embedded, Purpose, VectorKey};
+use cairn_tenets::evidence::events::{self, NewEvent, PendingEvent};
+use cairn_tenets::evidence::wake::{self, decayed};
+use cairn_tenets::evidence::worker::{
+    self, EvidenceDeps, Processed, RefusalInputs, RefusalSignal, RefusalWatch,
+};
+use cairn_tenets::evidence::*;
 
 const A: &str = "device-a";
 const B: &str = "device-b";
@@ -244,12 +244,25 @@ impl Fake {
     }
 }
 
+impl cairn_tenets::TenetHost for Fake {
+    fn now(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+    fn emitter(&self) -> &dyn EventEmitter {
+        &self.emitter
+    }
+    fn recipients(&self) -> Arc<dyn cairn_attention::runtime::RecipientHost> {
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients)
+    }
+    fn nudge(&self, job_id: &str) -> Result<(), String> {
+        self.nudges.lock().unwrap().push(job_id.into());
+        Ok(())
+    }
+}
+
 impl EvidenceDeps for Fake {
     fn this_device(&self) -> String {
         self.device.clone()
-    }
-    fn now(&self) -> i64 {
-        self.now.load(Ordering::SeqCst)
     }
     fn dbs<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>> {
         Box::pin(async move { self.dbs.clone() })
@@ -340,12 +353,6 @@ impl EvidenceDeps for Fake {
             self.digest_calls.lock().unwrap().push(commit.into());
             self.digest.lock().unwrap().clone()
         })
-    }
-    fn nudge(&self, job_id: &str) {
-        self.nudges.lock().unwrap().push(job_id.into());
-    }
-    fn emitter(&self) -> &dyn EventEmitter {
-        &self.emitter
     }
 }
 
@@ -903,7 +910,7 @@ async fn a_measured_answer_at_the_floor_stores_its_probability_and_method() {
     assert!((row.2 - CONFIDENCE_FLOOR).abs() < 1e-9);
     assert_eq!(row.3.as_deref(), Some("native"));
     assert_eq!(row.4, "fake-decider", "the model decide reports");
-    let view = cairn_core::tenets::get(&db, "p", 1).await.unwrap().unwrap();
+    let view = cairn_tenets::get(&db, "p", 1).await.unwrap().unwrap();
     assert_eq!(view.evidence[0].measured_by.as_deref(), Some("native"));
 }
 
@@ -1178,7 +1185,7 @@ async fn the_read_projection_carries_evidence_newest_first() {
     let tenet = approve(&db, 1, "t-design", "Rule").await;
     contradiction(&db, &tenet, "cairn://p/prj/1", 0.8, 100, A).await;
     contradiction(&db, &tenet, "cairn://p/prj/2", 0.9, 300, A).await;
-    let view = cairn_core::tenets::get(&db, "p", 1).await.unwrap().unwrap();
+    let view = cairn_tenets::get(&db, "p", 1).await.unwrap().unwrap();
     let sources: Vec<_> = view
         .evidence
         .iter()
@@ -1677,11 +1684,11 @@ async fn the_decision_asks_valid_questions_and_parses_by_name() {
     let db = fixture("evidence-parse.db").await;
     approve(&db, 3, "t-design", "Three").await;
     approve(&db, 9, "t-design", "Nine").await;
-    let views = cairn_core::tenets::list(
+    let views = cairn_tenets::list(
         &db,
         "p",
-        &cairn_core::tenets::TenetFilter {
-            statuses: vec![cairn_core::tenets::TenetStatus::Approved],
+        &cairn_tenets::TenetFilter {
+            statuses: vec![cairn_tenets::TenetStatus::Approved],
             ..Default::default()
         },
     )
@@ -1758,7 +1765,7 @@ fn nothing_in_tenets_reaches_the_responses_layer() {
             }
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenets");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cairn-tenets/src");
     let mut files = Vec::new();
     sources(&root, &mut files);
     assert!(files.len() > 5, "found the module's sources: {files:?}");
@@ -1931,7 +1938,7 @@ async fn a_merge_is_judged_on_its_diff_first_and_a_retirement_is_stored_not_a_su
         detail["deleted_files"],
         json!([{"path": "src/execution/gates/rotation.rs", "removed_lines": 2}])
     );
-    let view = cairn_core::tenets::get(&db, "p", 1).await.unwrap().unwrap();
+    let view = cairn_tenets::get(&db, "p", 1).await.unwrap().unwrap();
     assert_eq!(view.evidence[0].matched_terms, ["rotation"]);
 }
 
@@ -2299,35 +2306,43 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
         node: "cairn://p/prj/design".into(),
         run_id: None,
     };
-    cairn_core::tenets::propose(
+    cairn_tenets::propose(
         &db,
         &emitter,
         10,
-        &cairn_core::tenets::Proposer {
+        &cairn_tenets::Proposer {
             project_id: "p".into(),
             thread_id: "t-design".into(),
             principal: agent.clone(),
         },
-        cairn_core::tenets::Proposal {
+        cairn_tenets::Proposal {
             statement: "OLDRULE stands.".into(),
             rationale: None,
             supersedes: Vec::new(),
-            origin: cairn_core::tenets::TenetOrigin::Standing,
+            origin: cairn_tenets::TenetOrigin::Standing,
         },
     )
     .await
     .unwrap();
-    let answer = |revision| cairn_core::tenets::Answer {
-        verdict: cairn_core::tenets::Verdict::Yes,
+    let answer = |revision| cairn_tenets::Answer {
+        verdict: cairn_tenets::Verdict::Yes,
         comment: None,
         principal: human.clone(),
         appearance: None,
         revision,
     };
-    cairn_core::tenets::answer(&db, &emitter, 20, "p", 1, answer(1))
-        .await
-        .unwrap();
-    cairn_core::tenets::amend(
+    cairn_tenets::answer(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &emitter,
+        20,
+        "p",
+        1,
+        answer(1),
+    )
+    .await
+    .unwrap();
+    cairn_tenets::amend(
         &db,
         &emitter,
         30,
@@ -2335,7 +2350,7 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
         1,
         "t-design",
         &agent,
-        cairn_core::tenets::Amendment {
+        cairn_tenets::Amendment {
             statement: Some("NEWRULE stands.".into()),
             reason: "renamed".into(),
             ..Default::default()
@@ -2343,15 +2358,23 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     )
     .await
     .unwrap();
-    cairn_core::tenets::answer(&db, &emitter, 40, "p", 1, answer(2))
-        .await
-        .unwrap();
+    cairn_tenets::answer(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &emitter,
+        40,
+        "p",
+        1,
+        answer(2),
+    )
+    .await
+    .unwrap();
 
-    let live = cairn_core::tenets::list(
+    let live = cairn_tenets::list(
         &db,
         "p",
-        &cairn_core::tenets::TenetFilter {
-            statuses: vec![cairn_core::tenets::TenetStatus::Approved],
+        &cairn_tenets::TenetFilter {
+            statuses: vec![cairn_tenets::TenetStatus::Approved],
             ..Default::default()
         },
     )
@@ -2367,7 +2390,7 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
         .needle("WORK", &[1.0, 0.0, 0.0, 0.0]);
     let event = add_event(&db, "9", A, "WORK done").await;
     let uri = "cairn://p/prj/tenets/1";
-    let near = |views: &[cairn_core::tenets::TenetView], store| {
+    let near = |views: &[cairn_tenets::TenetView], store| {
         let (fake, db, event) = (&fake, &db, &event);
         let views = views.to_vec();
         async move {

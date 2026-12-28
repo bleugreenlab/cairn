@@ -1604,6 +1604,7 @@ impl ClaudeRuntime {
                             }
                         }
                         if subtype == "compact_boundary" {
+                            host.process_state.forget_all_affordances_seen(run_id);
                             host.host.native_compaction(NativeCompaction::of(data));
                         }
                     }
@@ -2946,6 +2947,48 @@ mod depletion_order_tests {
             .unwrap()
             .iter()
             .any(|event| event.event_type == "system:compact_boundary"));
+    }
+
+    #[tokio::test]
+    async fn a_cli_compaction_forgets_which_affordances_the_agent_was_shown() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("claude-compact-seen.db").await);
+        let process_state = Arc::new(AgentProcessState::default());
+        process_state.processes.lock().unwrap().register(
+            "run-1".to_string(),
+            crate::agent_process::process::RunHandle::test_handle(None, None),
+        );
+        process_state.mark_affordances_seen("run-1", &[7]);
+        assert_eq!(process_state.affordances_seen("run-1").len(), 1);
+        let runtime = ClaudeRuntime {
+            process_state: process_state.clone(),
+            emitter: Arc::new(cairn_platform::services::emitter::CapturingEmitter::default()),
+            boot_id: "boot".to_string(),
+            host: Arc::new(RecordingHost::default()),
+        };
+        let line = "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"session_id\":\"s1\",\"uuid\":\"u1\"}\n";
+        let forgotten = process_state
+            .processes
+            .lock()
+            .unwrap()
+            .get("run-1")
+            .unwrap()
+            .seen_affordances
+            .clone();
+        std::thread::spawn(move || {
+            ClaudeRuntime::reader_thread(
+                &runtime,
+                "run-1",
+                None,
+                None,
+                false,
+                Box::new(std::io::Cursor::new(line.as_bytes().to_vec())),
+                None,
+                db,
+            );
+        })
+        .join()
+        .expect("reader thread");
+        assert!(forgotten.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -4,15 +4,14 @@ pub mod lease;
 pub mod local_verification;
 pub mod mac_key_enrollment;
 pub mod mac_key_notices;
-pub mod mac_key_verification;
 pub mod mcp_oauth;
 pub mod remediation;
 pub mod secret_store;
 pub mod secret_store_backup;
 pub mod secret_store_escrow;
+pub(crate) mod secret_store_migration;
 pub mod security_key_acts;
 pub mod security_key_enrollment;
-pub mod security_key_verification;
 pub mod security_keys;
 
 pub use cairn_common::security::{registry, secret, stream};

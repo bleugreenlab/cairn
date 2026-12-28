@@ -5191,6 +5191,14 @@ fn continue_job_launch_locked_inner(
             retire_process_before_resume(orch, job_id, &found_run_id)?;
             None
         }
+        Some(found_run_id)
+            if !crate::backends::backend_for_name(Some(&launch_session.backend))
+                .supports_warm_processes() =>
+        {
+            return Err(format!(
+                "Resume deferred: single-turn run {found_run_id} for job {job_id} is still open"
+            ));
+        }
         Some(found_run_id) if orch.process_state.input_unconfirmed(&found_run_id) => {
             replace_unconfirmed_process(orch, job_id, &found_run_id)?;
             None

@@ -1,12 +1,11 @@
 pub mod agents;
 pub mod build_services;
+pub mod catalog_lock;
 pub mod check_exemption;
 pub(crate) mod checkout_fs;
 pub mod contextual_packages;
-pub mod credential_witness;
 pub mod dev_commands;
 pub mod keybinds;
-pub mod keychain_read;
 pub mod library_roots;
 pub mod machine_services;
 pub mod mcp_import;
@@ -17,7 +16,6 @@ pub mod operator_save;
 pub mod pack;
 pub mod project_settings;
 pub mod project_source_context;
-pub mod recipes;
 pub mod responses;
 pub mod routes;
 pub mod secrets;
@@ -35,7 +33,6 @@ pub use cairn_config::project_source;
 pub use cairn_config::served_api;
 pub use cairn_config::storage;
 
-use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
 
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
@@ -70,124 +67,13 @@ pub async fn get_project_path(db: &LocalDb, project_id: &str) -> Result<PathBuf,
 }
 
 pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
-    for dir in [
-        "recipes",
-        "agents",
-        "addons",
-        "responses",
-        "routes",
-        "skills",
-    ] {
+    for dir in ["agents", "addons", "responses", "routes", "skills"] {
         let path = config_dir.join(dir);
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("Failed to create directory {:?}: {}", path, e))?;
     }
 
     Ok(())
-}
-
-pub(crate) fn get_recipe_from_files(
-    roots: &LibraryRoots,
-    recipe_id: &str,
-) -> Result<crate::models::Recipe, String> {
-    log::info!(
-        "get_recipe_from_files: loading recipe_id={} from selected project layer={:?}",
-        recipe_id,
-        roots.project
-    );
-
-    let file_recipe = recipes::get_recipe(roots, recipe_id)?
-        .ok_or_else(|| format!("Recipe not found: {}", recipe_id))?;
-
-    log::info!(
-        "get_recipe_from_files: loaded file_recipe with {} nodes, {} edges, file_path={:?}",
-        file_recipe.recipe.nodes.len(),
-        file_recipe.recipe.edges.len(),
-        file_recipe.file_path
-    );
-
-    let (ws_id, proj_id) = if file_recipe.is_project_scoped() {
-        (None, None)
-    } else {
-        (Some("default".to_string()), None)
-    };
-
-    let recipe = file_recipe_to_recipe(file_recipe, ws_id, proj_id);
-    log::info!(
-        "get_recipe_from_files: after conversion, recipe has {} nodes, {} edges",
-        recipe.nodes.len(),
-        recipe.edges.len()
-    );
-
-    Ok(recipe)
-}
-
-fn file_recipe_to_recipe(
-    file_recipe: recipes::FileRecipe,
-    workspace_id: Option<String>,
-    project_id: Option<String>,
-) -> crate::models::Recipe {
-    let project_scoped = file_recipe.is_project_scoped();
-    let mut recipe = file_recipe.recipe;
-    recipe.workspace_id = if !project_scoped {
-        workspace_id.or_else(|| Some("default".to_string()))
-    } else {
-        None
-    };
-    recipe.project_id = project_id;
-    recipe
-}
-
-pub async fn get_recipe_as_snapshot(
-    db: &LocalDb,
-    config_dir: &Path,
-    recipe_id: &str,
-    project_id: &str,
-) -> Result<
-    (
-        crate::models::RecipeSnapshot,
-        std::collections::HashMap<String, crate::models::AgentSnapshot>,
-    ),
-    String,
-> {
-    use crate::models::{AgentSnapshot, RecipeNodeType, RecipeSnapshot};
-    use std::collections::HashMap;
-
-    let roots = library_roots::load(db, config_dir, Some(project_id)).await?;
-    let recipe = get_recipe_from_files(&roots, recipe_id)?;
-
-    let recipe_snapshot = RecipeSnapshot {
-        id: recipe.id.clone(),
-        name: recipe.name,
-        description: recipe.description,
-        trigger: recipe.trigger,
-        nodes: recipe.nodes.clone(),
-        edges: recipe.edges,
-    };
-
-    let agent_ids: Vec<String> = recipe
-        .nodes
-        .iter()
-        .filter(|n| n.node_type == RecipeNodeType::Agent)
-        .filter_map(|n| {
-            n.agent_config
-                .as_ref()
-                .and_then(|cfg| cfg.agent_config_id.clone())
-        })
-        .collect();
-
-    let mut agents: HashMap<String, AgentSnapshot> = HashMap::new();
-    for agent_id in agent_ids {
-        if agents.contains_key(&agent_id) {
-            continue;
-        }
-
-        if let Ok(Some(file_agent)) = agents::get_agent(&roots, &agent_id) {
-            agents.insert(agent_id.clone(), file_agent.snapshot());
-        }
-    }
-
-    Ok((recipe_snapshot, agents))
 }
 
 pub(crate) use cairn_config::slugify_resource_segment;
@@ -218,7 +104,6 @@ pub fn library_index(
     let mut index = std::collections::BTreeMap::new();
     index.extend(rows(LibraryKind::Agent, agents::list_agent_rows(roots)));
     index.extend(rows(LibraryKind::Addon, addons::list_addon_rows(roots)));
-    index.extend(rows(LibraryKind::Recipe, recipes::list_recipe_rows(roots)));
     index.extend(rows(LibraryKind::Skill, skills::list_skill_rows(roots)));
     index.extend(rows(
         LibraryKind::Response,
@@ -270,7 +155,6 @@ pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefiniti
     let mut all = Vec::new();
     all.extend(rows(LibraryKind::Agent, agents::list_agent_rows(roots)));
     all.extend(rows(LibraryKind::Addon, addons::list_addon_rows(roots)));
-    all.extend(rows(LibraryKind::Recipe, recipes::list_recipe_rows(roots)));
     all.extend(rows(LibraryKind::Skill, skills::list_skill_rows(roots)));
     all.extend(rows(
         LibraryKind::Response,
@@ -428,13 +312,13 @@ mod tests {
         let repo_a = temp.path().join("a");
         let repo_b = temp.path().join("b");
         std::fs::create_dir_all(repo_a.join("agents")).unwrap();
-        std::fs::create_dir_all(repo_b.join("recipes")).unwrap();
+        std::fs::create_dir_all(repo_b.join("routes")).unwrap();
         init_git_repo(&repo_a);
         init_git_repo(&repo_b);
         let a_file = repo_a.join("agents").join("planner.md");
-        let b_file = repo_b.join("recipes").join("build.yaml");
+        let b_file = repo_b.join("routes").join("ping.yaml");
         std::fs::write(&a_file, "agent").unwrap();
-        std::fs::write(&b_file, "recipe").unwrap();
+        std::fs::write(&b_file, "route").unwrap();
 
         let shas = commit_config_paths(&[a_file, b_file], "cairn: bulk");
         assert_eq!(shas.len(), 2, "each repo should get its own commit");

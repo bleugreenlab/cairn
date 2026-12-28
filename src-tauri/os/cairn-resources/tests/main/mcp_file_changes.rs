@@ -1752,6 +1752,7 @@ async fn a_file_batch_with_a_pull_request_action_is_refused_before_anything_appl
         for (target, action) in [
             ("cairn:~/create-pr", "publish"),
             ("cairn://p/chg/1/1/builder/create-pr", "merge"),
+            ("cairn://p/chg/1/1/pr", "merge_when_ready"),
         ] {
             let report = tokio::time::timeout(
                 std::time::Duration::from_secs(30),

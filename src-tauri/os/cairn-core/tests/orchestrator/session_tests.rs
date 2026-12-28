@@ -702,7 +702,7 @@ async fn assembled_prompt_is_byte_identical_with_hostile_or_unreadable_catalogs(
         cache_scope: Some("public".into()),
     };
     record_catalog(
-        &cairn_core::config::credential_witness::acquire().unwrap(),
+        &cairn_core::config::catalog_lock::acquire().unwrap(),
         &orch.config_dir,
         ToolScope::Workspace,
         "catalog-fixture",

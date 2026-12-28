@@ -2911,12 +2911,12 @@ async fn run_turn_end_checks_inner(
         crate::notify::check_result_cache_db_change("update", Some(job_id), None, true),
     );
 
-    let mut extra_env = crate::execution::checks::check_transport_env(&changed, None);
+    let mut transport = crate::execution::checks::check_transport(&changed, None);
     if to_run
         .iter()
         .any(|(plan, _)| crate::execution::lint_baseline::subtracts_base_findings(&plan.name))
     {
-        extra_env.extend(
+        transport.extend(
             base_findings
                 .as_ref()
                 .map(crate::execution::lint_baseline::lint_baseline_env),
@@ -3005,7 +3005,7 @@ async fn run_turn_end_checks_inner(
                             &recorder.sealed_coordinates[index],
                             job_id,
                             &checks_tool_id,
-                            &extra_env,
+                            &[],
                             &CheckProducer::new(CheckConsumer::TurnEnd, attempt_id),
                         ),
                     ),
@@ -3025,7 +3025,10 @@ async fn run_turn_end_checks_inner(
                         &checks_tool_id,
                         index,
                     ),
-                    env: extra_env.clone(),
+                    env: Vec::new(),
+                    transport: crate::execution::checks::transport_for_check(
+                        &plan.name, &transport,
+                    ),
                     verdict_environment_names: plan.verdict_environment_names.clone(),
                     timeout_ms: timeouts[index].into(),
                     executor: checks
@@ -3055,7 +3058,7 @@ async fn run_turn_end_checks_inner(
                         node_kind: Some(coords.node_segment.clone()),
                     },
                     priority: CellPriority::ReviewCheck,
-                    env: extra_env.clone(),
+                    env: Vec::new(),
                     item,
                     run_context: None,
                     status_board: Some(board.for_lane(index)),

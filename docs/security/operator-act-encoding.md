@@ -149,6 +149,56 @@ them, so a file that changed after the challenge was issued produces different
 bytes and the claim fails. The write itself is a compare-and-set against the
 same in-force settings.
 
+### Cairnos setup acts
+
+| Act type | Fields in order |
+| --- | --- |
+| `cairnos.install` | `setup_id`, `box_name`, `role`, `box_key_fingerprint`, `paired_by`, `box_challenge`, `image_channel`, `image_version`, `image_architecture`, `image_sequence` (integer), `image_digest`, `erase`, `route`, `replaces` (string or absent) |
+| `cairnos.join` | `setup_id`, `box_name`, `role`, `box_key_fingerprint`, `paired_by`, `box_challenge`, `reported_image_version`, `reported_image_digest`, `reported_system_disk` (serial), `route`, `replaces` (string or absent) |
+
+Fingerprints, image digests, and the separate box challenge are each 32
+bytes represented as 64 lowercase hexadecimal characters. `role` is
+`worker` or `orchestrator-layout`; `paired_by` is `console code` or
+`setup stick`; `route` is `tested` or `untested until first boot`.
+Only signatures made with a Mac key or security key authorize either act.
+Join carries reported facts, not a verified image or an erase list, and
+never authorizes erasing or formatting.
+
+The `erase` list names exactly one system disk and any number of builds
+disks. It orders disks by use (system, then builds), then
+by the raw serial's byte order. Each entry is
+`use=<system|builds> model=<model> serial=<serial> size_bytes=<bytes> wwn=<wwn>`;
+entries are separated by `; `. Size is exact decimal bytes, and model,
+serial, and WWN use the storage descriptor percent escaping above.
+Absent WWN is `%00`. Empty or whitespace-only identifiers and identifiers
+containing NUL are refused; serials are compared verbatim without
+normalization, and duplicate serials are refused even across uses. The
+encoder and the exclusive-handle recheck use the same descriptor rules.
+
+The setup encoder creates the full summary itself, while the ordered fields
+retain their raw strings (except the constructed `erase` descriptor and
+hexadecimal values). The box name and disk models appear in double quotes
+with printable ASCII and single spaces between words kept. A quote, percent
+sign, backslash, control or non-ASCII byte, and any leading, trailing or
+repeated space is percent-escaped, so a value cannot end its own quotes.
+Every other variable token uses the storage descriptor escaping, which
+leaves no spaces or punctuation beyond `-._~` and the escape itself.
+Install starts with
+`Erase <count> disks on box "<name>". System: "<model>", serial <serial>, <size> bytes, WWN <wwn>. Install cairnos <channel> <version> (<architecture>), sequence <sequence>, SHA-256: <digest>.`
+One disk reads `Erase 1 disk`. Each builds disk follows the system disk as
+a `Builds:` sentence of the same form, and a disk without a WWN omits it.
+Join starts with
+`Join installed box "<name>" without erasing or formatting disks. Box reports cairnos <version>, SHA-256: <digest>; system disk serial: <serial>.`
+Both append the role sentence: `Joins as a worker.` or
+`Sets up the orchestrator layout. This does not make it your orchestrator.`
+They then append
+`Installation <installation>; setup <setup>. Box key SHA-256: <fingerprint>. Paired by <method>. Route: <route>.`,
+`Replaces <id>.` when present, and
+`Cairn cannot tell which physical machine this is.`
+Sentences are separated by a single space. The challenge is bound in the
+act, not displayed. Over-limit text refuses the act. A remote approval
+must carry this exact summary, without abbreviation or alternate wording.
+
 ## Display and verification
 
 The runner builds the summary from the normalized act and its stored facts.

@@ -8,7 +8,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use cairn_models::codex::app_server::AppServerClient;
-use cairn_models::codex::thread_router::{RouteOwner, RouteTaken, Scoped, ThreadRouter};
+use cairn_models::codex::thread_router::{
+    RouteOwner, RouteRefused, RouteTaken, Scoped, ThreadRouter,
+};
 use cairn_models::session::codex::thread::{loaded_threads_within, release_thread_owing};
 use cairn_models::types::usage::ProviderUsageSnapshot;
 use cairn_models::usage::codex_rate_limits::codex_rate_limit_snapshot_from_value;
@@ -161,6 +163,7 @@ pub struct ServerLoss {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachRefused {
     Held(RouteTaken),
+    OpeningLost(RouteRefused),
     ReleasePending {
         thread_id: String,
     },
@@ -175,6 +178,7 @@ impl std::fmt::Display for AttachRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Held(taken) => taken.fmt(f),
+            Self::OpeningLost(lost) => lost.fmt(f),
             Self::ReleasePending { thread_id } => write!(
                 f,
                 "Codex thread {thread_id} is still being released by a pooled Codex server"
@@ -1349,10 +1353,14 @@ impl ThreadReservation {
         {
             return Err(AttachRefused::ServerGone);
         }
-        let (receiver, route) = server
-            .router
-            .route(&self.thread_id)
-            .map_err(AttachRefused::Held)?;
+        let (receiver, route) =
+            server
+                .router
+                .route(&self.thread_id)
+                .map_err(|refused| match refused {
+                    RouteRefused::Taken(taken) => AttachRefused::Held(taken),
+                    lost @ RouteRefused::HoldOverflowed { .. } => AttachRefused::OpeningLost(lost),
+                })?;
         let identity = AttachmentIdentity {
             server_id: server.id.clone(),
             thread_id: self.thread_id.clone(),

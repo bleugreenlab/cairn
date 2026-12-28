@@ -231,7 +231,7 @@ mod tests {
             let adjustments = super::super::normalize_payload_keys(
                 0,
                 &mut item,
-                cairn_uri::ResourceKind::Requests,
+                &cairn_uri::CairnResource::Requests,
             )
             .unwrap_or_else(|error| panic!("wait {wait:?}: {error}"));
             assert!(adjustments.is_empty(), "wait {wait:?}: {adjustments:?}");

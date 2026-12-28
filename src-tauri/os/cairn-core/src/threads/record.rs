@@ -1,7 +1,7 @@
 use cairn_db::turso::params;
 
-use crate::tenets::TenetView;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_tenets::TenetView;
 
 pub(crate) const OPEN_KINDS: &[&str] = &["watch", "question", "queue"];
 
@@ -58,7 +58,7 @@ pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
         read_record(db, &owner.thread_id).await?;
     let (headlines, headlines_live) = read_headlines(db, &owner.thread_id).await?;
     let headline_reader = super::headlines::reporting_cursor(db, &owner.thread_id).await?;
-    let tenets = crate::tenets::for_thread(db, &owner.thread_id).await?;
+    let tenets = cairn_tenets::for_thread(db, &owner.thread_id).await?;
     Ok(ThreadRecord {
         intent,
         journal_open,

@@ -1,3 +1,4 @@
+pub mod attach_requests;
 pub mod completion;
 pub mod gc;
 pub mod host_calls;

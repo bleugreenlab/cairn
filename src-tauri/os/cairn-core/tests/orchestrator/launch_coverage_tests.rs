@@ -28,12 +28,12 @@ use cairn_core::internal::backends::{
     backend_for_name, launch, AgentPermissions, CompletionMessage, CompletionRequest,
     CompletionRole, SessionStart,
 };
-use cairn_core::internal::orchestrator::decide::DecisionFailure;
 use cairn_core::internal::orchestrator::models::testing::{
     config, identity, seeded_orchestrator, InertHost, CLAUDE_KEY, CODEX_KEY, PROJECT_DOCTRINE,
 };
 use cairn_core::internal::orchestrator::models::ModelRuntime;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::models::decision::DecisionFailure;
 use cairn_core::models::{Fence, Model};
 
 const OPENROUTER_KEY: &str = "sk-or-coverage-key";

@@ -168,6 +168,7 @@ pub async fn sweep_with(
     orch.sweep_pulse.retain_evaluated(&held_ids);
     report.asks = super::ask_conditions::sweep_ask_conditions(orch, vocabulary, now).await;
     crate::threads::headlines::announce_expired(&orch.db.local, now).await;
+    crate::roadmaps::sweep_at(orch, now).await;
     Ok(report)
 }
 
@@ -550,11 +551,14 @@ async fn deliver_tenet_decision(
     now: i64,
 ) -> Result<(), String> {
     let is_tenet = clause.get("fact").and_then(serde_json::Value::as_str)
-        == Some(crate::tenets::TENET_GATE_FACT);
+        == Some(cairn_tenets::TENET_GATE_FACT);
     let (true, Some(issue_id)) = (is_tenet, execution.issue_id.as_deref()) else {
         return Ok(());
     };
-    if crate::tenets::ensure_decision_comment(db, clause, issue_id, now).await? {
+    let Some(tenet) = clause.get("tenet").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    if cairn_tenets::ensure_decision_comment(db, tenet, issue_id, now).await? {
         orch.notifier.emit_change("comments");
     }
     Ok(())
@@ -964,7 +968,7 @@ async fn deliver_foreclosure(
         .ok()
         .filter(|clause| {
             clause.get("fact").and_then(serde_json::Value::as_str)
-                == Some(crate::tenets::TENET_GATE_FACT)
+                == Some(cairn_tenets::TENET_GATE_FACT)
         });
     let delivered = db
         .write(|conn| {
@@ -1054,12 +1058,12 @@ async fn tenet_proposer_session_conn(
     let Some(Ok((project, number))) = clause
         .get("tenet")
         .and_then(serde_json::Value::as_str)
-        .map(super::vocabulary::parse_tenet_uri)
+        .map(cairn_tenets::parse_tenet_uri)
     else {
         return Ok(None);
     };
-    let crate::tenets::TenetLookup::Found(tenet) =
-        crate::tenets::lookup_conn(conn, &project, number).await?
+    let cairn_tenets::TenetLookup::Found(tenet) =
+        cairn_tenets::lookup_conn(conn, &project, number).await?
     else {
         return Ok(None);
     };
@@ -1093,7 +1097,7 @@ async fn foreclosure_message(
         let tenets_uri = match clause
             .get("tenet")
             .and_then(serde_json::Value::as_str)
-            .map(super::vocabulary::parse_tenet_uri)
+            .map(cairn_tenets::parse_tenet_uri)
         {
             Some(Ok((project, _))) => cairn_uri::build_project_tenets_uri(&project),
             _ => "cairn://p/PROJECT/tenets".to_string(),

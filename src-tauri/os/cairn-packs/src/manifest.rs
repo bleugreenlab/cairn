@@ -28,7 +28,6 @@ pub enum PackItemKind {
     Credential,
     Mcp,
     Provider,
-    Recipe,
     Response,
     Route,
     Service,
@@ -44,7 +43,6 @@ impl PackItemKind {
             PackItemKind::Credential => "credential",
             PackItemKind::Mcp => "mcp",
             PackItemKind::Provider => "provider",
-            PackItemKind::Recipe => "recipe",
             PackItemKind::Response => "response",
             PackItemKind::Route => "route",
             PackItemKind::Service => "service",
@@ -60,7 +58,6 @@ impl PackItemKind {
             "credential" => Some(PackItemKind::Credential),
             "mcp" => Some(PackItemKind::Mcp),
             "provider" => Some(PackItemKind::Provider),
-            "recipe" => Some(PackItemKind::Recipe),
             "response" => Some(PackItemKind::Response),
             "route" => Some(PackItemKind::Route),
             "service" => Some(PackItemKind::Service),
@@ -70,13 +67,12 @@ impl PackItemKind {
         }
     }
 
-    pub const ALL: [PackItemKind; 11] = [
+    pub const ALL: [PackItemKind; 10] = [
         PackItemKind::Addon,
         PackItemKind::Agent,
         PackItemKind::Credential,
         PackItemKind::Mcp,
         PackItemKind::Provider,
-        PackItemKind::Recipe,
         PackItemKind::Response,
         PackItemKind::Route,
         PackItemKind::Service,
@@ -123,7 +119,6 @@ impl ItemRuns {
             },
             PackItemKind::Addon
             | PackItemKind::Agent
-            | PackItemKind::Recipe
             | PackItemKind::Response
             | PackItemKind::Route
             | PackItemKind::Skill => ItemRuns::Content,
@@ -276,7 +271,7 @@ pub fn load(dir: &Path) -> Result<PackManifest, String> {
 
     Err(format!(
         "{dir:?} is not a pack: expected {MANIFEST_FILE}, {CLAUDE_PLUGIN_MANIFEST}, a SKILL.md, \
-         or one of the conventional content directories (addons, agents, recipes, responses, routes, \
+         or one of the conventional content directories (addons, agents, responses, routes, \
          services, skills, workflows)"
     ))
 }
@@ -542,8 +537,7 @@ pub fn discover_items(root: &Path) -> Vec<PackItem> {
                         items.push(PackItem::file(PackItemKind::Service, file_name, rel));
                     }
                 }
-                "addons" | "agents" | "credentials" | "providers" | "recipes" | "responses"
-                | "routes" => {
+                "addons" | "agents" | "credentials" | "providers" | "responses" | "routes" => {
                     if !path.is_file() {
                         continue;
                     }
@@ -556,8 +550,7 @@ pub fn discover_items(root: &Path) -> Vec<PackItem> {
                         "responses" => (PackItemKind::Response, ext == "md"),
                         // WHY: routes load only from `.yaml` (cairn-core `config::routes`),
                         // so a `.yml` route would install and never load.
-                        "routes" => (PackItemKind::Route, ext == "yaml"),
-                        _ => (PackItemKind::Recipe, ext == "yaml" || ext == "yml"),
+                        _ => (PackItemKind::Route, ext == "yaml"),
                     };
                     if !matches {
                         continue;
@@ -692,11 +685,10 @@ mod tests {
             "analyst",
             "agents/analyst.md"
         )));
-        assert!(items.contains(&PackItem::file(
-            PackItemKind::Recipe,
-            "run",
-            "recipes/run.yaml"
-        )));
+        assert!(
+            !items.iter().any(|item| item.id == "run"),
+            "a retired recipes folder contributes nothing and hides nothing else"
+        );
         assert!(items.contains(&PackItem::file(
             PackItemKind::Response,
             "tone",
@@ -793,7 +785,7 @@ mod tests {
     fn manifest_less_conventional_directory_installs() {
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("my-stuff");
-        write(&root.join("recipes/mine.yaml"), "name: mine\n");
+        write(&root.join("agents/mine.md"), "# mine\n");
 
         let manifest = load(&root).unwrap();
         assert_eq!(manifest.format, PackFormat::Conventional);
@@ -802,9 +794,9 @@ mod tests {
         assert_eq!(
             manifest.items(),
             vec![PackItem::file(
-                PackItemKind::Recipe,
+                PackItemKind::Agent,
                 "mine",
-                "recipes/mine.yaml"
+                "agents/mine.md"
             )]
         );
     }
@@ -853,7 +845,6 @@ mod tests {
         );
         for kind in [
             PackItemKind::Agent,
-            PackItemKind::Recipe,
             PackItemKind::Response,
             PackItemKind::Route,
             PackItemKind::Skill,

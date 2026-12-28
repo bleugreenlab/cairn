@@ -26,6 +26,7 @@ mod pr;
 mod project;
 mod recipe;
 mod recipe_file;
+pub mod roadmap;
 mod run;
 mod search;
 mod session;
@@ -96,20 +97,17 @@ pub use recipe::{
     normalize_legacy_port_handles, AccumulationScope, ActionNodeConfig, AgentFilter,
     AgentFilterMode, AgentGitConfig, AgentNodeConfig, ArtifactNodeConfig, BranchMode, BranchTarget,
     CheckpointNodeConfig, ConditionErrorBehavior, ConditionNodeConfig, ConfirmPolicy,
-    ContextNodeConfig, Continuity, CreateRecipe, EventFilter, NodeConfig, NodePosition, Recipe,
-    RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeTrigger, RecipeVersionInfo,
-    ScheduleAt, ScheduleConfig, ScheduleEvery, ScheduleInterval, SchedulePeriod, SchemaConfig,
-    TriggerConfig, TriggerScope, UpdateRecipe, RECIPE_ID_SHAPE,
+    ContextNodeConfig, Continuity, EventFilter, NodeConfig, NodePosition, Recipe, RecipeEdge,
+    RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeTrigger, ScheduleAt, ScheduleConfig,
+    ScheduleEvery, ScheduleInterval, SchedulePeriod, SchemaConfig, TriggerConfig, TriggerScope,
+    RECIPE_ID_SHAPE,
 };
 pub use recipe::{
     CONTEXT_IN_HANDLE, CONTEXT_OUT_HANDLE, CONTEXT_REF_HANDLE, CONTEXT_SELF_HANDLE, PUBLISH_HANDLE,
 };
 
 pub use execution_contract::*;
-pub use recipe_file::{
-    ExecutionPresetFile, RecipeDefinition, RecipeFile, RecipeFileValidation, SystemWorker,
-    CURRENT_CAIRN_VERSION,
-};
+pub use recipe_file::{ExecutionGraphSpec, RecipeFile, RecipeFileValidation, SystemWorker};
 
 pub use slug::slugify;
 

@@ -109,11 +109,11 @@ async fn endpoint_block(orch: &Orchestrator, key: &str, endpoint: &EndpointRecor
     out
 }
 
-fn secret_line(endpoint: &EndpointRecord) -> &'static str {
-    if ingress::custody::held(&endpoint.id) {
-        "stored in this machine's keychain; copy it from Settings → Event endpoints"
-    } else {
-        "not held on this machine"
+fn secret_line(endpoint: &EndpointRecord) -> String {
+    match ingress::custody::held(&endpoint.id) {
+        Ok(true) => "stored in Cairn; copy it from Settings → Event endpoints".into(),
+        Ok(false) => "not held on this machine".into(),
+        Err(error) => format!("cannot be checked right now ({error})"),
     }
 }
 
@@ -334,8 +334,8 @@ fn external_reply(endpoint: &EndpointRecord) -> String {
             .as_deref()
             .map(|url| format!(" Its URL is {url}."))
             .unwrap_or_default(),
-        if ingress::custody::held(&endpoint.id) {
-            " Its secret is stored in this machine's keychain; copy it from Settings → Event endpoints."
+        if ingress::custody::held(&endpoint.id) == Ok(true) {
+            " Its secret is stored in Cairn; copy it from Settings → Event endpoints."
         } else {
             ""
         }
@@ -563,7 +563,7 @@ mod tests {
         use cairn_core::ingress::endpoints::testing::{
             connect_channel, relay, MINTED_SECRET, ROTATED_SECRET,
         };
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
         connect_channel(&orch).await;
@@ -582,14 +582,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            ingress::custody::reveal_for_copy(&endpoint.id).as_deref(),
+            ingress::custody::reveal_for_copy(&endpoint.id)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
             Some(MINTED_SECRET)
         );
         let rotated = patch_at(&orch, &url, "cairn", "hook", &json!({"rotate": true}))
             .await
             .unwrap();
         assert_eq!(
-            ingress::custody::reveal_for_copy(&endpoint.id).as_deref(),
+            ingress::custody::reveal_for_copy(&endpoint.id)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
             Some(ROTATED_SECRET)
         );
         let item = endpoint_block(&orch, "cairn", &endpoint).await;

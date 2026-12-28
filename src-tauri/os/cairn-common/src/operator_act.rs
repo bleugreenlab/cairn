@@ -52,6 +52,10 @@ pub enum OperatorActType {
     WorkspaceReset,
     #[serde(rename = "workspace.uninstall")]
     WorkspaceUninstall,
+    #[serde(rename = "cairnos.install")]
+    CairnosInstall,
+    #[serde(rename = "cairnos.join")]
+    CairnosJoin,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +102,8 @@ impl OperatorActType {
             Self::WorkspaceExport => "workspace.export",
             Self::WorkspaceReset => "workspace.reset",
             Self::WorkspaceUninstall => "workspace.uninstall",
+            Self::CairnosInstall => "cairnos.install",
+            Self::CairnosJoin => "cairnos.join",
         }
     }
 }
@@ -196,6 +202,7 @@ pub enum OperatorAct<'a> {
 
 enum Field<'a> {
     String(&'a str),
+    Integer(u64),
     Bool(bool),
     Absent,
 }
@@ -415,6 +422,16 @@ pub enum EncodingError {
     LengthOverflow,
     #[error("The operator act's plan digest must be 64 lowercase hex characters")]
     InvalidPlanDigest,
+    #[error("The operator act's field {0} is empty or contains a NUL")]
+    InvalidCairnosField(&'static str),
+    #[error("The operator act must select at least one disk to erase")]
+    EmptyErase,
+    #[error("The operator act must select exactly one system disk")]
+    SystemDiskCount,
+    #[error("A selected disk's serial is not unique")]
+    DuplicateSerial,
+    #[error("A selected disk's serial is absent from the inventory")]
+    MissingDiskSerial,
 }
 
 pub(crate) fn ascii(text: &str) -> String {
@@ -446,6 +463,28 @@ pub fn encode(
     challenge: Challenge<'_>,
     summary: &str,
 ) -> Result<EncodedAct, EncodingError> {
+    if let OperatorAct::WorkspaceReset { plan_digest }
+    | OperatorAct::WorkspaceUninstall { plan_digest } = act
+    {
+        if plan_digest.len() != 64
+            || !plan_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(EncodingError::InvalidPlanDigest);
+        }
+    }
+    let (act_type, fields) = act.schema();
+    encode_fields(act_type, fields, audience, challenge, summary)
+}
+
+fn encode_fields(
+    act_type: OperatorActType,
+    fields: Vec<(&'static str, Field<'_>)>,
+    audience: Audience<'_>,
+    challenge: Challenge<'_>,
+    summary: &str,
+) -> Result<EncodedAct, EncodingError> {
     if challenge.expires_at_ms <= challenge.issued_at_ms {
         return Err(EncodingError::InvalidExpiry);
     }
@@ -465,18 +504,6 @@ pub fn encode(
             return Err(EncodingError::InvalidAudience(field));
         }
     }
-    if let OperatorAct::WorkspaceReset { plan_digest }
-    | OperatorAct::WorkspaceUninstall { plan_digest } = act
-    {
-        if plan_digest.len() != 64
-            || !plan_digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(EncodingError::InvalidPlanDigest);
-        }
-    }
-    let (act_type, fields) = act.schema();
     let mut bytes = DOMAIN.to_vec();
     bytes.extend(VERSION.to_be_bytes());
     variable(&mut bytes, act_type.as_str().as_bytes())?;
@@ -498,6 +525,10 @@ pub fn encode(
                 bytes.push(1);
                 variable(&mut bytes, value.as_bytes())?;
             }
+            Field::Integer(value) => {
+                bytes.push(2);
+                bytes.extend(value.to_be_bytes());
+            }
             Field::Bool(value) => bytes.extend([3, u8::from(value)]),
             Field::Absent => bytes.push(5),
         }
@@ -507,6 +538,382 @@ pub fn encode(
         bytes,
         summary,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CairnosRole {
+    Worker,
+    OrchestratorLayout,
+}
+
+impl CairnosRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::OrchestratorLayout => "orchestrator-layout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CairnosPairing {
+    ConsoleCode,
+    SetupStick,
+}
+
+impl CairnosPairing {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsoleCode => "console code",
+            Self::SetupStick => "setup stick",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CairnosRoute {
+    Tested,
+    UntestedUntilFirstBoot,
+}
+
+impl CairnosRoute {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tested => "tested",
+            Self::UntestedUntilFirstBoot => "untested until first boot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CairnosDiskUse {
+    System,
+    Builds,
+}
+
+impl CairnosDiskUse {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Builds => "builds",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CairnosDisk<'a> {
+    pub use_: CairnosDiskUse,
+    pub model: &'a str,
+    pub serial: &'a str,
+    pub size_bytes: u64,
+    pub wwn: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CairnosBox<'a> {
+    pub setup_id: &'a str,
+    pub box_name: &'a str,
+    pub role: CairnosRole,
+    pub box_key_fingerprint: &'a [u8; 32],
+    pub paired_by: CairnosPairing,
+    pub box_challenge: &'a [u8; 32],
+    pub route: CairnosRoute,
+    pub replaces: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CairnosInstall<'a> {
+    pub target: CairnosBox<'a>,
+    pub image_channel: &'a str,
+    pub image_version: &'a str,
+    pub image_architecture: &'a str,
+    pub image_sequence: u64,
+    pub image_digest: &'a [u8; 32],
+    pub erase: &'a [CairnosDisk<'a>],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CairnosJoin<'a> {
+    pub target: CairnosBox<'a>,
+    pub reported_image_version: &'a str,
+    pub reported_image_digest: &'a [u8; 32],
+    pub reported_system_disk: &'a str,
+}
+
+fn cairnos_escaped(
+    field: &'static str,
+    raw: &str,
+    keep: impl Fn(usize, u8) -> bool,
+) -> Result<String, EncodingError> {
+    if raw.len() > MAX_TEXT_BYTES {
+        return Err(EncodingError::FieldTooLong(field));
+    }
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(EncodingError::InvalidCairnosField(field));
+    }
+    let mut value = String::with_capacity(raw.len());
+    for (index, byte) in raw.bytes().enumerate() {
+        if keep(index, byte) {
+            value.push(char::from(byte));
+        } else {
+            write!(value, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    if value.len() > MAX_TEXT_BYTES {
+        return Err(EncodingError::FieldTooLong(field));
+    }
+    Ok(value)
+}
+
+fn cairnos_value(field: &'static str, raw: &str) -> Result<String, EncodingError> {
+    cairnos_escaped(field, raw, |_, byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+    })
+}
+
+fn cairnos_quoted(field: &'static str, raw: &str) -> Result<String, EncodingError> {
+    let bytes = raw.as_bytes();
+    let is_word = |index: Option<usize>| {
+        index
+            .and_then(|index| bytes.get(index))
+            .is_some_and(|byte| *byte != b' ')
+    };
+    let value = cairnos_escaped(field, raw, |index, byte| match byte {
+        b'"' | b'%' | b'\\' => false,
+        b' ' => is_word(index.checked_sub(1)) && is_word(index.checked_add(1)),
+        _ => byte.is_ascii_graphic(),
+    })?;
+    Ok(format!("\"{value}\""))
+}
+
+fn ordered_cairnos_disks<'a>(
+    disks: &[CairnosDisk<'a>],
+) -> Result<Vec<CairnosDisk<'a>>, EncodingError> {
+    if disks.is_empty() {
+        return Err(EncodingError::EmptyErase);
+    }
+    if disks.len() > MAX_TEXT_BYTES / "use=system".len() {
+        return Err(EncodingError::FieldTooLong("erase"));
+    }
+    let mut serials = std::collections::BTreeSet::new();
+    for disk in disks {
+        cairnos_value("serial", disk.serial)?;
+        if !serials.insert(disk.serial) {
+            return Err(EncodingError::DuplicateSerial);
+        }
+    }
+    if disks
+        .iter()
+        .filter(|disk| disk.use_ == CairnosDiskUse::System)
+        .count()
+        != 1
+    {
+        return Err(EncodingError::SystemDiskCount);
+    }
+    let mut disks = disks.to_vec();
+    disks.sort_unstable_by_key(|disk| (disk.use_, disk.serial));
+    Ok(disks)
+}
+
+pub fn canonical_cairnos_erase(disks: &[CairnosDisk<'_>]) -> Result<String, EncodingError> {
+    let mut erase = String::new();
+    for disk in ordered_cairnos_disks(disks)? {
+        let model = cairnos_value("model", disk.model)?;
+        let serial = cairnos_value("serial", disk.serial)?;
+        let wwn = match disk.wwn {
+            Some(wwn) => cairnos_value("wwn", wwn)?,
+            None => "%00".into(),
+        };
+        if !erase.is_empty() {
+            erase.push_str("; ");
+        }
+        write!(
+            erase,
+            "use={} model={model} serial={serial} size_bytes={} wwn={wwn}",
+            disk.use_.as_str(),
+            disk.size_bytes,
+        )
+        .expect("writing to a String");
+        if erase.len() > MAX_TEXT_BYTES {
+            return Err(EncodingError::FieldTooLong("erase"));
+        }
+    }
+    Ok(erase)
+}
+
+fn cairnos_erase_summary(disks: &[CairnosDisk<'_>]) -> Result<String, EncodingError> {
+    let mut text = String::new();
+    for disk in ordered_cairnos_disks(disks)? {
+        let label = match disk.use_ {
+            CairnosDiskUse::System => "System",
+            CairnosDiskUse::Builds => "Builds",
+        };
+        write!(
+            text,
+            " {label}: {}, serial {}, {} bytes",
+            cairnos_quoted("model", disk.model)?,
+            cairnos_value("serial", disk.serial)?,
+            disk.size_bytes,
+        )
+        .expect("writing to a String");
+        if let Some(wwn) = disk.wwn {
+            write!(text, ", WWN {}", cairnos_value("wwn", wwn)?).expect("writing to a String");
+        }
+        text.push('.');
+    }
+    Ok(text)
+}
+
+impl CairnosBox<'_> {
+    fn fields<'a>(
+        &'a self,
+        fingerprint: &'a str,
+        challenge: &'a str,
+    ) -> Vec<(&'static str, Field<'a>)> {
+        use Field::String as Text;
+        vec![
+            ("setup_id", Text(self.setup_id)),
+            ("box_name", Text(self.box_name)),
+            ("role", Text(self.role.as_str())),
+            ("box_key_fingerprint", Text(fingerprint)),
+            ("paired_by", Text(self.paired_by.as_str())),
+            ("box_challenge", Text(challenge)),
+        ]
+    }
+
+    fn finish_fields<'a>(&'a self, fields: &mut Vec<(&'static str, Field<'a>)>) {
+        fields.extend([
+            ("route", Field::String(self.route.as_str())),
+            (
+                "replaces",
+                self.replaces.map_or(Field::Absent, Field::String),
+            ),
+        ]);
+    }
+
+    fn summary_suffix(
+        &self,
+        audience: &Audience<'_>,
+        fingerprint: &str,
+    ) -> Result<String, EncodingError> {
+        let role = match self.role {
+            CairnosRole::Worker => "Joins as a worker.",
+            CairnosRole::OrchestratorLayout => {
+                "Sets up the orchestrator layout. This does not make it your orchestrator."
+            }
+        };
+        let installation = cairnos_value("installation_id", audience.installation_id)?;
+        let setup = cairnos_value("setup_id", self.setup_id)?;
+        let replacement = match self.replaces {
+            Some(id) => format!(" Replaces {}.", cairnos_value("replaces", id)?),
+            None => String::new(),
+        };
+        Ok(format!(
+            "{role} Installation {installation}; setup {setup}. Box key SHA-256: {fingerprint}. Paired by {}. Route: {}.{replacement} Cairn cannot tell which physical machine this is.",
+            self.paired_by.as_str(),
+            self.route.as_str(),
+        ))
+    }
+}
+
+pub fn check_cairnos_erase_inventory(
+    selected: &[CairnosDisk<'_>],
+    inventory_serials: &[impl AsRef<str>],
+) -> Result<(), EncodingError> {
+    for disk in selected {
+        match inventory_serials
+            .iter()
+            .filter(|serial| serial.as_ref() == disk.serial)
+            .take(2)
+            .count()
+        {
+            1 => {}
+            0 => return Err(EncodingError::MissingDiskSerial),
+            _ => return Err(EncodingError::DuplicateSerial),
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_cairnos_install(
+    act: &CairnosInstall<'_>,
+    audience: Audience<'_>,
+    challenge: Challenge<'_>,
+    inventory_serials: &[impl AsRef<str>],
+) -> Result<EncodedAct, EncodingError> {
+    use Field::{Integer, String as Text};
+    let erase = canonical_cairnos_erase(act.erase)?;
+    check_cairnos_erase_inventory(act.erase, inventory_serials)?;
+    let fingerprint = hex::encode(act.target.box_key_fingerprint);
+    let box_challenge = hex::encode(act.target.box_challenge);
+    let digest = hex::encode(act.image_digest);
+    let mut fields = act.target.fields(&fingerprint, &box_challenge);
+    fields.extend([
+        ("image_channel", Text(act.image_channel)),
+        ("image_version", Text(act.image_version)),
+        ("image_architecture", Text(act.image_architecture)),
+        ("image_sequence", Integer(act.image_sequence)),
+        ("image_digest", Text(&digest)),
+        ("erase", Text(&erase)),
+    ]);
+    act.target.finish_fields(&mut fields);
+
+    let name = cairnos_quoted("box_name", act.target.box_name)?;
+    let disks = cairnos_erase_summary(act.erase)?;
+    let noun = if act.erase.len() == 1 {
+        "disk"
+    } else {
+        "disks"
+    };
+    let channel = cairnos_value("image_channel", act.image_channel)?;
+    let version = cairnos_value("image_version", act.image_version)?;
+    let architecture = cairnos_value("image_architecture", act.image_architecture)?;
+    let suffix = act.target.summary_suffix(&audience, &fingerprint)?;
+    let summary = format!(
+        "Erase {} {noun} on box {name}.{disks} Install cairnos {channel} {version} ({architecture}), sequence {}, SHA-256: {digest}. {suffix}",
+        act.erase.len(),
+        act.image_sequence,
+    );
+    encode_fields(
+        OperatorActType::CairnosInstall,
+        fields,
+        audience,
+        challenge,
+        &summary,
+    )
+}
+
+pub fn encode_cairnos_join(
+    act: &CairnosJoin<'_>,
+    audience: Audience<'_>,
+    challenge: Challenge<'_>,
+) -> Result<EncodedAct, EncodingError> {
+    use Field::String as Text;
+    let fingerprint = hex::encode(act.target.box_key_fingerprint);
+    let box_challenge = hex::encode(act.target.box_challenge);
+    let digest = hex::encode(act.reported_image_digest);
+    let mut fields = act.target.fields(&fingerprint, &box_challenge);
+    fields.extend([
+        ("reported_image_version", Text(act.reported_image_version)),
+        ("reported_image_digest", Text(&digest)),
+        ("reported_system_disk", Text(act.reported_system_disk)),
+    ]);
+    act.target.finish_fields(&mut fields);
+
+    let name = cairnos_quoted("box_name", act.target.box_name)?;
+    let version = cairnos_value("reported_image_version", act.reported_image_version)?;
+    let disk = cairnos_value("reported_system_disk", act.reported_system_disk)?;
+    let suffix = act.target.summary_suffix(&audience, &fingerprint)?;
+    let summary = format!(
+        "Join installed box {name} without erasing or formatting disks. Box reports cairnos {version}, SHA-256: {digest}; system disk serial: {disk}. {suffix}"
+    );
+    encode_fields(
+        OperatorActType::CairnosJoin,
+        fields,
+        audience,
+        challenge,
+        &summary,
+    )
 }
 
 #[cfg(test)]
@@ -528,6 +935,299 @@ mod tests {
             },
             summary,
         )
+    }
+
+    fn cairnos_target() -> CairnosBox<'static> {
+        CairnosBox {
+            setup_id: "setup-1",
+            box_name: "Halo \"2\"",
+            role: CairnosRole::OrchestratorLayout,
+            box_key_fingerprint: &[0xab; 32],
+            paired_by: CairnosPairing::SetupStick,
+            box_challenge: &[0xcd; 32],
+            route: CairnosRoute::UntestedUntilFirstBoot,
+            replaces: Some("old-1"),
+        }
+    }
+
+    fn cairnos_install<'a>(erase: &'a [CairnosDisk<'a>]) -> CairnosInstall<'a> {
+        CairnosInstall {
+            target: cairnos_target(),
+            image_channel: "stable",
+            image_version: "2027.1",
+            image_architecture: "aarch64",
+            image_sequence: 0x0102_0304_0506_0708,
+            image_digest: &[0xef; 32],
+            erase,
+        }
+    }
+
+    const SYSTEM: CairnosDisk<'_> = CairnosDisk {
+        use_: CairnosDiskUse::System,
+        model: "Drive A",
+        serial: "serial-A",
+        size_bytes: 1000,
+        wwn: None,
+    };
+
+    const BUILDS: CairnosDisk<'_> = CairnosDisk {
+        use_: CairnosDiskUse::Builds,
+        model: "é;=",
+        serial: "serial-B",
+        size_bytes: 2000,
+        wwn: Some("%00"),
+    };
+
+    fn cairnos_audience() -> Audience<'static> {
+        Audience {
+            installation_id: "install-1",
+            rp_id: RP_ID,
+        }
+    }
+
+    fn cairnos_challenge() -> Challenge<'static> {
+        Challenge {
+            nonce: &[0; 32],
+            issued_at_ms: 1000,
+            expires_at_ms: 121000,
+        }
+    }
+
+    fn check_cairnos_fields(encoded: &EncodedAct, expected: &[(&str, Field<'_>)]) {
+        let mut suffix = (expected.len() as u16).to_be_bytes().to_vec();
+        for (name, value) in expected {
+            suffix.extend((name.len() as u32).to_be_bytes());
+            suffix.extend(name.as_bytes());
+            match value {
+                Field::String(value) => {
+                    suffix.push(1);
+                    suffix.extend((value.len() as u32).to_be_bytes());
+                    suffix.extend(value.as_bytes());
+                }
+                Field::Integer(value) => {
+                    assert_eq!(*value, 0x0102_0304_0506_0708);
+                    suffix.extend([2, 1, 2, 3, 4, 5, 6, 7, 8]);
+                }
+                Field::Absent => suffix.push(5),
+                Field::Bool(_) => panic!("unexpected boolean"),
+            }
+        }
+        let mut summary = (encoded.summary.len() as u32).to_be_bytes().to_vec();
+        summary.extend(encoded.summary.as_bytes());
+        summary.extend(suffix);
+        assert!(encoded.bytes.ends_with(&summary));
+    }
+
+    #[test]
+    fn cairnos_install_binds_the_complete_canonical_erase_list() {
+        use Field::{Integer, String as Text};
+        let disks = [BUILDS, SYSTEM];
+        let act = cairnos_install(&disks);
+        let encoded = encode_cairnos_install(
+            &act,
+            cairnos_audience(),
+            cairnos_challenge(),
+            &[SYSTEM.serial, BUILDS.serial],
+        )
+        .unwrap();
+        let descriptor = "use=system model=Drive%20A serial=serial-A size_bytes=1000 wwn=%00; use=builds model=%C3%A9%3B%3D serial=serial-B size_bytes=2000 wwn=%2500";
+        let fingerprint = "ab".repeat(32);
+        let challenge = "cd".repeat(32);
+        let digest = "ef".repeat(32);
+        assert_eq!(encoded.act_type.as_str(), "cairnos.install");
+        assert_eq!(encoded.summary, format!(
+            "Erase 2 disks on box \"Halo %222%22\". System: \"Drive A\", serial serial-A, 1000 bytes. Builds: \"%C3%A9;=\", serial serial-B, 2000 bytes, WWN %2500. Install cairnos stable 2027.1 (aarch64), sequence 72623859790382856, SHA-256: {digest}. Sets up the orchestrator layout. This does not make it your orchestrator. Installation install-1; setup setup-1. Box key SHA-256: {fingerprint}. Paired by setup stick. Route: untested until first boot. Replaces old-1. Cairn cannot tell which physical machine this is."
+        ));
+        check_cairnos_fields(
+            &encoded,
+            &[
+                ("setup_id", Text("setup-1")),
+                ("box_name", Text("Halo \"2\"")),
+                ("role", Text("orchestrator-layout")),
+                ("box_key_fingerprint", Text(&fingerprint)),
+                ("paired_by", Text("setup stick")),
+                ("box_challenge", Text(&challenge)),
+                ("image_channel", Text("stable")),
+                ("image_version", Text("2027.1")),
+                ("image_architecture", Text("aarch64")),
+                ("image_sequence", Integer(0x0102_0304_0506_0708)),
+                ("image_digest", Text(&digest)),
+                ("erase", Text(descriptor)),
+                ("route", Text("untested until first boot")),
+                ("replaces", Text("old-1")),
+            ],
+        );
+        let reversed = encode_cairnos_install(
+            &cairnos_install(&[SYSTEM, BUILDS]),
+            cairnos_audience(),
+            cairnos_challenge(),
+            &[SYSTEM.serial, BUILDS.serial],
+        )
+        .unwrap();
+        assert_eq!(encoded.bytes, reversed.bytes);
+        let changed = encode_cairnos_install(
+            &cairnos_install(&[
+                CairnosDisk {
+                    size_bytes: 1001,
+                    ..SYSTEM
+                },
+                BUILDS,
+            ]),
+            cairnos_audience(),
+            cairnos_challenge(),
+            &[SYSTEM.serial, BUILDS.serial],
+        )
+        .unwrap();
+        assert_ne!(encoded.client_data_hash(), changed.client_data_hash());
+    }
+
+    #[test]
+    fn cairnos_disk_text_cannot_add_words_outside_its_quotes() {
+        let disks = [CairnosDisk {
+            model: " A\". Keep  all\\disks%22\n\u{202e}",
+            serial: "S1, 5 bytes",
+            wwn: Some("w. Safe"),
+            ..SYSTEM
+        }];
+        let encoded = encode_cairnos_install(
+            &cairnos_install(&disks),
+            cairnos_audience(),
+            cairnos_challenge(),
+            &[disks[0].serial],
+        )
+        .unwrap();
+        assert!(encoded.summary.starts_with(
+            "Erase 1 disk on box \"Halo %222%22\". System: \"%20A%22. Keep%20%20all%5Cdisks%2522%0A%E2%80%AE\", serial S1%2C%205%20bytes, 1000 bytes, WWN w.%20Safe. Install cairnos "
+        ));
+        assert_eq!(encoded.summary.matches('"').count(), 4);
+    }
+
+    #[test]
+    fn cairnos_join_signs_reported_facts_without_erase_fields() {
+        use Field::{Absent, String as Text};
+        let act = CairnosJoin {
+            target: CairnosBox {
+                role: CairnosRole::Worker,
+                paired_by: CairnosPairing::ConsoleCode,
+                route: CairnosRoute::Tested,
+                replaces: None,
+                ..cairnos_target()
+            },
+            reported_image_version: "2027.1",
+            reported_image_digest: &[0xef; 32],
+            reported_system_disk: "serial-A",
+        };
+        let encoded = encode_cairnos_join(&act, cairnos_audience(), cairnos_challenge()).unwrap();
+        let fingerprint = "ab".repeat(32);
+        let challenge = "cd".repeat(32);
+        let digest = "ef".repeat(32);
+        assert_eq!(encoded.act_type.as_str(), "cairnos.join");
+        assert_eq!(encoded.summary, format!(
+            "Join installed box \"Halo %222%22\" without erasing or formatting disks. Box reports cairnos 2027.1, SHA-256: {digest}; system disk serial: serial-A. Joins as a worker. Installation install-1; setup setup-1. Box key SHA-256: {fingerprint}. Paired by console code. Route: tested. Cairn cannot tell which physical machine this is."
+        ));
+        check_cairnos_fields(
+            &encoded,
+            &[
+                ("setup_id", Text("setup-1")),
+                ("box_name", Text("Halo \"2\"")),
+                ("role", Text("worker")),
+                ("box_key_fingerprint", Text(&fingerprint)),
+                ("paired_by", Text("console code")),
+                ("box_challenge", Text(&challenge)),
+                ("reported_image_version", Text("2027.1")),
+                ("reported_image_digest", Text(&digest)),
+                ("reported_system_disk", Text("serial-A")),
+                ("route", Text("tested")),
+                ("replaces", Absent),
+            ],
+        );
+        let overlong = "x".repeat(MAX_TEXT_BYTES);
+        let act = CairnosJoin {
+            reported_image_version: &overlong,
+            ..act
+        };
+        assert_eq!(
+            encode_cairnos_join(&act, cairnos_audience(), cairnos_challenge()).err(),
+            Some(EncodingError::SummaryTooLong),
+        );
+    }
+
+    #[test]
+    fn cairnos_install_rejects_missing_or_duplicate_serials_and_overlong_text() {
+        let encode = |disks: &[CairnosDisk<'_>]| {
+            encode_cairnos_install(
+                &cairnos_install(disks),
+                cairnos_audience(),
+                cairnos_challenge(),
+                &[SYSTEM.serial, BUILDS.serial],
+            )
+        };
+        for serial in ["", "  ", "\0"] {
+            assert_eq!(
+                encode(&[CairnosDisk { serial, ..SYSTEM }]).err(),
+                Some(EncodingError::InvalidCairnosField("serial")),
+            );
+        }
+        assert_eq!(
+            encode(&[
+                SYSTEM,
+                CairnosDisk {
+                    serial: SYSTEM.serial,
+                    ..BUILDS
+                }
+            ])
+            .err(),
+            Some(EncodingError::DuplicateSerial),
+        );
+        assert_eq!(encode(&[]).err(), Some(EncodingError::EmptyErase));
+        let second_system = CairnosDisk {
+            use_: CairnosDiskUse::System,
+            ..BUILDS
+        };
+        for disks in [&[BUILDS][..], &[SYSTEM, second_system]] {
+            assert_eq!(encode(disks).err(), Some(EncodingError::SystemDiskCount));
+        }
+        let system = [SYSTEM];
+        let act = cairnos_install(&system);
+        assert_eq!(
+            encode_cairnos_install(
+                &act,
+                cairnos_audience(),
+                cairnos_challenge(),
+                &[SYSTEM.serial, SYSTEM.serial]
+            )
+            .err(),
+            Some(EncodingError::DuplicateSerial),
+        );
+        assert_eq!(
+            encode_cairnos_install(
+                &act,
+                cairnos_audience(),
+                cairnos_challenge(),
+                &[BUILDS.serial]
+            )
+            .err(),
+            Some(EncodingError::MissingDiskSerial),
+        );
+
+        let nearly_full = "a".repeat(MAX_TEXT_BYTES - 100);
+        assert_eq!(
+            encode(&[CairnosDisk {
+                model: &nearly_full,
+                ..SYSTEM
+            }])
+            .err(),
+            Some(EncodingError::SummaryTooLong),
+        );
+        let oversized_after_escaping = "%".repeat(MAX_TEXT_BYTES / 2);
+        assert_eq!(
+            encode(&[CairnosDisk {
+                model: &oversized_after_escaping,
+                ..SYSTEM
+            }])
+            .err(),
+            Some(EncodingError::FieldTooLong("model")),
+        );
     }
 
     #[test]

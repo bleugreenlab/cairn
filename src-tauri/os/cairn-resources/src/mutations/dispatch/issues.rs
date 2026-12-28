@@ -1144,7 +1144,7 @@ fn parse_create_execution_spec(
         )
     })?;
     if let Some(refusal) =
-        cairn_core::tenets::filing_tenet_keys_refusal(Some(value), "payload.execution.")
+        cairn_tenets::filing_tenet_keys_refusal(Some(value), "payload.execution.")
     {
         return Err(build_failure(index, item, refusal));
     }
@@ -1271,7 +1271,6 @@ mod tests {
         let root = temp.keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         OrchestratorBuilder::new(

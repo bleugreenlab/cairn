@@ -564,6 +564,20 @@ impl From<DecisionRecord> for Decision {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecisionFailure {
+    Unanswerable(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for DecisionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unanswerable(text) | Self::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionNode {

@@ -1,4 +1,3 @@
-use crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
 use crate::fleet::DrainProjectionFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
@@ -58,14 +57,14 @@ pub async fn seed_parkable_run(orch: &Orchestrator) {
         "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at) VALUES ('i','p',1,'T','active',1,1)",
         "INSERT INTO executions (id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES ('e','recipe','i','p','running',1,1)",
         "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('job-1','e','i','p','Builder','running',1,1,'builder')",
-        "INSERT INTO sessions (id,job_id,status,backend_id,backend,created_at,updated_at) VALUES ('session-1','job-1','open','handle-1','openrouter',1,1)",
+        "INSERT INTO sessions (id,job_id,status,backend_id,backend,created_at,updated_at) VALUES ('session-1','job-1','open','handle-1','claude',1,1)",
         "INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at) VALUES ('run-1','i','p','job-1','live','session-1',1,1)",
         "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES ('pred-turn','session-1','run-1','job-1',1,'running','initial',1,1)",
         "UPDATE jobs SET current_session_id='session-1', current_turn_id='pred-turn' WHERE id='job-1'",
     ] {
         local.execute(sql, ()).await.unwrap();
     }
-    register_live_run(orch, OPENROUTER_BACKEND_KEY);
+    register_live_run(orch, "claude");
 }
 
 pub async fn carried_by_codex(orch: &Orchestrator) {

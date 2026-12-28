@@ -33,7 +33,7 @@ fn account(id: &DeploymentId) -> String {
 
 fn entry(account: &str) -> Result<keyring::Entry, String> {
     #[cfg(any(test, feature = "test-utils"))]
-    crate::config::secrets::mock_keychain::install();
+    crate::security::secret_store_migration::mock_keychain::install();
     keyring::Entry::new(
         &format!(
             "computer.cairn.inference-deployment.{}",

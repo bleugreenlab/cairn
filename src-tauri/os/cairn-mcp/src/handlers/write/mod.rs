@@ -16,6 +16,7 @@ use self::file_mutations::{
 };
 use self::preview::{handle_apply_change, preview_change};
 use cairn_common::authorization::AuthorityRequest;
+use cairn_common::pr_action::PrAction;
 use cairn_core::internal::callback::target::{target_family, target_is_rebase, TargetFamily};
 use cairn_core::internal::callback::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use cairn_core::internal::callback::write_report::{
@@ -54,15 +55,22 @@ fn pr_action_item_index(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
 ) -> Option<usize> {
     changes.iter().position(|item| {
+        let Some(action) = item
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("action"))
+        else {
+            return false;
+        };
         item.mode == ChangeMode::Patch
-            && item
-                .payload
-                .as_ref()
-                .is_some_and(|payload| payload.get("action").is_some())
             && cairn_uri::parse_uri(&item.target)
                 .and_then(|parsed| cairn_uri::delegate_thread_descendant(parsed).ok())
-                .is_some_and(|resource| {
-                    matches!(resource, cairn_uri::CairnResource::NodeArtifact { .. })
+                .is_some_and(|resource| match resource {
+                    cairn_uri::CairnResource::NodeArtifact { .. } => true,
+                    cairn_uri::CairnResource::Node { .. } => {
+                        action.as_str().and_then(PrAction::parse).is_some()
+                    }
+                    _ => false,
                 })
     })
 }
@@ -1623,7 +1631,7 @@ async fn handle_write_attempt(
             return deny_change(
                 &payload.changes,
                 index,
-                "Refusing a pull-request action (merge, close, refresh, publish) in a batch with file edits: it pushes or merges through the project's version-control store, whose lock this batch's file commit holds until it seals. Nothing in this batch was applied. Send the file edits with their commit_msg as one write, then the action as its own write: write({changes:[{target:\"cairn:~/create-pr\",mode:\"patch\",payload:{action:\"publish\"}}]}).".to_string(),
+                "Refusing a pull-request action in a batch with file edits: it pushes or merges through the project's version-control store, whose lock this batch's file commit holds until it seals. Nothing in this batch was applied. Send the file edits with their commit_msg as one write, then the action as its own write: write({changes:[{target:\"cairn:~/create-pr\",mode:\"patch\",payload:{action:\"publish\"}}]}).".to_string(),
             );
         }
     }
@@ -3993,7 +4001,7 @@ fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome:
 
 #[cfg(test)]
 mod pr_action_item_tests {
-    use super::pr_action_item_index;
+    use super::{pr_action_item_index, PrAction};
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
     use serde_json::json;
 
@@ -4006,8 +4014,9 @@ mod pr_action_item_tests {
     }
 
     #[test]
-    fn only_an_artifact_patch_carrying_action_is_a_pull_request_action() {
+    fn only_a_patch_carrying_a_pull_request_action_is_one() {
         let artifact = "cairn://p/chg/1/1/builder/create-pr";
+        let node = "cairn://p/chg/1/1/pr";
         let changes = [
             item(
                 "file:a.txt",
@@ -4025,10 +4034,16 @@ mod pr_action_item_tests {
                 ChangeMode::Patch,
                 json!({"action": "replay"}),
             ),
+            item(node, ChangeMode::Patch, json!({"action": "stop"})),
+            item(node, ChangeMode::Patch, json!({"action": "retry"})),
             item(artifact, ChangeMode::Patch, json!({"action": "publish"})),
         ];
-        assert_eq!(pr_action_item_index(&changes), Some(4));
-        assert_eq!(pr_action_item_index(&changes[..4]), None);
+        assert_eq!(pr_action_item_index(&changes), Some(6));
+        assert_eq!(pr_action_item_index(&changes[..6]), None);
+        for action in PrAction::ALL {
+            let change = item(node, ChangeMode::Patch, json!({"action": action.as_str()}));
+            assert_eq!(pr_action_item_index(&[change]), Some(0), "{action:?}");
+        }
     }
 }
 

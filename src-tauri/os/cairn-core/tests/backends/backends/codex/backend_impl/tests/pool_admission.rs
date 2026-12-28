@@ -14,17 +14,15 @@ async fn config_as(orch: &Orchestrator, start: SessionStart) -> SessionConfig {
 }
 
 async fn launch_start(orch: &Orchestrator, config: SessionConfig) -> Result<(), String> {
-    let orch = orch.clone();
-    tokio::task::spawn_blocking(move || {
+    launch_attached(orch, move |orch| {
         launch::start_session(
-            &orch,
+            orch,
             "codex",
             backend_for_name(Some("codex")).as_ref(),
             config,
         )
     })
     .await
-    .unwrap()
 }
 
 fn admit_slot(orch: &Orchestrator, config: &SessionConfig) -> (String, impl Sized) {
@@ -293,6 +291,490 @@ async fn a_resumed_session_opens_on_the_server_admission_pinned() {
     assert_only_open(&scripted, "thread/resume", "thread-s");
 }
 
+async fn pool_text(orch: &Orchestrator, sql: &str) -> Option<String> {
+    orch.db.local.query_opt_text(sql, ()).await.unwrap()
+}
+
+async fn becomes(orch: &Orchestrator, sql: &str, wanted: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let found = pool_text(orch, sql).await;
+        if found.as_deref() == Some(wanted) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{sql}: {found:?}, not {wanted}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn deliver(orch: &Orchestrator, method: &str, mut params: serde_json::Value) {
+    let attachment = orch.process_state.pooled_attachment("run-pool").unwrap();
+    params["threadId"] = attachment.thread_id().into();
+    attachment
+        .server()
+        .router()
+        .deliver(serde_json::json!({"method": method, "params": params}));
+}
+
+fn prepared_new() -> PreparedSessionStart {
+    PreparedSessionStart::New {
+        session_id: "session-pool".into(),
+    }
+}
+
+const START_MARKER: &str =
+    "SELECT turn_id FROM events WHERE event_type='system:codex_goal_turn_started'";
+
+const ACTIVE_LEASE: &str =
+    "SELECT provider_turn_id FROM codex_watchdog_leases WHERE state='active'";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_turn_attaches_whether_its_start_is_early_or_lost() {
+    for (start, goal_turn) in [
+        (prepared_new(), Some("goal-turn")),
+        (prepared_resume(), Some("goal-turn")),
+        (prepared_new(), None),
+    ] {
+        let provider_turn = goal_turn.unwrap_or("turn-1");
+        let (orch, _, scripted) = pooled_fixture().await;
+        *scripted.goal_turn.lock().unwrap() = goal_turn.map(|id| GoalTurnAtOpen {
+            id,
+            then: Vec::new(),
+            steered: true,
+        });
+        orch.db
+            .local
+            .execute(
+                "UPDATE jobs SET task_description = 'Do the work' WHERE id = 'job-pool'",
+                (),
+            )
+            .await
+            .unwrap();
+        drain_start(&orch, start).await;
+        assert!(scripted
+            .sent_to(0)
+            .iter()
+            .any(|sent| sent["method"] == "thread/goal/set"));
+        becomes(&orch, START_MARKER, "turn-pool").await;
+        becomes(&orch, ACTIVE_LEASE, provider_turn).await;
+        orch.db
+            .local
+            .execute(
+                r#"INSERT INTO queued_messages(id, job_id, content, delivery, created_at, operator_author_provenance)
+                   VALUES('queued-mid-turn','job-pool','READ-THIS-NEXT','queue',1,
+                          '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}')"#,
+                (),
+            )
+            .await
+            .unwrap();
+        let item = serde_json::json!({
+            "id": "call-1", "type": "commandExecution", "command": "true", "cwd": "/tmp",
+            "aggregatedOutput": "done", "exitCode": 0, "status": "completed"
+        });
+        for method in ["item/started", "item/completed"] {
+            deliver(
+                &orch,
+                method,
+                serde_json::json!({"turnId": provider_turn, "item": item}),
+            );
+        }
+        becomes(
+            &orch,
+            "SELECT turn_id FROM events WHERE event_type='tool_result'",
+            "turn-pool",
+        )
+        .await;
+        deliver(
+            &orch,
+            "turn/completed",
+            serde_json::json!({"turn": {"id": provider_turn, "status": "completed"}}),
+        );
+        becomes(
+            &orch,
+            "SELECT state FROM turns WHERE id='turn-pool'",
+            "complete",
+        )
+        .await;
+        let delivered = eventually(|| {
+            scripted.sent_to(0).iter().any(|sent| {
+                sent["method"] == "turn/start"
+                    && sent["params"]["input"]
+                        .to_string()
+                        .contains("READ-THIS-NEXT")
+            })
+        });
+        let sent: Vec<_> = scripted
+            .sent_to(0)
+            .into_iter()
+            .filter(|sent| sent["method"] == "turn/start")
+            .map(|sent| sent["params"]["input"].to_string())
+            .collect();
+        assert!(
+            delivered,
+            "the queued message opens the next turn: {sent:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_turn_that_ended_before_the_prompt_leaves_only_its_usage() {
+    let (orch, _, scripted) = pooled_fixture().await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET task_description = 'Do the work' WHERE id = 'job-pool'",
+            (),
+        )
+        .await
+        .unwrap();
+    let on_thread = |method: &str, mut params: serde_json::Value| {
+        params["threadId"] = "thread-fresh".into();
+        serde_json::json!({"method": method, "params": params})
+    };
+    let item = serde_json::json!({
+        "id": "goal-call", "type": "commandExecution", "command": "true", "cwd": "/tmp",
+        "aggregatedOutput": "goal", "exitCode": 0, "status": "completed"
+    });
+    let usage = serde_json::json!({"inputTokens": 41, "outputTokens": 7, "totalTokens": 48});
+    *scripted.goal_turn.lock().unwrap() = Some(GoalTurnAtOpen {
+        id: "goal-turn",
+        then: vec![
+            on_thread(
+                "item/started",
+                serde_json::json!({"turnId": "goal-turn", "item": item}),
+            ),
+            on_thread(
+                "item/completed",
+                serde_json::json!({"turnId": "goal-turn", "item": item}),
+            ),
+            on_thread(
+                "thread/tokenUsage/updated",
+                serde_json::json!({"turnId": "goal-turn", "tokenUsage": {"last": usage, "total": usage}}),
+            ),
+            on_thread(
+                "turn/completed",
+                serde_json::json!({"turn": {"id": "goal-turn", "status": "completed"}}),
+            ),
+        ],
+        steered: false,
+    });
+    drain_start(&orch, prepared_new()).await;
+    becomes(&orch, ACTIVE_LEASE, "turn-1").await;
+    becomes(
+        &orch,
+        "SELECT CAST(output_tokens AS TEXT) FROM events WHERE event_type='result:success'",
+        "7",
+    )
+    .await;
+    for (sql, expected) in [
+        ("SELECT state FROM turns WHERE id='turn-pool'", "running"),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE event_type IN ('assistant','tool_result')",
+            "0",
+        ),
+        (ACTIVE_LEASE, "turn-1"),
+    ] {
+        assert_eq!(pool_text(&orch, sql).await.as_deref(), Some(expected), "{sql}");
+    }
+    deliver(
+        &orch,
+        "turn/completed",
+        serde_json::json!({"turn": {"id": "turn-1", "status": "completed"}}),
+    );
+    becomes(
+        &orch,
+        "SELECT state FROM turns WHERE id='turn-pool'",
+        "complete",
+    )
+    .await;
+}
+
+fn reports_turns(
+    scripted: &ScriptedAppServer,
+    read: impl FnMut() -> Vec<serde_json::Value> + Send + 'static,
+) {
+    *scripted.on_thread_read.lock().unwrap() = Some(Box::new(read));
+}
+
+async fn assert_run_untouched(orch: &Orchestrator, why: &str) {
+    let run = "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id='run-pool'";
+    assert_eq!(
+        pool_text(orch, run).await.as_deref(),
+        Some("live:"),
+        "{why}"
+    );
+    assert!(
+        orch.process_state.pooled_attachment("run-pool").is_some(),
+        "{why}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_or_successor_that_appears_during_the_probe_stops_the_sweep() {
+    const GENERATION: &str = "SELECT generation || ':' || state FROM codex_watchdog_leases";
+    for (successor, reader_gone) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("successor={successor} reader_gone={reader_gone}");
+        let (orch, _, scripted) = pooled_fixture().await;
+        drain_start(&orch, prepared_new()).await;
+        becomes(&orch, ACTIVE_LEASE, "turn-1").await;
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE codex_watchdog_leases SET state='disarmed', armed_at=0, generation='sampled'",
+            )
+            .await
+            .unwrap();
+        let gone = reader_gone.then(|| orch.process_state.attach_requests.listen("run-pool").0);
+        let probed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (during, seen) = (orch.clone(), probed.clone());
+        reports_turns(&scripted, move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            if successor {
+                let identity = during
+                    .process_state
+                    .capture_process_identity("run-pool")
+                    .unwrap();
+                during
+                    .process_state
+                    .begin_turn_if_identity(&identity, "turn-next")
+                    .unwrap();
+            } else {
+                let db = during.db.local.clone();
+                cairn_core_base::storage::run_db_blocking(move || async move {
+                    db.execute_script(
+                        "UPDATE codex_watchdog_leases SET state='active', generation='newer'",
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
+                .unwrap();
+            }
+            Vec::new()
+        });
+        sweep_unattached(&orch).await;
+        assert!(probed.load(std::sync::atomic::Ordering::SeqCst), "{case}");
+        assert_run_untouched(&orch, &case).await;
+        let lease = if successor {
+            "sampled:disarmed"
+        } else {
+            "newer:active"
+        };
+        assert_eq!(
+            pool_text(&orch, GENERATION).await.as_deref(),
+            Some(lease),
+            "{case}"
+        );
+        drop(gone);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_turn_nobody_can_attach_ends_once_codex_itself_goes_silent() {
+    use std::time::Duration;
+    for reader_gone in [true, false] {
+        let (orch, _, scripted) = pooled_fixture().await;
+        drain_start(&orch, prepared_new()).await;
+        becomes(&orch, ACTIVE_LEASE, "turn-1").await;
+        orch.db
+            .local
+            .execute_script("DELETE FROM codex_watchdog_leases")
+            .await
+            .unwrap();
+        let (_token, requests) = orch.process_state.attach_requests.listen("run-pool");
+        let _unanswered = (!reader_gone).then_some(requests);
+        let live = || vec![serde_json::json!({"id": "turn-1", "status": "inProgress"})];
+        let tool = serde_json::json!({
+            "turnId": "turn-1",
+            "item": {"id": "native", "type": "commandExecution", "command": "true", "cwd": "/tmp",
+                     "aggregatedOutput": "", "exitCode": 0, "status": "completed"}
+        });
+
+        reports_turns(&scripted, live);
+        deliver(&orch, "item/started", tool.clone());
+        assert_eq!(sweep_stalled_after(&orch, Duration::ZERO).await, 1);
+        assert_run_untouched(&orch, "a running tool may be silent").await;
+        deliver(&orch, "item/completed", tool);
+
+        if reader_gone {
+            let limit = Duration::from_secs(1);
+            tokio::time::sleep(limit + Duration::from_millis(100)).await;
+            let during = orch.clone();
+            reports_turns(&scripted, move || {
+                deliver(
+                    &during,
+                    "item/agentMessage/delta",
+                    serde_json::json!({"turnId": "turn-1", "delta": "working"}),
+                );
+                live()
+            });
+            assert_eq!(sweep_stalled_after(&orch, limit).await, 1);
+            assert_run_untouched(&orch, "Codex worked during the probe").await;
+            reports_turns(&scripted, live);
+        }
+
+        assert_eq!(sweep_stalled_after(&orch, Duration::ZERO).await, 1);
+        becomes(
+            &orch,
+            "SELECT exit_reason FROM runs WHERE id='run-pool'",
+            "watchdog_arm_failed",
+        )
+        .await;
+        becomes(
+            &orch,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM turns WHERE state='running'",
+            "0",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_takes_an_unconfirmed_delivery_only_once_codex_announces_its_turn() {
+    use std::time::Duration;
+    for recordable in [true, false] {
+        let (orch, _scripted) = lose_cold_opening_with(recordable).await;
+        let unconfirmed = if recordable { "failed" } else { "running" };
+        let (_token, gone) = orch.process_state.attach_requests.listen("run-pool");
+        drop(gone);
+        assert_eq!(turn_state(&orch, "turn-pool").await, unconfirmed);
+        assert_eq!(sweep_stalled_after(&orch, Duration::ZERO).await, 0);
+        assert_eq!(turn_state(&orch, "turn-pool").await, unconfirmed);
+        assert_run_untouched(&orch, "its own recovery still holds the delivery").await;
+
+        deliver(
+            &orch,
+            "turn/started",
+            serde_json::json!({"turn": {"id": "turn-late", "status": "inProgress"}}),
+        );
+        becomes(&orch, ACTIVE_LEASE, "turn-late").await;
+        let adopted = orch.process_state.get_current_turn_id("run-pool").unwrap();
+        assert_eq!(adopted == "turn-pool", !recordable);
+        assert_eq!(sweep_stalled_after(&orch, Duration::ZERO).await, 0);
+        assert_run_untouched(&orch, "an adopted turn is watched like any other").await;
+
+        orch.db
+            .local
+            .execute_script("DELETE FROM codex_watchdog_leases")
+            .await
+            .unwrap();
+        assert_eq!(sweep_stalled_after(&orch, Duration::ZERO).await, 1);
+        assert_eq!(turn_state(&orch, &adopted).await, "interrupted");
+        if !recordable {
+            turn_writes(&orch, "DROP TRIGGER unrecordable_failure").await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                turn_state(&orch, &adopted).await,
+                "interrupted",
+                "the late record of the lost delivery does not end the turn again"
+            );
+        }
+    }
+}
+
+async fn sweep_unattached(orch: &Orchestrator) -> usize {
+    use cairn_core::internal::orchestrator::lifecycle::STALLED_AFTER;
+    sweep_stalled_after(orch, STALLED_AFTER).await
+}
+
+async fn sweep_stalled_after(orch: &Orchestrator, stalled_after: std::time::Duration) -> usize {
+    use cairn_core::internal::orchestrator::lifecycle::{
+        sweep_unattached_codex_turns_at, UNATTACHED_GRACE_SECS,
+    };
+    let orch = orch.clone();
+    let later = chrono::Utc::now().timestamp() + UNATTACHED_GRACE_SECS + 1;
+    tokio::task::spawn_blocking(move || {
+        sweep_unattached_codex_turns_at(&orch, later, stalled_after)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_turn_without_a_lease_is_attached_and_ended_only_when_nothing_can_attach_it() {
+    let (orch, _, scripted) = pooled_fixture().await;
+    drain_start(&orch, prepared_new()).await;
+    becomes(&orch, ACTIVE_LEASE, "turn-1").await;
+    let run = |sql: &'static str| {
+        let db = orch.db.local.clone();
+        async move { db.execute_script(sql).await.unwrap() }
+    };
+    assert_eq!(sweep_unattached(&orch).await, 0, "a watched turn is left");
+
+    run("UPDATE codex_watchdog_leases SET state='disarmed'").await;
+    assert_eq!(
+        sweep_unattached(&orch).await,
+        0,
+        "a lease released on purpose is left"
+    );
+
+    run("DELETE FROM codex_watchdog_leases").await;
+    let claim = orch.claim_job_launch("job-pool", "run-pool");
+    assert_eq!(sweep_unattached(&orch).await, 0, "a launch in flight");
+    drop(claim);
+    run("INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,created_at)
+         VALUES('w','job-pool','run-pool','session-pool','turn-pool','call','{}',1)")
+    .await;
+    assert_eq!(sweep_unattached(&orch).await, 0, "a parked wait");
+    run("DELETE FROM agent_waits;
+         INSERT INTO tool_calls(id,job_id,run_id,number,verb,payload_bytes,received_ms,expires_ms)
+         VALUES('c','job-pool','run-pool',1,'run',0,1,1)")
+    .await;
+    assert_eq!(sweep_unattached(&orch).await, 0, "a call being answered");
+    run("DELETE FROM tool_calls").await;
+
+    assert_eq!(sweep_unattached(&orch).await, 1);
+    becomes(&orch, ACTIVE_LEASE, "turn-1").await;
+    assert_eq!(
+        pool_text(&orch, "SELECT state FROM turns WHERE id='turn-pool'")
+            .await
+            .as_deref(),
+        Some("running"),
+        "an attached turn keeps working"
+    );
+
+    run("DELETE FROM codex_watchdog_leases").await;
+    let live = || vec![serde_json::json!({"id": "turn-1", "status": "inProgress"})];
+    reports_turns(&scripted, live);
+    let (_silent, unread) = orch.process_state.attach_requests.listen("run-pool");
+    for _ in 0..3 {
+        assert_eq!(sweep_unattached(&orch).await, 1);
+    }
+    assert_run_untouched(&orch, "a slow reader proves nothing about a live turn").await;
+    reports_turns(&scripted, Vec::new);
+    assert_eq!(sweep_unattached(&orch).await, 1);
+    assert_run_untouched(&orch, "a slow reader may still hold the turn's end").await;
+    drop(unread);
+    reports_turns(&scripted, live);
+    for _ in 0..3 {
+        assert_eq!(sweep_unattached(&orch).await, 1);
+    }
+    assert_run_untouched(&orch, "Codex still runs the turn").await;
+
+    reports_turns(&scripted, Vec::new);
+    assert_eq!(sweep_unattached(&orch).await, 1);
+    becomes(
+        &orch,
+        "SELECT exit_reason FROM runs WHERE id='run-pool'",
+        "watchdog_arm_failed",
+    )
+    .await;
+    becomes(
+        &orch,
+        "SELECT CAST(COUNT(*) AS TEXT) FROM turns WHERE state='running'",
+        "0",
+    )
+    .await;
+    becomes(
+        &orch,
+        "SELECT wake FROM attention_pushes WHERE key='codex-unwatched:run-pool'",
+        "passive",
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_whose_thread_is_gone_starts_fresh_on_the_same_slot() {
     let (orch, _, scripted) = pooled_fixture().await;
@@ -396,7 +878,11 @@ async fn a_watchdog_recovery_resume_opens_where_admitted() {
 async fn loss_recovery_takes_a_ticket_on_a_live_server() {
     let (orch, _, scripted) = pooled_fixture().await;
     let lost = drain_start(&orch, prepared_resume()).await;
-    orch.process_state.set_current_turn_id("run-pool", None);
+    let registration = orch
+        .process_state
+        .capture_process_identity("run-pool")
+        .unwrap();
+    make_idle(&orch).await;
     let before = scripted.servers_started();
     scripted.streams.lock().unwrap().clear();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -431,6 +917,20 @@ async fn loss_recovery_takes_a_ticket_on_a_live_server() {
     assert_eq!(scripted.servers_started(), before + 1);
     assert_eq!(opens(&scripted, 0), [pair("thread/resume", "thread-s")]);
     assert_eq!(opens(&scripted, 1), [pair("thread/resume", "thread-s")]);
+
+    let late = orch.clone();
+    let ended = tokio::task::spawn_blocking(move || {
+        cairn_core::internal::orchestrator::lifecycle::end_unwatched_codex_run(
+            &late,
+            &late.db.local,
+            &registration,
+            "the lost reader could not arm its watchdog",
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended, Ok(false));
+    assert_run_untouched(&orch, "a lost reader cannot end its successor").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

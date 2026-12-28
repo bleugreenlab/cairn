@@ -1150,34 +1150,20 @@ esac
     std::fs::write(ws.join("change.txt"), "repair\n").unwrap();
     jj::seal(&jj::environment(&bin, &config), &ws, "repair", None).unwrap();
     use cairn_core::internal::execution::actions::{complete_action_run, execute_action_node};
-    use cairn_core::models::{ExecutionSettings, ExecutionSnapshot, RecipeDefinition};
-    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
-        r#"cairnVersion: 1
-name: Branch follow-up
-execution:
-  deliver:
-    pr: true
-    artifact:
-      artifact: repair-result
-      confirm: false
-      schema:
-        type: object
-        required: [outcome, reason]
-        properties:
-          outcome: {type: string, enum: [repaired, declined]}
-          reason: {type: string}
-  plan: false
-  review: {rounds: 1}
-  team: false
-"#,
-    )
-    .unwrap() else {
-        panic!("expected an execution preset");
-    };
-    let settings = ExecutionSettings::default()
-        .resolve(&preset.execution)
-        .unwrap();
-    let recipe = preset.compile(&settings, None).unwrap();
+    use cairn_core::models::{ExecutionGraphSpec, ExecutionSnapshot};
+    let (_, recipe) = ExecutionGraphSpec::compiled_for_test(
+        "Branch follow-up",
+        serde_json::json!({
+            "deliver": {"pr": true, "artifact": {
+                "artifact": "repair-result", "confirm": false,
+                "schema": {"type": "object", "required": ["outcome", "reason"], "properties": {
+                    "outcome": {"type": "string", "enum": ["repaired", "declined"]},
+                    "reason": {"type": "string"}
+                }}
+            }},
+            "plan": false, "review": {"rounds": 1}, "team": false
+        }),
+    );
     let json = text_column(
         db,
         "SELECT snapshot FROM executions WHERE id = ?1",

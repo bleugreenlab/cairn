@@ -54,7 +54,7 @@ fn a_pack_item_kind_outside_the_library_kinds_names_them_all() {
     let slip = unknown(classify_uri("cairn://packs/core/agent/build"));
     assert_eq!(slip.nearest.as_deref(), Some("agents"));
     assert!(matches!(
-        malformed(classify_uri("cairn://packs/core/recipes")),
+        malformed(classify_uri("cairn://packs/core/agents")),
         MalformedUri::Incomplete { .. }
     ));
 }

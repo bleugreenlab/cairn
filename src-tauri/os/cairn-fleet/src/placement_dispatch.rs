@@ -2027,6 +2027,7 @@ impl<H> FleetRuntime<H> {
         self.queue
             .record_memory_charges(entry_id, figured.memory_charges, unix_time_ms());
         if let Some((outcome, decision)) = refusal {
+            refused(self.withdraw_warm_handoff(&connections, &mut placing, &request.request_id));
             return JoinedPlacement::Refused(Box::new(PlacementRefusal { outcome, decision }));
         }
         if !PlacementScope::of(request).targeted() && !figured.candidates.is_empty() {
@@ -2048,6 +2049,11 @@ impl<H> FleetRuntime<H> {
                         format!("{:?}", candidate.hosted.as_ref().unwrap_or(&candidate.need))
                     })
                     .unwrap_or_default();
+                refused(self.withdraw_warm_handoff(
+                    &connections,
+                    &mut placing,
+                    &request.request_id,
+                ));
                 return JoinedPlacement::Refused(Box::new(PlacementRefusal {
                     outcome: crate::placement_record::executor_unavailable(format!(
                         "this work can never fit any announced machine while standing residents remain, even after running commands end: needs {need}"
@@ -2062,6 +2068,23 @@ impl<H> FleetRuntime<H> {
         placing.seat_reads += 1;
         let seat_read = placing.seat_reads;
         let reserve_from = seat.reserve_from(interactive, now, planned_reserve_from);
+        let unfinished = placing
+            .warm_handoffs
+            .get(&request.request_id)
+            .filter(|previous| {
+                request.pinned_executor_id.is_none()
+                    && execution_residency.is_none()
+                    && placing
+                        .pending
+                        .get(*previous)
+                        .and_then(|pending| pending.warm_home.as_ref())
+                        .is_some_and(|home| request.avoided_executor_ids.contains(home))
+            })
+            .cloned();
+        let mut room_refusals = match unfinished {
+            Some(_) => Vec::new(),
+            None => self.withdraw_warm_handoff(&connections, &mut placing, &request.request_id),
+        };
         let (deliveries, receiver) = mpsc::unbounded_channel();
         let warm_home = release_form(request).and(request.pinned_executor_id.clone());
         placing.pending.insert(
@@ -2110,19 +2133,6 @@ impl<H> FleetRuntime<H> {
             }
             placing.detached_homes.insert(entry_id.to_string(), home);
         }
-        let unfinished = placing
-            .warm_handoffs
-            .get(&request.request_id)
-            .filter(|previous| {
-                request.pinned_executor_id.is_none()
-                    && placing.pending[entry_id].execution_residency.is_none()
-                    && placing
-                        .pending
-                        .get(*previous)
-                        .and_then(|pending| pending.warm_home.as_ref())
-                        .is_some_and(|home| request.avoided_executor_ids.contains(home))
-            })
-            .cloned();
         if let Some(previous) = &unfinished {
             if let Some(home) = placing
                 .remove_pending(previous)
@@ -2131,16 +2141,19 @@ impl<H> FleetRuntime<H> {
                 placing.detached_homes.insert(entry_id.to_string(), home);
             }
         }
-        refused(
-            self.dispatch_locked(&connections, &mut placing, |core, mut admit, now| {
+        room_refusals.extend(self.dispatch_locked(
+            &connections,
+            &mut placing,
+            |core, mut admit, now| {
                 self.queue.set_seat(entry_id, snapshot, seat_read, now);
                 if let Some(previous) = unfinished {
                     core.resume_warm_handoff(&previous, waiting, now, &mut admit)
                 } else {
                     core.enqueue(waiting, now, &mut admit)
                 }
-            }),
-        );
+            },
+        ));
+        refused(room_refusals);
         self.reconsider_exhausted_peers(&connections, &mut placing, entry_id);
         let holds = entry_holds(&placing.core, entry_id);
         drop(placing);
@@ -2652,6 +2665,39 @@ impl<H> Drop for PendingSharedGrant<'_, H> {
 }
 
 impl<H> FleetRuntime<H> {
+    fn withdraw_warm_handoff(
+        &self,
+        connections: &HashMap<String, ExecutorConnectionState>,
+        placing: &mut PlacementState<H>,
+        request_id: &str,
+    ) -> Vec<String> {
+        let Some(stale) = placing.warm_handoffs.remove(request_id) else {
+            return Vec::new();
+        };
+        placing.remove_pending(&stale);
+        self.dispatch_locked(connections, placing, |core, mut admit, now| {
+            core.withdraw(&stale, now, &mut admit)
+        })
+    }
+
+    pub(crate) fn hold_warm_handoff(&self, request_id: &str, entry_id: &str) -> Vec<String> {
+        let connections = self.connections.lock();
+        let mut placing = self.lock_placing();
+        if !placing.pending.contains_key(entry_id)
+            || placing
+                .warm_handoffs
+                .get(request_id)
+                .is_some_and(|held| held == entry_id)
+        {
+            return Vec::new();
+        }
+        let room_refusals = self.withdraw_warm_handoff(&connections, &mut placing, request_id);
+        placing
+            .warm_handoffs
+            .insert(request_id.to_owned(), entry_id.to_owned());
+        room_refusals
+    }
+
     pub fn leave_dispatcher(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
         self.leave_dispatcher_with_handoff(entry_id, true, refused);
     }
@@ -4158,13 +4204,7 @@ impl<H> FleetRuntime<H> {
                     executor_name,
                     shortfall,
                 }) => {
-                    let mut placing = self.lock_placing();
-                    if placing.pending.contains_key(entry_id) {
-                        placing
-                            .warm_handoffs
-                            .insert(request.request_id.clone(), entry_id.to_string());
-                    }
-                    drop(placing);
+                    host.room_refused(self.hold_warm_handoff(&request.request_id, entry_id));
                     log::info!(
                         "placement: entry {entry_id} released from its warm home {home} to {executor_name}: {}",
                         shortfall.describe()

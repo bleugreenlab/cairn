@@ -705,16 +705,10 @@ mod tests {
             "agent",
             "---\nname: Project Builder\ndescription: Project implementation\n---\n\nUse the vocabulary from the project playbook.",
         );
-        let cairn_domain::RecipeDefinition::Preset(preset) = cairn_domain::RecipeDefinition::parse(
-            "cairnVersion: 1\nname: Project work\nexecution: {deliver: pr}",
-        )
-        .unwrap() else {
-            panic!("Expected a declarative preset");
-        };
-        let settings = cairn_domain::ExecutionSettings::default()
-            .resolve(&preset.execution)
-            .unwrap();
-        let recipe = preset.compile(&settings, None).unwrap();
+        let (settings, recipe) = cairn_domain::ExecutionGraphSpec::compiled_for_test(
+            "Project work",
+            serde_json::json!({"deliver": "pr"}),
+        );
         let provenance = cairn_domain::ExecutionProvenance {
             requested: Default::default(),
             resolved: cairn_domain::ResolvedExecution::Declarative {

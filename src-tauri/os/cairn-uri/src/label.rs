@@ -184,8 +184,6 @@ impl CairnResource {
             Self::Skill { skill_id, path } => with_path(workspace("Skill", Some(skill_id)), path),
             Self::Labels => "Labels".to_string(),
             Self::Label { label_id } => workspace("Label", Some(label_id)),
-            Self::Recipes => "Recipes".to_string(),
-            Self::Recipe { recipe_id } => workspace("Recipe", Some(recipe_id)),
             Self::Workflows => "Workflows".to_string(),
             Self::Workflow { workflow_id } => workspace("Workflow", Some(workflow_id)),
             Self::Routes => "Routes".to_string(),
@@ -356,6 +354,10 @@ impl CairnResource {
             Self::ProjectPullRequests { project } => in_project(project, "pull requests"),
             Self::ProjectMetrics { project } => in_project(project, "metrics"),
             Self::ProjectMetric { project, name } => in_project(project, format!("metric {name}")),
+            Self::ProjectRoadmaps { project } => in_project(project, "roadmaps"),
+            Self::ProjectRoadmap { project, slug } => {
+                in_project(project, format!("roadmap {slug}"))
+            }
             Self::ProjectSymbols { project, symbol } => in_project(project, symbol_leaf(symbol)),
             Self::ProjectSearch { project } => in_project(project, "search"),
             Self::ProjectReferences { project } => in_project(project, "references"),
@@ -368,10 +370,6 @@ impl CairnResource {
                 skill_id,
                 path,
             } => with_path(in_project(project, format!("skill {skill_id}")), path),
-            Self::ProjectRecipes { project } => in_project(project, "recipes"),
-            Self::ProjectRecipe { project, recipe_id } => {
-                in_project(project, format!("recipe {recipe_id}"))
-            }
             Self::ProjectWorkflows { project } => in_project(project, "workflows"),
             Self::ProjectWorkflow {
                 project,

@@ -1363,30 +1363,20 @@ mod tests {
     #[tokio::test]
     async fn dual_delivery_requires_approval_of_the_current_payload_at_the_same_head() {
         use crate::models::{
-            ExecutionPresetFile, ExecutionProvenance, ExecutionSettings, ExecutionSnapshot,
-            RecipeSnapshot, ResolvedExecution, TriggerContext, TriggerType,
+            ExecutionGraphSpec, ExecutionProvenance, ExecutionSnapshot, RecipeSnapshot,
+            ResolvedExecution, TriggerContext, TriggerType,
         };
 
         let db = migrated_db().await;
         seed_gated_execution(&db, &[], false).await;
-        let preset = ExecutionPresetFile {
-            cairn_version: 1,
-            name: "Dual delivery".into(),
-            description: None,
-            bundles: vec![],
-            system: false,
-            branch_targets: crate::models::default_branch_targets(),
-            execution: serde_json::from_value(serde_json::json!({
+        let (settings, recipe) = ExecutionGraphSpec::compiled_for_test(
+            "Dual delivery",
+            serde_json::json!({
                 "plan": false,
                 "review": true,
                 "deliver": {"pr": true, "artifact": {"artifact": "memo"}}
-            }))
-            .unwrap(),
-        };
-        let settings = ExecutionSettings::default()
-            .resolve(&preset.execution)
-            .unwrap();
-        let recipe = preset.compile(&settings, None).unwrap();
+            }),
+        );
         let reviewer = recipe
             .nodes
             .iter()

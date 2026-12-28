@@ -2428,6 +2428,7 @@ fn lease_item_at(
         command: command.to_string(),
         stream_id: format!("{requester}:{index}"),
         env: Vec::new(),
+        transport: Default::default(),
         verdict_environment_names: Vec::new(),
         timeout_ms: u64::try_from(command_timeout(lease.rule).as_millis()).unwrap_or(u64::MAX),
         executor: lease.rule.executor.clone(),

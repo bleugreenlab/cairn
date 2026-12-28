@@ -11,7 +11,9 @@ use cairn_core::execution::checks::{executor_base_content_bundle, executor_base_
 use cairn_core::execution::inputs::InputSelector;
 use cairn_core_base::jj::GraphFileChange;
 use cairn_core_base::storage::LocalDb;
-use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
+use cairn_fleet::check_declaration::{
+    ContentTransport, BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -34,7 +36,7 @@ async fn base_relative_transport(
     target: &str,
     check_name: &str,
     baseline_store: Option<(Arc<LocalDb>, String)>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<ContentTransport, String> {
     let change = resolve_base_relative_change(
         jj_binary_path,
         config_dir,
@@ -199,13 +201,11 @@ fn protocol(version: u32) -> String {
     )
 }
 
-fn value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    env.iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
+fn value<'a>(env: &'a ContentTransport, key: &str) -> Option<&'a str> {
+    env.get(key).map(AsRef::as_ref)
 }
 
-fn changed_paths(env: &[(String, String)]) -> BTreeSet<String> {
+fn changed_paths(env: &ContentTransport) -> BTreeSet<String> {
     value(env, CHANGED_FILES_CONTENT_ENV)
         .unwrap()
         .lines()
@@ -320,7 +320,7 @@ async fn stacked_child_is_measured_against_its_parent_branch() {
 
 const LINT_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n    - src/**\n";
 
-fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
+fn lint_entry(env: &ContentTransport, parser: &str) -> serde_json::Value {
     let document: serde_json::Value = serde_json::from_str(
         value(
             env,
@@ -503,7 +503,7 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
             Some((db.clone(), "project-a".to_string())),
         )
     };
-    let baseline = |env: &[(String, String)]| -> serde_json::Value { lint_entry(env, "eslint") };
+    let baseline = |env: &ContentTransport| -> serde_json::Value { lint_entry(env, "eslint") };
 
     let missing = baseline(&transport().await.unwrap());
     assert_eq!(

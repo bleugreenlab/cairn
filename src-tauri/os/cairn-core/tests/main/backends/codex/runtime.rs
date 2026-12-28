@@ -1882,7 +1882,7 @@ async fn a_goal_continuation_racing_the_terminal_handoff_never_becomes_work() {
         );
         assert_eq!(
             db.query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE event_type='system:codex_goal_turn_started'",
+                "SELECT COUNT(*) FROM events WHERE id='codex-goal-turn:p2'",
                 (),
             )
             .await

@@ -11,10 +11,10 @@ use cairn_tokenize::Family;
 use std::collections::{HashMap, HashSet};
 
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::tenets::{TenetOrigin, TenetStatus, TenetView};
 use cairn_core::threads::compaction::{self, ChildMark, EntrySource, RecordSections, TocEntry};
 use cairn_core::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_tenets::{TenetOrigin, TenetStatus, TenetView};
 
 use super::common::{job_status_icon, read_resource};
 use super::db_rows::RowPointers;
@@ -148,9 +148,10 @@ pub(crate) async fn compose_thread_seed_with_policy(
     hydrate_armed_merges(orch, db, &mut children).await;
     let place = match thread_id.as_deref() {
         Some(id) => format!(
-            "{}{}",
+            "{}{}{}",
             crate::child_threads::section(db, id).await,
-            crate::child_threads::requested_section(db, id).await
+            crate::child_threads::requested_section(db, id).await,
+            crate::roadmaps::seed_section(db, id).await
         ),
         None => String::new(),
     };
@@ -1509,7 +1510,7 @@ async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
                         project_id: &record.project_id,
                         project_key: &record.project_key,
                         own: &record.tenets,
-                        vectors: cairn_core::tenets::evidence::vectors::vector_db(db),
+                        vectors: cairn_tenets::evidence::vectors::vector_db(db),
                         now,
                     },
                 )
@@ -1821,7 +1822,7 @@ async fn relevance_rank(
     db: &LocalDb,
     input: &TenetSelection<'_>,
 ) -> Result<Option<Vec<RankedTenet>>, String> {
-    use cairn_core::tenets::evidence::vectors::{resource_vector, tenet_vectors_for};
+    use cairn_tenets::evidence::vectors::{resource_vector, tenet_vectors_for};
 
     let open_children = db
         .query_all(
@@ -1853,10 +1854,10 @@ async fn relevance_rank(
         return Ok(None);
     }
 
-    let approved = cairn_core::tenets::list(
+    let approved = cairn_tenets::list(
         db,
         input.project_id,
-        &cairn_core::tenets::TenetFilter {
+        &cairn_tenets::TenetFilter {
             statuses: vec![TenetStatus::Approved],
             ..Default::default()
         },
@@ -1896,7 +1897,7 @@ async fn relevance_rank(
             })
             .reduce(f32::max)
     };
-    let recent_since = input.now - cairn_core::tenets::evidence::RECENT_EVIDENCE_SECS;
+    let recent_since = input.now - cairn_tenets::evidence::RECENT_EVIDENCE_SECS;
     let score = |view: &TenetView, raw: f32| -> f32 {
         let recent = view
             .evidence
@@ -2169,7 +2170,7 @@ fn render_tenet_entry(view: &TenetView, from_thread: Option<&str>) -> String {
                     evidence.sign,
                     evidence.source_uri,
                     evidence.confidence,
-                    cairn_core::tenets::evidence::utc_date(evidence.evaluated_at, "%m-%d"),
+                    cairn_tenets::evidence::utc_date(evidence.evaluated_at, "%m-%d"),
                     if evidence.dismissal.is_some() {
                         ", dismissed"
                     } else {
@@ -3891,7 +3892,7 @@ mod tests {
     }
 
     fn tenet(number: i64, status: TenetStatus, text: &str) -> TenetView {
-        use cairn_core::tenets::{AnswerSource, TenetRow};
+        use cairn_tenets::{AnswerSource, TenetRow};
         let answered = status.has_verdict();
         let row = TenetRow {
             id: format!("t{number}"),
@@ -3903,9 +3904,9 @@ mod tests {
             rationale: None,
             status,
             verdict: answered.then_some(if status == TenetStatus::Declined {
-                cairn_core::tenets::Verdict::No
+                cairn_tenets::Verdict::No
             } else {
-                cairn_core::tenets::Verdict::Yes
+                cairn_tenets::Verdict::Yes
             }),
             comment: None,
             answered_by: None,
@@ -4298,6 +4299,52 @@ mod tests {
             .await;
         }
         ThreadFixture { db, thread_id }
+    }
+
+    #[tokio::test]
+    async fn the_seed_lists_led_roadmaps_and_own_open_slices_only() {
+        let fixture = thread_fixture("seed-roadmaps.db").await;
+        let (db, thread) = (&fixture.db, &fixture.thread_id);
+        assert_eq!(crate::roadmaps::seed_section(db, thread).await, "");
+        db.execute_script(format!(
+            "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('other-{thread}','p','other','active','none',1,1);
+             INSERT INTO roadmaps(id, project_id, slug, title, goal, lead_thread_id, status, created_at, updated_at)
+               VALUES ('r-led','p','led','Led one','g','{thread}','active',1,1),
+                      ('r-owned','p','owned','Owned one','g','other-{thread}','active',1,1),
+                      ('r-blocked','p','blocked','Blocked one','g','other-{thread}','active',1,1),
+                      ('r-paused','p','paused','Paused one','g','{thread}','paused',1,1);
+             INSERT INTO roadmap_slices(id, roadmap_id, slug, title, owner_thread_id, seq, ready_since, created_at, updated_at)
+               VALUES ('s-ready','r-owned','ready','Ready slice','{thread}',1,1,1,1),
+                      ('s-running','r-owned','running','Running slice','{thread}',2,NULL,1,1),
+                      ('s-first','r-blocked','first','First','other-{thread}',1,1,1,1),
+                      ('s-second','r-blocked','second','Second','{thread}',2,NULL,1,1);
+             INSERT INTO roadmap_slice_issues(slice_id, issue_id, attached_at) VALUES ('s-running','i-open',1);
+             INSERT INTO roadmap_slice_dependencies(slice_id, depends_on_slice_id) VALUES ('s-second','s-first');"
+        ))
+        .await
+        .unwrap();
+        let seed = compose_thread_seed(db, "job-thread", 100).await.unwrap();
+        let section = seed
+            .content
+            .split_once("## Roadmaps\n")
+            .unwrap_or_else(|| panic!("{}", seed.content))
+            .1
+            .split("\n## ")
+            .next()
+            .unwrap();
+        assert!(
+            section.contains("[Led one](cairn://p/prj/roadmaps/led), which you lead"),
+            "{section}"
+        );
+        assert!(section.contains("yours, ready since "), "{section}");
+        assert!(
+            section.contains("yours, in progress: Running slice (`running`)"),
+            "{section}"
+        );
+        for absent in ["Blocked one", "Paused one"] {
+            assert!(!section.contains(absent), "{section}");
+        }
     }
 
     async fn turn(db: &LocalDb, sequence: i64, user: &str, assistant: Option<&str>) {
@@ -6420,7 +6467,7 @@ mod tests {
     }
 
     fn with_recent_evidence(mut view: TenetView, at: i64) -> TenetView {
-        view.evidence.push(cairn_core::tenets::TenetEvidence {
+        view.evidence.push(cairn_tenets::TenetEvidence {
             source_uri: "cairn://p/prj/5012".into(),
             sign: "contradicts".into(),
             confidence: 0.82,

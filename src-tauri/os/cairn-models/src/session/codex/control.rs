@@ -68,6 +68,7 @@ impl CodexControl {
     }
 
     fn record_started_turn(&self, response: &Value) -> Result<(), String> {
+        self.client.thread_progress().touch(&self.thread_id);
         let turn_id = response
             .get("turn")
             .and_then(|turn| turn.get("id"))
@@ -169,6 +170,10 @@ impl CodexControl {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    pub fn silent_for(&self) -> Option<Duration> {
+        self.client.thread_progress().silent_for(&self.thread_id)
     }
 
     pub fn turns_in_progress(&self, deadline: Instant) -> Result<Vec<String>, String> {

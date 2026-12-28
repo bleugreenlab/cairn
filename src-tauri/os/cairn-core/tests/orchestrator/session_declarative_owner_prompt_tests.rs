@@ -2,7 +2,7 @@ use cairn_core::internal::orchestrator::session::{
     declarative_owner_base, declarative_owner_sections,
 };
 use cairn_domain::{
-    default_branch_targets, ExecutionPresetFile, ExecutionSettings, ExecutionSnapshot,
+    default_branch_targets, ExecutionGraphSpec, ExecutionSettings, ExecutionSnapshot,
     RecipeSnapshot, TriggerContext, TriggerType,
 };
 use serde_json::json;
@@ -94,31 +94,26 @@ fn owner_instructions_match_compiled_delivery_and_workflow_flags() {
         (json!({"pr": true, "artifact": artifact}), true, true),
     ] {
         for enabled in [false, true] {
-            let preset = ExecutionPresetFile {
-                cairn_version: 1,
-                name: "Owner fixture".into(),
-                description: None,
-                bundles: Vec::new(),
-                system: false,
-                branch_targets: default_branch_targets(),
-                execution: serde_json::from_value(json!({
-                    "deliver": delivery,
-                    "addons": if enabled && pr { vec!["plan", "team", "coordinate"] }
-                        else if enabled { vec!["plan", "team"] }
-                        else { vec![] },
-                    "review": if enabled { json!({"rounds": 2}) } else { json!(false) },
-                }))
-                .unwrap(),
-            };
-            let mut settings = ExecutionSettings::default()
-                .resolve(&preset.execution)
-                .unwrap();
+            let requested: ExecutionSettings = serde_json::from_value(json!({
+                "deliver": delivery,
+                "addons": if enabled && pr { vec!["plan", "team", "coordinate"] }
+                    else if enabled { vec!["plan", "team"] }
+                    else { vec![] },
+                "review": if enabled { json!({"rounds": 2}) } else { json!(false) },
+            }))
+            .unwrap();
+            let mut settings = ExecutionSettings::default().resolve(&requested).unwrap();
             settings.addons_pinned = settings
                 .addons
                 .iter()
                 .map(|id| cairn_config::addons::resolve_and_pin_addon(&roots, id).unwrap())
                 .collect();
-            let recipe = preset.compile(&settings, None).unwrap();
+            let recipe = ExecutionGraphSpec {
+                name: "Owner fixture".into(),
+                branch_targets: default_branch_targets(),
+            }
+            .compile(&settings, None)
+            .unwrap();
             let snapshot = ExecutionSnapshot::new(
                 RecipeSnapshot {
                     id: recipe.id,

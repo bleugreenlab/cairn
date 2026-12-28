@@ -96,13 +96,14 @@ pub fn filed_recipe_refusal(
 pub fn normalize_payload_keys(
     index: usize,
     item: &mut ChangeItem,
-    kind: ResourceKind,
+    resource: &cairn_uri::CairnResource,
 ) -> Result<Vec<Adjustment>, String> {
+    let kind = resource.kind();
     if let Some(refusal) = filed_recipe_refusal(kind, item.mode, item.payload.as_ref()) {
         return Err(refusal);
     }
     let mut adjustments = Vec::new();
-    match normalize_into(index, item, kind, &mut adjustments) {
+    match normalize_into(index, item, resource, &mut adjustments) {
         Ok(()) => Ok(adjustments),
         Err(error) => Err(cairn_common::adjustment::with_summary(error, &adjustments)),
     }
@@ -375,9 +376,10 @@ fn object_shape(parent: &KeySpec, field: &KeySpec) -> String {
 fn normalize_into(
     index: usize,
     item: &mut ChangeItem,
-    kind: ResourceKind,
+    resource: &cairn_uri::CairnResource,
     adjustments: &mut Vec<Adjustment>,
 ) -> Result<(), String> {
+    let kind = resource.kind();
     if let Some((mode, why)) = mode_meant(kind, item.mode) {
         adjustments.push(Adjustment::new(
             format!("changes[{index}].mode"),
@@ -638,13 +640,17 @@ fn normalize_into(
         Err(format!(
             "{} Example: {} Full contract: {}. Nothing was applied.",
             parts.join(" "),
-            specs[0].example,
-            full_contract_ref(kind, &item.target)
+            super::affordance::mutation_example(resource, specs[0]),
+            full_contract_ref(resource, &item.target)
         ))
     }
 }
 
-pub fn full_contract_ref(kind: ResourceKind, target: &str) -> String {
+pub fn full_contract_ref(resource: &cairn_uri::CairnResource, target: &str) -> String {
+    if let Some(reference) = super::affordance::thread_full_contract_ref(resource) {
+        return reference;
+    }
+    let kind = resource.kind();
     if cairn_common::contract::payload_keys_are_schema_resolved(kind) {
         let identity = target.split('?').next().unwrap_or(target);
         format!("{identity}?affordance=full")

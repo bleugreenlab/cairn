@@ -509,6 +509,62 @@ pub const CHECK_CONTENT_TRANSPORTS: [(&str, &str); 3] = [
     (LINT_BASELINE_CONTENT_ENV, LINT_BASELINE_ENV),
 ];
 
+// WHY: a base-content bundle runs to megabytes and a queued check is cloned at
+// every retry boundary, so clones share the payload rather than copy it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentTransport(Vec<(String, std::sync::Arc<str>)>);
+
+impl ContentTransport {
+    pub fn get(&self, content_env: &str) -> Option<&std::sync::Arc<str>> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == content_env)
+            .map(|(_, contents)| contents)
+    }
+
+    pub fn entries(&self) -> Vec<(&str, &str)> {
+        self.0
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.as_ref()))
+            .collect()
+    }
+
+    pub fn to_env(&self) -> Vec<(String, String)> {
+        self.0
+            .iter()
+            .map(|(name, contents)| (name.clone(), contents.to_string()))
+            .collect()
+    }
+
+    pub fn only(&self, keep: impl Fn(&str) -> bool) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|(name, _)| keep(name))
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+impl Extend<(String, String)> for ContentTransport {
+    fn extend<I: IntoIterator<Item = (String, String)>>(&mut self, entries: I) {
+        self.0.extend(
+            entries
+                .into_iter()
+                .map(|(name, contents)| (name, contents.into())),
+        );
+    }
+}
+
+impl From<Vec<(String, String)>> for ContentTransport {
+    fn from(entries: Vec<(String, String)>) -> Self {
+        let mut transport = Self::default();
+        transport.extend(entries);
+        transport
+    }
+}
+
 // WHY: macOS sandboxes do not nest; declared checks keep the branch credential boundary without the agent fence.
 pub const CHECK_CADENCE_SANDBOX_MODE: ProcessSandboxMode = ProcessSandboxMode::BranchCode;
 pub const WRITE_CHECK_SILENCE_BOUND_MS: u64 = 15 * 60 * 1_000;

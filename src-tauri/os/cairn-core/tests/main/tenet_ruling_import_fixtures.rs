@@ -6,10 +6,10 @@
 use crate::common;
 use crate::common::orchestrator;
 use cairn_common::identity::PrincipalRef;
-use cairn_core::tenets::{AnswerSource, TenetOrigin, TenetStatus};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_tenets::{AnswerSource, TenetOrigin, TenetStatus};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 

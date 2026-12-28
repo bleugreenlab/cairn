@@ -56,7 +56,9 @@ pub trait CodexHost: Send + Sync {
         &self,
         provider_turn_id: &str,
         registration: &ProcessIdentity,
+        unattached: Option<&ProcessTurnOwner>,
     ) -> Result<Option<GoalTurnAdmission>, String>;
+    fn still_unattached(&self, owner: &ProcessTurnOwner) -> bool;
     fn interrupt(
         &self,
         identity: &ProcessIdentity,
@@ -74,7 +76,12 @@ pub trait CodexHost: Send + Sync {
         owner: Option<&ProcessTurnOwner>,
         evidence: &str,
     ) -> RefusedHandoff;
-    fn watchdog_arm_failed(&self, evidence: &str) -> Result<(), String>;
+    fn watchdog_arm_failed(
+        &self,
+        registration: &ProcessIdentity,
+        evidence: &str,
+    ) -> Result<(), String>;
+    fn cairn_turn_is_running(&self, turn_id: &str) -> bool;
 
     fn recover_watchdog(
         &self,
@@ -141,6 +148,7 @@ use super::events::{
 };
 use super::json_string;
 use super::protocol::StreamingState;
+use crate::agent_process::attach_requests::AttachRequest;
 use crate::agent_process::completion::{CodexTurnContext, TurnFailureDisposition};
 use crate::agent_process::completion::{
     ProviderInterruption, SessionLifetime, SessionTurnCompletion, SessionTurnOutcome,
@@ -1396,6 +1404,7 @@ struct CodexReaderOwners {
     settled_initial_usage: Option<CodexTurnUsageAccumulator>,
     seen: HashSet<String>,
     started: HashSet<String>,
+    reported: HashSet<String>,
     initial: Option<Option<ProcessTurnOwner>>,
 }
 
@@ -1421,6 +1430,7 @@ impl CodexReaderOwners {
             settled_initial_usage: None,
             seen: HashSet::new(),
             started: HashSet::new(),
+            reported: HashSet::new(),
             initial,
         };
         if let Some(id) = current.lock().ok().and_then(|id| id.clone()) {
@@ -1456,6 +1466,16 @@ impl CodexReaderOwners {
 
     fn claim_start(&mut self, id: &str) -> bool {
         !self.seen.contains(id) && self.started.insert(id.to_string())
+    }
+
+    fn knows(&self, id: &str) -> bool {
+        self.started.contains(id) || self.seen.contains(id) || self.settled_usage.contains_key(id)
+    }
+
+    fn account_only(&mut self, id: &str) {
+        self.owners.insert(id.to_string(), None);
+        self.settled_usage
+            .insert(id.to_string(), CodexTurnUsageAccumulator::default());
     }
 
     fn start(&mut self, state: &AgentProcessState, id: &str) -> bool {
@@ -1536,6 +1556,190 @@ impl CodexReaderOwners {
                 .take()
                 .map(|owner| owner.map(|owner| owner.accept_provider_owner())),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TurnStart {
+    Started,
+    Skipped,
+    Refused,
+}
+
+struct TurnStarter<'a> {
+    host: &'a CodexRuntime,
+    registration: &'a ProcessIdentity,
+    owned_watchdog: &'a OwnedCodexWatchdog,
+    current_turn_id: &'a Mutex<Option<String>>,
+    run_id: &'a str,
+    ephemeral: bool,
+}
+
+impl TurnStarter<'_> {
+    fn unattached(&self, turn_id: &str, reason: &str) {
+        log::warn!(
+            "codex_turn_unattached run={} provider_turn={turn_id} cairn_turn={:?} reason={reason}",
+            self.run_id,
+            self.host.process_state.get_current_turn_id(self.run_id),
+        );
+    }
+
+    // WHY: a turn settled before its reader began still owes its usage, which admission would refuse.
+    fn start_delivered(
+        &self,
+        owners: &mut CodexReaderOwners,
+        deferred_goal_turns: &mut HashSet<String>,
+        turn_id: &str,
+    ) -> TurnStart {
+        let settled = owners
+            .peek(Some(turn_id))
+            .flatten()
+            .is_some_and(|owner| !self.host.host.cairn_turn_is_running(owner.turn_id()));
+        if settled {
+            owners.claim_start(turn_id);
+            return TurnStart::Skipped;
+        }
+        self.start(owners, deferred_goal_turns, turn_id)
+    }
+
+    fn start(
+        &self,
+        owners: &mut CodexReaderOwners,
+        deferred_goal_turns: &mut HashSet<String>,
+        turn_id: &str,
+    ) -> TurnStart {
+        self.start_for(owners, deferred_goal_turns, turn_id, None)
+    }
+
+    // WHY: only this reader arms the run's leases, so a lease missing here is still missing when it arms one.
+    fn attach(
+        &self,
+        owners: &mut CodexReaderOwners,
+        deferred_goal_turns: &mut HashSet<String>,
+        turn_id: &str,
+        unattached: &ProcessTurnOwner,
+    ) -> TurnStart {
+        if owners.seen.contains(turn_id) || !self.host.host.still_unattached(unattached) {
+            return TurnStart::Skipped;
+        }
+        let claimed = owners.started.remove(turn_id);
+        let outcome = self.start_for(owners, deferred_goal_turns, turn_id, Some(unattached));
+        if outcome == TurnStart::Skipped && !claimed {
+            owners.started.remove(turn_id);
+        }
+        outcome
+    }
+
+    fn start_for(
+        &self,
+        owners: &mut CodexReaderOwners,
+        deferred_goal_turns: &mut HashSet<String>,
+        turn_id: &str,
+        unattached: Option<&ProcessTurnOwner>,
+    ) -> TurnStart {
+        let host = self.host;
+        if !owners.claim_start(turn_id) {
+            return TurnStart::Skipped;
+        }
+        if !self.ephemeral {
+            if is_deferred_goal_turn(deferred_goal_turns, Some(turn_id)) {
+                return TurnStart::Skipped;
+            }
+            match host
+                .host
+                .admit_goal_turn(turn_id, self.registration, unattached)
+            {
+                Ok(Some(GoalTurnAdmission::Deferred {
+                    predecessor_turn_id,
+                    fence,
+                })) => {
+                    log::info!(
+                        "Fencing Codex native goal turn {turn_id} {} Cairn turn {predecessor_turn_id}",
+                        fence.describe()
+                    );
+                    claim_deferred_goal_turn(deferred_goal_turns, turn_id);
+                    return TurnStart::Skipped;
+                }
+                Ok(Some(GoalTurnAdmission::Admitted { owner })) => {
+                    owners.initial = None;
+                    owners
+                        .owners
+                        .entry(turn_id.to_string())
+                        .or_insert(Some(owner));
+                }
+                Ok(Some(GoalTurnAdmission::Ignored)) => {
+                    self.unattached(turn_id, "cairn_turn_settled");
+                    return TurnStart::Skipped;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.unattached(turn_id, "admission_refused");
+                    let evidence = format!(
+                        "Codex native goal turn {turn_id} could not enter Cairn's turn lifecycle: {error}"
+                    );
+                    log::error!("{evidence}");
+                    if host
+                        .process_state
+                        .is_process_identity_current(self.registration)
+                    {
+                        host.host.error(&evidence);
+                        let _ = host.host.watchdog_arm_failed(self.registration, &evidence);
+                    }
+                    return TurnStart::Refused;
+                }
+            }
+        }
+        if !owners.start(&host.process_state, turn_id) {
+            // WHY: a run without a job turns busy only after its launch returns, so its next frame retries.
+            owners.started.remove(turn_id);
+            if owners.reported.insert(turn_id.to_string()) {
+                self.unattached(turn_id, "process_owns_no_turn");
+            }
+            return TurnStart::Skipped;
+        }
+        let cairn_turn = owners
+            .peek(Some(turn_id))
+            .flatten()
+            .map(|owner| owner.turn_id().to_string());
+        if let Err(error) = self.owned_watchdog.arm(turn_id, cairn_turn.as_deref()) {
+            self.unattached(turn_id, "watchdog_not_armed");
+            let evidence = format!(
+                "Codex provider turn {turn_id} was interrupted because durable watchdog ownership could not be acquired: {error}"
+            );
+            log::error!("{evidence} (run {})", self.run_id);
+            host.host.error(&evidence);
+            if let Err(terminalize_error) =
+                host.host.watchdog_arm_failed(self.registration, &evidence)
+            {
+                log::error!(
+                    "Failed to terminalize unowned Codex provider turn {turn_id} for run {}: {terminalize_error}",
+                    self.run_id
+                );
+            }
+            return TurnStart::Refused;
+        }
+        if let Ok(mut guard) = self.current_turn_id.lock() {
+            *guard = Some(turn_id.to_string());
+        }
+        TurnStart::Started
+    }
+}
+
+enum Ingress {
+    Provider(Value),
+    Attach(AttachRequest),
+}
+
+fn next_ingress(
+    notifications: &crossbeam_channel::Receiver<Value>,
+    attach_requests: &crossbeam_channel::Receiver<AttachRequest>,
+) -> Option<Ingress> {
+    crossbeam_channel::select! {
+        recv(notifications) -> message => message.ok().map(Ingress::Provider),
+        recv(attach_requests) -> request => match request {
+            Ok(request) => Some(Ingress::Attach(request)),
+            Err(_) => notifications.recv().ok().map(Ingress::Provider),
+        },
     }
 }
 
@@ -1712,7 +1916,56 @@ impl CodexRuntime {
         };
         store_event(host, run_id, session_id.as_deref(), &init_event);
 
-        for (ingress_index, msg) in notifications.iter().enumerate() {
+        let starter = TurnStarter {
+            host,
+            registration: &registration,
+            owned_watchdog: &owned_watchdog,
+            current_turn_id: &current_turn_id,
+            run_id,
+            ephemeral,
+        };
+        macro_rules! start_provider_turn {
+            ($start:ident, $turn_id:expr $(, $unattached:expr)?) => {{
+                let turn_id: &str = $turn_id;
+                let outcome =
+                    starter.$start(&mut owners, &mut deferred_goal_turns, turn_id $(, $unattached)?);
+                if outcome == TurnStart::Started {
+                    accounting_provider_id = Some(turn_id.to_string());
+                    terminal_tool_suspended = false;
+                    usage_accumulator.start_turn();
+                }
+                outcome
+            }};
+        }
+        let (attach_token, attach_requests) = host.process_state.attach_requests.listen(run_id);
+
+        // WHY: turn/start answers with the id of a goal turn the prompt joined, whose own start may never arrive.
+        let mut refused = false;
+        if !ephemeral {
+            if let Some(delivered) = accounting_provider_id.clone() {
+                refused = start_provider_turn!(start_delivered, &delivered) == TurnStart::Refused;
+            }
+        }
+
+        let mut ingress_index = 0usize;
+        loop {
+            if refused {
+                break;
+            }
+            let msg = match next_ingress(&notifications, &attach_requests) {
+                None => break,
+                Some(Ingress::Attach(request)) => {
+                    let outcome =
+                        start_provider_turn!(attach, &request.provider_turn, &request.owner);
+                    let _ = request.attached.send(outcome == TurnStart::Started);
+                    if outcome == TurnStart::Refused {
+                        break;
+                    }
+                    continue;
+                }
+                Some(Ingress::Provider(msg)) => msg,
+            };
+            ingress_index += 1;
             let received = (Instant::now(), chrono::Utc::now().timestamp());
             if !host
                 .process_state
@@ -1765,7 +2018,30 @@ impl CodexRuntime {
                         &current_turn_id,
                     )
                 {
+                    if !owners.knows(turn_id) {
+                        log::info!(
+                            "Codex turn {turn_id} on run {run_id} ran before the delivered turn {cached:?}; only its usage is counted"
+                        );
+                        owners.account_only(turn_id);
+                    }
                     continue;
+                }
+            }
+            let shows_turn = matches!(
+                notification,
+                Notification::AgentMessageDelta { .. }
+                    | Notification::ReasoningDelta { .. }
+                    | Notification::ItemStarted { .. }
+                    | Notification::ItemCompleted { .. }
+                    | Notification::CommandOutputDelta { .. }
+            ) || notification.ends_turn();
+            if let Some(turn_id) = notification_turn_id(&msg).filter(|_| shows_turn && !ephemeral) {
+                let current = current_turn_id.lock().ok().and_then(|id| id.clone());
+                if current.as_deref() == Some(turn_id)
+                    && !owners.knows(turn_id)
+                    && start_provider_turn!(start_delivered, turn_id) == TurnStart::Refused
+                {
+                    break;
                 }
             }
             // WHY: a code-mode cell outlives its turn; its result belongs to the turn it started in.
@@ -1899,80 +2175,13 @@ impl CodexRuntime {
                 Notification::ServerRequest { .. }
                 | Notification::AuthTokensRefreshRequest { .. } => {}
                 Notification::TurnStarted { turn_id } => {
-                    if let Some(turn_id) = turn_id {
-                        if !owners.claim_start(turn_id) {
-                            continue;
-                        }
-                        if !ephemeral {
-                            if is_deferred_goal_turn(&deferred_goal_turns, Some(turn_id)) {
-                                continue;
-                            }
-                            match host.host.admit_goal_turn(turn_id, &registration) {
-                                Ok(Some(GoalTurnAdmission::Deferred {
-                                    predecessor_turn_id,
-                                    fence,
-                                })) => {
-                                    log::info!(
-                                        "Fencing Codex native goal turn {turn_id} {} Cairn turn {predecessor_turn_id}",
-                                        fence.describe()
-                                    );
-                                    claim_deferred_goal_turn(&mut deferred_goal_turns, turn_id);
-                                    continue;
-                                }
-                                Ok(Some(GoalTurnAdmission::Admitted { owner })) => {
-                                    owners.initial = None;
-                                    owners
-                                        .owners
-                                        .entry(turn_id.to_string())
-                                        .or_insert(Some(owner));
-                                }
-                                Ok(Some(GoalTurnAdmission::Ignored)) => continue,
-                                Ok(None) => {}
-                                Err(error) => {
-                                    let evidence = format!(
-                                        "Codex native goal turn {turn_id} could not enter Cairn's turn lifecycle: {error}"
-                                    );
-                                    log::error!("{evidence}");
-                                    if host
-                                        .process_state
-                                        .is_process_identity_current(&registration)
-                                    {
-                                        host.host.error(&evidence);
-                                        let _ = host.host.watchdog_arm_failed(&evidence);
-                                    }
-
-                                    break;
-                                }
-                            }
-                        }
-                        if !owners.start(&host.process_state, turn_id) {
-                            continue;
-                        }
-                        accounting_provider_id = Some(turn_id.to_string());
-                        terminal_tool_suspended = false;
-                        let cairn_turn = owners
-                            .peek(Some(turn_id))
-                            .flatten()
-                            .map(|owner| owner.turn_id().to_string());
-                        if let Err(error) = owned_watchdog.arm(turn_id, cairn_turn.as_deref()) {
-                            let evidence = format!(
-                                "Codex provider turn {turn_id} was interrupted because durable watchdog ownership could not be acquired: {error}"
-                            );
-                            log::error!("{evidence} (run {run_id})");
-                            host.host.error(&evidence);
-                            if let Err(terminalize_error) = host.host.watchdog_arm_failed(&evidence)
-                            {
-                                log::error!(
-                                    "Failed to terminalize unowned Codex provider turn {turn_id} for run {run_id}: {terminalize_error}"
-                                );
-                            }
-                            break;
-                        }
-                        if let Ok(mut guard) = current_turn_id.lock() {
-                            *guard = Some(turn_id.to_string());
-                        }
+                    let Some(turn_id) = turn_id else {
+                        usage_accumulator.start_turn();
+                        continue;
+                    };
+                    if start_provider_turn!(start, turn_id) == TurnStart::Refused {
+                        break;
                     }
-                    usage_accumulator.start_turn();
                 }
                 Notification::AgentMessageDelta { delta } => {
                     recorded_item_after_tool_result = true;
@@ -2240,6 +2449,7 @@ impl CodexRuntime {
                                 if let Some(event) =
                                     codex_compaction_event_from_completed_item(&msg)
                                 {
+                                    host.process_state.forget_all_affordances_seen(run_id);
                                     store_event(host, run_id, session_id.as_deref(), &event);
                                 }
                             }
@@ -2601,7 +2811,7 @@ impl CodexRuntime {
                         match owned_watchdog.announce_retry(
                             id,
                             &owner,
-                            ingress_index as i64 + 1,
+                            ingress_index as i64,
                             category,
                             received,
                         ) {
@@ -2923,6 +3133,9 @@ impl CodexRuntime {
             }
         }
 
+        host.process_state
+            .attach_requests
+            .unlisten(run_id, &attach_token);
         owned_watchdog.disarm("notification_stream_closed");
         if host
             .process_state

@@ -619,21 +619,14 @@ async fn branchless_report_confirmation_requires_the_current_reviews_verdict() {
     use cairn_core::internal::execution::checkpoints::{
         confirm_gated_artifact_as, ConfirmTarget, Confirmed, Confirmer,
     };
-    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
 
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     seed(&db).await;
-    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(
-        "cairnVersion: 1\nname: Report\nexecution: {deliver: report, review: true}",
-    )
-    .unwrap() else {
-        panic!("expected an execution preset");
-    };
-    let settings = ExecutionSettings::default()
-        .resolve(&preset.execution)
-        .unwrap();
-    let recipe = preset.compile(&settings, None).unwrap();
+    let (_, recipe) = cairn_core::models::ExecutionGraphSpec::compiled_for_test(
+        "Report",
+        serde_json::json!({"deliver": "report", "review": true}),
+    );
     let node = |name| {
         recipe
             .nodes

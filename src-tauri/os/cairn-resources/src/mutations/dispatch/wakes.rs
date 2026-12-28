@@ -16,6 +16,20 @@ pub(super) async fn dispatch(
     dry_run: bool,
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
+    let with_contract =
+        |mut failure: cairn_core::internal::resource_support::values::ResourceMutationFailure| {
+            if let Some(reference) = super::thread_full_contract_ref(resource) {
+                if let Some(spec) =
+                    cairn_common::contract::mutation_spec(resource.kind(), item.mode)
+                {
+                    let example = super::mutation_example(resource, spec);
+                    failure
+                        .error
+                        .push_str(&format!(" Example: {example} Full contract: {reference}."));
+                }
+            }
+            failure
+        };
     let summary = match (resource, item.mode) {
         (
             CairnResource::NodeWakes {
@@ -191,7 +205,7 @@ pub(super) async fn dispatch(
                     )
                 }
             } else if let Some(value) = payload.get("measure") {
-                let parsed = parse_measure_create(index, item, value)?;
+                let parsed = parse_measure_create(index, item, value).map_err(with_contract)?;
                 let db = orch.db.for_project(project).await;
                 let thread_id = cairn_core::internal::orchestrator::wakes::thread_home_for_job(
                     db.as_ref(),
@@ -273,7 +287,8 @@ pub(super) async fn dispatch(
                     )
                 }
             } else if let Some(value) = payload.get("subscribe") {
-                let input = parse_wake_filter(index, item, value, "subscribe")?;
+                let input =
+                    parse_wake_filter(index, item, value, "subscribe").map_err(with_contract)?;
                 let filter = normalize_posts_filter(index, item, input.clone())?;
                 if input.kind == "post" {
                     if let Some(CairnResource::Post { id }) =
@@ -416,7 +431,8 @@ pub(super) async fn dispatch(
                                 index,
                                 item,
                                 &job_id,
-                                parse_wake_filter(index, item, value, "mute")?,
+                                parse_wake_filter(index, item, value, "mute")
+                                    .map_err(with_contract)?,
                                 project,
                             )
                             .await?,
@@ -433,7 +449,8 @@ pub(super) async fn dispatch(
                             normalize_posts_filter(
                                 index,
                                 item,
-                                parse_wake_filter(index, item, value, "until")?,
+                                parse_wake_filter(index, item, value, "until")
+                                    .map_err(with_contract)?,
                             )
                         })
                         .transpose()?;
@@ -563,7 +580,8 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             &job_id,
-                            parse_wake_filter(index, item, value, "unmute")?,
+                            parse_wake_filter(index, item, value, "unmute")
+                                .map_err(with_contract)?,
                             project,
                         )
                         .await?,
@@ -678,7 +696,8 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             &job_id,
-                            parse_wake_filter(index, item, value, "unsubscribe")?,
+                            parse_wake_filter(index, item, value, "unsubscribe")
+                                .map_err(with_contract)?,
                             project,
                         )
                         .await?,

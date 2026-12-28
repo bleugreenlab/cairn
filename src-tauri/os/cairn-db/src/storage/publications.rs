@@ -404,6 +404,15 @@ pub async fn record_plan(
     Ok(())
 }
 
+pub async fn record_progress(db: &LocalDb, id: &str, summary: &str) -> DbResult<()> {
+    db.execute(
+        "UPDATE publications SET summary=?2 WHERE id=?1 AND state='running'",
+        params![id.to_string(), summary.to_string()],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn settle(db: &LocalDb, id: &str, summary: &str, at: i64) -> DbResult<()> {
     db.execute(
         "UPDATE publications SET state='settled', summary=?2, ended_at=?3 WHERE id=?1 AND state<>'settled'",
@@ -575,6 +584,146 @@ pub async fn version_release_state(
     )
     .await
     .map(Option::unwrap_or_default)
+}
+
+pub struct ReleasePlatform {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub triple: &'static str,
+}
+
+// WHY: The names must match `PASSES` in `scripts/desktop-release-leg.ts`.
+pub const RELEASE_PLATFORMS: [ReleasePlatform; 3] = [
+    ReleasePlatform {
+        name: "macos",
+        label: "macOS",
+        triple: "aarch64-apple-darwin",
+    },
+    ReleasePlatform {
+        name: "linux",
+        label: "Linux",
+        triple: "x86_64-unknown-linux-gnu",
+    },
+    ReleasePlatform {
+        name: "windows",
+        label: "Windows",
+        triple: "x86_64-pc-windows-msvc",
+    },
+];
+
+fn pass_covers(pass: &str, platform: &ReleasePlatform) -> bool {
+    pass == "all"
+        || (pass
+            .split('-')
+            .all(|name| RELEASE_PLATFORMS.iter().any(|known| known.name == name))
+            && pass.split('-').any(|name| name == platform.name))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlatformStatus {
+    Verified,
+    Unverified(Option<String>),
+    Stopped(String),
+    Ready,
+    Building,
+    Waiting,
+}
+
+impl PlatformStatus {
+    pub fn is_public(&self) -> bool {
+        matches!(self, Self::Verified | Self::Unverified(_))
+    }
+}
+
+impl std::fmt::Display for PlatformStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Verified => f.write_str("live and verified"),
+            Self::Unverified(None) => f.write_str("public, not verified yet"),
+            Self::Unverified(Some(reason)) => write!(f, "public but not verified: {reason}"),
+            Self::Stopped(reason) => write!(f, "not released: {reason}"),
+            Self::Ready => f.write_str("built, not public yet"),
+            Self::Building => f.write_str("building"),
+            Self::Waiting => f.write_str("waiting"),
+        }
+    }
+}
+
+pub fn platform_status(legs: &[PublicationLeg], platform: &ReleasePlatform) -> PlatformStatus {
+    let mut passes: Vec<&PublicationLeg> = legs
+        .iter()
+        .filter(|row| row.leg == "verify" && pass_covers(&row.target, platform))
+        .collect();
+    passes.sort_by_key(|row| std::cmp::Reverse(row.seq));
+    let (mut stopped, mut doubt, mut unread) = (None, None, false);
+    for verify in passes {
+        let leg = |name: &str| {
+            legs.iter()
+                .find(|row| row.target == verify.target && row.leg == name)
+        };
+        if verify.state == "succeeded" {
+            return match doubt {
+                Some(reason) => PlatformStatus::Unverified(Some(reason)),
+                None => PlatformStatus::Verified,
+            };
+        }
+        let publish = leg("publish");
+        // WHY: a pass with no `publish` row only reads back what is already public.
+        if publish.is_none_or(|row| row.state == "succeeded") {
+            if let Some(reason) = &verify.reason {
+                return PlatformStatus::Unverified(Some(reason.clone()));
+            }
+            unread = true;
+            continue;
+        }
+        // WHY: a failed publish may already have changed the public release.
+        if doubt.is_none() {
+            doubt = publish
+                .filter(|row| row.state == "failed")
+                .and_then(|row| row.reason.clone());
+        }
+        if stopped.is_none() {
+            stopped = ["combine", "publish"]
+                .into_iter()
+                .filter_map(leg)
+                .find_map(|row| row.reason.clone());
+        }
+    }
+    if unread {
+        return PlatformStatus::Unverified(doubt);
+    }
+    let own: Vec<&PublicationLeg> = legs
+        .iter()
+        .filter(|row| row.target == platform.triple)
+        .collect();
+    if let Some(reason) = own
+        .iter()
+        .filter(|row| matches!(row.state.as_str(), "failed" | "refused" | "deferred"))
+        .find_map(|row| row.reason.clone())
+    {
+        return PlatformStatus::Stopped(reason);
+    }
+    if let Some(reason) = stopped {
+        return PlatformStatus::Stopped(reason);
+    }
+    if !own.is_empty() && own.iter().all(|row| row.state == "succeeded") {
+        PlatformStatus::Ready
+    } else if own
+        .iter()
+        .any(|row| matches!(row.state.as_str(), "running" | "succeeded"))
+    {
+        PlatformStatus::Building
+    } else {
+        PlatformStatus::Waiting
+    }
+}
+
+pub fn platforms_summary(legs: &[PublicationLeg]) -> String {
+    RELEASE_PLATFORMS
+        .iter()
+        .map(|platform| format!("{} {}", platform.label, platform_status(legs, platform)))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -815,6 +964,86 @@ mod tests {
     }
 
     const DESKTOP: &str = "desktopRelease";
+
+    fn leg(seq: i64, target: &str, leg: &str, state: &str, reason: Option<&str>) -> PublicationLeg {
+        PublicationLeg {
+            publication_id: "r".into(),
+            target: target.into(),
+            leg: leg.into(),
+            seq,
+            builder: None,
+            builder_kind: "fleet".into(),
+            state: state.into(),
+            reason: reason.map(str::to_string),
+            started_at: None,
+            ended_at: None,
+            assets: Vec::new(),
+            artifact_location: None,
+            signer: None,
+            verifier: None,
+            build_jobs: None,
+            mode: "live".into(),
+            log_ref: None,
+            request_id: None,
+        }
+    }
+
+    #[test]
+    fn a_partial_release_names_each_platforms_own_state() {
+        let mac = "aarch64-apple-darwin";
+        let linux = "x86_64-unknown-linux-gnu";
+        let windows = "x86_64-pc-windows-msvc";
+        let mut legs = vec![
+            leg(3, mac, "publish", "succeeded", None),
+            leg(4, linux, "publish", "succeeded", None),
+            leg(5, windows, "build", "running", None),
+            leg(100, "macos-linux", "combine", "succeeded", None),
+            leg(101, "macos-linux", "publish", "succeeded", None),
+            leg(102, "macos-linux", "verify", "succeeded", None),
+            leg(1000, "all", "combine", "queued", None),
+            leg(1001, "all", "publish", "queued", None),
+            leg(1002, "all", "verify", "queued", None),
+        ];
+        assert_eq!(
+            platforms_summary(&legs),
+            "macOS live and verified; Linux live and verified; Windows building"
+        );
+
+        legs[2] = leg(5, windows, "build", "failed", Some("the job failed"));
+        for (index, name) in ["combine", "publish", "verify"].into_iter().enumerate() {
+            legs[6 + index] = leg(
+                1000 + index as i64,
+                "all",
+                name,
+                "deferred",
+                Some("deferred: Windows did not publish"),
+            );
+        }
+        assert_eq!(
+            platforms_summary(&legs),
+            "macOS live and verified; Linux live and verified; Windows not released: the job failed"
+        );
+
+        legs[2] = leg(5, windows, "build", "succeeded", None);
+        legs[6] = leg(1000, "all", "combine", "succeeded", None);
+        legs[7] = leg(1001, "all", "publish", "failed", Some("connection lost"));
+        assert_eq!(
+            platforms_summary(&legs),
+            "macOS public but not verified: connection lost; Linux public but not verified: connection lost; Windows not released: connection lost"
+        );
+
+        legs[7] = leg(1001, "all", "publish", "succeeded", None);
+        legs[8] = leg(1002, "all", "verify", "running", None);
+        assert_eq!(
+            platforms_summary(&legs),
+            "macOS live and verified; Linux live and verified; Windows public, not verified yet"
+        );
+        legs[8] = leg(1002, "all", "verify", "failed", Some("a bad signature"));
+        assert!(RELEASE_PLATFORMS
+            .iter()
+            .all(|platform| platform_status(&legs, platform)
+                == PlatformStatus::Unverified(Some("a bad signature".into()))));
+    }
 
     fn desktop(id: &str, at: i64, version: &str) -> NewPublication {
         NewPublication {

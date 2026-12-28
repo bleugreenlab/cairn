@@ -304,6 +304,10 @@ resource_embeddings uri:0o embedding:0o model:0o dims:0o created_at:0o updated_a
 resource_notices id:0o project_id:0o resource_uri:0o author:0o text:0o refs:0o created_at:0o expires:0o shown_count:0o
 resource_surfacings id:0o session_id:0o uri:0o rank:0o sim:0o surfaced_at:0o read_at:0o
 response_invocations id:0o response_id:0o scope_key:0o seq:0o project_id:0o caller_kind:0o caller_label:0o caller_run_id:0o rendered_prompt:0o args_json:0o status:0o output_text:0o error:0o model:0o backend:0o latency_ms:0o input_tokens:0o output_tokens:0o cost:0o created_at:0o account_id:0o
+roadmap_slice_dependencies slice_id:0v depends_on_slice_id:0v
+roadmap_slice_issues slice_id:0v issue_id:0v attached_at:0v
+roadmap_slices id:0v roadmap_id:0v slug:0v title:0v description:0v owner_thread_id:0v seq:0v dropped:0v dropped_reason:0v ready_since:0v ready_notified_at:0v owner_stalled_at:0v lead_escalated_at:0v created_at:0v updated_at:0v
+roadmaps id:0v project_id:0v slug:0v title:0v goal:0v lead_thread_id:0v status:0v idle_after_seconds:0v created_at:0v updated_at:0v ended_at:0v completion_notified_at:0v
 route_decision_feedback id:0o project_key:0o event_id:0o route_id:0o decision_node:0o question:0o question_text:0o source:0o recipient_thread:0o outcome:0o pick:0o probability:0o measured_by:0o revision:0o picks_json:0o addresses_from:0o verdict:0o reroute_to:0o note:0o labelled_by:0o first_labelled_at:0o labelled_at:0o engaged:0o engaged_by:0o engagement_checked_at:0o event_at:0o swept_at:0o
 route_decision_feedback_cursor id:0o fact_log_id:0o
 route_firings id:0o route_id:0o scope_key:0o seq:0o project_id:0o trigger_source:0o fact_identity:0o status:0o drop_reason:0o transforms_json:0o sink_kind:0o sink_ref:0o error:0o created_at:0o fact_summary:0o payload_text:0o fact_log_id:0o

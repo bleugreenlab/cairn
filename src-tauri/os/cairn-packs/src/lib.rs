@@ -71,7 +71,6 @@ pub fn hash_item_path(kind: PackItemKind, root: &Path, path: &Path) -> Result<Co
         | PackItemKind::Agent
         | PackItemKind::Credential
         | PackItemKind::Provider
-        | PackItemKind::Recipe
         | PackItemKind::Response
         | PackItemKind::Route => {
             if !path.exists() {
@@ -108,16 +107,45 @@ pub fn canonical_json(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-pub const CONTENT_DIRS: [&str; 8] = [
+pub const CONTENT_DIRS: [&str; 7] = [
     "addons",
     "agents",
-    "recipes",
     "responses",
     "routes",
     "services",
     "skills",
     "workflows",
 ];
+
+// WHY: locks, library indexes and project configs written before recipes were retired still name
+// them, and an unknown kind would make the whole file unreadable rather than the one entry.
+pub fn skip_recipe_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    use serde::Deserialize as _;
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|item| item["kind"] != "recipe")
+        .map(|item| serde_json::from_value(item).map_err(serde::de::Error::custom))
+        .collect()
+}
+
+pub fn ignored_recipes_dir(config_dir: &Path, lock: &PackLock) -> Option<String> {
+    // WHY: the bundled packs' copies were Cairn's own presets, so there is nothing to tell anyone.
+    if lock.source.kind == PackSourceKind::Bundled {
+        return None;
+    }
+    [
+        "recipes".to_string(),
+        "source/recipes".to_string(),
+        format!("source/{}/recipes", agent_plugin::CAIRN_EXTENSION),
+    ]
+    .into_iter()
+    .map(|dir| format!("{}/{}/{dir}", lock::PACKS_DIR, lock.id))
+    .find(|dir| config_dir.join(dir).is_dir())
+}
 
 pub const PACK_LAYER_DIRS: [&str; 2] = [provider::CREDENTIALS_DIR, provider::PROVIDERS_DIR];
 

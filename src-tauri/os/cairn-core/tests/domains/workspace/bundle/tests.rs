@@ -37,7 +37,6 @@ fn write_complete_resources(resources: &Path) {
     write_manifest(resources, "core", true);
     let root = source_pack(resources, "core");
     write(&root.join("agents/explore.md"), &agent_body("bundle agent"));
-    write(&root.join("recipes/default.yaml"), "name: default\n");
     write(&root.join("responses/conveyor.md"), "response\n");
     write(&root.join("routes/followed.yaml"), "name: followed\n");
     write(
@@ -116,7 +115,7 @@ fn seed_legacy_workspace(repo: &Path, resources: &Path, pack_ids: &[&str]) {
 fn every_shipped_connector_reaches_the_catalog_and_states_its_readiness() {
     use cairn_core::config::mcp_servers::NotReady;
 
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     let src_tauri = shipped_resources();
     let packs_dir = src_tauri.join(pack::PACKS_SOURCE_DIR);
 
@@ -258,9 +257,9 @@ fn a_pre_pack_workspace_migrates_its_copies_into_the_packs() {
 
     sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &repo, "1.0.0").unwrap();
 
-    assert!(!repo.join("recipes/default.yaml").exists());
+    assert!(!repo.join("responses/conveyor.md").exists());
     assert!(!repo.join("skills/matlab").exists());
-    assert!(repo.join("packs/core/recipes/default.yaml").exists());
+    assert!(repo.join("packs/core/responses/conveyor.md").exists());
     assert!(
         pack_lock::read_lock(&repo, "matlab").is_some(),
         "a pack whose content the user already has is recorded as installed"

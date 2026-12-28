@@ -89,6 +89,7 @@ mod tests {
             maintenance_read,
             required: false,
             fold_streak: 0,
+            idle_retired: 0,
         }
     }
 

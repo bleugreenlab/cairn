@@ -39,6 +39,11 @@ pub const SEARCH_MIGRATIONS: &[Migration] = &[
         "search_authored_event_uri_index",
         include_str!("../../../../../search_migrations/0004_search_authored_event_uri_index.sql"),
     ),
+    Migration::new(
+        "0005",
+        "search_drop_recipes",
+        include_str!("../../../../../search_migrations/0005_search_drop_recipes.sql"),
+    ),
 ];
 
 pub(super) fn migrations(include_authored_index: bool) -> &'static [Migration] {
@@ -490,7 +495,6 @@ pub(super) fn external_uri(content_type: &SearchContentType, source_id: &str) ->
         SearchContentType::Skill => Some(format!("cairn://skills/{key}")),
         SearchContentType::Agent => Some(format!("cairn://agents/{key}")),
         SearchContentType::Addon => Some(cairn_uri::build_addon_uri(key)),
-        SearchContentType::Recipe => Some(format!("cairn://recipes/{key}")),
         SearchContentType::Workflow => Some(format!("cairn://workflows/{key}")),
         SearchContentType::Response => Some(format!("cairn://responses/{key}")),
         SearchContentType::Route => Some(format!("cairn://routes/{key}")),

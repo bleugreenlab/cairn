@@ -2,6 +2,7 @@ use cairn_common::identity::{
     AppearanceSnapshot, PrincipalRef, SignedCoverage, VerificationMethod, VerificationStatus,
 };
 use cairn_common::mac_key::{self, Challenge, Enrollment, MLDSA65_PUBLIC_KEY_LEN};
+use cairn_common::mac_key_verification::{self as verifier, EnrolledMacKey};
 use cairn_common::operator_act::OperatorActType;
 use cairn_common::operator_floor::Evidence;
 use cairn_db::storage::mac_keys::{
@@ -19,7 +20,6 @@ use cairn_db::storage::{DbError, LocalDb};
 use sha2::{Digest, Sha256};
 
 use super::local_verification::{self, CarveOut};
-use super::mac_key_verification::{self as verifier, EnrolledMacKey};
 use super::security_keys::{is_timestamp, remote_ceremony, require_device_owner};
 
 const ENROLLMENT_DOMAIN: &[u8] = b"cairn.mac_key.enrollment.v1\0";

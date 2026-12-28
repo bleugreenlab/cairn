@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 #[test]
 fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     let src_tauri = shipped_resources();
     let temp = TempDir::new().unwrap();
     let repo = temp.path().join("home");
@@ -21,11 +21,11 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
     for path in [
         "agents/agent.md",
         "agents/review.md",
-        "recipes/build.yaml",
         "responses/conveyor.md",
         "routes/github-mention.yaml",
         "routes/post-relevance.yaml",
         "skills/browser/SKILL.md",
+        "skills/recipe-authoring/SKILL.md",
         "workflows/fan-out/workflow.yaml",
     ] {
         assert!(

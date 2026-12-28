@@ -181,6 +181,33 @@ struct ScriptedAppServer {
     lose_turn_reply: Arc<std::sync::atomic::AtomicBool>,
     unreported_turn: Arc<Mutex<Option<&'static str>>>,
     first_client_has_child: std::sync::atomic::AtomicBool,
+    goal_turn: Arc<Mutex<Option<GoalTurnAtOpen>>>,
+    on_thread_read: Arc<Mutex<Option<OnThreadRead>>>,
+}
+
+type OnThreadRead = Box<dyn FnMut() -> Vec<serde_json::Value> + Send>;
+
+#[derive(Clone)]
+struct GoalTurnAtOpen {
+    id: &'static str,
+    then: Vec<serde_json::Value>,
+    steered: bool,
+}
+
+fn emit_goal_turn(
+    stream: &Mutex<Option<crossbeam_channel::Sender<serde_json::Value>>>,
+    thread: &serde_json::Value,
+    goal_turn: &GoalTurnAtOpen,
+) {
+    let stream = stream.lock().unwrap();
+    let stream = stream.as_ref().unwrap();
+    let started = serde_json::json!({"method": "turn/started", "params": {
+        "threadId": thread, "turn": {"id": goal_turn.id}
+    }});
+    for message in std::iter::once(started).chain(goal_turn.then.iter().cloned()) {
+        stream.send(message).unwrap();
+    }
+    assert!(eventually(|| stream.is_empty()));
 }
 
 impl ScriptedAppServer {
@@ -200,6 +227,8 @@ impl ScriptedAppServer {
             lose_turn_reply: Arc::default(),
             unreported_turn: Arc::default(),
             first_client_has_child: Default::default(),
+            goal_turn: Arc::default(),
+            on_thread_read: Arc::default(),
         }
     }
 
@@ -319,10 +348,33 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
         let writer_held = self.writer_held.clone();
         let writer_refused = self.writer_refused.clone();
         let lose_turn_reply = self.lose_turn_reply.clone();
+        let goal_turn = self.goal_turn.clone();
+        let on_thread_read = self.on_thread_read.clone();
+        let goal_stream = Arc::new(Mutex::new(None));
+        let emitting = Arc::downgrade(&goal_stream);
         let unreported_turn = self.unreported_turn.clone();
         let (client, stream) = AppServerClient::for_test_with_notifications(
             move |request| {
                 sent.lock().unwrap().push((ordinal, request.clone()));
+                if let Some(goal_turn) = goal_turn.lock().unwrap().clone() {
+                    let thread = &request["params"]["threadId"];
+                    match request["method"].as_str().unwrap_or_default() {
+                        "thread/goal/set" | "thread/resume" => {
+                            emit_goal_turn(&emitting.upgrade().unwrap(), thread, &goal_turn);
+                        }
+                        "turn/start" if goal_turn.steered => {
+                            return Ok(
+                                serde_json::json!({"result": {"turn": {"id": goal_turn.id}}}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if request["method"] == "thread/read" {
+                    if let Some(read) = on_thread_read.lock().unwrap().as_mut() {
+                        return Ok(serde_json::json!({"result": {"thread": {"turns": read()}}}));
+                    }
+                }
                 if request["method"] == "turn/start"
                     && lose_turn_reply.swap(false, std::sync::atomic::Ordering::AcqRel)
                 {
@@ -373,7 +425,8 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
             },
             self.requests.clone(),
         );
-        self.streams.lock().unwrap().push(Box::new(stream));
+        *goal_stream.lock().unwrap() = Some(stream);
+        self.streams.lock().unwrap().push(Box::new(goal_stream));
         let client = Arc::new(client);
         if ordinal == 0
             && self
@@ -538,11 +591,58 @@ async fn start_pooled(
         false,
     );
     config.account_id = pinned_account(orch).await;
-    let orch = orch.clone();
-    tokio::task::spawn_blocking(move || start_pooled_thread(config, &orch, kind, None))
+    launch_attached(orch, move |orch| {
+        start_pooled_thread(config, orch, kind, None)
+    })
+    .await
+    .unwrap();
+}
+
+// WHY: the reader attaches the launch turn by itself, and clearing the turn while it does leaves a
+// state it rightly refuses.
+async fn make_idle(orch: &Orchestrator) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT provider_turn_id FROM codex_watchdog_leases
+              WHERE run_id = 'run-pool' AND state = 'active'",
+            (),
+        )
         .await
         .unwrap()
-        .unwrap();
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the launch turn never attached"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    orch.process_state.set_current_turn_id("run-pool", None);
+}
+
+async fn launch_attached(
+    orch: &Orchestrator,
+    launch: impl FnOnce(&Orchestrator) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        let lock = orch.job_launch_lock("job-pool");
+        let _launching = lock.lock().unwrap();
+        launch(&orch)?;
+        let identity = orch
+            .process_state
+            .capture_process_identity("run-pool")
+            .unwrap();
+        orch.process_state
+            .begin_turn_if_identity(&identity, "turn-pool")
+            .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap()
 }
 
 fn sent_methods(requests: &Requests, from: usize) -> Vec<String> {
@@ -855,18 +955,17 @@ async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
             false,
         );
         config.account_id = pinned_account(&orch).await;
-        let host = orch.clone();
-        tokio::task::spawn_blocking(move || {
+        launch_attached(&orch, move |host| {
             if change_account {
                 start_pooled_thread(
                     config,
-                    &host,
+                    host,
                     cairn_core::internal::backends::codex::pool::AttachmentKind::Session,
                     None,
                 )
             } else {
                 cairn_core::internal::backends::launch::start_session(
-                    &host,
+                    host,
                     "codex",
                     cairn_core::internal::backends::backend_for_name(Some("codex")).as_ref(),
                     config,
@@ -874,7 +973,6 @@ async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
             }
         })
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(
             orch.process_state.pooled_attachment("run-pool").is_some(),
@@ -1175,7 +1273,7 @@ async fn an_idle_pooled_session_resumes_on_a_successor_without_a_turn() {
         cairn_core::internal::backends::codex::pool::AttachmentKind::Session,
     )
     .await;
-    orch.process_state.set_current_turn_id("run-pool", None);
+    make_idle(&orch).await;
     let lost = orch
         .process_state
         .pooled_attachment("run-pool")
@@ -1502,16 +1600,15 @@ async fn an_ordinary_session_starts_where_it_was_admitted() {
     let try_start = |orch: &Orchestrator, config: SessionConfig| {
         let orch = orch.clone();
         async move {
-            tokio::task::spawn_blocking(move || {
+            launch_attached(&orch, move |orch| {
                 launch::start_session(
-                    &orch,
+                    orch,
                     "codex",
                     backend_for_name(Some("codex")).as_ref(),
                     config,
                 )
             })
             .await
-            .unwrap()
         }
     };
     let start = |orch: &Orchestrator, config: SessionConfig| {
@@ -1696,7 +1793,7 @@ async fn a_recovered_session_s_claim_names_its_successor() {
         cairn_core::internal::backends::codex::pool::AttachmentKind::Session,
     )
     .await;
-    orch.process_state.set_current_turn_id("run-pool", None);
+    make_idle(&orch).await;
     let lost = orch
         .process_state
         .pooled_attachment("run-pool")
@@ -2278,6 +2375,17 @@ async fn a_prepared_native_start_resumes_once_and_every_other_start_is_seeded_fr
         )
         .await
         .unwrap();
+
+    // WHY: these launches never attach a turn, so their readers must stay behind the launch lock.
+    let launch_lock = orch.job_launch_lock("job");
+    let (_launching, launched) = crossbeam_channel::bounded::<()>(0);
+    let (locked, is_locked) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _guard = launch_lock.lock().unwrap();
+        locked.send(()).unwrap();
+        let _ = launched.recv();
+    });
+    is_locked.recv().unwrap();
 
     let start = |run: &str, session: &str, text: &str| {
         let mut config = cairn_core::internal::orchestrator::models::testing::config(

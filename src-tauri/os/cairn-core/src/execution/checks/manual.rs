@@ -943,7 +943,11 @@ pub(super) async fn resolve_revision_contract(
     } else {
         input_hash
     };
-    let related = (plan.scope == CheckScope::Partial).then(|| RelatedSelection {
+    let selects_from_change = plan.scope == CheckScope::Partial
+        || (is_base_relative(check_name, check)
+            && crate::execution::selection::whole_suite_command(check)
+                .map_or(true, |whole_suite| whole_suite != plan.command));
+    let related = selects_from_change.then(|| RelatedSelection {
         files: crate::execution::selection::matched_change_paths(
             inputs.for_check(check_name),
             &change.changed,
@@ -1151,7 +1155,7 @@ pub async fn resolve_base_relative_change(
 pub fn base_relative_transport_for(
     change: &BaseRelativeChange,
     check_name: &str,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<ContentTransport, String> {
     let BaseRelativeChange {
         jj,
         repository,
@@ -1165,13 +1169,13 @@ pub fn base_relative_transport_for(
         .then(|| executor_base_content_bundle(jj, repository, base, head, changed))
         .transpose()
         .map_err(|error| format!("executor protocol base content from {base}: {error}"))?;
-    let mut env = check_transport_env(changed, base_content);
-    env.extend(
+    let mut transport = check_transport(changed, base_content);
+    transport.extend(
         base_findings
             .as_ref()
             .map(crate::execution::lint_baseline::lint_baseline_env),
     );
-    Ok(env)
+    Ok(transport)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1184,7 +1188,7 @@ pub fn manual_check_batch_item(
     plan: &CheckPlan,
     timeout_ms: u64,
     infra_scopes: InfraScopes,
-    transport_env: Vec<(String, String)>,
+    transport: ContentTransport,
 ) -> PlannedCheckBatchItem {
     PlannedCheckBatchItem {
         explicit_executor_name: None,
@@ -1200,7 +1204,8 @@ pub fn manual_check_batch_item(
         },
         command: String::new(),
         stream_id: String::new(),
-        env: transport_env,
+        env: Vec::new(),
+        transport,
         verdict_environment_names: plan.verdict_environment_names.clone(),
         timeout_ms,
         executor: placement.selector.clone(),
@@ -1915,7 +1920,7 @@ pub async fn execute_adopted_check_item(
         CheckExecMode::Shared,
         Some(orch),
         None,
-        &recording.effective_env,
+        &recording.verdict_environment,
         true,
         move |_, _, _| {
             let identity = submitted_identity.clone();
@@ -2113,7 +2118,7 @@ pub(super) async fn contract_submission(
     producer: &CheckRunProducer,
 ) -> Result<ContractSubmission, String> {
     let check_name = contract.plan.name.as_str();
-    let transport_env = {
+    let transport = {
         let change = contract.change.clone();
         let name = check_name.to_string();
         tokio::task::spawn_blocking(move || base_relative_transport_for(&change, &name))
@@ -2169,7 +2174,7 @@ pub(super) async fn contract_submission(
         &contract.plan,
         contract.timeout_ms,
         infra_scopes[0].clone(),
-        transport_env,
+        transport,
     );
     item.explicit_executor_name = explicit_executor_name;
     item.sealed_workspace_check = contract.sealed_workspace_check.clone();

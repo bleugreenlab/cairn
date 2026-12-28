@@ -2,12 +2,12 @@ use std::path::Path;
 
 use cairn_packs::provider::{CredentialDecl, OAuthDecl, OAuthRedirect};
 
-use crate::security::mcp_oauth::store::{self, OAuthStatus, PendingAuthorization, StoredAuth};
+use crate::security::mcp_oauth::store::{
+    self, OAuthStatus, PendingAuthorization, StoredAuth, PENDING_MAX_AGE_SECS,
+};
 use crate::security::mcp_oauth::{
     build_authorize_url, exchange_code, generate_pkce, generate_state,
 };
-
-const PENDING_MAX_AGE_SECS: i64 = 600;
 
 pub fn account(pack: &str, credential: &str) -> String {
     crate::config::secrets::pack_credential_key(pack, credential)

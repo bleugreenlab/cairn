@@ -12,7 +12,9 @@ pub fn runner_identity() -> &'static str {
 }
 
 pub fn refusal_message(uri: &str, refusal: &UriRefusal) -> String {
-    cairn_uri::task_home_refusal(uri).unwrap_or_else(|| message_as(uri, refusal, runner_identity()))
+    crate::retired_recipes::address_refusal(uri)
+        .or_else(|| cairn_uri::task_home_refusal(uri))
+        .unwrap_or_else(|| message_as(uri, refusal, runner_identity()))
 }
 
 fn message_as(uri: &str, refusal: &UriRefusal, runner: &str) -> String {

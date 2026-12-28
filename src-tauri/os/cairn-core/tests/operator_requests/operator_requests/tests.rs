@@ -1404,7 +1404,7 @@ async fn owned_settings_apply_the_revised_intent_at_its_reviewed_floor() {
     use cairn_common::identity::VerificationLevel::{LocalUserVerification, OperatorCredential};
     use cairn_uri::SettingsSection;
 
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     let orch = fixture().await;
     std::fs::write(
         cairn_config::settings::get_settings_path(&orch.config_dir),
@@ -1541,7 +1541,7 @@ async fn channel_confirmation_refuses_a_bad_token_without_leaking_it_or_saving_s
     use sha2::{Digest, Sha256};
 
     const TOKEN: &str = "123:settings-confirm-disposable-sentinel";
-    cairn_core::config::secrets::mock_keychain::install();
+    cairn_core::security::secret_store::open_for_test();
     let orch = fixture().await;
     let section = cairn_uri::SettingsSection::Channels;
     let before = settings_change::document_snapshot(&orch, section).unwrap();
@@ -6794,7 +6794,7 @@ mod secret_slot_supply {
     const AUDIENCE: &str = "http://s3.bglab.lan:9000";
 
     async fn installed() -> Orchestrator {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         cairn_core::security::secret_store::open_for_test();
         let orch = fixture().await;
         orch.operator_requests
@@ -7601,9 +7601,27 @@ mod secret_slot_supply {
             self.gate()?;
             self.inner.presence(locator)
         }
-        fn group_generation(&self, group: &str) -> Result<u64, cairn_secret_store::Unavailable> {
+        fn group_generation(
+            &self,
+            group: &str,
+        ) -> Result<Option<cairn_secret_store::GroupGeneration>, cairn_secret_store::Unavailable>
+        {
             self.gate()?;
             self.inner.group_generation(group)
+        }
+        fn ensure_group(
+            &self,
+            group: &str,
+        ) -> Result<cairn_secret_store::GroupGeneration, cairn_secret_store::StoreError> {
+            self.inner.ensure_group(group)
+        }
+        fn put_if(
+            &self,
+            write: cairn_secret_store::SlotWrite,
+            groups: &[&str],
+            expected: &cairn_secret_store::Expected,
+        ) -> Result<Option<cairn_secret_store::SlotMeta>, cairn_secret_store::StoreError> {
+            self.inner.put_if(write, groups, expected)
         }
         fn unseal_slot(
             &self,

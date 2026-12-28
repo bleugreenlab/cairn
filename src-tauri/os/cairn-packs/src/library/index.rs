@@ -64,6 +64,7 @@ pub struct IndexEntry {
     pub format: PackFormat,
     pub origin: EntryOrigin,
     pub content_hash: String,
+    #[serde(deserialize_with = "crate::skip_recipe_items")]
     pub items: Vec<IndexItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,

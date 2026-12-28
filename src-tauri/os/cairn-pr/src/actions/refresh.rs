@@ -2,6 +2,7 @@ use crate::publication::{
     classify_heads, probe_unbound_publication, publication_summary, short_commit, DiscoveredPr,
     HeadComparison, Publication, UnboundProbe, UNVERIFIED_VERDICT_NOTE,
 };
+use cairn_common::pr_action::PrAction;
 use cairn_core::github::api;
 use cairn_core::github::credentials::get_owner_repo_for_pr;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -1682,15 +1683,21 @@ pub async fn render_live_pr_section(
     Some(out)
 }
 
-const MERGE_PRACTICE: &str = "Agents should use merge_when_ready to wait for all applicable checks and canonical review on the submitted head. A fix for a main red may merge on targeted evidence its merge note names.";
-
 fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
-    let mut actions = format!(
-        "\n## actions\n- [merge_when_ready]({uri}): patch with action:\"merge_when_ready\" to arm the submitted head until its applicable checks pass and canonical review approves. Optional method defaults to squash; optional precondition:\"pinBump\" requires a verified upstream tool-pin bump. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge_when_ready\"}}}}]}})\n- [cancel_merge]({uri}): patch with action:\"cancel_merge\" to disarm a waiting merge. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"cancel_merge\"}}}}]}})\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE} e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
-    );
-    if offer_publish {
+    let mut actions = String::from("\n## actions");
+    for action in PrAction::ALL {
+        let (guidance, options) = match action {
+            PrAction::MergeWhenReady => ("to arm the submitted head until its applicable checks pass and canonical review approves. Optional method defaults to squash; optional precondition:\"pinBump\" requires a verified upstream tool-pin bump.", ""),
+            PrAction::CancelMerge => ("to disarm a waiting merge.", ""),
+            PrAction::Merge => ("(optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). Agents should use merge_when_ready to wait for all applicable checks and canonical review on the submitted head. A fix for a main red may merge on targeted evidence its merge note names.", ",method:\"squash\""),
+            PrAction::Close => ("to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it.", ""),
+            PrAction::Refresh => ("to re-fetch live PR state.", ""),
+            PrAction::Publish if !offer_publish => continue,
+            PrAction::Publish => ("to publish the branch's current head to GitHub.", ""),
+        };
+        let name = action.as_str();
         actions.push_str(&format!(
-            "\n- [publish]({uri}): patch with action:\"publish\" to publish the branch's current head to GitHub. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"publish\"}}}}]}})"
+            "\n- [{name}]({uri}): patch with action:\"{name}\" {guidance} e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"{name}\"{options}}}}}]}})"
         ));
     }
     actions

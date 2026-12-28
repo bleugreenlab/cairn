@@ -28,7 +28,9 @@ use crate::security::RedactionPolicy;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use plan::{LegVerdict, TargetSpec, ALL_TARGETS};
 
-pub use cairn_db::storage::publications::{Publication, PublicationLeg, Started, TargetState};
+pub use cairn_db::storage::publications::{
+    platform_status, Publication, PublicationLeg, Started, TargetState, RELEASE_PLATFORMS,
+};
 
 // WHY: The combine leg's in-flight publication window shares this heartbeat.
 static HEARTBEAT: LazyLock<Duration> = LazyLock::new(|| {
@@ -1702,6 +1704,7 @@ async fn place_leg(
                     publication.id, spec.target, spec.leg
                 ),
                 env: spec.env,
+                transport: Default::default(),
                 verdict_environment_names: Vec::new(),
                 timeout_ms: spec.timeout_ms,
                 executor: Some(ExecutorSelector {
@@ -2009,6 +2012,7 @@ mod tests {
             placed: Mutex<Vec<Placed>>,
             requests: Mutex<Vec<PlannedCheckRequest>>,
             stopped: Mutex<Vec<String>>,
+            held: Mutex<BTreeMap<String, String>>,
         }
 
         impl LegPlacer for FakePlacer {
@@ -2046,7 +2050,20 @@ mod tests {
                     });
                 }
                 let (exit, output) = (self.script)(&item.name);
+                let until = self.held.lock().unwrap().get(&item.name).cloned();
                 Box::pin(async move {
+                    while let Some(until) = &until {
+                        if self
+                            .placed
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|leg| leg.name == *until)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
                     Ok(PlannedCheckBatchOutcome {
                         results: std::collections::HashMap::from([(
                             0,
@@ -2248,6 +2265,7 @@ mod tests {
                 placed: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 stopped: Mutex::new(Vec::new()),
+                held: Mutex::default(),
             });
             let settle = FakeSettle {
                 fleet: fleet.clone(),
@@ -3109,17 +3127,19 @@ mod tests {
                             )
                         }
                     }
-                    "publish all combine" => (
-                        0,
-                        [
-                            ok("combine", "all", Some(assets("latest.json"))),
-                            ok("publish", "all", None),
-                        ]
-                        .concat(),
-                    ),
                     "publish all mirror" => (0, ok("mirror", "all", None)),
-                    "publish all verify" => (0, ok("verify", "all", None)),
-                    other => panic!("unexpected leg {other}"),
+                    other => match other.split(' ').collect::<Vec<_>>()[..] {
+                        ["publish", pass, "combine"] => (
+                            0,
+                            [
+                                ok("combine", pass, Some(assets("latest.json"))),
+                                ok("publish", pass, None),
+                            ]
+                            .concat(),
+                        ),
+                        ["publish", pass, "verify"] => (0, ok("verify", pass, None)),
+                        _ => panic!("unexpected leg {other}"),
+                    },
                 })
             }
 
@@ -3221,7 +3241,10 @@ mod tests {
                 let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
                 let (summary, legs) =
                     release(h, &publication, &effects, Duration::from_secs(60)).await;
-                assert!(summary.contains("a target did not publish"), "{summary}");
+                assert!(
+                    summary.contains("Windows") && summary.contains("did not publish"),
+                    "{summary}"
+                );
                 let windows = row(&legs, WIN, "build");
                 assert_eq!(windows.state, "deferred");
                 let reason = windows.reason.as_deref().unwrap();
@@ -3230,13 +3253,8 @@ mod tests {
                     "{reason}"
                 );
                 assert_eq!(probes.load(Ordering::SeqCst), 1);
-                let names = names(h);
-                assert!(
-                    !names.iter().any(|name| name.ends_with("mirror")
-                        || name.ends_with("combine")
-                        || name.ends_with("verify")),
-                    "{names:?}"
-                );
+                assert!(!legs_named(h, "combine").contains(&"all".to_string()));
+                assert_eq!(row(&legs, "all", "verify").state, "deferred");
             }
 
             async fn claim(h: &Harness, id: &str, mode: &str) -> Publication {
@@ -3299,6 +3317,31 @@ mod tests {
                 .await
                 .unwrap();
                 (summary, ledger::legs(&h.db, &publication.id).await.unwrap())
+            }
+
+            fn hold(h: &Harness, leg: &str, until: &str) {
+                h.placer
+                    .held
+                    .lock()
+                    .unwrap()
+                    .insert(format!("publish {leg}"), format!("publish {until}"));
+            }
+
+            fn legs_named(h: &Harness, leg: &str) -> Vec<String> {
+                names(h)
+                    .iter()
+                    .filter_map(|name| name.strip_prefix("publish ")?.strip_suffix(leg))
+                    .map(|pass| pass.trim_end().to_string())
+                    .collect()
+            }
+
+            fn queued_notes(effects: &FakeEffects) -> Vec<String> {
+                effects
+                    .notes()
+                    .into_iter()
+                    .filter(|(_, urgency)| *urgency == DeliveryUrgency::Queue)
+                    .map(|(content, _)| content)
+                    .collect()
             }
 
             fn names(h: &Harness) -> Vec<String> {
@@ -3455,9 +3498,11 @@ mod tests {
             }
 
             #[tokio::test]
-            async fn a_release_runs_every_leg_in_order_once_every_target_published() {
+            async fn a_release_publishes_each_platform_as_it_finishes_and_ends_complete() {
                 let probes = Arc::new(AtomicUsize::new(0));
                 let h = harness(release_fleet(), releasing(probes.clone())).await;
+                hold(&h, &format!("{MAC} build"), "linux verify");
+                hold(&h, &format!("{WIN} build"), "macos-linux verify");
                 let publication = claim(&h, "rel-1", "live").await;
                 let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
                 let (summary, legs) =
@@ -3483,6 +3528,12 @@ mod tests {
                     (LINUX, "publish"),
                     (WIN, "build"),
                     ("all", "mirror"),
+                    ("linux", "combine"),
+                    ("linux", "publish"),
+                    ("linux", "verify"),
+                    ("macos-linux", "combine"),
+                    ("macos-linux", "publish"),
+                    ("macos-linux", "verify"),
                     ("all", "combine"),
                     ("all", "publish"),
                     ("all", "verify"),
@@ -3532,9 +3583,18 @@ mod tests {
                     "publish desktopRelease aarch64-apple-darwin build"
                 );
                 assert_eq!(names[0], "publish all plan");
-                assert!(at("publish all mirror") > at("publish aarch64-apple-darwin build"));
-                assert!(at("publish all mirror") > at("publish x86_64-unknown-linux-gnu build"));
-                assert!(at("publish all combine") > at("publish all mirror"));
+                assert_eq!(legs_named(&h, "combine"), ["linux", "macos-linux", "all"]);
+                assert_eq!(legs_named(&h, "verify"), ["linux", "macos-linux", "all"]);
+                assert_eq!(legs_named(&h, "mirror"), ["all"]);
+                assert!(at("publish linux combine") > at("publish all mirror"));
+                for leg in placed
+                    .iter()
+                    .filter(|leg| leg.name.ends_with("combine") || leg.name.ends_with("verify"))
+                {
+                    let pass = leg.name.split(' ').nth(1).unwrap();
+                    let asked = leg.command.split_once(" --pass ").map(|(_, asked)| asked);
+                    assert_eq!(asked.unwrap_or("all"), pass, "{}", leg.command);
+                }
                 assert_eq!(names.last().unwrap(), "publish all verify");
                 let mirror = &placed[at("publish all mirror")];
                 let mirror_env = "CAIRN_RELEASE_TAG_B64";
@@ -3573,14 +3633,169 @@ mod tests {
                 for target in desktop::DESKTOP_TARGETS {
                     assert_eq!(expect[target].as_array().unwrap().len(), 1, "{expect}");
                 }
+                let expected_by = |pass: &str| -> Vec<String> {
+                    let name = format!("publish {pass} combine");
+                    let combine = placed.iter().find(|leg| leg.name == name).unwrap();
+                    let expect: BTreeMap<String, Value> =
+                        serde_json::from_str(&combine.env[0].1).unwrap();
+                    expect.into_keys().collect()
+                };
+                assert_eq!(expected_by("linux"), [LINUX]);
+                assert_eq!(expected_by("macos-linux"), [MAC, LINUX]);
                 let notes = effects.notes();
-                assert_eq!(notes.len(), 1, "{notes:?}");
-                assert_eq!(notes[0].1, DeliveryUrgency::Passive);
-                assert!(notes[0].0.contains("Cairn 1.2.3 is published"));
+                assert_eq!(notes.len(), 2, "{notes:?}");
+                assert!(notes
+                    .iter()
+                    .all(|(_, urgency)| *urgency == DeliveryUrgency::Passive));
+                assert!(notes[0].0.contains("Linux live and verified"), "{notes:?}");
+                assert!(notes[0].0.contains("Windows building"), "{notes:?}");
+                assert!(notes[1].0.contains("Cairn 1.2.3 is published"));
+                let progress = ledger::get(&h.db, "rel-1").await.unwrap().unwrap().summary;
+                assert!(progress.unwrap().starts_with(
+                    "Cairn 1.2.3 so far: macOS live and verified; Linux live and verified; Windows"
+                ));
             }
 
             #[tokio::test]
-            async fn a_target_that_does_not_sign_stops_the_release_before_anything_public() {
+            async fn targets_that_finish_during_a_pass_wait_for_the_next_one() {
+                let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(1)))).await;
+                hold(&h, &format!("{MAC} build"), "linux combine");
+                hold(&h, &format!("{WIN} build"), "linux combine");
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, _) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("succeeded"), "{summary}");
+                let names = names(&h);
+                let mut open = 0;
+                for name in &names {
+                    open += i32::from(name.ends_with("combine"));
+                    assert!(open <= 1, "two passes at once: {names:?}");
+                    open -= i32::from(name.ends_with("verify"));
+                }
+                assert_eq!(legs_named(&h, "combine").last().unwrap(), "all");
+            }
+
+            #[tokio::test]
+            async fn a_failed_windows_job_leaves_a_release_reported_as_partial() {
+                let releasing = releasing(Arc::new(AtomicUsize::new(0)));
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish x86_64-pc-windows-msvc build" => (
+                            1,
+                            result(json!({"leg": "build", "target": WIN, "error": "the Windows GitHub job failed: run 7"})),
+                        ),
+                        other => releasing(other),
+                    }),
+                )
+                .await;
+                hold(&h, &format!("{WIN} build"), "macos-linux verify");
+                hold(&h, &format!("{MAC} build"), "linux verify");
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert_eq!(
+                    summary,
+                    "Cairn 1.2.3 partially released: macOS live and verified; Linux live and verified; Windows not released: exit 1: the Windows GitHub job failed: run 7 (Windows did not publish)"
+                );
+                for leg in ["combine", "publish", "verify"] {
+                    assert_eq!(row(&legs, "all", leg).state, "deferred", "{leg}");
+                }
+                assert_eq!(
+                    ledger::version_release_state(&h.db, "p", "1.2.3")
+                        .await
+                        .unwrap(),
+                    (false, true)
+                );
+                let notes = queued_notes(&effects);
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(
+                    notes[0].contains("rerun the Windows GitHub job"),
+                    "{notes:?}"
+                );
+            }
+
+            #[tokio::test]
+            async fn a_partial_release_resumes_with_only_its_missing_platform() {
+                let releasing = releasing(Arc::new(AtomicUsize::new(1)));
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish all plan" => (
+                            0,
+                            format!(
+                                "{}{}\n",
+                                plan::PLAN_RESULT_MARKER,
+                                json!({"version": "1.2.3", "published": true, "releaseUrl": "https://example.test/v1.2.3", "targets": [
+                                    {"target": MAC, "published": {"live": true, "assets": assets("cairn_1.2.3_aarch64.dmg")}},
+                                    {"target": LINUX, "published": {"live": true, "assets": assets("cairn_1.2.3_amd64.deb")}},
+                                    {"target": WIN},
+                                ]})
+                            ),
+                        ),
+                        other => releasing(other),
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::AlreadyThere));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("succeeded"), "{summary}");
+                assert_eq!(legs_named(&h, "build"), [WIN]);
+                assert_eq!(legs_named(&h, "verify"), ["macos-linux", "all"]);
+                assert_eq!(legs_named(&h, "combine"), ["all"]);
+                assert!(legs_named(&h, "mirror").is_empty());
+                assert!(!legs.iter().any(|row| row.leg == "mirror"));
+                assert_eq!(row(&legs, MAC, "publish").state, "succeeded");
+                let combine = h
+                    .placed()
+                    .into_iter()
+                    .find(|leg| leg.name == "publish all combine")
+                    .unwrap();
+                for target in desktop::DESKTOP_TARGETS {
+                    assert!(combine.env[0].1.contains(target), "{:?}", combine.env);
+                }
+            }
+
+            #[tokio::test]
+            async fn a_failed_mirror_publishes_nothing_and_stops_waiting_for_windows() {
+                let waiting = releasing(Arc::new(AtomicUsize::new(1)));
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish all mirror" => (
+                            1,
+                            result(json!({"leg": "mirror", "target": "all", "error": "push refused"})),
+                        ),
+                        "publish x86_64-pc-windows-msvc build" => (
+                            plan::EXIT_DEFERRED,
+                            result(json!({"leg": "build", "target": WIN, "deferred": "waiting for the msi"})),
+                        ),
+                        other => waiting(other),
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(600)).await;
+                assert!(summary.contains("release stopped:"), "{summary}");
+                assert!(summary.contains("mirror did not succeed"), "{summary}");
+                assert!(legs_named(&h, "combine").is_empty());
+                assert_eq!(row(&legs, MAC, "publish").state, "succeeded");
+                assert!(row(&legs, WIN, "build")
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("the release stopped before Windows finished"));
+                assert!(legs.iter().all(|row| row.state != "queued"), "{legs:?}");
+            }
+
+            #[tokio::test]
+            async fn a_target_that_does_not_sign_never_holds_back_the_others() {
                 let probes = Arc::new(AtomicUsize::new(0));
                 let releasing = releasing(probes);
                 let h = harness(
@@ -3602,7 +3817,13 @@ mod tests {
                 let effects = FakeEffects::tagging(Ok(ReleaseTag::AlreadyThere));
                 let (summary, legs) =
                     release(&h, &publication, &effects, Duration::from_secs(60)).await;
-                assert!(summary.contains("a target did not publish"), "{summary}");
+                assert!(
+                    summary.starts_with(
+                        "Cairn 1.2.3 partially released: macOS not released: codesign"
+                    ),
+                    "{summary}"
+                );
+                assert!(summary.ends_with("(macOS did not publish)"), "{summary}");
                 assert_eq!(row(&legs, MAC, "build").state, "succeeded");
                 assert_eq!(row(&legs, MAC, "sign").state, "failed");
                 let publish = row(&legs, MAC, "publish");
@@ -3613,28 +3834,24 @@ mod tests {
                     .unwrap()
                     .contains("sign did not succeed"));
                 assert_eq!(row(&legs, LINUX, "publish").state, "succeeded");
-                for leg in ["mirror", "combine", "publish", "verify"] {
+                for leg in ["combine", "publish", "verify"] {
                     let row = row(&legs, "all", leg);
                     assert_eq!(row.state, "deferred", "{leg}");
                     assert!(row
                         .reason
                         .as_deref()
                         .unwrap()
-                        .contains("a target did not publish"));
+                        .contains("macOS did not publish"));
                 }
-                let names = names(&h);
-                assert!(!names.iter().any(|name| name.ends_with("mirror")
-                    || name.ends_with("combine")
-                    || name.ends_with("verify")));
-                let notes = effects.notes();
+                assert_eq!(legs_named(&h, "verify").last().unwrap(), "linux-windows");
+                let notes = queued_notes(&effects);
                 assert_eq!(notes.len(), 1, "{notes:?}");
-                assert_eq!(notes[0].1, DeliveryUrgency::Queue);
                 assert!(
-                    notes[0].0.contains("aarch64-apple-darwin sign failed"),
+                    notes[0].contains("aarch64-apple-darwin sign failed"),
                     "{}",
-                    notes[0].0
+                    notes[0]
                 );
-                assert!(notes[0].0.contains("/legs/") || notes[0].0.contains("Log: cairn://"));
+                assert!(notes[0].contains("Log: cairn://"));
             }
 
             #[tokio::test]
@@ -3721,7 +3938,7 @@ mod tests {
                 let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
                 let (summary, legs) = release(&h, &publication, &effects, Duration::ZERO).await;
                 assert_eq!(probes.load(Ordering::SeqCst), 1);
-                assert!(summary.contains("a target did not publish"), "{summary}");
+                assert!(summary.contains("Windows did not publish"), "{summary}");
                 let windows = row(&legs, WIN, "build");
                 assert_eq!(windows.state, "deferred");
                 assert!(windows
@@ -3789,9 +4006,9 @@ mod tests {
                 assert!(summary.contains("did not verify"), "{summary}");
                 assert_eq!(row(&legs, "all", "publish").state, "succeeded");
                 assert_eq!(row(&legs, "all", "verify").state, "failed");
-                let notes = effects.notes();
+                let notes = queued_notes(&effects);
                 assert_eq!(notes.len(), 1, "{notes:?}");
-                assert!(notes[0].0.contains("all verify failed"), "{}", notes[0].0);
+                assert!(notes[0].contains("all verify failed"), "{}", notes[0]);
             }
 
             #[tokio::test]
@@ -3918,29 +4135,7 @@ mod tests {
 
             #[tokio::test]
             async fn a_live_release_places_every_leg_but_its_fleet_builds_as_interactive() {
-                for (channel, version, expected) in [
-                    (
-                        "stable",
-                        "1.2.3",
-                        vec![
-                            "publish all plan",
-                            "publish x86_64-pc-windows-msvc build",
-                            "publish x86_64-pc-windows-msvc build",
-                            "publish all mirror",
-                            "publish all combine",
-                            "publish all verify",
-                        ],
-                    ),
-                    (
-                        "dev",
-                        "1.2.4-dev.5",
-                        vec![
-                            "publish all plan",
-                            "publish all combine",
-                            "publish all verify",
-                        ],
-                    ),
-                ] {
+                for (channel, version) in [("stable", "1.2.3"), ("dev", "1.2.4-dev.5")] {
                     let h =
                         harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
                     let publication = claim_on(&h, "rel-1", "live", channel, version).await;
@@ -3948,7 +4143,12 @@ mod tests {
                     let (summary, _) =
                         release(&h, &publication, &effects, Duration::from_secs(60)).await;
                     assert!(summary.contains("succeeded"), "{summary}");
-                    assert_eq!(h.interactive_legs(), expected, "{channel}");
+                    let light: Vec<String> = names(&h)
+                        .into_iter()
+                        .filter(|name| ![MAC, LINUX].contains(&name.split(' ').nth(1).unwrap()))
+                        .collect();
+                    assert!(light.contains(&"publish all verify".to_string()));
+                    assert_eq!(h.interactive_legs(), light, "{channel}");
                     let build = h
                         .requests()
                         .into_iter()

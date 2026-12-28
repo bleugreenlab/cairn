@@ -6,6 +6,7 @@ use super::*;
 use cairn_common::executor_protocol::{CellOwnerRef, MutationPolicy};
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_db::storage::check_transports::{self, TransportPayload, TransportReadError};
+use cairn_fleet::check_declaration::ContentTransport;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,18 +97,7 @@ impl Snapshot {
         {
             return Err("cadence request and recording coordinates disagree".into());
         }
-        let transport: Vec<(String, String)> = request
-            .item
-            .env
-            .iter()
-            .filter(|(name, _)| {
-                cairn_fleet::check_declaration::CHECK_CONTENT_TRANSPORTS
-                    .iter()
-                    .any(|(content, _)| name == content)
-            })
-            .cloned()
-            .collect();
-        let payload = TransportPayload::encode(&transport);
+        let payload = TransportPayload::encode(&request.item.transport.entries());
         let snapshot = Self {
             project_caches: None,
             project_id: request.project_id.clone(),
@@ -136,8 +126,10 @@ impl Snapshot {
         &self,
         db: &LocalDb,
         project_id: &str,
-    ) -> Result<Vec<(String, String)>, TransportReadError> {
-        check_transports::load_named(db, project_id, self.transport_ref.as_deref()).await
+    ) -> Result<ContentTransport, TransportReadError> {
+        check_transports::load_named(db, project_id, self.transport_ref.as_deref())
+            .await
+            .map(ContentTransport::from)
     }
 
     #[doc(hidden)]
@@ -145,12 +137,13 @@ impl Snapshot {
         &self,
         orch: &Orchestrator,
         id: &str,
-        transport: Vec<(String, String)>,
+        transport: ContentTransport,
     ) -> PlannedCheckRequest {
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let env = super::super::slot_check_env(jj.shell_env());
         let mut item = self.item.clone();
-        item.env = super::super::write_check_transport_env(&env, transport);
+        item.env = env.clone();
+        item.transport = transport;
         let producer = CheckProducer {
             consumer: CheckConsumer::Write,
             consumer_ref: id.to_string(),
@@ -158,7 +151,7 @@ impl Snapshot {
         };
         if let Some(recording) = &mut item.recording_plan {
             recording.producer = producer.clone();
-            recording.effective_env = item.env.clone();
+            recording.bind_environment(&item.env);
         }
         PlannedCheckRequest {
             producer,
@@ -185,7 +178,7 @@ impl Snapshot {
         id: &str,
         identity: &(String, String),
     ) -> cairn_common::executor_protocol::CellRequest {
-        let request = self.restore(orch, id, Vec::new());
+        let request = self.restore(orch, id, ContentTransport::default());
         let selector = request.item.executor.clone();
         let platforms = request.item.verdict_platforms.clone();
         let avoid = request.item.avoid_executor_ids.clone();
@@ -910,14 +903,10 @@ pub async fn launch_as_filed(
     if filed.transport_ref.is_none() {
         return Ok(());
     }
-    let transport = filed
+    live.item.transport = filed
         .launch_transport(db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    live.item.env = super::super::write_check_transport_env(&live.env, transport);
-    if let Some(recording) = &mut live.item.recording_plan {
-        recording.effective_env = live.item.env.clone();
-    }
     Ok(())
 }
 
@@ -1162,11 +1151,11 @@ async fn drive_prepared(
                     }
                     Err(error) => {
                         unlaunchable = Some(error.to_string());
-                        Vec::new()
+                        ContentTransport::default()
                     }
                 }
             } else {
-                Vec::new()
+                ContentTransport::default()
             };
             c.write_lane.restore(orch, id, transport)
         }

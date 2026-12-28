@@ -531,37 +531,25 @@ async fn a_leads_reviewer_holds_only_confirmed_plan_versions() {
 async fn dual_output_addresses_keep_their_own_contract_before_and_after_writes() {
     use cairn_common::read::ReadBatchEnvelope;
     use cairn_core::internal::callback::types::McpCallbackRequest;
-    use cairn_core::models::{ExecutionSettings, RecipeDefinition};
+    use cairn_core::models::ExecutionGraphSpec;
     use cairn_mcp::{dispatch::dispatch_tool, handlers::write::handle_write};
 
     let name = "memo";
-    let yaml = r#"cairnVersion: 1
-name: Dual
-execution:
-  plan: false
-  review: true
-  deliver:
-    pr: true
-    artifact:
-      artifact: memo
-      confirm: false
-      schema:
-        type: object
-        required: [outcome, reason]
-        properties:
-          outcome: {type: string}
-          reason: {type: string}
-"#;
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let (mut snapshot, mut agents) = build_snapshot();
-    let RecipeDefinition::Preset(preset) = RecipeDefinition::parse(yaml).unwrap() else {
-        panic!("expected execution preset");
-    };
-    let settings = ExecutionSettings::default()
-        .resolve(&preset.execution)
-        .unwrap();
-    let recipe = preset.compile(&settings, None).unwrap();
+    let (_, recipe) = ExecutionGraphSpec::compiled_for_test(
+        "Dual",
+        serde_json::json!({
+            "plan": false, "review": true,
+            "deliver": {"pr": true, "artifact": {
+                "artifact": "memo", "confirm": false,
+                "schema": {"type": "object", "required": ["outcome", "reason"], "properties": {
+                    "outcome": {"type": "string"}, "reason": {"type": "string"}
+                }}
+            }}
+        }),
+    );
     snapshot.recipe.nodes = recipe.nodes;
     snapshot.recipe.edges = recipe.edges;
     let builder_id = snapshot

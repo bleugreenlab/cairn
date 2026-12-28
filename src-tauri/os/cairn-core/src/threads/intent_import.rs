@@ -5,8 +5,7 @@ use serde_json::Value;
 
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{LocalDb, RowExt};
-
-pub(crate) const RETIRED_ARC_NAME: &str = "arc";
+use cairn_core_base::threads::RETIRED_ARC_NAME;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntentImportReport {

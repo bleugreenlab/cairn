@@ -4,12 +4,13 @@ use cairn_common::wire_vocabulary::CellPriority;
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::cache::InfraScopes;
 use cairn_core::execution::checks::{
-    check_transport_env, manual::manual_check_batch_item, PlannedCheckBatchItem,
+    check_transport, manual::manual_check_batch_item, PlannedCheckBatchItem,
     PlannedCheckBatchRequest,
 };
 use cairn_core::execution::inputs::{ResolvedInputs, TreeSnapshot};
 use cairn_core::execution::selection::plan_checks;
 use cairn_core_base::jj::GraphFileChange;
+use cairn_fleet::check_declaration::ContentTransport;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -23,7 +24,7 @@ fn changed_file(path: &str) -> GraphFileChange {
     }
 }
 
-fn manual_process_env(check_name: &str, transport: Vec<(String, String)>) -> Vec<(String, String)> {
+fn manual_process_env(check_name: &str, transport: ContentTransport) -> Vec<(String, String)> {
     let mut items = manual_check_wire(check_name, transport).items;
     assert_eq!(items.len(), 1);
     items.remove(0).process.env
@@ -31,13 +32,13 @@ fn manual_process_env(check_name: &str, transport: Vec<(String, String)>) -> Vec
 
 #[test]
 fn a_parked_check_never_ages_out_of_its_queue() {
-    let wire = manual_check_wire("rust-tests", Vec::new());
+    let wire = manual_check_wire("rust-tests", ContentTransport::default());
     assert_eq!(wire.request.wait_horizon_unix_ms, u64::MAX);
 }
 
 fn manual_check_wire(
     check_name: &str,
-    transport: Vec<(String, String)>,
+    transport: ContentTransport,
 ) -> cairn_core::execution::wire::CheckBatchWire {
     let command = if check_name == "rust-tests" {
         "bun run test:rust:full"
@@ -117,12 +118,12 @@ fn manual_check_wire(
 
 #[test]
 fn manual_check_batch_ships_configured_and_inferred_verdict_environment() {
-    let explicit = manual_check_wire(EXECUTOR_PROTOCOL_CHECK, Vec::new());
+    let explicit = manual_check_wire(EXECUTOR_PROTOCOL_CHECK, ContentTransport::default());
     assert_eq!(
         explicit.items[0].process.verdict_environment_names,
         ["CHECK_MODE"]
     );
-    let rust = manual_check_wire("rust-tests", Vec::new());
+    let rust = manual_check_wire("rust-tests", ContentTransport::default());
     let names = &rust.items[0].process.verdict_environment_names;
     assert!(names.iter().any(|name| name == "CHECK_MODE"));
     assert!(names.iter().any(|name| name == "CAIRN_JJ_TESTS_OPTIONAL"));
@@ -134,7 +135,7 @@ fn manual_check_batch_ships_changed_files_and_base_content_to_its_cell() {
     let bundle = format!("{{\"{EXECUTOR_PROTOCOL_SOURCE}\":\"base\"}}");
     let env = manual_process_env(
         EXECUTOR_PROTOCOL_CHECK,
-        check_transport_env(&[changed_file(wire_path)], Some(bundle.clone())),
+        check_transport(&[changed_file(wire_path)], Some(bundle.clone())),
     );
     let value = |key: &str| {
         env.iter()
@@ -150,7 +151,7 @@ fn manual_check_batch_ships_changed_files_and_base_content_to_its_cell() {
 
 #[test]
 fn manual_check_with_an_empty_diff_still_ships_the_changed_file_list() {
-    let env = manual_process_env("rust-lint", check_transport_env(&[], None));
+    let env = manual_process_env("rust-lint", check_transport(&[], None));
     assert_eq!(
         env,
         vec![(

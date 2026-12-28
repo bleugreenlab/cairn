@@ -442,7 +442,7 @@ pub(crate) async fn deliver_to_thread_conn(
 pub fn nudge_all(orch: &Orchestrator, nudges: Vec<(String, DeliveryUrgency)>) {
     for (job, urgency) in nudges {
         if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(orch, &job, urgency) {
-            log::warn!("metric alert committed for {job} but not nudged: {error}");
+            log::warn!("message committed for {job} but not nudged: {error}");
         }
     }
 }

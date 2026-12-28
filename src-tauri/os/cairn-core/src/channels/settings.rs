@@ -1,4 +1,4 @@
-use crate::config::{credential_witness, secrets, settings};
+use crate::config::{secrets, settings};
 use crate::orchestrator::Orchestrator;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -29,9 +29,7 @@ fn snapshot(config_dir: &std::path::Path) -> Result<(Value, String), String> {
         let generation = || match secrets::static_witness(server) {
             secrets::StaticWitness::Absent => Ok(None),
             secrets::StaticWitness::Stable(generation) => Ok(Some(generation)),
-            _ => Err(format!(
-                "The {provider} token generation is unavailable; reconcile the token in Settings"
-            )),
+            _ => Err(format!("The {provider} token cannot be read right now")),
         };
         let before = generation()?;
         let present = crate::security::broker::mcp_secret_is_set(server, "BOT_TOKEN")
@@ -156,15 +154,11 @@ fn validate_token(provider: &str, config: &Value, token: &str) -> Result<(), Str
     Ok(())
 }
 
-fn write_token(
-    guard: &credential_witness::CredentialMutationGuard,
-    provider: &str,
-    token: Option<&str>,
-) -> Result<(), String> {
+fn write_token(provider: &str, token: Option<&str>) -> Result<(), String> {
     let (server, _) = token_info(provider)?;
     match token {
-        Some(token) => secrets::set_secret_locked(guard, server, "BOT_TOKEN", token.trim()),
-        None => secrets::delete_secret_locked(guard, server, "BOT_TOKEN"),
+        Some(token) => secrets::set_secret(server, "BOT_TOKEN", token.trim()),
+        None => secrets::delete_secret(server, "BOT_TOKEN"),
     }
     .map_err(|_| {
         format!("{provider} token write did not settle; check token settings before retrying")
@@ -177,8 +171,6 @@ pub fn update_token(
     token: Option<&str>,
 ) -> Result<(), String> {
     settings::with_settings_revision(&orch.config_dir, None, || {
-        let guard =
-            credential_witness::acquire().map_err(|_| "Could not lock channel credentials")?;
         if let Some(token) = token {
             let config = settings::load_settings_snapshot(&orch.config_dir)
                 .map_err(|_| "Could not read channel settings")?;
@@ -186,7 +178,7 @@ pub fn update_token(
                 .map_err(|_| "Could not project channel settings")?;
             validate_token(provider, &config[provider], token)?;
         }
-        let result = write_token(&guard, provider, token);
+        let result = write_token(provider, token);
         restart(provider);
         result
     })
@@ -418,8 +410,6 @@ impl SettingsCandidate {
         secret: impl Fn(&str) -> Option<&'a str>,
     ) -> Result<(), String> {
         settings::with_settings_revision(&orch.config_dir, None, || {
-            let guard =
-                credential_witness::acquire().map_err(|_| "Could not lock channel credentials")?;
             let (before, digest) = snapshot(&orch.config_dir)?;
             let candidate =
                 Self::build(before, digest, self.value.clone(), Some(&self.from_digest))?;
@@ -469,7 +459,7 @@ impl SettingsCandidate {
             }
             let mut settled = Vec::new();
             for &provider in candidate.tokens.keys() {
-                if let Err(error) = write_token(&guard, provider, prepared.get(provider).copied()) {
+                if let Err(error) = write_token(provider, prepared.get(provider).copied()) {
                     for provider in &candidate.restarts {
                         restart(provider);
                     }
@@ -506,7 +496,7 @@ mod tests {
 
     #[test]
     fn replacing_a_present_token_invalidates_the_same_projection() {
-        secrets::mock_keychain::install();
+        crate::security::secret_store::open_for_test();
         let dir = tempfile::tempdir().unwrap();
         let server = "channel/telegram";
         let sentinel = "123:sentinel-channel-approval";

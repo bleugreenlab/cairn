@@ -990,7 +990,7 @@ async fn sink_body_templates_render_transformed_text_and_projected_provenance() 
 
 #[test]
 fn sink_body_templates_render_actual_decision_presentations() {
-    use cairn_core::internal::orchestrator::decide::DecisionFailure;
+    use cairn_core::models::decision::DecisionFailure;
     use cairn_core::models::decision::{
         Decision, DecisionAnswer, DecisionOption, DecisionQuestion, MeasuredBy, OptionProbability,
         QuestionKind, Thresholds,

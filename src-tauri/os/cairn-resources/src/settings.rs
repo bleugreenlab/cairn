@@ -621,7 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_settings_section_has_a_readable_snapshot() {
-        cairn_core::config::secrets::mock_keychain::install();
+        cairn_core::security::secret_store::open_for_test();
         let orch = crate::test_support::test_orchestrator(
             cairn_core_base::storage::migrated_test_db("settings-sections.db").await,
         );

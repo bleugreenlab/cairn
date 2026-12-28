@@ -3,7 +3,7 @@ use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::tenets::{Amendment, Proposal, Proposer, TenetOrigin, TenetStatus};
+use cairn_tenets::{Amendment, Proposal, Proposer, TenetOrigin, TenetStatus};
 use cairn_uri::{build_project_tenets_uri, CairnResource};
 
 const PATCH_KEYS: &[&str] = &[
@@ -30,13 +30,13 @@ fn structure(
     item: &ChangeItem,
     project: &str,
     payload: &serde_json::Value,
-) -> ResourceMutationResult<cairn_core::tenets::Structure> {
-    cairn_core::tenets::parse_structure(payload, project, "payload.")
+) -> ResourceMutationResult<cairn_tenets::Structure> {
+    cairn_tenets::parse_structure(payload, project, "payload.")
         .map_err(|error| build_failure(index, item, error))
 }
 
 fn structure_note(payload: &serde_json::Value) -> Option<String> {
-    let named: serde_json::Map<String, serde_json::Value> = cairn_core::tenets::STRUCTURE_KEYS
+    let named: serde_json::Map<String, serde_json::Value> = cairn_tenets::STRUCTURE_KEYS
         .iter()
         .filter_map(|key| {
             payload
@@ -47,7 +47,7 @@ fn structure_note(payload: &serde_json::Value) -> Option<String> {
     (!named.is_empty()).then(|| serde_json::Value::Object(named).to_string())
 }
 
-fn placement_summary(structure: &cairn_core::tenets::Structure) -> String {
+fn placement_summary(structure: &cairn_tenets::Structure) -> String {
     let mut parts = Vec::new();
     match (structure.parent, structure.root) {
         (Some(Some(parent)), _) => parts.push(format!("filed under #{parent}")),
@@ -59,7 +59,7 @@ fn placement_summary(structure: &cairn_core::tenets::Structure) -> String {
             "governs {}",
             governs
                 .iter()
-                .map(cairn_core::tenets::Governs::label)
+                .map(cairn_tenets::Governs::label)
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -126,7 +126,7 @@ async fn place(
     }
     let (proposer, db, project_id) = proposer(orch, request, project, index, item).await?;
     let number = tenet_number(&db, &project_id, key, index, item).await?;
-    let done = cairn_core::tenets::restructure(
+    let done = cairn_tenets::restructure(
         &db,
         orch.services.emitter.as_ref(),
         orch.services.clock.now(),
@@ -134,7 +134,7 @@ async fn place(
         number,
         &proposer.thread_id,
         &proposer.principal,
-        cairn_core::tenets::Restructure {
+        cairn_tenets::Restructure {
             structure,
             reviewed,
             reason,
@@ -142,7 +142,7 @@ async fn place(
     )
     .await
     .map_err(|error| build_failure(index, item, error))?;
-    let uri = cairn_core::tenets::tenet_uri(project, number);
+    let uri = cairn_tenets::tenet_uri(project, number);
     let mut parts = Vec::new();
     if !done.applied.is_empty() {
         parts.push(format!("Tenet {uri}: {}", done.applied.join("; ")));
@@ -193,7 +193,7 @@ async fn retire(
     }
     let (proposer, db, project_id) = proposer(orch, request, project, index, item).await?;
     let number = tenet_number(&db, &project_id, key, index, item).await?;
-    let revision = cairn_core::tenets::propose_retirement(
+    let revision = cairn_tenets::propose_retirement(
         &db,
         orch.services.emitter.as_ref(),
         orch.services.clock.now(),
@@ -207,7 +207,7 @@ async fn retire(
     .map_err(|error| build_failure(index, item, error))?;
     Ok(format!(
         "Asked the operator to retire tenet {} (revision {revision}); it stays in force until he answers.",
-        cairn_core::tenets::tenet_uri(project, number)
+        cairn_tenets::tenet_uri(project, number)
     ))
 }
 
@@ -308,7 +308,7 @@ fn dismissal(
     index: usize,
     item: &ChangeItem,
     value: &serde_json::Value,
-) -> ResourceMutationResult<cairn_core::tenets::evidence::Dismissal> {
+) -> ResourceMutationResult<cairn_tenets::evidence::Dismissal> {
     const SHAPE: &str = "payload.dismiss must be {source, reason}: the evidence row's source URI as the tenet's Evidence section lists it, and why the tenet stands";
     let map = value
         .as_object()
@@ -322,7 +322,7 @@ fn dismissal(
             .map(str::to_string)
             .ok_or_else(|| build_failure(index, item, SHAPE))
     };
-    Ok(cairn_core::tenets::evidence::Dismissal {
+    Ok(cairn_tenets::evidence::Dismissal {
         source_uri: text("source")?,
         reason: text("reason")?,
     })
@@ -335,7 +335,7 @@ async fn tenet_number(
     index: usize,
     item: &ChangeItem,
 ) -> ResourceMutationResult<i64> {
-    cairn_core::tenets::resolve_number(db, project_id, key)
+    cairn_tenets::resolve_number(db, project_id, key)
         .await
         .map_err(|error| build_failure(index, item, error))?
         .ok_or_else(|| build_failure(index, item, format!("no tenet `{key}` in this project")))
@@ -362,7 +362,7 @@ async fn dismiss(
     }
     let (proposer, db, project_id) = proposer(orch, request, project, index, item).await?;
     let number = tenet_number(&db, &project_id, key, index, item).await?;
-    let dismissed = cairn_core::tenets::evidence::dismiss(
+    let dismissed = cairn_tenets::evidence::dismiss(
         &db,
         orch.services.emitter.as_ref(),
         orch.services.clock.now(),
@@ -385,7 +385,7 @@ async fn dismiss(
         "Dismissed the {} evidence from {} on tenet {}: it stays on the record with your reason, and {effect}.",
         dismissed.sign,
         dismissed.source_uri,
-        cairn_core::tenets::tenet_uri(project, dismissed.number)
+        cairn_tenets::tenet_uri(project, dismissed.number)
     ))
 }
 
@@ -406,7 +406,7 @@ fn amendment(
                         item,
                         format!(
                             "payload.{key} must be a string; amend a tenet with {}",
-                            cairn_core::tenets::AMEND_KEYS
+                            cairn_tenets::AMEND_KEYS
                         ),
                     )
                 }),
@@ -420,7 +420,7 @@ fn amendment(
     })
 }
 
-fn amended_summary(uri: &str, amended: &cairn_core::tenets::Amended) -> String {
+fn amended_summary(uri: &str, amended: &cairn_tenets::Amended) -> String {
     let mut parts = Vec::new();
     if let Some(revision) = amended.applied {
         parts.push(match (amended.status, amended.reworded) {
@@ -478,7 +478,7 @@ async fn amend(
     let (proposer, db, project_id) = match proposer(orch, request, project, index, item).await {
         Ok(found) => found,
         Err(_) => {
-            let proposing = cairn_core::tenets::get(&db, &project_id, number)
+            let proposing = cairn_tenets::get(&db, &project_id, number)
                 .await
                 .ok()
                 .flatten()
@@ -487,11 +487,11 @@ async fn amend(
             return Err(build_failure(
                 index,
                 item,
-                cairn_core::tenets::amend_non_proposer_refusal(number, &proposing),
+                cairn_tenets::amend_non_proposer_refusal(number, &proposing),
             ));
         }
     };
-    let amended = cairn_core::tenets::amend(
+    let amended = cairn_tenets::amend(
         &db,
         orch.services.emitter.as_ref(),
         orch.services.clock.now(),
@@ -504,7 +504,7 @@ async fn amend(
     .await
     .map_err(|error| build_failure(index, item, error))?;
     Ok(amended_summary(
-        &cairn_core::tenets::tenet_uri(project, number),
+        &cairn_tenets::tenet_uri(project, number),
         &amended,
     ))
 }
@@ -512,7 +512,7 @@ async fn amend(
 fn verdict_refusal(project: &str, key: &str) -> String {
     format!(
         "{} (tenet {}/{key})",
-        cairn_core::tenets::AGENT_VERDICT_REFUSAL,
+        cairn_tenets::AGENT_VERDICT_REFUSAL,
         build_project_tenets_uri(project)
     )
 }
@@ -523,7 +523,7 @@ pub(super) fn retired_shape_refusal(resource: &CairnResource, item: &ChangeItem)
     }
     let payload = item.payload.as_ref()?.as_object()?;
     (payload.contains_key("question") || payload.contains_key("options"))
-        .then(|| cairn_core::tenets::retired_proposal_shape_refusal("payload."))
+        .then(|| cairn_tenets::retired_proposal_shape_refusal("payload."))
 }
 
 pub(super) fn edit_refusal(resource: &CairnResource, item: &ChangeItem) -> Option<String> {
@@ -535,16 +535,16 @@ pub(super) fn edit_refusal(resource: &CairnResource, item: &ChangeItem) -> Optio
         ChangeMode::Patch => {
             let map = item.payload.as_ref()?.as_object()?;
             if map.contains_key("erratum") {
-                return Some(cairn_core::tenets::ERRATUM_REFUSAL.to_string());
+                return Some(cairn_tenets::ERRATUM_REFUSAL.to_string());
             }
             let unknown: Vec<String> = map
                 .keys()
                 .filter(|key| !PATCH_KEYS.contains(&key.as_str()))
                 .cloned()
                 .collect();
-            (!unknown.is_empty()).then(|| cairn_core::tenets::unknown_keys_refusal(&unknown))
+            (!unknown.is_empty()).then(|| cairn_tenets::unknown_keys_refusal(&unknown))
         }
-        _ => Some(cairn_core::tenets::WHOLE_TENET_REFUSAL.to_string()),
+        _ => Some(cairn_tenets::WHOLE_TENET_REFUSAL.to_string()),
     }
 }
 
@@ -636,7 +636,7 @@ pub(super) async fn dispatch(
             } else {
                 let placed = placement_summary(&structure);
                 let (proposer, db, _) = proposer(orch, request, project, index, item).await?;
-                let tenet = cairn_core::tenets::propose_structured(
+                let tenet = cairn_tenets::propose_structured(
                     &db,
                     orch.services.emitter.as_ref(),
                     orch.services.clock.now(),
@@ -646,7 +646,7 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                let uri = cairn_core::tenets::tenet_uri(project, tenet.number);
+                let uri = cairn_tenets::tenet_uri(project, tenet.number);
                 *applied_data = Some(serde_json::json!({ "tenet": uri }));
                 format!(
                     "Proposed tenet {uri}: it awaits the operator's verdict. A pending proposal blocks only what it gates.{placed}"
@@ -661,8 +661,8 @@ pub(super) async fn dispatch(
             if payload.get("verdict").is_some() {
                 return Err(build_failure(index, item, verdict_refusal(project, key)));
             }
-            let places = cairn_core::tenets::has_structure_keys(payload)
-                || payload.get("reviewed").is_some();
+            let places =
+                cairn_tenets::has_structure_keys(payload) || payload.get("reviewed").is_some();
             let retires = payload.get("retire").is_some();
             let amends = AMEND_KEYS.iter().any(|key| payload.get(*key).is_some())
                 || (!places && !retires && payload.get("reason").is_some());
@@ -705,7 +705,7 @@ pub(super) async fn dispatch(
                     item,
                     format!(
                         "payload.withdraw must be true, payload.dismiss {{source, reason}} names an evidence row that misreads the work, payload.retire with a reason asks the operator to end the tenet, or the patch amends the tenet with {}",
-                        cairn_core::tenets::AMEND_KEYS
+                        cairn_tenets::AMEND_KEYS
                     ),
                 ));
             }
@@ -718,7 +718,7 @@ pub(super) async fn dispatch(
                 let (proposer, db, project_id) =
                     proposer(orch, request, project, index, item).await?;
                 let number = tenet_number(&db, &project_id, key, index, item).await?;
-                let withdrawal = cairn_core::tenets::withdraw(
+                let withdrawal = cairn_tenets::withdraw(
                     &db,
                     orch.services.emitter.as_ref(),
                     orch.services.clock.now(),
@@ -728,7 +728,7 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                let uri = cairn_core::tenets::tenet_uri(project, withdrawal.tenet.number);
+                let uri = cairn_tenets::tenet_uri(project, withdrawal.tenet.number);
                 match withdrawal.rewording {
                     Some(revision) if withdrawal.retirement => format!(
                         "Withdrew the retirement of tenet {uri} (revision {revision}); the tenet stays in force."

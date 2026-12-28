@@ -1386,6 +1386,7 @@ mod node_profile_door_tests {
                 settled: false,
                 changes: vec!["create the command account".into()],
                 route_refusal: None,
+                isolation_summary: None,
             })
         }
         async fn provision_node(

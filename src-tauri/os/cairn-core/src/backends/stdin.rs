@@ -151,6 +151,27 @@ pub(crate) fn take_answered_interrupt_cause(
     .flatten()
 }
 
+pub(crate) fn codex_turns_in_progress(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, String> {
+    with_codex(process_state, run_id, |codex| {
+        codex.turns_in_progress(deadline)
+    })?
+    .ok_or_else(|| "the session is not served by a Codex app-server".to_string())
+}
+
+pub(crate) fn codex_silent_for(
+    process_state: &AgentProcessState,
+    run_id: &str,
+) -> Option<std::time::Duration> {
+    with_codex(process_state, run_id, |codex| Ok(codex.silent_for()))
+        .ok()
+        .flatten()
+        .flatten()
+}
+
 pub(crate) fn provider_serves_turn(
     process_state: &AgentProcessState,
     run_id: &str,

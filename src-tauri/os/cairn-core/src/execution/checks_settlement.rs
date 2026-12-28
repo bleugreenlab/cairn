@@ -1,7 +1,7 @@
 use crate::execution::checks_status::{
-    format_status_annotation, main_only_notice, main_only_rollup, node_check_statuses,
-    node_retirement, platform_gaps_for_job, unverified_words, NodeCheckState, NodeCheckStatus,
-    RetiredNode,
+    format_status_annotation, main_only_rollup, node_check_statuses, node_retirement,
+    platform_gaps_for_job, unverified_words, NodeCheckState, NodeCheckStatus, RetiredNode,
+    MAIN_ONLY_NOTICE,
 };
 use crate::execution::platform_gaps::{notice_lines, LaneVerdict, PlatformGap};
 
@@ -347,9 +347,8 @@ impl ChecksSnapshot {
         for status in &self.statuses {
             let annotation = format_status_annotation(status);
             if status.state == NodeCheckState::NotApplicable && status.base_attribution.is_none() {
-                let main_notice = main_only_notice(&status.name);
                 match annotation.as_deref() {
-                    Some(notice) if status.when == "main" && notice == main_notice => {
+                    Some(notice) if status.when == "main" && notice == MAIN_ONLY_NOTICE => {
                         main_only.push(&status.name);
                         continue;
                     }

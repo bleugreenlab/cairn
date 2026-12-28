@@ -251,10 +251,6 @@ impl CairnResource {
             Self::ProjectAgent { project, agent_id } => {
                 library(LibrarySurfaceKind::Agent, Some(agent_id), Some(project))
             }
-            Self::Recipes
-            | Self::Recipe { .. }
-            | Self::ProjectRecipes { .. }
-            | Self::ProjectRecipe { .. } => self.read(),
             Self::Responses => library(LibrarySurfaceKind::Response, None, None),
             Self::Response { response_id } => {
                 library(LibrarySurfaceKind::Response, Some(response_id), None)
@@ -444,6 +440,8 @@ impl CairnResource {
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
             | Self::ProjectPullRequests { .. }
+            | Self::ProjectRoadmaps { .. }
+            | Self::ProjectRoadmap { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }

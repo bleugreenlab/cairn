@@ -739,11 +739,13 @@ pub fn merge_note(
     hits: &[String],
     others: &[String],
 ) -> String {
+    use crate::merge_requests::snapshot::short_commit;
     let mut note = format!(
-        "[Base branch update] `{branch}` caught up with `{target}` by merge (this branch's \
-         catch-up mode). Merge commit {} has parents your previous tip and {}; it brought in \
-         the base range {}..{}. No commit of your branch was rewritten.",
-        merged.merge, merged.new_base, merged.old_base, merged.new_base
+        "[Base branch update] `{branch}` caught up with `{target}` by merge. Merge commit {} \
+         brought in {}..{}; no commit of your branch was rewritten.",
+        short_commit(&merged.merge),
+        short_commit(&merged.old_base),
+        short_commit(&merged.new_base)
     );
     if hits.is_empty() {
         note.push_str("\nNone of the base-side changes is on a review-required path.");

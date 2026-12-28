@@ -91,11 +91,13 @@ use super::blocking::panic_message;
 use super::content_store::ContentStore;
 use super::{DbError, DbResult, RowExt};
 
-const MAX_IDLE_CONNECTIONS: usize = 32;
+const MAX_IDLE_CONNECTIONS: usize = 8;
 
 const MAX_IN_FLIGHT_POOLED_WRITES: usize = 32;
 
-const PAGE_CACHE_LIMIT: i32 = -65536;
+const PAGE_CACHE_KIB: i64 = 32 * 1024;
+
+const CHECKPOINT_PAGE_CACHE_KIB: i64 = 64 * 1024;
 
 const CHECKPOINT_THRESHOLD_DISABLED: i64 = -1;
 
@@ -565,6 +567,22 @@ impl LocalDb {
     }
 }
 
+// WHY: a connection's gate slot frees before it reaches the pool, and a fold can run past a
+// holder that outlasts the drain, so an empty drain does not prove every connection is home.
+// `folds` is compared under the pool lock to keep one checked out before a fold from returning.
+#[derive(Default)]
+struct IdlePool {
+    connections: Vec<Connection>,
+    folds: u64,
+}
+
+impl IdlePool {
+    fn retire(&mut self) -> Vec<Connection> {
+        self.folds += 1;
+        std::mem::take(&mut self.connections)
+    }
+}
+
 pub struct LocalDb {
     path: PathBuf,
     database: Arc<turso::Database>,
@@ -576,7 +594,7 @@ pub struct LocalDb {
     private_content_store: OnceLock<Arc<dyn ContentStore>>,
     attachment_store: OnceLock<Arc<dyn crate::storage::content_store::AttachmentStore>>,
     archived_file_renderer: OnceLock<&'static dyn crate::storage::render::ArchivedFileRenderer>,
-    idle: Mutex<Vec<Connection>>,
+    idle: Mutex<IdlePool>,
     gate: Arc<ConnectionGate>,
     checkpoint_lock: AsyncMutex<()>,
     ad_hoc_retry_window: AsyncRwLock<()>,
@@ -669,7 +687,7 @@ impl LocalDb {
             private_content_store: OnceLock::new(),
             attachment_store: OnceLock::new(),
             archived_file_renderer: OnceLock::new(),
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::new(IdlePool::default()),
             gate,
             checkpoint_lock: AsyncMutex::new(()),
             ad_hoc_retry_window: AsyncRwLock::new(()),
@@ -1205,7 +1223,7 @@ impl LocalDb {
                 .gate
                 .admit(caller, HolderKind::Connect, holder.clone())
                 .await;
-            let conn = self.open_connection().await?;
+            let conn = self.open_connection(PAGE_CACHE_KIB).await?;
             holder.arm(conn.clone());
             Ok(TrackedConnection::new(
                 conn,
@@ -1215,13 +1233,13 @@ impl LocalDb {
         })
     }
 
-    async fn open_connection(&self) -> DbResult<Connection> {
+    async fn open_connection(&self, page_cache_kib: i64) -> DbResult<Connection> {
         #[cfg(test)]
         self.connections_created.fetch_add(1, Ordering::Relaxed);
         let conn = self.database.connect()?;
         conn.busy_timeout(self.retry.busy_timeout)?;
         conn.execute("PRAGMA foreign_keys = ON", ()).await?;
-        conn.execute(&format!("PRAGMA cache_size = {PAGE_CACHE_LIMIT}"), ())
+        conn.execute(&format!("PRAGMA cache_size = -{page_cache_kib}"), ())
             .await?;
         // WHY: the engine honours `synchronous` per connection, not per database.
         if self.synchronous_off {
@@ -1252,14 +1270,13 @@ impl LocalDb {
         kind: HolderKind,
         holder: &Holder,
     ) -> DbResult<TrackedConnection> {
-        let pooled = self
-            .idle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop();
+        let (pooled, folds) = {
+            let mut idle = self.lock_idle();
+            (idle.connections.pop(), idle.folds)
+        };
         let conn = match pooled {
             Some(conn) => conn,
-            None => self.open_connection().await?,
+            None => self.open_connection(PAGE_CACHE_KIB).await?,
         };
         if kind == HolderKind::PooledRead {
             #[cfg(any(test, feature = "test-utils"))]
@@ -1269,11 +1286,9 @@ impl LocalDb {
         } else {
             conn.set_query_timeout(Duration::ZERO)?;
         }
-        Ok(TrackedConnection::new(
-            conn,
-            slot,
-            self.announcements.clone(),
-        ))
+        let mut tracked = TrackedConnection::new(conn, slot, self.announcements.clone());
+        tracked.folds_at_checkout = folds;
+        Ok(tracked)
     }
 
     fn parked_read_limit(&self, holder: &Holder) -> Duration {
@@ -1332,14 +1347,28 @@ impl LocalDb {
 
     // WHY: the gate count settles in the slot's Drop, since a retired connection never gets here.
     fn release(&self, conn: TrackedConnection) {
-        let conn = conn.into_connection();
-        let mut idle = self
-            .idle
+        let folds_at_checkout = conn.folds_at_checkout;
+        self.repool(conn.into_connection(), folds_at_checkout);
+    }
+
+    fn repool(&self, conn: Connection, folds_at_checkout: u64) {
+        let unwanted = {
+            let mut idle = self.lock_idle();
+            if idle.folds == folds_at_checkout && idle.connections.len() < MAX_IDLE_CONNECTIONS {
+                idle.connections.push(conn);
+                None
+            } else {
+                Some(conn)
+            }
+        };
+        // WHY: freeing a full page cache takes milliseconds, so it happens outside the pool lock.
+        drop(unwanted);
+    }
+
+    fn lock_idle(&self) -> MutexGuard<'_, IdlePool> {
+        self.idle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if idle.len() < MAX_IDLE_CONNECTIONS {
-            idle.push(conn);
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -2341,6 +2370,7 @@ impl LocalDb {
                 maintenance_read: None,
                 required: false,
                 fold_streak: 0,
+                idle_retired: 0,
             });
         }
         if let Some(read) = self.maintenance_read_open() {
@@ -2357,11 +2387,12 @@ impl LocalDb {
                 maintenance_read: Some(read),
                 required: false,
                 fold_streak: 0,
+                idle_retired: 0,
             });
         }
 
         // WHY: unregistered, or the drain would count this connection and never reach zero.
-        let conn = self.open_connection().await?;
+        let conn = self.open_connection(CHECKPOINT_PAGE_CACHE_KIB).await?;
         conn.busy_timeout(CHECKPOINT_BUSY_TIMEOUT)?;
         let mut conn = Some(conn);
 
@@ -2374,6 +2405,7 @@ impl LocalDb {
         let mut error = None;
         let mut abandoned = false;
         let mut slow = false;
+        let mut folded = false;
 
         for attempt_number in 1..=max_attempts.max(1) {
             if attempt_number > 1 && !between_attempts.is_zero() {
@@ -2405,7 +2437,9 @@ impl LocalDb {
             .await;
             slow |= became_slow;
             match outcome {
-                AttemptOutcome::Returned(_, Ok(())) => {
+                AttemptOutcome::Returned(returned, Ok(())) => {
+                    conn = Some(returned);
+                    folded = true;
                     self.unfolded_schema_statements
                         .fetch_sub(schema_statements, Ordering::Relaxed);
                     error = None;
@@ -2431,6 +2465,15 @@ impl LocalDb {
             }
         }
         let log_bytes_after = self.logical_log_bytes();
+        // WHY: the engine clears a connection's whole page cache at its first transaction after a
+        // fold, so an idle connection's pages are dead weight from here on.
+        let mut retired = if folded {
+            self.lock_idle().retire()
+        } else {
+            Vec::new()
+        };
+        let idle_retired = retired.len();
+        retired.extend(conn.take());
         let gate = hold.reopen();
 
         let maintenance_read = if error.is_some() && !drain.drained {
@@ -2458,6 +2501,7 @@ impl LocalDb {
             maintenance_read,
             required: false,
             fold_streak: 0,
+            idle_retired,
         };
         if abandoned {
             log::warn!(
@@ -2467,6 +2511,12 @@ impl LocalDb {
                  engine, and its stack names what it waits on: {report}",
                 bounds.backstop,
             );
+        }
+        if !retired.is_empty() {
+            // WHY: awaited, so no retired connection still holds the file when a caller moves it.
+            if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
+                log::warn!("Retiring idle connections after a checkpoint failed: {error}");
+            }
         }
         Ok(report)
     }
@@ -3179,6 +3229,7 @@ impl Drop for ConnectionSlot {
 pub struct TrackedConnection {
     conn: Connection,
     slot: ConnectionSlot,
+    folds_at_checkout: u64,
     commit_callbacks: std::sync::Mutex<Vec<fn()>>,
     commit_announcements: std::sync::Mutex<Vec<(&'static str, String)>>,
     commit_db_changes: std::sync::Mutex<Vec<serde_json::Value>>,
@@ -3214,6 +3265,7 @@ impl TrackedConnection {
         Self {
             conn,
             slot,
+            folds_at_checkout: 0,
             commit_callbacks: std::sync::Mutex::new(Vec::new()),
             commit_announcements: std::sync::Mutex::new(Vec::new()),
             commit_db_changes: std::sync::Mutex::new(Vec::new()),
@@ -3911,6 +3963,7 @@ pub struct CheckpointReport {
     pub maintenance_read: Option<MaintenanceRead>,
     pub required: bool,
     pub fold_streak: u32,
+    pub idle_retired: usize,
 }
 
 #[derive(Debug)]
@@ -3947,6 +4000,9 @@ impl std::fmt::Display for CheckpointReport {
         )?;
         if let Some(rate) = self.fold_mib_per_s() {
             write!(f, " fold_mib_per_s={rate:.1}")?;
+        }
+        if self.succeeded() {
+            write!(f, " idle_retired={}", self.idle_retired)?;
         }
         if self.slow {
             write!(f, " slow=true")?;
@@ -4525,12 +4581,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_connection_carries_the_page_cache_ceiling() {
+    async fn only_the_checkpoint_connection_carries_the_large_page_cache() {
         let db = test_db().await.unwrap();
 
         assert_eq!(
             query_i64(&db, "PRAGMA cache_size").await.unwrap(),
-            PAGE_CACHE_LIMIT as i64,
+            -PAGE_CACHE_KIB,
             "a pooled connection must raise the cache ceiling above the engine default"
         );
 
@@ -4538,9 +4594,219 @@ mod tests {
         let mut rows = direct.query("PRAGMA cache_size", ()).await.unwrap();
         let value = rows.next().await.unwrap().unwrap().i64(0).unwrap();
         assert_eq!(
-            value, PAGE_CACHE_LIMIT as i64,
+            value, -PAGE_CACHE_KIB,
             "a connection opened outside the pool must be configured too"
         );
+        drop(rows);
+        drop(direct);
+
+        let seen = Arc::new(Mutex::new(None));
+        let attempt: CheckpointAttempt = {
+            let seen = seen.clone();
+            Arc::new(move |conn| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let value = runtime.block_on(async {
+                    let mut rows = conn.query("PRAGMA cache_size", ()).await?;
+                    rows.next().await?.unwrap().i64(0)
+                })?;
+                *seen.lock().unwrap() = Some(value);
+                Ok(())
+            })
+        };
+        db.checkpoint_bounded(
+            1,
+            Duration::ZERO,
+            DRAIN_BUDGET,
+            AttemptBounds::PRODUCTION,
+            attempt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(-CHECKPOINT_PAGE_CACHE_KIB));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_past_the_idle_cap_succeeds_and_leaves_only_the_cap_idle() {
+        const READERS: usize = MAX_IDLE_CONNECTIONS + 8;
+        const WRITERS: usize = 8;
+        let db = Arc::new(test_db().await.unwrap());
+        let all_open = Arc::new(tokio::sync::Barrier::new(READERS));
+
+        let mut tasks = Vec::new();
+        for _ in 0..READERS {
+            let (db, all_open) = (db.clone(), all_open.clone());
+            tasks.push(tokio::spawn(async move {
+                db.read(move |conn| {
+                    let all_open = all_open.clone();
+                    Box::pin(async move {
+                        all_open.wait().await;
+                        let mut rows = conn.query("SELECT 1", ()).await?;
+                        assert_eq!(rows.next().await?.unwrap().i64(0)?, 1);
+                        Ok(())
+                    })
+                })
+                .await
+            }));
+        }
+        for writer in 0..WRITERS {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                db.execute(
+                    "INSERT INTO counters(id, value) VALUES (?1, 1)",
+                    (format!("burst-{writer}"),),
+                )
+                .await
+                .map(|_| ())
+            }));
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("a caller in the burst never finished")
+                .unwrap()
+                .unwrap();
+        }
+
+        assert_eq!(db.lock_idle().connections.len(), MAX_IDLE_CONNECTIONS);
+        assert_eq!(
+            query_i64(&db, "SELECT COUNT(*) FROM counters WHERE id LIKE 'burst-%'")
+                .await
+                .unwrap(),
+            WRITERS as i64
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_fold_retires_the_idle_pool_and_a_failed_one_keeps_it() {
+        let db = test_db().await.unwrap();
+        db.execute("INSERT INTO counters(id, value) VALUES ('before', 1)", ())
+            .await
+            .unwrap();
+        let idle = db.lock_idle().connections.len();
+        assert!(idle > 0);
+
+        let failed = db
+            .checkpoint_bounded(
+                1,
+                Duration::ZERO,
+                DRAIN_BUDGET,
+                AttemptBounds::PRODUCTION,
+                Arc::new(|_conn| Err(DbError::internal("refused"))),
+            )
+            .await
+            .unwrap();
+        assert!(!failed.succeeded(), "{failed}");
+        assert_eq!(failed.idle_retired, 0);
+        assert_eq!(db.lock_idle().connections.len(), idle);
+
+        let folded = db
+            .checkpoint(ATTEMPTS_FOR_TESTS, Duration::ZERO, DRAIN_BUDGET)
+            .await
+            .unwrap();
+        assert!(folded.succeeded(), "{folded}");
+        assert_eq!(folded.idle_retired, idle);
+        assert_eq!(db.lock_idle().connections.len(), 0);
+
+        db.execute("INSERT INTO counters(id, value) VALUES ('after', 1)", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_i64(
+                &db,
+                "SELECT COUNT(*) FROM counters WHERE id IN ('before', 'after')"
+            )
+            .await
+            .unwrap(),
+            2
+        );
+    }
+
+    async fn pooled_checkout(db: &LocalDb) -> TrackedConnection {
+        let caller = Location::caller();
+        db.checkout(caller, HolderKind::PooledRead, &Holder::new(caller, None))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connection_between_its_slot_and_the_pool_is_not_repooled_after_a_fold() {
+        let db = test_db().await.unwrap();
+        let returning = pooled_checkout(&db).await;
+        let folds_at_checkout = returning.folds_at_checkout;
+        let returning = returning.into_connection();
+        assert_eq!(db.live_connections(), 0);
+
+        let folded = db
+            .checkpoint(ATTEMPTS_FOR_TESTS, Duration::ZERO, DRAIN_BUDGET)
+            .await
+            .unwrap();
+        assert!(folded.succeeded() && folded.drain.drained, "{folded}");
+
+        db.repool(returning, folds_at_checkout);
+        assert_eq!(db.lock_idle().connections.len(), 0);
+
+        let fresh = pooled_checkout(&db).await;
+        db.release(fresh);
+        assert_eq!(db.lock_idle().connections.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pooled_connection_that_outlasts_the_drain_is_not_repooled() {
+        let db = test_db().await.unwrap();
+        let held = pooled_checkout(&db).await;
+
+        let folded = db
+            .checkpoint(
+                ATTEMPTS_FOR_TESTS,
+                Duration::ZERO,
+                DrainBudget::fixed(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap();
+        assert!(folded.succeeded() && !folded.drain.drained, "{folded}");
+
+        db.release(held);
+        assert_eq!(db.lock_idle().connections.len(), 0);
+        assert_eq!(db.live_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_connection_held_across_a_fold_reads_what_the_fold_wrote() {
+        async fn value(conn: &TrackedConnection) -> i64 {
+            let mut rows = conn
+                .query("SELECT value FROM counters WHERE id = 'held'", ())
+                .await
+                .unwrap();
+            let value = rows.next().await.unwrap().unwrap().i64(0).unwrap();
+            assert!(rows.next().await.unwrap().is_none());
+            value
+        }
+
+        let db = test_db().await.unwrap();
+        db.execute("INSERT INTO counters(id, value) VALUES ('held', 1)", ())
+            .await
+            .unwrap();
+        db.checkpoint(ATTEMPTS_FOR_TESTS, Duration::ZERO, DRAIN_BUDGET)
+            .await
+            .unwrap();
+        let held = db.connect().await.unwrap();
+        assert_eq!(value(&held).await, 1);
+
+        db.execute("UPDATE counters SET value = 2 WHERE id = 'held'", ())
+            .await
+            .unwrap();
+        let report = db
+            .checkpoint(
+                ATTEMPTS_FOR_TESTS,
+                Duration::ZERO,
+                DrainBudget::fixed(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap();
+        assert!(report.succeeded(), "{report}");
+        assert_eq!(value(&held).await, 2);
     }
 
     #[tokio::test]
@@ -6078,7 +6344,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ad_hoc_read_interrupted_twice_says_so() {
         let db = Arc::new(test_db().await.unwrap());
-        let pooled_before = db.idle.lock().unwrap().len();
+        let pooled_before = db.lock_idle().connections.len();
         let attempts = Arc::new(AtomicUsize::new(0));
         let read = spawn_staged(
             &db,
@@ -6126,7 +6392,7 @@ mod tests {
         );
         assert_eq!(db.live_connections(), 0);
         assert!(
-            db.idle.lock().unwrap().len() <= pooled_before,
+            db.lock_idle().connections.len() <= pooled_before,
             "an interrupted ad hoc connection was pooled"
         );
     }
@@ -6335,7 +6601,7 @@ mod tests {
         db.query_one("SELECT 1", (), |row| row.i64(0))
             .await
             .unwrap();
-        db.idle.lock().unwrap().truncate(1);
+        db.lock_idle().connections.truncate(1);
         let created_before = db.connections_created.load(Ordering::Relaxed);
         let attempts = Arc::new(AtomicUsize::new(0));
         let marked = Arc::new(AtomicBool::new(false));
@@ -6366,7 +6632,7 @@ mod tests {
             marked.load(Ordering::SeqCst),
             "the body did not mark its own read"
         );
-        let idle = db.idle.lock().unwrap().len();
+        let idle = db.lock_idle().connections.len();
         let created = db.connections_created.load(Ordering::Relaxed) - created_before;
         match done.retried {
             None => {
@@ -6393,7 +6659,7 @@ mod tests {
         let db = Arc::new(test_db().await.unwrap());
         let (mut marked, mut finished_anyway) = (0, 0);
         for _ in 0..ROUNDS {
-            let pooled_before = db.idle.lock().unwrap().len();
+            let pooled_before = db.lock_idle().connections.len();
             let read = spawn_staged(
                 &db,
                 ad_hoc(Duration::from_secs(60)),
@@ -6414,7 +6680,7 @@ mod tests {
                 if done.retried.is_none() {
                     finished_anyway += 1;
                     assert!(
-                        db.idle.lock().unwrap().len() <= pooled_before,
+                        db.lock_idle().connections.len() <= pooled_before,
                         "a connection marked as the read finished was pooled"
                     );
                 }

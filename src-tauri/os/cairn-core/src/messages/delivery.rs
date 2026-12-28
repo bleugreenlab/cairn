@@ -989,6 +989,42 @@ pub async fn insert_system_direct_push_once_conn(
     Ok((message_id, wake, true))
 }
 
+#[doc(hidden)]
+pub async fn insert_latest_system_direct_push_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    recipient_job_id: &str,
+    recipient_run_id: Option<&str>,
+    content: &str,
+    urgency: DeliveryUrgency,
+    family: &str,
+    member: &str,
+) -> Result<(String, crate::orchestrator::attention_push::Wake, bool), DbError> {
+    let key = format!("{family}{member}");
+    let queued = insert_system_direct_push_once_conn(
+        conn,
+        recipient_job_id,
+        recipient_run_id,
+        content,
+        urgency,
+        &key,
+    )
+    .await?;
+    if queued.2 {
+        conn.execute(
+            "DELETE FROM attention_pushes
+              WHERE recipient=?1 AND delivered_event_id IS NULL AND retired_at IS NULL
+                AND substr(\"key\", 1, length(?2))=?2 AND \"key\"<>?3",
+            params![
+                recipient_job_id,
+                system_direct_once_push_key(family),
+                system_direct_once_push_key(&key)
+            ],
+        )
+        .await?;
+    }
+    Ok(queued)
+}
+
 pub(crate) async fn insert_opening_push_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
@@ -1100,7 +1136,39 @@ pub fn queue_system_direct(
     content: &str,
     urgency: DeliveryUrgency,
 ) -> Result<(), String> {
-    queue_system_direct_impl(orch, recipient_run_id, content, urgency, None).map(|_| ())
+    queue_system_direct_impl(
+        orch,
+        recipient_run_id,
+        content,
+        urgency,
+        SystemDirectKey::Unkeyed,
+    )
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy)]
+enum SystemDirectKey<'a> {
+    Unkeyed,
+    Once(&'a str),
+    Latest { family: &'a str, member: &'a str },
+}
+
+pub(crate) fn queue_latest_system_direct(
+    orch: &Orchestrator,
+    recipient_run_id: &str,
+    content: &str,
+    urgency: DeliveryUrgency,
+    family: &str,
+    member: &str,
+) -> Result<(), String> {
+    queue_system_direct_impl(
+        orch,
+        recipient_run_id,
+        content,
+        urgency,
+        SystemDirectKey::Latest { family, member },
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn queue_system_direct_once(
@@ -1115,7 +1183,7 @@ pub(crate) fn queue_system_direct_once(
         recipient_run_id,
         content,
         urgency,
-        Some(idempotency_key),
+        SystemDirectKey::Once(idempotency_key),
     )
     .map(|_| ())
 }
@@ -1145,7 +1213,7 @@ pub fn queue_system_direct_once_to_job(
         run_id.as_deref(),
         content,
         urgency,
-        Some(idempotency_key),
+        SystemDirectKey::Once(idempotency_key),
     )
     .map(|_| ())
 }
@@ -1155,7 +1223,7 @@ fn queue_system_direct_impl(
     recipient_run_id: &str,
     content: &str,
     urgency: DeliveryUrgency,
-    idempotency_key: Option<&str>,
+    key: SystemDirectKey<'_>,
 ) -> Result<DirectQueueDisposition, String> {
     let db = match run_db_blocking({
         let dbs = orch.db.clone();
@@ -1196,7 +1264,7 @@ fn queue_system_direct_impl(
         Some(recipient_run_id),
         content,
         urgency,
-        idempotency_key,
+        key,
     )
 }
 
@@ -1207,22 +1275,40 @@ fn insert_and_announce_system_direct(
     run_id: Option<&str>,
     content: &str,
     urgency: DeliveryUrgency,
-    idempotency_key: Option<&str>,
+    key: SystemDirectKey<'_>,
 ) -> Result<DirectQueueDisposition, String> {
     let (message_id, effective, inserted) = run_db_blocking({
         let db = db.clone();
         let job_id = job_id.to_string();
         let run_id = run_id.map(str::to_string);
         let content = content.to_string();
-        let idempotency_key = idempotency_key.map(str::to_string);
+        let (once, latest) = match key {
+            SystemDirectKey::Unkeyed => (None, None),
+            SystemDirectKey::Once(key) => (Some(key.to_string()), None),
+            SystemDirectKey::Latest { family, member } => {
+                (None, Some((family.to_string(), member.to_string())))
+            }
+        };
         move || async move {
             db.write(|conn| {
                 let job_id = job_id.clone();
                 let run_id = run_id.clone();
                 let content = content.clone();
-                let idempotency_key = idempotency_key.clone();
+                let (once, latest) = (once.clone(), latest.clone());
                 Box::pin(async move {
-                    match (idempotency_key.as_deref(), run_id.as_deref()) {
+                    if let Some((family, member)) = &latest {
+                        return insert_latest_system_direct_push_conn(
+                            conn,
+                            &job_id,
+                            run_id.as_deref(),
+                            &content,
+                            urgency,
+                            family,
+                            member,
+                        )
+                        .await;
+                    }
+                    match (once.as_deref(), run_id.as_deref()) {
                         (Some(key), run_id) => {
                             insert_system_direct_push_once_conn(
                                 conn, &job_id, run_id, &content, urgency, key,

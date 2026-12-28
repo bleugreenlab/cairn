@@ -10,10 +10,10 @@ use cairn_common::security_key::{
     Assertion, Attachment, AttestationFormat, PossessionChallenge, Protocol, PublicKey,
     Registration, RegistrationChallenge, RP_ID,
 };
+use cairn_common::security_key_verification::Rejected;
 use cairn_core::security::security_key_enrollment::{
     self as enrollment, cancel_enrollment, registration_hash, Clock, EnrolledKey, EnrollmentError,
 };
-use cairn_core::security::security_key_verification::Rejected;
 use cairn_core_base::storage::migrated_test_db;
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, CeremonyId, CeremonyState, CEREMONY_LIFETIME_MS,

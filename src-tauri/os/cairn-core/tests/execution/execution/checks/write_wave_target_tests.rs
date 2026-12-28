@@ -14,7 +14,7 @@ use cairn_core::runs::branch::BranchResolution;
 use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 use cairn_core_base::jj::{logical_tree_hash, JjEnv};
 use cairn_core_base::storage::LocalDb;
-use cairn_fleet::check_declaration::CHANGED_FILES_CONTENT_ENV;
+use cairn_fleet::check_declaration::{ContentTransport, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -138,9 +138,8 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
     );
     let shipped = wave
         .transport
-        .iter()
-        .find(|(name, _)| name == CHANGED_FILES_CONTENT_ENV)
-        .map(|(_, value)| value.lines().collect::<BTreeSet<_>>())
+        .get(CHANGED_FILES_CONTENT_ENV)
+        .map(|value| value.lines().collect::<BTreeSet<_>>())
         .unwrap();
     assert!(shipped.contains("src/lib.rs"), "{shipped:?}");
 
@@ -252,11 +251,10 @@ fn wave_planning(
     }
 }
 
-fn shipped(transport: &[(String, String)]) -> BTreeSet<String> {
+fn shipped(transport: &ContentTransport) -> BTreeSet<String> {
     transport
-        .iter()
-        .find(|(name, _)| name == CHANGED_FILES_CONTENT_ENV)
-        .map(|(_, value)| value.lines().map(str::to_string).collect())
+        .get(CHANGED_FILES_CONTENT_ENV)
+        .map(|value| value.lines().map(str::to_string).collect())
         .expect("every wave ships its changed files")
 }
 

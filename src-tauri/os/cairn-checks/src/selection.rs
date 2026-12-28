@@ -1424,9 +1424,7 @@ pub fn manual_check_plan(
     if related.as_ref().is_some_and(|plan| !plan.applies) {
         return Err(not_applicable_to_change(check_name));
     }
-    let related = related.filter(|plan| {
-        plan.applies && plan.scope == CheckScope::Partial && plan.config_error.is_none()
-    });
+    let answers_review_lane = related.is_some();
     let plan = match related {
         Some(plan) => plan,
         None => resolve_full_tree_plans(plan_checks(&one, inputs, &[], &expected_toolchain), &one)
@@ -1438,7 +1436,7 @@ pub fn manual_check_plan(
             "configured check {check_name:?} is unrunnable: {error}"
         ));
     }
-    let command = if plan.scope == CheckScope::Partial {
+    let command = if answers_review_lane {
         related_check_command(check, Some(&plan))
     } else {
         &plan.command

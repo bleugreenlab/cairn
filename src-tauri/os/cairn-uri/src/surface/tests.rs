@@ -292,18 +292,6 @@ fn library_addresses_open_the_effective_collection_or_item() {
 }
 
 #[test]
-fn recipe_addresses_open_generic_read() {
-    for uri in [
-        "cairn://recipes",
-        "cairn://recipes/build",
-        "cairn://p/cairn/recipes",
-        "cairn://p/cairn/recipes/build",
-    ] {
-        assert_eq!(surface(uri), read(uri), "{uri}");
-    }
-}
-
-#[test]
 fn library_opening_preserves_exact_source_addresses() {
     for uri in [
         "cairn://skills/example/references/guide.md",

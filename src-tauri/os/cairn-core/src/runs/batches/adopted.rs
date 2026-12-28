@@ -397,18 +397,25 @@ pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
 fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport {
     let (_, verdict) =
         super::settlement::compose_adopted_result(handle, &result.outcome, &result.machine, None);
-    let commit = match &result.outcome {
+    let (commit, checkout_settlement) = match &result.outcome {
         CellOutcome::Completed {
-            mutation_delta: Some(delta),
+            mutation_delta,
+            metadata,
             ..
-        } => Some(delta.delta_commit.clone()),
-        _ => None,
+        } => (
+            mutation_delta
+                .as_ref()
+                .map(|delta| delta.delta_commit.clone()),
+            metadata.checkout_settlement.clone(),
+        ),
+        _ => (None, None),
     };
     detached::LateReport {
         verdict,
         machine: result.machine.clone(),
         received_ms: chrono::Utc::now().timestamp_millis(),
         commit,
+        checkout_settlement,
         compile_footer: String::new(),
     }
 }
@@ -484,13 +491,27 @@ enum Interrupted {
     Retry(String),
 }
 
+fn recorded_verdict(row: &AdoptedRow, text: &str) -> String {
+    match serde_json::from_str::<CellOutcome>(&row.outcome_json) {
+        Ok(CellOutcome::Completed { metadata, .. })
+            if metadata
+                .checkout_settlement
+                .as_ref()
+                .is_some_and(|checkout| checkout.has_failure()) =>
+        {
+            detached::CHECKOUT_SETTLEMENT_FAILED_VERDICT.into()
+        }
+        _ => detached::verdict_from_text(text),
+    }
+}
+
 async fn drive_row(orch: &Orchestrator, db: &Arc<LocalDb>, row: AdoptedRow) {
     let incarnation = orch.adoption.incarnation.clone();
     if row.state == "published" {
         let text = row.report.clone().unwrap_or_default();
         orch.fleet
             .send_result_ack(&row.executor_id, &row.request_id, &row.attempt_id);
-        deliver(orch, db, &row, &detached::verdict_from_text(&text), &text).await;
+        deliver(orch, db, &row, &recorded_verdict(&row, &text), &text).await;
         return;
     }
     let claimed = db
@@ -1648,6 +1669,266 @@ mod parked_cancel_tests {
             .await
             .unwrap();
         assert_eq!(facts, ("succeeded".into(), commit.into(), result_ms));
+    }
+
+    const RECOVERY_REF: &str = "refs/cairn/stranded/job/attempt-1";
+
+    fn completed_with(
+        id: &str,
+        body: &str,
+        checkout: serde_json::Value,
+        delta: Option<&str>,
+    ) -> CellOutcome {
+        CellOutcome::Completed {
+            request_id: id.into(),
+            attempt_id: "attempt-1".into(),
+            exit_code: Some(0),
+            output: serde_json::json!([{
+                "header": "shell", "body": body, "succeeded": true, "suspended": false,
+                "exitCode": 0, "startedAtUnixMs": 100, "finishedAtUnixMs": 101, "durationMs": 1
+            }])
+            .to_string(),
+            timed_out: false,
+            metadata: serde_json::from_value(serde_json::json!({
+                "slotId": "cell", "cellEpoch": 1, "startedAtUnixMs": 100,
+                "finishedAtUnixMs": 101, "checkoutSettlement": checkout
+            }))
+            .unwrap(),
+            mutation_delta: delta.map(|commit| {
+                Box::new(cairn_common::executor_protocol::MutationDelta {
+                    base_commit: "b".repeat(40),
+                    delta_commit: commit.into(),
+                    upload_receipt: None,
+                })
+            }),
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            node_scratch: None,
+        }
+    }
+
+    fn unsaved_commit() -> serde_json::Value {
+        serde_json::json!({
+            "publicationFailure": format!(
+                "failed to upload sealed mutation delta after execution: disk full. Commit abc keeps a copy on this machine only, at `{RECOVERY_REF}`."
+            )
+        })
+    }
+
+    fn without_settlement_record(id: &str, commits: bool) -> Condition {
+        Condition::RunBatch {
+            request_id: id.into(),
+            commits,
+            label: None,
+            host: false,
+            identity: None,
+            verdict_only: false,
+            settlement: None,
+            bound: None,
+        }
+    }
+
+    async fn settled_result(
+        claim: Option<Condition>,
+        id: &str,
+        outcome: CellOutcome,
+    ) -> (String, String) {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = fixture(root.path()).await;
+        if let Some(claim) = claim {
+            park_condition(&db, "wait-checkout", claim).await;
+        }
+        let row = adopted(&db, id, &outcome).await;
+        match settle(&orch, &db, &row).await {
+            Ok(settled) => settled,
+            Err(Interrupted::Retry(why)) => panic!("the result did not settle: {why}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclaimed_adopted_result_reports_its_checkout_settlement() {
+        let id = "checkout-unclaimed";
+        let (text, verdict) = settled_result(
+            None,
+            id,
+            completed_with(id, "command output", unsaved_commit(), None),
+        )
+        .await;
+        assert_eq!(verdict, "checkout settlement failed");
+        assert!(text.contains("command output"), "{text}");
+        assert!(
+            text.contains("Checkout publication failed: failed to upload"),
+            "{text}"
+        );
+        assert!(text.contains(RECOVERY_REF), "{text}");
+
+        let (text, verdict) = settled_result(
+            None,
+            id,
+            completed_with(
+                id,
+                "command output",
+                serde_json::json!({"excludedNestedRepositories": ["vendor/nested"]}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(verdict, detached::SUCCEEDED_VERDICT);
+        assert!(text.contains("Excluded nested repositories"), "{text}");
+        assert!(text.contains("vendor/nested"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_adopted_result_without_a_settlement_record_reports_its_checkout_settlement() {
+        let id = "checkout-unrecorded";
+        let (text, verdict) = settled_result(
+            Some(without_settlement_record(id, false)),
+            id,
+            completed_with(
+                id,
+                "command output",
+                serde_json::json!({"cleanupFailure": "index.lock exists"}),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(verdict, "checkout settlement failed");
+        assert!(
+            text.contains("Checkout cleanup failed: index.lock exists"),
+            "{text}"
+        );
+
+        let (text, verdict) = settled_result(
+            Some(without_settlement_record(id, true)),
+            id,
+            completed_with(id, "command output", unsaved_commit(), None),
+        )
+        .await;
+        assert_eq!(verdict, "checkout settlement failed");
+        assert!(text.contains("disk full"), "{text}");
+        assert!(text.contains(RECOVERY_REF), "{text}");
+        assert!(
+            !text.contains("predates what Cairn needs"),
+            "the executor's failure is the cause: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrecoverable_delta_still_reports_its_checkout_settlement() {
+        let id = "checkout-unrecovered";
+        let claim = || {
+            run_batch(
+                id,
+                PersistedSettlement::for_test(Some("feat: it"), None, None),
+            )
+        };
+        let sealed = "c".repeat(40);
+        let (text, verdict) = settled_result(
+            Some(claim()),
+            id,
+            completed_with(
+                id,
+                "command output",
+                serde_json::json!({
+                    "cleanupFailure": "index.lock exists",
+                    "excludedNestedRepositories": ["vendor/nested"]
+                }),
+                Some(&sealed),
+            ),
+        )
+        .await;
+        assert_eq!(verdict, "checkout settlement failed");
+        assert!(text.contains("does not name the request"), "{text}");
+        assert!(
+            text.contains("Checkout cleanup failed: index.lock exists"),
+            "{text}"
+        );
+        assert!(text.contains("vendor/nested"), "{text}");
+
+        let (text, verdict) = settled_result(
+            Some(claim()),
+            id,
+            completed_with(
+                id,
+                "command output",
+                serde_json::json!({"excludedNestedRepositories": ["vendor/nested"]}),
+                Some(&sealed),
+            ),
+        )
+        .await;
+        assert_eq!(
+            verdict,
+            "its commands ran but their changes could not be published"
+        );
+        assert!(text.contains("vendor/nested"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_adopted_result_keeps_its_checkout_settlement_verdict() {
+        let id = "checkout-replayed";
+        for commits in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (orch, db) = fixture(root.path()).await;
+            detached::insert(
+                &db,
+                &detached::DetachedBatch {
+                    job_id: "job-1".into(),
+                    run_id: "run-1".into(),
+                    commits,
+                    ..detached::testing::running(id)
+                },
+            )
+            .await
+            .unwrap();
+            let outcome = completed_with(id, "command output", unsaved_commit(), None);
+            let row = adopted(&db, id, &outcome).await;
+            let Ok((text, verdict)) = settle(&orch, &db, &row).await else {
+                panic!("the result did not settle");
+            };
+            assert_eq!(verdict, "checkout settlement failed");
+            record_settlement(&db, &row, "incarnation", &text)
+                .await
+                .unwrap()
+                .expect("the report is recorded before delivery");
+
+            drive(&orch, id).await;
+
+            let delivered = detached::load(&db, id).await.unwrap().unwrap();
+            assert_eq!(delivered.state, detached::DetachedState::Settled);
+            assert_eq!(
+                delivered.verdict.as_deref(),
+                Some("checkout settlement failed")
+            );
+            assert!(
+                delivered.output.as_deref().unwrap().contains(RECOVERY_REF),
+                "{delivered:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_output_gives_way_to_the_checkout_settlement() {
+        let id = "checkout-long";
+        let limit = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+        let nested: Vec<String> = (0..2_000).map(|n| format!("vendor/nested-{n}")).collect();
+        let mut crowded = unsaved_commit();
+        crowded["excludedNestedRepositories"] = serde_json::json!(nested);
+        for body in ["x".repeat(limit), "line of output\n".repeat(limit)] {
+            for checkout in [unsaved_commit(), crowded.clone()] {
+                for claim in [None, Some(without_settlement_record(id, true))] {
+                    let (text, verdict) = settled_result(
+                        claim,
+                        id,
+                        completed_with(id, &body, checkout.clone(), None),
+                    )
+                    .await;
+                    assert_eq!(verdict, "checkout settlement failed");
+                    assert!(text.len() <= limit, "{} bytes", text.len());
+                    assert!(text.contains("disk full"), "{text}");
+                    assert!(text.contains(RECOVERY_REF), "{text}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

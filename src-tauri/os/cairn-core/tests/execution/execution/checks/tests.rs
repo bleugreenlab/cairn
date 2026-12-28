@@ -2607,26 +2607,11 @@ fn a_write_wave_splits_fixers_from_verdicts_and_refuses_a_fixer_off_the_write_ce
     assert_eq!(split.verifiers, vec![1]);
 }
 
-#[test]
-fn write_checks_pinned_to_different_machines_are_separate_requests() {
-    let pinned = |machine: &str| -> CheckCommand {
-        serde_yaml::from_str(&format!(
-            "command: echo {machine}\nwhen: write\nexecutor:\n  name: {machine}\n"
-        ))
-        .unwrap()
-    };
-    let checks = HashMap::from([
-        ("cargo-test".to_string(), pinned("bbs")),
-        ("translate".to_string(), pinned("local")),
-    ]);
-    let keyed: Vec<(CheckPlan, String)> = ["cargo-test", "translate"]
-        .into_iter()
-        .map(|name| (plan(name, &checks[name].command), format!("key-{name}")))
-        .collect();
-    let here = cairn_core::execution::check_identity::gating_platform();
-    let split = split_write_wave(&keyed, &checks, &[0, 1], here, "local");
-    assert_eq!(split.verifiers, vec![0, 1]);
-    let requests = WriteWaveRequests {
+fn wave_requests(
+    checks: &HashMap<String, CheckCommand>,
+    keyed: &[(CheckPlan, String)],
+) -> WriteWaveRequests {
+    WriteWaveRequests {
         cache_authority: cairn_core::runs::branch::BranchResolution {
             project_id: "project".into(),
             repository_path: "/store".into(),
@@ -2651,7 +2636,7 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         repository: "/repo".into(),
         store_dir: PathBuf::from("/store"),
         checks: checks.clone(),
-        timeouts: vec![600_000; 2],
+        timeouts: vec![600_000; keyed.len()],
         governing_revision: ConfigRevision::InTreeCommit("sealed".into()),
         sealed_workspace_check: None,
         cell_env: Vec::new(),
@@ -2661,12 +2646,164 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
             |_| {},
         ),
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
+    }
+}
+
+#[test]
+fn a_wave_sends_each_suite_only_its_transports_and_shares_one_payload() {
+    use cairn_core::execution::checks::requests::planned::{Snapshot, WriteLanePhase};
+    use cairn_db::storage::check_transports::TransportPayload;
+    use cairn_fleet::check_declaration::{
+        ContentTransport, BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV,
+        LINT_BASELINE_CONTENT_ENV,
     };
+
+    let suites = ["executor-protocol", "rust-fmt", "lint"];
+    let checks: HashMap<String, CheckCommand> = suites
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                serde_yaml::from_str("command: 'true'\nwhen: write\n").unwrap(),
+            )
+        })
+        .collect();
+    let keyed: Vec<(CheckPlan, String)> = suites
+        .into_iter()
+        .map(|name| (plan(name, "true"), format!("key-{name}")))
+        .collect();
+    let transport: ContentTransport = vec![
+        (CHANGED_FILES_CONTENT_ENV.into(), "src/lib.rs".into()),
+        (BASE_CONTENT_CONTENT_ENV.into(), "b".repeat(1 << 20)),
+        (LINT_BASELINE_CONTENT_ENV.into(), "lint".into()),
+    ]
+    .into();
+    let requests = wave_requests(&checks, &keyed);
     let at = LaneAt {
         commit: "sealed",
         tree_hash: "tree",
         keyed: &keyed,
-        process_env: &[],
+        transport: &transport,
+    };
+    for (index, suite) in suites.into_iter().enumerate() {
+        let request = requests.request(index, &at, "true".into(), format!("stream-{index}"));
+        let mut sent = vec![CHANGED_FILES_CONTENT_ENV];
+        match suite {
+            "executor-protocol" => sent.push(BASE_CONTENT_CONTENT_ENV),
+            "lint" => sent.push(LINT_BASELINE_CONTENT_ENV),
+            _ => {}
+        }
+        let expected: Vec<_> = sent
+            .iter()
+            .map(|name| (*name, transport.get(name).unwrap().as_ref()))
+            .collect();
+        assert_eq!(request.item.transport.entries(), expected, "{suite}");
+        assert!(request.item.env.is_empty() && request.env.is_empty());
+        assert!(request
+            .item
+            .recording_plan
+            .as_ref()
+            .unwrap()
+            .verdict_environment
+            .is_empty());
+
+        let (snapshot, payload) = Snapshot::capture(&request, WriteLanePhase::Verifier).unwrap();
+        assert_eq!(payload, TransportPayload::encode(&expected), "{suite}");
+        let batch = request.clone().into_batch(MutationPolicy::PureVerdict);
+        for held in [
+            &request.item.transport,
+            &snapshot.item.transport,
+            &batch.clone().items[0].transport,
+        ] {
+            for name in &sent {
+                assert!(
+                    std::sync::Arc::ptr_eq(held.get(name).unwrap(), transport.get(name).unwrap()),
+                    "{suite} copied {name}"
+                );
+            }
+        }
+
+        let wire = cairn_core::execution::wire::build_check_batch_wire(
+            &batch,
+            "request".into(),
+            "attempt".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(wire.request.env.is_empty());
+        let shipped: Vec<_> = wire.items[0]
+            .process
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(shipped, expected, "{suite}");
+    }
+}
+
+#[test]
+fn a_recording_plan_keeps_only_its_verdict_variables_and_hashes_them_alike() {
+    let mut selected = plan("rust-tests", "true");
+    selected.verdict_environment_names = vec!["SET".into(), "CAIRN_TEST_UNSET_VARIABLE".into()];
+    let env: Vec<(String, String)> = [
+        ("SET", "first"),
+        ("MCP_CALLBACK_BEARER", "secret"),
+        ("CAIRN_CHECK_BASE_CONTENT_CONTENT", "bundle"),
+        ("SET", "last"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec();
+    let recording = CheckAdoptionRecordingPlan::new(
+        &selected,
+        &cairn_core::execution::cache::SealedCheckCoordinate::new(
+            "commit",
+            ConfigRevision::InTreeCommit("definition".into()),
+            "tree",
+            "input",
+        ),
+        "job",
+        "tool",
+        &env,
+        &CheckProducer::new(CheckConsumer::Write, "wave"),
+    );
+    assert_eq!(
+        recording.verdict_environment,
+        [
+            ("SET".to_string(), "first".to_string()),
+            ("SET".to_string(), "last".to_string()),
+        ]
+    );
+    let hash = |env: &[(String, String)]| effective_verdict_environment_hash(&selected, env);
+    assert_eq!(hash(&recording.verdict_environment), hash(&env));
+    assert_ne!(hash(&env), hash(&env[..1]));
+}
+
+#[test]
+fn write_checks_pinned_to_different_machines_are_separate_requests() {
+    let pinned = |machine: &str| -> CheckCommand {
+        serde_yaml::from_str(&format!(
+            "command: echo {machine}\nwhen: write\nexecutor:\n  name: {machine}\n"
+        ))
+        .unwrap()
+    };
+    let checks = HashMap::from([
+        ("cargo-test".to_string(), pinned("bbs")),
+        ("translate".to_string(), pinned("local")),
+    ]);
+    let keyed: Vec<(CheckPlan, String)> = ["cargo-test", "translate"]
+        .into_iter()
+        .map(|name| (plan(name, &checks[name].command), format!("key-{name}")))
+        .collect();
+    let here = cairn_core::execution::check_identity::gating_platform();
+    let split = split_write_wave(&keyed, &checks, &[0, 1], here, "local");
+    assert_eq!(split.verifiers, vec![0, 1]);
+    let requests = wave_requests(&checks, &keyed);
+    let at = LaneAt {
+        commit: "sealed",
+        tree_hash: "tree",
+        keyed: &keyed,
+        transport: &Default::default(),
     };
     let built: Vec<PlannedCheckRequest> = split
         .verifiers
@@ -3824,7 +3961,7 @@ fn adoption_recording_plan_never_serializes_process_credentials() {
     let restored: CheckAdoptionRecordingPlan = serde_json::from_str(&json).unwrap();
     assert_eq!(restored.plan.scope, CheckScope::Partial);
     assert_eq!(restored.plan.command, "echo selected");
-    assert!(restored.effective_env.is_empty());
+    assert!(restored.verdict_environment.is_empty());
 }
 
 #[tokio::test]
@@ -4129,6 +4266,7 @@ fn batch_item(command: &str, resource_class: CheckResourceClass) -> PlannedCheck
         command: command.into(),
         stream_id: "stream".into(),
         env: Vec::new(),
+        transport: Default::default(),
         verdict_environment_names: Vec::new(),
         timeout_ms: 1,
         executor: None,
@@ -6659,6 +6797,7 @@ async fn evaluate_infra_suite(
             command: plan.command.clone(),
             stream_id: String::new(),
             env: Vec::new(),
+            transport: Default::default(),
             timeout_ms: 1_000,
             executor: None,
             verdict_platforms: Vec::new(),
@@ -6787,6 +6926,7 @@ async fn concurrent_submissions_admit_the_item_to_only_one_batch() {
         command: "cargo test".to_string(),
         stream_id: String::new(),
         env: Vec::new(),
+        transport: Default::default(),
         verdict_environment_names: Vec::new(),
         timeout_ms: 1_000,
         executor: None,

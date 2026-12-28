@@ -8,12 +8,13 @@ use crate::model::{
 };
 
 pub(crate) const FORMAT: &str = "cairn-secret-store";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
+const V2: u32 = 2;
 const V1: u32 = 1;
 // WHY: separate from the file version: bumping it makes every value sealed
 // under v1 unreadable.
 const VALUE_AAD_VERSION: u32 = 1;
-const HEADER: &str = "# Cairn secret store. Sealed; do not edit. Requires a Cairn build that knows format cairn-secret-store v2.\n";
+const HEADER: &str = "# Cairn secret store. Sealed; do not edit. Requires a Cairn build that knows format cairn-secret-store v3.\n";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -36,7 +37,31 @@ pub(crate) struct StoreFile {
     pub escrow: Vec<EscrowRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_high_water: Vec<HighWater>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<DeletedRecord>,
     pub manifest: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DeletedRecord {
+    pub source: String,
+    pub family: Family,
+    pub scope: Scope,
+    pub owner: String,
+    pub field: String,
+}
+
+impl DeletedRecord {
+    pub fn new(source: &str, locator: &Locator) -> Self {
+        Self {
+            source: source.to_string(),
+            family: locator.family,
+            scope: locator.scope.clone(),
+            owner: locator.owner.clone(),
+            field: locator.field.clone(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +75,8 @@ pub(crate) struct CleanupEntry {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct GroupRecord {
     pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
     pub generation: u64,
 }
 
@@ -139,8 +166,21 @@ impl StoreFile {
             slots: Vec::new(),
             escrow: Vec::new(),
             slot_high_water: Vec::new(),
+            deleted: Vec::new(),
             manifest: String::new(),
         }
+    }
+
+    pub fn has_slot(&self, locator: &Locator) -> bool {
+        self.slots.iter().any(|slot| slot.is_at(locator))
+    }
+
+    pub fn group(&self, group: &str) -> Option<&GroupRecord> {
+        self.groups.iter().find(|record| record.group == group)
+    }
+
+    pub fn is_deleted(&self, source: &str, locator: &Locator) -> bool {
+        self.deleted.contains(&DeletedRecord::new(source, locator))
     }
 
     pub fn raise_high_water(&mut self, slot: &SlotRecord) {
@@ -180,10 +220,7 @@ impl StoreFile {
     }
 
     pub fn group_generation(&self, group: &str) -> u64 {
-        self.groups
-            .iter()
-            .find(|record| record.group == group)
-            .map_or(0, |record| record.generation)
+        self.group(group).map_or(0, |record| record.generation)
     }
 }
 
@@ -216,6 +253,14 @@ struct ManifestV2<'a> {
     slot_high_water: &'a [HighWater],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestV3<'a> {
+    #[serde(flatten)]
+    v2: ManifestV2<'a>,
+    deleted: &'a [DeletedRecord],
+}
+
 pub(crate) fn manifest_aad(file: &StoreFile) -> Vec<u8> {
     let encoded = if file.version == V1 {
         serde_json::to_vec(&ManifestV1 {
@@ -229,7 +274,7 @@ pub(crate) fn manifest_aad(file: &StoreFile) -> Vec<u8> {
             slots: &file.slots,
         })
     } else {
-        serde_json::to_vec(&ManifestV2 {
+        let v2 = ManifestV2 {
             format: &file.format,
             version: file.version,
             key_id: &file.key_id,
@@ -241,7 +286,15 @@ pub(crate) fn manifest_aad(file: &StoreFile) -> Vec<u8> {
             slots: &file.slots,
             escrow: &file.escrow,
             slot_high_water: &file.slot_high_water,
-        })
+        };
+        if file.version == V2 {
+            serde_json::to_vec(&v2)
+        } else {
+            serde_json::to_vec(&ManifestV3 {
+                v2,
+                deleted: &file.deleted,
+            })
+        }
     };
     encoded.expect("the manifest view always serializes")
 }
@@ -321,7 +374,7 @@ pub(crate) fn parse_typed(text: &str) -> Result<StoreFile, ParseError> {
         return Err(ParseError::NotAStore);
     }
     let version = probe.version.ok_or(ParseError::NoVersion)?;
-    if version != VERSION && version != V1 {
+    if !matches!(version, V1 | V2 | VERSION) {
         return Err(ParseError::UnknownVersion(version));
     }
     // WHY: a strict parse's error can quote a line of ciphertext, so its detail is
@@ -332,6 +385,11 @@ pub(crate) fn parse_typed(text: &str) -> Result<StoreFile, ParseError> {
         && (file.written_at.is_some()
             || !file.escrow.is_empty()
             || !file.slot_high_water.is_empty())
+    {
+        return Err(ParseError::Layout("its layout does not parse"));
+    }
+    if file.version < VERSION
+        && (!file.deleted.is_empty() || file.groups.iter().any(|group| group.incarnation.is_some()))
     {
         return Err(ParseError::Layout("its layout does not parse"));
     }

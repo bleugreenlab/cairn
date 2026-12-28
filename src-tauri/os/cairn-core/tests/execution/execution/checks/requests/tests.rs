@@ -2277,7 +2277,7 @@ fn filed_request_restart_before_grant_for(
                     SUBJECT_JOB,
                     &contract.context.commit_sha,
                 ),
-                Vec::new(),
+                Default::default(),
             );
             item.recording_plan = Some(
                 cairn_core::execution::checks::CheckAdoptionRecordingPlan::new(

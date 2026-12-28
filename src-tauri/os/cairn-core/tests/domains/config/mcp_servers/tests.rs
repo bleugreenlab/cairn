@@ -94,7 +94,7 @@ fn affordance_prompt_source_has_no_catalog_or_credential_witness() {
 }
 
 use cairn_core::config::mcp_servers::*;
-use cairn_core::config::secrets::mock_keychain;
+use cairn_core::security::secret_store::open_for_test;
 use tempfile::TempDir;
 
 fn resolve_mcp_servers(
@@ -655,7 +655,7 @@ fn prompt_projection_preserves_overlay_and_disabled_shadowing() {
 
 #[test]
 fn a_pack_server_resolves_and_a_settings_entry_shadows_it() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     install_pack_with_servers(
         ws.path(),
@@ -709,7 +709,7 @@ fn a_pack_server_resolves_and_a_settings_entry_shadows_it() {
 
 #[test]
 fn a_pack_server_with_an_unresolved_var_is_inert_until_it_can_connect() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     install_pack_with_servers(
         ws.path(),
@@ -756,7 +756,7 @@ fn a_pack_server_with_an_unresolved_var_is_inert_until_it_can_connect() {
 
 #[test]
 fn a_gated_pack_server_carries_the_setup_copy_for_what_it_needs() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     install_pack_with_servers(
         ws.path(),
@@ -799,7 +799,7 @@ fn a_gated_pack_server_carries_the_setup_copy_for_what_it_needs() {
 
 #[test]
 fn a_user_authored_server_is_never_asked_to_be_set_up() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     std::fs::write(
         ws.path().join("settings.yaml"),
@@ -817,7 +817,7 @@ fn a_user_authored_server_is_never_asked_to_be_set_up() {
 
 #[test]
 fn a_user_authored_server_with_an_unresolved_var_is_never_gated() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     std::fs::write(
         ws.path().join("settings.yaml"),
@@ -841,7 +841,7 @@ fn a_user_authored_server_with_an_unresolved_var_is_never_gated() {
 
 #[test]
 fn an_oauth_pack_server_is_ready_only_with_a_usable_credential() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     install_pack_with_servers(
         ws.path(),
@@ -907,7 +907,7 @@ fn an_oauth_pack_server_is_ready_only_with_a_usable_credential() {
 #[tokio::test]
 async fn a_revoked_credential_withdraws_an_oauth_pack_server_until_reauthorized() {
     use cairn_core::security::mcp_oauth::store::{self, Rejection, StoredAuth};
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     install_pack_with_servers(
         ws.path(),
@@ -975,7 +975,7 @@ async fn a_revoked_credential_withdraws_an_oauth_pack_server_until_reauthorized(
 
 #[test]
 fn deleting_a_pack_provided_server_removes_just_that_item() {
-    mock_keychain::install();
+    open_for_test();
     let ws = TempDir::new().unwrap();
     install_pack_with_servers(
         ws.path(),

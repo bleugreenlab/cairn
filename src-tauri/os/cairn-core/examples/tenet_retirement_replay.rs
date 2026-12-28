@@ -4,13 +4,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use cairn_core::tenets::evidence::anchors::anchors_of;
-use cairn_core::tenets::evidence::candidates::{
+use cairn_tenets::evidence::anchors::anchors_of;
+use cairn_tenets::evidence::candidates::{
     approved_as_of, prepare, retirement_detail, without_retired, Merge,
 };
-use cairn_core::tenets::evidence::digest::{digest_at, MergeDigest};
-use cairn_core::tenets::evidence::RETIRE_FLOOR;
-use cairn_core::tenets::{TenetOrigin, TenetRow, TenetStatus, TenetView, Verdict};
+use cairn_tenets::evidence::digest::{digest_at, MergeDigest};
+use cairn_tenets::evidence::RETIRE_FLOOR;
+use cairn_tenets::{TenetOrigin, TenetRow, TenetStatus, TenetView, Verdict};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -94,7 +94,7 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
             updated_at: 0,
             structure: Default::default(),
         },
-        uri: cairn_core::tenets::tenet_uri(project_key, tenet.number),
+        uri: cairn_tenets::tenet_uri(project_key, tenet.number),
         project_key: project_key.to_string(),
         proposing_thread: format!("{project_key}/{}", tenet.thread),
         proposing_thread_name: Some(tenet.thread),
@@ -224,7 +224,7 @@ fn main() {
             .iter()
             .filter_map(|(number, score)| {
                 let number: i64 = number.parse().ok()?;
-                Some((cairn_core::tenets::tenet_uri(&key, number), *score))
+                Some((cairn_tenets::tenet_uri(&key, number), *score))
             })
             .collect();
         let merge = digests[index].take().map(|digest| Merge {

@@ -63,6 +63,22 @@ pub fn refusal(key: &str, recipe: Option<&str>, place: SettingsPlace) -> String 
     )
 }
 
+pub fn address_refusal(uri: &str) -> Option<String> {
+    let address = uri.split('?').next()?.trim_end_matches('/');
+    let segments: Vec<&str> = address.strip_prefix("cairn://")?.split('/').collect();
+    if !matches!(
+        segments.as_slice(),
+        ["recipes", ..] | ["p" | "packs", _, "recipes", ..]
+    ) {
+        return None;
+    }
+    Some(format!(
+        "`{address}` no longer opens: recipes are retired. {} The settings go in the payload when \
+         you file an issue; cairn://skills/recipe-authoring explains them.",
+        guidance(Some(address), SettingsPlace::ExecutionObject)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +102,50 @@ mod tests {
             "`payload.recipe` is not accepted: recipes are retired. In place of `chore`, send \
              `{\"addons\":[],\"review\":false}`."
         );
+    }
+
+    #[test]
+    fn a_retired_address_answers_with_the_settings_that_replace_it() {
+        for uri in [
+            "cairn://recipes/chore",
+            "cairn://recipes/chore/",
+            "cairn://recipes/chore?format=json",
+            "cairn://packs/core/recipes/chore",
+        ] {
+            let hint = address_refusal(uri).unwrap();
+            assert!(
+                hint.contains(r#"`execution: {"addons":[],"review":false}`"#),
+                "{hint}"
+            );
+            assert!(hint.contains("cairn://skills/recipe-authoring"), "{hint}");
+        }
+        for uri in [
+            "cairn://recipes",
+            "cairn://recipes?limit=5",
+            "cairn://recipes/chore/x",
+            "cairn://recipes/autoresearch",
+            "cairn://p/rs/recipes",
+            "cairn://p/rs/recipes/build",
+            "cairn://packs/other/recipes/build",
+        ] {
+            let hint = address_refusal(uri).unwrap();
+            assert!(hint.contains(GENERAL_SHAPE), "{hint}");
+        }
+    }
+
+    #[test]
+    fn only_recipe_addresses_are_answered_as_retired() {
+        for uri in [
+            "cairn://inference/recipes",
+            "cairn://p/cairn/ui/pages/recipes",
+            "cairn://p/cairn/ui/buckets/recipes/a.txt",
+            "cairn://recipesx",
+            "cairn://p/recipes",
+            "cairn:~/recipes",
+            "file:recipes/build.yaml",
+        ] {
+            assert_eq!(address_refusal(uri), None, "{uri}");
+        }
     }
 
     #[test]

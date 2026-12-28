@@ -174,7 +174,6 @@ fn build_orchestrator(
     );
     let config_dir = temp.path().join("config");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-    std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
 
     let process_state = Arc::new(AgentProcessState::default());
     let managed =

@@ -91,6 +91,7 @@ pub fn lookup(kind: K) -> Lookup {
         }
         K::ProjectTenet => rec!(PROJECT_BY_KEY, TENET_BY_NUMBER; TENET_BY_SLUG),
         K::ProjectMetric => rec!(PROJECT_BY_KEY, METRIC_BY_NAME),
+        K::ProjectRoadmap => rec!(PROJECT_BY_KEY, ROADMAP_BY_SLUG),
         K::ProjectImage => rec!(PROJECT_BY_KEY, IMAGE_BY_ORDINAL),
         K::ProjectAttachment => rec!(PROJECT_BY_KEY, ATTACHMENT_BY_ORDINAL),
         K::ProjectPublication => rec!(PROJECT_BY_KEY, PUBLICATION_BY_ID),
@@ -137,6 +138,7 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectPreviews
         | K::ProjectPullRequests
         | K::ProjectMetrics
+        | K::ProjectRoadmaps
         | K::ProjectThreads
         | K::ThreadChildren
         | K::ThreadQueue
@@ -202,8 +204,6 @@ pub fn lookup(kind: K) -> Lookup {
         | K::NodeEras
         | K::ProjectPages
         | K::NodePages
-        | K::Recipes
-        | K::ProjectRecipes
         | K::Workflows
         | K::ProjectWorkflows
         | K::ProjectServices
@@ -231,8 +231,6 @@ pub fn lookup(kind: K) -> Lookup {
         | K::Pack
         | K::PackItem
         | K::ProjectReference
-        | K::Recipe
-        | K::ProjectRecipe
         | K::Workflow
         | K::ProjectWorkflow
         | K::Agent

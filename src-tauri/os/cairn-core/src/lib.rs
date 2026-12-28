@@ -50,7 +50,8 @@ pub use cairn_symbols::symbols;
 #[cfg(test)]
 mod execution_output_tests;
 pub mod teardown;
-pub mod tenets;
+#[doc(hidden)]
+pub mod tenet_host;
 pub mod threads;
 pub mod todos;
 pub mod token_meters;
@@ -93,6 +94,7 @@ pub use cairn_db::models;
 pub mod output_schemas;
 pub mod references;
 pub mod responses;
+pub mod roadmaps;
 pub mod routes;
 pub mod runtime_admission;
 pub mod skills;
@@ -138,4 +140,5 @@ pub mod internal;
 
 mod workflow_host;
 
-mod attention_host;
+#[doc(hidden)]
+pub mod attention_host;

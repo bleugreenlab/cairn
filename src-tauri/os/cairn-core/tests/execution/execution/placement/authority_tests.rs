@@ -627,7 +627,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     assert_eq!(listed(&db).await, unchanged);
 
     use cairn_common::identity::PrincipalRef;
-    use cairn_core::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
+    use cairn_tenets::{self as tenets, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     let proposer = Proposer {
         project_id: "p".into(),
         thread_id: thread_id.clone(),
@@ -660,6 +660,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     tenets::answer(
         &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         orch.services.emitter.as_ref(),
         now + 1,
         "p",
@@ -1856,7 +1857,7 @@ async fn passive_summaries_merge_disjoint_pending_moves() {
 
 async fn approve_direction(orch: &Orchestrator, statement: &str) {
     use cairn_common::identity::PrincipalRef;
-    use cairn_core::tenets::{self, Answer, Proposal, Proposer, TenetOrigin, Verdict};
+    use cairn_tenets::{self as tenets, Answer, Proposal, Proposer, TenetOrigin, Verdict};
     let db = &orch.db.local;
     db.execute_script(
         "INSERT OR IGNORE INTO threads(id,project_id,name,created_at,updated_at) VALUES('dir','p','direction',1,1);",
@@ -1887,6 +1888,7 @@ async fn approve_direction(orch: &Orchestrator, statement: &str) {
     .unwrap();
     tenets::answer(
         db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         orch.services.emitter.as_ref(),
         now + 1,
         "p",

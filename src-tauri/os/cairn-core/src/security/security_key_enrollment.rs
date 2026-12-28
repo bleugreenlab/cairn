@@ -3,6 +3,7 @@ use cairn_common::security_key::{
     Assertion, Attachment, AttestationFormat, PossessionChallenge, Protocol, PublicKey,
     Registration, RegistrationChallenge, RP_ID,
 };
+use cairn_common::security_key_verification::{self as verifier, Rejected};
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, Ceremony, CeremonyContext, CeremonyId, CeremonyPurpose,
     CeremonySigner, CeremonyState, NewCeremony, CEREMONY_LIFETIME_MS,
@@ -16,7 +17,6 @@ use cairn_db::storage::{DbError, LocalDb};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use super::security_key_verification::{self as verifier, Rejected};
 use super::security_keys::require_device_owner;
 
 const REGISTRATION_DOMAIN: &[u8] = b"cairn.security-key.enrollment.registration.v1\0";

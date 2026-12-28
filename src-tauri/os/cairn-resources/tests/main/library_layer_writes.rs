@@ -10,9 +10,8 @@ use crate::common::{
 };
 
 const RUN: &str = "run-layer";
-const KINDS: [LibraryKind; 5] = [
+const KINDS: [LibraryKind; 4] = [
     LibraryKind::Agent,
-    LibraryKind::Recipe,
     LibraryKind::Skill,
     LibraryKind::Response,
     LibraryKind::Route,
@@ -33,22 +32,14 @@ fn route_definition() -> Value {
 
 fn body(kind: LibraryKind, marker: &str) -> String {
     match kind {
-        LibraryKind::Recipe => {
-            include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/report.yaml")
-                .replacen("\nname: Report\n", &format!("\nname: {marker}\n"), 1)
-        }
         LibraryKind::Route => format!("# {marker}\n{}", route_definition()),
         _ => format!("---\nname: shared\ndescription: Shared item\n---\n\n{marker} prompt\n"),
     }
 }
 
-fn patch(kind: LibraryKind, marker: &str) -> Value {
+fn patch(kind: LibraryKind) -> Value {
     match kind {
         LibraryKind::Agent => json!({"icon": "star"}),
-        LibraryKind::Recipe => json!({
-            "old_string": format!("name: {marker}"),
-            "new_string": format!("name: {marker} edited")
-        }),
         LibraryKind::Route => json!({"definition": route_definition()}),
         _ => json!({"description": "Edited"}),
     }
@@ -113,7 +104,7 @@ async fn workspace_writes_never_touch_or_copy_a_shadowing_project_definition() {
 
     for (kind, project_file, workspace_file) in files {
         let before = text(&project_file);
-        let payload = with_layer(patch(kind, "workspace-text"), json!("workspace"));
+        let payload = with_layer(patch(kind), json!("workspace"));
         let summary = applied(&write(&orch, &address(kind), "patch", payload).await);
         assert!(
             summary.contains("stays in force there"),
@@ -164,7 +155,7 @@ async fn a_workspace_override_leaves_the_pack_item_whole() {
         let roots = LibraryRoots::workspace(&cfg);
         assert!(roots.pack("shipped").unwrap().removed.is_empty(), "{kind}");
 
-        let payload = with_layer(patch(kind, "pack-text"), json!("workspace"));
+        let payload = with_layer(patch(kind), json!("workspace"));
         applied(&write(&orch, &address(kind), "patch", payload).await);
         let written = text(
             &roots
@@ -186,7 +177,7 @@ async fn an_unusable_layer_is_refused_by_name() {
     for kind in KINDS {
         for mode in ["patch", "delete"] {
             let base = if mode == "patch" {
-                patch(kind, "any")
+                patch(kind)
             } else {
                 json!({})
             };

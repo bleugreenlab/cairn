@@ -49,9 +49,19 @@ pub fn rotation_hook(secret_id: &SecretId, category: Option<SecretCategory>) -> 
             configured_at: "Settings \u{2192} MCP servers",
             guidance:
                 "Issue a new key at the upstream service, then replace the value Cairn resolves \
-                 \u{2014} in the keychain field for a stored secret, or in the environment for a \
+                 \u{2014} in the secret field for a stored value, or in the environment for a \
                  `${VAR}` the server declares. Cairn expands the reference per call, so the new \
                  value takes effect on the next round without a restart.",
+            revocation_suffices: false,
+        };
+    }
+    if id.starts_with("ingress-endpoint:") {
+        return RotationHook {
+            provider: "webhook-endpoint",
+            configured_at: "Settings \u{2192} GitHub and Git \u{2192} Event endpoints",
+            guidance: "Rotate the endpoint, then give the sender the new secret. The old secret \
+                 may still be accepted for 24 hours after a rotation; to stop it at once, revoke \
+                 the endpoint and make a new one.",
             revocation_suffices: false,
         };
     }
@@ -221,6 +231,9 @@ mod tests {
                 name: "s3.cairn".to_string(),
                 field: "secretAccessKey".to_string(),
             },
+            CredentialSource::IngressEndpoint {
+                endpoint_id: "src_1".to_string(),
+            },
         ];
         for source in &all {
             match source {
@@ -235,7 +248,8 @@ mod tests {
                 | CredentialSource::AccountDevice
                 | CredentialSource::RunMcpBearer { .. }
                 | CredentialSource::CodexPoolMcpBearer { .. }
-                | CredentialSource::SecretSlot { .. } => {}
+                | CredentialSource::SecretSlot { .. }
+                | CredentialSource::IngressEndpoint { .. } => {}
             }
         }
         all
