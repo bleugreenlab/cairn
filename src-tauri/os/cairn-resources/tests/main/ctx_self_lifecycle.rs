@@ -823,8 +823,51 @@ async fn branchless_report_confirmation_requires_the_current_reviews_verdict() {
         .unwrap(),
         2
     );
+
+    let patch = crate::callback_fixtures::change_resource_as_run(
+        &orch,
+        write_to(
+            uri,
+            "patch",
+            json!({"body": "Evidence revised after approval"}),
+        ),
+        Some("run-worker"),
+    )
+    .await;
+    let fourth = db.query_opt_text(
+        "SELECT id FROM artifacts WHERE job_id = 'job-worker' AND output_name = 'report' AND version = 4",
+        (),
+    ).await.unwrap().unwrap_or_else(|| panic!("fourth report revision did not land: {patch}"));
+    assert_eq!(
+        db.query_one(
+            "SELECT rounds_run FROM jobs WHERE id = 'job-review'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap(),
+        3
+    );
+    let refused = confirm(fourth.clone())
+        .await
+        .expect_err("the approval of v3 does not cover v4")
+        .to_string();
+    assert!(
+        refused.contains("has not approved this revision"),
+        "{refused}"
+    );
+    db.execute_script(
+        "INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('report-review-3','report-review-session','job-review',3,'pending','resume',3,3);",
+    )
+    .await
+    .unwrap();
+    cairn_core::artifacts::anchor_review_at_turn_start(&orch, &db, "report-review-3")
+        .await
+        .unwrap();
+    review().await.expect("round three reviews v4");
     assert!(matches!(
-        confirm(third).await.unwrap(),
-        Confirmed::Now { version: 3 }
+        confirm(fourth).await.unwrap(),
+        Confirmed::Now { version: 4 }
     ));
 }

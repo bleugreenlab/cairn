@@ -706,7 +706,7 @@ async fn review_readiness_conn(
     Ok(Pending)
 }
 
-async fn head_matches_review_conn(
+pub(super) async fn head_matches_review_conn(
     conn: &TrackedConnection,
     project_id: &str,
     branch: &str,

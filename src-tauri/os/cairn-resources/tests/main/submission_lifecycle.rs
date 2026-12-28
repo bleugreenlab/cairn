@@ -1769,6 +1769,324 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
     assert!(escalation.contains("cairn://p/sub/1"), "{escalation}");
 }
 
+async fn approve_as_reviewer(orch: &Orchestrator) {
+    cairn_core::artifacts::writes::store_artifact(
+        orch,
+        REVIEWER,
+        "review-verdict",
+        "verdict",
+        json!({"verdict": "approved"}).to_string(),
+        true,
+        false,
+        Some(REVIEWER),
+    )
+    .await
+    .unwrap();
+    end_review_turn(orch).await;
+}
+
+async fn start_review_round(orch: &Orchestrator, round: i64) {
+    let turn = format!("review-turn-{round}");
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                                created_at, started_at, updated_at)
+               VALUES ('{turn}', 'review-session', 'review-run', '{REVIEWER}', {round}, 'running',
+                       'resume', 21, 21, 21);
+             UPDATE jobs SET status = 'running', current_turn_id = '{turn}' WHERE id = '{REVIEWER}';
+             UPDATE sessions SET status = 'open' WHERE id = 'review-session';"
+        ))
+        .await
+        .unwrap();
+    cairn_core::artifacts::anchor_review_at_turn_start(orch, &orch.db.local, &turn)
+        .await
+        .unwrap();
+}
+
+async fn end_review_turn(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE turns SET state = 'complete' WHERE job_id = '{REVIEWER}';
+             UPDATE sessions SET status = 'closed' WHERE job_id = '{REVIEWER}';
+             UPDATE jobs SET status = 'idle' WHERE id = '{REVIEWER}';"
+        ))
+        .await
+        .unwrap();
+}
+
+async fn approved_at_h1(f: &Fixture, orch: &Orchestrator) -> String {
+    let h1 = opened_at_h1(f, orch).await;
+    let snapshot =
+        f.db.read(|conn| {
+            Box::pin(async move {
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, EXECUTION).await
+            })
+        })
+        .await
+        .unwrap()
+        .expect("the execution's snapshot");
+    let review_node = node_id(&snapshot.recipe.nodes, "Review");
+    f.db.execute_script(format!(
+        "INSERT INTO jobs (id, execution_id, recipe_node_id, parent_job_id, issue_id, project_id,
+                           node_name, uri_segment, status, branch, rounds_run,
+                           review_anchor_round, review_anchor_head, created_at, updated_at)
+           VALUES ('{REVIEWER}', '{EXECUTION}', '{review_node}', '{BUILDER}', '{ISSUE}', '{project}',
+                   'Review', 'review', 'running', '{BRANCH}', 1, 1, '{h1}', 20, 20);
+         INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+           VALUES ('review-session', '{REVIEWER}', 'codex', 'closed', 1, 20, 20);
+         INSERT INTO runs (id, job_id, issue_id, project_id, session_id, status, start_mode,
+                           created_at, updated_at)
+           VALUES ('review-run', '{REVIEWER}', '{ISSUE}', '{project}', 'review-session', 'live', 'fresh', 20, 20);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('review-turn-1', 'review-session', 'review-run', '{REVIEWER}', 1, 'complete', 'initial', 20, 20);
+         UPDATE jobs SET current_session_id = 'review-session',
+                         current_turn_id = 'review-turn-1' WHERE id = '{REVIEWER}';",
+        project = f.project_id,
+    ))
+    .await
+    .unwrap();
+    approve_as_reviewer(orch).await;
+    h1
+}
+
+async fn resubmit(orch: &Orchestrator, body: &str) -> String {
+    write_create_pr(orch, "patch", json!({"title": "Feature", "body": body})).await
+}
+
+async fn review_rounds(db: &LocalDb) -> (i64, bool, i64) {
+    let (rounds, stopped) = db
+        .query_one(
+            "SELECT rounds_run, rounds_stopped_at IS NOT NULL FROM jobs WHERE id = ?1",
+            (REVIEWER,),
+            |row| Ok((row.i64(0)?, row.i64(1)? != 0)),
+        )
+        .await
+        .unwrap();
+    let revision_wakes = count(
+        db,
+        &format!(
+            "SELECT COUNT(*) FROM attention_pushes WHERE recipient = '{REVIEWER}' AND wake = 'wake'
+                AND key LIKE 'direct:reconcile:review-revision:%'"
+        ),
+    )
+    .await;
+    (rounds, stopped, revision_wakes)
+}
+
+async fn approval_of(f: &Fixture, orch: &Orchestrator, head: &str) -> Result<String, String> {
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &f.repo);
+    cairn_core::execution::review_verdicts::require_approval(
+        &f.db,
+        &store,
+        EXECUTION,
+        &f.project_id,
+        BRANCH,
+        head,
+    )
+    .await
+    .map(|approval| approval.commit)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_head_submitted_after_approval_is_reviewed_again_until_the_bound() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let h1 = approved_at_h1(&f, &orch).await;
+    assert_eq!(approval_of(&f, &orch, &h1).await, Ok(h1.clone()));
+
+    resubmit(&orch, "Prose only").await;
+    assert_eq!(review_rounds(&f.db).await, (1, false, 0));
+
+    let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
+    let reply = resubmit(&orch, "Fixed a red check").await;
+    assert!(
+        reply.contains(&format!("Submitted `{}` (generation 2)", short(&h2))),
+        "{reply}"
+    );
+    assert_eq!(review_rounds(&f.db).await, (2, false, 1));
+    let notice = text(
+        &f.db,
+        "SELECT content FROM messages WHERE id LIKE 'reconcile:review-revision:%'",
+    )
+    .await
+    .expect("the reviewer is told what changed");
+    assert!(
+        notice.contains(&h2) && notice.contains("after your approval"),
+        "{notice}"
+    );
+    assert!(approval_of(&f, &orch, &h2).await.is_err());
+
+    start_review_round(&orch, 2).await;
+    resubmit(&orch, "Prose while round two runs").await;
+    assert_eq!(review_rounds(&f.db).await, (2, false, 1));
+    approve_as_reviewer(&orch).await;
+    assert_eq!(approval_of(&f, &orch, &h2).await, Ok(h2.clone()));
+
+    for (content, body) in [("h3\n", "Past the bound"), ("h4\n", "Past it again")] {
+        let head = f.commit(&orch, "feature.txt", content).await;
+        let reply = resubmit(&orch, body).await;
+        assert!(
+            reply.contains(&format!("Submitted `{}`", short(&head))),
+            "{reply}"
+        );
+        assert_eq!(review_rounds(&f.db).await, (2, true, 1));
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT COUNT(*) FROM messages WHERE id LIKE 'reconcile:review-rounds-stop:%'"
+            )
+            .await,
+            1
+        );
+        assert!(approval_of(&f, &orch, &head).await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_round_that_ends_without_a_verdict_leaves_its_head_open_to_another() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    approved_at_h1(&f, &orch).await;
+    f.db.execute(
+        "UPDATE jobs SET rounds_allowed = 3 WHERE id = ?1",
+        (REVIEWER,),
+    )
+    .await
+    .unwrap();
+
+    let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
+    resubmit(&orch, "A new head").await;
+    start_review_round(&orch, 2).await;
+    assert_eq!(
+        text(
+            &f.db,
+            &format!("SELECT review_anchor_head FROM jobs WHERE id = '{REVIEWER}'")
+        )
+        .await,
+        Some(h2.clone())
+    );
+    resubmit(&orch, "The running round absorbs this").await;
+    assert_eq!(review_rounds(&f.db).await, (2, false, 1));
+
+    end_review_turn(&orch).await;
+    let reply = resubmit(&orch, "Round two left no verdict").await;
+    assert!(
+        reply.contains(&format!("Already submitted: `{}`", short(&h2))),
+        "{reply}"
+    );
+    assert_eq!(review_rounds(&f.db).await, (3, false, 2));
+
+    start_review_round(&orch, 3).await;
+    approve_as_reviewer(&orch).await;
+    assert_eq!(approval_of(&f, &orch, &h2).await, Ok(h2.clone()));
+    resubmit(&orch, "The approval covers this head").await;
+    assert_eq!(review_rounds(&f.db).await, (3, false, 2));
+}
+
+async fn record_carry(f: &Fixture, before: &str, after: &str, proven_unchanged: bool) {
+    f.db.execute_script(format!(
+        "INSERT INTO branch_advance_acceptances
+            (id, project_id, store_path, branch, head_before, head_after, base_branch,
+             base_commit, captured_operation, dropped_commits_json, inherited_drops_json, status, created_at)
+         VALUES ('carry-{after}', '{project}', '/store', '{BRANCH}', '{before}', '{after}', 'main',
+                 'base', 'op', '[]', '[]', 'accepted', 30);",
+        project = f.project_id,
+    ))
+    .await
+    .unwrap();
+    if proven_unchanged {
+        f.db.execute_script(format!(
+            "INSERT INTO replay_comparisons
+                (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
+             VALUES ('{project}', '/store', '{BRANCH}', '{before}', '{after}', 'unchanged', NULL, 30);",
+            project = f.project_id,
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+async fn submit_carried(f: &Fixture, head: &str) {
+    use cairn_core::merge_requests::submission::{submit_published_head_conn, Provenance};
+    let carried_from = current(&f.db).await.unwrap().head.submission_id;
+    let outcome =
+        f.db.write(|conn| {
+            let (head, carried_from) = (head.to_string(), carried_from.clone());
+            Box::pin(async move {
+                let provenance = Provenance {
+                    carried_from: Some(carried_from),
+                    ..Default::default()
+                };
+                submit_published_head_conn(conn, BUILDER, &head, &provenance, 30_000).await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(outcome.recorded().is_some(), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn only_a_carry_the_approval_does_not_cover_is_reviewed_again() {
+    let Some(f) = fixture_with(lead_snapshot).await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let h1 = approved_at_h1(&f, &orch).await;
+
+    let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
+    record_carry(&f, &h1, &h2, true).await;
+    let reply = resubmit(&orch, "The builder submits the carried head").await;
+    assert!(
+        reply.contains(&format!("Submitted `{}` (generation 2)", short(&h2))),
+        "{reply}"
+    );
+    assert_eq!(review_rounds(&f.db).await, (1, false, 0));
+    assert_eq!(approval_of(&f, &orch, &h2).await, Ok(h1.clone()));
+
+    let h3 = f.commit(&orch, "feature.txt", "h3\n").await;
+    record_carry(&f, &h2, &h3, true).await;
+    submit_carried(&f, &h3).await;
+    let reply = resubmit(&orch, "The carry already submitted this head").await;
+    assert!(reply.contains("only the PR's prose was"), "{reply}");
+    assert_eq!(review_rounds(&f.db).await, (1, false, 0));
+    assert_eq!(approval_of(&f, &orch, &h3).await, Ok(h1));
+
+    let h4 = f.commit(&orch, "feature.txt", "h4\n").await;
+    record_carry(&f, &h3, &h4, false).await;
+    submit_carried(&f, &h4).await;
+    assert_eq!(review_rounds(&f.db).await, (1, false, 0));
+    let reply = resubmit(&orch, "An unproven carry needs review").await;
+    assert!(
+        reply.contains(&format!("Already submitted: `{}`", short(&h4)))
+            && reply.contains("approval does not cover it"),
+        "{reply}"
+    );
+    assert_eq!(review_rounds(&f.db).await, (2, false, 1));
+    assert!(approval_of(&f, &orch, &h4).await.is_err());
+
+    let reply = resubmit(&orch, "Asking twice joins the pending round").await;
+    assert!(reply.contains("only the PR's prose was"), "{reply}");
+    assert_eq!(review_rounds(&f.db).await, (2, false, 1));
+}
+
 const PLAN: &str = "cairn://p/sub/2/1/builder/plan";
 
 async fn write_plan(orch: &Orchestrator, mode: &str, content: &str, call: &str) -> String {

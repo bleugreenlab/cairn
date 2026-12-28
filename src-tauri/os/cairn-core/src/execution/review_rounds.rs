@@ -1,3 +1,5 @@
+use super::review_verdict_delivery::{verdict_kind, VerdictKind};
+use super::review_verdicts::head_matches_review_conn;
 use crate::orchestrator::attention_push::Wake;
 use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
 use cairn_db::turso::params;
@@ -210,6 +212,7 @@ pub(crate) async fn settle_conn(
 
 pub(crate) enum Revision<'a> {
     Head(&'a str),
+    ResubmittedHead(&'a str),
     Artifact { id: &'a str, version: i32 },
 }
 
@@ -226,7 +229,8 @@ pub(crate) async fn request_revision_conn(
     let mut rows = conn
         .query(
             "SELECT r.recipe_node_id, r.execution_id, r.review_anchor_head,
-                    r.review_anchor_artifact_id, v.data
+                    r.review_anchor_artifact_id, v.data, v.written_at_commit,
+                    r.project_id, r.branch
                FROM jobs r JOIN jobs b ON b.id = r.parent_job_id
                JOIN artifacts v ON v.id = (
                    SELECT a.id FROM artifacts a WHERE a.job_id = r.id AND a.artifact_type = ?2
@@ -250,15 +254,30 @@ pub(crate) async fn request_revision_conn(
     if verdict_output_conn(conn, &recipe_node, &execution)
         .await?
         .is_none()
-        || !super::review_verdict_delivery::changes_requested(&row.text(4)?)?
     {
         return Ok(None);
     }
+    let approved = match (verdict_kind(&row.text(4)?)?, &revision) {
+        (VerdictKind::ChangesRequested, Revision::ResubmittedHead(_)) => return Ok(None),
+        (VerdictKind::ChangesRequested, _) => false,
+        (VerdictKind::Approved, Revision::Head(head) | Revision::ResubmittedHead(head)) => {
+            if let (Some(approved_head), Some(project), Some(branch)) =
+                (row.opt_text(5)?, row.opt_text(6)?, row.opt_text(7)?)
+            {
+                if head_matches_review_conn(conn, &project, &branch, head, &approved_head).await? {
+                    return Ok(None);
+                }
+            }
+            true
+        }
+        (VerdictKind::Approved, Revision::Artifact { .. }) => true,
+    };
+    let prior = if approved { "approval" } else { "findings" };
 
     let (target, artifact) = match revision {
-        Revision::Head(head)
+        Revision::Head(head) | Revision::ResubmittedHead(head)
             if row.opt_text(3)?.is_none()
-                && row.opt_text(2)?.is_some_and(|anchor| anchor != head) =>
+                && (approved || row.opt_text(2)?.is_some_and(|anchor| anchor != head)) =>
         {
             (format!("submitted head `{head}`"), None)
         }
@@ -288,7 +307,7 @@ pub(crate) async fn request_revision_conn(
                 Some((name, previous_version, version)),
             )
         }
-        Revision::Head(_) => return Ok(None),
+        Revision::Head(_) | Revision::ResubmittedHead(_) => return Ok(None),
     };
 
     let rounds = settle_conn(conn, Some(builder), &reviewer, Wake::Wake).await?;
@@ -313,7 +332,7 @@ pub(crate) async fn request_revision_conn(
     match rounds {
         Rounds::Started { round, .. } | Rounds::UnboundedStarted { round } => {
             let content = format!(
-                "The builder revised {target} after your findings. Review it in round {round}."
+                "The builder revised {target} after your {prior}. Review it in round {round}."
             );
             crate::messages::delivery::insert_system_direct_push_once_conn(
                 conn,

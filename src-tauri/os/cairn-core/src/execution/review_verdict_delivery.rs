@@ -12,7 +12,7 @@ use cairn_core_base::storage::{DbError, DbResult, RowExt};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum VerdictKind {
+pub(super) enum VerdictKind {
     Approved,
     ChangesRequested,
 }
@@ -32,10 +32,10 @@ struct Finding {
     location: Option<String>,
 }
 
-pub(super) fn changes_requested(data: &str) -> DbResult<bool> {
+pub(super) fn verdict_kind(data: &str) -> DbResult<VerdictKind> {
     let verdict: Verdict = serde_json::from_str(data)
         .map_err(|error| DbError::Row(format!("Invalid stored review verdict: {error}")))?;
-    Ok(matches!(verdict.verdict, VerdictKind::ChangesRequested))
+    Ok(verdict.verdict)
 }
 
 impl Verdict {

@@ -14,6 +14,7 @@ pub enum SubmitOutcome {
         by_version: i64,
     },
     Submitted(Submit),
+    ResubmittedForReview(Box<Submission>),
     Unrecorded(String),
 }
 
@@ -32,6 +33,12 @@ impl SubmitOutcome {
             Self::Submitted(Submit::Unchanged(submission)) => Some(format!(
                 "Unchanged: `{}` is already submitted (generation {}); only the PR's prose was \
                  updated, so no review or checks were started.",
+                short(&submission.head.head_oid),
+                submission.head.generation
+            )),
+            Self::ResubmittedForReview(submission) => Some(format!(
+                "Already submitted: `{}` (generation {}). The earlier approval does not cover it, \
+                 so the reviewer was notified and starts another round if any remain.",
                 short(&submission.head.head_oid),
                 submission.head.generation
             )),
@@ -257,22 +264,36 @@ pub async fn submit_after_publish(
                     chrono::Utc::now().timestamp_millis(),
                 )
                 .await?;
-                let mut reviewer = None;
-                if let Some(submission) = outcome.recorded().filter(|s| s.artifact_version > 1) {
-                    let owner_wrote_revision = {
-                        let mut rows = conn
-                            .query(
-                                "SELECT 1 FROM artifacts WHERE id = ?1 AND written_by_job_id = ?2",
-                                (submission.artifact_id.as_str(), job.as_str()),
-                            )
-                            .await?;
-                        rows.next().await?.is_some()
-                    };
-                    if owner_wrote_revision {
-                        use crate::execution::review_rounds::{request_revision_conn, Revision};
-                        reviewer = request_revision_conn(conn, &job, Revision::Head(&head)).await?;
+                use crate::execution::review_rounds::{request_revision_conn, Revision};
+                let revision = match &outcome {
+                    SubmitOutcome::Submitted(Submit::Recorded(_)) => Revision::Head(&head),
+                    SubmitOutcome::Submitted(Submit::Unchanged(_)) => {
+                        Revision::ResubmittedHead(&head)
                     }
+                    _ => return Ok((outcome, None)),
+                };
+                let owner_wrote_revision = {
+                    let mut rows = conn
+                        .query(
+                            "SELECT 1 FROM artifacts
+                              WHERE id = ?1 AND written_by_job_id = ?2 AND version > 1",
+                            (provenance.synced_artifact_id.as_deref(), job.as_str()),
+                        )
+                        .await?;
+                    rows.next().await?.is_some()
+                };
+                if !owner_wrote_revision {
+                    return Ok((outcome, None));
                 }
+                let reviewer = request_revision_conn(conn, &job, revision).await?;
+                let outcome = match outcome {
+                    SubmitOutcome::Submitted(Submit::Unchanged(submission))
+                        if reviewer.is_some() =>
+                    {
+                        SubmitOutcome::ResubmittedForReview(submission)
+                    }
+                    outcome => outcome,
+                };
                 Ok((outcome, reviewer))
             })
         })
