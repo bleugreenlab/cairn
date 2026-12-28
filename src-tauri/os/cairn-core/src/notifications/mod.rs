@@ -1,3 +1,4 @@
+pub mod bug_fixes;
 #[doc(hidden)]
 pub mod derive;
 pub mod holds;
@@ -79,6 +80,7 @@ pub enum NotificationKind {
     Hold,
     ChildDeadAir,
     Notice,
+    BugFixed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -131,6 +133,8 @@ pub enum NotificationAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         override_label: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    Update { fixed_in: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -337,7 +341,12 @@ pub async fn list_operator_notifications(
         };
         match load_dismissals(&orch.db.local, &project.id).await {
             Ok(dismissals) => {
-                let notices = read_upgrade_notices(orch, &project).await;
+                let mut notices = read_upgrade_notices(orch, &project).await;
+                let running = crate::updates::running_version();
+                match bug_fixes::entries(&orch.db.local, &project, running).await {
+                    Ok(fixes) => notices.extend(fixes),
+                    Err(error) => log::warn!("bug fix notices unavailable: {error}"),
+                }
                 entries.extend(select_view(
                     &finish(notices, &dismissals, since),
                     view,

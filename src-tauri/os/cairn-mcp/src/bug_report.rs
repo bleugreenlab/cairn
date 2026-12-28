@@ -6,6 +6,7 @@ use cairn_common::contract::BUG_CATEGORY_VALUES;
 use cairn_core::config::settings::load_settings;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::notifications::bug_fixes::remember_receipt;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 #[derive(Debug, Deserialize)]
@@ -34,28 +35,47 @@ pub async fn submit_bug_report(
     request: &McpCallbackRequest,
     payload_value: &serde_json::Value,
 ) -> Result<String, String> {
-    submit_to(
+    let (message, filed) = send_report(
         payload_value,
         || load_settings(&orch.config_dir).bug_reports,
         lookup_agent_type(&orch.db.local, request),
         &orch.anon_device_manager.bug_report_url(),
         orch.anon_device_manager.reporting_installation_jwt(),
     )
-    .await
+    .await?;
+    if let Some(filed) = filed {
+        keep_receipt(&orch.db.local, &filed, orch.services.clock.now()).await;
+    }
+    Ok(message)
 }
 
-async fn submit_to(
+struct FiledReport {
+    receipt: String,
+    title: String,
+}
+
+// WHY: the report is already accepted here, so an error would make the agent file it twice.
+async fn keep_receipt(db: &LocalDb, filed: &FiledReport, now: i64) {
+    let saving = remember_receipt(db, &filed.receipt, &filed.title, now);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), saving).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!("a filed bug report's receipt was not saved: {error}"),
+        Err(_) => log::warn!("a filed bug report's receipt was not saved: the database was busy"),
+    }
+}
+
+async fn send_report(
     payload_value: &serde_json::Value,
     enabled: impl FnOnce() -> bool,
     agent_context: impl Future<Output = DbResult<Option<String>>>,
     endpoint: &str,
     credential: impl Future<Output = Result<Option<String>, String>>,
-) -> Result<String, String> {
+) -> Result<(String, Option<FiledReport>), String> {
     let payload: BugReportPayload = serde_json::from_value(payload_value.clone())
         .map_err(|e| format!("Invalid payload: {e}"))?;
 
     if !enabled() {
-        return Ok("Bug reports are disabled in settings.".to_string());
+        return Ok(("Bug reports are disabled in settings.".to_string(), None));
     }
 
     if !BUG_CATEGORY_VALUES
@@ -117,7 +137,11 @@ async fn submit_to(
         .map_err(unconfirmed_delivery)?;
     let status = response.status();
     if status.is_success() {
-        return Ok(format!("Report submitted: {title}"));
+        let message = format!("Report submitted: {title}");
+        let filed = issued_receipt(response)
+            .await
+            .map(|receipt| FiledReport { receipt, title });
+        return Ok((message, filed));
     }
     let mut failure = format!("Bug report submission failed: HTTP {status}");
     if let Some(reason) = rejection_reason(response)
@@ -143,15 +167,29 @@ fn unconfirmed_delivery(error: reqwest_oauth::Error) -> String {
     format!("Bug report delivery could not be confirmed: {reason}")
 }
 
-async fn rejection_reason(mut response: reqwest_oauth::Response) -> Option<String> {
-    const MAX_ERROR_BYTES: usize = 4096;
+async fn small_body(mut response: reqwest_oauth::Response) -> Option<Vec<u8>> {
+    const MAX_BYTES: usize = 4096;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+        if chunk.len() > MAX_BYTES - body.len() {
             return None;
         }
         body.extend_from_slice(&chunk);
     }
+    Some(body)
+}
+
+async fn issued_receipt(response: reqwest_oauth::Response) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Acceptance {
+        receipt: String,
+    }
+    let body = small_body(response).await?;
+    Some(serde_json::from_slice::<Acceptance>(&body).ok()?.receipt)
+}
+
+async fn rejection_reason(response: reqwest_oauth::Response) -> Option<String> {
+    let body = small_body(response).await?;
     #[derive(Deserialize)]
     struct Rejection {
         error: String,
@@ -242,6 +280,71 @@ mod tests {
         let server =
             cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (endpoint, received, server)
+    }
+
+    async fn submit_to(
+        payload: &serde_json::Value,
+        enabled: impl FnOnce() -> bool,
+        agent_context: impl Future<Output = DbResult<Option<String>>>,
+        endpoint: &str,
+        credential: impl Future<Output = Result<Option<String>, String>>,
+    ) -> Result<String, String> {
+        send_report(payload, enabled, agent_context, endpoint, credential)
+            .await
+            .map(|(message, _)| message)
+    }
+
+    #[tokio::test]
+    async fn an_accepted_report_succeeds_whatever_becomes_of_its_receipt() {
+        const RECEIPT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let db = migrated_test_db("bug-report-receipt.db").await;
+        for (body, saved) in [
+            ("", 0),
+            (r#"{"ok":true}"#, 0),
+            ("<html>", 0),
+            (r#"{"ok":true,"receipt":"short"}"#, 0),
+            (
+                r#"{"ok":true,"receipt":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+                1,
+            ),
+        ] {
+            let (endpoint, _requests, server) =
+                fixture(axum::http::StatusCode::CREATED, body).await;
+            let (message, filed) = send_report(
+                &payload("tool_bug"),
+                || true,
+                async { Ok(None) },
+                &endpoint,
+                async { Ok(None) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(message, "Report submitted: No acknowledgment");
+            if let Some(filed) = filed {
+                keep_receipt(&db, &filed, 7).await;
+            }
+            let rows = db
+                .query_all(
+                    "SELECT receipt, title FROM bug_report_receipts",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), saved, "{body}");
+            if saved == 1 {
+                assert_eq!(rows[0], (RECEIPT.into(), "No acknowledgment".into()));
+            }
+            server.abort();
+        }
+        db.execute_batch("DROP TABLE bug_report_receipts")
+            .await
+            .unwrap();
+        let filed = FiledReport {
+            receipt: RECEIPT.into(),
+            title: "No acknowledgment".into(),
+        };
+        keep_receipt(&db, &filed, 8).await;
     }
 
     fn payload(category: &str) -> serde_json::Value {

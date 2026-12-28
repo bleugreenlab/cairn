@@ -748,6 +748,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("executor_enrollments", IDENTITY),
     keep("operator_notification_dismissals", IDENTITY),
     keep("operator_upgrade_notices", IDENTITY),
+    owned_by(
+        "bug_report_receipts",
+        "cairn-core notifications::bug_fixes",
+        "the newest 500 bug reports this install filed, pruned on insert",
+    ),
     keep("disclosure_incidents", SECURITY),
     keep("disclosure_actions", SECURITY),
     keep("disclosure_affected_records", SECURITY),

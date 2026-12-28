@@ -45,6 +45,7 @@ branch_regenerations id:0o project_id:0o store_path:0o bookmark:0o install_group
 bucket_blobs sha256:0o size_bytes:0o verified_at:0o state:0o collecting_since:0o
 bucket_objects id:0o bucket_id:0o path:0o kind:0o sha256:0o size_bytes:0o content_type:0o creator_principal_json:0o creator_appearance_json:0o run_id:0o job_id:0o issue_uri:0o commit_sha:0o upload_id:0o created_at:0o superseded_by:0o superseded_at:0o
 bucket_uploads id:0o bucket_id:0o path:0o mutation:0o sha256:0o size_bytes:0o content_type:0o principal_json:0o job_id:0o created_at:0o expires_at:0o upload_mode:0o state:0o authorized_grant_id:0o multipart_run_id:0o multipart_part_size:0o multipart_upload_id:0o multipart_phase:0o multipart_redemptions:0o multipart_committed_result:0o
+bug_report_receipts receipt:0s title:0o filed_at:0o fixed_in:0o server_text:0o notice_key:0o notice_version:0o noticed_at:0o
 buckets id:0o project_id:0o thread_id:0o name:0o max_bytes:0o retention_policy_json:0o sensitivity:0o lineage:0o created_by_principal_json:0o created_by_appearance_json:0o approved_request_id:0o created_at:0o deleted_at:0o deleted_by_principal_json:0o deleted_by_appearance_json:0o
 cached_result_slimming_state id:0o cursor_rowid:0o rewritten:0o completed_at:0o
 cairn_schema_migrations version:0o name:0o applied_at:0o

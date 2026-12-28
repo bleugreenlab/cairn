@@ -2,6 +2,7 @@ use cairn_db::storage::rebuilds as ledger;
 pub use cairn_db::storage::rebuilds::MigrationRef;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::orchestrator::Orchestrator;
 
@@ -23,15 +24,51 @@ fn numeric(part: &str) -> bool {
         && (part == "0" || !part.starts_with('0'))
 }
 
-pub fn is_desktop_version(version: &str) -> bool {
-    let (core, pre) = match version.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (version, None),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DesktopVersion([u32; 4]);
+
+pub fn desktop_version(version: &str) -> Option<DesktopVersion> {
+    let number = |part: &str| numeric(part).then(|| part.parse::<u32>().ok()).flatten();
+    let (core, build) = match version.split_once('-') {
+        Some((core, pre)) => (core, number(pre.strip_prefix("dev.")?)?),
+        None => (version, u32::MAX),
     };
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|part| numeric(part))
-        && pre.is_none_or(|pre| pre.strip_prefix("dev.").is_some_and(numeric))
+    let mut parts = core.split('.').map(number);
+    let version = [parts.next()??, parts.next()??, parts.next()??, build];
+    parts.next().is_none().then_some(DesktopVersion(version))
+}
+
+pub fn is_desktop_version(version: &str) -> bool {
+    desktop_version(version).is_some()
+}
+
+static RELEASE_TAG: OnceLock<Option<&'static str>> = OnceLock::new();
+
+pub fn initialize_release_tag(tag: Option<&'static str>) {
+    RELEASE_TAG.get_or_init(|| tag);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RunningVersion<'a> {
+    pub version: &'a str,
+    // WHY: a self-built Cairn carries the last release's version over any commit, so only a build
+    // the release pipeline stamped with its tag is known to contain that release's fixes.
+    pub official: bool,
+}
+
+impl RunningVersion<'_> {
+    pub fn has(&self, fixed: DesktopVersion) -> bool {
+        self.official && desktop_version(self.version).is_some_and(|running| running >= fixed)
+    }
+}
+
+pub fn running_version() -> RunningVersion<'static> {
+    let version = env!("CARGO_PKG_VERSION");
+    let tag = RELEASE_TAG.get().copied().flatten();
+    RunningVersion {
+        version,
+        official: tag.and_then(|tag| tag.strip_prefix('v')) == Some(version),
+    }
 }
 
 fn identifier(value: &str, max: usize) -> bool {
@@ -188,6 +225,25 @@ mod tests {
                 validate_update_install(&request(version, channel)).is_err(),
                 "{version} on {channel}"
             );
+        }
+    }
+
+    #[test]
+    fn a_release_orders_after_its_dev_builds_and_before_the_next_ones() {
+        let ordered = [
+            "0.14.0",
+            "0.14.1-dev.5",
+            "0.14.1-dev.12",
+            "0.14.1",
+            "0.14.2-dev.3",
+            "0.15.0",
+        ];
+        let versions: Vec<_> = ordered
+            .map(|version| desktop_version(version).unwrap())
+            .into();
+        assert!(versions.is_sorted_by(|a, b| a < b));
+        for refused in ["0.14", "0.14.1.2", "0.014.1", "0.14.1-rc.1", "v0.14.1", ""] {
+            assert!(desktop_version(refused).is_none(), "{refused}");
         }
     }
 

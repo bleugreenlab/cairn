@@ -170,7 +170,7 @@ pub fn entry(
         project_key: project.key.clone(),
         kind,
         at,
-        summary: if kind == NotificationKind::Notice {
+        summary: if matches!(kind, NotificationKind::Notice | NotificationKind::BugFixed) {
             summary
         } else {
             truncate(&summary)
