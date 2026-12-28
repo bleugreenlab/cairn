@@ -149,7 +149,7 @@ checks:
     when: review
     policy: gate                          # a red can hold a merge; advisory only reports it
     impact: ["src/**", "bun.lock"]        # every input: an edit outside these reuses the last verdict
-    timeout: 900                          # seconds
+    timeout: 900                          # seconds; not a limit on this check (see below)
     executor: { requiredToolchains: [bun] }
     verdictPlatforms: [linux]             # default: the operating system Cairn runs on
     mainCadence:                          # also run fullCommand on main after merges
@@ -165,6 +165,8 @@ Three of these fail quietly:
 - **An input missing from `impact`** means a change to that file reuses an old verdict. With neither `impact` nor `scope` (`rust:<crate>`, a dependency closure), the whole tree is the input.
 - **`requiredToolchains`** governs placement and reuse. Only `bun` and `rust` can be keyed; an absent, empty or other declaration means no verdict is ever reused by key.
 - **A check that rewrites files without `fixes: true`** has its changes discarded. A verdict measured against the change rather than the tree alone needs `baseRelative: true`.
+
+**`timeout` does not end a check that runs in an executor cell**, so one running past it is not a fault. On macOS and Linux, Cairn stops such a check only after its processes go silent (no output, CPU or disk activity) for 30 minutes, or 15 with `fixes: true`. Only a `tree: impact` check, which runs outside a cell, is killed at its `timeout`. In a `landing.regenerate` rule, `timeout` sets how long Cairn waits for the regeneration: twice the value plus five minutes.
 
 Choose the cadence separately:
 

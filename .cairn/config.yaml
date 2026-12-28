@@ -2353,7 +2353,9 @@ landing:
   # marks them stale, and a batch placed on a machine matching `executor` runs
   # `regenerate` then `check` at the branch head and seals the result as its own
   # commit (docs/jj-store.md, "Declared regenerable paths"). Any other conflict
-  # stays a conflict. Read from the commit being landed onto.
+  # stays a conflict. Read from the commit being landed onto. `timeout` does not
+  # stop a command: it sets how long Cairn waits for the batch to settle, twice
+  # the value plus five minutes.
   regenerate:
   # The URI grammar's generated wasm pair; uri-parity owns it and the uri-wasm
   # lane. build-uri-wasm.ts provisions the wasm32 target and the pinned
