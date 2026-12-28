@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -613,7 +614,7 @@ async fn rank_blended(
     db: &LocalDb,
     index: &SearchIndex,
     names: &Names,
-    turns: &TurnIndex,
+    turns: &Arc<TurnIndex>,
     vectors: &QueryVectors,
     set: &[EvalQuery],
     loose: bool,
@@ -633,7 +634,16 @@ async fn rank_blended(
             .map(|(id, _)| id.clone());
         let meaning = match vectors.vectors.get(query.query.trim()) {
             Some(vector) if !text.is_empty() && semantic_applies(&filters) => {
-                let scored = turns.top(vector, project.as_deref(), filters.limit);
+                let query = Arc::new(vector.clone());
+                let scored = turn_index::nearest(
+                    db,
+                    turns.clone(),
+                    &query,
+                    project.as_deref(),
+                    filters.limit,
+                )
+                .await
+                .expect("turns rank");
                 let mut timing = SearchTiming::starting_at(Instant::now());
                 semantic_places(
                     db,
@@ -730,19 +740,24 @@ async fn blended_report(index: &SearchIndex, db_path: &str) {
         dims: Some(vectors.dims),
     };
     let started = Instant::now();
-    let turns = turn_index::load(&db, &space, 0)
-        .await
-        .expect("the turn index loads");
+    let turns = Arc::new(
+        turn_index::load(&db, &space, 0, turn_index::INDEX_BUDGET)
+            .await
+            .expect("the turn index loads"),
+    );
     println!(
         "turn index: {} vectors of {} at {} dims, {} MiB, loaded in {} ms",
         turns.len(),
         space.model,
         vectors.dims,
-        turns.vector_bytes() / (1024 * 1024),
+        turns.resident_bytes() / (1024 * 1024),
         started.elapsed().as_millis()
     );
     let started = Instant::now();
-    let rowids = turn_index::load_rowids(&db, &space).await.expect("rowids");
+    let rowids = turn_index::admitted(&db, &space, turn_index::INDEX_BUDGET)
+        .await
+        .expect("rowids")
+        .rowids;
     println!(
         "membership check: {} rowids in {} ms",
         rowids.len(),
@@ -761,8 +776,13 @@ async fn blended_report(index: &SearchIndex, db_path: &str) {
                 .iter()
                 .find(|(_, key)| scoped && **key == query.scope)
                 .map(|(id, _)| id.clone());
+            let query = Arc::new(vector.clone());
             let started = Instant::now();
-            std::hint::black_box(turns.top(vector, project.as_deref(), Some(200)));
+            std::hint::black_box(
+                turn_index::nearest(&db, turns.clone(), &query, project.as_deref(), Some(200))
+                    .await
+                    .expect("turns rank"),
+            );
             millis.push(started.elapsed().as_secs_f64() * 1000.0);
         }
         millis.sort_by(f64::total_cmp);

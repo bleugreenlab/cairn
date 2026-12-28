@@ -874,6 +874,7 @@ async fn a_stray_vector_of_another_model_is_neither_read_nor_settled() {
     let ranked = loaded(&db, &embedder)
         .await
         .rank_turns(
+            &db,
             &embedder,
             None,
             "anything",
@@ -891,6 +892,7 @@ async fn a_stray_vector_of_another_model_is_neither_read_nor_settled() {
     let ranked = loaded(&db, &m1)
         .await
         .rank_turns(
+            &db,
             &m1,
             None,
             "anything",
@@ -919,19 +921,20 @@ async fn a_ranking_records_its_phases_and_why_it_declined() {
     let search = SemanticSearch::new();
     let embedder = StubEmbed::new("m2", 3);
     async fn rank(
+        db: &LocalDb,
         search: &SemanticSearch,
         embedder: &StubEmbed,
         query: &str,
         timing: &mut LaneTiming,
     ) -> Result<Vec<ScoredTurn>, Decline> {
         search
-            .rank_turns(embedder, None, query, Some(5), far_deadline(), timing)
+            .rank_turns(db, embedder, None, query, Some(5), far_deadline(), timing)
             .await
     }
 
     let mut cold = LaneTiming::default();
     assert_eq!(
-        rank(&search, &embedder, "anything", &mut cold).await,
+        rank(&db, &search, &embedder, "anything", &mut cold).await,
         Err(Decline::Warming)
     );
     assert!(cold.cold);
@@ -943,7 +946,7 @@ async fn a_ranking_records_its_phases_and_why_it_declined() {
         .await
         .unwrap();
     let mut warm = LaneTiming::default();
-    assert!(rank(&search, &embedder, "anything", &mut warm)
+    assert!(rank(&db, &search, &embedder, "anything", &mut warm)
         .await
         .is_ok());
     assert!(!warm.cold);
@@ -955,7 +958,7 @@ async fn a_ranking_records_its_phases_and_why_it_declined() {
 
     let sent = embedder.calls().len();
     let mut again = LaneTiming::default();
-    assert!(rank(&search, &embedder, "anything", &mut again)
+    assert!(rank(&db, &search, &embedder, "anything", &mut again)
         .await
         .is_ok());
     assert_eq!(embedder.calls().len(), sent);
@@ -964,7 +967,7 @@ async fn a_ranking_records_its_phases_and_why_it_declined() {
     embedder.set_paused(true);
     let mut paused = LaneTiming::default();
     assert!(matches!(
-        rank(&search, &embedder, "anything else", &mut paused).await,
+        rank(&db, &search, &embedder, "anything else", &mut paused).await,
         Err(Decline::Paused { .. })
     ));
     assert_eq!(paused.scan_ms, None);
@@ -975,6 +978,7 @@ async fn a_ranking_records_its_phases_and_why_it_declined() {
     assert_eq!(
         search
             .rank_turns(
+                &db,
                 &embedder,
                 Some("no-such-project"),
                 "a third",
@@ -990,6 +994,7 @@ async fn a_ranking_records_its_phases_and_why_it_declined() {
     let mut unconfigured = LaneTiming::default();
     assert_eq!(
         rank(
+            &db,
             &search,
             &StubEmbed::unconfigured(),
             "anything",
@@ -1038,6 +1043,7 @@ async fn the_index_follows_the_table_and_a_reload_never_blocks_a_query() {
     let guard = search.refreshing.lock().await;
     let ranked = search
         .rank_turns(
+            &db,
             &embedder,
             None,
             "anything",
@@ -1056,11 +1062,166 @@ async fn the_index_follows_the_table_and_a_reload_never_blocks_a_query() {
     );
     drop(guard);
 
-    let before = search.snapshot().unwrap();
+    let before = Arc::downgrade(&search.snapshot().unwrap());
     search.refresh(&db, space, 1, false).await.unwrap();
     let after = search.snapshot().unwrap();
     assert_eq!(after.generation(), 1, "a new generation reloads whole");
-    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(before.upgrade().is_none(), "the old copy is let go first");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_index_keeps_the_newest_turns_whatever_order_they_were_stored_in() {
+    let db = migrated_db().await;
+    seed_project(&db).await;
+    let stored = 2300;
+    seed_bulk(&db, "old", stored, 100, false).await;
+    db.execute(
+        "INSERT INTO turn_embeddings(turn_id, session_id, project_id, sequence, embedding,
+                                     model, dims, created_at, updated_at)
+         SELECT id, session_id, 'project-1', 1, X'0000803F0000000000000000', 'm2', 3, 1, 1
+           FROM turns ORDER BY created_at DESC",
+        (),
+    )
+    .await
+    .unwrap();
+    let embedder = StubEmbed::new("m2", 3);
+    let space = embedder.active(Corpus::Turns);
+    let search = SemanticSearch::with_budget(5 * 1024 * 48);
+    let created = |search: &SemanticSearch| {
+        let held: Vec<String> = search
+            .snapshot()
+            .unwrap()
+            .rowids()
+            .iter()
+            .map(i64::to_string)
+            .collect();
+        let sql = format!(
+            "SELECT COUNT(*), MIN(t.created_at), MAX(t.created_at) FROM turn_embeddings te
+               JOIN turns t ON t.id = te.turn_id WHERE te.rowid IN ({})",
+            held.join(", ")
+        );
+        let db = &db;
+        async move {
+            db.query_one(sql, (), |row| Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?)))
+                .await
+                .unwrap()
+        }
+    };
+    let keep = 1920;
+    let newest = 100 + stored as i64 - 1;
+
+    search.refresh(&db, space.clone(), 0, false).await.unwrap();
+    assert_eq!(created(&search).await, (keep, newest - keep + 1, newest));
+
+    let before = search.snapshot().unwrap();
+    search.refresh(&db, space.clone(), 0, true).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&before, &search.snapshot().unwrap()),
+        "the turns left out are not loaded again"
+    );
+    drop(before);
+
+    seed_bulk(&db, "new", 200, 10_000, false).await;
+    db.execute(
+        "INSERT INTO turn_embeddings(turn_id, session_id, project_id, sequence, embedding,
+                                     model, dims, created_at, updated_at)
+         SELECT id, session_id, 'project-1', 1, X'0000803F0000000000000000', 'm2', 3, 1, 1
+           FROM turns WHERE created_at >= 10000",
+        (),
+    )
+    .await
+    .unwrap();
+    search.refresh(&db, space.clone(), 0, false).await.unwrap();
+    assert_eq!(
+        created(&search).await,
+        (keep, newest - (keep - 200) + 1, 10_199),
+        "passing the budget drops the oldest without waiting for a membership check"
+    );
+    assert!(search.snapshot().unwrap().resident_bytes() <= 2 * 1024 * 48);
+
+    let store = |filter: &str| {
+        db.execute(
+            format!(
+                "INSERT INTO turn_embeddings(turn_id, session_id, project_id, sequence, embedding,
+                                             model, dims, created_at, updated_at)
+                 SELECT id, session_id, 'project-1', 1, X'0000803F0000000000000000', 'm2', 3, 1, 1
+                   FROM turns WHERE {filter}"
+            ),
+            (),
+        )
+    };
+    let trimmed = created(&search).await;
+    seed_bulk(&db, "late", 1, 50, false).await;
+    store("id = 'late-0'").await.unwrap();
+    seed_bulk(&db, "fresh", 1, 20_000, false).await;
+    store("id = 'fresh-0'").await.unwrap();
+    search.refresh(&db, space.clone(), 0, false).await.unwrap();
+    assert_eq!(
+        created(&search).await,
+        (trimmed.0 + 1, trimmed.1, 20_000),
+        "with room to spare, an old turn embedded late still gives way to the newer ones left out"
+    );
+
+    seed_bulk(&db, "backlog", 5000, 30_000, false).await;
+    store("id LIKE 'backlog-%'").await.unwrap();
+    search.refresh(&db, space, 0, false).await.unwrap();
+    assert_eq!(
+        created(&search).await,
+        (keep, 35_000 - keep, 34_999),
+        "a backlog wider than the budget is chosen from before it is loaded"
+    );
+    assert!(search.snapshot().unwrap().resident_bytes() <= 2 * 1024 * 48);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn choosing_which_turns_to_hold_never_reads_a_vector() {
+    use cairn_embeddings::turn_index::{NEWEST_ROWIDS, STORED_ROWIDS};
+
+    let db = migrated_db().await;
+    for (sql, limit) in [(STORED_ROWIDS, None), (NEWEST_ROWIDS, Some(10))] {
+        let mut values = space_params(&cohere_any());
+        values.extend(limit.map(Value::Integer));
+        let plan = plan(&db, sql, values).await;
+        assert!(
+            plan.contains("COVERING INDEX idx_turn_embeddings_space"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_turn_deleted_after_the_index_loaded_is_not_returned() {
+    let db = migrated_db().await;
+    seed_project(&db).await;
+    for turn in ["turn-a", "turn-b"] {
+        seed_turn(&db, turn, "complete", 100, &[("assistant", turn)]).await;
+        seed_vector(&db, turn, "m2", &[1.0, 1.0, 1.0]).await;
+    }
+    let embedder = StubEmbed::new("m2", 3);
+    let search = loaded(&db, &embedder).await;
+    db.execute("DELETE FROM turn_embeddings WHERE turn_id = 'turn-a'", ())
+        .await
+        .unwrap();
+    let ranked = search
+        .rank_turns(
+            &db,
+            &embedder,
+            None,
+            "anything",
+            Some(5),
+            far_deadline(),
+            &mut LaneTiming::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ranked
+            .into_iter()
+            .map(|turn| turn.turn_id)
+            .collect::<Vec<_>>(),
+        ["turn-b"]
+    );
 }
 
 struct SlowEmbed(StubEmbed, Duration);
@@ -1106,6 +1267,7 @@ async fn a_slow_embed_returns_the_text_lane_within_the_deadline() {
     let mut timing = LaneTiming::default();
     let ranked = search
         .rank_turns(
+            &db,
             &slow,
             None,
             "anything",
@@ -1646,6 +1808,7 @@ async fn a_paused_backfill_holds_history_embeds_new_turns_and_resumes_where_it_s
     let ranked = loaded(&db, stub.as_ref())
         .await
         .rank_turns(
+            &db,
             stub.as_ref(),
             None,
             "what happened",

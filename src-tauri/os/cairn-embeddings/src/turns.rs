@@ -1349,8 +1349,14 @@ const MEMBERSHIP_EVERY: u32 = 20;
 
 const QUERY_VECTORS: usize = 256;
 
+const SCAN_FLOOR: Duration = Duration::from_millis(150);
+
+const SCAN_POLL: Duration = Duration::from_millis(5);
+
 pub struct SemanticSearch {
+    budget: usize,
     index: std::sync::RwLock<Option<Arc<TurnIndex>>>,
+    superseded: std::sync::Mutex<Vec<std::sync::Weak<TurnIndex>>>,
     #[doc(hidden)]
     pub refreshing: tokio::sync::Mutex<()>,
     queries: std::sync::Mutex<std::collections::VecDeque<RememberedQuery>>,
@@ -1366,8 +1372,15 @@ impl Default for SemanticSearch {
 
 impl SemanticSearch {
     pub fn new() -> Self {
+        Self::with_budget(turn_index::INDEX_BUDGET)
+    }
+
+    #[doc(hidden)]
+    pub fn with_budget(budget: usize) -> Self {
         Self {
+            budget,
             index: std::sync::RwLock::new(None),
+            superseded: std::sync::Mutex::new(Vec::new()),
             refreshing: tokio::sync::Mutex::new(()),
             queries: std::sync::Mutex::new(std::collections::VecDeque::new()),
         }
@@ -1381,10 +1394,43 @@ impl SemanticSearch {
     }
 
     fn publish(&self, index: Option<TurnIndex>) {
-        *self
-            .index
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = index.map(Arc::new);
+        let replaced = std::mem::replace(
+            &mut *self
+                .index
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            index.map(Arc::new),
+        );
+        self.superseded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(replaced.as_ref().map(Arc::downgrade));
+    }
+
+    fn superseded_in_use(&self) -> bool {
+        let mut superseded = self
+            .superseded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        superseded.retain(|snapshot| snapshot.strong_count() > 0);
+        !superseded.is_empty()
+    }
+
+    async fn searches_let_go(&self) {
+        while self.superseded_in_use() {
+            tokio::time::sleep(SCAN_POLL).await;
+        }
+    }
+
+    async fn compact(&self, mut index: TurnIndex) -> TurnIndex {
+        let run = turn_index::compaction_run(self.budget, index.dims());
+        let mut at = 0;
+        while at < index.chunk_count() {
+            self.searches_let_go().await;
+            at = index.compact_run(at, run);
+            self.publish(Some(index.clone()));
+        }
+        index
     }
 
     pub fn spawn_keeper(self: &Arc<Self>, keeper: Arc<SpaceKeeper>) {
@@ -1424,34 +1470,42 @@ impl SemanticSearch {
             .filter(|index| index.space() == &space && index.generation() == generation);
         let Some(current) = current else {
             self.publish(None);
+            self.searches_let_go().await;
             let started = std::time::Instant::now();
-            let index = turn_index::load(db, &space, generation).await?;
+            let index = turn_index::load(db, &space, generation, self.budget).await?;
             log::info!(
                 "semantic search: {} turn vectors of {} resident ({} MiB) after {} ms",
                 index.len(),
                 space.model,
-                index.vector_bytes() / (1024 * 1024),
+                index.resident_bytes() / (1024 * 1024),
                 elapsed_ms(started)
             );
             self.publish(Some(index));
             return Ok(());
         };
-        let added = turn_index::load_after(db, &space, current.high_water()).await?;
-        let mut next = (!added.is_empty()).then(|| current.with_rows(added));
-        if membership {
-            let base = next.as_ref().unwrap_or(&current);
-            let stored = turn_index::load_rowids(db, &space).await?;
-            let held = base.rowids();
-            let gone: HashSet<i64> = held.difference(&stored).copied().collect();
-            let mut appeared: Vec<i64> = stored.difference(&held).copied().collect();
-            if !gone.is_empty() || !appeared.is_empty() {
-                appeared.sort_unstable();
-                let mut updated = base.without(&gone);
-                updated.extend(turn_index::load_rows(db, &space, &appeared).await?);
-                next = Some(updated);
+        let mut next = TurnIndex::clone(&current);
+        let mut arrived = turn_index::arrivals(db, &mut next).await?;
+        let mut changed = next.high_water() != current.high_water();
+        let crowded = !arrived.is_empty() && !next.has_room(arrived.len(), self.budget);
+        if membership || crowded {
+            let admission = turn_index::admitted(db, &space, self.budget).await?;
+            let held = next.rowids();
+            let gone: HashSet<i64> = held.difference(&admission.rowids).copied().collect();
+            arrived = admission.rowids.difference(&held).copied().collect();
+            admission.admit(&mut next);
+            changed |= !gone.is_empty();
+            next = next.without(&gone);
+            if next.wants_compaction() || !next.has_room(arrived.len(), self.budget) {
+                drop(current);
+                next = self.compact(next).await;
             }
         }
-        if let Some(next) = next {
+        if !arrived.is_empty() {
+            self.searches_let_go().await;
+            changed = true;
+        }
+        turn_index::load_into(db, &mut next, arrived, self.budget).await?;
+        if changed {
             self.publish(Some(next));
         }
         Ok(())
@@ -1480,8 +1534,10 @@ impl SemanticSearch {
         queries.truncate(QUERY_VECTORS);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn rank_turns(
         &self,
+        db: &LocalDb,
         embedder: &dyn Embed,
         project_id: Option<&str>,
         query: &str,
@@ -1490,7 +1546,7 @@ impl SemanticSearch {
         timing: &mut LaneTiming,
     ) -> Result<Vec<ScoredTurn>, Decline> {
         let ranked = self
-            .rank(embedder, project_id, query, top_k, deadline, timing)
+            .rank(db, embedder, project_id, query, top_k, deadline, timing)
             .await;
         if let Err(decline) = ranked {
             timing.decline = Some(decline);
@@ -1498,8 +1554,10 @@ impl SemanticSearch {
         ranked
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rank(
         &self,
+        db: &LocalDb,
         embedder: &dyn Embed,
         project_id: Option<&str>,
         query: &str,
@@ -1530,7 +1588,11 @@ impl SemanticSearch {
         if !index.holds(project_id) {
             return Err(Decline::NoVectors);
         }
-        let query_vector = match self.remembered(generation, index.space(), query) {
+        // WHY: a refresh waits for replaced snapshots to be let go, so none is held across the
+        // query embed or the database read, only across the scan.
+        let space = index.space().clone();
+        drop(index);
+        let query_vector = match self.remembered(generation, &space, query) {
             Some(vector) => vector,
             None => {
                 timing.background_in_flight = embedder.background_in_flight();
@@ -1558,10 +1620,11 @@ impl SemanticSearch {
                         EmbedFailure::Failed(_) | EmbedFailure::Rejected(_) => Decline::Failed,
                     }
                 })?;
-                if !index.serves(&VectorKey {
+                let embedded_space = VectorKey {
                     model: embedded.model.clone(),
                     dims: Some(embedded.dims),
-                }) {
+                };
+                if !turn_index::serves(&space, &embedded_space) {
                     return Err(Decline::Warming);
                 }
                 let vector = Arc::new(embedded.vectors.pop().ok_or(Decline::Failed)?);
@@ -1569,22 +1632,33 @@ impl SemanticSearch {
                     .guard_generation(generation)
                     .await
                     .map_err(|_| Decline::Warming)?;
-                self.remember(generation, index.space(), query, vector.clone());
+                self.remember(generation, &space, query, vector.clone());
                 vector
             }
         };
         let query_embedding = QueryVector {
             values: query_vector.as_ref().clone(),
-            model: index.space().model.clone(),
+            model: space.model.clone(),
             dims: query_vector.len() as u32,
         };
         let scan = std::time::Instant::now();
-        let project = project_id.map(str::to_string);
-        let scored = tokio::task::spawn_blocking(move || {
-            index.top(&query_vector, project.as_deref(), top_k)
-        })
+        let index = self
+            .snapshot()
+            .filter(|index| index.generation() == generation && index.space() == &space)
+            .ok_or(Decline::Warming)?;
+        let within = deadline.saturating_duration_since(scan).max(SCAN_FLOOR);
+        let scored = tokio::time::timeout(
+            within,
+            turn_index::nearest(db, index, &query_vector, project_id, top_k),
+        )
         .await
-        .map_err(|_| Decline::Failed)?;
+        .map_err(|_| Decline::Slow {
+            bound: SEMANTIC_DEADLINE,
+        })?
+        .map_err(|error| {
+            log::debug!("semantic search: ranking the turns failed: {error}");
+            Decline::Failed
+        })?;
         let _guard = embedder
             .guard_generation(generation)
             .await

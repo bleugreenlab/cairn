@@ -1080,22 +1080,51 @@ sweep refills it, never from a mix (see `docs/embeddings.md`).
 
 ### The vectors are resident, and a query never loads them
 
-A query scans every vector in its space, so they have to be in memory, and
-loading them is seconds of work at 2,048 wide (the baseline of 2026-12-11 timed
-in-query loads of 0.5 to 6.3 s). So one `TurnIndex` per space
-(`embeddings::turn_index`), covering every project, is loaded in the
+A query scans every turn in its space, so something of each has to be in memory,
+and loading it is seconds of work at 2,048 wide (the baseline of 2026-12-11
+timed in-query loads of 0.5 to 6.3 s). So one `TurnIndex` per space
+(`cairn_embeddings::turn_index`), covering every project, is loaded in the
 background once the startup space reconcile has run, and kept current by a
 keeper (`SemanticSearch::spawn_keeper`): every 30 s it appends the rows stored
 above the highest rowid it holds, and about every ten minutes it checks
 membership, dropping rows that left `turn_embeddings` (the table is tiered, so
 rows go with their execution) and taking rows that appeared below that rowid.
-Dead rows are compacted away once they pass an eighth of the index, so it stays
-bounded by the hot window. A change of space or of its generation reloads it
+Dead rows are compacted away once they pass an eighth of the index. A change of space or of its generation reloads it
 whole, after dropping the old copy, so two are never resident.
 
-The rows are L2-normalised once at load, so the scan is a dot product, run
-across threads with top-k by selection and strings cloned only for the winners.
-They live in fixed-size chunks, and each snapshot shares every chunk it did not
+What stays in memory is a packed code of each vector (`turn_code`), its rowid and
+its project: 272 bytes a turn at 2,048 wide, where the vector is 8,192. The code
+keeps one bit per dimension from 1,536 wide, two from 512 and four below that,
+because a narrower vector has fewer dimensions to average the rounding over. A
+query is rounded to four bits per dimension, so an estimate of the cosine is a
+few ANDs and popcounts. Estimates only choose a shortlist, eight times the depth
+asked for and between 400 and 1,600 turns; those vectors are read from
+`turn_embeddings` by rowid and ranked by exact cosine, so the order and the
+scores are exact and a turn deleted since the last refresh is not returned. The
+scan and that read share what is left of the 400 ms deadline, or 150 ms when
+less is left, and past it the search declines as slow.
+
+On the live corpus of 2026-12-28 (170,138 turns at 2,048 wide, 218 real
+queries) the shortlist held every one of the exact top 10 and 99.8% of the top
+100. `bench/search-latency/turn-index.ts` exports the vectors to repeat that
+measurement with `measure_recall_latency_and_memory`.
+
+The index has a budget of 256 MiB (`INDEX_BUDGET`) for every chunk alive at
+once. A sixteenth of it, and one chunk, is left for the copies a refresh makes,
+so the index holds up to about 923,000 turns at 2,048 wide. When more are stored it holds the newest by `turns.created_at`, down to
+fifteen sixteenths of that so that new turns do not trim it on every
+refresh; the older ones are found by their words alone. Age is never read from
+the rowid, because a change of model embeds history newest first. A refresh
+chooses its rows before reading any vector: arrivals older than the oldest turn
+kept by the last trim are passed over even when there is room, and arrivals that
+would not fit bring on a membership check at once. Compaction rebuilds the index
+a sixteenth of the budget at a time and publishes each run. Before every run,
+append and reload, the refresh waits for the searches still scanning a replaced
+snapshot to finish, so replaced chunks never add up. A search takes its
+snapshot for the scan alone, a few milliseconds, never across the query embed or
+the database read.
+
+The codes live in fixed-size chunks, and each snapshot shares every chunk it did not
 change: a refresh copies at most the last, partly filled chunk, and a query
 reads whatever snapshot is published without waiting on the keeper. Before
 the first load finishes the lane declines as warming.

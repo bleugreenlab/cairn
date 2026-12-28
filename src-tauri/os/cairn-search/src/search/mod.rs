@@ -59,6 +59,7 @@ const RRF_DAMPING: f64 = 60.0;
 const EXCERPT_CHARS: usize = 150;
 
 pub struct SemanticLane {
+    pub db: Arc<LocalDb>,
     pub search: Arc<SemanticSearch>,
     pub embedder: Arc<dyn cairn_embeddings::Embed>,
 }
@@ -71,12 +72,13 @@ impl SemanticLane {
         top_k: Option<usize>,
         deadline: Instant,
     ) -> PendingLane {
-        let (search, embedder) = (self.search.clone(), self.embedder.clone());
+        let (db, search, embedder) = (self.db.clone(), self.search.clone(), self.embedder.clone());
         let query = query.to_string();
         PendingLane(cairn_common::task::spawn(async move {
             let mut timing = LaneTiming::default();
             let ranked = search
                 .rank_turns(
+                    &db,
                     embedder.as_ref(),
                     project_id.as_deref(),
                     &query,

@@ -44,9 +44,11 @@ async fn main() {
     };
     let embedder = gateway_embedder(jwt);
 
-    let db = LocalDb::open(std::path::PathBuf::from(db_path))
-        .await
-        .expect("open database");
+    let db = std::sync::Arc::new(
+        LocalDb::open(std::path::PathBuf::from(db_path))
+            .await
+            .expect("open database"),
+    );
     let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
         .run(&db)
         .await
@@ -111,6 +113,7 @@ async fn main() {
         let started = std::time::Instant::now();
         let scored = match semantic
             .rank_turns(
+                &db,
                 embedder.as_ref(),
                 None,
                 query,
@@ -153,6 +156,7 @@ async fn main() {
             None,
             ReadLimits::Paged,
             Some(SemanticLane {
+                db: db.clone(),
                 search: semantic.clone(),
                 embedder: embedder.clone(),
             }),

@@ -1575,6 +1575,7 @@ async fn ranked(
     let pending = match (semantic, semantic_applies(&filters)) {
         (true, true) => Some(
             SemanticLane {
+                db: orch.db.local.clone(),
                 search: orch.semantic_search().clone(),
                 embedder: orch.embedder(),
             }
