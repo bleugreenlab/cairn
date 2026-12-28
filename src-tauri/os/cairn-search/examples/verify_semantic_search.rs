@@ -1,10 +1,10 @@
-use cairn_core::internal::embeddings::embedder::Corpus;
-use cairn_core::internal::embeddings::gateway_embedder;
-use cairn_core::internal::embeddings::turns::{
-    embed_pending, pending_count, turn_excerpts, Scope, SemanticSearch, SWEEP_LIMIT,
-};
 use cairn_core::ReadLimits;
 use cairn_core_base::storage::{LocalDb, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
+use cairn_embeddings::embedder::Corpus;
+use cairn_embeddings::gateway_embedder;
+use cairn_embeddings::turns::{
+    embed_pending, pending_count, turn_excerpts, Scope, SemanticSearch, SWEEP_LIMIT,
+};
 use cairn_search::{search_content, SemanticLane};
 
 async fn register_anonymous_device() -> String {
@@ -58,7 +58,7 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2000);
     let key = embedder
-        .active(cairn_core::internal::embeddings::Corpus::Turns)
+        .active(cairn_embeddings::Corpus::Turns)
         .expect("the gateway offer is always selected here");
     eprintln!(
         "{} turn(s) pending; sweeping up to {budget}",

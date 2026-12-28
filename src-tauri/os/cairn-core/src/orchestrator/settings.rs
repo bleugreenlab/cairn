@@ -319,7 +319,7 @@ impl Orchestrator {
             let orch = self.clone();
             self.spawn_detached(async move {
                 if let Err(error) = orch
-                    .activate_requested_embedding(crate::embeddings::Trigger::SettingsChange)
+                    .activate_requested_embedding(cairn_embeddings::Trigger::SettingsChange)
                     .await
                 {
                     log::warn!("embedding setup: {error}");

@@ -73,7 +73,7 @@ pub mod transitions;
 pub(crate) mod test_support;
 
 #[cfg(any(test, feature = "test-utils"))]
-pub mod log_capture;
+pub use cairn_common::log_capture;
 
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
@@ -113,7 +113,6 @@ mod row_writes;
 pub mod startup;
 pub use cairn_db::db_records;
 mod effects;
-mod embeddings;
 mod env;
 pub mod execution;
 mod library;

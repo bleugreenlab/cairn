@@ -1,11 +1,11 @@
-use cairn_core::internal::embeddings::turns::*;
-use cairn_core::internal::embeddings::{
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_db::turso::{params, Value};
+use cairn_embeddings::turns::*;
+use cairn_embeddings::{
     embedder::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey},
     space::{Reconciled, Trigger},
     vector,
 };
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
-use cairn_db::turso::{params, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +53,7 @@ fn batches_are_bounded_by_characters_not_only_by_count() {
     assert_eq!(batches.len(), 4);
 }
 
-use cairn_core::internal::embeddings::embedder::stub::StubEmbed;
+use cairn_embeddings::embedder::stub::StubEmbed;
 
 #[derive(Debug, Clone)]
 struct TurnVector {
@@ -1080,13 +1080,13 @@ impl Embed for SlowEmbed {
     fn active(&self, corpus: Corpus) -> Option<VectorKey> {
         self.0.active(corpus)
     }
-    fn space(&self) -> Option<cairn_core::internal::embeddings::embedder::EmbedSpace> {
+    fn space(&self) -> Option<cairn_embeddings::embedder::EmbedSpace> {
         self.0.space()
     }
     fn ready(&self) -> bool {
         self.0.ready()
     }
-    fn health(&self) -> cairn_core::internal::embeddings::embedder::EmbedHealth {
+    fn health(&self) -> cairn_embeddings::embedder::EmbedHealth {
         self.0.health()
     }
     fn reset_health(&self) {
@@ -1544,7 +1544,7 @@ async fn a_pass_reads_a_bounded_window_whatever_the_size_of_history() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_model_switch_restarts_the_walk() {
-    use cairn_core::internal::embeddings::space::keeper;
+    use cairn_embeddings::space::keeper;
 
     let db = std::sync::Arc::new(migrated_db().await);
     seed_project(&db).await;
@@ -1581,7 +1581,7 @@ async fn a_model_switch_restarts_the_walk() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_paused_backfill_holds_history_embeds_new_turns_and_resumes_where_it_stopped() {
-    use cairn_core::internal::embeddings::space::keeper as new_keeper;
+    use cairn_embeddings::space::keeper as new_keeper;
 
     let db = std::sync::Arc::new(migrated_db().await);
     seed_project(&db).await;

@@ -48,6 +48,8 @@ pub mod kernel_lock;
 pub mod lineage;
 pub mod link_transport;
 pub mod lock_proof;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod log_capture;
 pub mod logging;
 pub mod mac_key;
 pub mod machine;

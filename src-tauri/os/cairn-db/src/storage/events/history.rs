@@ -1,3 +1,4 @@
+use crate::sql::text_in_list;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -12,6 +13,107 @@ use crate::models::Event;
 use crate::storage::history_pack::{decode_event_row, HistoryPack, PackError, ScopeKind, Section};
 use crate::storage::quarantine::withhold_pack_rows_reporting;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+
+pub async fn load_session_lineage_ids(
+    db: &LocalDb,
+    session_id: &str,
+) -> Result<Vec<String>, DbError> {
+    let mut chain = vec![session_id.to_string()];
+    let mut current = session_id.to_string();
+    loop {
+        let parent = db
+            .query_opt(
+                "SELECT parent.id
+                 FROM sessions child
+                 JOIN sessions parent ON parent.id = child.parent_session_id
+                 WHERE child.id = ?1
+                   AND parent.replaced_by_id = child.id
+                   AND parent.job_id IS child.job_id",
+                turso::params![current.as_str()],
+                |row| row.opt_text(0),
+            )
+            .await?
+            .flatten();
+        match parent {
+            Some(parent_id) if !chain.contains(&parent_id) => {
+                current = parent_id.clone();
+                chain.push(parent_id);
+            }
+            _ => break,
+        }
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+pub fn lineage_run_positions_sql(placeholders: &str) -> String {
+    format!("SELECT id FROM runs WHERE session_id IN ({placeholders}) ORDER BY created_at ASC, rowid ASC")
+}
+
+pub async fn lineage_run_positions(
+    db: &LocalDb,
+    lineage: &[String],
+) -> Result<std::collections::HashMap<String, usize>, DbError> {
+    let (placeholders, run_params) = text_in_list(lineage);
+    let ordered_run_ids: Vec<String> = db
+        .query_all(
+            lineage_run_positions_sql(&placeholders),
+            run_params,
+            |row| row.text(0),
+        )
+        .await?;
+    Ok(ordered_run_ids
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect())
+}
+
+pub async fn load_lineage_events_after_count(
+    db: &LocalDb,
+    lineage: &[String],
+    offset: i64,
+) -> Result<Vec<Event>, DbError> {
+    let skip = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+    let lineage = lineage.to_vec();
+    let mut reader = HistoryReader::new(db);
+    if let Some(page) = reader
+        .hot_sessions_after_count(&lineage, offset.max(0))
+        .await?
+    {
+        return Ok(page.into_events());
+    }
+    let run_position = lineage_run_positions(db, &lineage).await?;
+    reader
+        .prime_sessions_and_runs(&lineage, &run_position.keys().cloned().collect::<Vec<_>>())
+        .await?;
+    let mut keys = Vec::new();
+    for sid in &lineage {
+        keys.extend(reader.session_event_keys(sid).await?);
+    }
+    keys.sort_by_key(|key| {
+        (
+            run_position.get(&key.run_id).copied().unwrap_or(usize::MAX),
+            key.sequence,
+        )
+    });
+    let selected: Vec<_> = keys.into_iter().skip(skip).collect();
+    let order: std::collections::HashMap<String, usize> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.id.clone(), index))
+        .collect();
+    let mut by_run = std::collections::HashMap::<String, Vec<String>>::new();
+    for key in selected {
+        by_run.entry(key.run_id).or_default().push(key.id);
+    }
+    let mut rows = Vec::new();
+    for (run_id, ids) in by_run {
+        rows.extend(reader.run_events_by_id(&run_id, &ids).await?);
+    }
+    rows.sort_by_key(|row| order[&row.event.id]);
+    Ok(rows.into_iter().map(|row| row.event).collect())
+}
 
 pub fn archived_run_sql(db: &LocalDb, run: &str) -> String {
     if !db.has_history_catalog() {

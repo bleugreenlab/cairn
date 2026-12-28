@@ -158,9 +158,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::embeddings::embedder::stub::StubEmbed;
-    use crate::embeddings::space::keeper;
-    use crate::embeddings::Trigger;
+    use crate::embedder::stub::StubEmbed;
+    use crate::space::keeper;
+    use crate::Trigger;
 
     fn space() -> EmbedSpace {
         EmbedSpace {

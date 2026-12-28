@@ -1,8 +1,8 @@
 use super::*;
-use crate::embeddings::embedder::{
+use crate::embedder::{
     stub::ScriptedSource, EmbedGate, EmbedSource, FacetEmbedder, SelectedEmbedOffer,
 };
-use crate::embeddings::vibes::{axis_key, AxisSet, VibeAxis};
+use crate::vibes::{axis_key, AxisSet, VibeAxis};
 use cairn_core_base::storage::{RowExt, SearchIndex};
 use cairn_models::interface::embed::{EmbedError, EmbedRequest, Embeddings};
 use serde_json::{json, Value};

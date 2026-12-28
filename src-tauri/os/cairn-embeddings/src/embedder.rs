@@ -1230,7 +1230,7 @@ mod tests {
     use cairn_models::types::embedding::EmbeddingCapabilities;
 
     use super::*;
-    use crate::log_capture::{capture_log, captured_log};
+    use cairn_common::log_capture::{capture_log, captured_log};
 
     use super::stub::ScriptedSource as Scripted;
 

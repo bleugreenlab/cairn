@@ -14,6 +14,7 @@ cairn-config = { path = "../cairn-config" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-db = { path = "../cairn-db" }
+cairn-embeddings = { path = "../cairn-embeddings", features = ["internal-api"] }
 cairn-packs = { path = "../cairn-packs" }
 cairn-platform = { path = "../cairn-platform" }
 cairn-sandbox = { path = "../cairn-sandbox" }

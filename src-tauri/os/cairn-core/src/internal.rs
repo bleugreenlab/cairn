@@ -75,10 +75,6 @@ pub mod effects {
     pub use crate::effects::*;
 }
 
-pub mod embeddings {
-    pub use crate::embeddings::*;
-}
-
 pub mod env {
     pub use crate::env::*;
 }

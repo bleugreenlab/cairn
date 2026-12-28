@@ -11,8 +11,8 @@ use cairn_core::internal::search_port::{RECENT_PER_RUN, RESERVE_BLOCK};
 
 use cairn_db::turso::Value;
 
-use cairn_core::internal::embeddings::turns::{elapsed_ms, Decline, LaneTiming, QueryVector};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_embeddings::turns::{elapsed_ms, Decline, LaneTiming, QueryVector};
 
 pub(crate) const STORED_DEPTH: usize = 100;
 

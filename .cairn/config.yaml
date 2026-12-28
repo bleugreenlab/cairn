@@ -1005,7 +1005,7 @@ checks:
     - rust-toolchain*
     - src-tauri/turso_migrations/**
     - src-tauri/os/cairn-core/tests/fixtures/**
-    - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
+    - src-tauri/os/cairn-embeddings/src/vibe_axes.json
     - src-tauri/packs/**
     # Scripts the crates embed with include_str!.
     - scripts/cache-wrapper.sh
@@ -1083,7 +1083,7 @@ checks:
     - rust-toolchain*
     - src-tauri/turso_migrations/**
     - src-tauri/os/cairn-core/tests/fixtures/**
-    - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
+    - src-tauri/os/cairn-embeddings/src/vibe_axes.json
     - src-tauri/packs/**
     - scripts/cache-wrapper.sh
     - scripts/check-runner-isolation.sh

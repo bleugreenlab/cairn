@@ -1,9 +1,9 @@
 use cairn_common::identity::PrincipalRef;
-use cairn_core::internal::embeddings;
 use cairn_core::tenets::testing::*;
 use cairn_core::tenets::*;
 use cairn_core_base::run_context::AuthenticatedAgent;
 use cairn_core_base::services::testing::CapturingEmitter;
+use cairn_embeddings as embeddings;
 const CHANNELS: &str = "t-channels";
 fn with_rationale(statement: &str, rationale: &str) -> Proposal {
     Proposal {

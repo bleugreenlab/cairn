@@ -643,7 +643,7 @@ async fn load_events(
     db: &LocalDb,
     reader: &mut HistoryReader<'_>,
     ids: &[String],
-) -> DbResult<Vec<crate::models::Event>> {
+) -> DbResult<Vec<cairn_domain::Event>> {
     let mut selected = Vec::new();
     for page in ids.chunks(256) {
         let values: Vec<Value> = page.iter().map(|id| Value::Text(id.clone())).collect();
@@ -827,8 +827,8 @@ pub async fn load_stored_axes(db: &LocalDb) -> DbResult<Vec<AxisSet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embeddings::embedder::stub::StubEmbed;
-    use crate::embeddings::space::{keeper, tests::count};
+    use crate::embedder::stub::StubEmbed;
+    use crate::space::{keeper, tests::count};
 
     const BUDGET: Budget = Budget {
         per_class: 8,
@@ -1066,7 +1066,7 @@ mod tests {
         let set = |model: &str, dims: u32, first: f32| AxisSet {
             model: model.into(),
             dims,
-            axes: vec![crate::embeddings::vibes::VibeAxis {
+            axes: vec![crate::vibes::VibeAxis {
                 name: "phase".into(),
                 vector: vec![first; dims as usize],
                 percentiles: vec![0.0; 101],

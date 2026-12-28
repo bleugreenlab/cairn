@@ -78,10 +78,10 @@ async fn inference_embeddings_recover_after_discovery_and_placement() {
     use cairn_models::types::catalog::{ModelAvailability, VerbKind};
     use serde_json::json;
 
-    use cairn_core::internal::embeddings::space::{recorded_space, Trigger};
     use cairn_core::internal::fleet::models::pass_for_orchestrator;
     use cairn_core::internal::orchestrator::inference_control::on_report;
     use cairn_core::models::UpdateSettings;
+    use cairn_embeddings::space::{recorded_space, Trigger};
 
     for readiness in [
         Readiness::FullRefresh,

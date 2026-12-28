@@ -1,7 +1,7 @@
 pub mod embedder;
 pub mod position;
 pub mod queries;
-pub mod resource_text;
+mod resource_text;
 pub mod resources;
 pub mod space;
 pub mod status;
@@ -12,7 +12,7 @@ pub mod vibe_axes;
 pub mod vibe_recompute;
 pub mod vibes;
 pub mod visibility;
-pub(crate) mod worker;
+pub mod worker;
 
 #[cfg(feature = "internal-api")]
 pub use embedder::gateway_embedder;
@@ -55,7 +55,7 @@ pub fn extract_embeddable_text(data_json: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
+pub fn extract_change_signal_text(data_json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(data_json).ok()?;
     let tool_uses = value.get("toolUses").and_then(|t| t.as_array())?;
 
@@ -64,7 +64,7 @@ pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
         let is_write = tool
             .get("name")
             .and_then(|n| n.as_str())
-            .is_some_and(crate::callback::types::is_change_tool_name);
+            .is_some_and(cairn_common::call_shape::is_change_tool_name);
         if !is_write {
             continue;
         }
@@ -186,5 +186,14 @@ mod tests {
     #[test]
     fn extract_returns_none_for_invalid_json() {
         assert_eq!(extract_embeddable_text("not json"), None);
+    }
+}
+
+#[cfg(test)]
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn seal_test_process() {
+        cairn_common::test_seal::seal_process();
+        cairn_checkenv::install_test_identity();
     }
 }

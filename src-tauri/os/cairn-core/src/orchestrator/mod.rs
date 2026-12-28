@@ -148,16 +148,16 @@ use crate::callback::auth::McpAuthState;
 use crate::credentials::{CredentialStore, CredentialStoreHandle};
 use crate::effects::executor::EffectExecutor;
 use crate::effects::types::WorkflowEffect;
-use crate::embeddings::{
-    spawn_embed_worker, turns::SemanticSearch, EmbedGate, EmbedJob, PositionConfig, PositionKind,
-    PositionMeta, SpaceKeeper, SpaceState, Trigger, VibeState,
-};
 use crate::gateway::McpGateway;
 use crate::models::{get_latest_context_token_event, ContextTokenState, TriggerEvent};
 use crate::notify::Notifier;
 use cairn_core_base::api::ApiConfig;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::{ChildProcess, PtyState, Services};
+use cairn_embeddings::{
+    spawn_embed_worker, turns::SemanticSearch, EmbedGate, EmbedJob, PositionConfig, PositionKind,
+    PositionMeta, SpaceKeeper, SpaceState, Trigger, VibeState,
+};
 use cairn_models::types::catalog::ProviderModelCatalog;
 use cairn_models::types::usage::ProviderUsageSnapshot;
 
@@ -1564,9 +1564,9 @@ pub struct Orchestrator {
     runtime: Option<tokio::runtime::Handle>,
     attached_ui: Arc<Mutex<AttachedUi>>,
     vibe_state: Option<Arc<VibeState>>,
-    session_visibility: crate::embeddings::visibility::SessionVisibility,
+    session_visibility: cairn_embeddings::visibility::SessionVisibility,
     embed_join: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    embed_tx: Arc<std::sync::Mutex<Option<crate::embeddings::worker::EmbedSender>>>,
+    embed_tx: Arc<std::sync::Mutex<Option<cairn_embeddings::worker::EmbedSender>>>,
     era_summary_tx: crate::threads::era_worker::EraSummarySender,
     tenet_evidence_hint: Arc<tokio::sync::Notify>,
     supply_changed: Arc<tokio::sync::Notify>,
@@ -2545,7 +2545,7 @@ impl Orchestrator {
             .start(self.process_state.clone(), self.services.emitter.clone());
     }
 
-    pub fn session_visibility(&self) -> &crate::embeddings::visibility::SessionVisibility {
+    pub fn session_visibility(&self) -> &cairn_embeddings::visibility::SessionVisibility {
         &self.session_visibility
     }
 
@@ -2566,7 +2566,7 @@ impl Orchestrator {
         if running.as_ref().is_some_and(|worker| !worker.is_finished()) {
             return;
         }
-        let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
+        let (tx, rx) = cairn_embeddings::worker::EmbedSender::channel();
         let worker = spawn_embed_worker(
             rx,
             self.embedder(),
@@ -2591,15 +2591,15 @@ impl Orchestrator {
                 let orch = orch.clone();
                 Arc::new(move || orch.history_consented())
             };
-            crate::embeddings::turns::spawn_turn_embedding_sweep(keeper.clone(), consented.clone());
+            cairn_embeddings::turns::spawn_turn_embedding_sweep(keeper.clone(), consented.clone());
             orch.semantic_search().spawn_keeper(keeper.clone());
-            crate::embeddings::resources::spawn_resource_sweep(
+            cairn_embeddings::resources::spawn_resource_sweep(
                 keeper.clone(),
                 consented.clone(),
                 Arc::new(orch.clone()),
             );
             if let Some(vibes) = orch.vibe_state.clone() {
-                crate::embeddings::vibe_recompute::spawn_vibe_axes_recompute(
+                cairn_embeddings::vibe_recompute::spawn_vibe_axes_recompute(
                     keeper, vibes, consented,
                 );
             }

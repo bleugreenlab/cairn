@@ -484,7 +484,7 @@ pub async fn write_artifact_change(
 
     // WHY: the URI derives from the producing job's home, because node coordinates do
     // not resolve for a thread-owned job.
-    let artifact_uri = match cairn_core::internal::embeddings::resources::artifact_embed_uri(
+    let artifact_uri = match cairn_embeddings::resources::artifact_embed_uri(
         &db,
         &job_id,
         stored.output_name.as_deref(),
@@ -509,10 +509,8 @@ pub async fn write_artifact_change(
             artifact_name,
         ),
     };
-    let text = cairn_core::internal::embeddings::resources::artifact_text(
-        &stored.artifact_type,
-        &effective_payload,
-    );
+    let text =
+        cairn_embeddings::resources::artifact_text(&stored.artifact_type, &effective_payload);
     orch.enqueue_resource_embed(&artifact_uri, text);
 
     // WHY: emit before recompute, so a watcher returning on the first match sees the

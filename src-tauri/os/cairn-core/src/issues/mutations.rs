@@ -52,7 +52,7 @@ async fn insert_issue_with_context(
     delegations: Vec<cairn_db::storage::authority::Delegation>,
 ) -> Result<Issue, String> {
     let services = &orch.services;
-    let embed_text = crate::embeddings::resources::issue_embed_text(&title, description.as_deref());
+    let embed_text = cairn_embeddings::resources::issue_embed_text(&title, description.as_deref());
     let (parent_job_id, inferred_parent_thread_id) = match caller_run_id.as_deref() {
         Some(run_id) => {
             let execution_db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
@@ -1160,7 +1160,7 @@ pub async fn update_issue_by_project_number(
     if description_changed || title_changed {
         orch.enqueue_resource_embed(
             &issue_uri,
-            crate::embeddings::resources::issue_embed_text(&issue.title, Some(&issue.description)),
+            cairn_embeddings::resources::issue_embed_text(&issue.title, Some(&issue.description)),
         );
     }
 

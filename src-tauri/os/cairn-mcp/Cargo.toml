@@ -8,6 +8,7 @@ repository = "https://github.com/bleugreenlab/cairn"
 homepage = "https://cairn.computer"
 
 [dependencies]
+cairn-embeddings = { path = "../cairn-embeddings" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-js-cell = { path = "../cairn-js-cell" }

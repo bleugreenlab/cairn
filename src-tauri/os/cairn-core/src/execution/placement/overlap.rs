@@ -1,5 +1,5 @@
 use super::{
-    context::{hash, sanitize},
+    context::hash,
     jobs, passive,
     projection::Owner,
     scorer::IssueText,
@@ -7,14 +7,15 @@ use super::{
 };
 use crate::{
     deadline::Deadline,
-    embeddings::{self, Corpus, VectorKey},
     execution::queue,
     models::decision::{DecisionAnswer, DecisionOption, DecisionQuestion, OptionProbability},
     orchestrator::{DecisionAccounting, DecisionBudget, Orchestrator},
 };
+use cairn_common::security::sanitize::structural_text;
 use cairn_core_base::routing;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_embeddings::{self as embeddings, Corpus, VectorKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Instant};
@@ -206,7 +207,7 @@ async fn subject_resource(
         move |r| {
             Ok((
                 cairn_uri::build_issue_uri(&project_key, r.i64(0)? as i32),
-                sanitize(&format!("{}\n{}", r.text(1)?, r.text(2)?)),
+                structural_text(&format!("{}\n{}", r.text(1)?, r.text(2)?)),
             ))
         },
     )
@@ -1000,7 +1001,7 @@ async fn work_in_space(
         {
             orch.enqueue_resource_embed(
                 &c.uri,
-                sanitize(&format!("{}\n{}", c.text.title, c.text.description)),
+                structural_text(&format!("{}\n{}", c.text.title, c.text.description)),
             );
         }
     }

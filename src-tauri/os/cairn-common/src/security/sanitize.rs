@@ -430,6 +430,10 @@ pub fn truncate_utf8(value: &mut String, max_bytes: usize) {
     value.truncate(end);
 }
 
+pub fn structural_text(text: &str) -> String {
+    let policy = RedactionPolicy::default();
+    Sanitizer::structural(&policy).text(text).into_owned()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

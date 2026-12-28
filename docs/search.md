@@ -16,7 +16,7 @@ The subsystem has these homes:
 |---|---|---|
 | Text index + query | `src-tauri/os/cairn-db/src/storage/search_index.rs` | Tantivy schema, outbox drain, query construction, ranking |
 | Document metadata | `src-tauri/os/cairn-db/src/storage/search_index/documents.rs` | One `search_documents` row per indexed document, in `cairn.search.db` |
-| Semantic corpus + retrieval | `src-tauri/os/cairn-core/src/embeddings/turns.rs` | Per-turn vectors, the sweep that builds them, cosine ranking |
+| Semantic corpus + retrieval | `src-tauri/os/cairn-embeddings/src/turns.rs` | Per-turn vectors, the sweep that builds them, cosine ranking |
 | Enrichment, spans, fusion | `src-tauri/os/cairn-search/src/search/mod.rs` | Resolve coordinates, merge hits into hotspots, fuse the lanes, build URIs |
 | The `search` verb | `src-tauri/os/cairn-common/src/search_call.rs`, `src-tauri/os/cairn-mcp/src/handlers/search_verb.rs` | An item's fields and defaults, the batch, and which engine answers |
 | Ranked search | `src-tauri/os/cairn-search/src/search/resource.rs` | Scopes, filters, the ranked rendering |

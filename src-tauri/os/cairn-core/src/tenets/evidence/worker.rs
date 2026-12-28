@@ -15,12 +15,12 @@ use super::vectors::{tenet_embed_text, tenet_vectors_for, vector_db};
 use super::{
     stable_id, CONFIDENCE_FLOOR, DIGEST_WAIT_SECS, EMBED_CHUNK, RETIRE_FLOOR, SWEEP_INTERVAL,
 };
-use crate::embeddings::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use crate::models::decision::{Decision, DecisionNode, MeasuredBy};
 use crate::orchestrator::{DecisionFailure, Orchestrator};
 use crate::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core_base::services::EventEmitter;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_embeddings::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 
 const DRAIN_BATCH: usize = 20;
 
@@ -731,10 +731,10 @@ pub async fn similarity(
             .map_err(Failure::Embedding)?;
         for (view, vector) in chunk.iter().zip(embedded.vectors) {
             if store == Store::Save {
-                crate::embeddings::queries::upsert_resource_embedding_for_text_async(
+                cairn_embeddings::queries::upsert_resource_embedding_for_text_async(
                     vectors_db,
                     &view.uri,
-                    &crate::embeddings::vector::to_bytes(&vector),
+                    &cairn_embeddings::vector::to_bytes(&vector),
                     &embedded.model,
                     embedded.dims as i32,
                     &tenet_embed_text(view),
@@ -764,7 +764,7 @@ pub async fn similarity(
             (vector.len() == query.len()).then(|| {
                 (
                     view.uri.clone(),
-                    crate::embeddings::vector::cosine_similarity(vector, &query),
+                    cairn_embeddings::vector::cosine_similarity(vector, &query),
                 )
             })
         })

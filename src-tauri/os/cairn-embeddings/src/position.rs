@@ -18,7 +18,7 @@ pub struct PositionMeta {
 }
 
 impl PositionMeta {
-    pub(crate) fn new(session_id: impl Into<String>, kind: PositionKind, weight: f32) -> Self {
+    pub fn new(session_id: impl Into<String>, kind: PositionKind, weight: f32) -> Self {
         Self {
             session_id: session_id.into(),
             kind,
@@ -61,7 +61,7 @@ impl PositionConfig {
         }
     }
 
-    pub(crate) fn weight_for(&self, kind: PositionKind, tokens: Option<i32>, text: &str) -> f32 {
+    pub fn weight_for(&self, kind: PositionKind, tokens: Option<i32>, text: &str) -> f32 {
         substance_units(tokens, text) * self.role_multiplier(kind)
     }
 }

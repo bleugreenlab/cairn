@@ -1,11 +1,11 @@
 use std::io::Write;
 
-use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
 use cairn_core::tenets::evidence::candidates::prepare;
 use cairn_core::tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
 use cairn_core::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core::transitions::Resolution;
 use cairn_core_base::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
+use cairn_embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
 
 struct QuietEmitter;
 

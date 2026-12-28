@@ -3,8 +3,8 @@ use super::file_mutations::{
 };
 use super::handle_write_with_expected_hashes;
 use super::logical_snapshot;
+use cairn_common::call_shape::is_change_tool_name;
 use cairn_core::internal::callback::target::{target_family, TargetFamily};
-use cairn_core::internal::callback::types::is_change_tool_name;
 use cairn_core::internal::callback::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use cairn_core::internal::callback::write_report::{
     build_failure, empty_change_report, resource_failure, AppliedChange, ChangeReport,

@@ -188,7 +188,7 @@ async fn purge_and_record(
 // WHY: The orchestrator owns the shared state, not a keeper whose embedder holds the orchestrator.
 #[derive(Debug, Default)]
 pub struct SpaceState {
-    pub(crate) lock: Arc<tokio::sync::Mutex<()>>,
+    pub lock: Arc<tokio::sync::Mutex<()>>,
     generation: AtomicU64,
     resources: Mutex<Option<ResourceProgress>>,
     turns: Mutex<Option<CachedTurns>>,
@@ -197,11 +197,11 @@ pub struct SpaceState {
 }
 
 impl SpaceState {
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn retire(&self) {
+    pub fn retire(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -276,7 +276,7 @@ impl SpaceKeeper {
         self.reconcile_locked(active, trigger).await
     }
 
-    pub(crate) async fn reconcile_locked(
+    pub async fn reconcile_locked(
         &self,
         active: EmbedSpace,
         trigger: Trigger,
@@ -354,7 +354,7 @@ impl SpaceKeeper {
         }
     }
 
-    pub(crate) fn wake_sweeps(&self) {
+    pub fn wake_sweeps(&self) {
         self.state.resumed.notify_waiters();
     }
 
@@ -493,9 +493,9 @@ pub fn keeper(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::embeddings::embedder::stub::StubEmbed;
-    use crate::embeddings::vector;
-    use crate::log_capture::{capture_log, captured_log};
+    use crate::embedder::stub::StubEmbed;
+    use crate::vector;
+    use cairn_common::log_capture::{capture_log, captured_log};
 
     pub(crate) async fn count(db: &LocalDb, sql: &str) -> i64 {
         db.query_one(sql, (), |row| row.i64(0)).await.unwrap()

@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use cairn_platform::stack::BoxFuture;
 use serde_json::{json, Value};
 
-use cairn_core::internal::embeddings::{EmbedFailure as Outcome, Embedded, Purpose, VectorKey};
 use cairn_core::internal::orchestrator::decide::DecisionFailure;
 use cairn_core::issues::crud;
 use cairn_core::models::decision::{
@@ -22,6 +21,7 @@ use cairn_core::transitions::Resolution;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_core_base::services::{Clock, EventEmitter};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_embeddings::{EmbedFailure as Outcome, Embedded, Purpose, VectorKey};
 
 const A: &str = "device-a";
 const B: &str = "device-b";
@@ -2396,10 +2396,10 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
     assert_eq!(documents(), before, "the live vector stood");
 
-    cairn_core::internal::embeddings::queries::upsert_resource_embedding_for_text_async(
+    cairn_embeddings::queries::upsert_resource_embedding_for_text_async(
         &db,
         uri,
-        &cairn_core::internal::embeddings::vector::to_bytes(&[1.0, 0.0, 0.0, 0.0]),
+        &cairn_embeddings::vector::to_bytes(&[1.0, 0.0, 0.0, 0.0]),
         "fake-embed",
         4,
         "OLDRULE stands.",
@@ -2409,10 +2409,10 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
     assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
     assert_eq!(documents(), before + 1, "the stale vector was re-embedded");
 
-    cairn_core::internal::embeddings::queries::upsert_resource_embedding_async(
+    cairn_embeddings::queries::upsert_resource_embedding_async(
         &db,
         uri,
-        &cairn_core::internal::embeddings::vector::to_bytes(&[1.0, 0.0, 0.0, 0.0]),
+        &cairn_embeddings::vector::to_bytes(&[1.0, 0.0, 0.0, 0.0]),
         "fake-embed",
         4,
     )

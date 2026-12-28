@@ -184,7 +184,7 @@ pub fn process_post_commit_outbox(orch: &Orchestrator, entries: &[OutboxEntry]) 
 fn process_embed_event(orch: &Orchestrator, entry: &OutboxEntry) -> Result<(), String> {
     let payload: EmbedEventPayload =
         serde_json::from_str(&entry.payload_json).map_err(|e| e.to_string())?;
-    if let Some(text) = crate::embeddings::extract_embeddable_text(&payload.data_json) {
+    if let Some(text) = cairn_embeddings::extract_embeddable_text(&payload.data_json) {
         let session_id = payload.session_id.as_deref().unwrap_or(&payload.event_id);
         orch.enqueue_event_embed(session_id, &payload.event_id, text);
     }

@@ -222,8 +222,8 @@ mod tests {
         state
     }
 
-    fn key(model: &str, dims: u32) -> crate::embeddings::VectorKey {
-        crate::embeddings::VectorKey {
+    fn key(model: &str, dims: u32) -> crate::VectorKey {
+        crate::VectorKey {
             model: model.into(),
             dims: Some(dims),
         }

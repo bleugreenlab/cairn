@@ -1,8 +1,8 @@
 use crate::common;
 
-use cairn_core::internal::embeddings::{queries, vector, EmbedJob};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
+use cairn_embeddings::{queries, vector, EmbedJob};
 
 async fn create_test_run(db: &LocalDb) -> String {
     let id = uuid::Uuid::new_v4().to_string();

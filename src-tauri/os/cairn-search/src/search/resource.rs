@@ -17,11 +17,11 @@ use super::{
     SPAN_ACCRUAL, SPAN_TIME_GAP, SPAN_TURN_GAP,
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core::models::{Excerpt, SearchContentType, SearchFilters};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
 
 const DEFAULT_HITS: usize = 20;
 const MAX_HITS: usize = 100;
@@ -2712,7 +2712,7 @@ mod local_time_tests {
 
     #[test]
     fn every_decline_reads_as_one_lexical_only_line() {
-        use cairn_core::internal::embeddings::turns::Decline;
+        use cairn_embeddings::turns::Decline;
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_000_000);
         for decline in [
             Decline::Unconfigured,

@@ -19,6 +19,7 @@ the dependency versions Cairn ships.
 | Crate | Purpose |
 |---|---|
 | [`cairn-core`](src-tauri/os/cairn-core/README.md) | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
+| `cairn-embeddings` | Embedding provider admission, vector spaces and storage, corpus sweeps, semantic retrieval, position and vibe computation |
 | [`cairn-core-base`](src-tauri/os/cairn-core-base/README.md) | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
 | [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, and lane bookkeeping |
 | [`cairn-fleet`](src-tauri/os/cairn-fleet/README.md) | Executor connections and admission, executor and model placement, execution queue and journal, durable check recovery, and project service infrastructure below the engine |

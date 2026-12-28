@@ -982,7 +982,7 @@ pub async fn load_turn_texts(
     let turn_ids: Vec<String> = turns.iter().map(|turn| turn.turn_id.clone()).collect();
     let events = load_turn_events(db, &turn_ids).await?;
 
-    let (ids, events): (Vec<String>, Vec<crate::models::Event>) = events.into_iter().unzip();
+    let (ids, events): (Vec<String>, Vec<cairn_domain::Event>) = events.into_iter().unzip();
     let events = cairn_core_base::storage::reconstruct_events_reporting(db, events).await;
 
     let mut parts: HashMap<String, Vec<String>> = HashMap::new();
@@ -1056,7 +1056,7 @@ pub async fn turn_excerpts(
         .filter(|turn| !archived.contains(*turn))
         .cloned()
         .collect();
-    let mut candidates: Vec<(String, crate::models::Event)> = Vec::new();
+    let mut candidates: Vec<(String, cairn_domain::Event)> = Vec::new();
     if !hot.is_empty() {
         let events = match load_turn_events(db, &hot).await {
             Ok(events) => events,
@@ -1065,7 +1065,7 @@ pub async fn turn_excerpts(
                 return HashMap::new();
             }
         };
-        let (ids, events): (Vec<String>, Vec<crate::models::Event>) = events.into_iter().unzip();
+        let (ids, events): (Vec<String>, Vec<cairn_domain::Event>) = events.into_iter().unzip();
         let events = cairn_core_base::storage::reconstruct_events(db, events).await;
         candidates.extend(ids.into_iter().zip(events));
     }
@@ -1102,7 +1102,7 @@ pub async fn turn_excerpts(
                 TurnExcerpt {
                     event_id: event.id.clone(),
                     event_type: event.event_type.clone(),
-                    text: crate::models::Excerpt::head(text, excerpt_chars).text,
+                    text: cairn_domain::Excerpt::head(text, excerpt_chars).text,
                 },
             );
         }
@@ -1141,8 +1141,8 @@ async fn archived_turns(db: &LocalDb, turn_ids: &[String]) -> DbResult<HashSet<S
 async fn load_turn_events(
     db: &LocalDb,
     turn_ids: &[String],
-) -> DbResult<Vec<(String, crate::models::Event)>> {
-    use crate::runs::queries::{event_from_row, EVENT_COLUMN_COUNT};
+) -> DbResult<Vec<(String, cairn_domain::Event)>> {
+    use cairn_db::storage::events::columns::{event_from_row, EVENT_COLUMN_COUNT};
 
     let mut events = Vec::new();
     for chunk in turn_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
@@ -1170,7 +1170,7 @@ async fn load_turn_events(
 
 #[doc(hidden)]
 pub fn turn_events_sql(turn_count: usize) -> String {
-    use crate::runs::queries::EVENT_COLUMNS;
+    use cairn_db::storage::events::columns::EVENT_COLUMNS;
 
     let turn_placeholders = (1..=turn_count)
         .map(|index| format!("?{index}"))
@@ -1301,7 +1301,7 @@ impl Decline {
                     .map_or(0, |since| since.as_secs() as i64);
                 format!(
                     "embedding is paused until {} after provider errors",
-                    crate::clock::stamp(at).unwrap_or_else(|| at.to_string())
+                    cairn_core_base::services::stamp(at).unwrap_or_else(|| at.to_string())
                 )
             }
             Self::Slow { bound } => {

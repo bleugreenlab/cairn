@@ -26,8 +26,8 @@ use crate::backends::custom::CustomProviderConfig;
 use crate::backends::launch::admit_route;
 use crate::backends::Admitted;
 use crate::credentials::{ApiProvider, ProviderAuth};
-use crate::embeddings::embedder::{Corpus, EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
-use crate::embeddings::{Embed, EmbedSpace, Trigger};
+use cairn_embeddings::embedder::{Corpus, EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
+use cairn_embeddings::{Embed, EmbedSpace, Trigger};
 
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -244,7 +244,7 @@ struct WorkspaceEmbedSource {
 }
 
 impl EmbedSource for WorkspaceEmbedSource {
-    fn space_state(&self) -> Option<&crate::embeddings::SpaceState> {
+    fn space_state(&self) -> Option<&cairn_embeddings::SpaceState> {
         Some(&self.orch.embed_space)
     }
 
@@ -300,22 +300,63 @@ impl EmbedSource for WorkspaceEmbedSource {
 }
 
 #[async_trait::async_trait]
-impl crate::embeddings::resources::ResourceSource for Orchestrator {
+impl cairn_embeddings::resources::ResourceSource for Orchestrator {
     async fn corpus_dbs(&self) -> Vec<Arc<cairn_core_base::storage::LocalDb>> {
         self.db.all_dbs().await
     }
 
-    fn issue_sender(&self) -> Option<crate::embeddings::worker::EmbedSender> {
+    fn issue_sender(&self) -> Option<cairn_embeddings::worker::EmbedSender> {
         self.embed_tx.lock().ok()?.clone()
     }
 
-    fn skills(&self) -> Vec<crate::embeddings::resources::ResourceTarget> {
+    async fn approved_tenets(
+        &self,
+        db: &cairn_core_base::storage::LocalDb,
+        since: Option<i64>,
+    ) -> cairn_core_base::storage::DbResult<Vec<cairn_embeddings::resources::ResourceTarget>> {
+        let projects = db
+            .query_all("SELECT id FROM projects", (), |row| {
+                cairn_core_base::storage::RowExt::text(row, 0)
+            })
+            .await?;
+        let mut tenets = Vec::new();
+        for project_id in projects {
+            let views = crate::tenets::list(
+                db,
+                &project_id,
+                &crate::tenets::TenetFilter {
+                    statuses: vec![crate::tenets::TenetStatus::Approved],
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(cairn_core_base::storage::DbError::Row)?;
+            tenets.extend(
+                views
+                    .into_iter()
+                    .filter(|view| since.is_none_or(|since| view.row.created_at >= since))
+                    .map(|view| {
+                        (
+                            view.row.created_at,
+                            cairn_embeddings::resources::ResourceTarget {
+                                text: crate::tenets::evidence::vectors::tenet_embed_text(&view),
+                                uri: view.uri,
+                            },
+                        )
+                    }),
+            );
+        }
+        tenets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.uri.cmp(&a.1.uri)));
+        Ok(tenets.into_iter().map(|(_, target)| target).collect())
+    }
+
+    fn skills(&self) -> Vec<cairn_embeddings::resources::ResourceTarget> {
         crate::config::skills::list_skills(&LibraryRoots::workspace(&self.config_dir))
             .unwrap_or_default()
             .into_iter()
             .filter_map(|skill| match skill {
                 crate::config::ConfigResult::Ok(skill) if !skill.is_project_scoped() => Some(
-                    crate::embeddings::resources::skill_embed_target(&skill.id, &skill.description),
+                    cairn_embeddings::resources::skill_embed_target(&skill.id, &skill.description),
                 ),
                 _ => None,
             })
@@ -484,7 +525,7 @@ impl Orchestrator {
                 )
             };
             let verified = async {
-                let recorded = crate::embeddings::space::recorded_space(&self.db.local)
+                let recorded = cairn_embeddings::space::recorded_space(&self.db.local)
                     .await
                     .map_err(|error| error.to_string())?;
                 let orch = self.clone();
@@ -611,7 +652,7 @@ impl Orchestrator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(vibes) = &self.vibe_state {
-            match crate::embeddings::vibe_recompute::load_stored_axes(keeper.db()).await {
+            match cairn_embeddings::vibe_recompute::load_stored_axes(keeper.db()).await {
                 Ok(sets) => sets.into_iter().for_each(|set| vibes.insert(set)),
                 Err(error) => log::warn!("loading embedding axes failed: {error}"),
             }
@@ -713,9 +754,9 @@ impl Orchestrator {
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn start_test_embed_worker(&self, embedder: Arc<dyn Embed>) {
-        let (tx, rx) = crate::embeddings::worker::EmbedSender::channel();
+        let (tx, rx) = cairn_embeddings::worker::EmbedSender::channel();
         *self.embed_tx.lock().unwrap() = Some(tx);
-        let _worker = crate::embeddings::spawn_embed_worker(
+        let _worker = cairn_embeddings::spawn_embed_worker(
             rx,
             embedder,
             self.db.clone(),
@@ -740,7 +781,7 @@ impl Orchestrator {
         match key {
             Ok(Some(key)) => self.enqueue_resource_embed(
                 &cairn_uri::build_issue_uri(&key, issue.number),
-                crate::embeddings::resources::issue_embed_text(
+                cairn_embeddings::resources::issue_embed_text(
                     &issue.title,
                     Some(&issue.description),
                 ),
@@ -753,10 +794,10 @@ impl Orchestrator {
         }
     }
 
-    pub async fn embedding_status(&self) -> crate::embeddings::status::EmbeddingStatus {
+    pub async fn embedding_status(&self) -> cairn_embeddings::status::EmbeddingStatus {
         let selection = self.embedding_selection();
         let keeper = self.space_keeper();
-        crate::embeddings::status::embedding_status(&keeper, selection.as_deref(), |selection| {
+        cairn_embeddings::status::embedding_status(&keeper, selection.as_deref(), |selection| {
             self.embedding_unavailable_reason(selection)
         })
         .await
@@ -765,7 +806,7 @@ impl Orchestrator {
     pub async fn set_embedding_backfill_paused(
         &self,
         paused: bool,
-    ) -> Result<crate::embeddings::status::EmbeddingStatus, String> {
+    ) -> Result<cairn_embeddings::status::EmbeddingStatus, String> {
         self.space_keeper()
             .set_backfill_paused(paused)
             .await
@@ -955,7 +996,7 @@ impl Orchestrator {
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let slot = self
             .embed_gate
-            .admit(crate::embeddings::Lane::Interactive)
+            .admit(cairn_embeddings::Lane::Interactive)
             .await;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;

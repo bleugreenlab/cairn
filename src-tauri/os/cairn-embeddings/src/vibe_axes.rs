@@ -281,8 +281,8 @@ fn percentile(sorted: &[f32], q: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embeddings::VectorKey;
-    use crate::embeddings::VibeState;
+    use crate::VectorKey;
+    use crate::VibeState;
 
     fn at(run_progress: f64, dist_prev_error: Option<i64>) -> RunPosition {
         RunPosition {

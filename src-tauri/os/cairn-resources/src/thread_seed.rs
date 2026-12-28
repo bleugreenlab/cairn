@@ -1840,7 +1840,7 @@ async fn relevance_rank(
         .into_iter()
         .map(|number| cairn_uri::build_issue_uri(input.project_key, number as i32))
         .collect();
-    let mut work: Vec<(cairn_core::internal::embeddings::VectorKey, Vec<f32>)> = Vec::new();
+    let mut work: Vec<(cairn_embeddings::VectorKey, Vec<f32>)> = Vec::new();
     for uri in &work_uris {
         if let Some(stored) = resource_vector(input.vectors, uri)
             .await
@@ -1875,10 +1875,8 @@ async fn relevance_rank(
         )
         .collect();
 
-    let mut tenet_vectors: Vec<(
-        cairn_core::internal::embeddings::VectorKey,
-        HashMap<String, Vec<f32>>,
-    )> = Vec::new();
+    let mut tenet_vectors: Vec<(cairn_embeddings::VectorKey, HashMap<String, Vec<f32>>)> =
+        Vec::new();
     for (key, _) in &work {
         if tenet_vectors.iter().any(|(known, _)| known == key) {
             continue;
@@ -1893,9 +1891,8 @@ async fn relevance_rank(
             .filter_map(|(key, other)| {
                 let (_, space) = tenet_vectors.iter().find(|(known, _)| known == key)?;
                 let vector = space.get(&view.uri)?;
-                (vector.len() == other.len()).then(|| {
-                    cairn_core::internal::embeddings::vector::cosine_similarity(vector, other)
-                })
+                (vector.len() == other.len())
+                    .then(|| cairn_embeddings::vector::cosine_similarity(vector, other))
             })
             .reduce(f32::max)
     };
@@ -6369,10 +6366,10 @@ mod tests {
     }
 
     async fn store_vector(db: &LocalDb, uri: &str, vector: &[f32]) {
-        cairn_core::internal::embeddings::queries::upsert_resource_embedding_async(
+        cairn_embeddings::queries::upsert_resource_embedding_async(
             db,
             uri,
-            &cairn_core::internal::embeddings::vector::to_bytes(vector),
+            &cairn_embeddings::vector::to_bytes(vector),
             "cohere-embed-v4",
             vector.len() as i32,
         )
@@ -6479,10 +6476,10 @@ mod tests {
         let store_for = |text: &'static str| {
             let db = &db;
             async move {
-                cairn_core::internal::embeddings::queries::upsert_resource_embedding_for_text_async(
+                cairn_embeddings::queries::upsert_resource_embedding_for_text_async(
                     db,
                     "cairn://p/prj/tenets/10",
-                    &cairn_core::internal::embeddings::vector::to_bytes(&[1.0, 0.0, 0.0]),
+                    &cairn_embeddings::vector::to_bytes(&[1.0, 0.0, 0.0]),
                     "cohere-embed-v4",
                     3,
                     text,
@@ -6551,7 +6548,7 @@ mod tests {
             "tenets without vectors keep recency order"
         );
         assert_eq!(
-            cairn_core::internal::embeddings::queries::count_resource_embeddings_async(&db)
+            cairn_embeddings::queries::count_resource_embeddings_async(&db)
                 .await
                 .unwrap(),
             1

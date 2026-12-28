@@ -9,12 +9,12 @@ use super::resource::{
     Place,
 };
 use super::{candidate_limit, semantic_applies};
-use cairn_core::internal::embeddings::embedder::VectorKey;
-use cairn_core::internal::embeddings::turn_index::{self, TurnIndex};
 use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::models::{SearchContentType, SearchFilters};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::{SearchDocumentMeta, SearchIndex};
+use cairn_embeddings::embedder::VectorKey;
+use cairn_embeddings::turn_index::{self, TurnIndex};
 
 const PAGE: usize = 20;
 

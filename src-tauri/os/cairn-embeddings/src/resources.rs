@@ -26,7 +26,7 @@ pub struct ResourceTarget {
 }
 
 pub fn issue_embed_text(title: &str, description: Option<&str>) -> String {
-    crate::execution::placement::context::sanitize(&format!(
+    cairn_common::security::sanitize::structural_text(&format!(
         "{title}\n{}",
         description.unwrap_or_default()
     ))
@@ -65,6 +65,11 @@ pub fn skill_embed_target(skill_id: &str, description: &str) -> ResourceTarget {
 #[async_trait]
 pub trait ResourceSource: Send + Sync {
     async fn corpus_dbs(&self) -> Vec<Arc<LocalDb>>;
+    async fn approved_tenets(
+        &self,
+        db: &LocalDb,
+        since: Option<i64>,
+    ) -> DbResult<Vec<ResourceTarget>>;
     fn skills(&self) -> Vec<ResourceTarget>;
     fn issue_sender(&self) -> Option<super::worker::EmbedSender>;
 }
@@ -214,7 +219,7 @@ impl Walk {
                 .into(),
             ),
             Kind::Artifacts => Queue::Ids(latest_artifacts(db, since).await?.into()),
-            Kind::Tenets => Queue::Targets(approved_tenets(db, self.since).await?.into()),
+            Kind::Tenets => Queue::Targets(source.approved_tenets(db, self.since).await?.into()),
             Kind::Skills if self.db == 0 && self.since.is_none() => {
                 Queue::Targets(source.skills().into())
             }
@@ -362,41 +367,6 @@ async fn latest_artifacts(db: &LocalDb, since: i64) -> DbResult<Vec<String>> {
         .collect();
     kept.sort_by(|a, b| b.cmp(a));
     Ok(kept.into_iter().map(|(_, id)| id).collect())
-}
-
-async fn approved_tenets(db: &LocalDb, since: Option<i64>) -> DbResult<Vec<ResourceTarget>> {
-    let projects = db
-        .query_all("SELECT id FROM projects", (), |row| row.text(0))
-        .await?;
-    let mut tenets = Vec::new();
-    for project_id in projects {
-        let views = crate::tenets::list(
-            db,
-            &project_id,
-            &crate::tenets::TenetFilter {
-                statuses: vec![crate::tenets::TenetStatus::Approved],
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(cairn_core_base::storage::DbError::Row)?;
-        tenets.extend(
-            views
-                .into_iter()
-                .filter(|view| since.is_none_or(|since| view.row.created_at >= since))
-                .map(|view| {
-                    (
-                        view.row.created_at,
-                        ResourceTarget {
-                            text: crate::tenets::evidence::vectors::tenet_embed_text(&view),
-                            uri: view.uri,
-                        },
-                    )
-                }),
-        );
-    }
-    tenets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.uri.cmp(&a.1.uri)));
-    Ok(tenets.into_iter().map(|(_, target)| target).collect())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -739,9 +709,9 @@ pub fn spawn_resource_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embeddings::embedder::stub::StubEmbed;
-    use crate::embeddings::embedder::Embed;
-    use crate::embeddings::space::{keeper, tests::count};
+    use crate::embedder::stub::StubEmbed;
+    use crate::embedder::Embed;
+    use crate::space::{keeper, tests::count};
 
     struct Fixed {
         dbs: Vec<Arc<LocalDb>>,
@@ -755,6 +725,13 @@ mod tests {
         }
         async fn corpus_dbs(&self) -> Vec<Arc<LocalDb>> {
             self.dbs.clone()
+        }
+        async fn approved_tenets(
+            &self,
+            _db: &LocalDb,
+            _since: Option<i64>,
+        ) -> DbResult<Vec<ResourceTarget>> {
+            Ok(Vec::new())
         }
         fn skills(&self) -> Vec<ResourceTarget> {
             self.skills.clone()
@@ -918,7 +895,7 @@ mod tests {
         assert!(stub
             .calls()
             .iter()
-            .all(|call| call.lane == crate::embeddings::Lane::Background));
+            .all(|call| call.lane == crate::Lane::Background));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1466,7 +1443,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn canonical_worker_coalesces_sweep_and_explicit_requests_beyond_reader_deadlines() {
-        use crate::embeddings::worker::{spawn_embed_worker, EmbedJob, EmbedSender};
+        use crate::worker::{spawn_embed_worker, EmbedJob, EmbedSender};
         let db = corpus("resources-canonical-worker.db").await;
         let held = Arc::new(HeldEmbed {
             stub: StubEmbed::new("m", 2),

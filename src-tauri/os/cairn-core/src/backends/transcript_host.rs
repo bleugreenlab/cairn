@@ -98,31 +98,31 @@ impl TranscriptHost for SessionTranscriptHost {
             if let Some(session) = self.session_id.as_deref() {
                 match event_type {
                     "assistant" => {
-                        if let Some(text) = crate::embeddings::extract_embeddable_text(data) {
+                        if let Some(text) = cairn_embeddings::extract_embeddable_text(data) {
                             orch.enqueue_position_embed(
                                 session,
                                 event_id,
-                                crate::embeddings::PositionKind::Agent,
+                                cairn_embeddings::PositionKind::Agent,
                                 text,
                                 event_counts.output,
                             );
                         }
-                        if let Some(signal) = crate::embeddings::extract_change_signal_text(data) {
+                        if let Some(signal) = cairn_embeddings::extract_change_signal_text(data) {
                             orch.enqueue_position_embed(
                                 session,
                                 event_id,
-                                crate::embeddings::PositionKind::Change,
+                                cairn_embeddings::PositionKind::Change,
                                 signal,
                                 event_counts.output,
                             );
                         }
                     }
                     "user" => {
-                        if let Some(text) = crate::embeddings::extract_embeddable_text(data) {
+                        if let Some(text) = cairn_embeddings::extract_embeddable_text(data) {
                             orch.enqueue_position_embed(
                                 session,
                                 event_id,
-                                crate::embeddings::PositionKind::User,
+                                cairn_embeddings::PositionKind::User,
                                 text,
                                 event_counts.input,
                             );
@@ -131,7 +131,7 @@ impl TranscriptHost for SessionTranscriptHost {
                     _ => {}
                 }
             } else if event_type == "assistant" {
-                if let Some(text) = crate::embeddings::extract_embeddable_text(data) {
+                if let Some(text) = cairn_embeddings::extract_embeddable_text(data) {
                     orch.enqueue_event_embed(&self.run_id, event_id, text);
                 }
             }

@@ -1,9 +1,9 @@
+use cairn_common::call_shape::is_change_tool_name;
 use cairn_common::callback_contract::{effective_answer_bound, HostAnswerBound};
 use cairn_core::internal::callback::delivery::{
     short_detail, Delivery, DropAction, ItemState, WriteSnapshot,
 };
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
-use cairn_core::internal::callback::types::is_change_tool_name;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::security::{Crossing, ObservedSafe};
 use std::time::Duration;

@@ -1,9 +1,9 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use cairn_core::internal::embeddings::extract_embeddable_text;
-use cairn_core::internal::embeddings::vibe_axes::run_positions;
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_embeddings::extract_embeddable_text;
+use cairn_embeddings::vibe_axes::run_positions;
 use serde::Serialize;
 
 #[derive(Serialize)]

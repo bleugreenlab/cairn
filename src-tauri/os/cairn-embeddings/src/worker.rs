@@ -129,7 +129,7 @@ impl EmbedSender {
         )
     }
 
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.shutdown.notify_one();
     }
 
@@ -875,7 +875,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn promotion_dispatches_beside_background_and_shutdown_settles_started_calls() {
-        use crate::embeddings::embedder::{stub::StubEmbed, EmbedGate, LaneSlot};
+        use crate::embedder::{stub::StubEmbed, EmbedGate, LaneSlot};
         use tokio::sync::{mpsc, oneshot};
 
         struct Provider {
@@ -1075,8 +1075,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_job_reaches_the_provider_within_the_text_budget() {
-        use crate::embeddings::embedder::stub::ScriptedSource;
-        use crate::embeddings::EMBED_TEXT_BUDGET;
+        use crate::embedder::stub::ScriptedSource;
+        use crate::EMBED_TEXT_BUDGET;
         use cairn_core_base::storage::{RowExt, SearchIndex};
 
         let local =

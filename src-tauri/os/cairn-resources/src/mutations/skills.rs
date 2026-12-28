@@ -145,7 +145,7 @@ pub(super) async fn apply_skill_create(
     };
     orch.enqueue_resource_embed(
         &skill_uri,
-        cairn_core::internal::embeddings::resources::skill_embed_text(description),
+        cairn_embeddings::resources::skill_embed_text(description),
     );
 
     let in_force = super::scope_roots(orch, request, explicit_project)
@@ -270,7 +270,7 @@ pub(super) async fn apply_skill_patch(
     };
     orch.enqueue_resource_embed(
         &skill_uri,
-        cairn_core::internal::embeddings::resources::skill_embed_text(&skill.description),
+        cairn_embeddings::resources::skill_embed_text(&skill.description),
     );
 
     Ok(super::library_write_ack(

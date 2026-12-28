@@ -383,7 +383,7 @@ async fn each_provider_resolves_its_own_route() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_device_token_embedding_is_off_not_failing() {
-    use cairn_core::internal::embeddings::{Corpus, EmbedFailure, Lane};
+    use cairn_embeddings::{Corpus, EmbedFailure, Lane};
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     let embedder = orch.embedder();
     assert!(!embedder.ready());
@@ -439,9 +439,9 @@ async fn the_selection_is_the_setting_and_choosing_one_is_consent() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
-    use cairn_core::internal::embeddings::space::recorded_space;
     use cairn_core::models::UpdateSettings;
     use cairn_core_base::storage::RowExt;
+    use cairn_embeddings::space::recorded_space;
     let (orch, server, key) = workspace_with_hub_of(8, vec![hub_reply(1)]).await;
     orch.db.local.execute(
             "UPDATE embedding_state
@@ -490,7 +490,7 @@ async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
     );
     assert!(orch.embedding_selection().is_none());
     orch.space_keeper()
-        .reconcile(cairn_core::internal::embeddings::space::Trigger::Startup)
+        .reconcile(cairn_embeddings::space::Trigger::Startup)
         .await
         .unwrap();
     assert_eq!(retained().await, history);
@@ -501,9 +501,7 @@ async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
         ..Default::default()
     });
     assert!(orch
-        .activate_requested_embedding(
-            cairn_core::internal::embeddings::space::Trigger::SettingsChange
-        )
+        .activate_requested_embedding(cairn_embeddings::space::Trigger::SettingsChange)
         .await
         .is_err());
     assert_eq!(orch.embedder().space(), None);
@@ -511,11 +509,11 @@ async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
     assert_eq!(server.bodies().len(), 1);
     assert!(matches!(
         orch.embedding_status().await.state,
-        cairn_core::internal::embeddings::status::EmbeddingState::Unavailable { .. }
+        cairn_embeddings::status::EmbeddingState::Unavailable { .. }
     ));
     for _ in 0..2 {
         orch.space_keeper()
-            .reconcile(cairn_core::internal::embeddings::space::Trigger::Sweep)
+            .reconcile(cairn_embeddings::space::Trigger::Sweep)
             .await
             .unwrap();
     }
@@ -533,7 +531,7 @@ async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
     .unwrap();
     assert!(orch.embedding_selection().is_none());
     orch.space_keeper()
-        .reconcile(cairn_core::internal::embeddings::space::Trigger::Sweep)
+        .reconcile(cairn_embeddings::space::Trigger::Sweep)
         .await
         .unwrap();
     assert_eq!(retained().await, history);
@@ -541,8 +539,8 @@ async fn a_failed_width_probe_does_not_replace_the_recorded_space() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verified_width_change_replaces_the_space_for_the_same_offer() {
-    use cairn_core::internal::embeddings::space::recorded_space;
     use cairn_core::models::UpdateSettings;
+    use cairn_embeddings::space::recorded_space;
 
     let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;
     let db = &orch.db.local;
@@ -566,11 +564,9 @@ async fn a_verified_width_change_replaces_the_space_for_the_same_offer() {
         embedding_model: Some(Some(format!("{key}/{HUB_MODEL}"))),
         ..Default::default()
     });
-    orch.activate_requested_embedding(
-        cairn_core::internal::embeddings::space::Trigger::SettingsChange,
-    )
-    .await
-    .unwrap();
+    orch.activate_requested_embedding(cairn_embeddings::space::Trigger::SettingsChange)
+        .await
+        .unwrap();
     let active = orch.embedder().space().unwrap();
     assert_eq!(active.turn_dims, Some(4));
     assert_eq!(active.resource_dims, Some(4));
@@ -658,8 +654,8 @@ async fn managed_activation_commits_once_and_a_clear_retires_old_intent_after_re
 
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_reconcile_failure_keeps_the_prior_space_and_can_retry() {
-    use cairn_core::internal::embeddings::space::recorded_space;
-    use cairn_core::internal::embeddings::status::EmbeddingState;
+    use cairn_embeddings::space::recorded_space;
+    use cairn_embeddings::status::EmbeddingState;
     let (orch, _, key) = workspace_with_hub(vec![hub_reply(1), hub_reply(1)]).await;
     let db = &orch.db.local;
     db.execute_script(
@@ -690,7 +686,7 @@ async fn managed_reconcile_failure_keeps_the_prior_space_and_can_retry() {
     db.execute("DROP TRIGGER deny_embedding_switch", ())
         .await
         .unwrap();
-    orch.activate_requested_embedding(cairn_core::internal::embeddings::space::Trigger::Startup)
+    orch.activate_requested_embedding(cairn_embeddings::space::Trigger::Startup)
         .await
         .unwrap();
     assert_eq!(orch.embedder().space().unwrap().provider, key);
@@ -698,8 +694,8 @@ async fn managed_reconcile_failure_keeps_the_prior_space_and_can_retry() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_clear_wins_while_a_managed_probe_is_in_flight() {
-    use cairn_core::internal::embeddings::space::recorded_space;
     use cairn_core::models::UpdateSettings;
+    use cairn_embeddings::space::recorded_space;
     let (orch, server, key) = workspace_with_hub(vec![hub_reply(1)]).await;
     let (started, release) = server.hold_next_reply();
     let revision = cairn_config::settings::embedding_intent_revision(&orch.config_dir).unwrap();
@@ -732,8 +728,8 @@ async fn manual_clear_wins_while_a_managed_probe_is_in_flight() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn readiness_during_startup_coalesces_and_does_not_replay_superseded_intent() {
-    use cairn_core::internal::embeddings::space::recorded_space;
     use cairn_core::models::UpdateSettings;
+    use cairn_embeddings::space::recorded_space;
 
     for supersede in [false, true] {
         let (orch, server, key) = workspace_with_hub(vec![hub_reply(0), hub_reply(1)]).await;
@@ -745,10 +741,8 @@ async fn readiness_during_startup_coalesces_and_does_not_replay_superseded_inten
         let startup = cairn_common::task::spawn({
             let orch = orch.clone();
             async move {
-                orch.activate_requested_embedding(
-                    cairn_core::internal::embeddings::space::Trigger::Startup,
-                )
-                .await
+                orch.activate_requested_embedding(cairn_embeddings::space::Trigger::Startup)
+                    .await
             }
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), started)
@@ -757,12 +751,9 @@ async fn readiness_during_startup_coalesces_and_does_not_replay_superseded_inten
             .unwrap();
 
         for _ in 0..2 {
-            orch.activate_embedding(
-                cairn_core::internal::embeddings::space::Trigger::SettingsChange,
-                Some(&key),
-            )
-            .await
-            .unwrap();
+            orch.activate_embedding(cairn_embeddings::space::Trigger::SettingsChange, Some(&key))
+                .await
+                .unwrap();
         }
         assert_eq!(server.bodies().len(), 1);
         if supersede {
@@ -783,11 +774,11 @@ async fn readiness_during_startup_coalesces_and_does_not_replay_superseded_inten
 
 #[tokio::test(flavor = "multi_thread")]
 async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection() {
-    use cairn_core::internal::embeddings::space::recorded_space;
-    use cairn_core::internal::embeddings::{EmbedSpace, Reconciled, Trigger};
     use cairn_core_base::storage::{
         LocalDb, MigrationRunner, RowExt, SearchIndex, TURSO_MIGRATIONS,
     };
+    use cairn_embeddings::space::recorded_space;
+    use cairn_embeddings::{EmbedSpace, Reconciled, Trigger};
     use cairn_models::types::embedding::CAIRN_GATEWAY_EMBED_MODEL;
 
     let migration = include_str!("../../../../turso_migrations/0285_embedding_space.sql");
@@ -804,7 +795,7 @@ async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection
         .cloned()
         .collect();
     MigrationRunner::new(head).run(&db).await.unwrap();
-    let wide = cairn_core::internal::embeddings::vector::to_bytes(&vec![0.5; 1536]);
+    let wide = cairn_embeddings::vector::to_bytes(&vec![0.5; 1536]);
     db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('project', 'default', 'Project', 'prj', '/tmp/prj', 1, 1);
@@ -893,7 +884,7 @@ async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection
             Reconciled::Unresolved
         );
     }
-    let mut sweep = cairn_core::internal::embeddings::turns::TurnSweep::new(keeper);
+    let mut sweep = cairn_embeddings::turns::TurnSweep::new(keeper);
     for _ in 0..2 {
         sweep.step(orch.history_consented()).await;
     }
@@ -901,12 +892,12 @@ async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection
     assert!(matches!(
         workspace
             .embed_query(
-                cairn_core::internal::embeddings::embedder::Corpus::Turns,
+                cairn_embeddings::embedder::Corpus::Turns,
                 "old history".into(),
                 std::time::Duration::from_secs(1)
             )
             .await,
-        Err(cairn_core::internal::embeddings::EmbedFailure::Unconfigured)
+        Err(cairn_embeddings::EmbedFailure::Unconfigured)
     ));
     assert!(
         scripted.bodies().is_empty(),

@@ -1,9 +1,10 @@
-use super::context::{hash, sanitize, ContextSnapshot, ISSUE_CHAR_CAP};
+use super::context::{hash, ContextSnapshot, ISSUE_CHAR_CAP};
 use crate::deadline::Deadline;
 use crate::models::decision::{
     Decision, DecisionAnswer, DecisionOption, DecisionQuestion, OptionProbability,
 };
 use crate::orchestrator::{DecisionAccounting, DecisionBudget, Orchestrator};
+use cairn_common::security::sanitize::structural_text;
 use serde::{Deserialize, Serialize};
 
 pub const SCORER: &str = "pairwise";
@@ -39,7 +40,7 @@ impl IssueText {
         }
     }
     pub fn render(&self) -> String {
-        sanitize(&format!("{}\n{}", self.title, self.description))
+        structural_text(&format!("{}\n{}", self.title, self.description))
             .chars()
             .take(ISSUE_CHAR_CAP)
             .collect()

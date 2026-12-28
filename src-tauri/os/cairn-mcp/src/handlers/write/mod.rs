@@ -32,7 +32,7 @@ use cairn_core::internal::resource_support::blocking::validate_blocking_group;
 use cairn_core_base::storage::RowExt;
 use cairn_platform::stack::{off_frame, off_frame_typed};
 
-use cairn_core::internal::callback::types::is_change_tool_name;
+use cairn_common::call_shape::is_change_tool_name;
 
 fn rebase_item_index(
     changes: &[cairn_core::internal::callback::types::ChangeItem],

@@ -3643,7 +3643,7 @@ async fn re_dispatch_output(
 
 #[doc(hidden)]
 pub fn re_dispatched_reply(verb: &str, output: String) -> (String, bool) {
-    if crate::callback::types::is_change_tool_name(verb) {
+    if cairn_common::call_shape::is_change_tool_name(verb) {
         let shown = cairn_common::delivery::change_result_text(&output);
         return (shown.text, shown.is_error);
     }

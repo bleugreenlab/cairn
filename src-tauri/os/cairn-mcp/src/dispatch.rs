@@ -34,7 +34,7 @@ fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::Im
                 return envelope.presented();
             }
         }
-        tool if cairn_core::internal::callback::types::is_change_tool_name(tool) => {
+        tool if cairn_common::call_shape::is_change_tool_name(tool) => {
             return (
                 cairn_common::delivery::change_result_text(content).text,
                 Vec::new(),
@@ -48,7 +48,7 @@ fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::Im
 fn final_structure_bytes(tool: &str, content: &str) -> usize {
     let (text, images) = result_text(tool, content);
     let bytes = cairn_common::delivery::delivered_text_bytes(&text, &images);
-    if cairn_core::internal::callback::types::is_change_tool_name(tool) {
+    if cairn_common::call_shape::is_change_tool_name(tool) {
         bytes.min(WRITE_STRUCTURE_BYTES)
     } else {
         bytes
@@ -69,7 +69,7 @@ async fn hold_to_limit(
     let framing = cairn_common::delivery::reminder_framing_bytes(&output.reminders);
     let mut inner = output.into_inner();
     let room = limit.saturating_sub(framing).saturating_sub(images.len());
-    inner.content = if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
+    inner.content = if cairn_common::call_shape::is_change_tool_name(&request.tool) {
         crate::handlers::write::fit_report_to_delivery(orch, request, inner.content, room).await
     } else if matches!(request.tool.as_str(), "read_batch" | "search")
         && request.payload.get("js").is_none()
@@ -128,7 +128,7 @@ pub async fn finish_delivery(
         return;
     }
     // WHY: only a write's effect can outlive its answer, so only a late write is reported.
-    if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
+    if cairn_common::call_shape::is_change_tool_name(&request.tool) {
         crate::handlers::write::outcome::finish_late(orch, request, delivery, &output.content)
             .await;
     }
@@ -178,7 +178,7 @@ pub async fn dispatch_tool(
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> ObservedSafe<DispatchOutput> {
     let future = off_frame(|| serve_tool(orch, request));
-    let output = if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
+    let output = if cairn_common::call_shape::is_change_tool_name(&request.tool) {
         cairn_core::internal::callback::write_replay::scope_delivery(future).await
     } else {
         future.await

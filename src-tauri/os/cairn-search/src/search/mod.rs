@@ -24,14 +24,14 @@ pub mod stored;
 
 pub use reads::{Carrier, SearchCall, SearchRecords};
 
-use cairn_core::internal::embeddings::turns::{
-    elapsed_ms, turn_excerpts, Decline, LaneTiming, ScoredTurn, SemanticSearch, SEMANTIC_DEADLINE,
-};
 use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::models::{Excerpt, SearchContentType, SearchFilters, SearchResult};
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
 use cairn_db::sql::IN_LIST_CHUNK;
 use cairn_db::turso::{Row, Value};
+use cairn_embeddings::turns::{
+    elapsed_ms, turn_excerpts, Decline, LaneTiming, ScoredTurn, SemanticSearch, SEMANTIC_DEADLINE,
+};
 use cairn_uri::{
     build_issue_messages_uri, build_issue_uri, build_node_artifact_uri, build_node_chat_turn_uri,
     build_node_chat_uri, build_project_messages_uri, build_project_uri, build_task_artifact_uri,
@@ -60,7 +60,7 @@ const EXCERPT_CHARS: usize = 150;
 
 pub struct SemanticLane {
     pub search: Arc<SemanticSearch>,
-    pub embedder: Arc<dyn cairn_core::internal::embeddings::Embed>,
+    pub embedder: Arc<dyn cairn_embeddings::Embed>,
 }
 
 impl SemanticLane {

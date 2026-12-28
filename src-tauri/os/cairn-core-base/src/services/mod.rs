@@ -11,6 +11,7 @@ pub mod sandbox;
 pub mod shell_integration;
 pub mod terminal_checkout;
 
+pub use cairn_platform::clock::stamp;
 pub use clock::{Clock, RealClock};
 pub use emitter::EventEmitter;
 pub use fs::{

@@ -614,6 +614,10 @@ fn misplaced(key: &str, item: &Map<String, Value>) -> String {
     }
 }
 
+pub fn is_change_tool_name(name: &str) -> bool {
+    name == "write" || name.ends_with("__write") || name == "change" || name.ends_with("__change")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

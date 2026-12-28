@@ -20,6 +20,7 @@ members = [
   "os/cairn-credentials",
   "os/cairn-db",
   "os/cairn-domain",
+  "os/cairn-embeddings",
   "os/cairn-export-project",
   "os/cairn-fleet",
   "os/cairn-gui-client",

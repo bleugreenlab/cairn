@@ -1,10 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub fn is_change_tool_name(name: &str) -> bool {
-    name == "write" || name.ends_with("__write") || name == "change" || name.ends_with("__change")
-}
-
 pub type McpCallbackRequest = cairn_common::protocol::CallbackRequest;
 pub type McpCallbackResponse = cairn_common::protocol::CallbackResponse;
 

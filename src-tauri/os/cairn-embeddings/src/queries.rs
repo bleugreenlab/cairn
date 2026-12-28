@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::config::slugify_resource_segment;
+use cairn_config::slugify_resource_segment;
 use cairn_core_base::storage::events::history::{HistoryReader, PackedVibe};
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Row, Value};
@@ -149,13 +149,13 @@ pub async fn get_resource_embedding_async(
 pub async fn resource_vector_in_space_async(
     db: &LocalDb,
     uri: &str,
-    key: &crate::embeddings::VectorKey,
+    key: &crate::VectorKey,
 ) -> DbResult<Option<Vec<f32>>> {
     db.query_opt(
         "SELECT embedding FROM resource_embeddings
           WHERE uri = ?1 AND model = ?2 AND dims > 0 AND (?3 IS NULL OR dims = ?3)",
         params![uri.to_string(), key.model.clone(), key.dims.map(i64::from)],
-        |row| Ok(crate::embeddings::vector::from_bytes(&row.blob(0)?)),
+        |row| Ok(crate::vector::from_bytes(&row.blob(0)?)),
     )
     .await
 }
@@ -563,7 +563,7 @@ mod tests {
             None
         );
 
-        let bytes = crate::embeddings::vector::to_bytes(&[0.6_f32, 0.8, -0.25]);
+        let bytes = crate::vector::to_bytes(&[0.6_f32, 0.8, -0.25]);
         set_session_position_async(&db, "sess-1", &bytes, "m1", 3)
             .await
             .unwrap();
@@ -571,10 +571,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the position should be set");
-        assert_eq!(
-            crate::embeddings::vector::from_bytes(&got),
-            vec![0.6_f32, 0.8, -0.25]
-        );
+        assert_eq!(crate::vector::from_bytes(&got), vec![0.6_f32, 0.8, -0.25]);
 
         for (session, model, dims) in [("sess-1", "m2", 3), ("sess-1", "m1", 4), ("nope", "m1", 3)]
         {
@@ -777,10 +774,14 @@ mod tests {
                 ),
             )
         };
-        let skyline_events = || {
-            crate::runs::queries::list_skyline_events_after_count(db.clone(), "sess-2", 0)
+        let skyline_events = || async {
+            use cairn_db::storage::events::history::{
+                load_lineage_events_after_count, load_session_lineage_ids,
+            };
+            let lineage = load_session_lineage_ids(&db, "sess-2").await.unwrap();
+            load_lineage_events_after_count(&db, &lineage, 0)
+                .await
                 .unwrap()
-                .events
                 .iter()
                 .map(|event| format!("{event:?}"))
                 .collect::<Vec<_>>()
@@ -803,7 +804,7 @@ mod tests {
             .await
             .unwrap()
         };
-        let before = (vibes().await, skyline_events(), watermarks().await);
+        let before = (vibes().await, skyline_events().await, watermarks().await);
         assert_eq!(before.0 .0 .0.len(), 2, "both sessions' vibes, hot");
         assert!(!before.1.is_empty());
 
@@ -817,7 +818,7 @@ mod tests {
             "the vibes left the hot table with their events"
         );
         assert_eq!(
-            (vibes().await, skyline_events(), watermarks().await),
+            (vibes().await, skyline_events().await, watermarks().await),
             before
         );
     }
@@ -826,7 +827,7 @@ mod tests {
     async fn summary_upsert_keyed_by_node_uri_round_trips() {
         let db = migrated_db().await;
         let uri = "cairn://p/proj/7/2/builder";
-        let bytes = crate::embeddings::vector::to_bytes(&[0.1_f32, 0.2, 0.3]);
+        let bytes = crate::vector::to_bytes(&[0.1_f32, 0.2, 0.3]);
         upsert_resource_embedding_async(&db, uri, &bytes, "cohere-test", 3)
             .await
             .unwrap();

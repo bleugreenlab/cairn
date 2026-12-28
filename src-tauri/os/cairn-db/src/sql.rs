@@ -1,3 +1,14 @@
+use turso::Value;
+
+pub fn text_in_list(values: &[String]) -> (String, Vec<Value>) {
+    let placeholders = placeholders(values.len());
+    let params = values
+        .iter()
+        .map(|value| Value::Text(value.clone()))
+        .collect();
+    (placeholders, params)
+}
+
 // WHY: a bound json_each list loses to a competing equality on another indexed
 // column, so each value is bound as its own placeholder.
 pub fn placeholders(n: usize) -> String {

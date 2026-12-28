@@ -1945,10 +1945,10 @@ fn instant(millis: i64) -> String {
 }
 
 pub(crate) fn render_embeddings(
-    status: &cairn_core::internal::embeddings::status::EmbeddingStatus,
+    status: &cairn_embeddings::status::EmbeddingStatus,
     params: &[QueryParam],
 ) -> Result<String, String> {
-    use cairn_core::internal::embeddings::status::EmbeddingState;
+    use cairn_embeddings::status::EmbeddingState;
     const URI: &str = "cairn://models/embeddings";
     if let Some(error) = unsupported(URI, params, &[]) {
         return Err(error);
@@ -2048,8 +2048,8 @@ pub(crate) fn render_embeddings(
     Ok(out)
 }
 
-fn vibe_progress(progress: &cairn_core::internal::embeddings::VibeAxesProgress) -> String {
-    use cairn_core::internal::embeddings::VibeAxesProgress;
+fn vibe_progress(progress: &cairn_embeddings::VibeAxesProgress) -> String {
+    use cairn_embeddings::VibeAxesProgress;
     match progress {
         VibeAxesProgress::Ready => "ready (this model has axes)".to_string(),
         VibeAxesProgress::Sampling => "learning axes: sampling history".to_string(),

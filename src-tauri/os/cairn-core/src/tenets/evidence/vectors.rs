@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use crate::embeddings::VectorKey;
 use crate::tenets::TenetView;
 use cairn_core_base::storage::{DbResult, LocalDb};
+use cairn_embeddings::VectorKey;
 
 pub fn tenet_embed_text(view: &TenetView) -> String {
     view.row.statement.clone()
@@ -49,14 +49,14 @@ pub async fn tenet_vectors_for(
             let (bytes, hash) = stored.remove(&view.uri)?;
             let fresh = match hash {
                 Some(hash) => {
-                    hash == crate::embeddings::queries::resource_text_hash(&tenet_embed_text(view))
+                    hash == cairn_embeddings::queries::resource_text_hash(&tenet_embed_text(view))
                 }
                 None => never_reworded(view),
             };
             fresh.then(|| {
                 (
                     view.uri.clone(),
-                    crate::embeddings::vector::from_bytes(&bytes),
+                    cairn_embeddings::vector::from_bytes(&bytes),
                 )
             })
         })
@@ -68,7 +68,7 @@ pub async fn resource_vector(
     uri: &str,
 ) -> DbResult<Option<(VectorKey, Vec<f32>)>> {
     Ok(
-        crate::embeddings::queries::get_resource_embedding_async(vectors, uri)
+        cairn_embeddings::queries::get_resource_embedding_async(vectors, uri)
             .await?
             .filter(|record| record.dims > 0)
             .map(|record| {
@@ -77,7 +77,7 @@ pub async fn resource_vector(
                         model: record.model,
                         dims: Some(record.dims as u32),
                     },
-                    crate::embeddings::vector::from_bytes(&record.embedding),
+                    cairn_embeddings::vector::from_bytes(&record.embedding),
                 )
             }),
     )

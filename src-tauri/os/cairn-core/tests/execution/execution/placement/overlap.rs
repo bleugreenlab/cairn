@@ -1,5 +1,5 @@
+use cairn_common::security::sanitize::structural_text;
 use cairn_core::deadline::Deadline;
-use cairn_core::execution::placement::context::sanitize;
 use cairn_core::execution::placement::overlap::*;
 use cairn_core::execution::placement::overlap::{
     catch_up_for_test as catch_up, work_in_space_for_test as work_in_space,
@@ -8,14 +8,14 @@ use cairn_core::execution::placement::projection::Owner;
 use cairn_core::execution::placement::scorer::IssueText;
 use cairn_core::execution::placement::store;
 use cairn_core::execution::queue;
-use cairn_core::internal::embeddings;
-use cairn_core::internal::embeddings::{Corpus, VectorKey};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::issues::relations::cites;
 use cairn_core::models::decision::OptionProbability;
 use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
+use cairn_embeddings as embeddings;
+use cairn_embeddings::{Corpus, VectorKey};
 use serde_json::json;
 use std::time::Instant;
 
@@ -170,7 +170,7 @@ mod tests {
             v.len() as i32,
             &{
                 let text = issue_text(db, &format!("i{n}")).await.unwrap();
-                sanitize(&format!("{}\n{}", text.title, text.description))
+                structural_text(&format!("{}\n{}", text.title, text.description))
             },
         )
         .await

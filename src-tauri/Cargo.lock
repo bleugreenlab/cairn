@@ -1263,6 +1263,7 @@ dependencies = [
  "cairn-core-base",
  "cairn-db",
  "cairn-domain",
+ "cairn-embeddings",
  "cairn-fleet",
  "cairn-impact",
  "cairn-inference",
@@ -1465,6 +1466,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-embeddings"
+version = "0.14.14"
+dependencies = [
+ "async-trait",
+ "cairn-checkenv",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-models",
+ "cairn-uri",
+ "chrono",
+ "ctor",
+ "log",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cairn-export-project"
 version = "0.14.14"
 dependencies = [
@@ -1626,6 +1651,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-embeddings",
  "cairn-fleet",
  "cairn-js-cell",
  "cairn-models",
@@ -1851,6 +1877,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-embeddings",
  "cairn-fleet",
  "cairn-impact",
  "cairn-inference",
@@ -1929,6 +1956,7 @@ dependencies = [
  "cairn-core-base",
  "cairn-db",
  "cairn-domain",
+ "cairn-embeddings",
  "cairn-packs",
  "cairn-platform",
  "cairn-sandbox",
@@ -2261,6 +2289,7 @@ dependencies = [
  "cairn-core",
  "cairn-core-base",
  "cairn-db",
+ "cairn-embeddings",
  "cairn-fleet",
  "cairn-inference",
  "cairn-mcp",

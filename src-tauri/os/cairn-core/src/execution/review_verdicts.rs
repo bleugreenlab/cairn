@@ -775,7 +775,7 @@ async fn verdict_gate_conn(
     let reviewer_node = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
         .await?
         .ok_or_else(|| DbError::internal(format!("Review node {job_id} has no URI")))?;
-    let verdict_uri = crate::embeddings::resources::artifact_embed_uri_at(
+    let verdict_uri = cairn_embeddings::resources::artifact_embed_uri_at(
         &reviewer_node,
         output_name.as_deref(),
         VERDICT_TYPE,

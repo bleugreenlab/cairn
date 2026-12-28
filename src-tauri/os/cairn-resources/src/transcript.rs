@@ -355,7 +355,7 @@ async fn append_recorded_write_reports(
         let is_write = tool
             .get("name")
             .and_then(|name| name.as_str())
-            .is_some_and(cairn_core::internal::callback::types::is_change_tool_name);
+            .is_some_and(cairn_common::call_shape::is_change_tool_name);
         let id = tool
             .get("id")
             .or_else(|| tool.get("toolUseId"))
