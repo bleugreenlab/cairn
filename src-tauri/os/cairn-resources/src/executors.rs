@@ -8570,8 +8570,14 @@ fn render_node_profile(capabilities: &ExecutorCapabilities) -> String {
     }
     for reach in &report.local_ssh_reach {
         out.push_str(&format!(
-            "  - SSH key {} can log in to {} on this machine\n",
-            reach.key, reach.account
+            "  - {}SSH key {} can log in to {} on this machine\n",
+            reach
+                .holder
+                .as_ref()
+                .map(|holder| format!("{holder}'s "))
+                .unwrap_or_default(),
+            reach.key,
+            reach.account
         ));
     }
     for reason in &report.ssh_unmeasured {
@@ -12218,7 +12224,11 @@ pub(crate) mod tests {
                 serde_json::from_value(serde_json::json!({
                     "version": 1, "bootId": "now", "measuredAtUnixMs": 1,
                     "egress": {"state": "enforced", "detail": "relay reached"},
-                    "privileges": [{"account": "dev", "sudo": "yes"}]
+                    "privileges": [{"account": "dev", "sudo": "yes"}],
+                    "localSshReach": [
+                        {"key": "old", "account": "root"},
+                        {"key": "hop", "account": "cairn-publish", "holder": "cairn-cmd"}
+                    ]
                 }))
                 .unwrap(),
             ),
@@ -12233,6 +12243,8 @@ pub(crate) mod tests {
             "reflink: unavailable (ext4)\n",
             "egress: fenced (relay reached); ordinary agent commands do not use this account yet",
             "dev: sudo yes; admin groups none\n",
+            "  - SSH key old can log in to root on this machine\n",
+            "  - cairn-cmd's SSH key hop can log in to cairn-publish on this machine\n",
         ] {
             assert!(rendered.contains(line), "{line:?} missing from {rendered}");
         }

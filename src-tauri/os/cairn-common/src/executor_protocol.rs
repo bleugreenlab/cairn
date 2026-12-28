@@ -12264,6 +12264,12 @@ pub struct LearnedResourceEstimate {
 /// queue claim binding from a disconnected executor. The new account is only
 /// produced by the runner in its local wait outcome; no executor sends or
 /// receives it, and the existing offer and reply messages are unchanged.
+///
+/// A publisher on a dedicated node also measures the orchestrator's account and
+/// root's report of sudo and SSH keys before it advertises its isolation, and the
+/// node report may name the account holding each key. The verdict, its evidence
+/// lines and the profile keep their forms, so an older executor's PASS says only
+/// what that executor checks, as it always has.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

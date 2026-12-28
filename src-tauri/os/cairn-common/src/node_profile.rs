@@ -241,6 +241,8 @@ pub struct AccountPrivilege {
 pub struct LocalSshReach {
     pub key: String,
     pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -389,5 +391,16 @@ mod tests {
             "egress": {"state": "enforced", "detail": ""}, "privileges": []});
         assert!(NodeReport::parse(report.to_string().as_bytes(), "now").is_ok());
         assert!(NodeReport::parse(report.to_string().as_bytes(), "before").is_err());
+    }
+
+    #[test]
+    fn a_key_reads_with_or_without_the_account_that_holds_it() {
+        for reach in [
+            json!({"key": "deploy", "account": "root"}),
+            json!({"key": "deploy", "account": "root", "holder": "dev"}),
+        ] {
+            let parsed: LocalSshReach = serde_json::from_value(reach.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), reach);
+        }
     }
 }
