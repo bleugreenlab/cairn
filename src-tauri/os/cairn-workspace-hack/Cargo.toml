@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: fd296bff3573c120dac643a82e646ca2215c575c74d8dfa837ee8d5c25d7e2e2
+# inputs-fingerprint: e2cf046218011b5da03a470c5ef787d3075ccd8c5fbeb97d013543bcbdbf0bd1
 
 [package]
 name = "cairn-workspace-hack"
@@ -225,10 +225,8 @@ linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["au
 nix = { version = "=0.29.0", default-features = true, features = ["feature", "memoffset", "process", "signal", "socket", "uio", "user"] }
 num = { version = "=0.4.3", default-features = true, features = ["num-bigint", "std"] }
 proc-macro2 = { version = "=1.0.104", default-features = true, features = ["proc-macro", "span-locations"] }
-quote = { version = "=1.0.46", default-features = true, features = ["proc-macro"] }
 rustix = { version = "=1.1.4", default-features = true, features = ["alloc", "event", "fs", "io_uring", "net", "pipe", "process", "std", "system", "thread", "time"] }
 secret-service = { version = "=4.0.0", default-features = false, features = ["crypto-rust", "rt-async-io-crypto-rust"] }
-syn_v2_0_113 = { package = "syn", version = "=2.0.113", default-features = true, features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block-padding = { version = "=0.3.3", default-features = false, features = ["std"] }
@@ -281,7 +279,6 @@ serde = { version = "=1.0.228", default-features = true, features = ["alloc", "d
 serde_core = { version = "=1.0.228", default-features = true, features = ["alloc", "result", "std"] }
 serde_json = { version = "=1.0.156", default-features = true, features = ["alloc", "indexmap", "preserve_order", "std", "unbounded_depth"] }
 syn_v2_0_113 = { package = "syn", version = "=2.0.113", default-features = true, features = ["clone-impls", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
-syn_v3_0_10 = { package = "syn", version = "=3.0.10", default-features = true, features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
 time-macros = { version = "=0.2.27", default-features = false, features = ["formatting", "parsing", "serde"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.build-dependencies]
@@ -291,7 +288,11 @@ fastrand = { version = "=2.3.0", default-features = true, features = ["alloc", "
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.build-dependencies]
 libc = { version = "=0.2.186", default-features = true, features = ["std"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.build-dependencies]
+syn_v3_0_10 = { package = "syn", version = "=3.0.10", default-features = true, features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
+
 [target.'cfg(target_os = "linux")'.build-dependencies]
+syn_v3_0_10 = { package = "syn", version = "=3.0.10", default-features = true, features = ["clone-impls", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit-mut"] }
 toml_datetime_v0_7_5 = { package = "toml_datetime", version = "=0.7.5", default-features = true, features = ["alloc", "serde", "std"] }
 winnow = { version = "=1.0.3", default-features = true, features = ["alloc", "ascii", "binary", "parser", "std"] }
 
