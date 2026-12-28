@@ -481,6 +481,116 @@ fn release_pauses_interrupts_then_unsubscribes_once_with_the_binding_ended() {
 }
 
 #[test]
+fn a_waited_release_is_confirmed_only_once_the_goal_stops_being_active() {
+    for (active_answers, confirmed) in [(0, true), (1, true), (u64::MAX, false)] {
+        let pauses = Arc::new(AtomicU64::new(0));
+        let client = {
+            let pauses = pauses.clone();
+            Arc::new(AppServerClient::for_test_responding(
+                move |request| {
+                    let mut goal = active_goal("thread-goal");
+                    Ok(match request["method"].as_str() {
+                        Some("thread/goal/get") => {
+                            serde_json::json!({ "result": { "goal": goal } })
+                        }
+                        Some("thread/goal/set") => {
+                            if pauses.fetch_add(1, Ordering::SeqCst) >= active_answers {
+                                goal["status"] = "paused".into();
+                            }
+                            serde_json::json!({ "result": { "goal": goal } })
+                        }
+                        Some("thread/read") => serde_json::json!({ "result": { "thread": {
+                            "id": "thread-goal",
+                            "turns": [{ "id": "turn-goal", "status": "inProgress" }]
+                        } } }),
+                        Some("thread/unsubscribe") => {
+                            serde_json::json!({ "result": { "status": "unsubscribed" } })
+                        }
+                        _ => serde_json::json!({ "result": {} }),
+                    })
+                },
+                Arc::new(Mutex::new(Vec::new())),
+            ))
+        };
+        let server = PooledAppServer::for_test(client);
+        let (session, _rx) = server
+            .attach_for_test(
+                "thread-goal",
+                AttachmentKind::Session,
+                Some("run-goal"),
+                None,
+                turn("turn-1"),
+            )
+            .unwrap();
+        let watch = Arc::new(session).watch_release();
+        watch.attachment.release();
+        assert_eq!(
+            watch.confirmed_within(Duration::from_secs(3)),
+            confirmed,
+            "{active_answers} active answer(s)"
+        );
+        assert!(pauses.load(Ordering::SeqCst) > active_answers.min(1));
+    }
+}
+
+fn unresponsive_release_server() -> Arc<PooledAppServer> {
+    PooledAppServer::for_test(Arc::new(AppServerClient::for_test_responding(
+        |request| match request["method"].as_str() {
+            Some("thread/unsubscribe") => {
+                Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
+            }
+            _ => Err("scripted refusal".to_string()),
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    )))
+}
+
+#[test]
+fn a_closed_or_drained_server_confirms_no_release() {
+    let server = unresponsive_release_server();
+    let (session, _rx) = call(&server, "thread-open", "run-open");
+    let watch = Arc::new(session).watch_release();
+    watch.attachment.release();
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    server.drain("test");
+    assert!(server.is_closed());
+    assert!(!watch.confirmed_within(Duration::from_secs(5)));
+    lock(&server.threads).clear();
+    assert!(
+        !watch.confirmed_within(Duration::from_secs(5)),
+        "a slot emptied by the server's loss is not a confirmation"
+    );
+}
+
+#[test]
+fn a_release_whose_worker_is_gone_is_retried_on_a_new_one() {
+    let client = Arc::new(AppServerClient::for_test_responding(
+        |request| {
+            Ok(match request["method"].as_str() {
+                Some("thread/goal/get") => serde_json::json!({ "result": { "goal": null } }),
+                Some("thread/unsubscribe") => {
+                    serde_json::json!({ "result": { "status": "unsubscribed" } })
+                }
+                _ => serde_json::json!({ "result": {} }),
+            })
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    ));
+    let server = PooledAppServer::for_test(client);
+    let (session, _rx) = call(&server, "thread-orphan", "run-orphan");
+    let (dead, jobs) = crossbeam_channel::unbounded();
+    drop(jobs);
+    *lock(&server.releaser) = Some(dead);
+    let watch = Arc::new(session).watch_release();
+    watch.attachment.release();
+    assert!(matches!(
+        lock(&server.threads).get("thread-orphan"),
+        Some(ThreadSlot::Uncertain { .. })
+    ));
+    assert!(watch.confirmed_within(Duration::from_secs(5)));
+}
+
+#[test]
 fn release_interrupts_a_goal_turn_that_appears_after_the_pause() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let reads = Arc::new(AtomicU64::new(0));

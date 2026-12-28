@@ -47,6 +47,7 @@ pub use backend_turn::{
 };
 
 pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
+pub(crate) use cairn_session::runs::queries::CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON;
 pub(crate) use child_stall::{render_stall_push_body, sweep_stalled_children};
 pub use child_unhanded::render_unhanded_push_body;
 pub(crate) use child_unresumed::{
@@ -59,6 +60,7 @@ pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
 pub(crate) use common::FailureOwner;
 pub(crate) use dead_air::sweep_dead_air;
+pub(crate) use finalize::{end_session_after_refused_handoff, EndedHandoff, HANDOFF_RELEASE_WAIT};
 pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
 pub use finalize::{
     finalize_owned_completion, finalize_run_for_operator_compact, finalize_run_for_recovery,

@@ -2,7 +2,7 @@ use crate::agent_process::process::{JobPauseState, ProcessIdentity, ProcessTurnO
 use crate::execution::jobs::GoalReconciliation;
 use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, RowExt};
+use cairn_core_base::storage::{run_db_blocking, DbError, DbResult, RowExt, TrackedConnection};
 
 use super::common::*;
 use super::review_push::{emit_for_turn_end, spawn_checks_settled_edge, spawn_turn_end_checks};
@@ -1194,6 +1194,210 @@ pub fn finalize_owned_completion(
         log::error!("Failed to finalize claimed completion for run {run_id}: {error}");
     }
     true
+}
+
+pub(crate) const HANDOFF_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndedHandoff {
+    NotOwned,
+    ProviderStopped,
+    ProviderUnconfirmed,
+    WorkDeleted,
+}
+
+// WHY: Delivery takes the launch lock, so checking the owner and removing the process under one
+// hold leaves no gap for a follow-up to begin on a run this is about to end. The turn stays
+// running until the release is confirmed because every job status derivation reads it. The claim
+// keeps other finalizers and the reaper off it, and the recorded exit reason lets a restart
+// settle it as the handoff it was.
+pub(crate) fn end_session_after_refused_handoff(
+    orch: &Orchestrator,
+    identity: &ProcessIdentity,
+    owner: Option<&ProcessTurnOwner>,
+    job_id: Option<&str>,
+    settlement_delayed: impl Fn(&str),
+) -> Result<EndedHandoff, String> {
+    let run_id = identity.run_id();
+    let launch_lock = job_id.map(|id| orch.job_launch_lock(id));
+    let hold = || {
+        launch_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    };
+    let guard = hold();
+    if orch.has_terminal_completion_claim(run_id)
+        || !orch.process_state.owns_process_turn(identity, owner)
+    {
+        return Ok(EndedHandoff::NotOwned);
+    }
+    let turn_id = owner.map(ProcessTurnOwner::turn_id);
+    let Some(claim) = orch.claim_terminal_completion(run_id, turn_id.unwrap_or_default()) else {
+        return Ok(EndedHandoff::NotOwned);
+    };
+    let release = orch
+        .process_state
+        .pooled_attachment(run_id)
+        .map(|thread| thread.watch_release());
+    super::stop::teardown_process(
+        orch,
+        run_id,
+        super::TerminalPolicy::Keep,
+        super::CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON,
+    )?;
+    let record = || set_exit_reason(orch, run_id, super::CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON);
+    if let Err(error) = record().or_else(|_| record()) {
+        log::error!("Could not record why run {run_id} is ending: {error}");
+    }
+    drop(guard);
+    orch.run_bearers
+        .revoke_run(run_id, "its refused handoff ended the session");
+    orch.codex_pool.release_run(run_id);
+    let stopped = release.is_none_or(|release| release.confirmed_within(HANDOFF_RELEASE_WAIT));
+
+    let settle = || {
+        let _guard = hold();
+        settle_refused_handoff(orch, run_id, turn_id)
+    };
+    let mut settled = settle().or_else(|_| settle());
+    // WHY: Completion must not be announced over rows that still read live, and the process this
+    // reader served is gone, so its thread is free to keep retrying the write.
+    let mut retry_after = std::time::Duration::from_secs(1);
+    let mut reported = false;
+    let rows = loop {
+        let error = match settled {
+            Ok(rows) => break rows,
+            Err(error) => error,
+        };
+        log::error!("Could not record the end of run {run_id} after its refused handoff: {error}");
+        if !std::mem::replace(&mut reported, true) {
+            settlement_delayed(&error);
+        }
+        std::thread::sleep(retry_after);
+        retry_after = (retry_after * 2).min(std::time::Duration::from_secs(30));
+        settled = settle();
+    };
+    drop(claim);
+    let HandoffRows::Settled(changes) = rows else {
+        log::warn!("Run {run_id} was deleted while its refused handoff was ending");
+        return Ok(EndedHandoff::WorkDeleted);
+    };
+    finalize_run_inner(
+        orch,
+        run_id,
+        RunStatus::Exited,
+        FinalizeEffects::Ordinary,
+        None,
+        Some(TerminalCompletionClaim {
+            turn_id: turn_id.map(str::to_string),
+            changes,
+            lost_call_changes: Vec::new(),
+            publish: Box::new(|| {}),
+        }),
+        None,
+    )?;
+    Ok(if stopped {
+        EndedHandoff::ProviderStopped
+    } else {
+        EndedHandoff::ProviderUnconfirmed
+    })
+}
+
+enum HandoffRows {
+    Settled(Vec<serde_json::Value>),
+    Deleted,
+}
+
+// WHY: One transaction, because a completed turn over a live run already lets a sibling's
+// recompute complete the job.
+fn settle_refused_handoff(
+    orch: &Orchestrator,
+    run_id: &str,
+    turn_id: Option<&str>,
+) -> Result<HandoffRows, String> {
+    let dbs = orch.db.clone();
+    let run_id = run_id.to_string();
+    let turn_id = turn_id.map(str::to_string);
+    run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let settled = db
+            .write(|conn| {
+                let run_id = run_id.clone();
+                let turn_id = turn_id.clone();
+                Box::pin(async move {
+                    settle_refused_handoff_conn(conn, &run_id, turn_id.as_deref()).await
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(settled_run) = settled else {
+            return Ok(HandoffRows::Deleted);
+        };
+        let mut changes = Vec::new();
+        if let Some(turn_id) = turn_id.as_deref() {
+            changes.push(crate::notify::turn_db_change_for_id(&db, turn_id, "update").await);
+        }
+        if let Some(settled_run) = settled_run {
+            changes.push(
+                cairn_workflow::transitions::run::settled_run_change(
+                    &db,
+                    &run_id,
+                    &RunStatus::Exited,
+                    &settled_run,
+                )
+                .await,
+            );
+        }
+        Ok(HandoffRows::Settled(changes))
+    })
+}
+
+async fn settle_refused_handoff_conn(
+    conn: &TrackedConnection,
+    run_id: &str,
+    turn_id: Option<&str>,
+) -> DbResult<Option<Option<cairn_workflow::transitions::run::SettledRun>>> {
+    let mut rows = conn
+        .query(
+            "SELECT (SELECT status FROM runs WHERE id = ?1),
+                    (SELECT state FROM turns WHERE id = ?2)",
+            cairn_db::turso::params![run_id, turn_id],
+        )
+        .await?;
+    let (run_status, turn_state) = match rows.next().await? {
+        Some(row) => (row.opt_text(0)?, row.opt_text(1)?),
+        None => (None, None),
+    };
+    drop(rows);
+    let Some(run_status) = run_status else {
+        return Ok(None);
+    };
+    if let Some(turn_id) = turn_id {
+        let Some(turn_state) = turn_state else {
+            return Ok(None);
+        };
+        let turn_state: TurnState = turn_state.parse().map_err(DbError::internal)?;
+        if !turn_state.is_terminal() {
+            settle_turn_outcome_conn(
+                conn,
+                turn_id,
+                TurnState::Complete,
+                Some(TurnEndReason::ArtifactHandoff),
+                FailureOwner::Operator,
+            )
+            .await?;
+        }
+    }
+    if matches!(run_status.as_str(), "exited" | "crashed") {
+        return Ok(Some(None));
+    }
+    set_exit_reason_conn(conn, run_id, super::CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON).await?;
+    cairn_workflow::transitions::run::settle_run_conn(conn, run_id, &RunStatus::Exited)
+        .await?
+        .map(|settled| Some(Some(settled)))
+        .map_err(|refused| DbError::internal(refused.to_string()))
 }
 
 fn process_end_cut_off(

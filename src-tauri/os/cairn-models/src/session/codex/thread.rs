@@ -159,13 +159,30 @@ pub fn pause_active_goal(
         .goal
         .is_some_and(|goal| goal.status == GoalStatus::Active);
     if active {
-        client.send_request_within(
-            "thread/goal/set",
-            serde_json::json!({ "threadId": thread_id, "status": GoalStatus::Paused }),
-            std::time::Instant::now() + step,
-        )?;
+        send_goal_pause(client, thread_id, std::time::Instant::now() + step)?;
     }
     Ok(active)
+}
+
+fn send_goal_pause(
+    client: &AppServerClient,
+    thread_id: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let reply = client.send_request_within(
+        "thread/goal/set",
+        serde_json::json!({ "threadId": thread_id, "status": GoalStatus::Paused }),
+        deadline,
+    )?;
+    let still_active = parse_response::<GoalResponse>("thread/goal/set", reply)?
+        .goal
+        .is_some_and(|goal| goal.status == GoalStatus::Active);
+    if still_active {
+        return Err(format!(
+            "Codex goal pause was not acknowledged: thread {thread_id}'s goal is still active"
+        ));
+    }
+    Ok(())
 }
 
 pub fn unsubscribe_thread_within(
@@ -408,11 +425,7 @@ pub fn resume_with_goal_paused(
         .goal
         .is_some_and(|goal| goal.status == GoalStatus::Active);
     if active {
-        client.send_request_within(
-            "thread/goal/set",
-            serde_json::json!({ "threadId": thread_id, "status": GoalStatus::Paused }),
-            deadline,
-        )?;
+        send_goal_pause(client, thread_id, deadline)?;
     }
     let resumed = retry_resume(
         client,
@@ -773,6 +786,40 @@ mod tests {
             ["thread/goal/get", "thread/goal/set"],
             "no resume follows a failed pause"
         );
+    }
+
+    #[test]
+    fn a_release_is_unconfirmed_while_the_goal_still_answers_active() {
+        for (answer, confirmed) in [("active", false), ("complete", true), ("paused", true)] {
+            let client = AppServerClient::for_test_responding(
+                move |request| {
+                    Ok(match request["method"].as_str() {
+                        Some("thread/goal/get") => {
+                            json!({"result": {"goal": goal("keep going", "active", None)}})
+                        }
+                        Some("thread/goal/set") => {
+                            json!({"result": {"goal": goal("keep going", answer, None)}})
+                        }
+                        Some("thread/unsubscribe") => {
+                            json!({"result": {"status": "unsubscribed"}})
+                        }
+                        _ => json!({"result": {}}),
+                    })
+                },
+                Arc::new(Mutex::new(Vec::new())),
+            );
+            let outcome = release_thread(
+                &client,
+                "thread-1",
+                Some("turn-1"),
+                Duration::from_secs(1),
+                &|| false,
+            );
+            assert_eq!(
+                outcome.control_confirmed, confirmed,
+                "{answer}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

@@ -174,6 +174,20 @@ impl GoalPauseClaim {
     }
 }
 
+impl AgentProcessState {
+    pub fn owns_process_turn(
+        &self,
+        identity: &ProcessIdentity,
+        owner: Option<&ProcessTurnOwner>,
+    ) -> bool {
+        self.is_process_identity_current(identity)
+            && owner.map_or_else(
+                || self.is_untracked_busy_for_identity(identity),
+                |owner| owner.process_identity() == identity && self.is_turn_owner_current(owner),
+            )
+    }
+}
+
 pub struct GoalControl {
     control: ControlHandle,
     claim: Arc<Mutex<GoalPauseClaim>>,

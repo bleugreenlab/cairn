@@ -354,6 +354,179 @@ fn status_update_requires_the_provider_to_acknowledge_the_requested_status() {
 }
 
 #[test]
+fn a_pause_is_satisfied_by_every_goal_codex_will_not_continue() {
+    let staked = Some(GoalPause::Interrupted);
+    for (goal, refusal, satisfied, claim_after) in [
+        (Some("active"), FakeRefusal::Nothing, true, staked.clone()),
+        (Some("active"), FakeRefusal::PauseReplyLost, true, staked),
+        (
+            Some("active"),
+            FakeRefusal::PauseAnswered("complete"),
+            true,
+            None,
+        ),
+        (
+            Some("active"),
+            FakeRefusal::PauseAnswered("blocked"),
+            true,
+            None,
+        ),
+        (
+            Some("active"),
+            FakeRefusal::PauseAnswered("usageLimited"),
+            true,
+            None,
+        ),
+        (
+            Some("budgetLimited"),
+            FakeRefusal::PauseAnswered("budgetLimited"),
+            true,
+            None,
+        ),
+        (Some("budgetLimited"), FakeRefusal::Pause, true, None),
+        (Some("complete"), FakeRefusal::Nothing, true, None),
+        (None, FakeRefusal::Nothing, true, None),
+        (
+            Some("active"),
+            FakeRefusal::PauseAnswered("active"),
+            false,
+            None,
+        ),
+        (Some("active"), FakeRefusal::Pause, false, None),
+    ] {
+        let case = format!("{goal:?} {refusal:?}");
+        let (mut control, requests, _) =
+            fake_goal_control_for_test(goal, refusal, "delivered", "turn-live");
+        let mut claim = GoalPauseClaim::default();
+        let result = pause_goal_and_interrupt_app_server_turn(
+            control.as_mut(),
+            &mut claim,
+            PauseIntent::Stake(GoalPause::Interrupted),
+            cairn_models::interface::session::InterruptCause::ArtifactHandoff,
+        );
+        assert_eq!(result.is_ok(), satisfied, "{case}: {result:?}");
+        assert_eq!(claim.inspect(), claim_after, "{case}");
+        let sent = requests.lock().unwrap();
+        assert_eq!(
+            sent.iter()
+                .any(|request| request["method"] == "turn/interrupt"),
+            satisfied,
+            "{case}: only a satisfied pause may interrupt the turn"
+        );
+        assert!(
+            sent.iter()
+                .all(|request| request["params"]["status"] != "active"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_durable_wait_returns_the_goal_and_the_claim_it_took() {
+    use cairn_core::internal::agent_process::process::GoalPauseOwner;
+    let owned = GoalPause::Owned(GoalPauseOwner::DurableWait {
+        wait_id: "wait-1".into(),
+    });
+    for (goal, refusal, stopped_meanwhile, staked, reactivated) in [
+        ("active", FakeRefusal::Nothing, None, true, true),
+        ("active", FakeRefusal::PauseReplyLost, None, true, true),
+        ("paused", FakeRefusal::Nothing, None, true, false),
+        (
+            "active",
+            FakeRefusal::Nothing,
+            Some("complete"),
+            true,
+            false,
+        ),
+        ("active", FakeRefusal::Nothing, Some("blocked"), true, false),
+        (
+            "active",
+            FakeRefusal::PauseAnswered("blocked"),
+            None,
+            false,
+            false,
+        ),
+        (
+            "active",
+            FakeRefusal::PauseAnswered("complete"),
+            None,
+            false,
+            false,
+        ),
+    ] {
+        let case = format!("{goal} {refusal:?} then {stopped_meanwhile:?}");
+        let (mut control, requests, _) =
+            fake_goal_control_for_test(Some(goal), refusal, "delivered", "turn-live");
+        let before = GoalPause::JobState(
+            cairn_core::internal::agent_process::process::JobPauseState::Blocked,
+        );
+        let mut claim = GoalPauseClaim::default();
+        claim.stake(PauseIntent::Stake(before.clone()));
+        let pause = pause_app_server_goal_for_durable_wait(
+            control.as_mut(),
+            &mut claim,
+            PauseIntent::Stake(owned.clone()),
+        )
+        .unwrap();
+        assert_eq!(claim.inspect() == Some(owned.clone()), staked, "{case}");
+        if let Some(status) = stopped_meanwhile {
+            control
+                .as_any_mut()
+                .downcast_mut::<cairn_models::session::codex::CodexControl>()
+                .unwrap()
+                .set_goal(
+                    None,
+                    Some(serde_json::from_value(status.into()).unwrap()),
+                    None,
+                )
+                .unwrap();
+        }
+        restore_app_server_goal_after_failed_durable_wait(control.as_mut(), &mut claim, pause)
+            .unwrap();
+        assert_eq!(
+            claim.inspect(),
+            Some(before),
+            "{case}: a wait that never happened leaves no claim"
+        );
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["params"]["status"] == "active"),
+            reactivated,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_durable_wait_rewrites_active_only_while_its_pause_may_still_land() {
+    for (refusal, rewritten) in [
+        (FakeRefusal::Pause, true),
+        (FakeRefusal::PauseAnswered("active"), false),
+    ] {
+        let (mut control, requests, _) =
+            fake_goal_control_for_test(Some("active"), refusal, "delivered", "turn-live");
+        assert!(pause_app_server_goal_for_durable_wait(
+            control.as_mut(),
+            &mut GoalPauseClaim::default(),
+            PauseIntent::Stake(GoalPause::Interrupted),
+        )
+        .is_err());
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["params"]["status"] == "active"),
+            rewritten,
+            "{refusal:?}"
+        );
+    }
+}
+
+#[test]
 fn premature_goal_turn_is_paused_and_interrupted_by_notification_identity() {
     let paused_goal = serde_json::json!({ "result": { "goal": {
             "threadId": "thread-1", "objective": "assigned work", "status": "paused",

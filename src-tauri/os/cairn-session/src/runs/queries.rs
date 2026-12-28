@@ -935,6 +935,8 @@ const PROMPT_COLUMNS: &str = "id, run_id, questions, response, created_at, answe
 
 pub const ORPHAN_REAPED_EXIT_REASON: &str = "orphan_reaped";
 
+pub const CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON: &str = "codex_handoff_unconfirmed";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaleRunSettlement {
     HostRestart,
@@ -943,6 +945,7 @@ pub enum StaleRunSettlement {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettledTurnOutcome {
+    HandedOff,
     Interrupted,
     Cancelled,
     Failed,
@@ -2547,21 +2550,21 @@ pub async fn settle_stale_run(
     settlement: StaleRunSettlement,
     now: i64,
 ) -> DbResult<Option<Vec<SettledTurn>>> {
-    let recorded_reason = codex_retry_terminal_for_run(conn, run_id).await?;
-    let exit_reason = match recorded_reason {
-        Some(reason) => reason.exit_reason(),
-        None => exit_reason,
+    let (status, exit_reason) = match recorded_end_for_run(conn, run_id).await? {
+        Some(RecordedEnd::RetryTerminal(reason)) => ("crashed", reason.exit_reason()),
+        Some(RecordedEnd::HandedOff) => ("exited", CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON),
+        None => ("crashed", exit_reason),
     };
     let updated = conn
         .execute(
             "UPDATE runs
-             SET status = 'crashed',
+             SET status = ?5,
                  exit_reason = ?1,
                  exited_at = ?2,
                  updated_at = ?3
              WHERE id = ?4
                AND status IN ('starting', 'live')",
-            params![exit_reason, now, now, run_id],
+            params![exit_reason, now, now, run_id, status],
         )
         .await?;
     if updated == 0 {
@@ -2590,10 +2593,16 @@ pub async fn settle_stale_run(
     ))
 }
 
-async fn codex_retry_terminal_for_run(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordedEnd {
+    RetryTerminal(CodexRetryTerminal),
+    HandedOff,
+}
+
+async fn recorded_end_for_run(
     conn: &TrackedConnection,
     run_id: &str,
-) -> DbResult<Option<CodexRetryTerminal>> {
+) -> DbResult<Option<RecordedEnd>> {
     let mut rows = conn
         .query("SELECT exit_reason FROM runs WHERE id = ?1", (run_id,))
         .await?;
@@ -2601,9 +2610,12 @@ async fn codex_retry_terminal_for_run(
         Some(row) => row.opt_text(0)?,
         None => None,
     };
-    Ok(reason
-        .as_deref()
-        .and_then(CodexRetryTerminal::from_exit_reason))
+    Ok(reason.as_deref().and_then(|reason| {
+        if reason == CODEX_HANDOFF_UNCONFIRMED_EXIT_REASON {
+            return Some(RecordedEnd::HandedOff);
+        }
+        CodexRetryTerminal::from_exit_reason(reason).map(RecordedEnd::RetryTerminal)
+    }))
 }
 
 pub async fn settle_stranded_turns(
@@ -2612,7 +2624,8 @@ pub async fn settle_stranded_turns(
     settlement: StaleRunSettlement,
     now: i64,
 ) -> DbResult<Vec<SettledTurn>> {
-    let retry_terminal = codex_retry_terminal_for_run(conn, run_id).await?.is_some();
+    let recorded = recorded_end_for_run(conn, run_id).await?;
+    let retry_terminal = matches!(recorded, Some(RecordedEnd::RetryTerminal(_)));
     let mut turn_rows = conn
         .query(
             "SELECT t.id, t.state, t.job_id,
@@ -2642,7 +2655,7 @@ pub async fn settle_stranded_turns(
             turn_id,
             outcome,
         };
-        if !retry_terminal
+        if recorded.is_none()
             && settlement == StaleRunSettlement::HostRestart
             && turn_state == "running"
             && owns_held_call(conn, &turn_id).await?
@@ -2668,7 +2681,9 @@ pub async fn settle_stranded_turns(
             settled.push(settled_as(turn_id, SettledTurnOutcome::YieldedForHeldCall));
             continue;
         }
-        if (retry_terminal || settlement == StaleRunSettlement::Reaped) && turn_state == "running" {
+        if (recorded.is_some() || settlement == StaleRunSettlement::Reaped)
+            && turn_state == "running"
+        {
             let mut cancelled = conn
                 .query(
                     "UPDATE agent_waits
@@ -2710,6 +2725,11 @@ pub async fn settle_stranded_turns(
                     )
                 }
             }
+            (_, "running") if recorded == Some(RecordedEnd::HandedOff) => (
+                "complete",
+                Some("artifact_handoff"),
+                SettledTurnOutcome::HandedOff,
+            ),
             (StaleRunSettlement::HostRestart, "running") => (
                 "interrupted",
                 Some("host_restart"),

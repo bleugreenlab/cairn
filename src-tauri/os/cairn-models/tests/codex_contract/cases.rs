@@ -698,6 +698,38 @@ pub fn a_goal_set_active_mid_turn_starts_no_second_turn(env: &ContractEnv) -> Ca
     env.no_egress(c)
 }
 
+pub fn pausing_a_budget_limited_goal_answers_budget_limited(env: &ContractEnv) -> CaseResult {
+    let c = Check("pausing_a_budget_limited_goal_answers_budget_limited");
+    let mcp = fixture_mcp();
+    let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
+    let mut session = c.ok(env.open(&client, Open::new().mcp(mcp)), "opening a thread")?;
+    let mut stream = env.stream(&client);
+    let thread = session.thread_id.clone();
+
+    c.ok(
+        session.control().set_goal(
+            Some("Keep working until the goal is marked complete"),
+            Some(GoalStatus::Active),
+            Some(Some(1)),
+        ),
+        "setting a goal its first turn overspends",
+    )?;
+    goal_reaches(c, &mut stream, &thread, GoalStatus::BudgetLimited)?;
+    let paused = c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Paused), None),
+        "pausing the budget-limited goal",
+    )?;
+    c.that(paused.status == GoalStatus::BudgetLimited, || {
+        format!(
+            "pausing a budget-limited goal answered {:?}; revisit request_goal_pause",
+            paused.status
+        )
+    })?;
+    env.no_egress(c)
+}
+
 pub fn objectiveless_goal_set_on_goalless_thread(env: &ContractEnv) -> CaseResult {
     let c = Check("objectiveless_goal_set_on_goalless_thread");
     let mcp = fixture_mcp();

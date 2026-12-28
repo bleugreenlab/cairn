@@ -107,7 +107,8 @@ fn pause_goal_before_first_turn(
                 goal::GoalStatus::Paused | goal::GoalStatus::Complete
             ) =>
         {
-            set_goal_status(app_stdin, goal::GoalStatus::Paused)
+            request_goal_pause(app_stdin)?;
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -221,7 +222,7 @@ fn plan_goal_reactivation<'a>(
             claim.consume(owner);
         }
         if goal.status != goal::GoalStatus::Paused {
-            set_goal_status(app_stdin, goal::GoalStatus::Paused)?;
+            request_goal_pause(app_stdin)?;
         }
         return settled(GoalReactivationResult::StillPaused {
             cause: GoalPauseCause::OperatorOff,
@@ -310,8 +311,11 @@ pub fn scripted_owned_goal_stdin_for_test(
 pub enum FakeRefusal {
     Nothing,
     Pause,
+    PauseAnswered(&'static str),
+    PauseReplyLost,
     Activation,
     TurnStart,
+    Interrupt,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -349,10 +353,20 @@ pub fn fake_goal_control_for_test(
                         return Err(format!("scripted {refusal:?} refusal"));
                     }
                     let mut current = status.lock().unwrap();
-                    if let Some(next) = next {
-                        *current = Some(next.to_string());
+                    match (refusal, next) {
+                        (FakeRefusal::PauseAnswered(answer), Some("paused")) => {
+                            *current = Some(answer.to_string());
+                        }
+                        (_, Some(next)) => *current = Some(next.to_string()),
+                        (_, None) => {}
+                    }
+                    if refusal == FakeRefusal::PauseReplyLost && next == Some("paused") {
+                        return Err("scripted lost pause reply".to_string());
                     }
                     Ok(goal_reply(&current))
+                }
+                Some("turn/interrupt") if refusal == FakeRefusal::Interrupt => {
+                    Err("scripted turn/interrupt refusal".to_string())
                 }
                 Some("turn/start") if refusal == FakeRefusal::TurnStart => {
                     Err("scripted turn/start refusal".to_string())
@@ -541,7 +555,8 @@ pub fn reconcile_app_server_goal(
     }
 }
 
-pub(crate) struct DurableGoalPause {
+#[doc(hidden)]
+pub struct DurableGoalPause {
     previous_status: Option<goal::GoalStatus>,
     previous_claim: Option<GoalPause>,
     staked_claim: Option<GoalPause>,
@@ -558,8 +573,9 @@ fn pause_goal(
     if goal.status == goal::GoalStatus::Complete {
         return Ok(());
     }
-    set_goal_status(app_stdin, goal::GoalStatus::Paused)?;
-    claim.stake(intent);
+    if request_goal_pause(app_stdin)? == Some(goal::GoalStatus::Paused) {
+        claim.stake(intent);
+    }
     Ok(())
 }
 
@@ -577,7 +593,8 @@ pub(crate) fn pause_app_server_goal_for_handoff(
     Ok(true)
 }
 
-pub(crate) fn pause_app_server_goal_for_durable_wait(
+#[doc(hidden)]
+pub fn pause_app_server_goal_for_durable_wait(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
     intent: PauseIntent,
@@ -590,23 +607,30 @@ pub(crate) fn pause_app_server_goal_for_durable_wait(
     };
     let previous_status = app_stdin.get_goal()?.map(|goal| goal.status);
     let previous_claim = claim.inspect();
+    let mut current_status = previous_status;
     if let Some(status) = previous_status.filter(|status| {
         !matches!(
             status,
             goal::GoalStatus::Paused | goal::GoalStatus::Complete
         )
     }) {
-        if let Err(error) = set_goal_status(app_stdin, goal::GoalStatus::Paused) {
-            if let Err(rollback_error) = restore_nonterminal_goal_status(app_stdin, status) {
-                claim.stake(PauseIntent::Stake(GoalPause::Interrupted));
-                return Err(format!(
-                    "{error}; native goal rollback also failed: {rollback_error}"
-                ));
+        current_status = match request_goal_pause(app_stdin) {
+            Ok(current) => current,
+            Err(RefusedGoalPause {
+                error,
+                may_still_land,
+            }) => {
+                if let Err(rollback_error) = undo_goal_pause(app_stdin, status, may_still_land) {
+                    claim.stake(PauseIntent::Stake(GoalPause::Interrupted));
+                    return Err(format!(
+                        "{error}; native goal rollback also failed: {rollback_error}"
+                    ));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
     }
-    if previous_status.is_some_and(|status| status != goal::GoalStatus::Complete) {
+    if current_status == Some(goal::GoalStatus::Paused) {
         claim.stake(intent);
     }
     Ok(Some(DurableGoalPause {
@@ -616,7 +640,8 @@ pub(crate) fn pause_app_server_goal_for_durable_wait(
     }))
 }
 
-pub(crate) fn restore_app_server_goal_after_failed_durable_wait(
+#[doc(hidden)]
+pub fn restore_app_server_goal_after_failed_durable_wait(
     stdin: &mut dyn crate::agent_process::process::SessionControl,
     claim: &mut GoalPauseClaim,
     pause: Option<DurableGoalPause>,
@@ -639,13 +664,7 @@ pub(crate) fn restore_app_server_goal_after_failed_durable_wait(
             goal::GoalStatus::Paused | goal::GoalStatus::Complete
         )
     }) {
-        if app_stdin
-            .get_goal()?
-            .is_none_or(|goal| goal.status == goal::GoalStatus::Complete)
-        {
-            return Ok(());
-        }
-        set_goal_status(app_stdin, status)?;
+        undo_goal_pause(app_stdin, status, false)?;
     }
     claim.rollback(&pause.staked_claim, pause.previous_claim);
     Ok(())
@@ -662,6 +681,66 @@ fn restore_nonterminal_goal_status(
         return Ok(());
     }
     set_goal_status(app_stdin, status)
+}
+
+struct RefusedGoalPause {
+    error: String,
+    may_still_land: bool,
+}
+
+impl From<RefusedGoalPause> for String {
+    fn from(refused: RefusedGoalPause) -> Self {
+        refused.error
+    }
+}
+
+// WHY: A pause whose reply was lost can land after this read, so a goal that still reads active is
+// written too: the later write undoes it.
+fn undo_goal_pause(
+    app_stdin: &cairn_models::session::codex::CodexControl,
+    previous: goal::GoalStatus,
+    may_still_land: bool,
+) -> Result<(), String> {
+    if app_stdin.get_goal()?.is_some_and(|goal| {
+        goal.status == goal::GoalStatus::Paused
+            || (may_still_land && goal.status == goal::GoalStatus::Active)
+    }) {
+        set_goal_status(app_stdin, previous)?;
+    }
+    Ok(())
+}
+
+// WHY: Codex answers with the row it re-reads after the write, which can hold a status the goal
+// reached by itself meanwhile, and it keeps `budgetLimited` when asked to pause. It continues only
+// an active goal, so every other status satisfies the request.
+fn request_goal_pause(
+    app_stdin: &cairn_models::session::codex::CodexControl,
+) -> Result<Option<goal::GoalStatus>, RefusedGoalPause> {
+    let current = match app_stdin.set_goal(None, Some(goal::GoalStatus::Paused), None) {
+        Ok(updated) => Some(updated.status),
+        Err(error) => match app_stdin.get_goal() {
+            Ok(goal)
+                if goal
+                    .as_ref()
+                    .is_none_or(|goal| goal.status != goal::GoalStatus::Active) =>
+            {
+                goal.map(|goal| goal.status)
+            }
+            _ => {
+                return Err(RefusedGoalPause {
+                    error,
+                    may_still_land: true,
+                })
+            }
+        },
+    };
+    if current == Some(goal::GoalStatus::Active) {
+        return Err(RefusedGoalPause {
+            error: "Codex goal pause was not acknowledged: the goal is still active".to_string(),
+            may_still_land: false,
+        });
+    }
+    Ok(current)
 }
 
 fn set_goal_status(

@@ -23,94 +23,119 @@ pub async fn settle_run(
     run_id: &str,
     to: RunStatus,
 ) -> Result<(RunStatus, serde_json::Value), TransitionError> {
-    let refusal = |from: String, reason: String| TransitionError {
+    let run_id_owned = run_id.to_string();
+    let settled = db
+        .write(|conn| {
+            let run_id = run_id_owned.clone();
+            let to = to.clone();
+            Box::pin(async move { settle_run_conn(conn, &run_id, &to).await })
+        })
+        .await
+        .map_err(|error| {
+            refusal(
+                run_id,
+                &to,
+                "unknown".to_string(),
+                format!("DB error: {error}"),
+            )
+        })??;
+    let change = settled_run_change(db, run_id, &to, &settled).await;
+    Ok((settled.from, change))
+}
+
+fn refusal(run_id: &str, to: &RunStatus, from: String, reason: String) -> TransitionError {
+    TransitionError {
         entity: "run",
         id: run_id.to_string(),
         from,
         to: to.to_string(),
         reason,
+    }
+}
+
+pub struct SettledRun {
+    from: RunStatus,
+    admission_withdrawn: bool,
+}
+
+pub async fn settle_run_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    run_id: &str,
+    to: &RunStatus,
+) -> cairn_db::storage::DbResult<Result<SettledRun, TransitionError>> {
+    // WHY: the status is read inside the write so two concurrent settlers cannot both
+    // see `live`; the loser re-reads the settled status and is refused.
+    let mut rows = conn
+        .query("SELECT status FROM runs WHERE id = ?1 LIMIT 1", (run_id,))
+        .await?;
+    let current = match rows.next().await? {
+        Some(row) => row.opt_text(0)?,
+        None => None,
     };
-    let run_id_owned = run_id.to_string();
-    let outcome = db
-        .write(|conn| {
-            let run_id = run_id_owned.clone();
-            let to = to.clone();
-            Box::pin(async move {
-                // WHY: the status is read inside the write so two concurrent settlers cannot both
-                // see `live`; the loser re-reads the settled status and is refused.
-                let mut rows = conn
-                    .query(
-                        "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
-                        (run_id.as_str(),),
-                    )
-                    .await?;
-                let current = match rows.next().await? {
-                    Some(row) => row.opt_text(0)?,
-                    None => None,
-                };
-                let from = match cairn_workflow_core::run::run_settlement(current.as_deref(), &to)
-                {
-                    Ok(from) => from,
-                    Err(refusal) => return Ok(Err((refusal.from, refusal.reason))),
-                };
+    drop(rows);
+    let from = match cairn_workflow_core::run::run_settlement(current.as_deref(), to) {
+        Ok(from) => from,
+        Err(refused) => return Ok(Err(refusal(run_id, to, refused.from, refused.reason))),
+    };
 
-                let now = chrono::Utc::now().timestamp();
-                let mut admission_withdrawn = false;
-                match to {
-                    RunStatus::Live => {
-                        conn.execute(
-                            "UPDATE runs SET status = ?1, started_at = ?2, updated_at = ?3 WHERE id = ?4",
-                            params![to.to_string(), now, now, run_id.as_str()],
-                        )
-                        .await?;
-                    }
-                    RunStatus::Exited | RunStatus::Crashed => {
-                        conn.execute(
-                            "UPDATE runs SET status = ?1, exited_at = ?2, updated_at = ?3 WHERE id = ?4",
-                            params![to.to_string(), now, now, run_id.as_str()],
-                        )
-                        .await?;
-                        if let Some(withdrawn) =
-                            cairn_db::storage::withdraw_queued_ordinary_admission(
-                                conn,
-                                &run_id,
-                                &format!("run {to} before admission"),
-                                now,
-                            )
-                            .await?
-                        {
-                            admission_withdrawn = true;
-                            cairn_attention::push::return_withdrawn_delivery_conn(
-                                conn, &withdrawn,
-                            )
-                            .await;
-                        }
-                    }
-                    RunStatus::Starting => {
-                        conn.execute(
-                            "UPDATE runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                            params![to.to_string(), now, run_id.as_str()],
-                        )
-                        .await?;
-                    }
-                }
-                Ok(Ok((from, admission_withdrawn)))
-            })
-        })
-        .await
-        .map_err(|error| refusal("unknown".to_string(), format!("DB error: {error}")))?;
-    let (from, admission_withdrawn) = outcome.map_err(|(from, reason)| refusal(from, reason))?;
+    let now = chrono::Utc::now().timestamp();
+    let mut admission_withdrawn = false;
+    match to {
+        RunStatus::Live => {
+            conn.execute(
+                "UPDATE runs SET status = ?1, started_at = ?2, updated_at = ?3 WHERE id = ?4",
+                params![to.to_string(), now, now, run_id],
+            )
+            .await?;
+        }
+        RunStatus::Exited | RunStatus::Crashed => {
+            conn.execute(
+                "UPDATE runs SET status = ?1, exited_at = ?2, updated_at = ?3 WHERE id = ?4",
+                params![to.to_string(), now, now, run_id],
+            )
+            .await?;
+            if let Some(withdrawn) = cairn_db::storage::withdraw_queued_ordinary_admission(
+                conn,
+                run_id,
+                &format!("run {to} before admission"),
+                now,
+            )
+            .await?
+            {
+                admission_withdrawn = true;
+                cairn_attention::push::return_withdrawn_delivery_conn(conn, &withdrawn).await;
+            }
+        }
+        RunStatus::Starting => {
+            conn.execute(
+                "UPDATE runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![to.to_string(), now, run_id],
+            )
+            .await?;
+        }
+    }
+    Ok(Ok(SettledRun {
+        from,
+        admission_withdrawn,
+    }))
+}
 
-    // WHY: signal only after the withdrawal commits; an earlier signal lets the admission
-    // cache refill from the queue as it stood before the withdrawal.
-    if admission_withdrawn {
+// WHY: call only after the settlement commits; an earlier signal lets the admission cache refill
+// from the queue as it stood before the withdrawal.
+pub async fn settled_run_change(
+    db: &LocalDb,
+    run_id: &str,
+    to: &RunStatus,
+    settled: &SettledRun,
+) -> serde_json::Value {
+    if settled.admission_withdrawn {
         db.provider_admission_changed();
     }
     let mut change = cairn_db::changes::run_db_change_for_id(db, run_id, "update").await;
     if to.is_terminal() {
         change["priority"] = serde_json::Value::from("urgent");
     }
-    Ok((from, change))
+    change
 }
 
 pub async fn set_exit_reason(db: &LocalDb, run_id: &str, reason: &str) -> Result<(), String> {

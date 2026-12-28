@@ -27,6 +27,10 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 const UNCERTAIN_DRAIN_AT: usize = 3;
 
+const RELEASE_CONFIRM_POLL: Duration = Duration::from_millis(20);
+
+const RELEASE_CONFIRM_RETRY: Duration = Duration::from_secs(1);
+
 pub const SHARD_THREADS: usize = 64;
 
 pub const THREAD_START_BUCKETS_MS: [u64; 7] = [5, 25, 100, 500, 2_000, 10_000, 60_000];
@@ -344,6 +348,9 @@ fn run_release_job(job: ReleaseJob) {
         match &unsubscribed {
             Ok(status) => {
                 log::debug!("codex pool: released thread {thread_id} ({status:?})");
+                if let Some(watched) = stats.watched.get(&generation) {
+                    watched.store(true, Ordering::SeqCst);
+                }
                 if ours {
                     slots.remove(&thread_id);
                 }
@@ -392,6 +399,7 @@ struct ServerStats {
     last_activity: Option<Instant>,
     released: HashMap<String, Instant>,
     uncertain: HashMap<String, Instant>,
+    watched: HashMap<u64, Arc<AtomicBool>>,
     confirmed_unloads: u64,
     last_unload_after_secs: Option<u64>,
     thread_starts: [u64; THREAD_START_BUCKETS_MS.len() + 1],
@@ -499,6 +507,35 @@ impl PooledAppServer {
     }
 
     fn queue_release(&self, job: ReleaseJob) {
+        let Err(unqueued) = self.send_release(job) else {
+            return;
+        };
+        let ReleaseJob::Release {
+            threads,
+            thread_id,
+            generation,
+            owed,
+            stats,
+            ..
+        } = unqueued
+        else {
+            return;
+        };
+        // WHY: nothing retries a slot left releasing, so the owed work goes back to the sweep.
+        let mut slots = lock(&threads);
+        if matches!(
+            slots.get(&thread_id),
+            Some(ThreadSlot::Releasing { generation: g }) if *g == generation
+        ) {
+            slots.insert(
+                thread_id.clone(),
+                ThreadSlot::Uncertain { generation, owed },
+            );
+            lock(&stats).uncertain.insert(thread_id, Instant::now());
+        }
+    }
+
+    fn send_release(&self, job: ReleaseJob) -> Result<(), ReleaseJob> {
         let mut releaser = lock(&self.releaser);
         if releaser.is_none() {
             let (sender, jobs) = crossbeam_channel::unbounded::<ReleaseJob>();
@@ -516,13 +553,18 @@ impl PooledAppServer {
                         "codex pool: could not start {}'s release worker: {error}",
                         self.id
                     );
-                    return;
+                    return Err(job);
                 }
             }
         }
-        if let Some(sender) = releaser.as_ref() {
-            let _ = sender.send(job);
-        }
+        let Some(sender) = releaser.as_ref() else {
+            return Err(job);
+        };
+        sender.send(job).map_err(|unsent| {
+            log::error!("codex pool: {}'s release worker is gone", self.id);
+            *releaser = None;
+            unsent.into_inner()
+        })
     }
 
     fn release_job(
@@ -1389,6 +1431,17 @@ impl PooledAttachment {
         self.release_within(RELEASE_STEP);
     }
 
+    pub fn watch_release(self: &Arc<Self>) -> ReleaseWatch {
+        let confirmed = Arc::new(AtomicBool::new(false));
+        lock(&self.server.stats)
+            .watched
+            .insert(self.identity.generation, confirmed.clone());
+        ReleaseWatch {
+            attachment: self.clone(),
+            confirmed,
+        }
+    }
+
     fn release_within(&self, step: Duration) {
         let server = &self.server;
         if server.is_closed() || server.is_lost() {
@@ -1435,6 +1488,62 @@ impl PooledAttachment {
 
     pub fn standing_token_refusal(&self) -> Option<String> {
         self.server.host.standing_token_refusal()
+    }
+}
+
+// WHY: losing or closing a server also empties its slots, so only the release worker's own
+// confirmation says the thread stopped.
+#[must_use = "a release is watched only while this lives"]
+pub struct ReleaseWatch {
+    attachment: Arc<PooledAttachment>,
+    confirmed: Arc<AtomicBool>,
+}
+
+impl ReleaseWatch {
+    // WHY: the sweep retries an unconfirmed release only every 30 s, so the waiter retries it.
+    pub fn confirmed_within(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        let PooledAttachment {
+            server, identity, ..
+        } = &*self.attachment;
+        loop {
+            let releasing = match lock(&server.threads).get(&identity.thread_id) {
+                Some(ThreadSlot::Releasing { generation }) => {
+                    (*generation == identity.generation).then_some(true)
+                }
+                Some(ThreadSlot::Uncertain { generation, .. }) => {
+                    (*generation == identity.generation).then_some(false)
+                }
+                Some(ThreadSlot::Attached {
+                    identity: attached, ..
+                }) => (attached.generation == identity.generation).then_some(false),
+                _ => None,
+            };
+            if self.confirmed.load(Ordering::SeqCst) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(releasing) = releasing.filter(|_| !left.is_zero()) else {
+                return false;
+            };
+            if server.is_closed() || server.is_lost() {
+                return false;
+            }
+            if releasing {
+                std::thread::sleep(RELEASE_CONFIRM_POLL.min(left));
+            } else {
+                std::thread::sleep(RELEASE_CONFIRM_RETRY.min(left));
+                self.attachment.release();
+            }
+        }
+    }
+}
+
+impl Drop for ReleaseWatch {
+    fn drop(&mut self) {
+        lock(&self.attachment.server.stats)
+            .watched
+            .remove(&self.attachment.identity.generation);
     }
 }
 

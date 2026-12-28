@@ -33,6 +33,12 @@ impl GoalTurnFence {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedHandoff {
+    ProcessGone,
+    ProcessRemains,
+}
+
 pub trait CodexHost: Send + Sync {
     fn transcripts(&self) -> &dyn crate::transcripts::TranscriptHost;
     fn error(&self, message: &str);
@@ -62,6 +68,12 @@ pub trait CodexHost: Send + Sync {
         identity: &ProcessIdentity,
         owner: Option<&ProcessTurnOwner>,
     ) -> bool;
+    fn handoff_refused(
+        &self,
+        identity: &ProcessIdentity,
+        owner: Option<&ProcessTurnOwner>,
+        evidence: &str,
+    ) -> RefusedHandoff;
     fn watchdog_arm_failed(&self, evidence: &str) -> Result<(), String>;
 
     fn recover_watchdog(
@@ -1865,10 +1877,10 @@ impl CodexRuntime {
                                 "Codex terminal handoff refused because its goal could not be paused and its turn interrupted: {error}"
                             );
                             log::error!("{evidence} (run {run_id})");
-                            if boundary_owner.as_ref().is_some_and(|owner| host.process_state.is_turn_owner_current(owner)) {
-                                host.host.error(&evidence);
+                            match host.host.handoff_refused(&registration, boundary_owner.as_ref(), &evidence) {
+                                RefusedHandoff::ProcessRemains => continue,
+                                RefusedHandoff::ProcessGone => break,
                             }
-                            break;
                         }
                         terminal_tool_suspended = true;
                         finalize_streaming(
