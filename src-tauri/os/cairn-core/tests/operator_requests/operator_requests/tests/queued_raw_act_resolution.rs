@@ -139,7 +139,9 @@ async fn seed_scratch() -> SeededScratch {
         .transport
         .with_protocol(Some(PeerProtocol::CURRENT));
 
-    let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id)
+        .await
+        .unwrap();
     let written = replica::prepare(
         &builder.replicas,
         Some(&builder.transport),
@@ -1529,7 +1531,9 @@ async fn a_refused_default_sandbox_run_is_rerun_only_while_its_accepted_scratch_
         .await
         .unwrap()
         .unwrap();
-    let ceiling = owner::ceiling_bytes(orch, &seed.scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(orch, &seed.scratch.project_id)
+        .await
+        .unwrap();
     let other = Replicas::new(seed.temp.path().join("other-writer"));
     let transport = seed
         .builder
@@ -1654,7 +1658,9 @@ async fn a_replacement_runner_resends_only_the_wait_whose_rebuilt_grant_matches_
     );
     drop(unrun);
 
-    let ceiling = owner::ceiling_bytes(&seed.orch, &seed.scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(&seed.orch, &seed.scratch.project_id)
+        .await
+        .unwrap();
     let builder = &seed.builder;
     let later = replica::prepare(
         &builder.replicas,
@@ -1739,7 +1745,9 @@ async fn accepted_scratch_waiter_uses_its_pinned_tree_and_publishes_only_its_del
     let home = seed.temp.path().join(ACCEPTED_EXECUTOR);
     let root = cairn_common::executor_paths::ExecutorPaths::new(&home).scratch_trees();
     let replicas = Replicas::new(root);
-    let ceiling = owner::ceiling_bytes(orch, &seed.scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(orch, &seed.scratch.project_id)
+        .await
+        .unwrap();
     let warm = replica::prepare(
         &replicas,
         Some(&seed.builder.transport),

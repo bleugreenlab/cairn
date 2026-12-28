@@ -98,17 +98,16 @@ use cairn_fleet::connection::ExecutorConnectionState;
 use cairn_fleet::connection::{executor_public_name, ConnectionsGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use cairn_common::executor_protocol::CellUnavailableReason;
 pub(crate) use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, CommandResourceIdentity, MutationDelta, MutationPolicy,
     PlacementWorkClass,
 };
-use cairn_common::executor_protocol::{CellUnavailableReason, ProjectPlacementRequirements};
-use cairn_common::toolchain_requirements::project_placement_requirements;
 pub(crate) use cairn_common::wire_vocabulary::CellPriority;
 
 mod colocated;

@@ -31,7 +31,7 @@ pub async fn put(
     let lock = orch.object_plane.scratch.lock(scratch_id);
     let _held = lock.lock().await;
     let mut scratch = load_open(orch, scratch_id).await?;
-    let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await?;
     let head = cas::ensure(orch, &mut scratch).await?;
     let changes: Vec<_> = files
         .iter()
@@ -217,7 +217,7 @@ pub async fn put_checked(
         }
     }
 
-    let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(orch, &scratch.project_id).await?;
     let head =
         if options.dry_run && scratch.manifest_digest.is_none() && scratch.head_commit.is_none() {
             Arc::default()

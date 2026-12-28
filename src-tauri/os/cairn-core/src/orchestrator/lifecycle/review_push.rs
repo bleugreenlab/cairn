@@ -983,10 +983,10 @@ pub(super) async fn bounded_candidate_is_due(
             && (loaded
                 .as_ref()
                 .is_some_and(|loaded| loaded.workspace_policy.is_some())
-                || crate::config::project_settings::load_execution_project_policy(
-                    &config.source(),
-                )
-                .is_ok()));
+                || config
+                    .live_config(&orch.config_dir)
+                    .and_then(|live| live.execution_policy())
+                    .is_ok()));
     }
     if candidate.failure_kind
         == crate::execution::checks::CheckFailureKind::UnknownExecutorName.as_str()
@@ -1019,15 +1019,17 @@ pub(super) async fn bounded_candidate_is_due(
         .and_then(|loaded| loaded.workspace_policy.as_ref());
     let capacity =
         candidate.failure_kind == crate::execution::checks::CheckFailureKind::Capacity.as_str();
-    let occupancy = capacity.then(|| {
-        crate::execution::checks::review_placement_occupancy(
-            orch,
-            &coords.project_id,
-            &coords.repository_path,
-            workspace_policy,
-            &question,
-        )
-    });
+    let occupancy = capacity
+        .then(|| {
+            crate::execution::checks::review_placement_occupancy(
+                orch,
+                &coords.project_id,
+                &coords.repository_path,
+                workspace_policy,
+                &question,
+            )
+        })
+        .transpose()?;
     let scopes = crate::execution::checks_turn_end::review_infra_scopes(
         orch,
         &coords.project_id,

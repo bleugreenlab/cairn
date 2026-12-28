@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use cairn_config::allotment::{
     model_ref, parse_allotment, AllotmentEntry, ModelsConfig, PoolKind, Rung,
 };
-use cairn_config::project_settings::{convert_project_tiers, load_project_settings_read_only};
-use cairn_config::project_source::ProjectConfigSource;
+use cairn_config::project_settings::{convert_project_tiers, ProjectSettingsFile};
 use cairn_config::settings::{
     convert_settings_tiers, get_settings_path, load_settings_file, RETIRED_GRID_FILE,
 };
@@ -475,10 +474,40 @@ impl Orchestrator {
                 )
             })
             .transpose()?;
-        let source = project.as_ref().map(|project| project.source());
-        let project_config = source
+        let live = match project
             .as_ref()
-            .map(cairn_config::project_settings::source_config_path);
+            .map(|project| project.live_config(&self.config_dir))
+            .transpose()
+        {
+            Ok(live) => live,
+            Err(error) => {
+                log::warn!("Ignoring unavailable project model defaults: {error}");
+                return self.read_effective_models(None);
+            }
+        };
+        let read = || {
+            let settings = match live
+                .as_ref()
+                .map(|config| config.settings_in_force())
+                .transpose()
+            {
+                Ok(settings) => settings,
+                Err(error) => {
+                    log::warn!("Ignoring invalid project model defaults: {error}");
+                    None
+                }
+            };
+            self.read_effective_models(settings.as_ref())
+        };
+        if live
+            .as_ref()
+            .is_some_and(|config| config.origin_branch().is_some())
+        {
+            return read();
+        }
+        let project_config = project
+            .as_ref()
+            .map(|project| cairn_config::project_settings::source_config_path(&project.source()));
         let mut files = vec![
             get_settings_path(&self.config_dir),
             self.config_dir.join(RETIRED_GRID_FILE),
@@ -486,14 +515,12 @@ impl Orchestrator {
                 .join(cairn_config::settings::RETIRED_LEVELS_FILE),
         ];
         files.extend(project_config.clone());
-        self.models_memo.get(project_config, &files, || {
-            self.read_effective_models(source.as_ref())
-        })
+        self.models_memo.get(project_config, &files, read)
     }
 
     fn read_effective_models(
         &self,
-        project: Option<&ProjectConfigSource<'_>>,
+        project: Option<&ProjectSettingsFile>,
     ) -> Result<ModelsConfig, String> {
         let settings = self.get_settings();
         let workspace_file = || load_settings_file(&self.config_dir).unwrap_or_default();
@@ -501,12 +528,11 @@ impl Orchestrator {
             Some(models) => models.clone(),
             None => convert_settings_tiers(&workspace_file(), &settings.enabled_providers).models,
         };
-        if let Some(project) = project {
-            let file = load_project_settings_read_only(project);
+        if let Some(file) = project {
             let overlay = match &file.models {
                 Some(overlay) => Some(overlay.clone()),
                 None => convert_project_tiers(
-                    &file,
+                    file,
                     &cairn_config::settings::workspace_legacy_grid(&self.config_dir)?,
                     &settings.enabled_providers,
                 )

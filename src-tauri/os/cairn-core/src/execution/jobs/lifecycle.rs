@@ -1858,6 +1858,7 @@ where
         ),
     )?;
     let (s, r) = (store.to_path_buf(), repo_path.to_path_buf());
+    let recorded_default = default.clone();
     let jj_preserved = jj.preserving_import_bookmarks(preserved);
     let reserved = orch
         .admit_store_import(&store_guard, None)
@@ -1877,6 +1878,19 @@ where
             Ok(())
         },
     ))?;
+    if let Some(branch) = recorded_default.as_deref() {
+        run_db_borrowed(async {
+            crate::projects::crud::reconcile_recorded_default_branch(
+                orch,
+                &journal,
+                &job.project_id,
+                branch,
+                &store_guard,
+            )
+            .await;
+            Ok(())
+        })?;
+    }
     let jj = &scoped;
 
     let admit_new = |name: &str| -> Result<(), String> {

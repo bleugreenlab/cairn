@@ -234,7 +234,9 @@ async fn handle_branch_push(
             )
             .await;
         }
-        return Ok(BranchPushOutcome::Default(outcome));
+        if outcome != crate::projects::remote::PushRemoteSyncOutcome::IgnoredNonDefaultRef {
+            return Ok(BranchPushOutcome::Default(outcome));
+        }
     }
     let Some(project) = cairn_core_base::projects::remote::find_project_by_remote_full_name(
         &orch.db.local,
@@ -246,20 +248,23 @@ async fn handle_branch_push(
     else {
         return Ok(BranchPushOutcome::NoMatchingProject);
     };
-    let default_branch = project
-        .default_branch
-        .clone()
-        .unwrap_or_else(|| push.default_branch.clone());
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project.id)
         .await
         .map_err(|error| error.to_string())?;
+    let default_branch = crate::orchestrator::base_advance::load_project_default_branch(
+        &db,
+        &orch.config_dir,
+        &project.id,
+    )
+    .await?
+    .ok_or_else(|| format!("project {} is gone", project.id))?;
     let tracked = crate::orchestrator::base_advance::load_tracked_base_branches(
         &db,
         &project.id,
         &default_branch,
     )
     .await?;
-    if !tracked.iter().any(|tracked| tracked == branch) {
+    if default_branch != branch && !tracked.iter().any(|tracked| tracked == branch) {
         return Ok(BranchPushOutcome::Untracked);
     }
     crate::orchestrator::base_branch_sync::observe_remote_tip(

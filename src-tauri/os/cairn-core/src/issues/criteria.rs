@@ -717,6 +717,7 @@ impl StartSource for StoreStartSource {
             let store_dir =
                 cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
             let merge = merge_commit.clone();
+            let config_dir = orch.config_dir.clone();
             let (base_commit, live_at) = tokio::task::spawn_blocking(move || {
                 let base_commit = merge.as_deref().and_then(|merge| {
                     cairn_core_base::jj::revset_commit_checked(
@@ -728,6 +729,22 @@ impl StartSource for StoreStartSource {
                     .flatten()
                 });
                 let live_at = match &config {
+                    Ok(config) if base_commit.is_none() && merge.is_none() => {
+                        let read = config
+                            .live_config(&config_dir)
+                            .and_then(|live| live.settings())
+                            .map(|settings| settings.live_at);
+                        live_at_from_declaration(read, "the effective project configuration")
+                    }
+                    Ok(config)
+                        if base_commit.is_none()
+                            && !matches!(config.has_origin(&config_dir), Ok(false)) =>
+                    {
+                        live_at_from_declaration(
+                            Err("the merge parent could not be resolved".into()),
+                            "the merge parent",
+                        )
+                    }
                     Ok(config) => live_at_at(
                         &config.source(),
                         &crate::config::tree_readers::JjStoreTree {
@@ -909,11 +926,19 @@ pub fn live_at_at(
     let Some(text) = text else {
         return LiveAtRead::default();
     };
-    match crate::config::project_settings::parse_project_settings(&text) {
-        Ok((settings, _)) => match LiveAt::parse(settings.live_at.as_deref()) {
+    live_at_from_declaration(
+        crate::config::project_settings::parse_project_settings(&text)
+            .map(|(settings, _)| settings.live_at),
+        &at,
+    )
+}
+
+fn live_at_from_declaration(declaration: Result<Option<String>, String>, at: &str) -> LiveAtRead {
+    match declaration {
+        Ok(declared) => match LiveAt::parse(declared.as_deref()) {
             Ok(kind) => LiveAtRead {
                 kind: Some(kind),
-                raw: settings.live_at,
+                raw: declared,
             },
             Err(value) => LiveAtRead {
                 kind: None,
@@ -922,7 +947,10 @@ pub fn live_at_at(
                 )),
             },
         },
-        Err(error) => unreadable(error),
+        Err(error) => LiveAtRead {
+            kind: None,
+            raw: Some(format!("config unreadable at {at}: {error}")),
+        },
     }
 }
 

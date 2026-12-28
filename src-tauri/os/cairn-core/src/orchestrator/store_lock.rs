@@ -1796,6 +1796,7 @@ impl Orchestrator {
         F: FnOnce() -> Result<T, String> + Send + 'static,
     {
         let project_id = project_id.to_string();
+        let orch = self.clone();
         cairn_common::task::spawn(async move {
             let store = guard.store_path().to_path_buf();
             let owed = owed_rows(&db, &project_id, &store).await?;
@@ -1808,6 +1809,8 @@ impl Orchestrator {
                 .and_then(|result| result);
             let after = read_owed_bookmarks(&store, &owed).await;
             resolve_fences(&db, &store, &bracket_id, before, after).await;
+            crate::projects::crud::announce_recorded_settings(&orch, &db, &project_id, &guard)
+                .await;
             result.map(|value| (guard, value))
         })
         .await

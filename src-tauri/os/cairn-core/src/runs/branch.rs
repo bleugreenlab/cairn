@@ -2103,10 +2103,13 @@ pub(crate) async fn project_context_by_id_in_db(
         ),
         None => None,
     };
-    let default_branch = crate::config::project_settings::effective_default_branch(
-        source.as_ref().map(|context| context.source()).as_ref(),
-        stored_default.as_deref(),
-    );
+    let default_branch = match source {
+        Some(context) => context.effective_live_default_branch(home)?,
+        None => crate::config::project_settings::effective_default_branch(
+            None,
+            stored_default.as_deref(),
+        ),
+    };
     Ok(ProjectBranchContext {
         project_id: project_id.to_string(),
         label: format!("{name} ({key})"),

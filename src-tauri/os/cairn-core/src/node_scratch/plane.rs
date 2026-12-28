@@ -359,7 +359,9 @@ async fn begin(
                 .await
                 .map_err(unavailable)?;
             orch.object_plane.scratch.expire_uploads(now_ms());
-            let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
+            let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id)
+                .await
+                .map_err(unavailable)?;
             let config_dir = orch.config_dir.clone();
             let planned = {
                 let scratch = scratch.clone();
@@ -502,7 +504,9 @@ async fn complete(
             legacy::project(&orch, &mut scratch, &canonical)
                 .await
                 .map_err(unavailable)?;
-            let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
+            let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id)
+                .await
+                .map_err(unavailable)?;
             let (changes, writer, packs) = orch
                 .object_plane
                 .scratch

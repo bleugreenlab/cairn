@@ -960,8 +960,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
         &project_id,
     )
     .await?;
-    let config =
-        cairn_core::config::project_settings::load_project_settings_read_only(&context.source());
+    let config = context.live_config(&orch.config_dir)?.settings()?;
     let references = config.references.clone().unwrap_or_default();
     let statuses = cairn_core::references::list_reference_status(&orch.config_dir, &references);
     if statuses.is_empty() {
@@ -1833,8 +1832,7 @@ pub(super) async fn read_project_references(
         &project_id,
     )
     .await?;
-    let config =
-        cairn_core::config::project_settings::load_project_settings_read_only(&context.source());
+    let config = context.live_config(&orch.config_dir)?.settings()?;
     let references = config.references.clone().unwrap_or_default();
     let statuses = cairn_core::references::list_reference_status(&orch.config_dir, &references);
 
@@ -1871,8 +1869,7 @@ pub(super) async fn read_project_reference(
         &project_id,
     )
     .await?;
-    let config =
-        cairn_core::config::project_settings::load_project_settings_read_only(&context.source());
+    let config = context.live_config(&orch.config_dir)?.settings()?;
     let references = config.references.clone().unwrap_or_default();
     let Some(reference) = references.iter().find(|reference| reference.name == name) else {
         return Err(format!(
@@ -2003,10 +2000,7 @@ pub(super) async fn read_project_settings(
         &project_id,
     )
     .await?;
-    use cairn_core::config::project_settings::{
-        load_project_settings_strict, resolve_default_branch, ProjectConfigError,
-        ProjectSettingsFile,
-    };
+    use cairn_core::config::project_source::ConfigRevision;
 
     let mut out = format!("# Project settings — {}\n\n", lookup);
     out.push_str(&format!("- repoPath: `{}`\n", repo_path));
@@ -2027,19 +2021,30 @@ pub(super) async fn read_project_settings(
         out.push_str("- upstream: not registered\n");
     }
 
-    let (config, config_error) = match load_project_settings_strict(&context.source()) {
-        Ok((config, _)) => (Some(config), None),
-        Err(ProjectConfigError::Missing { .. }) => (Some(ProjectSettingsFile::default()), None),
-        Err(error) => (None, Some(error)),
-    };
-    let resolved_branch = match &config {
-        Some(config) => resolve_default_branch(config, default_branch.as_deref()),
-        None => default_branch.unwrap_or_else(|| "main".to_string()),
-    };
-    out.push_str(&format!("- defaultBranch: `{resolved_branch}`\n\n"));
-    if let Some(error) = config_error {
-        out.push_str(&format!("Invalid configuration: {error}\n\n"));
+    let live = context.live_config(&orch.config_dir);
+    if let Ok(live) = &live {
+        if let (Some(branch), ConfigRevision::InTreeCommit(commit)) =
+            (live.origin_branch(), &live.resolved().governing)
+        {
+            out.push_str(&format!(
+                "- configAuthority: `{branch}@origin` at `{commit}`\n"
+            ));
+            if live.checkout_differs() {
+                out.push_str(
+                    "- The checkout's `.cairn/config.yaml` differs and is not in effect.\n",
+                );
+            }
+        }
     }
+    let settings = live.and_then(|live| live.settings());
+    let resolved_branch = context
+        .effective_live_default_branch(&orch.config_dir)
+        .unwrap_or_else(|_| default_branch.unwrap_or_else(|| "main".to_string()));
+    out.push_str(&format!("- defaultBranch: `{resolved_branch}`\n\n"));
+    if let Err(error) = &settings {
+        out.push_str(&format!("Configuration unavailable: {error}\n\n"));
+    }
+    let config = settings.ok();
 
     if let Some(snapshot) = &context.workspace {
         if let Some(bytes) = snapshot.file("config.yaml")? {
@@ -2050,6 +2055,21 @@ pub(super) async fn read_project_settings(
     }
 
     if let Some(config) = &config {
+        if let Some(target) = config
+            .default_branch
+            .as_deref()
+            .filter(|target| *target != resolved_branch)
+        {
+            if let Some(reason) = cairn_core::projects::crud::recorded_default_branch_refusal(
+                &context,
+                &orch.config_dir,
+                config,
+            ) {
+                out.push_str(&format!(
+                    "Keeping `{resolved_branch}` instead of `{target}`: {reason}.\n\n"
+                ));
+            }
+        }
         out.push_str("## Contribution policy\n\n");
         let policy = match &config.contribution {
             Some(policy) => {

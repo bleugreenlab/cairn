@@ -541,101 +541,254 @@ pub async fn bootstrap_local_workspace(
 }
 
 pub(crate) async fn reconcile_default_branches(orch: &crate::orchestrator::Orchestrator) {
-    let db: &LocalDb = &orch.db.local;
-    let projects = match list_db(db).await {
-        Ok(projects) => projects,
-        Err(e) => {
-            log::warn!("default-branch backfill: failed to load projects: {e}");
-            return;
-        }
-    };
-    for project in projects {
-        if project.repo_path.is_empty() {
-            continue;
-        }
-        let repo_path = Path::new(&project.repo_path);
-        if !repo_path.exists() {
-            continue;
-        }
-        let stored = project.default_branch.unwrap_or_default();
-        let context = match crate::config::project_source_context::ProjectSourceContext::load_in(
-            db,
-            &orch.config_dir,
-            &project.id,
-        )
-        .await
-        {
-            Ok(context) => context,
-            Err(e) => {
-                log::warn!(
-                    "default-branch backfill: skipping project {}: {e}",
-                    project.id
-                );
+    for db in orch.db.all_dbs().await {
+        let projects = match list_db(&db).await {
+            Ok(projects) => projects,
+            Err(error) => {
+                log::warn!("default-branch reconciliation: cannot list projects: {error}");
                 continue;
             }
         };
-        let effective = crate::config::project_settings::effective_default_branch(
-            Some(&context.source()),
-            (!stored.is_empty()).then_some(stored.as_str()),
-        );
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
-        let declared =
-            crate::config::project_settings::load_project_settings_read_only(&context.source())
-                .default_branch;
-        let target = match declared {
-            Some(declared) => declared,
-            None => {
-                let Some((detected, source)) = detect_default_branch_with_source(repo_path) else {
-                    let _ = cairn_core_base::jj::declare_origin_authority(&store, &effective);
-                    continue;
-                };
-                // WHY: Startup may find the checkout on a feature branch; only remote-default evidence may replace the stored default.
-                if source != DefaultBranchSource::Authoritative {
-                    let _ = cairn_core_base::jj::declare_origin_authority(&store, &effective);
-                    continue;
-                }
-                detected
+        for project in projects {
+            if project.repo_path.is_empty() || !Path::new(&project.repo_path).exists() {
+                continue;
             }
-        };
-        if target == stored {
-            let _ = cairn_core_base::jj::declare_origin_authority(&store, &target);
-            continue;
+            if let Err(error) = reconcile_startup_default_branch(orch, &db, &project.id).await {
+                log::warn!("default-branch reconciliation for {}: {error}", project.id);
+            }
         }
+    }
+}
+
+async fn reconcile_startup_default_branch(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<(), String> {
+    use crate::config::project_source_context::ProjectSourceContext;
+    use crate::orchestrator::{BatchAdmission, StoreLockClass, STORE_LOCK_TIMEOUT};
+
+    let context = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &context.checkout);
+    if context.has_origin(&orch.config_dir)? {
+        let branch = context.stored_default_branch();
+        let reservation = orch
+            .reserve_branches(
+                &store,
+                &[&branch],
+                "startup default-branch reconciliation",
+                STORE_LOCK_TIMEOUT,
+            )
+            .await?;
         let guard = orch
             .acquire_jj_store_lock(
                 &store,
-                crate::orchestrator::StoreLockClass::Background,
-                format!(
-                    "startup default-branch reconcile for project {}",
-                    project.id
-                ),
+                StoreLockClass::Background,
+                "startup default-branch reconciliation",
             )
             .await;
-        match get_db(db, &project.id).await {
-            Ok(Some(current))
-                if current.default_branch.as_deref().unwrap_or_default() == stored => {}
-            Ok(_) => continue,
-            Err(e) => {
-                log::warn!(
-                    "default-branch backfill: failed to re-read project {}: {e}",
-                    project.id
-                );
-                continue;
+        orch.refuse_foreign_reservations(&guard, Some(&reservation))?;
+        let _permit = guard
+            .branch_write_permit(db, &reservation, project_id, &branch, BatchAdmission::None)
+            .await?;
+        reconcile_recorded_default_branch(orch, db, project_id, &branch, &guard).await;
+    } else {
+        let guard = orch
+            .acquire_jj_store_lock(
+                &store,
+                StoreLockClass::Background,
+                "startup default-branch reconciliation",
+            )
+            .await;
+        let current = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
+        if current.checkout == context.checkout && !current.has_origin(&orch.config_dir)? {
+            let target = current.effective_live_default_branch(&orch.config_dir)?;
+            if compare_and_set_default_branch(orch, db, &current, &guard, &target).await? {
+                emit_project_settings_changed(orch, project_id);
             }
         }
-        match set_default_branch_db(db, &guard, &project.id, &target).await {
-            Ok(()) => log::info!(
-                "default-branch backfill: corrected project {} default '{}' -> '{}'",
-                project.id,
-                stored,
-                target
-            ),
-            Err(e) => log::warn!(
-                "default-branch backfill: failed to persist default for project {}: {e}",
-                project.id
-            ),
-        }
     }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RecordedSettingsVersion {
+    branch: String,
+    commit: Option<String>,
+}
+
+pub(crate) fn emit_project_settings_changed(
+    orch: &crate::orchestrator::Orchestrator,
+    project_id: &str,
+) {
+    let _ = orch.services.emitter.emit(
+        "config-changed",
+        serde_json::json!({"entity_type": "project_settings", "project_id": project_id}),
+    );
+}
+
+pub(crate) async fn announce_recorded_settings(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    guard: &crate::orchestrator::JjStoreGuard,
+) {
+    let context = match crate::config::project_source_context::ProjectSourceContext::load_in(
+        db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(error) => {
+            log::debug!("recorded Settings of project {project_id} were not compared: {error}");
+            return;
+        }
+    };
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &context.checkout);
+    if store != guard.store_path() || !context.has_origin(&orch.config_dir).unwrap_or(false) {
+        return;
+    }
+    let branch = context.stored_default_branch();
+    let commit = cairn_core_base::jj::recorded_default_base(&store, &branch)
+        .ok()
+        .map(|base| base.commit);
+    let version = RecordedSettingsVersion { branch, commit };
+    let previous = orch
+        .announced_settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(project_id.to_string(), version.clone());
+    if previous.as_ref() != Some(&version) {
+        emit_project_settings_changed(orch, project_id);
+    }
+}
+
+pub fn validate_recorded_default_target(
+    context: &crate::config::project_source_context::ProjectSourceContext,
+    home: &Path,
+    target: &str,
+) -> Result<(), String> {
+    if !super::inspection::valid_branch(target) {
+        return Err(format!("invalid default branch name `{target}`"));
+    }
+    let destination = context.recorded_origin_config(home, target)?.settings()?;
+    if let Some(other) = destination
+        .default_branch
+        .as_deref()
+        .filter(|other| *other != target)
+    {
+        return Err(format!("`{target}@origin` declares `{other}` as its default branch; a destination must declare itself or no branch"));
+    }
+    Ok(())
+}
+
+pub fn recorded_default_branch_refusal(
+    context: &crate::config::project_source_context::ProjectSourceContext,
+    home: &Path,
+    settings: &crate::config::project_settings::ProjectSettingsFile,
+) -> Option<String> {
+    let target = settings.default_branch.as_deref()?;
+    match context.has_origin(home) {
+        Ok(false) => None,
+        Err(error) => Some(error),
+        Ok(true) => recorded_default_branch_target(context, home, target).err(),
+    }
+}
+
+fn recorded_default_branch_target(
+    context: &crate::config::project_source_context::ProjectSourceContext,
+    home: &Path,
+    target: &str,
+) -> Result<Option<String>, String> {
+    let current = context.stored_default_branch();
+    if target == current {
+        return Ok(None);
+    }
+    validate_recorded_default_target(context, home, target)
+        .map_err(|error| format!("`{current}@origin` declares `{target}`: {error}"))?;
+    Ok(Some(target.to_string()))
+}
+
+#[doc(hidden)]
+pub async fn reconcile_recorded_default_branch(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    recorded_branch: &str,
+    guard: &crate::orchestrator::JjStoreGuard,
+) {
+    let result = async {
+        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            db,
+            &orch.config_dir,
+            project_id,
+        )
+        .await?;
+        if !context.has_origin(&orch.config_dir)?
+            || cairn_core_base::jj::project_store_dir(&orch.config_dir, &context.checkout)
+                != guard.store_path()
+        {
+            return Ok::<_, String>(());
+        }
+        let branch = context.stored_default_branch();
+        cairn_core_base::jj::declare_origin_authority(guard.store_path(), &branch)?;
+        if branch != recorded_branch {
+            return Ok(());
+        }
+        let current = context.live_config(&orch.config_dir)?.settings()?;
+        if let Some(declared) = current.default_branch.as_deref() {
+            if let Some(target) =
+                recorded_default_branch_target(&context, &orch.config_dir, declared)?
+            {
+                compare_and_set_default_branch(orch, db, &context, guard, &target).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        log::warn!("default-branch reconciliation refused for project {project_id} on `{recorded_branch}@origin`: {error}");
+    }
+    announce_recorded_settings(orch, db, project_id, guard).await;
+}
+
+async fn compare_and_set_default_branch(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &LocalDb,
+    context: &crate::config::project_source_context::ProjectSourceContext,
+    guard: &crate::orchestrator::JjStoreGuard,
+    target: &str,
+) -> Result<bool, String> {
+    let stored = context.stored_default_branch.as_deref();
+    if stored == Some(target) {
+        return Ok(false);
+    }
+    let change = db
+        .execute(
+            "UPDATE projects SET default_branch = ?1
+         WHERE id = ?2 AND default_branch IS ?3 AND repo_path = ?4 AND config_source = ?5",
+            cairn_db::turso::params![
+                target,
+                context.project_id.as_str(),
+                stored,
+                context.checkout.to_string_lossy().as_ref(),
+                context.kind().as_str(),
+            ],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if change == 0 {
+        return Err("the project row changed during default-branch reconciliation".to_string());
+    }
+    orch.context_lists.forget_project_sources();
+    cairn_core_base::jj::declare_origin_authority(guard.store_path(), target)?;
+    log::info!(
+        "default-branch reconciliation changed project {} from {stored:?} to `{target}`",
+        context.project_id
+    );
+    Ok(true)
 }
 
 pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, CairnError> {
@@ -676,11 +829,22 @@ mod tests {
     }
 
     fn orchestrator_over(db: LocalDb) -> crate::orchestrator::Orchestrator {
+        orchestrator_emitting(db, Arc::default())
+    }
+
+    fn orchestrator_emitting(
+        db: LocalDb,
+        emitter: Arc<cairn_core_base::services::testing::CapturingEmitter>,
+    ) -> crate::orchestrator::Orchestrator {
         let root = tempdir().unwrap().keep();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         crate::orchestrator::Orchestrator::builder(
             Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(
+                cairn_core_base::services::testing::TestServicesBuilder::new()
+                    .with_emitter(emitter)
+                    .build(),
+            ),
             root,
             crate::surface_testing::surface_ports(),
         )
@@ -748,33 +912,52 @@ mod tests {
         assert!(!workspace.path().join(".git").exists());
     }
 
-    fn remote_and_local_repos(branch: &str) -> (tempfile::TempDir, tempfile::TempDir) {
-        let remote = tempdir().unwrap();
-        run_git(&["init", "-q", "-b", branch], remote.path()).unwrap();
-        run_git(&["config", "user.email", "t@e.com"], remote.path()).unwrap();
-        run_git(&["config", "user.name", "T"], remote.path()).unwrap();
-        std::fs::write(remote.path().join("f.txt"), "x\n").unwrap();
-        run_git(&["add", "-A"], remote.path()).unwrap();
-        run_git(&["commit", "-q", "-m", "init"], remote.path()).unwrap();
-
-        let local = tempdir().unwrap();
-        run_git(&["init", "-q", "-b", "main"], local.path()).unwrap();
-        let remote_url = remote.path().to_string_lossy().to_string();
-        run_git(
-            &["remote", "add", "origin", remote_url.as_str()],
-            local.path(),
-        )
-        .unwrap();
-        (remote, local)
-    }
-
     #[tokio::test]
-    async fn reconcile_default_branches_corrects_stale_main_and_is_idempotent() {
-        let db = migrated_db().await;
-        let (_remote, local) = remote_and_local_repos("staging");
-        let local_path = local.path().to_string_lossy().to_string();
+    async fn reconcile_default_branches_reads_recorded_origin_and_refuses_unsafe_switches() {
+        use cairn_core_base::jj;
 
-        let project = create_db(
+        let Some(binary) = jj::testing::jj_bin() else {
+            return;
+        };
+        let root = tempdir().unwrap();
+        let publisher = root.path().join("publisher");
+        let origin = root.path().join("origin");
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir(&publisher).unwrap();
+        git_stdout(&publisher, &["init", "-q", "-b", "main"]);
+        git_stdout(&publisher, &["config", "user.name", "Test"]);
+        git_stdout(
+            &publisher,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        std::fs::write(publisher.join("initial"), "initial\n").unwrap();
+        git_stdout(&publisher, &["add", "initial"]);
+        git_stdout(&publisher, &["commit", "-qm", "initial"]);
+        git_stdout(
+            &publisher,
+            &["clone", "-q", "--bare", ".", origin.to_str().unwrap()],
+        );
+        git_stdout(
+            &publisher,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git_stdout(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        git_stdout(&checkout, &["switch", "-qc", "feature"]);
+        std::fs::create_dir(checkout.join(".cairn")).unwrap();
+        let planted = checkout.join(".cairn/config.yaml");
+        std::fs::write(&planted, "defaultBranch: planted\n").unwrap();
+        let before_head = git_stdout(&checkout, &["rev-parse", "HEAD"]);
+        let before_index = git_stdout(&checkout, &["ls-files", "--stage"]);
+        let db = migrated_db().await;
+        create_db(
             &db,
             &FixedClock,
             &CreateProject {
@@ -783,27 +966,139 @@ mod tests {
                 id: Some("p".to_string()),
                 name: "p".to_string(),
                 key: "p".to_string(),
-                repo_path: local_path,
+                repo_path: checkout.to_string_lossy().into_owned(),
             },
         )
         .await
         .unwrap();
-        assert_eq!(project.default_branch.as_deref(), Some("main"));
-        let orch = orchestrator_over(db);
+        let emitter = Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+        let orch = orchestrator_emitting(db, emitter.clone());
+        let announced = || {
+            let events = emitter.events_named("config-changed");
+            assert!(events.iter().all(|event| *event
+                == serde_json::json!({"entity_type": "project_settings", "project_id": "p"})));
+            events.len()
+        };
+        let db = &orch.db.local;
+        let jj = jj::environment_with_binary(binary, &orch.config_dir);
+        let store = jj::project_store_dir(&orch.config_dir, &checkout);
+        jj::ensure_project_store_with_default(&jj, &store, &checkout, Some("main")).unwrap();
+        let read_branch = || get_db(db, "p");
+        let record = |branch| {
+            let tip = jj::fetch_origin_observation(&store, branch)
+                .unwrap()
+                .unwrap();
+            jj::record_default_origin_observation(&jj, &store, branch, &tip).unwrap();
+        };
+        let publish = |branch, bytes| {
+            std::fs::create_dir_all(publisher.join(".cairn")).unwrap();
+            std::fs::write(publisher.join(".cairn/config.yaml"), bytes).unwrap();
+            git_stdout(&publisher, &["add", ".cairn"]);
+            git_stdout(&publisher, &["commit", "-qm", "config"]);
+            git_stdout(&publisher, &["push", "-q", "origin", branch]);
+        };
+        let assert_branch = |branch: &str, row: DbProject| {
+            assert_eq!(row.default_branch.as_deref(), Some(branch));
+        };
 
+        record("main");
         reconcile_default_branches(&orch).await;
-        let corrected = get_db(&orch.db.local, "p").await.unwrap().unwrap();
-        assert_eq!(corrected.default_branch.as_deref(), Some("staging"));
+        assert_branch("main", read_branch().await.unwrap().unwrap());
+        publish("main", "defaultBranch: release\n");
+        record("main");
+        reconcile_default_branches(&orch).await;
+        assert_branch("main", read_branch().await.unwrap().unwrap());
 
+        git_stdout(&publisher, &["switch", "-qc", "release"]);
+        publish("release", "defaultBranch: main\n");
+        record("release");
         reconcile_default_branches(&orch).await;
-        let again = get_db(&orch.db.local, "p").await.unwrap().unwrap();
-        assert_eq!(again.default_branch.as_deref(), Some("staging"));
+        assert_branch("main", read_branch().await.unwrap().unwrap());
+
+        publish("release", "defaultBranch: [broken]\n");
+        record("release");
+        reconcile_default_branches(&orch).await;
+        assert_branch("main", read_branch().await.unwrap().unwrap());
+
+        publish("release", "defaultBranch: release\n");
+        record("release");
+        reconcile_default_branches(&orch).await;
+        assert_branch("release", read_branch().await.unwrap().unwrap());
+
+        git_stdout(&publisher, &["switch", "-qc", "next"]);
+        publish("next", "# no default declaration\n");
+        record("next");
+        git_stdout(&publisher, &["switch", "-q", "release"]);
+        publish("release", "defaultBranch: next\n");
+        let stale = crate::config::project_source_context::ProjectSourceContext::load_in(
+            db,
+            &orch.config_dir,
+            "p",
+        )
+        .await
+        .unwrap();
+        let guard = orch
+            .acquire_jj_store_lock(
+                &store,
+                crate::orchestrator::StoreLockClass::Background,
+                "record test origin",
+            )
+            .await;
+        let before = announced();
+        reconcile_recorded_default_branch(&orch, db, "p", "release", &guard).await;
+        assert_branch("release", read_branch().await.unwrap().unwrap());
+        assert_eq!(announced(), before, "nothing was recorded");
+        record("release");
+        reconcile_recorded_default_branch(&orch, db, "p", "release", &guard).await;
+        assert_branch("next", read_branch().await.unwrap().unwrap());
+        assert_eq!(announced(), before + 1, "commit and row change once");
+        record("release");
+        reconcile_recorded_default_branch(&orch, db, "p", "release", &guard).await;
+        assert_eq!(announced(), before + 1, "another branch is not in force");
+
+        git_stdout(&publisher, &["switch", "-q", "next"]);
+        publish("next", "setupCommands: [");
+        git_stdout(&checkout, &["fetch", "-q", "origin"]);
+        let import = || {
+            let (jj, store) = (jj.clone(), store.clone());
+            move || jj::import_git(&jj, &store)
+        };
+        let (guard, ()) = orch
+            .bracket_store_mutation(guard, None, db.clone(), "p", import())
+            .await
+            .unwrap();
+        assert_eq!(
+            jj::recorded_default_base(&store, "next").unwrap().commit,
+            git_stdout(&publisher, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(announced(), before + 2, "a plain import moved the record");
+        let (guard, ()) = orch
+            .bracket_store_mutation(guard, None, db.clone(), "p", import())
+            .await
+            .unwrap();
+        reconcile_recorded_default_branch(&orch, db, "p", "next", &guard).await;
+        assert_eq!(announced(), before + 2, "the record did not move again");
+        assert!(
+            compare_and_set_default_branch(&orch, db, &stale, &guard, "main")
+                .await
+                .is_err()
+        );
+        assert_branch("next", read_branch().await.unwrap().unwrap());
+        assert_eq!(git_stdout(&checkout, &["rev-parse", "HEAD"]), before_head);
+        assert_eq!(
+            git_stdout(&checkout, &["ls-files", "--stage"]),
+            before_index
+        );
+        assert_eq!(
+            std::fs::read_to_string(planted).unwrap(),
+            "defaultBranch: planted\n"
+        );
     }
 
     #[tokio::test]
     async fn reconcile_default_branches_mirrors_a_declared_default() {
         let db = migrated_db().await;
-        let (_remote, local) = remote_and_local_repos("staging");
+        let local = tempdir().unwrap();
         std::fs::create_dir_all(local.path().join(".cairn")).unwrap();
         std::fs::write(
             local.path().join(".cairn/config.yaml"),
@@ -824,11 +1119,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let orch = orchestrator_over(db);
+        let emitter = Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+        let orch = orchestrator_emitting(db, emitter.clone());
 
         reconcile_default_branches(&orch).await;
         let after = get_db(&orch.db.local, "p3").await.unwrap().unwrap();
         assert_eq!(after.default_branch.as_deref(), Some("develop"));
+        reconcile_default_branches(&orch).await;
+        assert_eq!(
+            emitter.events_named("config-changed"),
+            [serde_json::json!({"entity_type": "project_settings", "project_id": "p3"})]
+        );
     }
 
     #[tokio::test]

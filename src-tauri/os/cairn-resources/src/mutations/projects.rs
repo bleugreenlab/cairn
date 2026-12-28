@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use cairn_common::identity::PrincipalRef;
 use cairn_core::config::project_settings::{
-    load_project_settings_read_only, prepare_project_settings_document, PopulateConfig,
-    ProjectSettingsFile, PROJECT_SETTINGS_KEYS,
+    prepare_project_settings_document, PopulateConfig, ProjectSettingsFile, PROJECT_SETTINGS_KEYS,
 };
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::credentials::AccountOverrides;
@@ -15,7 +14,7 @@ use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
 use cairn_core::models::{CreateProject, CreateProjectConfigSource, TerminalCommand};
 use cairn_core::projects::crud;
 use cairn_core::projects::default_branch::{
-    write_project_settings, ConfigDefault, DefaultBranchChange,
+    write_project_settings, write_project_settings_at_revision, ConfigDefault, DefaultBranchChange,
 };
 use cairn_core::references::ProjectReference;
 use cairn_core_base::services::RealClock;
@@ -833,7 +832,7 @@ async fn load_project_settings_read_only_for_mutation(
 > {
     let (db, id, _, _) = resolve_project(orch, project_key).await?;
     let context = ProjectSourceContext::load_in(&db, &orch.config_dir, &id).await?;
-    let config = load_project_settings_read_only(&context.source());
+    let config = context.live_config(&orch.config_dir)?.settings()?;
     Ok((
         cairn_uri::canonical_project(project_key),
         db,
@@ -857,15 +856,10 @@ pub(super) async fn apply_project_reference_create(
     dry_run: bool,
     principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
-    let (project, db, context, _config) =
+    let (project, db, context, mut config) =
         load_project_settings_read_only_for_mutation(orch, project_key).await?;
     let reference = if dry_run {
-        cairn_core::config::project_settings::prepare_project_settings(
-            &context.source(),
-            |config| create_reference_in_config(config, payload),
-        )
-        .map_err(|error| error.to_string())?
-        .output
+        create_reference_in_config(&mut config, payload)?
     } else {
         write_project_settings(
             orch,
@@ -898,15 +892,10 @@ pub(super) async fn apply_project_reference_patch(
     dry_run: bool,
     principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
-    let (project, db, context, _config) =
+    let (project, db, context, mut config) =
         load_project_settings_read_only_for_mutation(orch, project_key).await?;
     let plan = if dry_run {
-        cairn_core::config::project_settings::prepare_project_settings(
-            &context.source(),
-            |config| patch_reference_in_config_pure(config, name, payload),
-        )
-        .map_err(|error| error.to_string())?
-        .output
+        patch_reference_in_config_pure(&mut config, name, payload)?
     } else {
         write_project_settings(
             orch,
@@ -935,17 +924,10 @@ pub(super) async fn apply_project_reference_delete(
     dry_run: bool,
     principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
-    let (project, db, context, _config) =
+    let (project, db, context, mut config) =
         load_project_settings_read_only_for_mutation(orch, project_key).await?;
     if dry_run {
-        cairn_core::config::project_settings::prepare_project_settings(
-            &context.source(),
-            |config| {
-                delete_reference_in_config(config, name);
-                Ok(())
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        delete_reference_in_config(&mut config, name);
     } else {
         write_project_settings(
             orch,
@@ -1202,7 +1184,11 @@ pub(super) async fn apply_project_settings_patch(
     if let Some(refusal) = checks_settings_refusal(Some(payload), &context.source()) {
         return Err(refusal);
     }
+    let observed_revision = nullable_trimmed(payload, "observedRevision")?.flatten();
     if context.is_workspace() {
+        if observed_revision.is_some() {
+            return Err("observedRevision applies only to origin-backed InTree Settings.".into());
+        }
         return apply_workspace_settings_patch(
             orch, &db, &context, payload, dry_run, held_store, principal,
         )
@@ -1298,14 +1284,14 @@ pub(super) async fn apply_project_settings_patch(
         || references.is_some();
     let reference_ops = if has_file_fields {
         if dry_run {
-            let mut config = load_project_settings_read_only(&context.source());
+            let mut config = context.live_config(&orch.config_dir)?.settings()?;
             mutate_file(&mut config)?
         } else {
             let change = default_branch.as_deref().map(|branch| DefaultBranchChange {
                 branch,
                 config: ConfigDefault::Declare,
             });
-            write_project_settings(
+            write_project_settings_at_revision(
                 orch,
                 &db,
                 &id,
@@ -1313,6 +1299,7 @@ pub(super) async fn apply_project_settings_patch(
                 change,
                 held_store,
                 principal,
+                observed_revision.as_deref(),
                 mutate_file,
             )
             .await?
@@ -1364,6 +1351,7 @@ pub(super) async fn apply_project_settings_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core::config::project_settings::load_project_settings_read_only;
 
     #[test]
     fn ledger_patches_require_evidence_and_one_operation() {
@@ -1851,7 +1839,7 @@ mod tests {
         )
         .unwrap();
         let rendered = read().await.unwrap();
-        assert!(rendered.contains("Invalid configuration"));
+        assert!(rendered.contains("Configuration unavailable: "));
         assert!(rendered.contains("typoNote"));
         assert!(!rendered.contains("defaults shown"));
         std::fs::write(&tree, planted).unwrap();
@@ -1964,7 +1952,7 @@ mod tests {
             )
             .unwrap();
         let rendered = read().await.unwrap();
-        assert!(rendered.contains("Invalid configuration"));
+        assert!(rendered.contains("Configuration unavailable: "));
         assert!(rendered.contains("## Selected configuration\n\n```yaml\n"));
         assert!(rendered.contains(invalid));
         assert!(rendered.contains("- defaultBranch: `project-default`"));

@@ -173,8 +173,16 @@ impl Orchestrator {
         let workspace_grid = settings::workspace_legacy_grid(&self.config_dir)?;
         for project in self.local_project_sources() {
             let project_id = &project.project_id;
-            let file =
-                cairn_config::project_settings::load_project_settings_read_only(&project.source());
+            let file = match project
+                .live_config(&self.config_dir)
+                .and_then(|config| config.settings())
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    log::warn!("model tier conversion ({project_id}): {error}");
+                    continue;
+                }
+            };
             if file.models.is_some() {
                 continue;
             }

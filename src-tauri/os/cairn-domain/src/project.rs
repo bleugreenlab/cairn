@@ -95,6 +95,12 @@ pub enum HumanBaseMergePolicyError {
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
+    #[serde(default)]
+    pub settings_revision: Option<ProjectSettingsRevision>,
+    #[serde(default)]
+    pub settings_error: Option<String>,
+    #[serde(default)]
+    pub settings_branch_notice: Option<String>,
     pub workspace_id: String,
     pub name: String,
     pub key: String,
@@ -122,6 +128,14 @@ pub struct Project {
     pub upstream_auto_sync: bool,
     #[serde(default)]
     pub unsupported_checks: BTreeMap<String, UnsupportedCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettingsRevision {
+    pub branch: String,
+    pub commit: String,
+    pub checkout_differs: bool,
 }
 
 pub const VERDICT_PLATFORMS: &[&str] = &["macos", "linux", "windows"];
@@ -198,6 +212,7 @@ pub struct ProjectUpstream {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProject {
     pub id: String,
+    pub observed_revision: Option<String>,
     pub setup_commands: Option<Vec<String>>,
     pub terminal_commands: Option<Vec<TerminalCommand>>,
     pub checks: Option<HashMap<String, CheckCommand>>,

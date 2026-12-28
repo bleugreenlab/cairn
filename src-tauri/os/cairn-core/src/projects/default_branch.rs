@@ -92,6 +92,33 @@ pub async fn write_project_settings<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn write_project_settings_at_revision<T>(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    repo_path: &Path,
+    default_branch: Option<DefaultBranchChange<'_>>,
+    held: Option<&JjStoreGuard>,
+    principal: Option<&PrincipalRef>,
+    observed_revision: Option<&str>,
+    mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
+) -> Result<T, String> {
+    write_project_settings_observed_within(
+        orch,
+        db,
+        project_id,
+        repo_path,
+        default_branch,
+        held,
+        principal,
+        observed_revision,
+        crate::orchestrator::STORE_LOCK_TIMEOUT,
+        mutate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn write_project_settings_within<T>(
     orch: &Orchestrator,
@@ -104,17 +131,60 @@ pub async fn write_project_settings_within<T>(
     timeout: Duration,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
 ) -> Result<T, String> {
+    write_project_settings_observed_within(
+        orch,
+        db,
+        project_id,
+        repo_path,
+        default_branch,
+        held,
+        principal,
+        None,
+        timeout,
+        mutate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_project_settings_observed_within<T>(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    repo_path: &Path,
+    default_branch: Option<DefaultBranchChange<'_>>,
+    held: Option<&JjStoreGuard>,
+    principal: Option<&PrincipalRef>,
+    observed_revision: Option<&str>,
+    timeout: Duration,
+    mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
+) -> Result<T, String> {
     let context = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
+    let origin = context.has_origin(&orch.config_dir)?;
+    if !origin && observed_revision.is_some() {
+        return Err("Not saved: the project's origin Settings source changed. Reload Settings before reapplying the draft.".into());
+    }
     let operator_save = context.workspace.is_none() && crate::config::operator_save::in_scope();
+    if origin && !operator_save {
+        return Err("Not saved: origin settings require an authenticated Settings save.".into());
+    }
     // WHY: Take the code-store guard before the settings-file lock; base installers hold the same guard across resolution and publication.
     let witness = match default_branch {
         Some(_) if !operator_save => Some(store_witness(orch, repo_path, held, timeout).await?),
         _ => None,
     };
+    if let Some(change) = default_branch.filter(|_| origin) {
+        crate::projects::crud::validate_recorded_default_target(
+            &context,
+            &orch.config_dir,
+            change.branch,
+        )?;
+    }
     let change_settings = |config: &mut ProjectSettingsFile| {
         let output = mutate(config)?;
         if let Some(change) = default_branch {
-            if change.config == ConfigDefault::Declare || config.default_branch.is_some() {
+            if origin || change.config == ConfigDefault::Declare || config.default_branch.is_some()
+            {
                 config.default_branch = Some(change.branch.to_string());
             }
         }
@@ -131,11 +201,15 @@ pub async fn write_project_settings_within<T>(
         )?;
         (output, published_settings(&published)?.default_branch)
     } else {
-        let output =
-            crate::config::operator_save::mutate_in_tree_settings(&context, change_settings)?;
+        let output = crate::config::operator_save::mutate_in_tree_settings_at_revision(
+            &orch.config_dir,
+            &context,
+            observed_revision,
+            change_settings,
+        )?;
         (output, None)
     };
-    if let Some(change) = default_branch.filter(|_| operator_save) {
+    if let Some(change) = default_branch.filter(|_| operator_save && !origin) {
         let (orch, repo, id, branch) = (
             orch.clone(),
             repo_path.to_path_buf(),
@@ -238,10 +312,7 @@ fn publish_settings<T>(
         crate::operator_requests::republish::signal(
             crate::operator_requests::republish::FactsInput::SecretSlots,
         );
-        let _ = orch.services.emitter.emit(
-            "config-changed",
-            serde_json::json!({"entity_type":"project_settings", "project_id":context.project_id}),
-        );
+        crate::projects::crud::emit_project_settings_changed(orch, &context.project_id);
     }
     Ok((prepared.output, publication.after))
 }

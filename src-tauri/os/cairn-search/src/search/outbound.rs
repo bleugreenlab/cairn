@@ -2,7 +2,6 @@ use cairn_common::query::QueryParam;
 use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
 
 use super::resource::{Scope, FILTER_KEYS};
-use cairn_core::config::project_settings::{load_project_settings_strict, ProjectConfigError};
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::config::settings::load_settings_file;
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -13,6 +12,7 @@ use cairn_core_base::run_context::lookup_run_routed;
 pub(super) enum Refusal {
     Principal,
     Setting,
+    ProjectConfigUnavailable,
     Scope,
     Filter,
     LocalFlag,
@@ -31,6 +31,7 @@ impl Refusal {
         match self {
             Self::Principal => "principal",
             Self::Setting => "setting",
+            Self::ProjectConfigUnavailable => "project_config_unavailable",
             Self::Scope => "scope",
             Self::Filter => "filter",
             Self::LocalFlag => "local_flag",
@@ -50,6 +51,7 @@ impl Refusal {
             Self::Principal | Self::Setting | Self::Scope | Self::Filter | Self::LocalFlag => {
                 return None
             }
+            Self::ProjectConfigUnavailable => "the project configuration could not be read",
             Self::Scrubber => "the query may contain a secret",
             Self::Address => "the query looks like an address",
             Self::Path => "the query looks like a path",
@@ -82,12 +84,13 @@ pub(super) async fn check(
     let project = ProjectSourceContext::load_in(&db, &orch.config_dir, &caller.project_id)
         .await
         .map_err(|_| Refusal::Setting)?;
-    match load_project_settings_strict(&project.source()) {
-        Ok((settings, _)) if !settings.search.unwrap_or_default().allows_web() => {
-            return Err(Refusal::Setting)
-        }
-        Ok(_) | Err(ProjectConfigError::Missing { .. }) => {}
-        Err(_) => return Err(Refusal::Setting),
+    let settings = project
+        .live_config(&orch.config_dir)
+        .map_err(|_| Refusal::ProjectConfigUnavailable)?
+        .settings()
+        .map_err(|_| Refusal::ProjectConfigUnavailable)?;
+    if !settings.search.unwrap_or_default().allows_web() {
+        return Err(Refusal::Setting);
     }
     if scope.thread_id.is_some() || scope.issue.is_some() {
         return Err(Refusal::Scope);

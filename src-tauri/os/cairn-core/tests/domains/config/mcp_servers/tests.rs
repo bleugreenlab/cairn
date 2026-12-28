@@ -1,6 +1,6 @@
 use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
-use cairn_core::config::project_source::ProjectConfigSource;
+use cairn_core::config::project_source_context::ProjectSourceContext;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 #[test]
@@ -99,7 +99,7 @@ use tempfile::TempDir;
 
 fn resolve_mcp_servers(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, McpServerConfig> {
     resolve_mcp_server_entries(config_dir, project, machines)
@@ -643,12 +643,15 @@ fn prompt_projection_preserves_overlay_and_disabled_shadowing() {
     )
     .unwrap();
     cairn_core::config::trust_for_test(project.path(), "project");
-    let entries = authored_mcp_servers(
-        ws.path(),
-        Some(&ProjectConfigSource::InTree {
-            checkout: project.path(),
-        }),
-    );
+    let source = ProjectSourceContext {
+        project_id: "project".into(),
+        project_key: "project".into(),
+        checkout: project.path().to_path_buf(),
+        workspace: None,
+        stored_default_branch: None,
+    };
+    let in_force = project_mcp_servers_in_force(ws.path(), Some(&source)).unwrap();
+    let entries = authored_mcp_servers(ws.path(), Some(&in_force));
     assert_eq!(entries["shared"].config.command.as_deref(), Some("project"));
     assert!(entries["shared"].pack_id.is_none());
 }
@@ -1036,11 +1039,17 @@ fn resolve_overlays_project_over_workspace() {
     .unwrap();
     cairn_core::config::trust_for_test(proj.path(), "proj");
 
+    let source = ProjectSourceContext {
+        project_id: "proj".into(),
+        project_key: "proj".into(),
+        checkout: proj.path().to_path_buf(),
+        workspace: None,
+        stored_default_branch: None,
+    };
+    let in_force = project_mcp_servers_in_force(ws.path(), Some(&source)).unwrap();
     let servers = resolve_mcp_servers(
         ws.path(),
-        Some(&ProjectConfigSource::InTree {
-            checkout: proj.path(),
-        }),
+        Some(&in_force),
         &cairn_core::config::machine_services::MachineServiceSnapshot::empty(),
     );
     assert_eq!(servers.len(), 3);

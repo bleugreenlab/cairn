@@ -2089,6 +2089,111 @@ async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration(
         prose = prose.replace(&*root.to_string_lossy(), "<temp>");
     }
     cairn_core::system_prompt::assert_no_substrate_vocabulary("explore prompt", &prose);
+
+    use cairn_core_base::jj;
+    let Some(jj_bin) = jj::testing::jj_bin() else {
+        return;
+    };
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(project.path())
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let config = project.path().join(".cairn/config.yaml");
+    let recorded = r#"mcpServers:
+  recorded-mcp: {command: recorded-command}
+contextualPackages:
+  disabled: [{kind: skill, id: catalog-orphan}]
+models:
+  defaultModels: [claude/sonnet]
+"#;
+    let origin = tempdir().unwrap();
+    let origin_path = origin.path().to_str().unwrap();
+    std::fs::write(&config, recorded).unwrap();
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", ".cairn"]);
+    git(&["commit", "-qm", "recorded settings"]);
+    git(&["clone", "-q", "--bare", ".", origin_path]);
+    git(&["remote", "add", "origin", origin_path]);
+    let jj = jj::environment_with_binary(jj_bin, &orch.config_dir);
+    let store = jj::project_store_dir(&orch.config_dir, project.path());
+    jj::ensure_project_store_with_default(&jj, &store, project.path(), Some("main")).unwrap();
+    let observe = || {
+        let commit = jj::fetch_origin_observation(&store, "main")
+            .unwrap()
+            .unwrap();
+        jj::record_default_origin_observation(&jj, &store, "main", &commit).unwrap();
+    };
+    observe();
+    let dirty = "mcpServers:\n  checkout-mcp: {command: checkout-command}\n";
+    std::fs::write(&config, dirty).unwrap();
+    let launched = prompt_for("r-builder", "s-builder", "build", None);
+    assert!(launched.contains("cairn://mcp/recorded-mcp"));
+    assert!(!launched.contains("cairn://mcp/checkout-mcp"));
+    assert!(!launched.contains("Discoverable fallback"));
+    let models = orch.effective_models(Some(fixture.project_id)).unwrap();
+    assert!(serde_json::to_string(&models.default_models)
+        .unwrap()
+        .contains("claude/sonnet"));
+
+    cairn_config::library::trust::set(
+        project.path(),
+        "project",
+        cairn_config::library::ProjectTrust::Untrusted,
+    );
+    let status =
+        cairn_core::projects::library_trust::status(&orch.db, &orch.config_dir, fixture.project_id)
+            .await
+            .unwrap();
+    assert!(!status.trusted);
+    let mcp = status
+        .configuration
+        .iter()
+        .find(|group| group.source == "mcpServers")
+        .unwrap();
+    assert_eq!(mcp.entries, vec!["recorded-mcp"]);
+    let launched = prompt_for("r-builder", "s-builder", "build", None);
+    assert!(!launched.contains("cairn://mcp/recorded-mcp"));
+    assert!(!launched.contains("cairn://mcp/checkout-mcp"));
+
+    std::fs::write(&config, "mcpServers: [\n").unwrap();
+    git(&["add", ".cairn"]);
+    git(&["commit", "-qm", "malformed recorded settings"]);
+    git(&["push", "-q", "origin", "main"]);
+    observe();
+    std::fs::write(&config, dirty).unwrap();
+    let launched = prompt_for("r-builder", "s-builder", "build", None);
+    assert!(launched.contains("Cairn could not load the project config"));
+    assert!(launched.contains("main@origin"));
+    assert!(!launched.contains("cairn://mcp/checkout-mcp"));
+    assert!(!launched.contains("Available Agents"));
+    assert!(!launched.contains("Parent guide"));
+    let defaults = orch.effective_models(None).unwrap().default_models;
+    assert_eq!(
+        orch.effective_models(Some(fixture.project_id))
+            .unwrap()
+            .default_models,
+        defaults
+    );
+    let recorded_notice = db
+        .query_opt_text(
+            "SELECT data FROM events WHERE run_id='r-builder' AND event_type='system:message'
+         AND data LIKE '%project_config_unavailable%'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recorded_notice.contains("main@origin"));
 }
 
 #[tokio::test(flavor = "current_thread")]

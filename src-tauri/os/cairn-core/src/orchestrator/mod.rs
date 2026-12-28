@@ -931,6 +931,7 @@ impl OrchestratorBuilder {
             build_service_runtime,
             compile_cache_service: Arc::new(RwLock::new(None)),
             codemap_refresh_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            announced_settings: Arc::default(),
             impact_graphs: Arc::default(),
             session_reseed_fallback_attempted: Arc::new(Mutex::new(HashSet::new())),
             suspension_resolvers: Arc::default(),
@@ -1696,6 +1697,9 @@ pub struct Orchestrator {
     // WHY: a second code-map request is dropped, not queued: the running pass
     // re-reads the base after each round and covers whatever advanced.
     pub(crate) codemap_refresh_in_flight: Arc<Mutex<HashSet<String>>>,
+
+    pub(crate) announced_settings:
+        Arc<Mutex<HashMap<String, crate::projects::crud::RecordedSettingsVersion>>>,
 
     pub(crate) impact_graphs: Arc<crate::projects::impact::ImpactGraphs>,
 

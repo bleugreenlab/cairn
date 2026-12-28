@@ -44,7 +44,7 @@ pub async fn read(
     path: &[String],
     may_read_private: bool,
 ) -> Result<Snapshot, String> {
-    let ceiling_bytes = owner::ceiling_bytes(orch, &owner.project_id).await;
+    let ceiling_bytes = owner::ceiling_bytes(orch, &owner.project_id).await?;
     let Some(initial) = owner::synced_head(orch, db, owner).await? else {
         return Ok(Snapshot {
             head_seq: None,

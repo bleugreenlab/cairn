@@ -607,7 +607,9 @@ async fn begin(
     let head = cas::ensure(&orch, &mut scratch)
         .await
         .map_err(unavailable)?;
-    let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id)
+        .await
+        .map_err(unavailable)?;
     let plan = merge::plan(&head, &request.changes, &request.writer);
     enforce_entry_limit(&head, &plan)?;
     if let Some(refusal) = merge::refusal(&plan, scratch.head_bytes, ceiling, &scratch.owner_uri) {
@@ -994,7 +996,9 @@ async fn complete(
     let head = cas::ensure(&orch, &mut scratch)
         .await
         .map_err(unavailable)?;
-    let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id).await;
+    let ceiling = owner::ceiling_bytes(&orch, &scratch.project_id)
+        .await
+        .map_err(unavailable)?;
     let ended = || {
         refuse(
             StatusCode::NOT_FOUND,

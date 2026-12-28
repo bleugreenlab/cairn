@@ -12299,6 +12299,11 @@ pub struct LearnedResourceEstimate {
 /// and, on a machine without a fence, still reports the preparation failure it
 /// reports today.
 ///
+/// The runner reads unsealed project requirements from recorded origin settings
+/// before choosing an executor. Unreadable settings prevent placement on the
+/// runner; an executor that receives a request still sees the same fields and
+/// command policy, and an older executor needs no new behavior.
+///
 /// The runner sends a check batch the base-content and lint-baseline files only
 /// when its suite reads them, and leaves the copy no batch process receives out
 /// of a review check's cell environment. Batch files were always optional and are

@@ -78,11 +78,33 @@ pub fn load_blocking(
     run_db_blocking(|| load(db, config_dir, project_id))
 }
 
-pub fn contextual_packages(
+pub async fn contextual_packages(
+    db: &LocalDb,
+    config_dir: &Path,
     ctx: Option<&ProjectSourceContext>,
+) -> Result<super::contextual_packages::ContextualPackagesConfig, String> {
+    let settings = ctx
+        .map(|ctx| ctx.live_config(config_dir)?.settings_in_force())
+        .transpose()?;
+    let mut policy = contextual_policy(settings.as_ref());
+    if let Some(ctx) = ctx {
+        crate::config_disables::queries::apply_contextual_disables(
+            db,
+            &ctx.project_id,
+            &mut policy,
+        )
+        .await?;
+    }
+    Ok(policy)
+}
+
+pub fn contextual_policy(
+    settings: Option<&cairn_config::project_settings::ProjectSettingsFile>,
 ) -> super::contextual_packages::ContextualPackagesConfig {
-    let source = ctx.map(ProjectSourceContext::source);
-    super::contextual_packages::load_contextual_packages(source.as_ref())
+    settings
+        .and_then(|settings| settings.contextual_packages.clone())
+        .unwrap_or_default()
+        .with_pack_ownership()
 }
 
 pub(crate) use recorded::retention::{

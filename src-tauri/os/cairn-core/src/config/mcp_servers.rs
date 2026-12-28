@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::machine_services::MachineServiceSnapshot;
-use super::project_source::ProjectConfigSource;
+use super::project_source_context::ProjectSourceContext;
 
 pub trait McpServerConfigExt {
     fn brokered(
@@ -128,7 +128,7 @@ fn machine_service_verdict(
 #[doc(hidden)]
 pub fn authored_mcp_servers(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
 ) -> HashMap<String, AuthoredMcpServer> {
     let mut servers: HashMap<String, AuthoredMcpServer> =
         super::pack::mcp::load_pack_mcp_servers(config_dir)
@@ -150,31 +150,42 @@ pub fn authored_mcp_servers(
         let entry = AuthoredMcpServer::shadowing(config, servers.get(&name));
         servers.insert(name, entry);
     }
-    if let Some(project) =
-        project.filter(|source| super::project_settings::untrusted_checkout(source).is_none())
-    {
-        for (name, config) in load_project_mcp_servers(project) {
-            let entry = AuthoredMcpServer::shadowing(config, servers.get(&name));
-            servers.insert(name, entry);
-        }
-    }
+    overlay_project_servers(&mut servers, project);
     servers.retain(|_, entry| entry.config.enabled);
     servers
+}
+
+fn overlay_project_servers(
+    servers: &mut HashMap<String, AuthoredMcpServer>,
+    project: Option<&HashMap<String, McpServerConfig>>,
+) {
+    for (name, config) in project.into_iter().flatten() {
+        let entry = AuthoredMcpServer::shadowing(config.clone(), servers.get(name));
+        servers.insert(name.clone(), entry);
+    }
 }
 
 #[doc(hidden)]
 pub fn prompt_mcp_servers(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, McpServerConfig> {
-    authored_mcp_servers(config_dir, project)
+    prompt_ready_servers(authored_mcp_servers(config_dir, project), machines)
+}
+
+fn prompt_ready_servers(
+    servers: HashMap<String, AuthoredMcpServer>,
+    machines: &MachineServiceSnapshot,
+) -> HashMap<String, McpServerConfig> {
+    servers
         .into_iter()
         .filter(|(_, entry)| {
-            entry.config.transport != MACHINE_SERVICE_TRANSPORT
-                || entry
-                    .service_key()
-                    .is_some_and(|key| !machines.ready_on(&key).is_empty())
+            entry.config.enabled
+                && (entry.config.transport != MACHINE_SERVICE_TRANSPORT
+                    || entry
+                        .service_key()
+                        .is_some_and(|key| !machines.ready_on(&key).is_empty()))
         })
         .map(|(name, entry)| (name, entry.config))
         .collect()
@@ -209,7 +220,7 @@ impl ResolvedMcpServer {
 
 pub fn resolve_mcp_server_entries(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
     machines: &MachineServiceSnapshot,
 ) -> HashMap<String, ResolvedMcpServer> {
     authored_mcp_servers(config_dir, project)
@@ -261,7 +272,7 @@ pub fn resolve_mcp_server_entries(
 
 pub fn fleet_launch_config(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
     name: &str,
     machines: &MachineServiceSnapshot,
 ) -> Option<McpServerConfig> {
@@ -299,7 +310,7 @@ fn fleet_stdio(
 
 pub fn machine_service_entry_named(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
     name: &str,
 ) -> Option<Result<MachineServiceKey, String>> {
     let entry = authored_mcp_servers(config_dir, project).remove(name)?;
@@ -319,7 +330,7 @@ pub fn machine_service_entry_named(
 
 pub fn machine_service_server_names(
     config_dir: &Path,
-    project: Option<&ProjectConfigSource<'_>>,
+    project: Option<&HashMap<String, McpServerConfig>>,
 ) -> BTreeMap<MachineServiceKey, Vec<String>> {
     let mut names: BTreeMap<MachineServiceKey, Vec<String>> = BTreeMap::new();
     for (name, entry) in authored_mcp_servers(config_dir, project) {
@@ -458,11 +469,28 @@ pub fn workspace_mcp_entries(
 }
 
 pub fn load_project_mcp_servers(
-    project: &ProjectConfigSource<'_>,
-) -> HashMap<String, McpServerConfig> {
-    super::project_settings::load_project_settings_read_only(project)
+    config_dir: &Path,
+    project: &ProjectSourceContext,
+) -> Result<HashMap<String, McpServerConfig>, String> {
+    Ok(project
+        .live_config(config_dir)?
+        .settings()?
         .mcp_servers
-        .unwrap_or_default()
+        .unwrap_or_default())
+}
+
+pub fn project_mcp_servers_in_force(
+    config_dir: &Path,
+    project: Option<&ProjectSourceContext>,
+) -> Result<HashMap<String, McpServerConfig>, String> {
+    Ok(match project {
+        Some(project) => project
+            .live_config(config_dir)?
+            .settings_in_force()?
+            .mcp_servers
+            .unwrap_or_default(),
+        None => HashMap::new(),
+    })
 }
 
 pub fn upsert_workspace_mcp_server(
@@ -505,7 +533,7 @@ pub fn upsert_project_mcp_server(
     config: &McpServerConfig,
 ) -> Result<(), String> {
     if !project.is_workspace() {
-        return upsert_in_tree_mcp_server(project, name, config);
+        return upsert_in_tree_mcp_server(&orch.config_dir, project, name, config);
     }
     publish_workspace_mcp_servers(orch, project, principal, |servers| {
         servers.insert(name.to_string(), config.clone());
@@ -519,7 +547,7 @@ pub fn delete_project_mcp_server(
     name: &str,
 ) -> Result<(), String> {
     if !project.is_workspace() {
-        return delete_in_tree_mcp_server(project, name);
+        return delete_in_tree_mcp_server(&orch.config_dir, project, name);
     }
     publish_workspace_mcp_servers(orch, project, principal, |servers| {
         servers.remove(name);
@@ -549,11 +577,13 @@ fn publish_workspace_mcp_servers(
 }
 
 fn upsert_in_tree_mcp_server(
-    project: &super::project_source_context::ProjectSourceContext,
+    config_dir: &Path,
+    project: &ProjectSourceContext,
     name: &str,
     config: &McpServerConfig,
 ) -> Result<(), String> {
-    if let Some(staged) = super::operator_save::staged_checkout(project)? {
+    if let Some(staged) = super::operator_save::staged_settings_checkout(config_dir, project, None)?
+    {
         let path = super::project_source::live_config_path(&staged);
         return upsert_mcp_server_in_file(&path, PROJECT_HEADER, name, config);
     }
@@ -571,10 +601,12 @@ fn upsert_in_tree_mcp_server(
 }
 
 fn delete_in_tree_mcp_server(
-    project: &super::project_source_context::ProjectSourceContext,
+    config_dir: &Path,
+    project: &ProjectSourceContext,
     name: &str,
 ) -> Result<(), String> {
-    if let Some(staged) = super::operator_save::staged_checkout(project)? {
+    if let Some(staged) = super::operator_save::staged_settings_checkout(config_dir, project, None)?
+    {
         let path = super::project_source::live_config_path(&staged);
         return delete_mcp_server_from_file(&path, PROJECT_HEADER, name);
     }
@@ -641,6 +673,7 @@ pub fn render_mcp_affordance_block(servers: &HashMap<String, McpServerConfig>) -
 
 #[cfg(test)]
 mod tests {
+    use super::super::project_source::ProjectConfigSource;
     use super::*;
     use tempfile::TempDir;
 
@@ -763,9 +796,9 @@ mod tests {
         let original = "mcpServers:\n  axon:\n    command: original\n";
         std::fs::write(&path, original).unwrap();
         let before = git_status(&proj);
-        upsert_in_tree_mcp_server(&in_tree(&proj), "axon", &axon_config()).unwrap_err();
+        upsert_in_tree_mcp_server(&proj, &in_tree(&proj), "axon", &axon_config()).unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        delete_in_tree_mcp_server(&in_tree(&proj), "axon").unwrap_err();
+        delete_in_tree_mcp_server(&proj, &in_tree(&proj), "axon").unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(git_status(&proj), before);
         assert_eq!(git_commit_count(&proj), 0);
@@ -814,17 +847,16 @@ mod tests {
         let proj = TempDir::new().unwrap();
         let config_path = super::super::project_source::live_config_path(proj.path());
 
-        upsert_in_tree_mcp_server(&in_tree(proj.path()), "axon", &axon_config()).unwrap();
-        let loaded = load_project_mcp_servers(&ProjectConfigSource::InTree {
-            checkout: proj.path(),
-        });
+        upsert_in_tree_mcp_server(proj.path(), &in_tree(proj.path()), "axon", &axon_config())
+            .unwrap();
+        let loaded = load_project_mcp_servers(proj.path(), &in_tree(proj.path())).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(
             loaded["axon"].command.as_deref(),
             Some("/opt/homebrew/bin/axon")
         );
 
-        delete_in_tree_mcp_server(&in_tree(proj.path()), "axon").unwrap();
+        delete_in_tree_mcp_server(proj.path(), &in_tree(proj.path()), "axon").unwrap();
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains("mcpServers"));
     }
@@ -840,7 +872,8 @@ mod tests {
         )
         .unwrap();
 
-        upsert_in_tree_mcp_server(&in_tree(proj.path()), "axon", &axon_config()).unwrap();
+        upsert_in_tree_mcp_server(proj.path(), &in_tree(proj.path()), "axon", &axon_config())
+            .unwrap();
 
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(raw.contains("defaultBranch: develop"));
@@ -921,14 +954,17 @@ mod tests {
         let message = String::from_utf8(author.stdout).unwrap();
         assert!(message.contains("cairn://p/demo/1/1/builder"), "{message}");
         assert_eq!(std::fs::read_to_string(&tree).unwrap(), planted);
-        let servers = load_project_mcp_servers(&context().source());
+        let servers = load_project_mcp_servers(&orch.config_dir, &context()).unwrap();
         assert!(servers.contains_key("axon"));
         assert!(!servers.contains_key("planted"));
-        let resolved = authored_mcp_servers(orch.config_dir.as_path(), Some(&context().source()));
+        let in_force = project_mcp_servers_in_force(&orch.config_dir, Some(&context())).unwrap();
+        let resolved = authored_mcp_servers(orch.config_dir.as_path(), Some(&in_force));
         assert!(resolved.contains_key("axon") && !resolved.contains_key("planted"));
 
         delete_project_mcp_server(orch, &context(), Some(&principal), "axon").unwrap();
-        assert!(load_project_mcp_servers(&context().source()).is_empty());
+        assert!(load_project_mcp_servers(&orch.config_dir, &context())
+            .unwrap()
+            .is_empty());
 
         std::fs::write(
             orch.config_dir.join("settings.yaml"),

@@ -3016,10 +3016,14 @@ async fn reconcile_store_default_bookmark_with_budget(
                 &reconcile_branch,
             )
         })
-        .await
-        .map(|(_guard, outcome)| outcome);
+        .await;
     match reconciled {
-        Ok(outcome) => {
+        Ok((guard, outcome)) => {
+            crate::projects::crud::reconcile_recorded_default_branch(
+                orch, db, project_id, branch, &guard,
+            )
+            .await;
+            drop(guard);
             log::debug!("{ctx}: default bookmark `{branch}` reconcile: {outcome:?}");
             crate::orchestrator::stranded_checkout::observe_default(
                 orch, project_id, branch, &outcome,
@@ -3077,14 +3081,6 @@ pub async fn reconcile_default_advance_with_budget(
         log::debug!("Skipping external advance reconcile: no repo_path for project {project_id}");
         return Ok(());
     };
-    crate::execution::checks_main::spawn(
-        orch,
-        project_id.to_string(),
-        repo_path.clone(),
-        default_branch.to_string(),
-        crate::execution::checks_main::Trigger::Merge,
-    );
-    crate::project_services::supervisor::note_base_advance(orch, project_id);
     let repo_path_path = Path::new(&repo_path);
     // WHY: Git object writes are content-addressed and additive, so the fetch runs outside the jj
     // critical section; jj observes the fetched refs only at the locked import below.
@@ -3170,20 +3166,31 @@ pub async fn reconcile_default_advance_with_budget(
     )
     .await;
     if bookmark.is_ok() {
+        let effective_branch = load_project_default_branch(&db, &orch.config_dir, project_id)
+            .await?
+            .ok_or_else(|| format!("project {project_id} is gone"))?;
+        crate::execution::checks_main::spawn(
+            orch,
+            project_id.to_string(),
+            repo_path.clone(),
+            effective_branch.clone(),
+            crate::execution::checks_main::Trigger::Merge,
+        );
+        crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(
             orch,
             &db,
             project_id,
             &repo_path,
-            default_branch,
+            &effective_branch,
         )
         .await;
         // WHY: Publication resolves the default bookmark immediately, so notifying before the
         // import and reconcile races it against the previous commit.
         crate::publications::note_base_advance(orch, project_id);
-        crate::projects::impact::note_base_advance(orch, project_id, &repo_path, default_branch);
+        crate::projects::impact::note_base_advance(orch, project_id, &repo_path, &effective_branch);
         let search = orch.search();
-        search.note_base_advance(orch, project_id, &repo_path, default_branch);
+        search.note_base_advance(orch, project_id, &repo_path, &effective_branch);
     }
     bookmark
 }
@@ -4864,12 +4871,10 @@ pub async fn load_project_default_branch(
         ),
         None => None,
     };
-    Ok(Some(
-        crate::config::project_settings::effective_default_branch(
-            config.as_ref().map(|config| config.source()).as_ref(),
-            stored.as_deref(),
-        ),
-    ))
+    Ok(Some(match config {
+        Some(context) => context.effective_live_default_branch(home)?,
+        None => crate::config::project_settings::effective_default_branch(None, stored.as_deref()),
+    }))
 }
 
 pub async fn load_project_repo_path(
@@ -4895,8 +4900,7 @@ pub async fn load_projects_for_default_reconcile(
                         .query(
                             "SELECT id, repo_path, default_branch, upstream_full_name,
                                 upstream_default_branch, upstream_tracking FROM projects
-                         WHERE repo_path IS NOT NULL AND repo_path != ''
-                           AND default_branch IS NOT NULL AND default_branch != ''",
+                         WHERE repo_path IS NOT NULL AND repo_path != ''",
                             (),
                         )
                         .await?;
@@ -4905,7 +4909,7 @@ pub async fn load_projects_for_default_reconcile(
                         projects.push(DefaultReconcileProject {
                             id: row.text(0)?,
                             repo_path: row.text(1)?,
-                            default_branch: row.text(2)?,
+                            default_branch: row.opt_text(2)?.unwrap_or_default(),
                             upstream_full_name: row.opt_text(3)?,
                             upstream_default_branch: row.opt_text(4)?,
                             upstream_tracking: row.i64(5)? != 0,
@@ -4918,6 +4922,19 @@ pub async fn load_projects_for_default_reconcile(
             .map_err(|error| error.to_string())?;
         for mut project in projects.drain(..) {
             if let Some(repo_path) = load_project_repo_path(&orch.db, &project.id).await? {
+                let branch =
+                    match load_project_default_branch(&db, &orch.config_dir, &project.id).await {
+                        Ok(Some(branch)) => branch,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "startup default-advance catch-up for {}: {error}",
+                                project.id
+                            );
+                            continue;
+                        }
+                    };
+                project.default_branch = branch;
                 project.repo_path = repo_path;
                 all_projects.push((db.clone(), project));
             }

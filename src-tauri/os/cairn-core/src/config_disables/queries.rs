@@ -80,9 +80,10 @@ pub async fn migrate_contextual_disables(
     db: &LocalDb,
     project_id: &str,
     source: &crate::config::project_source_context::ProjectSourceContext,
+    home: &std::path::Path,
 ) -> Result<usize, String> {
-    // WHY: This background migration has no author for a config-store transaction.
-    if source.is_workspace() {
+    // WHY: This background migration has no author to publish authoritative configuration.
+    if source.is_workspace() || source.has_origin(home)? {
         return Ok(0);
     }
     let rows = list_disabled_configs(db, project_id).await?;
@@ -115,6 +116,27 @@ pub async fn migrate_contextual_disables(
         enable_config(db, project_id, &row.entity_type, &row.config_key).await?;
     }
     Ok(contextual.len())
+}
+
+pub async fn apply_contextual_disables(
+    db: &LocalDb,
+    project_id: &str,
+    policy: &mut crate::config::contextual_packages::ContextualPackagesConfig,
+) -> Result<(), String> {
+    use crate::config::contextual_packages::{ContextualPackageKind, ContextualPackageRef};
+
+    for row in list_disabled_configs(db, project_id).await? {
+        let kind = match row.entity_type.as_str() {
+            "skill" => ContextualPackageKind::Skill,
+            "agent" => ContextualPackageKind::Agent,
+            _ => continue,
+        };
+        policy.disable(ContextualPackageRef {
+            kind,
+            id: row.config_key,
+        });
+    }
+    policy.normalize()
 }
 
 pub async fn list_disabled_keys(
@@ -213,13 +235,13 @@ mod tests {
         };
 
         assert_eq!(
-            migrate_contextual_disables(&db, "p", &source)
+            migrate_contextual_disables(&db, "p", &source, project.path())
                 .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            migrate_contextual_disables(&db, "p", &source)
+            migrate_contextual_disables(&db, "p", &source, project.path())
                 .await
                 .unwrap(),
             0
@@ -232,6 +254,47 @@ mod tests {
         let remaining = list_disabled_configs(&db, "p").await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].entity_type, "action");
+    }
+
+    #[tokio::test]
+    async fn origin_project_keeps_and_applies_legacy_disables() {
+        let db = db().await;
+        let checkout = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["remote", "add", "origin", "../origin"][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(checkout.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+        let source = crate::config::project_source_context::ProjectSourceContext {
+            project_id: "p".into(),
+            project_key: "p".into(),
+            checkout: checkout.path().to_path_buf(),
+            workspace: None,
+            stored_default_branch: Some("main".into()),
+        };
+        disable_config(&db, "p", "skill", "ui").await.unwrap();
+        disable_config(&db, "p", "action", "deploy").await.unwrap();
+        assert_eq!(
+            migrate_contextual_disables(&db, "p", &source, home.path())
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(!crate::config::project_source::live_config_path(checkout.path()).exists());
+        assert_eq!(list_disabled_configs(&db, "p").await.unwrap().len(), 2);
+        let mut policy = crate::config::contextual_packages::ContextualPackagesConfig::default();
+        apply_contextual_disables(&db, "p", &mut policy)
+            .await
+            .unwrap();
+        assert_eq!(policy.disabled.len(), 1);
+        assert_eq!(policy.disabled[0].id, "ui");
     }
 
     #[tokio::test]

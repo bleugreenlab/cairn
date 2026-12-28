@@ -749,6 +749,17 @@ pub mod slot_publication_testing {
             &["remote", "add", "origin", &origin.path().to_string_lossy()],
         );
         git(&fx.repository, &["push", "-q", "origin", "main"]);
+        let observed = cairn_core_base::jj::fetch_origin_observation(fx.store(), "main")
+            .unwrap()
+            .expect("origin holds the pushed default branch");
+        assert_eq!(observed, fx.base);
+        cairn_core_base::jj::record_default_origin_observation(
+            &fx.jj,
+            fx.store(),
+            "main",
+            &observed,
+        )
+        .unwrap();
         orch.db
             .local
             .execute(

@@ -635,22 +635,7 @@ async fn an_unreadable_contract_is_one_outcome_per_tip_and_no_checks_is_no_lanes
 }
 
 #[tokio::test]
-async fn a_checkout_with_no_cadence_lane_is_nothing_to_attest() {
-    let checkout = tempfile::tempdir().unwrap();
-    let missing_store = checkout.path().join("jj-stores/absent");
-    let declares = checkout_declares_lanes(
-        &cairn_core::config::project_source::ProjectConfigSource::InTree {
-            checkout: checkout.path(),
-        },
-        &LaneScope::All,
-    );
-    assert!(!declares, "no config declares no lane");
-    assert!(nothing_to_attest(declares, &missing_store));
-    assert!(
-        !nothing_to_attest(true, &missing_store),
-        "a declared lane is owed the failure"
-    );
-
+async fn an_unresolvable_head_without_a_declared_lane_is_nothing_to_attest() {
     let slots = std::sync::Mutex::new(CadenceSlots::default());
     let unreadable = || async { Err::<String, _>("load jj repository: Cannot read the repo") };
     assert_eq!(

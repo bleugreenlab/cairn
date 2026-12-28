@@ -1066,15 +1066,15 @@ pub async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), 
         retry_incident_intents(orch, &db).await;
         let projects = db
             .query_all(
-                "SELECT id, repo_path, default_branch FROM projects WHERE repo_path != '' AND default_branch IS NOT NULL",
+                "SELECT id, repo_path, default_branch FROM projects WHERE repo_path != ''",
                 (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+                |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
             )
             .await;
         match projects {
             Ok(projects) => {
-                for (project_id, repo_path, default_branch) in projects {
-                    let selected =
+                for (project_id, repo_path, stored_branch) in projects {
+                    let (default_branch, selected) =
                         match crate::config::project_source_context::ProjectSourceContext::load_in(
                             &db,
                             &orch.config_dir,
@@ -1083,7 +1083,16 @@ pub async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), 
                         .await
                         {
                             Ok(context) if context.is_workspace() => {
-                                match config_publication::reconcile(orch, &db, &project_id).await {
+                                let Some(branch) = stored_branch else {
+                                    continue;
+                                };
+                                let selected = match config_publication::reconcile(
+                                    orch,
+                                    &db,
+                                    &project_id,
+                                )
+                                .await
+                                {
                                     Ok(Some(_)) => reason.join(Trigger::ConfigChanged.into()),
                                     Ok(None) => reason,
                                     Err(error) => {
@@ -1092,14 +1101,30 @@ pub async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), 
                                         );
                                         reason
                                     }
-                                }
+                                };
+                                (branch, selected)
                             }
-                            Ok(_) => reason,
+                            Ok(context) => {
+                                let branch = context.effective_live_default_branch(&orch.config_dir)
+                                    .unwrap_or_else(|error| {
+                                        log::error!(
+                                            "Cadence default branch unavailable for {project_id}: {error}"
+                                        );
+                                        context.stored_default_branch()
+                                    });
+                                (branch, reason)
+                            }
                             Err(error) => {
                                 log::error!(
                                     "Cadence config source unavailable for {project_id}: {error}"
                                 );
-                                reason
+                                (
+                                    crate::config::project_settings::effective_default_branch(
+                                        None,
+                                        stored_branch.as_deref(),
+                                    ),
+                                    reason,
+                                )
                             }
                         };
                     arm(
@@ -1846,21 +1871,20 @@ impl From<String> for PassFailure {
     }
 }
 
-#[doc(hidden)]
-pub fn checkout_declares_lanes(
-    source: &crate::config::project_source::ProjectConfigSource<'_>,
+fn live_lanes(
+    context: &crate::config::project_source_context::ProjectSourceContext,
+    home: &Path,
     scope: &LaneScope,
-) -> bool {
-    crate::config::project_settings::load_checks(source).is_some_and(|checks| {
-        cadence_lanes(&checks)
-            .iter()
-            .any(|lane| scope.includes(lane))
-    })
-}
-
-#[doc(hidden)]
-pub fn nothing_to_attest(checkout_declares: bool, repository: &Path) -> bool {
-    !checkout_declares && !repository.exists()
+) -> Result<Vec<CadenceLane>, String> {
+    let settings = context.live_config(home)?.settings_in_force()?;
+    Ok(settings
+        .checks
+        .as_ref()
+        .map(cadence_lanes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|lane| scope.includes(lane))
+        .collect())
 }
 
 #[doc(hidden)]
@@ -1868,7 +1892,7 @@ pub async fn pass_head<F, Fut, T, E>(
     slots: &std::sync::Mutex<CadenceSlots>,
     project_id: &str,
     default_branch: &str,
-    checkout_declares: bool,
+    live_declares: bool,
     resolve: F,
 ) -> Result<Option<T>, PassFailure>
 where
@@ -1885,7 +1909,7 @@ where
             }
             Ok(Some(commit))
         }
-        Err(error) if !checkout_declares => {
+        Err(error) if !live_declares => {
             log::debug!(
                 "main cadence for project {project_id}: no lane declared and default head '{default_branch}' is unresolvable ({error}); nothing to attest"
             );
@@ -1916,7 +1940,7 @@ async fn run_pass(
     let source_db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let mut context = crate::config::project_source_context::ProjectSourceContext::load_in(
         &source_db,
         &orch.config_dir,
         project_id,
@@ -1932,20 +1956,13 @@ async fn run_pass(
             });
     let repo_root = PathBuf::from(repo_path);
     let repository = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo_root);
-    let checkout_declares = if context.is_workspace() {
-        match crate::config::project_settings::load_project_settings_strict(&context.source()) {
-            Ok((settings, _)) => settings.checks.as_ref().is_some_and(|checks| {
-                cadence_lanes(checks)
-                    .iter()
-                    .any(|lane| scope.includes(lane))
-            }),
-            Err(crate::config::project_settings::ProjectConfigError::Missing { .. }) => false,
-            Err(error) => return Err(error.to_string().into()),
-        }
+    let mut default_branch = if context.is_workspace() {
+        default_branch.to_owned()
     } else {
-        checkout_declares_lanes(&context.source(), scope)
+        context.effective_live_default_branch(&orch.config_dir)?
     };
-    if nothing_to_attest(checkout_declares, &repository) {
+    let discovery = (!repository.exists()).then(|| live_lanes(&context, &orch.config_dir, scope));
+    if matches!(&discovery, Some(Ok(lanes)) if lanes.is_empty()) {
         if let Some(ConfigRevision::WorkspaceCommit { sha, .. }) = &workspace_revision {
             if matches!(scope, LaneScope::All) {
                 let reader = orch.clone();
@@ -1980,25 +1997,50 @@ async fn run_pass(
         log::info!(
             "main cadence for project {project_id}: the startup catch-up has not observed origin yet; attesting the store's current {default_branch} without fetching"
         );
-    } else if let Err(error) =
-        refresh_default_branch(orch, project_id, &repo_root, default_branch).await
-    {
-        log::warn!(
-            "main cadence for project {project_id}: {error}; attesting the store's current {default_branch}"
-        );
+    } else {
+        if let Err(error) =
+            refresh_default_branch(orch, project_id, &repo_root, &default_branch).await
+        {
+            log::warn!(
+                "main cadence for project {project_id}: {error}; attesting the store's current {default_branch}"
+            );
+        }
+        if !context.is_workspace() {
+            let current = crate::config::project_source_context::ProjectSourceContext::load_in(
+                &source_db,
+                &orch.config_dir,
+                project_id,
+            )
+            .await?;
+            if current.is_workspace() || current.checkout != context.checkout {
+                return Err(
+                    "project configuration source changed during cadence refresh"
+                        .to_string()
+                        .into(),
+                );
+            }
+            default_branch = current.effective_live_default_branch(&orch.config_dir)?;
+            context = current;
+        }
     }
+    let live_declares = !match discovery {
+        Some(lanes) if !may_fetch => lanes,
+        _ => live_lanes(&context, &orch.config_dir, scope),
+    }
+    .map_err(|error| format!("project configuration unavailable: {error}"))?
+    .is_empty();
     let Some(captured) = pass_head(
         &orch.main_cadence,
         project_id,
-        default_branch,
-        checkout_declares,
+        &default_branch,
+        live_declares,
         || {
             crate::runs::branch::capture_default_check_revision(
                 orch,
                 project_id,
                 &repo_root,
                 &repository,
-                default_branch,
+                &default_branch,
             )
         },
     )
@@ -2065,7 +2107,7 @@ async fn run_pass(
         project_id: project_id.to_string(),
         project_key: project_key(&db, project_id).await?,
         repo_path: repo_path.to_string(),
-        default_branch: default_branch.to_string(),
+        default_branch,
         repository,
         commit,
         governing_revision,
@@ -2197,15 +2239,29 @@ async fn refresh_default_branch(
         .await?;
     let (reconcile_store, reconcile_branch) = (store.clone(), default_branch.to_string());
     let (guard, outcome) = orch
-        .bracket_store_mutation(guard, Some(&reservation), db, project_id, move || {
-            cairn_core_base::jj::reconcile_tracked_bookmark(
-                &jj,
-                &reconcile_store,
-                &reconcile_branch,
-            )
-            .map_err(|error| format!("bookmark reconcile failed: {error}"))
-        })
+        .bracket_store_mutation(
+            guard,
+            Some(&reservation),
+            db.clone(),
+            project_id,
+            move || {
+                cairn_core_base::jj::reconcile_tracked_bookmark(
+                    &jj,
+                    &reconcile_store,
+                    &reconcile_branch,
+                )
+                .map_err(|error| format!("bookmark reconcile failed: {error}"))
+            },
+        )
         .await?;
+    crate::projects::crud::reconcile_recorded_default_branch(
+        orch,
+        &db,
+        project_id,
+        default_branch,
+        &guard,
+    )
+    .await;
     drop(guard);
     crate::orchestrator::stranded_checkout::observe_default(
         orch,

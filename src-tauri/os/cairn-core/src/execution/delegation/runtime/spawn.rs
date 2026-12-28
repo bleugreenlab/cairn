@@ -84,7 +84,8 @@ async fn resolve_task_agent_config(
     let launch = config_agents::resolve_delegate_launch(&roots, &payload.subagent_type)?;
     let file_agent = launch.agent;
 
-    let policy = library_roots::contextual_packages(source);
+    let policy =
+        library_roots::contextual_packages(&orch.db.local, &orch.config_dir, source).await?;
     let selection = policy.selection(
         crate::config::contextual_packages::ContextualPackageKind::Agent,
         &file_agent.id,

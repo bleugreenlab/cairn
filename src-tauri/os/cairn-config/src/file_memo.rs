@@ -45,17 +45,18 @@ impl FileStamp {
     }
 }
 
-pub struct FileMemo<K, V> {
-    entries: Mutex<HashMap<K, Kept<V>>>,
+pub struct FileMemo<K, V, Revision = ()> {
+    entries: Mutex<HashMap<K, Kept<V, Revision>>>,
     fills: AtomicU64,
 }
 
-struct Kept<V> {
+struct Kept<V, Revision> {
+    revision: Revision,
     stamps: Vec<(PathBuf, Option<FileStamp>)>,
     value: V,
 }
 
-impl<K, V> Default for FileMemo<K, V> {
+impl<K, V, Revision> Default for FileMemo<K, V, Revision> {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
@@ -71,6 +72,18 @@ impl<K: Eq + Hash, V: Clone> FileMemo<K, V> {
         files: &[PathBuf],
         fill: impl FnOnce() -> Result<V, E>,
     ) -> Result<V, E> {
+        self.get_at_revision(key, files, (), fill)
+    }
+}
+
+impl<K: Eq + Hash, V: Clone, Revision: Eq> FileMemo<K, V, Revision> {
+    pub fn get_at_revision<E>(
+        &self,
+        key: K,
+        files: &[PathBuf],
+        revision: Revision,
+        fill: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
         let read_at = SystemTime::now();
         // WHY: stamped before fill reads, so a change landing meanwhile leaves a
         // stale stamp and shows on the next call.
@@ -79,7 +92,7 @@ impl<K: Eq + Hash, V: Clone> FileMemo<K, V> {
             .map(|path| (path.clone(), FileStamp::of(path)))
             .collect();
         if let Some(kept) = self.lock().get(&key) {
-            if kept.stamps == stamps {
+            if kept.revision == revision && kept.stamps == stamps {
                 return Ok(kept.value.clone());
             }
         }
@@ -92,6 +105,7 @@ impl<K: Eq + Hash, V: Clone> FileMemo<K, V> {
             self.lock().insert(
                 key,
                 Kept {
+                    revision,
                     stamps,
                     value: value.clone(),
                 },
@@ -104,7 +118,7 @@ impl<K: Eq + Hash, V: Clone> FileMemo<K, V> {
         self.fills.load(Ordering::Relaxed)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<K, Kept<V>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<K, Kept<V, Revision>>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -120,6 +134,21 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
+    }
+
+    #[test]
+    fn a_revision_change_replaces_the_same_key() {
+        let memo = FileMemo::<(), &str, u64>::default();
+        let read = |revision, value| {
+            memo.get_at_revision((), &[], revision, || Ok::<_, ()>(value))
+                .unwrap()
+        };
+        assert_eq!(read(1, "old"), "old");
+        assert_eq!(read(1, "unused"), "old");
+        assert_eq!(read(2, "new"), "new");
+        assert_eq!(read(2, "unused"), "new");
+        assert_eq!(memo.fills(), 2);
+        assert_eq!(memo.lock().len(), 1);
     }
 
     #[test]

@@ -969,7 +969,7 @@ fn open_isolated_git(git_dir: &Path) -> Result<gix::Repository, String> {
         .map_err(|error| format!("open backing git repo {}: {error}", git_dir.display()))
 }
 
-pub(crate) fn backing_has_origin(store_dir: &Path) -> Result<bool, String> {
+pub fn backing_has_origin(store_dir: &Path) -> Result<bool, String> {
     let Some(repo) = open_backing_git(store_dir)? else {
         return Ok(false);
     };

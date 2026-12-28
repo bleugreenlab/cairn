@@ -973,13 +973,25 @@ pub(crate) fn migrate_contextual_disables_blocking(
     cache.migrations.fetch_add(1, Ordering::Relaxed);
     let db = &orch.db.local;
     let moved = run_db_blocking(|| {
-        crate::config_disables::migrate_contextual_disables(db, project_id, source)
+        crate::config_disables::migrate_contextual_disables(
+            db,
+            project_id,
+            source,
+            &orch.config_dir,
+        )
     })?;
     cache.migrated_lock().insert(project_id.to_string());
     Ok(moved)
 }
 
-type ContextListKey = (&'static str, String, bool, String, PathBuf);
+type ContextListKey = (&'static str, String);
+type ContextListRevision = (
+    bool,
+    String,
+    PathBuf,
+    Option<String>,
+    Vec<crate::config::contextual_packages::ContextualPackageRef>,
+);
 
 const SLOW_CONTEXT_LIST: Duration = Duration::from_millis(250);
 
@@ -989,7 +1001,7 @@ pub struct ContextListCache {
     sources: Mutex<HashMap<String, ProjectSourceContext>>,
     sources_generation: AtomicU64,
     migrated: Mutex<HashSet<String>>,
-    pub lists: FileMemo<ContextListKey, Arc<dyn Any + Send + Sync>>,
+    pub lists: FileMemo<ContextListKey, Arc<dyn Any + Send + Sync>, ContextListRevision>,
     #[cfg(any(test, feature = "test-utils"))]
     pub source_lookups: AtomicU64,
     #[cfg(any(test, feature = "test-utils"))]
@@ -1054,25 +1066,52 @@ where
     let layer = roots.project.as_ref();
     let mut inputs = library::list_inputs(&roots, R::LIBRARY_KIND);
     inputs.extend(R::extra_list_inputs(&orch.config_dir));
-    if !source.is_workspace() {
+    let config = source.live_config(&orch.config_dir)?;
+    let origin_commit = match &config.resolved().governing {
+        crate::config::project_source::ConfigRevision::InTreeCommit(commit) => Some(commit.clone()),
+        _ => None,
+    };
+    if origin_commit.is_none() && !source.is_workspace() {
         inputs.push(crate::config::project_source::live_config_path(
             &source.checkout,
         ));
+    }
+    let settings = if origin_commit.is_some() {
+        config.settings()?
+    } else {
+        match config.settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                log::error!("{error}");
+                Default::default()
+            }
+        }
+    };
+    let mut policy = library_roots::contextual_policy(Some(&settings));
+    if origin_commit.is_some() {
+        run_db_blocking(|| {
+            crate::config_disables::queries::apply_contextual_disables(
+                &orch.db.local,
+                project_id,
+                &mut policy,
+            )
+        })?;
     }
     inputs.extend(library::pack_install_inputs(
         &cairn_common::paths::cairn_home(),
     ));
     let stamped = started.elapsed();
 
-    let key = (
-        R::ENTITY_TYPE,
-        project_id.to_string(),
+    let key = (R::ENTITY_TYPE, project_id.to_string());
+    let revision = (
         layer.is_some_and(|layer| layer.trust.is_trusted()),
         layer.map_or_else(String::new, |layer| layer.key.clone()),
         layer.map_or_else(PathBuf::new, |layer| layer.definitions_root.clone()),
+        origin_commit,
+        policy.disabled.clone(),
     );
-    let listed = cache.lists.get(key, &inputs, || {
-        let configs = compute_context_list::<R>(project_id, &roots, &source)?;
+    let listed = cache.lists.get_at_revision(key, &inputs, revision, || {
+        let configs = compute_context_list::<R>(project_id, &roots, &policy)?;
         let total = started.elapsed();
         let level = if total >= SLOW_CONTEXT_LIST {
             log::Level::Info
@@ -1100,7 +1139,7 @@ where
 fn compute_context_list<R: ConfigResource>(
     project_id: &str,
     roots: &LibraryRoots,
-    source: &ProjectSourceContext,
+    policy: &crate::config::contextual_packages::ContextualPackagesConfig,
 ) -> Result<Vec<R::Config>, String> {
     let walk = Instant::now();
     let files = R::list_files(roots)?;
@@ -1129,7 +1168,6 @@ fn compute_context_list<R: ConfigResource>(
     forget_warned(&loaded);
 
     let policy_started = Instant::now();
-    let policy = library_roots::contextual_packages(Some(source));
     let mut configs: Vec<R::Config> = listed
         .into_iter()
         .filter_map(|(config, bundles)| {

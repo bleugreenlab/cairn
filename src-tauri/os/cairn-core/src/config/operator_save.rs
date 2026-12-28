@@ -8,6 +8,7 @@ use cairn_config::agents::{AgentFenceGate, AgentFenceWidening};
 use cairn_config::library::{LibraryRoots, Origin, RecordedProjectLibrary};
 
 use super::checkout_fs::{self, PathError};
+use super::project_source::CONFIG_REL_PATH;
 use super::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
@@ -15,6 +16,7 @@ use cairn_core_base::storage::RowExt;
 pub const OPERATOR_SAVE_TRAILER: &str = "Cairn-Operator-Save";
 
 const MAX_LANDING_ATTEMPTS: usize = 3;
+const SETTINGS_FILE: &str = "config.yaml";
 
 tokio::task_local! {
     static OPERATOR_SAVE: Arc<OperatorSave>;
@@ -89,7 +91,38 @@ struct Staged {
     dir: tempfile::TempDir,
     before: BTreeMap<String, Vec<u8>>,
     packages: BTreeSet<String>,
+    authority: Option<RecordedAuthority>,
     recorded: Option<RecordedStage>,
+    settings_revision: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RecordedAuthority {
+    branch: String,
+    commit: String,
+    store: PathBuf,
+    origin_authority: bool,
+}
+
+impl From<&RecordedProjectLibrary> for RecordedAuthority {
+    fn from(source: &RecordedProjectLibrary) -> Self {
+        Self {
+            branch: source.branch.clone(),
+            commit: source.commit.clone(),
+            store: source.store.clone(),
+            origin_authority: source.origin_authority,
+        }
+    }
+}
+
+struct RecordedSettings {
+    revision: String,
+    bytes: Option<Vec<u8>>,
+}
+
+fn read_recorded_settings(store: &Path, commit: &str) -> Result<Option<Vec<u8>>, String> {
+    cairn_core_base::jj::ObjectReader::open(store)?
+        .read_regular_commit_file(commit, CONFIG_REL_PATH)
 }
 
 struct RecordedStage {
@@ -114,6 +147,8 @@ pub struct OperatorSaveReceipt {
     pub branch: Option<String>,
     pub commit: Option<String>,
     pub published: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_revision: Option<String>,
     pub included_uncommitted: Vec<String>,
     pub summary: String,
 }
@@ -180,14 +215,76 @@ pub fn describe_reset(
     });
 }
 
-pub fn staged_checkout(project: &ProjectSourceContext) -> Result<Option<PathBuf>, String> {
+pub fn staged_settings_checkout(
+    home: &Path,
+    project: &ProjectSourceContext,
+    observed_revision: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let origin = project.has_origin(home)?;
+    if !origin && observed_revision.is_some() {
+        return Err("Not saved: the project's origin Settings source changed. Reload Settings before reapplying the draft.".into());
+    }
     if project.is_workspace() {
         return Ok(None);
     }
-    match current() {
-        Some(save) => save.stage(project).map(Some),
-        None => Ok(None),
+    let Some(save) = current() else {
+        if origin {
+            return Err(
+                "Not saved: origin settings require an authenticated Settings save.".into(),
+            );
+        }
+        return Ok(None);
+    };
+    if !origin {
+        return save.stage_with(project, None, None, None).map(Some);
     }
+    let live = project.live_config(home)?;
+    let branch = live
+        .origin_branch()
+        .ok_or("Not saved: the project's origin Settings source changed during the save.")?;
+    let cairn_config::project_source::ConfigRevision::InTreeCommit(commit) =
+        &live.resolved().governing
+    else {
+        return Err("Not saved: the recorded default did not resolve to a commit.".into());
+    };
+    let store = cairn_core_base::jj::project_store_dir(home, &project.checkout);
+    let authority = RecordedAuthority {
+        branch: branch.into(),
+        commit: commit.clone(),
+        store,
+        origin_authority: true,
+    };
+    if observed_revision.is_none()
+        && save.lock().as_ref().is_some_and(|staged| {
+            staged.project.project_id == project.project_id && staged.settings_revision.is_some()
+        })
+    {
+        return save
+            .stage_with(project, Some(authority), None, None)
+            .map(Some);
+    }
+    let revision = observed_revision.unwrap_or(commit);
+    let bytes = if revision == commit {
+        live.resolved().bytes.clone()
+    } else {
+        let git = cairn_core_base::jj::StoreGit::of(&authority.store)?;
+        if !git.has_commit(revision)? || !git.is_ancestor(revision, commit)? {
+            return Err(format!(
+                "Not saved: the Settings revision is no longer on recorded origin/{branch}. Reload Settings before reapplying the draft."
+            ));
+        }
+        read_recorded_settings(&authority.store, revision)?
+    };
+    save.stage_with(
+        project,
+        Some(authority),
+        None,
+        Some(RecordedSettings {
+            revision: revision.into(),
+            bytes,
+        }),
+    )
+    .map(Some)
 }
 
 pub fn is_staged(path: &Path) -> bool {
@@ -213,7 +310,17 @@ pub fn staged_roots(
             source: source.clone(),
             effective_root: layer.definitions_root.clone(),
         });
-    let staged = save.stage_with(project, recorded)?;
+    if let Some((_, error)) = &roots.unavailable_project {
+        return Err(error.clone());
+    }
+    if recorded.is_none() && project.has_origin(&roots.workspace)? {
+        return Err(
+            "Not saved: the project has an origin but no writable recorded library is available."
+                .into(),
+        );
+    }
+    let authority = recorded.as_ref().map(|stage| (&stage.source).into());
+    let staged = save.stage_with(project, authority, recorded, None)?;
     if let Some(layer) = roots.project.as_mut() {
         layer.definitions_root = cairn_config::project_source::library_dir(&staged);
         layer.pinned = false;
@@ -221,11 +328,13 @@ pub fn staged_roots(
     Ok(Some((roots, staged)))
 }
 
-pub fn mutate_in_tree_settings<T>(
+pub fn mutate_in_tree_settings_at_revision<T>(
+    home: &Path,
     project: &ProjectSourceContext,
+    observed_revision: Option<&str>,
     mutate: impl FnOnce(&mut super::project_settings::ProjectSettingsFile) -> Result<T, String>,
 ) -> Result<T, String> {
-    let Some(staged) = staged_checkout(project)? else {
+    let Some(staged) = staged_settings_checkout(home, project, observed_revision)? else {
         return super::project_settings::mutate_project_settings(&project.source(), mutate)
             .map_err(|error| error.to_string());
     };
@@ -263,31 +372,38 @@ impl OperatorSave {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn stage(&self, project: &ProjectSourceContext) -> Result<PathBuf, String> {
-        self.stage_with(project, None)
-    }
-
     fn stage_with(
         &self,
         project: &ProjectSourceContext,
-        recorded: Option<RecordedStage>,
+        authority: Option<RecordedAuthority>,
+        library: Option<RecordedStage>,
+        settings: Option<RecordedSettings>,
     ) -> Result<PathBuf, String> {
         let mut staged = self.lock();
-        if let Some(existing) = staged.as_ref() {
+        if let Some(existing) = staged.as_mut() {
             if existing.project.project_id != project.project_id {
                 return Err(
                     "Not saved: one save can change only one project's settings. Nothing was changed."
                         .to_string(),
                 );
             }
-            match (&existing.recorded, &recorded) {
-                (None, None) => {}
-                (Some(old), Some(new)) if old.source.commit == new.source.commit
-                    && old.source.branch == new.source.branch
-                    && old.source.store == new.source.store
-                    && old.effective_root == new.effective_root => {}
-                (Some(_), Some(_)) => return Err("Not saved: the effective library changed during this save. Save again.".to_string()),
-                _ => return Err("Not saved: save checkout settings and recorded library definitions separately. Nothing was changed.".to_string()),
+            if existing.authority != authority {
+                return Err("Not saved: the recorded source changed or the edits use different config sources. Save again.".into());
+            }
+            if let Some(library) = library {
+                if let Some(old) = &existing.recorded {
+                    if old.effective_root != library.effective_root {
+                        return Err("Not saved: the effective library changed during this save. Save again.".into());
+                    }
+                } else {
+                    let files = files_under(&library.effective_root)?;
+                    stage_files(existing.dir.path(), &files)?;
+                    existing.before.extend(files);
+                    existing.recorded = Some(library);
+                }
+            }
+            if let Some(settings) = settings {
+                existing.stage_settings(settings)?;
             }
             return Ok(existing.dir.path().to_path_buf());
         }
@@ -295,11 +411,10 @@ impl OperatorSave {
             .prefix("cairn-operator-save-")
             .tempdir()
             .map_err(|error| format!("stage the project settings save: {error}"))?;
-        let target = cairn_config::project_source::library_dir(dir.path());
-        std::fs::create_dir_all(&target)
-            .map_err(|error| format!("stage the project settings save: {error}"))?;
-        let before = if let Some(recorded) = &recorded {
-            files_under(&recorded.effective_root)?
+        let before = if let Some(library) = &library {
+            files_under(&library.effective_root)?
+        } else if authority.is_some() {
+            BTreeMap::new()
         } else {
             checkout_fs::ensure_link_free(
                 &project.checkout,
@@ -309,29 +424,37 @@ impl OperatorSave {
             sweep_save_temporaries(&project.checkout);
             checkout_files(&project.checkout, &project.project_key)?
         };
-        for (path, bytes) in &before {
-            let staged_file = target.join(path);
-            if let Some(parent) = staged_file.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("stage the project settings save: {error}"))?;
-            }
-            std::fs::write(&staged_file, bytes)
-                .map_err(|error| format!("stage the project settings save: {error}"))?;
-        }
-        let path = dir.path().to_path_buf();
-        *staged = Some(Staged {
+        stage_files(dir.path(), &before)?;
+        let mut fresh = Staged {
             project: project.clone(),
             dir,
             before,
             packages: BTreeSet::new(),
-            recorded,
-        });
+            authority,
+            recorded: library,
+            settings_revision: None,
+        };
+        if let Some(settings) = settings {
+            fresh.stage_settings(settings)?;
+        } else if let Some(authority) = fresh.authority.as_ref().filter(|a| a.origin_authority) {
+            if let Some(bytes) = read_recorded_settings(&authority.store, &authority.commit)? {
+                stage_settings_file(fresh.dir.path(), Some(&bytes))?;
+                fresh.before.insert(SETTINGS_FILE.into(), bytes);
+            }
+        }
+        let path = fresh.dir.path().to_path_buf();
+        *staged = Some(fresh);
         Ok(path)
     }
 
     fn covers(&self, path: &Path) -> bool {
         self.lock().as_ref().is_some_and(|staged| {
-            path.starts_with(&staged.project.checkout) || path.starts_with(staged.dir.path())
+            path.starts_with(staged.dir.path())
+                || (!staged
+                    .authority
+                    .as_ref()
+                    .is_some_and(|authority| authority.origin_authority)
+                    && path.starts_with(&staged.project.checkout))
         })
     }
 
@@ -373,6 +496,7 @@ impl OperatorSave {
             branch: None,
             commit: None,
             published: false,
+            settings_revision: None,
             included_uncommitted: Vec::new(),
             summary: String::new(),
         });
@@ -389,21 +513,22 @@ impl OperatorSave {
         orch: &Orchestrator,
         subject: &str,
         staged: &Staged,
-        source: &RecordedProjectLibrary,
+        source: &RecordedAuthority,
     ) -> Result<OperatorSaveReceipt, String> {
         let project = &staged.project;
         let effects = staged.effects()?;
         if effects.is_empty() {
-            return Ok(unchanged_receipt(
-                "Nothing changed, so nothing was committed.".to_string(),
-            ));
+            let mut receipt =
+                unchanged_receipt("Nothing changed, so nothing was committed.".to_string());
+            receipt.settings_revision = staged.settings_revision.clone();
+            return Ok(receipt);
         }
         let root = git_text(&project.checkout, &["rev-parse", "--show-toplevel"])
             .map(PathBuf::from)
             .ok_or_else(|| {
                 "Not saved: the registered checkout's repository could not be resolved.".to_string()
             })?;
-        let (mut local, versioned) = staged.recorded_files(source, &root, &effects)?;
+        let (mut local, versioned) = staged.recorded_files(&root, &effects)?;
         check_local_provenance(project, &root, &mut local)?;
         let committed = if versioned.is_empty() {
             None
@@ -447,7 +572,16 @@ impl OperatorSave {
         }
         prune_emptied_folders(&root, &local, &written.done);
         written.left = staged.packages_left_behind(&root, written.done.iter());
-        local_receipt(committed, &local, written, project)
+        let settings_revision = if versioned.iter().any(|file| file.path == CONFIG_REL_PATH) {
+            committed
+                .as_ref()
+                .and_then(|receipt| receipt.settings_revision.clone())
+        } else {
+            staged.settings_revision.clone()
+        };
+        let mut receipt = local_receipt(committed, &local, written, project)?;
+        receipt.settings_revision = settings_revision;
+        Ok(receipt)
     }
 
     async fn make_real(
@@ -458,9 +592,9 @@ impl OperatorSave {
         let Some(staged) = self.lock().take() else {
             return Ok(None);
         };
-        if let Some(recorded) = &staged.recorded {
+        if let Some(authority) = &staged.authority {
             return self
-                .make_recorded_real(orch, subject, &staged, &recorded.source)
+                .make_recorded_real(orch, subject, &staged, authority)
                 .await
                 .map(Some);
         }
@@ -501,6 +635,7 @@ impl OperatorSave {
                     branch: None,
                     commit: None,
                     published: false,
+                    settings_revision: None,
                     included_uncommitted: Vec::new(),
                     summary: "Nothing changed, so nothing was committed.".to_string(),
                 });
@@ -747,10 +882,53 @@ async fn earlier_saves(
     Ok(earlier)
 }
 
+fn stage_files(checkout: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    let target = cairn_config::project_source::library_dir(checkout);
+    std::fs::create_dir_all(&target)
+        .map_err(|error| format!("stage the project settings save: {error}"))?;
+    for (path, bytes) in files {
+        let staged_file = target.join(path);
+        if let Some(parent) = staged_file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("stage the project settings save: {error}"))?;
+        }
+        std::fs::write(&staged_file, bytes)
+            .map_err(|error| format!("stage the project settings save: {error}"))?;
+    }
+    Ok(())
+}
+
+fn stage_settings_file(checkout: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+    let path = cairn_config::project_source::live_config_path(checkout);
+    match bytes {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+    }
+    .map_err(|error| format!("stage the project settings save: {error}"))
+}
+
 impl Staged {
+    fn stage_settings(&mut self, settings: RecordedSettings) -> Result<(), String> {
+        if let Some(existing) = &self.settings_revision {
+            if existing != &settings.revision {
+                return Err("Not saved: one save cannot edit Settings from two revisions.".into());
+            }
+            return Ok(());
+        }
+        stage_settings_file(self.dir.path(), settings.bytes.as_deref())?;
+        match settings.bytes {
+            Some(bytes) => self.before.insert(SETTINGS_FILE.into(), bytes),
+            None => self.before.remove(SETTINGS_FILE),
+        };
+        self.settings_revision = Some(settings.revision);
+        Ok(())
+    }
+
     fn recorded_files(
         &self,
-        source: &RecordedProjectLibrary,
         root: &Path,
         effects: &Effects,
     ) -> Result<(Vec<RepoFile>, Vec<RepoFile>), String> {
@@ -762,7 +940,25 @@ impl Staged {
             effects,
             &self.before,
         )?) {
+            if path == SETTINGS_FILE && self.authority.as_ref().is_some_and(|a| a.origin_authority)
+            {
+                if file.path != CONFIG_REL_PATH {
+                    return Err("Not saved: recorded Settings require the registered checkout to be at the repository root.".into());
+                }
+                versioned.push(file);
+                continue;
+            }
             let path = Path::new(path);
+            let source = &self
+                .recorded
+                .as_ref()
+                .ok_or_else(|| {
+                    format!(
+                        "Not saved: {} was not staged as a library definition.",
+                        file.path
+                    )
+                })?
+                .source;
             if let Some(broken) = source.broken_at(path) {
                 return Err(format!(
                     "Not saved: {}. Replace it with a regular file, or remove it, on a branch and land that. Nothing was changed.",
@@ -846,7 +1042,7 @@ impl Staged {
             return Ok(());
         };
         let key = relative.to_string_lossy().replace('\\', "/");
-        if self.recorded.is_some() {
+        if self.authority.is_some() {
             if staged_library.join(&relative).is_dir() {
                 self.packages.insert(key);
             }
@@ -1231,10 +1427,9 @@ async fn default_branch(
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .flatten()
         .unwrap_or_else(|| "main".to_string());
-    Ok(crate::config::project_settings::effective_default_branch(
-        Some(&project.source()),
-        Some(&stored),
-    ))
+    let mut context = project.clone();
+    context.stored_default_branch = Some(stored);
+    context.effective_live_default_branch(&orch.config_dir)
 }
 
 #[derive(Clone)]
@@ -1481,6 +1676,7 @@ fn local_receipt(
             branch: None,
             commit: None,
             published: false,
+            settings_revision: None,
             included_uncommitted: Vec::new(),
             summary: String::new(),
         },
@@ -1619,6 +1815,7 @@ fn write_unversioned(
         branch: None,
         commit: None,
         published: false,
+        settings_revision: None,
         included_uncommitted: Vec::new(),
     })
 }
@@ -1713,6 +1910,7 @@ fn commit_on_branch(
         branch: commit.as_ref().map(|_| branch.to_string()),
         commit,
         published: false,
+        settings_revision: None,
         included_uncommitted,
         summary,
     })
@@ -1725,7 +1923,7 @@ async fn land_on_default(
     default: &str,
     files: &[RepoFile],
     message: &str,
-    recorded: Option<&RecordedProjectLibrary>,
+    recorded: Option<&RecordedAuthority>,
 ) -> Result<OperatorSaveReceipt, String> {
     use crate::merge_requests::landing_journal::request_publication_pending;
     use crate::orchestrator::landing::request_branch::{
@@ -1774,9 +1972,12 @@ async fn land_on_default(
         .map(cairn_core_base::jj::StoreObjectLease::for_git_dir)
         .transpose()?;
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let edits_settings = recorded.is_some_and(|source| source.origin_authority)
+        && files.iter().any(|file| file.path == CONFIG_REL_PATH);
     let mut moved = String::new();
     for _ in 0..MAX_LANDING_ATTEMPTS {
-        let tip = if let (Some(recorded), Some(git_dir)) = (recorded, git_dir.as_deref()) {
+        let replanned;
+        let (tip, files) = if let (Some(recorded), Some(git_dir)) = (recorded, git_dir.as_deref()) {
             let current = cairn_core_base::jj::recorded_default_base(&store, default)?;
             if current.origin_authority != recorded.origin_authority {
                 return Err(
@@ -1784,8 +1985,8 @@ async fn land_on_default(
                         .to_string(),
                 );
             }
-            check_recorded_paths(project, git_dir, &recorded.commit, &current.commit, files)?;
-            current.commit
+            replanned = replan_recorded_files(project, recorded, git_dir, &current.commit, files)?;
+            (current.commit, replanned.as_slice())
         } else {
             let tip = cairn_core_base::jj::default_base_commit(&jj, &store, default)
                 .map_err(|error| format!("could not read `{default}`: {error}"))?
@@ -1813,7 +2014,7 @@ async fn land_on_default(
             {
                 return Err(moved_message(project, &file.path, &tip));
             }
-            tip
+            (tip, files)
         };
         let attempt = format!("operator-save-{}", uuid::Uuid::new_v4().simple());
         let branch = cairn_core_base::jj::request_branch(&attempt);
@@ -1822,9 +2023,11 @@ async fn land_on_default(
             cairn_core_base::jj::request_attempt_trailer(&attempt)
         );
         let Some(commit) = build_commit(root, git_dir.as_deref(), &tip, files, &sealed)? else {
-            return Ok(unchanged_receipt(format!(
+            let mut receipt = unchanged_receipt(format!(
                 "Nothing changed on {default}, so nothing was committed."
-            )));
+            ));
+            receipt.settings_revision = edits_settings.then_some(tip);
+            return Ok(receipt);
         };
         create_request_branch(orch, &project.project_id, &store, &branch, &commit).await?;
         #[cfg(any(test, feature = "test-utils"))]
@@ -1936,6 +2139,8 @@ async fn land_on_default(
                     warnings,
                     files: files.iter().map(|file| file.path.clone()).collect(),
                     branch: Some(default.to_string()),
+                    settings_revision: (published && edits_settings)
+                        .then(|| landing.landed_commit.clone()),
                     commit: Some(landing.landed_commit),
                     published,
                     included_uncommitted: Vec::new(),
@@ -1989,9 +2194,66 @@ fn unchanged_receipt(summary: String) -> OperatorSaveReceipt {
         branch: None,
         commit: None,
         published: false,
+        settings_revision: None,
         included_uncommitted: Vec::new(),
         summary,
     }
+}
+
+fn replan_recorded_files(
+    project: &ProjectSourceContext,
+    authority: &RecordedAuthority,
+    git_dir: &Path,
+    tip: &str,
+    files: &[RepoFile],
+) -> Result<Vec<RepoFile>, String> {
+    use super::project_settings::{rebase_project_settings, SettingsRebaseError};
+
+    let mut result = Vec::new();
+    for file in files {
+        if !authority.origin_authority || file.path != CONFIG_REL_PATH {
+            result.push(file.clone());
+            continue;
+        }
+        let head = read_recorded_settings(&authority.store, tip)?;
+        let mut file = file.clone();
+        if head != file.base {
+            let conflict = |keys: &[String]| {
+                format!(
+                    "Not saved: Settings conflict on {} at {}: {}. Review the latest values before reapplying.\nCairn-Settings-Conflict: {}",
+                    authority.branch,
+                    short(tip),
+                    keys.join(", "),
+                    serde_json::json!({"keys": keys, "branch": authority.branch, "revision": tip})
+                )
+            };
+            let ours = file
+                .bytes
+                .as_deref()
+                .ok_or_else(|| conflict(&[SETTINGS_FILE.into()]))?;
+            file.bytes = match rebase_project_settings(
+                &project.checkout.join(CONFIG_REL_PATH),
+                file.base.as_deref(),
+                ours,
+                head.as_deref(),
+            ) {
+                Ok(Some(bytes)) => Some(bytes),
+                Ok(None) => continue,
+                Err(SettingsRebaseError::Conflict(keys)) => return Err(conflict(&keys)),
+                Err(SettingsRebaseError::Invalid(error)) => return Err(error.to_string()),
+            };
+        }
+        result.push(file);
+    }
+    let library: Vec<_> = result
+        .iter()
+        .filter(|file| !authority.origin_authority || file.path != CONFIG_REL_PATH)
+        .cloned()
+        .collect();
+    if !library.is_empty() {
+        check_recorded_paths(project, git_dir, &authority.commit, tip, &library)?;
+    }
+    Ok(result)
 }
 
 fn check_recorded_paths(

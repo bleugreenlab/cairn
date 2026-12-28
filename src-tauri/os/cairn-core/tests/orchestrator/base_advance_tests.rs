@@ -2423,7 +2423,7 @@ async fn project_has_origin_skips_missing_or_empty_origin() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn default_reconcile_projects_skip_cloud_only_and_branchless() {
+async fn default_reconcile_projects_fall_back_when_unset_and_skip_unusable_projects() {
     let db = migrated_db().await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -2431,7 +2431,11 @@ async fn default_reconcile_projects_skip_cloud_only_and_branchless() {
              INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
              VALUES ('p-no-repo', 'default', 'NoRepo', 'NR', '', 'main', 1, 1);
              INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
-             VALUES ('p-no-branch', 'default', 'NoBranch', 'NB', '/repo/nb', NULL, 1, 1);",
+             VALUES ('p-no-branch', 'default', 'NoBranch', 'NB', '/repo/nb', NULL, 1, 1);
+             INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+             VALUES ('p-empty-branch', 'default', 'EmptyBranch', 'EB', '/repo/eb', '', 1, 1);
+             INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, config_source, created_at, updated_at)
+             VALUES ('p-unreadable', 'default', 'Unreadable', 'UR', '/repo/ur', 'main', 'workspace', 1, 1);",
     )
     .await
     .unwrap();
@@ -2452,9 +2456,16 @@ async fn default_reconcile_projects_skip_cloud_only_and_branchless() {
         "a cloud-only project with no local checkout is skipped"
     );
     assert!(
-        !ids.contains("p-no-branch"),
-        "a project with no default branch is skipped"
+        !ids.contains("p-unreadable"),
+        "a project whose configuration source is unavailable is skipped rather than guessed"
     );
+    for unset in ["p-no-branch", "p-empty-branch"] {
+        let (_, project) = projects
+            .iter()
+            .find(|(_, project)| project.id == unset)
+            .unwrap_or_else(|| panic!("{unset} is eligible under the unset-branch fallback"));
+        assert_eq!(project.default_branch, "main", "{unset}");
+    }
     let ok = projects
         .iter()
         .find(|(_, project)| project.id == "p-ok")

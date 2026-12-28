@@ -360,7 +360,7 @@ async fn existing_servers(
         McpWriteScope::Workspace => Ok(mcp_servers::load_workspace_mcp_servers(&orch.config_dir)),
         McpWriteScope::Project => {
             let project = resolve_project(orch, request).await?;
-            Ok(mcp_servers::load_project_mcp_servers(&project.source()))
+            mcp_servers::load_project_mcp_servers(&orch.config_dir, &project)
         }
     }
 }

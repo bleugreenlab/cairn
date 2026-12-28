@@ -1210,7 +1210,7 @@ async fn sweep_view(
 > {
     // WHY: every reconcile and replay takes the store lock, so no rewrite lands between
     // naming a commit and anchoring it.
-    let Ok(_guard) = orch
+    let Ok(guard) = orch
         .acquire_jj_store_lock_with_timeout(
             &project.store,
             crate::orchestrator::StoreLockClass::Background,
@@ -1236,7 +1236,7 @@ async fn sweep_view(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = project.store.clone();
     let bases = project.base_branches.clone();
-    blocking(move || {
+    let swept = blocking(move || {
         let tracking = finished.and_then(|finished| {
             cairn_core_base::jj::retire_remote_tracking_refs(
                 &jj,
@@ -1249,7 +1249,23 @@ async fn sweep_view(
         Ok((tracking, sweep))
     })
     .await
-    .map_err(failed)
+    .map_err(failed);
+    match cairn_core_base::routing::owning_db_for_project(&orch.db, &project.project_id).await {
+        Ok(db) => {
+            crate::projects::crud::announce_recorded_settings(
+                orch,
+                &db,
+                &project.project_id,
+                &guard,
+            )
+            .await
+        }
+        Err(error) => log::debug!(
+            "recorded Settings of project {} were not compared: {error}",
+            project.project_id
+        ),
+    }
+    swept
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

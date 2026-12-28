@@ -4794,6 +4794,13 @@ impl Context<'_> {
                 .map_err(|error| error.to_string())
         })
         .await?;
+        crate::projects::crud::announce_recorded_settings(
+            self.orch,
+            &self.shared_db,
+            &self.request.project_id,
+            &guard,
+        )
+        .await;
         repair.map_err(|reason| PreparationRefusal::Unresolved {
             coordinate: name.clone(),
             reason: format!("its competing targets could not be repaired: {reason}"),

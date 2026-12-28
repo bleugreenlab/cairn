@@ -119,7 +119,7 @@ pub fn compose(
     report: &ScratchSyncReport,
     machine: &str,
     from_machine: Option<&str>,
-    ceiling_bytes: u64,
+    ceiling_result: Result<u64, String>,
     held_elsewhere: &[(String, Replica)],
     earlier_refusal: Option<u64>,
 ) -> Option<String> {
@@ -137,8 +137,10 @@ pub fn compose(
         lines.extend(recovery);
         return Some(lines.join("\n"));
     }
-    let near_ceiling = ceiling_bytes > 0
-        && report.bytes.saturating_mul(100) > ceiling_bytes.saturating_mul(WARN_AT_PERCENT);
+    let ceiling_bytes = ceiling_result.as_ref().ok().copied();
+    let near_ceiling = ceiling_bytes.filter(|&limit| {
+        limit > 0 && report.bytes.saturating_mul(100) > limit.saturating_mul(WARN_AT_PERCENT)
+    });
     let refused_now = matches!(
         report.write_back.as_ref().map(|write| &write.outcome),
         Some(ScratchWriteBackOutcome::Refused(_))
@@ -150,7 +152,8 @@ pub fn compose(
         && report.private_recovery_path.is_none()
         && held_elsewhere.is_empty()
         && cleared.is_none()
-        && !near_ceiling
+        && near_ceiling.is_none()
+        && ceiling_result.is_ok()
     {
         return None;
     }
@@ -188,13 +191,17 @@ pub fn compose(
         Some((_, ScratchWriteBackOutcome::Failed { .. })) => parts.push("write-back failed".into()),
         None => parts.push("nothing to write back".into()),
     }
-    parts.push(format!(
-        "{} of {}",
-        bytes(report.bytes),
-        ceiling(ceiling_bytes)
-    ));
+    let usage = bytes(report.bytes);
+    let limit_text = ceiling_bytes.map(ceiling);
+    parts.push(match &limit_text {
+        Some(limit) => format!("{usage} of {limit}"),
+        None => usage,
+    });
     lines.push(format!("Scratch: {}.", parts.join("; ")));
     lines.extend(recovery);
+    if let Err(error) = ceiling_result {
+        lines.push(error);
+    }
 
     if let Some(write) = &report.write_back {
         match &write.outcome {
@@ -245,17 +252,22 @@ pub fn compose(
     }
     for (other, replica) in held_elsewhere {
         match replica.refused_bytes {
-            Some(refused) => lines.push(format!(
-                "Not included: {other}'s writes refused by the ceiling ({} of {}); they are still only on {other}.",
-                bytes(refused),
-                ceiling(ceiling_bytes)
-            )),
+            Some(refused) => {
+                let usage = bytes(refused);
+                let detail = match &limit_text {
+                    Some(limit) => format!("{usage} of {limit}"),
+                    None => usage,
+                };
+                lines.push(format!(
+                    "Not included: {other}'s writes refused by the ceiling ({detail}); they are still only on {other}."
+                ));
+            }
             None => lines.push(format!(
                 "Not included: writes on {other} not yet written back."
             )),
         }
     }
-    if near_ceiling && !refused_now {
+    if let Some(ceiling_bytes) = near_ceiling.filter(|_| !refused_now) {
         lines.push(format!(
             "Scratch is at {}% of its ceiling. Largest: {}. Trim it before a write-back is refused.",
             report.bytes.saturating_mul(100) / ceiling_bytes,

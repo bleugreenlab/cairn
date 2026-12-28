@@ -1400,9 +1400,18 @@ pub fn load_project_settings_strict(
             path: path.clone(),
             source: error.to_string(),
         })?
-        .bytes
-        .ok_or_else(|| ProjectConfigError::Missing { path: path.clone() })?;
-    parse_project_settings_bytes(&path, &bytes)
+        .bytes;
+    load_project_settings_bytes(&path, bytes.as_deref())
+}
+
+pub fn load_project_settings_bytes(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<(ProjectSettingsFile, ProjectConfigMigration), ProjectConfigError> {
+    let bytes = bytes.ok_or_else(|| ProjectConfigError::Missing {
+        path: path.to_owned(),
+    })?;
+    parse_project_settings_bytes(path, bytes)
 }
 
 pub fn load_project_settings_read_only(source: &ProjectConfigSource<'_>) -> ProjectSettingsFile {
@@ -1418,17 +1427,21 @@ pub fn load_project_settings_read_only(source: &ProjectConfigSource<'_>) -> Proj
 
 pub fn untrusted_checkout<'a>(source: &ProjectConfigSource<'a>) -> Option<&'a Path> {
     match source {
-        ProjectConfigSource::InTree { checkout }
-            if !crate::library::trust::is_trusted(checkout) =>
-        {
-            Some(checkout)
+        ProjectConfigSource::InTree { checkout } => {
+            (!crate::library::trust::is_trusted(checkout)).then_some(checkout)
         }
-        _ => None,
+        ProjectConfigSource::Workspace { .. } => None,
     }
 }
 
 pub fn load_project_settings_in_force(source: &ProjectConfigSource<'_>) -> ProjectSettingsFile {
-    let file = load_project_settings_read_only(source);
+    filter_project_settings(source, load_project_settings_read_only(source))
+}
+
+pub fn filter_project_settings(
+    source: &ProjectConfigSource<'_>,
+    file: ProjectSettingsFile,
+) -> ProjectSettingsFile {
     if untrusted_checkout(source).is_some() {
         file.without_commands()
     } else {
@@ -1443,7 +1456,11 @@ pub fn resolve_default_branch(
     config
         .default_branch
         .clone()
-        .or_else(|| stored_default_branch.map(str::to_string))
+        .or_else(|| {
+            stored_default_branch
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "main".to_string())
 }
 
@@ -1921,10 +1938,17 @@ pub fn load_execution_project_policy(
             .to_string()
         })?
         .bytes;
+    load_execution_project_policy_bytes(source, bytes.as_deref())
+}
+
+pub fn load_execution_project_policy_bytes(
+    source: &ProjectConfigSource<'_>,
+    bytes: Option<&[u8]>,
+) -> Result<ExecutionProjectPolicy, String> {
     let Some(bytes) = bytes else {
         return Ok(ExecutionProjectPolicy::default());
     };
-    let mut policy = execution_project_policy_from(&path, &bytes)?;
+    let mut policy = execution_project_policy_from(&source_config_path(source), bytes)?;
     if let Some(checkout) = untrusted_checkout(source).filter(|_| !policy.setup_commands.is_empty())
     {
         log::debug!(
@@ -3498,6 +3522,8 @@ contribution:
     fn resolve_default_branch_precedence() {
         let mut config = ProjectSettingsFile::default();
         assert_eq!(resolve_default_branch(&config, Some("staging")), "staging");
+        assert_eq!(resolve_default_branch(&config, None), "main");
+        assert_eq!(resolve_default_branch(&config, Some("")), "main");
         config.default_branch = Some("develop".to_string());
         assert_eq!(resolve_default_branch(&config, Some("staging")), "develop");
     }

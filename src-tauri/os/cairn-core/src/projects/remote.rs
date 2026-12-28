@@ -25,15 +25,10 @@ pub async fn match_project_for_default_branch_push(
     if !is_default_branch_push(git_ref, event_default_branch) {
         return Ok(PushRemoteSyncOutcome::IgnoredNonDefaultRef);
     }
-
     let Some(project) = find_project_by_remote_full_name(db, git, repo_full_name).await? else {
         return Ok(PushRemoteSyncOutcome::NoMatchingProject);
     };
 
-    let stored_default = project
-        .default_branch
-        .as_deref()
-        .unwrap_or(event_default_branch);
     let config =
         crate::config::project_source_context::ProjectSourceContext::load_in(db, home, &project.id)
             .await
@@ -43,10 +38,12 @@ pub async fn match_project_for_default_branch_push(
                     project.id
                 ))
             })?;
-    let default_branch = crate::config::project_settings::effective_default_branch(
-        Some(&config.source()),
-        Some(stored_default),
-    );
+    let default_branch = config
+        .effective_live_default_branch(home)
+        .map_err(CairnError::Internal)?;
+    if !is_default_branch_push(git_ref, &default_branch) {
+        return Ok(PushRemoteSyncOutcome::IgnoredNonDefaultRef);
+    }
 
     Ok(PushRemoteSyncOutcome::Matched {
         project_id: project.id,

@@ -41,9 +41,10 @@ pub struct DeclaredCommands {
     pub entries: Vec<String>,
 }
 
-fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
-    let config =
-        crate::config::project_settings::load_project_settings_read_only(&context.source());
+fn declared_commands(
+    config: crate::config::project_settings::ProjectSettingsFile,
+    definitions_root: Option<&Path>,
+) -> Vec<DeclaredCommands> {
     let named = |entries: Vec<(String, String)>| {
         let mut entries: Vec<String> = entries
             .into_iter()
@@ -117,7 +118,7 @@ fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
     .collect::<Vec<_>>();
     declared.push((
         crate::config::project_source::tree_rel("services"),
-        declared_services(&context.checkout),
+        definitions_root.map(declared_services).unwrap_or_default(),
     ));
     declared
         .into_iter()
@@ -127,9 +128,7 @@ fn declared_commands(context: &ProjectSourceContext) -> Vec<DeclaredCommands> {
 }
 
 fn declared_services(path: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(crate::config::project_source::library_kind_dir(
-        path, "services",
-    )) else {
+    let Ok(entries) = std::fs::read_dir(path.join("services")) else {
         return Vec::new();
     };
     let mut ids: Vec<String> = entries
@@ -361,7 +360,32 @@ pub async fn status(
             .unavailable_project
             .as_ref()
             .map(|(_, error)| error.clone());
-        (project_definitions(&roots), declared_commands(&context))
+        let configuration = match context
+            .live_config(config_dir)
+            .and_then(|live| live.settings())
+        {
+            Ok(settings) => declared_commands(
+                settings,
+                roots
+                    .project
+                    .as_ref()
+                    .map(|project| project.definitions_root.as_path()),
+            ),
+            Err(error) => {
+                library_error = Some(match library_error {
+                    Some(previous) => format!("{previous}\n{error}"),
+                    None => error,
+                });
+                declared_commands(
+                    Default::default(),
+                    roots
+                        .project
+                        .as_ref()
+                        .map(|project| project.definitions_root.as_path()),
+                )
+            }
+        };
+        (project_definitions(&roots), configuration)
     } else {
         (Vec::new(), Vec::new())
     };

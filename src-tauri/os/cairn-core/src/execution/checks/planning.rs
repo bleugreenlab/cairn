@@ -471,8 +471,8 @@ pub(crate) async fn plan_infra_scopes(
 ) -> Vec<InfraScopes> {
     let head = infra_suppression_scope(inputs.job_id, inputs.commit_sha);
     let mobility = batch_placement_mobility(&inputs.mutation_policy);
-    let Some(orch) = orch else {
-        return placements
+    let without_fleet_facts = || {
+        placements
             .iter()
             .map(|placement| InfraScopes {
                 head: head.clone(),
@@ -486,7 +486,10 @@ pub(crate) async fn plan_infra_scopes(
                 fleet_blind: Vec::new(),
                 lane_breaker: false,
             })
-            .collect();
+            .collect()
+    };
+    let Some(orch) = orch else {
+        return without_fleet_facts();
     };
     let repair_epochs = cairn_fleet::repair::repair_epochs(&orch.db.local).await;
     let repository = RepositoryLocator::ColocatedPath {
@@ -501,12 +504,21 @@ pub(crate) async fn plan_infra_scopes(
             std::path::Path::new(inputs.repository),
         )
     } else {
-        orch.fleet.project_requirements_at(
+        match orch.fleet.project_requirements_at(
             &orch.db.local,
             &orch.config_dir,
             inputs.project_id,
             std::path::Path::new(inputs.repository),
-        )
+        ) {
+            Ok(requirements) => requirements,
+            Err(error) => {
+                log::warn!(
+                    "No fleet suppression facts for project {}: {error}",
+                    inputs.project_id
+                );
+                return without_fleet_facts();
+            }
+        }
     };
     placements
         .iter()
@@ -579,7 +591,7 @@ pub(crate) fn review_placement_occupancy(
     repository: &str,
     workspace_policy: Option<&crate::config::project_settings::ExecutionProjectPolicy>,
     placement: &CheckPlacementQuestion,
-) -> cairn_fleet::occupancy::MachineOccupancy {
+) -> Result<cairn_fleet::occupancy::MachineOccupancy, String> {
     let locator = RepositoryLocator::ColocatedPath {
         project_id: project_id.to_string(),
         repository_id: project_id.to_string(),
@@ -594,9 +606,10 @@ pub(crate) fn review_placement_occupancy(
             &orch.config_dir,
             project_id,
             Path::new(repository),
-        )
+        )?
     };
-    orch.fleet
+    Ok(orch
+        .fleet
         .occupancy_for(cairn_fleet::eligibility::PlacementScope {
             project_id,
             repository: &locator,
@@ -620,7 +633,7 @@ pub(crate) fn review_placement_occupancy(
             uses_project_caches: false,
             fenced_spawn: false,
             caller_jobs: [None, None],
-        })
+        }))
 }
 
 #[doc(hidden)]
@@ -737,7 +750,9 @@ pub(super) async fn refuse_items_under_unreadable_config(
                 "a Workspace check reached execution without its sealed configuration".to_string(),
             );
         }
-        crate::config::project_settings::load_execution_project_policy(&context.source())
+        context
+            .live_config(&orch.config_dir)
+            .and_then(|live| live.execution_policy())
             .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))?;
         Ok::<(), String>(())
     }
@@ -745,15 +760,18 @@ pub(super) async fn refuse_items_under_unreadable_config(
     let Err(refusal) = policy else {
         return HashMap::new();
     };
-    items
-        .drain(..)
-        .map(|item| {
-            (
-                item.index,
-                Err(CheckExecutionFailure::ConfigUnreadable(refusal.clone())),
-            )
-        })
-        .collect()
+    let mut refused = HashMap::new();
+    items.retain(|item| {
+        if item.sealed_workspace_check.is_some() {
+            return true;
+        }
+        refused.insert(
+            item.index,
+            Err(CheckExecutionFailure::ConfigUnreadable(refusal.clone())),
+        );
+        false
+    });
+    refused
 }
 
 pub(super) const CAPACITY_RETRY_BACKOFF_MS: u64 = 2_000;
@@ -811,12 +829,21 @@ impl CheckPatience {
                 Path::new(&batch.repository),
             )
         } else {
-            orch.fleet.project_requirements_at(
+            match orch.fleet.project_requirements_at(
                 &orch.db.local,
                 &orch.config_dir,
                 &batch.project_id,
                 Path::new(&batch.repository),
-            )
+            ) {
+                Ok(requirements) => requirements,
+                Err(description) => {
+                    return GroupWait {
+                        description,
+                        relief_ms: None,
+                        unforecastable: true,
+                    }
+                }
+            }
         };
         GroupWait::from_occupancy(orch.fleet.occupancy_for(
             cairn_fleet::eligibility::PlacementScope {

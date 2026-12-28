@@ -320,10 +320,15 @@ async fn trust_reports_an_unreadable_recorded_default_before_trusting() {
         &["remote", "add", "origin", "https://example.invalid/x"],
     );
     let status = fx.status().await;
+    assert!(!status.trusted);
     assert!(status.definitions.is_empty());
-    assert!(status
-        .library_error
-        .is_some_and(|error| error.contains("has not recorded a default branch")));
+    assert!(status.configuration.is_empty());
+    assert_eq!(status.library_source, None);
+    let error = status.library_error.unwrap();
+    assert!(
+        error.contains("main@origin") && error.contains("finish project setup"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ description: Use when changing project configuration through settings resources 
 
 # Project config
 
-The trap with InTree file edits: **the YAML parser ignores top-level keys it does not know.** A misspelled key (`setupCommand`, `terminals`, `checks:` nested one level too deep) can parse cleanly and do nothing. Workspace settings-resource patches instead reject unknown top-level keys. Copy key names from this skill, and after a change read `cairn://p/<P>/settings` to confirm the value landed. Inside `checks`, an unknown field or an unknown word (in `when`, `policy`, `resourceClass`, `tree`, `verdictPlatforms`, `executor`) sets aside that one check, which then never runs while the others do. Any other error there, such as a missing `command` or a refused combination, fails the whole file, and its other settings then fall back to defaults.
+The trap with InTree file edits: **the YAML parser ignores top-level keys it does not know.** A misspelled key (`setupCommand`, `terminals`, `checks:` nested one level too deep) can parse cleanly and do nothing. Workspace settings-resource patches instead reject unknown top-level keys. Copy key names from this skill, and after a change read `cairn://p/<P>/settings` to confirm the value landed. Inside `checks`, an unknown field or an unknown word (in `when`, `policy`, `resourceClass`, `tree`, `verdictPlatforms`, `executor`) sets aside that one check, which then never runs while the others do. Any other error there, such as a missing `command` or a refused combination, fails the whole file. An unreadable origin-backed config is reported; it does not select the checkout copy.
 
 ## Choose the selected source first
 
@@ -24,7 +24,9 @@ persisted source, not the presence of checkout `.cairn/`, determines what is in 
 - **InTree:** edit `.cairn/config.yaml` on your branch and commit it. A direct
   write to a versioned project's config is refused to agents; the operator's own
   Settings and project MCP-server saves are carried out, landing on the default
-  branch like any merge (or committing on the branch their checkout is on). A
+  branch like any merge for an origin-backed project, without moving the checkout.
+  Live settings follow Cairn's recorded default; local edits, unpushed commits,
+  and ignored YAML are not in force. A local-only project uses its checkout. A
   `checks` change governs the commits carrying it and reaches new work once
   merged; the settings resource refuses InTree `checks` patches.
 

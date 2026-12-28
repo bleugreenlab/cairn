@@ -266,7 +266,9 @@ impl ResidencyHost for ResidencyPorts {
             if context.is_workspace() && check_lane {
                 return Err(crate::fleet::Fleet::UNSEALED_WORKSPACE_CHECK.into());
             }
-            cairn_config::project_settings::load_execution_project_policy(&context.source())
+            context
+                .live_config(&self.config_dir)
+                .and_then(|live| live.execution_policy())
                 .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))
         })
     }

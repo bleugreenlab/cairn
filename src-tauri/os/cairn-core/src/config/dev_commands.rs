@@ -1,5 +1,25 @@
 use crate::models::TerminalCommand;
 
+pub(crate) async fn live_terminal_commands(
+    orch: &crate::orchestrator::Orchestrator,
+    project_id: &str,
+) -> Result<Vec<TerminalCommand>, String> {
+    let result = async {
+        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            &orch.db.local,
+            &orch.config_dir,
+            project_id,
+        )
+        .await?;
+        let settings = context.live_config(&orch.config_dir)?.settings_in_force()?;
+        Ok::<_, String>(settings.terminal_commands.unwrap_or_default())
+    }
+    .await;
+    result.map_err(|error| {
+        format!("Terminal shortcuts for project {project_id} are unavailable: {error}")
+    })
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct ResolvedCarveouts {
     pub(crate) unconfined: bool,

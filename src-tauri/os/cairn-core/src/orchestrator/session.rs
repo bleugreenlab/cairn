@@ -3231,9 +3231,10 @@ pub fn cleanup_prompt_file(residence: &Path, run_id: &str) {
 }
 
 struct LaunchLibrary {
-    project_source: Option<crate::config::project_source_context::ProjectSourceContext>,
+    project_settings: Option<crate::config::project_settings::ProjectSettingsFile>,
+    config_diagnostic: Option<String>,
     roots: cairn_config::library::LibraryRoots,
-    contextual_policy: crate::config::contextual_packages::ContextualPackagesConfig,
+    contextual_policy: Option<crate::config::contextual_packages::ContextualPackagesConfig>,
     available_agents: Vec<(String, String)>,
     prompt_profile: crate::system_prompt::PromptProfile,
 }
@@ -3252,17 +3253,32 @@ fn load_launch_library(
     let project_source = project_id
         .map(|project_id| orch.project_source_context(project_id))
         .transpose()?;
-    if let Some(source) = &project_source {
-        super::config_resource::migrate_contextual_disables_blocking(
-            orch,
-            &source.project_id,
-            source,
-        )?;
-    }
     let session_library =
         crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
-    let contextual_policy =
-        crate::config::library_roots::contextual_packages(project_source.as_ref());
+    let (project_settings, mut config_diagnostic) = match project_source.as_ref()
+        .map(|source| source.live_config(&orch.config_dir)?.settings_in_force())
+        .transpose()
+    {
+        Ok(settings) => (settings, None),
+        Err(error) => (None, Some(format!(
+            "Cairn could not load the project config. Project MCP servers, contextual packages and model defaults are unavailable: {error}"
+        ))),
+    };
+    let mut contextual_policy = config_diagnostic
+        .is_none()
+        .then(|| crate::config::library_roots::contextual_policy(project_settings.as_ref()));
+    if let (Some(source), Some(policy)) = (&project_source, &mut contextual_policy) {
+        if let Err(error) = run_db_blocking(|| {
+            crate::config_disables::queries::apply_contextual_disables(
+                &orch.db.local,
+                &source.project_id,
+                policy,
+            )
+        }) {
+            contextual_policy = None;
+            config_diagnostic = Some(format!("Cairn could not read project disables. Contextual packages are unavailable: {error}"));
+        }
+    }
 
     let read_only = run_db_blocking(|| crate::execution::jobs::run_is_read_only(orch, run_id))?;
     let (available_agents, prompt_profile) = {
@@ -3276,7 +3292,9 @@ fn load_launch_library(
         }
         by_id.retain(|id, agent| {
             agent.classification() != cairn_domain::AgentClassification::System
-                && contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
+                && contextual_policy.as_ref().is_some_and(|policy| {
+                    policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
+                })
         });
         let mut available: Vec<_> = by_id
             .into_values()
@@ -3290,7 +3308,8 @@ fn load_launch_library(
     };
 
     Ok(LaunchLibrary {
-        project_source,
+        project_settings,
+        config_diagnostic,
         roots: session_library,
         contextual_policy,
         available_agents,
@@ -3320,10 +3339,12 @@ fn role_prompt_head(
         .iter()
         .map(|(pin, _)| pin.name.as_str())
         .collect();
-    let skill_catalog =
-        config_skills::contextual_skill_groups(&library.roots, &library.contextual_policy)
-            .map(|groups| render_skill_catalog(&groups, &pinned_ids))
-            .unwrap_or_default();
+    let skill_catalog = library
+        .contextual_policy
+        .as_ref()
+        .and_then(|policy| config_skills::contextual_skill_groups(&library.roots, policy).ok())
+        .map(|groups| render_skill_catalog(&groups, &pinned_ids))
+        .unwrap_or_default();
 
     let mut content = agent_config.map(|a| a.prompt.clone()).unwrap_or_default();
 
@@ -3353,6 +3374,11 @@ fn role_prompt_head(
         }
         content.push_str("## Project Library\n\n");
         content.push_str(&notice);
+    }
+
+    if let Some(diagnostic) = &library.config_diagnostic {
+        content.push_str("\n\n## Project Configuration\n\n");
+        content.push_str(diagnostic);
     }
 
     if !library.available_agents.is_empty() {
@@ -3431,13 +3457,12 @@ fn role_prompt_head(
     // WHY: only locally configured server identity belongs in the trusted
     // prompt; remote tool metadata is discovered through MCP resource
     // reads, never through the catalog store during prompt assembly.
-    let source = library
-        .project_source
-        .as_ref()
-        .map(|project| project.source());
     let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
         &orch.config_dir,
-        source.as_ref(),
+        library
+            .project_settings
+            .as_ref()
+            .and_then(|settings| settings.mcp_servers.as_ref()),
         &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
     );
     if let Some(section) = crate::config::mcp_servers::render_mcp_affordance_block(&mcp_servers) {
@@ -3447,9 +3472,7 @@ fn role_prompt_head(
         content.push_str(&section);
     }
 
-    if let Some(source) = source.as_ref() {
-        let proj_config = crate::config::project_settings::load_project_settings_in_force(source);
-
+    if let Some(proj_config) = &library.project_settings {
         if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
             let section = build_project_checks_section(checks);
             if let Some(section) = section {
@@ -3459,7 +3482,9 @@ fn role_prompt_head(
                 content.push_str(&section);
             }
         }
+    }
 
+    if db_context.project_id.is_some() {
         let standing = {
             let (orch, run_id) = (orch.clone(), run_id.to_string());
             cairn_core_base::storage::run_db_blocking(move || async move {
@@ -3474,7 +3499,9 @@ fn role_prompt_head(
             }
             content.push_str(&section);
         }
+    }
 
+    if let Some(proj_config) = &library.project_settings {
         if let Some(terminal_commands) =
             proj_config.terminal_commands.as_ref().filter(|_| authoring)
         {
@@ -3996,6 +4023,20 @@ pub fn start_agent_session(
         )
         .await
     })?;
+    if let Some(diagnostic) = &library.config_diagnostic {
+        if let Err(error) = crate::messages::transcript::insert_system_message_sync(
+            orch,
+            run_id,
+            Some(&session_id_for_timing),
+            None,
+            diagnostic,
+            serde_json::json!({"subtype": "project_config_unavailable"}),
+        ) {
+            log::warn!(
+                "Failed to record project configuration diagnostic for run {run_id}: {error}"
+            );
+        }
+    }
     resolved.record_note(orch, run_id, Some(&session_id_for_timing), None);
     let message_content = resolved.content;
     let mut event = crate::resume_timing::ResumeTimingEvent::new("stable_images_resolved")

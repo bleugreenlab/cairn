@@ -1,8 +1,7 @@
 use super::{
-    executor_names_match, executor_public_name, matches_selector, project_placement_requirements,
-    ActivePlacementPolicy, CellOutcome, CellRequest, ExecutorSelector, Fleet, KnownMachinePlatform,
-    OfferAnswer, Path, PlacementDecision, PlacementRejection, ProjectPlacementRequirements,
-    EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
+    executor_names_match, executor_public_name, matches_selector, ActivePlacementPolicy,
+    CellOutcome, CellRequest, ExecutorSelector, Fleet, KnownMachinePlatform, OfferAnswer,
+    PlacementDecision, PlacementRejection, EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
 };
 use super::{occupancy, queue};
 use crate::fleet::*;
@@ -367,17 +366,6 @@ pub struct PlacementStall {
     pub since_unix_ms: u64,
     pub structural: bool,
     pub account: String,
-}
-
-pub(super) fn declared_project_requirements_at(
-    source: &crate::config::project_source::ProjectConfigSource<'_>,
-    project_path: &Path,
-) -> ProjectPlacementRequirements {
-    crate::config::project_settings::load_execution_project_policy(source)
-        .map(|policy| {
-            project_placement_requirements(&policy.setup_commands, &policy.requires, project_path)
-        })
-        .unwrap_or_default()
 }
 
 impl PlacementOfferObserver for FleetHooks<'_> {

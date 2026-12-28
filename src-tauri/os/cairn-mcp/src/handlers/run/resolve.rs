@@ -419,11 +419,18 @@ async fn resolve_mcp_route(
         }
         None => None,
     };
-    let source = project.as_ref().map(|project| project.source());
+    let project_servers = cairn_core::config::mcp_servers::project_mcp_servers_in_force(
+        &orch.config_dir,
+        project.as_ref(),
+    )
+    .unwrap_or_else(|error| {
+        log::warn!("Ignoring unavailable project MCP servers: {error}");
+        Default::default()
+    });
 
     match cairn_core::config::mcp_servers::machine_service_entry_named(
         &orch.config_dir,
-        source.as_ref(),
+        Some(&project_servers),
         server,
     ) {
         Some(Ok(key)) => return Ok(McpRoute::MachineService { key, machine: None }),
@@ -435,14 +442,10 @@ async fn resolve_mcp_route(
         None => {}
     }
 
-    let project_servers = source
-        .as_ref()
-        .map(cairn_core::config::mcp_servers::load_project_mcp_servers)
-        .unwrap_or_default();
     let machines = cairn_core::config::machine_services::MachineServiceSnapshot::capture(orch);
     let servers = cairn_core::config::mcp_servers::resolve_mcp_server_entries(
         &orch.config_dir,
-        source.as_ref(),
+        Some(&project_servers),
         &machines,
     );
 

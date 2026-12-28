@@ -186,8 +186,10 @@ async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSour
                 }
             }
         }
-        let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load(
+        let config_dir = orch.config_dir.clone();
+        let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load_in(
             db,
+            &config_dir,
             &source.project_id,
         )
         .await
@@ -198,17 +200,28 @@ async fn failure_notify(orch: &Orchestrator, db: &LocalDb, source: &IncidentSour
             return "testing".into();
         }
         let current = tokio::task::spawn_blocking(move || {
-            crate::config::project_settings::load_checks_contract(&context.source())
+            context.live_config(&config_dir)?.settings_in_force()
         })
         .await;
-        if let Ok(Some(contract)) = current {
-            if let Some(cadence) = contract
-                .checks
-                .get(&source.draft.check_name)
-                .and_then(|check| check.main_cadence.as_ref())
-            {
-                return cadence.notify.clone();
+        match current {
+            Ok(Ok(settings)) => {
+                if let Some(cadence) = settings
+                    .checks
+                    .as_ref()
+                    .and_then(|checks| checks.get(&source.draft.check_name))
+                    .and_then(|check| check.main_cadence.as_ref())
+                {
+                    return cadence.notify.clone();
+                }
             }
+            Ok(Err(error)) => log::warn!(
+                "main incident for project {}: live configuration unavailable for notification routing: {error}",
+                source.project_id
+            ),
+            Err(error) => log::warn!(
+                "main incident for project {}: reading live configuration for notification routing failed: {error}",
+                source.project_id
+            ),
         }
     }
     "testing".into()

@@ -115,7 +115,7 @@ async fn mcp_server(
                 project_id,
             )
             .await?;
-            mcp_servers::load_project_mcp_servers(&project.source())
+            mcp_servers::load_project_mcp_servers(&orch.config_dir, &project)?
                 .remove(server)
                 .map(|config| (credential_key(server, Some(&project.checkout)), config))
                 .ok_or_else(|| {

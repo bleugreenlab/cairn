@@ -173,13 +173,7 @@ async fn push_sync_uses_the_resolved_project_default_branch() {
     .await
     .unwrap();
 
-    assert_eq!(
-        outcome,
-        PushRemoteSyncOutcome::Matched {
-            project_id: "local".to_string(),
-            default_branch: "develop".to_string(),
-        }
-    );
+    assert_eq!(outcome, PushRemoteSyncOutcome::IgnoredNonDefaultRef);
 }
 
 #[tokio::test]

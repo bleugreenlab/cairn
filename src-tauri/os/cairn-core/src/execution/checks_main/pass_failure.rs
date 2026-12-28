@@ -34,18 +34,29 @@ pub(super) async fn announce(
     if context.is_workspace() {
         return;
     }
-    let Some(checks) = crate::config::project_settings::load_checks(&context.source()) else {
-        return;
-    };
-    let lanes: Vec<CadenceLane> = cadence_lanes(&checks)
-        .into_iter()
-        .filter(|lane| scope.includes(lane))
-        .collect();
-    if lanes.is_empty() {
-        return;
-    }
     let Ok(project_key) = project_key(&db, project_id).await else {
         return;
+    };
+    let stopping_since = orch.fleet.runner_stopping_since();
+    let lanes = match live_lanes(&context, &orch.config_dir, scope) {
+        Ok(lanes) if lanes.is_empty() => return,
+        Ok(lanes) => lanes,
+        Err(error) => {
+            if stopping_since.is_none() {
+                let diagnostic = format!("{cause}\nCannot identify affected lanes: {error}");
+                file(
+                    orch,
+                    &db,
+                    project_id,
+                    &project_key,
+                    None,
+                    &diagnostic,
+                    now_ms(),
+                )
+                .await;
+            }
+            return;
+        }
     };
     report(
         orch,
@@ -54,7 +65,7 @@ pub(super) async fn announce(
         &project_key,
         &lanes,
         cause,
-        orch.fleet.runner_stopping_since(),
+        stopping_since,
     )
     .await;
 }
@@ -78,7 +89,7 @@ async fn report(
     let now = now_ms();
     let filing = match &verdict {
         CadenceVerdict::Death { cause, .. } => {
-            file(orch, db, project_id, project_key, lanes, cause, now).await
+            file(orch, db, project_id, project_key, Some(lanes), cause, now).await
         }
         _ => Filing::default(),
     };
@@ -299,7 +310,7 @@ async fn file(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
-    lanes: &[CadenceLane],
+    lanes: Option<&[CadenceLane]>,
     cause: &str,
     now: i64,
 ) -> Filing {
@@ -322,7 +333,7 @@ async fn try_file(
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
-    lanes: &[CadenceLane],
+    lanes: Option<&[CadenceLane]>,
     cause: &str,
     now: i64,
 ) -> DbResult<Filing> {
@@ -335,15 +346,21 @@ async fn try_file(
     .map(|thread| cairn_uri::build_thread_uri(project_key, &thread.canonical_home))
     .or_else(|| {
         lanes
-            .first()
+            .and_then(|lanes| lanes.first())
             .map(|lane| format!("cairn://p/{project_key}/{}", lane.notify))
     });
     let fingerprint = fingerprint();
     let observed_at = now / 1000;
+    let affected = match lanes {
+        Some(lanes) => format!(
+            "Affected lanes ({}): {}",
+            lanes.len(),
+            lane_list(lanes.iter())
+        ),
+        None => "Affected lanes: unknown because the project configuration is unavailable.".into(),
+    };
     let body = format!(
-        "Main-cadence incident evidence (fingerprint schema v1).\n\nIdentity: `{IDENTITY}`\n\nThe pass failed before it reached any lane, so no suite ran, no observation was produced, and nothing is charged to the tree or to any one suite.\n\nAffected lanes ({}): {}\n\nRetained diagnostic:\n~~~text\n{cause}\n~~~\n\nCairn closes this issue when a later pass reaches its lanes, unless work on it is live. That says nothing about the lanes themselves: each stays unobserved until its own complete row. No repair execution or merge was launched.\n\nMain incident fingerprint: {fingerprint}\n",
-        lanes.len(),
-        lane_list(lanes.iter()),
+        "Main-cadence incident evidence (fingerprint schema v1).\n\nIdentity: `{IDENTITY}`\n\nThe pass failed before it reached any lane, so no suite ran, no observation was produced, and nothing is charged to the tree or to any one suite.\n\n{affected}\n\nRetained diagnostic:\n~~~text\n{cause}\n~~~\n\nCairn closes this issue when a later pass reaches its lanes, unless work on it is live. That says nothing about the lanes themselves: each stays unobserved until its own complete row. No repair execution or merge was launched.\n\nMain incident fingerprint: {fingerprint}\n",
     );
     let authorship = cairn_core_base::issues::authorship::installation_machine_authorship(
         orch.anon_device_manager.device_id(),
@@ -688,7 +705,9 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(jj)]
-    async fn a_broken_committed_config_is_one_incident_until_a_pass_reaches_its_lanes() {
+    async fn live_cadence_reads_recorded_origin_and_reports_unavailable_config() {
+        use crate::projects::default_branch::testing::git;
+
         let mut fixture = crate::projects::default_branch::testing::fixture().await;
         fixture.orch.jj_binary_path =
             cairn_vcs::jj::testing::resolve_jj().expect("real jj is required");
@@ -718,16 +737,65 @@ mod tests {
             check("lint", "testing"),
             check("site", "web")
         );
+        let remote = tempfile::tempdir().unwrap();
+        git(&["init", "-q", "--bare", "-b", "main"], remote.path());
+        git(
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+            repo,
+        );
         let config = repo.join(".cairn/config.yaml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let stale = format!("defaultBranch: stale\nchecks:\n{}", check("stale", "web"));
+        std::fs::write(&config, &stale).unwrap();
+        git(&["add", ".cairn/config.yaml"], repo);
+        git(&["commit", "-qm", "stale local config"], repo);
+        git(&["push", "-q", "origin", "main"], repo);
+        git(&["switch", "-qc", "operator-feature"], repo);
+        git(
+            &["commit", "-q", "--allow-empty", "-m", "operator work"],
+            repo,
+        );
+        let local_refs = || {
+            let output = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD", "refs/heads/main"])
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let before = local_refs();
+
+        let writer = remote.path().join("writer");
+        git(
+            &[
+                "clone",
+                "-q",
+                remote.path().to_str().unwrap(),
+                writer.to_str().unwrap(),
+            ],
+            repo,
+        );
+        git(&["config", "user.email", "t@e.com"], &writer);
+        git(&["config", "user.name", "T"], &writer);
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let land = |text: &str| {
-            use crate::projects::default_branch::testing::git;
-            std::fs::write(&config, text).unwrap();
-            git(&["add", ".cairn/config.yaml"], repo);
-            git(&["commit", "-q", "--allow-empty", "-m", "config"], repo);
-            std::fs::write(&config, &good).unwrap();
-            cairn_core_base::jj::ensure_project_store(&jj, &fixture.store(), repo).unwrap();
+        let land = |text: Option<&str>| {
+            if let Some(text) = text {
+                std::fs::write(writer.join(".cairn/config.yaml"), text).unwrap();
+                git(&["add", ".cairn/config.yaml"], &writer);
+            } else {
+                git(&["rm", "-q", ".cairn/config.yaml"], &writer);
+            }
+            git(&["commit", "-qm", "merged config"], &writer);
+            git(&["push", "-q", "origin", "main"], &writer);
+            git(&["fetch", "-q", "origin"], repo);
+            cairn_core_base::jj::ensure_project_store_with_default(
+                &jj,
+                &fixture.store(),
+                repo,
+                Some("main"),
+            )
+            .unwrap();
         };
         let pass = || {
             attempt_pass(
@@ -747,14 +815,31 @@ mod tests {
             )
         };
 
-        land("checks: [");
-        pass().await;
+        let attempt = || {
+            run_pass(
+                orch,
+                "p",
+                repo.to_str().unwrap(),
+                "stale",
+                Trigger::Merge.into(),
+                &LaneScope::All,
+            )
+        };
+        assert!(matches!(
+            attempt().await,
+            Err(PassFailure { cause, .. }) if cause.contains("main@origin") && cause.contains("store unavailable")
+        ));
+
+        land(Some(&good));
+        let healthy_commit = cairn_core_base::jj::recorded_default_base(&fixture.store(), "main")
+            .unwrap()
+            .commit;
+        announce(orch, "p", &LaneScope::All, "failed before reaching lanes").await;
         for (thread, lanes) in [("testing", "(2)"), ("web", "(1)")] {
             let told = told(db, thread).await;
             assert_eq!(told.len(), 1, "{told:#?}");
             assert!(
-                told[0].contains("failed to parse")
-                    && told[0].contains(&format!("Affected lanes {lanes}")),
+                told[0].contains(&format!("Affected lanes {lanes}")) && !told[0].contains("stale"),
                 "{}",
                 told[0]
             );
@@ -762,16 +847,59 @@ mod tests {
         assert_eq!(count_rows(db, "SELECT COUNT(*) FROM issues").await, 1);
         assert_eq!(open().await, 1);
 
-        pass().await;
+        land(Some("checks: ["));
+        crate::orchestrator::check_config_boot::scan(orch, "recorded-cadence-fixture").await;
         assert_eq!(
-            open().await,
+            count_rows(
+                db,
+                "SELECT COUNT(*) FROM project_config_boot_observations
+                 WHERE project_id='p' AND diagnostics != '[]'"
+            )
+            .await,
             1,
-            "skipping a tip already known unreadable is not a recovery"
+            "boot diagnostics saw malformed origin, not the readable local config"
         );
-        assert_eq!(count_rows(db, MESSAGES).await, 2);
+        let pinned = crate::execution::checks::load_checks_contract_at_revision(
+            db,
+            &orch.config_dir,
+            "p",
+            repo,
+            &healthy_commit,
+            &ConfigRevision::InTreeCommit(healthy_commit.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(pinned.contract.checks.contains_key("api"));
+        assert!(!pinned.contract.checks.contains_key("stale"));
+        assert!(matches!(
+            attempt().await,
+            Err(PassFailure { cause, .. }) if cause.contains("main@origin") && cause.contains("failed to parse")
+        ));
+        pass().await;
+        assert_eq!(open().await, 1, "an unreadable tip is not a recovery");
+        assert_eq!(
+            count_rows(db, MESSAGES).await,
+            2,
+            "no guessed lane notifications"
+        );
+        assert_eq!(
+            count_rows(
+                db,
+                "SELECT COUNT(*) FROM main_incident_evidence
+                 WHERE body LIKE '%Affected lanes: unknown%main@origin%'"
+            )
+            .await,
+            1
+        );
 
-        land(&good);
+        land(Some(&good));
+        assert!(matches!(attempt().await, Ok(PassReach::Lanes)));
         pass().await;
         assert_eq!(open().await, 0, "a pass that reached its lanes closes it");
+
+        land(None);
+        assert!(matches!(attempt().await, Ok(PassReach::NoLanes)));
+        assert_eq!(local_refs(), before, "neither HEAD nor local main moved");
+        assert_eq!(std::fs::read_to_string(config).unwrap(), stale);
     }
 }

@@ -63,10 +63,13 @@ pub(crate) async fn branch_summaries(
             ),
             None => None,
         };
-        let default_branch = cairn_core::config::project_settings::effective_default_branch(
-            config.as_ref().map(|config| config.source()).as_ref(),
-            stored_default.as_deref(),
-        );
+        let default_branch = match config {
+            Some(context) => context.effective_live_default_branch(&orch.config_dir)?,
+            None => cairn_core::config::project_settings::effective_default_branch(
+                None,
+                stored_default.as_deref(),
+            ),
+        };
         read_resource(db, move |conn| {
             Box::pin(async move {
                 let (predicate, selector) = match scope {

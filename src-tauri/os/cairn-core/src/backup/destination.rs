@@ -222,26 +222,19 @@ pub(crate) async fn live_roots_from(
         .map_err(|error| {
             format!("Could not read protected reference roots for project {project}: {error}")
         })?;
-        use cairn_config::project_settings::{
-            load_project_settings_strict, source_config_path, ProjectConfigError,
+        let unavailable = |error| {
+            format!("Could not read protected reference roots for project {project}: {error}")
         };
-        use cairn_config::project_source::ProjectConfigSource;
-
-        let source = source.source();
-        if matches!(source, ProjectConfigSource::InTree { .. }) {
-            resolve_protected_root(&source_config_path(&source)).map_err(|error| {
+        let config = source.live_config(&orch.config_dir).map_err(unavailable)?;
+        if config.origin_branch().is_none() && !source.is_workspace() {
+            let path = cairn_config::project_source::live_config_path(&source.checkout);
+            resolve_protected_root(&path).map_err(|error| {
                 format!("Could not resolve project {project} settings: {error}")
             })?;
         }
-        let settings = match load_project_settings_strict(&source) {
-            Ok((settings, _)) => settings,
-            Err(ProjectConfigError::Missing { .. }) => continue,
-            Err(error) => {
-                return Err(format!(
-                    "Could not read protected reference roots for project {project}: {error}"
-                ))
-            }
-        };
+        let settings = config
+            .settings()
+            .map_err(|error| unavailable(error.to_string()))?;
         roots.extend(
             settings
                 .references

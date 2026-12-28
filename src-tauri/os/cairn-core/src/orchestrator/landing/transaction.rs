@@ -418,6 +418,37 @@ pub async fn publish_released(
                     })
                 })
             });
+            if publication.target_branch == merge_context.default_branch {
+                match cairn_core_base::routing::owning_db_for_project(
+                    &orch.db,
+                    &merge_context.project_id,
+                )
+                .await
+                {
+                    Ok(db) if exact && recorded.is_ok() => {
+                        crate::projects::crud::reconcile_recorded_default_branch(
+                            orch,
+                            &db,
+                            &merge_context.project_id,
+                            &publication.target_branch,
+                            &guard,
+                        )
+                        .await
+                    }
+                    Ok(db) => {
+                        crate::projects::crud::announce_recorded_settings(
+                            orch,
+                            &db,
+                            &merge_context.project_id,
+                            &guard,
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        log::warn!("default-branch reconciliation after landing: {error}")
+                    }
+                }
+            }
             let checkpointed = if exact && recorded.is_ok() {
                 let _recording = crate::merge_requests::merge_metrics::time(
                     crate::merge_requests::merge_metrics::Phase::Bookkeeping,
@@ -1679,6 +1710,16 @@ pub async fn judge_origin_target(
     let (guard, taken) = joined
         .map_err(|error| refuse(format!("the origin take worker did not finish: {error}")))?;
     let (judged, local) = taken.map_err(refuse)?;
+    if default {
+        crate::projects::crud::reconcile_recorded_default_branch(
+            orch,
+            &db,
+            &merge_context.project_id,
+            target,
+            &guard,
+        )
+        .await;
+    }
     if let cairn_core_base::jj::OriginFastForward::Advanced { from, to } = &judged {
         crate::merge_requests::merge_metrics::note_bookmark_writes(&[(
             target,

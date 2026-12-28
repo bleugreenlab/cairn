@@ -41,15 +41,25 @@ pub async fn declared_checks_at_branch(
     repo: &Path,
     branch: &str,
 ) -> Result<DeclaredProjectChecks, String> {
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo);
+    let commit = cairn_vcs::resolve_coordinate(&store, branch)
+        .await
+        .map_err(|error| format!("Unavailable: `{branch}` did not resolve: {error}"))?;
+    declared_checks_at_commit(orch, project_id, repo, branch, commit).await
+}
+
+async fn declared_checks_at_commit(
+    orch: &Orchestrator,
+    project_id: &str,
+    repo: &Path,
+    branch: &str,
+    commit: String,
+) -> Result<DeclaredProjectChecks, String> {
     use crate::execution::checks::CommitChecksContractError;
 
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo);
-    let commit = cairn_vcs::resolve_coordinate(&store, branch)
-        .await
-        .map_err(|error| format!("Unavailable: `{branch}` did not resolve: {error}"))?;
     let (contract, governing_revision) =
         match crate::execution::checks::load_checks_contract_at_commit_detailed(
             &db,
@@ -109,14 +119,24 @@ pub async fn declared_checks(
         project_id,
     )
     .await?;
+    if context.has_origin(&orch.config_dir)? {
+        let (branch, commit) = {
+            let live = context.live_config(&orch.config_dir)?;
+            live.origin_branch()
+                .zip(live.resolved().governing.in_tree_commit())
+                .map(|(branch, commit)| (branch.to_owned(), commit.to_owned()))
+                .ok_or("the project's configuration source changed while its checks were read")?
+        };
+        let mut declared =
+            declared_checks_at_commit(orch, project_id, &project.local_repo_path, &branch, commit)
+                .await?;
+        declared.local_unsupported_declarations = Some(declared.unsupported_declarations.clone());
+        return Ok(declared);
+    }
+    let branch = context.effective_live_default_branch(&orch.config_dir)?;
     if context.is_workspace() {
-        let mut declared = declared_checks_at_branch(
-            orch,
-            project_id,
-            &project.local_repo_path,
-            &project.default_branch,
-        )
-        .await?;
+        let mut declared =
+            declared_checks_at_branch(orch, project_id, &project.local_repo_path, &branch).await?;
         declared.local_error = Some(WORKSPACE_HAS_NO_CHECKOUT_DECLARATIONS.into());
         return Ok(declared);
     }
@@ -127,22 +147,14 @@ pub async fn declared_checks(
                 Default::default()
             }
             Err(error) => {
-                let mut declared = declared_checks_at_branch(
-                    orch,
-                    project_id,
-                    &project.local_repo_path,
-                    &project.default_branch,
-                )
-                .await?;
+                let mut declared =
+                    declared_checks_at_branch(orch, project_id, &project.local_repo_path, &branch)
+                        .await?;
                 declared.local_error = Some(error.to_string());
                 declared.local_unsupported_declarations = Some(Default::default());
                 return Ok(declared);
             }
         };
-    let branch = crate::config::project_settings::resolve_default_branch(
-        &config,
-        Some(&project.default_branch),
-    );
     let mut declared =
         declared_checks_at_branch(orch, project_id, &project.local_repo_path, &branch).await?;
     declared.local_unsupported_declarations = Some(

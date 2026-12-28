@@ -575,13 +575,13 @@ pub(super) async fn run_posture(
     run_id: &str,
     project_id: &str,
     command: &str,
-) -> RunPosture {
+) -> Result<RunPosture, String> {
     use crate::authorization::fence::resolve_fence_policy;
     if matches!(
         resolve_fence_policy(orch, Some(run_id)).await,
         Some(crate::models::Fence::Allow)
     ) {
-        return RunPosture::FenceAllows;
+        return Ok(RunPosture::FenceAllows);
     }
     let repository =
         cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
@@ -597,30 +597,18 @@ pub(super) async fn run_posture(
     )
     .await
     {
-        return RunPosture::DeclaredCheck;
+        return Ok(RunPosture::DeclaredCheck);
     }
     let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
         .remove(project_id)
         .unwrap_or_default();
-    let terminals = match crate::config::project_source_context::ProjectSourceContext::load_in(
-        &orch.db.local,
-        &orch.config_dir,
-        project_id,
-    )
-    .await
-    {
-        Ok(context) => crate::config::project_settings::load_terminal_commands(&context.source()),
-        Err(error) => {
-            log::warn!("project {project_id}'s terminal shortcuts are unavailable: {error}");
-            Vec::new()
-        }
-    };
+    let terminals = crate::config::dev_commands::live_terminal_commands(orch, project_id).await?;
     let classified = cairn_common::shell_words::command_for_classification(command);
     if crate::config::dev_commands::resolve_carveouts(&classified, &terminals, &accepted).unconfined
     {
-        return RunPosture::AcceptedDevCommand;
+        return Ok(RunPosture::AcceptedDevCommand);
     }
-    RunPosture::Fenced
+    Ok(RunPosture::Fenced)
 }
 
 pub(crate) async fn freeze(

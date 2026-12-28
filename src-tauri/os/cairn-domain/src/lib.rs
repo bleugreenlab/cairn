@@ -57,8 +57,8 @@ pub use project::{
     CheckTree, CheckVocabulary, CheckWhen, CreateProject, CreateProjectConfigSource, CrossTarget,
     DeclaredCheck, HumanBaseMergePolicy, HumanBaseMergePolicyError, HumanBaseMergePolicyReadState,
     HumanBaseMergePolicyState, MainCadence, NarrowMemoryClass, PopulateConfig, Project,
-    ProjectRemoteStatus, ProjectUpstream, TerminalCommand, UnsupportedCheck, UpdateProject,
-    VERDICT_PLATFORMS,
+    ProjectRemoteStatus, ProjectSettingsRevision, ProjectUpstream, TerminalCommand,
+    UnsupportedCheck, UpdateProject, VERDICT_PLATFORMS,
 };
 
 pub use context_tokens::{ContextTokenEventSnapshot, ContextTokenState};

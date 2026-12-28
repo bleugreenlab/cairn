@@ -65,7 +65,9 @@ impl World {
 
     pub(super) async fn grant_for(&self, machine: &Machine) -> NodeScratchGrant {
         let scratch = self.scratch().await;
-        let ceiling = owner::ceiling_bytes(&self.orch, &scratch.project_id).await;
+        let ceiling = owner::ceiling_bytes(&self.orch, &scratch.project_id)
+            .await
+            .expect("read the scratch ceiling");
         let mut grant = scratch.grant(ceiling);
         super::engine::node_scratch::prepare_grant(&self.orch, &mut grant, machine.peer, false)
             .await

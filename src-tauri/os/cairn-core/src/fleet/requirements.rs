@@ -1,4 +1,3 @@
-use super::selection::declared_project_requirements_at;
 use super::Fleet;
 use cairn_common::executor_protocol::ProjectPlacementRequirements;
 use std::path::Path;
@@ -10,7 +9,7 @@ pub(crate) trait RequirementsFleetInternal {
         home: &Path,
         project_id: &str,
         project_path: &Path,
-    ) -> ProjectPlacementRequirements;
+    ) -> Result<ProjectPlacementRequirements, String>;
     fn project_requirements_with_policy(
         &self,
         project_id: &str,
@@ -26,19 +25,13 @@ impl RequirementsFleetInternal for Fleet {
         home: &Path,
         project_id: &str,
         project_path: &Path,
-    ) -> ProjectPlacementRequirements {
-        let mut requirements =
-            crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
-                db, home, project_id,
-            )
-            .map(|context| declared_project_requirements_at(&context.source(), project_path))
-            .unwrap_or_default();
-        requirements
-            .capabilities
-            .extend(self.learned_requirements.capabilities(project_id));
-        requirements.capabilities.sort();
-        requirements.capabilities.dedup();
-        requirements
+    ) -> Result<ProjectPlacementRequirements, String> {
+        let policy = crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+            db, home, project_id,
+        )
+        .and_then(|context| context.live_config(home)?.execution_policy())
+        .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))?;
+        Ok(self.project_requirements_with_policy(project_id, &policy, project_path))
     }
 
     fn project_requirements_with_policy(

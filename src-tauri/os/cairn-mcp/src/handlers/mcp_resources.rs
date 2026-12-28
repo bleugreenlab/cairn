@@ -2,7 +2,7 @@ use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::mcp_servers::McpServerConfigExt;
 use cairn_core::config::mcp_servers::{
-    load_project_mcp_servers, resolve_mcp_server_entries, McpServerConfig, ResolvedMcpServer,
+    project_mcp_servers_in_force, resolve_mcp_server_entries, McpServerConfig, ResolvedMcpServer,
 };
 use cairn_core::config::mcp_tools::{
     self, CatalogCapture, CatalogContext, CatalogOrigin, CatalogRecord, CatalogVerdict, ToolScope,
@@ -38,13 +38,14 @@ impl McpCaller {
             Some(ctx) => run_project_source(orch, &ctx.project_id).await,
             None => None,
         };
-        let source = project.as_ref().map(|project| project.source());
-        let project_servers = source
-            .as_ref()
-            .map(load_project_mcp_servers)
-            .unwrap_or_default();
+        let project_servers = project_mcp_servers_in_force(&orch.config_dir, project.as_ref())
+            .unwrap_or_else(|error| {
+                log::warn!("Ignoring unavailable project MCP servers: {error}");
+                HashMap::new()
+            });
         let machines = MachineServiceSnapshot::capture(orch);
-        let servers = resolve_mcp_server_entries(&orch.config_dir, source.as_ref(), &machines);
+        let servers =
+            resolve_mcp_server_entries(&orch.config_dir, Some(&project_servers), &machines);
         Self {
             session_key,
             project,
@@ -105,10 +106,9 @@ pub async fn handle_mcp_read(
     let caller = McpCaller::resolve(orch, request).await;
 
     if let Some(server) = server.as_deref() {
-        let source = caller.project.as_ref().map(|project| project.source());
         if let Some(entry) = cairn_core::config::mcp_servers::machine_service_entry_named(
             &orch.config_dir,
-            source.as_ref(),
+            Some(&caller.project_servers),
             server,
         ) {
             let key = match entry {
@@ -491,8 +491,13 @@ fn publish(
         .as_deref()
         .ok_or("the connection reported no negotiated protocol version")?;
     let guard = cairn_core::config::catalog_lock::acquire()?;
-    let source = read.project.map(|project| project.source());
-    let registry = resolve_mcp_server_entries(read.config_dir, source.as_ref(), read.machines);
+    let project_servers = project_mcp_servers_in_force(read.config_dir, read.project)
+        .unwrap_or_else(|error| {
+            log::warn!("Ignoring unavailable project MCP servers: {error}");
+            HashMap::new()
+        });
+    let registry =
+        resolve_mcp_server_entries(read.config_dir, Some(&project_servers), read.machines);
     let current = registry
         .get(target.name)
         .ok_or("it was removed while its catalog was being fetched")?;

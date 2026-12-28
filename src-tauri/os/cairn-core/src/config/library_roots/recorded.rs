@@ -29,13 +29,11 @@ pub(super) fn store(
 ) -> Result<Option<PathBuf>, String> {
     let store = jj::project_store_dir(config_dir, &ctx.checkout);
     if !jj::is_jj_dir(&store) {
-        let has_git_checkout = ctx
-            .checkout
-            .join(".git")
-            .try_exists()
-            .map_err(|e| e.to_string())?;
-        if has_git_checkout && jj::checkout_has_origin(&ctx.checkout)? {
-            return Err("Cairn has not recorded a default branch for this checkout".into());
+        if ctx.has_origin(config_dir)? {
+            let branch = ctx.stored_default_branch();
+            return Err(format!(
+                "recorded store for {branch}@origin unavailable; finish project setup"
+            ));
         }
         return Ok(None);
     }
@@ -46,16 +44,12 @@ pub(super) fn load(
     config_dir: &Path,
     ctx: &ProjectSourceContext,
 ) -> Result<Option<(RecordedProjectLibrary, PathBuf)>, String> {
-    store(config_dir, ctx)?
-        .map(|store| {
-            load_from(
-                config_dir,
-                &ctx.checkout,
-                store,
-                ctx.effective_default_branch(),
-            )
-        })
-        .transpose()
+    let Some(store) = store(config_dir, ctx)? else {
+        return Ok(None);
+    };
+    let branch = ctx.effective_live_default_branch(config_dir)?;
+
+    load_from(config_dir, &ctx.checkout, store, branch).map(Some)
 }
 
 pub(super) fn load_from(

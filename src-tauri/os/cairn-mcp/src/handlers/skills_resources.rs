@@ -148,7 +148,9 @@ pub(crate) async fn resolve_skill_script(
     let roots = library_roots::roots(&orch.config_dir, source.as_ref());
     let pinned =
         pinned_skill_for_request(orch, request, &skill_id, explicit_project.as_deref()).await?;
-    let policy = library_roots::contextual_packages(source.as_ref());
+    let policy =
+        library_roots::contextual_packages(&orch.db.local, &orch.config_dir, source.as_ref())
+            .await?;
     let selected = |skill: &FileSkill| {
         policy.is_selected(
             cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
@@ -280,7 +282,9 @@ pub async fn read_skills_collection(
         Ok(rows) => rows,
         Err(e) => return Err(format!("Error listing skills: {e}")),
     };
-    let policy = library_roots::contextual_packages(source.as_ref());
+    let policy =
+        library_roots::contextual_packages(&orch.db.local, &orch.config_dir, source.as_ref())
+            .await?;
     Ok(render_rows(
         rows,
         &roots,
@@ -349,7 +353,9 @@ pub async fn read_skill(
         Err(e) => return Err(format!("Error loading skill: {e}")),
     };
 
-    let policy = library_roots::contextual_packages(source.as_ref());
+    let policy =
+        library_roots::contextual_packages(&orch.db.local, &orch.config_dir, source.as_ref())
+            .await?;
     if !policy.is_selected(
         cairn_core::config::contextual_packages::ContextualPackageKind::Skill,
         &skill.id,
@@ -647,7 +653,16 @@ mod tests {
             &roots,
             Some("cairn"),
             false,
-            &library_roots::contextual_packages(source),
+            &library_roots::contextual_policy(
+                source
+                    .map(|ctx| {
+                        ctx.live_config(config_dir)
+                            .unwrap()
+                            .settings_in_force()
+                            .unwrap()
+                    })
+                    .as_ref(),
+            ),
         )
     }
 

@@ -312,27 +312,19 @@ pub async fn open_in_project(local: &LocalDb, project_id: &str) -> DbResult<Vec<
         .await
 }
 
-pub async fn ceiling_bytes(orch: &Orchestrator, project_id: &str) -> u64 {
-    let settings = match crate::config::project_source_context::ProjectSourceContext::load_in(
-        &orch.db.local,
-        &orch.config_dir,
-        project_id,
-    )
+pub async fn ceiling_bytes(orch: &Orchestrator, project_id: &str) -> Result<u64, String> {
+    let settings = async {
+        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            &orch.db.local,
+            &orch.config_dir,
+            project_id,
+        )
+        .await?;
+        context.live_config(&orch.config_dir)?.settings()
+    }
     .await
-    {
-        Ok(context) => Some(
-            crate::config::project_settings::load_project_settings_read_only(&context.source()),
-        ),
-        Err(error) => {
-            log::warn!("scratch ceiling for project {project_id} uses the default: {error}");
-            None
-        }
-    };
-    cairn_config::project_settings::ScratchSettings::ceiling_bytes(
-        settings
-            .as_ref()
-            .and_then(|settings| settings.scratch.as_ref()),
-    )
+    .map_err(|error| format!("Scratch policy for project {project_id} is unavailable: {error}"))?;
+    Ok(cairn_config::project_settings::ScratchSettings::ceiling_bytes(settings.scratch.as_ref()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,8 +357,8 @@ pub async fn resolve_scratch(
     let Some(owner) = owner_for_job(job_db, job_id).await? else {
         return Ok(None);
     };
+    let ceiling_bytes = ceiling_bytes(orch, &owner.project_id).await?;
     let scratch = open_addressed(orch, job_db, &owner).await?;
-    let ceiling_bytes = ceiling_bytes(orch, &owner.project_id).await;
     Ok(Some(ResolvedScratch {
         scratch,
         ceiling_bytes,

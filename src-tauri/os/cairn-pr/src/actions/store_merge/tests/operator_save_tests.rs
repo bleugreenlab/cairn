@@ -7,10 +7,21 @@ use cairn_core::config::project_source_context::ProjectSourceContext;
 #[serial_test::serial(jj)]
 async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable() {
     let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    let fx = setup_clean_merge_seeded(
+        &bin,
+        cairn_core_base::services::RealGitClient,
+        &[(".cairn/config.yaml", "setupCommands: [origin]\n")],
+    )
+    .await;
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    git(&repo, &["switch", "-qc", "operator-work"]);
+    let yaml = repo.join(".cairn/config.yaml");
+    std::fs::write(&yaml, "setupCommands: [staged]\n").unwrap();
+    git(&repo, &["add", ".cairn/config.yaml"]);
+    std::fs::write(&yaml, "setupCommands: [uncommitted]\n").unwrap();
     std::fs::write(repo.join("seed.rs"), "unsaved work\n").unwrap();
+    let index = git_stdout(&repo, &["ls-files", "--stage"]);
 
     let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
         .await
@@ -19,10 +30,16 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
         device_id: "device-1".into(),
     };
     let (staged, save) = operator_save::scope(operator, async {
-        operator_save::mutate_in_tree_settings(&project, |settings| {
-            settings.setup_commands = Some(vec!["bun install".into()]);
-            Ok(())
-        })
+        operator_save::mutate_in_tree_settings_at_revision(
+            &fx.orch.config_dir,
+            &project,
+            None,
+            |settings| {
+                assert_eq!(settings.setup_commands.as_deref().unwrap(), ["origin"]);
+                settings.setup_commands = Some(vec!["bun install".into()]);
+                Ok(())
+            },
+        )
     })
     .await;
     staged.unwrap();
@@ -36,6 +53,7 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
     assert_eq!(receipt.branch.as_deref(), Some("main"));
     assert_eq!(receipt.files, vec![".cairn/config.yaml".to_string()]);
     assert!(receipt.published, "{receipt:?}");
+    assert_eq!(receipt.settings_revision.as_deref(), Some(commit.as_str()));
     assert!(receipt.summary.contains(&commit[..10]), "{receipt:?}");
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
     assert_eq!(
@@ -44,21 +62,27 @@ async fn an_operator_save_on_the_default_branch_lands_and_leaves_main_landable()
             .as_deref(),
         Some(commit.as_str())
     );
-    assert_eq!(parents_of(&fx, &commit), vec![base]);
+    assert_eq!(parents_of(&fx, &commit), vec![base.clone()]);
     assert!(
-        git_stdout(&repo, &["log", "-1", "--format=%B", &commit])
+        git_stdout(&fx.origin_path, &["log", "-1", "--format=%B", &commit])
             .contains("Cairn-Operator-Save: {\"kind\":\"machine\""),
         "the commit names who saved it"
     );
 
     assert_eq!(
         git_stdout(&repo, &["symbolic-ref", "--short", "HEAD"]),
-        "main"
+        "operator-work"
     );
-    assert_eq!(git_stdout(&repo, &["rev-parse", "HEAD"]), commit);
-    assert!(std::fs::read_to_string(repo.join(".cairn/config.yaml"))
-        .unwrap()
-        .contains("bun install"));
+    assert_eq!(git_stdout(&repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git_stdout(&repo, &["rev-parse", "refs/heads/main"]), base);
+    assert_eq!(git_stdout(&repo, &["ls-files", "--stage"]), index);
+    assert_eq!(
+        std::fs::read_to_string(yaml).unwrap(),
+        "setupCommands: [uncommitted]\n"
+    );
+    assert!(
+        git_stdout(&fx.origin_path, &["show", "main:.cairn/config.yaml"]).contains("bun install")
+    );
     assert_eq!(
         std::fs::read_to_string(repo.join("seed.rs")).unwrap(),
         "unsaved work\n"
@@ -101,6 +125,7 @@ async fn an_operator_save_over_its_own_uncommitted_file_is_refused() {
         &[(".cairn/config.yaml", "setupCommands: []\n")],
     )
     .await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     std::fs::write(repo.join(".cairn/config.yaml"), "setupCommands: [mine]\n").unwrap();
@@ -111,11 +136,16 @@ async fn an_operator_save_over_its_own_uncommitted_file_is_refused() {
         device_id: "device-1".into(),
     };
     let (staged, save) = operator_save::scope(operator, async {
-        operator_save::mutate_in_tree_settings(&project, |settings| {
-            settings.checks = None;
-            settings.setup_commands = Some(vec!["theirs".into()]);
-            Ok(())
-        })
+        operator_save::mutate_in_tree_settings_at_revision(
+            &fx.orch.config_dir,
+            &project,
+            None,
+            |settings| {
+                settings.checks = None;
+                settings.setup_commands = Some(vec!["theirs".into()]);
+                Ok(())
+            },
+        )
     })
     .await;
     staged.unwrap();
@@ -148,7 +178,7 @@ async fn save_file(
         .await
         .unwrap();
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::staged_checkout(&project).map(|staged| {
+        operator_save::staged_settings_checkout(&fx.orch.config_dir, &project, None).map(|staged| {
             let path = staged.unwrap().join(".cairn").join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
@@ -164,6 +194,7 @@ async fn save_file(
 async fn the_next_save_finishes_a_save_interrupted_after_it_landed() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let first = save_file(&fx, "config.yaml", "setupCommands: [a]\n")
@@ -207,6 +238,7 @@ async fn the_next_save_finishes_a_save_interrupted_after_it_landed() {
 async fn a_detached_head_no_save_left_is_refused_and_untouched() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     git(&repo, &["checkout", "-q", "--detach", &base]);
@@ -224,6 +256,7 @@ async fn a_detached_head_no_save_left_is_refused_and_untouched() {
 async fn a_save_branch_that_never_landed_is_left_alone_and_reported() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let unlanded = git_stdout(
@@ -259,7 +292,7 @@ async fn a_save_branch_that_never_landed_is_left_alone_and_reported() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
-async fn a_same_file_landing_between_stage_and_finish_refuses_the_save() {
+async fn an_overlapping_origin_change_refuses_a_stale_settings_edit() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_seeded(
         &bin,
@@ -267,42 +300,60 @@ async fn a_same_file_landing_between_stage_and_finish_refuses_the_save() {
         &[(".cairn/config.yaml", "setupCommands: []\n")],
     )
     .await;
-    let repo = fx._proj.path().to_path_buf();
-    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
-        .await
+    let repo = fx._proj.path();
+    let observed = git_stdout(&fx.origin_path, &["rev-parse", "main"]);
+    let publisher = origin_publisher(&fx);
+    let theirs = publish_yaml(publisher.path(), "setupCommands: [theirs]\n");
+    let seen = cairn_core_base::jj::fetch_origin_observation(&fx.store, "main")
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, theirs);
+    cairn_core_base::jj::record_default_origin_observation(&fx.jj, &fx.store, "main", &seen)
         .unwrap();
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::mutate_in_tree_settings(&project, |settings| {
-            settings.setup_commands = Some(vec!["mine".into()]);
-            Ok(())
-        })
+        let project =
+            ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+                .await
+                .unwrap();
+        let invalid = operator_save::staged_settings_checkout(
+            &fx.orch.config_dir,
+            &project,
+            Some("refs/heads/main"),
+        )
+        .expect_err("a revision expression must not select a Settings base");
+        assert!(invalid.contains("Settings revision"), "{invalid}");
+        cairn_core::projects::default_branch::write_project_settings_at_revision(
+            &fx.orch,
+            &fx.orch.db.local,
+            "proj-1",
+            repo,
+            None,
+            None,
+            None,
+            Some(&observed),
+            |settings| {
+                assert_eq!(settings.setup_commands, Some(Vec::new()));
+                settings.setup_commands = Some(vec!["mine".into()]);
+                Ok(())
+            },
+        )
+        .await
     })
     .await;
     staged.unwrap();
-    std::fs::write(repo.join(".cairn/config.yaml"), "setupCommands: [theirs]\n").unwrap();
-    git(&repo, &["commit", "-q", "-am", "theirs"]);
-    cairn_core_base::jj::import_git(&fx.jj, &fx.store).unwrap();
-    let theirs = git_stdout(&repo, &["rev-parse", "HEAD"]);
-    assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
-        Some(theirs.as_str())
-    );
-
     let refused = save
         .finish(&fx.orch, "cairn: update project settings")
         .await
-        .expect_err("the moved file refuses the save");
+        .expect_err("the overlapping edit refuses the save");
     assert!(
-        refused.starts_with("Not saved: .cairn/config.yaml changed in proj since this save began"),
+        refused.contains("Settings conflict") && refused.contains("setupCommands"),
         "{refused}"
     );
-    assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
-        Some(theirs.as_str())
-    );
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), theirs);
+    assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), observed);
     assert_eq!(
         std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap(),
-        "setupCommands: [theirs]\n"
+        "setupCommands: []\n"
     );
 }
 
@@ -311,7 +362,6 @@ async fn a_same_file_landing_between_stage_and_finish_refuses_the_save() {
 async fn two_saves_at_once_both_land_and_neither_reverts_the_other() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
-    let repo = fx._proj.path().to_path_buf();
     let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
         .await
         .unwrap();
@@ -320,13 +370,18 @@ async fn two_saves_at_once_both_land_and_neither_reverts_the_other() {
         let orch = fx.orch.clone();
         async move {
             let (staged, save) = operator_save::scope(operator(), async {
-                operator_save::mutate_in_tree_settings(&project, |settings| {
-                    settings
-                        .setup_commands
-                        .get_or_insert_with(Vec::new)
-                        .push(command.to_string());
-                    Ok(())
-                })
+                operator_save::mutate_in_tree_settings_at_revision(
+                    &orch.config_dir,
+                    &project,
+                    None,
+                    |settings| {
+                        settings
+                            .setup_commands
+                            .get_or_insert_with(Vec::new)
+                            .push(command.to_string());
+                        Ok(())
+                    },
+                )
             })
             .await;
             staged?;
@@ -336,7 +391,7 @@ async fn two_saves_at_once_both_land_and_neither_reverts_the_other() {
     let (first, second) = tokio::join!(add("one"), add("two"));
     first.expect("the first save lands").unwrap();
     second.expect("the second save lands").unwrap();
-    let config = std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap();
+    let config = git_stdout(&fx.origin_path, &["show", "main:.cairn/config.yaml"]);
     assert!(config.contains("one") && config.contains("two"), "{config}");
 }
 
@@ -348,13 +403,18 @@ async fn save_setup(
         .await
         .unwrap();
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::mutate_in_tree_settings(&project, |settings| {
-            settings
-                .setup_commands
-                .get_or_insert_with(Vec::new)
-                .push(command.to_string());
-            Ok(())
-        })
+        operator_save::mutate_in_tree_settings_at_revision(
+            &fx.orch.config_dir,
+            &project,
+            None,
+            |settings| {
+                settings
+                    .setup_commands
+                    .get_or_insert_with(Vec::new)
+                    .push(command.to_string());
+                Ok(())
+            },
+        )
     })
     .await;
     staged?;
@@ -372,6 +432,7 @@ async fn an_ignored_config_on_the_default_branch_is_written_in_place_and_never_c
         &[(".gitignore", ".cairn/\n")],
     )
     .await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
@@ -413,16 +474,23 @@ async fn an_ignored_folder_beside_a_versioned_config_is_written_and_kept_out_of_
         ],
     )
     .await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
         .await
         .unwrap();
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::mutate_in_tree_settings(&project, |settings| {
-            settings.setup_commands = Some(vec!["bun install".into()]);
-            Ok(())
-        })?;
-        let staged = operator_save::staged_checkout(&project)?.unwrap();
+        operator_save::mutate_in_tree_settings_at_revision(
+            &fx.orch.config_dir,
+            &project,
+            None,
+            |settings| {
+                settings.setup_commands = Some(vec!["bun install".into()]);
+                Ok(())
+            },
+        )?;
+        let staged =
+            operator_save::staged_settings_checkout(&fx.orch.config_dir, &project, None)?.unwrap();
         std::fs::create_dir_all(staged.join(".cairn/agents")).unwrap();
         std::fs::write(staged.join(".cairn/agents/local.md"), "local\n").unwrap();
         Ok::<_, String>(())
@@ -450,6 +518,7 @@ async fn an_ignored_folder_beside_a_versioned_config_is_written_and_kept_out_of_
 async fn an_untracked_config_on_the_default_branch_is_committed_whole() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(repo.join(".cairn/config.yaml"), "defaultBranch: main\n").unwrap();
@@ -488,34 +557,117 @@ async fn an_untracked_config_on_the_default_branch_is_committed_whole() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
-async fn a_save_whose_tip_moves_before_landing_rebuilds_and_lands_on_the_new_tip() {
+async fn a_save_rebases_disjoint_yaml_after_the_origin_publication_precondition_moves() {
     let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
-    let repo = fx._proj.path().to_path_buf();
+    let fx = setup_clean_merge_seeded(
+        &bin,
+        cairn_core_base::services::RealGitClient,
+        &[(".cairn/config.yaml", "setupCommands: []\n")],
+    )
+    .await;
+    let repo = fx._proj.path();
+    let original = git_stdout(repo, &["rev-parse", "HEAD"]);
+    let index = git_stdout(repo, &["ls-files", "--stage"]);
     let moved = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let publisher = origin_publisher(&fx);
     {
-        let (repo, jj, store, moved) =
-            (repo.clone(), fx.jj.clone(), fx.store.clone(), moved.clone());
-        cairn_core::config::operator_save::before_landing::set(move || {
+        let moved = moved.clone();
+        operator_save::before_landing::set(move || {
             let mut moved = moved.lock().unwrap();
-            if moved.is_some() {
-                return;
+            if moved.is_none() {
+                *moved = Some(publish_yaml(
+                    publisher.path(),
+                    "# from origin\nsetupCommands: []\ndefaultBranch: main\n",
+                ));
             }
-            std::fs::write(repo.join("other.rs"), "elsewhere\n").unwrap();
-            git(&repo, &["add", "other.rs"]);
-            git(&repo, &["commit", "-q", "-m", "elsewhere"]);
-            git(&repo, &["push", "-q", "origin", "main"]);
-            cairn_core_base::jj::import_git(&jj, &store).unwrap();
-            *moved = Some(git_stdout(&repo, &["rev-parse", "HEAD"]));
         });
     }
     let saved = save_setup(&fx, "bun install").await;
-    cairn_core::config::operator_save::before_landing::clear();
+    operator_save::before_landing::clear();
     let receipt = saved.expect("the save lands on the moved tip").unwrap();
+    assert!(receipt.published, "{receipt:?}");
     let landed = receipt.commit.unwrap();
     let moved = moved.lock().unwrap().clone().expect("main moved");
     assert_eq!(parents_of(&fx, &landed), vec![moved]);
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
+    let config = git_stdout(&fx.origin_path, &["show", "main:.cairn/config.yaml"]);
+    for retained in ["# from origin", "defaultBranch: main", "bun install"] {
+        assert!(config.contains(retained), "{config}");
+    }
+    assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), original);
+    assert_eq!(git_stdout(repo, &["ls-files", "--stage"]), index);
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap(),
+        "setupCommands: []\n"
+    );
+
+    let (staged, save) = operator_save::scope(operator(), async {
+        cairn_core::projects::default_branch::write_project_settings_at_revision(
+            &fx.orch,
+            &fx.orch.db.local,
+            "proj-1",
+            repo,
+            None,
+            None,
+            None,
+            Some(&original),
+            |settings| {
+                settings.setup_commands = Some(vec!["bun install".into()]);
+                Ok(())
+            },
+        )
+        .await
+    })
+    .await;
+    staged.unwrap();
+    let noop = save
+        .finish(&fx.orch, "cairn: repeat the save")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(noop.outcome, operator_save::SaveOutcome::Unchanged);
+    assert_eq!(noop.commit, None);
+    assert_eq!(noop.settings_revision.as_deref(), Some(landed.as_str()));
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), landed);
+}
+
+fn origin_publisher(fx: &MergeFixture) -> tempfile::TempDir {
+    let publisher = tempfile::tempdir().unwrap();
+    git(
+        publisher.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            fx.origin_path.to_str().unwrap(),
+            ".",
+        ],
+    );
+    git(publisher.path(), &["config", "user.name", "Fixture"]);
+    git(
+        publisher.path(),
+        &["config", "user.email", "fixture@example.test"],
+    );
+    publisher
+}
+
+fn publish_yaml(publisher: &Path, yaml: &str) -> String {
+    std::fs::write(publisher.join(".cairn/config.yaml"), yaml).unwrap();
+    git(publisher, &["commit", "-qam", "advance origin YAML"]);
+    git(publisher, &["push", "-q", "origin", "main"]);
+    git_stdout(publisher, &["rev-parse", "HEAD"])
+}
+
+fn use_checkout_only(fx: &MergeFixture) {
+    let repo = fx._proj.path();
+    git(repo, &["remote", "remove", "origin"]);
+    let git_dir = cairn_core_base::jj::store_git_dir(&fx.store).unwrap();
+    if cairn_core_base::jj::checkout_has_origin(&git_dir).unwrap() {
+        cairn_core_base::jj::StoreGit::at(git_dir)
+            .output(&["remote", "remove", "origin"])
+            .unwrap();
+    }
 }
 
 fn old_commit(repo: &Path, base: &str, message: &str) -> String {
@@ -542,6 +694,7 @@ fn old_commit(repo: &Path, base: &str, message: &str) -> String {
 async fn a_save_sweeps_day_old_save_branches_landed_or_not() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let landed = old_commit(
@@ -553,7 +706,6 @@ async fn a_save_sweeps_day_old_save_branches_landed_or_not() {
         ),
     );
     git(&repo, &["merge", "-q", "--ff-only", &landed]);
-    git(&repo, &["push", "-q", "origin", "main"]);
     cairn_core_base::jj::import_git(&fx.jj, &fx.store).unwrap();
     let unlanded = old_commit(
         &repo,
@@ -583,27 +735,29 @@ async fn a_save_sweeps_day_old_save_branches_landed_or_not() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
-async fn an_untracked_config_on_a_clean_default_checkout_lands_and_is_checked_out() {
+async fn a_save_does_not_use_an_ignored_checkout_yaml_as_its_origin_base() {
     let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
-    let repo = fx._proj.path().to_path_buf();
-    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-    std::fs::write(repo.join(".cairn/config.yaml"), "defaultBranch: main\n").unwrap();
+    let fx = setup_clean_merge_seeded(
+        &bin,
+        cairn_core_base::services::RealGitClient,
+        &[(".gitignore", ".cairn/config.yaml\n")],
+    )
+    .await;
+    let repo = fx._proj.path();
+    let initial = git_stdout(repo, &["rev-parse", "HEAD"]);
+    let yaml = repo.join(".cairn/config.yaml");
+    std::fs::create_dir_all(yaml.parent().unwrap()).unwrap();
+    std::fs::write(&yaml, "setupCommands: [ignored]\n").unwrap();
 
     let receipt = save_setup(&fx, "bun install").await.unwrap().unwrap();
-    let commit = receipt.commit.clone().expect("committed");
-    assert!(receipt.warnings.is_empty(), "{receipt:?}");
-    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
+    assert!(receipt.published, "{receipt:?}");
+    let published = git_stdout(&fx.origin_path, &["show", "main:.cairn/config.yaml"]);
+    assert!(published.contains("bun install"), "{published}");
+    assert!(!published.contains("ignored"), "{published}");
+    assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), initial);
     assert_eq!(
-        git_stdout(&repo, &["symbolic-ref", "--short", "HEAD"]),
-        "main"
-    );
-    assert_eq!(git_stdout(&repo, &["rev-parse", "HEAD"]), commit);
-    assert_eq!(git_stdout(&repo, &["status", "--porcelain"]), "");
-    let config = std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap();
-    assert!(
-        config.contains("defaultBranch: main") && config.contains("bun install"),
-        "{config}"
+        std::fs::read_to_string(yaml).unwrap(),
+        "setupCommands: [ignored]\n"
     );
 }
 
@@ -612,6 +766,7 @@ async fn an_untracked_config_on_a_clean_default_checkout_lands_and_is_checked_ou
 async fn an_untracked_config_edited_during_the_landing_keeps_the_operators_bytes() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(repo.join(".cairn/config.yaml"), "defaultBranch: main\n").unwrap();
@@ -626,7 +781,10 @@ async fn an_untracked_config_edited_during_the_landing_keeps_the_operators_bytes
     cairn_core::config::operator_save::before_landing::clear();
     let receipt = saved.expect("the commit lands").unwrap();
     let commit = receipt.commit.clone().expect("committed");
-    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
+    assert_eq!(
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main"),
+        Some(commit)
+    );
     assert_eq!(
         std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap(),
         mine
@@ -659,6 +817,7 @@ async fn an_ignored_file_written_during_the_landing_is_left_as_it_is() {
         ],
     )
     .await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     {
         let repo = repo.clone();
@@ -705,6 +864,7 @@ async fn an_ignored_write_failing_after_the_landing_is_a_warning_and_deferred_ef
         ],
     )
     .await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let agents = repo.join(".cairn/agents");
     std::fs::create_dir_all(&agents).unwrap();
@@ -722,7 +882,10 @@ async fn an_ignored_write_failing_after_the_landing_is_a_warning_and_deferred_ef
     std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o755)).unwrap();
     let receipt = saved.expect("the landing stands").unwrap();
     let commit = receipt.commit.clone().expect("the config landed");
-    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
+    assert_eq!(
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main"),
+        Some(commit)
+    );
     assert!(
         receipt
             .warnings
@@ -741,6 +904,7 @@ async fn an_ignored_write_failing_after_the_landing_is_a_warning_and_deferred_ef
 async fn deleting_an_untracked_file_on_the_default_branch_removes_it() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     std::fs::create_dir_all(repo.join(".cairn/agents")).unwrap();
@@ -1032,6 +1196,7 @@ async fn delete_tracked_skill(fx: &MergeFixture) -> operator_save::OperatorSaveR
 async fn an_ignored_skill_package_is_read_and_written_alone() {
     let Some(bin) = jj_bin() else { return };
     let fx = ignoring(&bin, "skills").await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let skills = repo.join(".cairn/skills");
     let package = skills.join("mine");
@@ -1109,6 +1274,7 @@ async fn an_ignored_skill_package_is_read_and_written_alone() {
 async fn an_ignored_file_that_changed_after_it_was_read_is_kept() {
     let Some(bin) = jj_bin() else { return };
     let fx = ignoring(&bin, "agents").await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let agent = repo.join(".cairn/agents/mine.md");
     std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
@@ -1138,6 +1304,7 @@ async fn an_ignored_file_that_changed_after_it_was_read_is_kept() {
 async fn ignored_definitions_past_the_bound_or_behind_a_link_are_refused() {
     let Some(bin) = jj_bin() else { return };
     let fx = ignoring(&bin, "skills").await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let skills = repo.join(".cairn/skills");
     std::fs::create_dir_all(skills.join("huge/assets")).unwrap();
@@ -1157,7 +1324,9 @@ async fn ignored_definitions_past_the_bound_or_behind_a_link_are_refused() {
         .await
         .unwrap();
     let (asked, save) = operator_save::scope(operator(), async {
-        let staged = operator_save::staged_checkout(&project).unwrap().unwrap();
+        let staged = operator_save::staged_settings_checkout(&fx.orch.config_dir, &project, None)
+            .unwrap()
+            .unwrap();
         let huge = operator_save::stage_ignored(&skills.join("huge"));
         let read = staged.join(".cairn/skills/huge/SKILL.md").exists();
         (
@@ -1201,7 +1370,7 @@ async fn a_landing_that_adds_a_file_the_operator_holds_untracked_keeps_his_file(
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
     let repo = fx._proj.path().to_path_buf();
-    git(&repo, &["remote", "remove", "origin"]);
+    use_checkout_only(&fx);
     let child = fx._wts.path().join("child");
     std::fs::write(child.join("added.rs"), "from the pull request\n").unwrap();
     cairn_core_base::jj::seal(&fx.jj, &child, "adds added.rs", None).unwrap();
@@ -1293,7 +1462,8 @@ async fn save_with(
         .await
         .unwrap();
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::staged_checkout(&project).map(|staged| stage(&staged.unwrap()))
+        operator_save::staged_settings_checkout(&fx.orch.config_dir, &project, None)
+            .map(|staged| stage(&staged.unwrap()))
     })
     .await;
     staged.unwrap();
@@ -1318,6 +1488,7 @@ fn entries(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 async fn a_settings_save_through_a_linked_cairn_folder_is_refused() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("config.yaml"), "setupCommands: []\n").unwrap();
@@ -1333,10 +1504,15 @@ async fn a_settings_save_through_a_linked_cairn_folder_is_refused() {
         .await
         .unwrap();
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::mutate_in_tree_settings(&project, |settings| {
-            settings.setup_commands = Some(vec!["bun install".into()]);
-            Ok(())
-        })
+        operator_save::mutate_in_tree_settings_at_revision(
+            &fx.orch.config_dir,
+            &project,
+            None,
+            |settings| {
+                settings.setup_commands = Some(vec!["bun install".into()]);
+                Ok(())
+            },
+        )
     })
     .await;
     let refused = match staged {
@@ -1360,6 +1536,7 @@ async fn a_settings_save_through_a_linked_cairn_folder_is_refused() {
 async fn a_new_definition_under_a_linked_kind_folder_is_refused() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("theirs.md"), "theirs\n").unwrap();
@@ -1387,6 +1564,7 @@ async fn a_new_definition_under_a_linked_kind_folder_is_refused() {
 async fn a_new_definition_under_an_untracked_link_on_the_default_branch_is_refused() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -1413,18 +1591,21 @@ async fn a_new_definition_under_an_untracked_link_on_the_default_branch_is_refus
 async fn a_save_into_a_linked_cairn_folder_outside_git_is_refused() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
-    let repo = fx._proj.path().to_path_buf();
-    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let repo = plain.path();
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("config.yaml"), "setupCommands: []\n").unwrap();
     std::os::unix::fs::symlink(outside.path(), repo.join(".cairn")).unwrap();
     let untouched = entries(outside.path());
 
-    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
-        .await
-        .unwrap();
+    let project = ProjectSourceContext {
+        checkout: repo.to_path_buf(),
+        ..ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+            .await
+            .unwrap()
+    };
     let (staged, save) = operator_save::scope(operator(), async {
-        operator_save::staged_checkout(&project)
+        operator_save::staged_settings_checkout(&fx.orch.config_dir, &project, None)
     })
     .await;
     let refused = staged.expect_err("a save behind a link is refused");
@@ -1490,6 +1671,7 @@ async fn an_agent_behind_a_linked_kind_folder_is_neither_edited_nor_deleted() {
 async fn an_ignored_package_of_more_than_200_files_is_refused() {
     let Some(bin) = jj_bin() else { return };
     let fx = ignoring(&bin, "skills").await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let package = repo.join(".cairn/skills/many");
     std::fs::create_dir_all(package.join("references")).unwrap();
@@ -1501,7 +1683,9 @@ async fn an_ignored_package_of_more_than_200_files_is_refused() {
         .await
         .unwrap();
     let (asked, save) = operator_save::scope(operator(), async {
-        let staged = operator_save::staged_checkout(&project).unwrap().unwrap();
+        let staged = operator_save::staged_settings_checkout(&fx.orch.config_dir, &project, None)
+            .unwrap()
+            .unwrap();
         let refused = operator_save::stage_ignored(&package);
         (refused, staged.join(".cairn/skills/many").exists())
     })
@@ -1520,6 +1704,7 @@ async fn an_ignored_package_of_more_than_200_files_is_refused() {
 async fn a_path_git_cannot_classify_is_not_treated_as_ignored() {
     let Some(bin) = jj_bin() else { return };
     let fx = ignoring(&bin, "agents").await;
+    use_checkout_only(&fx);
     let repo = fx._proj.path().to_path_buf();
     let agent = repo.join(".cairn/agents/mine.md");
     std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
@@ -1626,6 +1811,22 @@ async fn settings_edit_and_reset_the_recorded_library_without_moving_the_checkou
         ("local", operator_save::SaveOutcome::Written),
     ] {
         let (edited, save) = operator_save::scope(operator(), async {
+            if id == "recorded" {
+                let project =
+                    ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+                        .await
+                        .unwrap();
+                operator_save::mutate_in_tree_settings_at_revision(
+                    &fx.orch.config_dir,
+                    &project,
+                    Some(&upstream),
+                    |settings| {
+                        settings.setup_commands = Some(vec!["bun install".into()]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
             fx.orch.update_agent_config(
                 id,
                 cairn_core::models::UpdateAgentConfig {
@@ -1649,6 +1850,12 @@ async fn settings_edit_and_reset_the_recorded_library_without_moving_the_checkou
         if let Some(commit) = receipt.commit {
             assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
             assert_eq!(parents_of(&fx, &commit), vec![upstream.clone()]);
+            assert_eq!(receipt.files, [path, ".cairn/config.yaml"]);
+            assert!(
+                git_stdout(&fx.origin_path, &["show", "main:.cairn/config.yaml"])
+                    .contains("bun install")
+            );
+            assert!(!repo.join(".cairn/config.yaml").exists());
             assert!(
                 git_stdout(&fx.origin_path, &["show", &format!("{commit}:{path}")])
                     .contains("edited through Settings")

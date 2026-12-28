@@ -875,6 +875,16 @@ async fn recover_recorded_bookmarks(
         .iter()
         .map(|(branch, head)| (*branch, head.as_str()))
         .collect();
+    if publication.target_branch == subject.default_branch {
+        cairn_core::projects::crud::reconcile_recorded_default_branch(
+            orch,
+            db,
+            &pending.project_id,
+            &publication.target_branch,
+            &guard,
+        )
+        .await;
+    }
     super::default_landing::project_landing_heads(orch, db, &pending.project_id, &heads).await?;
     drop(guard);
     Ok(())

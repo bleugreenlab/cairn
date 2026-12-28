@@ -273,6 +273,74 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
     );
 }
 
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn declared_checks_with_an_origin_never_read_the_checkout() {
+    use cairn_core::projects::{declared_checks, declared_checks_at_branch};
+    use cairn_core_base::jj;
+
+    let Some(bin) = jj::tests::jj_bin() else {
+        return;
+    };
+    let fixture = fixture().await;
+    let repo = &fixture.repo;
+    let config = live_config_path(repo);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let commit = |yaml: &str| {
+        std::fs::write(&config, yaml).unwrap();
+        git(&["add", ".cairn/config.yaml"], repo);
+        git(&["commit", "-qm", "checks"], repo);
+        jj::tests::git_stdout(repo, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned()
+    };
+    let first = commit("checks:\n  unit:\n    command: echo first\n");
+    let recorded = commit(
+        "checks:\n  unit:\n    command: echo recorded\n  future:\n    command: echo future\n    when: landing\n",
+    );
+    let origin = fixture._root.path().join("origin");
+    let origin = origin.to_str().unwrap();
+    git(&["clone", "-q", "--bare", ".", origin], repo);
+    git(&["remote", "add", "origin", origin], repo);
+    let env = jj::environment_with_binary(bin, &fixture.orch.config_dir);
+    let store = fixture.store();
+    jj::ensure_project_store_with_default(&env, &store, repo, Some("main")).unwrap();
+    let record = || {
+        let tip = jj::fetch_origin_observation(&store, "main")
+            .unwrap()
+            .unwrap();
+        jj::record_default_origin_observation(&env, &store, "main", &tip).unwrap();
+        tip
+    };
+    assert_eq!(record(), recorded);
+
+    let broken = commit("checks: [\n");
+    let declared = declared_checks(&fixture.orch, "p").await.unwrap();
+    assert_eq!(
+        (declared.branch.as_str(), declared.commit.as_str()),
+        ("main", recorded.as_str())
+    );
+    assert_eq!(declared.checks["unit"].command, "echo recorded");
+    assert_eq!(declared.local_error, None);
+    assert!(declared.unsupported_declarations.contains_key("future"));
+    assert_eq!(
+        declared.local_unsupported_declarations.as_ref(),
+        Some(&declared.unsupported_declarations)
+    );
+
+    let explicit = declared_checks_at_branch(&fixture.orch, "p", repo, &first)
+        .await
+        .unwrap();
+    assert_eq!(explicit.commit, first);
+    assert_eq!(explicit.checks["unit"].command, "echo first");
+
+    git(&["push", "-q", "origin", "main"], repo);
+    assert_eq!(record(), broken);
+    std::fs::write(&config, "checks:\n  unit:\n    command: echo local\n").unwrap();
+    let error = declared_checks(&fixture.orch, "p").await.err().unwrap();
+    assert!(error.contains(&broken), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_workspace_settings_edits_land_unless_they_change_the_same_key() {
     use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};

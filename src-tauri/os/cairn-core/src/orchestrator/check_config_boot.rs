@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_config::project_settings::{read_project_config, ProjectConfigReading};
-use cairn_config::project_source::{resolve, Revision};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
@@ -79,16 +78,16 @@ async fn observe(
 ) -> Result<(), String> {
     let source = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
     let project_key = source.project_key.clone();
+    let config_dir = orch.config_dir.clone();
     let bytes = tokio::task::spawn_blocking(move || {
-        if !source.is_workspace() && !source.checkout.is_dir() {
+        let config = source.live_config(&config_dir)?;
+        if !source.is_workspace() && config.origin_branch().is_none() && !source.checkout.is_dir() {
             return Err(format!(
                 "checkout unavailable: {}",
                 source.checkout.display()
             ));
         }
-        resolve(&source.source(), Revision::Live)
-            .map(|resolved| resolved.bytes)
-            .map_err(|error| error.to_string())
+        Ok(config.resolved().bytes.clone())
     })
     .await
     .map_err(|error| error.to_string())??;

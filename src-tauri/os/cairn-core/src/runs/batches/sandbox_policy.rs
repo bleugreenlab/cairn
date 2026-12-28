@@ -293,36 +293,16 @@ pub async fn resolve_resident_run_confinement(
             let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
                 .remove(project_id)
                 .unwrap_or_default();
-            let main_repo = cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
-                &orch.db, project_id,
-            )
-            .await
-            .ok()
-            .and_then(|(path, _key)| path);
-            let checkout = main_repo
-                .as_deref()
-                .map(std::path::Path::new)
-                .unwrap_or_else(|| std::path::Path::new(cwd));
-            let project_terminals =
-                match crate::config::project_source_context::ProjectSourceContext::load_in(
-                    &orch.db.local,
-                    &orch.config_dir,
-                    project_id,
-                )
-                .await
-                {
-                    Ok(context) => crate::config::project_settings::load_terminal_commands(
-                        &context.source_for_checkout(checkout),
-                    ),
-                    Err(error) => {
-                        log::warn!(
-                            "project {project_id}'s terminal shortcuts are unavailable: {error}"
-                        );
-                        Vec::new()
-                    }
-                };
-            crate::config::dev_commands::resolve_carveouts(command, &project_terminals, &accepted)
-                .unconfined
+            match crate::config::dev_commands::live_terminal_commands(orch, project_id).await {
+                Ok(terminals) => {
+                    crate::config::dev_commands::resolve_carveouts(command, &terminals, &accepted)
+                        .unconfined
+                }
+                Err(error) => {
+                    log::warn!("{error}");
+                    false
+                }
+            }
         }
         _ => false,
     };

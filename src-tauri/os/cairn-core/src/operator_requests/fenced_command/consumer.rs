@@ -1058,7 +1058,9 @@ async fn resolve_scratch(
         return Ok(None);
     };
     crate::node_scratch::lifecycle::ensure_subscribed(orch);
-    let ceiling = crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await;
+    let ceiling = crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id)
+        .await
+        .map_err(ScratchRefusal::Unheld)?;
     let mut grant = scratch.grant(ceiling);
     grant.require_exact_head = strict;
     if let Some(pin) = pinned {
@@ -1930,7 +1932,7 @@ impl ActRunner for FleetAct {
         let reopened = match reopened {
             Some(scratch) => {
                 let ceiling =
-                    crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await;
+                    crate::node_scratch::owner::ceiling_bytes(orch, &scratch.project_id).await?;
                 let mut grant = scratch.grant(ceiling);
                 grant.require_exact_head = strict;
                 Some((scratch, grant))

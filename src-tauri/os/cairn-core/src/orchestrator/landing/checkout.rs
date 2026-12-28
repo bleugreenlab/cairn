@@ -65,7 +65,7 @@ pub async fn reconcile_project_checkout(
 pub async fn resolve_project_default_branch(
     orch: &Orchestrator,
     project_id: &str,
-    stored_default: &str,
+    _stored_default: &str,
 ) -> Result<String, String> {
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
@@ -79,8 +79,5 @@ pub async fn resolve_project_default_branch(
     .map_err(|error| {
         format!("the project's config source, which may name its default branch, could not be selected: {error}")
     })?;
-    Ok(crate::config::project_settings::effective_default_branch(
-        Some(&config.source()),
-        Some(stored_default),
-    ))
+    config.effective_live_default_branch(&orch.config_dir)
 }

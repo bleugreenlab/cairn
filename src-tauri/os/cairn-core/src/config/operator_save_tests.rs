@@ -79,20 +79,27 @@ fn a_checkout_mid_operation_or_detached_is_refused_in_a_persons_words() {
 async fn only_a_save_in_scope_stages_and_the_checkout_waits_for_finish() {
     let dir = checkout();
     let ctx = project(dir.path());
-    assert_eq!(staged_checkout(&ctx).unwrap(), None);
-    assert!(mutate_in_tree_settings(&ctx, |settings| {
-        settings.setup_commands = Some(vec!["bun install".into()]);
-        Ok(())
-    })
-    .is_err());
+    assert_eq!(
+        staged_settings_checkout(dir.path(), &ctx, None).unwrap(),
+        None
+    );
+    assert!(
+        mutate_in_tree_settings_at_revision(dir.path(), &ctx, None, |settings| {
+            settings.setup_commands = Some(vec!["bun install".into()]);
+            Ok(())
+        })
+        .is_err()
+    );
 
     let (staged, save) = scope(operator(), async {
-        mutate_in_tree_settings(&ctx, |settings| {
+        mutate_in_tree_settings_at_revision(dir.path(), &ctx, None, |settings| {
             settings.setup_commands = Some(vec!["bun install".into()]);
             Ok(())
         })
         .unwrap();
-        staged_checkout(&ctx).unwrap().expect("staged in scope")
+        staged_settings_checkout(dir.path(), &ctx, None)
+            .unwrap()
+            .expect("staged in scope")
     })
     .await;
     assert!(std::fs::read_to_string(staged.join(".cairn/config.yaml"))
@@ -116,8 +123,8 @@ async fn one_save_changes_one_project() {
         ..project(second.path())
     };
     let (refused, _) = scope(operator(), async {
-        staged_checkout(&project(first.path())).unwrap();
-        staged_checkout(&other).unwrap_err()
+        staged_settings_checkout(first.path(), &project(first.path()), None).unwrap();
+        staged_settings_checkout(first.path(), &other, None).unwrap_err()
     })
     .await;
     assert!(refused.contains("one project"), "{refused}");
@@ -209,12 +216,14 @@ async fn staging_reads_only_tracked_files_and_never_an_ignored_folder() {
 
     let ctx = project(repo);
     let (staged, save) = scope(operator(), async {
-        mutate_in_tree_settings(&ctx, |settings| {
+        mutate_in_tree_settings_at_revision(dir.path(), &ctx, None, |settings| {
             settings.setup_commands = Some(vec!["bun install".into()]);
             Ok(())
         })
         .unwrap();
-        staged_checkout(&ctx).unwrap().expect("staged in scope")
+        staged_settings_checkout(dir.path(), &ctx, None)
+            .unwrap()
+            .expect("staged in scope")
     })
     .await;
     assert!(!staged.join(".cairn/workflows/deep-research").exists());
@@ -236,7 +245,7 @@ async fn a_branch_save_over_a_file_that_moved_after_staging_is_refused() {
     git(repo, &["checkout", "-q", "-b", "feature"]);
     let ctx = project(repo);
     let (staged, save) = scope(operator(), async {
-        mutate_in_tree_settings(&ctx, |settings| {
+        mutate_in_tree_settings_at_revision(dir.path(), &ctx, None, |settings| {
             settings.setup_commands = Some(vec!["mine".into()]);
             Ok(())
         })
@@ -304,9 +313,54 @@ fn classify_follows_what_git_says() {
 }
 
 #[tokio::test]
-async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate() {
+async fn recorded_staging_uses_pinned_yaml_and_rebases_only_settings() {
+    use cairn_core_base::jj;
+
+    let Some(jj_bin) = jj::testing::jj_bin() else {
+        return;
+    };
     let checkout = checkout();
     let project = project(checkout.path());
+    let temp = tempfile::tempdir().unwrap();
+    let origin = temp.path().join("origin");
+    let publisher = temp.path().join("publisher");
+    let home = temp.path().join("home");
+    let root = checkout.path();
+    git(
+        root,
+        &["clone", "-q", "--bare", ".", origin.to_str().unwrap()],
+    );
+    git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            publisher.to_str().unwrap(),
+        ],
+    );
+    git(&publisher, &["config", "user.name", "T"]);
+    git(&publisher, &["config", "user.email", "t@e.com"]);
+    git(root, &["switch", "-qc", "feature"]);
+
+    let jj = jj::environment_with_binary(jj_bin, &home);
+    let store = jj::project_store_dir(&home, root);
+    jj::ensure_project_store_with_default(&jj, &store, root, Some("main")).unwrap();
+    let advance = |yaml: &str| {
+        std::fs::write(publisher.join(CONFIG_REL_PATH), yaml).unwrap();
+        git(&publisher, &["add", CONFIG_REL_PATH]);
+        git(&publisher, &["commit", "-qm", "publish config"]);
+        git(&publisher, &["push", "-q", "origin", "main"]);
+        let tip = jj::fetch_origin_observation(&store, "main")
+            .unwrap()
+            .unwrap();
+        jj::record_default_origin_observation(&jj, &store, "main", &tip).unwrap();
+        tip
+    };
+    let observed_yaml = "# original note\nsetupCommands: [observed]\n";
+    let observed = advance(observed_yaml);
+    let disjoint = advance("# current note\nsetupCommands: [observed]\ndefaultBranch: main\n");
     let effective = tempfile::tempdir().unwrap();
     let committed = tempfile::tempdir().unwrap();
     let tracked_path = PathBuf::from("agents/recorded.md");
@@ -317,8 +371,8 @@ async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate(
     let recorded = RecordedProjectLibrary {
         lease: None,
         branch: "main".into(),
-        commit: "recorded".into(),
-        store: committed.path().into(),
+        commit: disjoint.clone(),
+        store: store.clone(),
         origin_authority: true,
         committed_root: committed.path().into(),
         ignored_files: [ignored_path.clone()].into(),
@@ -339,15 +393,25 @@ async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate(
     )
     .unwrap();
 
+    std::fs::write(root.join(CONFIG_REL_PATH), "setupCommands: [staged]\n").unwrap();
+    git(root, &["add", CONFIG_REL_PATH]);
+    let dirty_yaml = b"setupCommands: [checkout]\n";
+    std::fs::write(root.join(CONFIG_REL_PATH), dirty_yaml).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let main = git(root, &["rev-parse", "refs/heads/main"]);
+    let index = git(root, &["ls-files", "--stage"]);
+    let authority = RecordedAuthority::from(&recorded);
     let (_, save) = scope(operator(), async {
         let save = current().unwrap();
         let staged = save
             .stage_with(
                 &project,
+                Some(authority.clone()),
                 Some(RecordedStage {
                     source: recorded.clone(),
                     effective_root: effective.path().into(),
                 }),
+                None,
             )
             .unwrap()
             .join(".cairn");
@@ -356,10 +420,17 @@ async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate(
             b"recorded"
         );
         assert_eq!(std::fs::read(staged.join(&ignored_path)).unwrap(), b"local");
-        assert!(!staged.join("config.yaml").exists());
-        assert!(staged_checkout(&project)
-            .unwrap_err()
-            .contains("separately"));
+        assert_eq!(
+            std::fs::read_to_string(staged.join(SETTINGS_FILE)).unwrap(),
+            "# current note\nsetupCommands: [observed]\ndefaultBranch: main\n"
+        );
+        mutate_in_tree_settings_at_revision(&home, &project, Some(&observed), |settings| {
+            assert_eq!(settings.setup_commands.as_deref().unwrap(), ["observed"]);
+            assert_eq!(settings.default_branch, None);
+            settings.setup_commands = Some(vec!["saved".into()]);
+            Ok(())
+        })
+        .unwrap();
         stage_ignored(&effective.path().join(&ignored_path)).unwrap();
         std::fs::write(staged.join(&tracked_path), b"saved").unwrap();
         std::fs::remove_file(staged.join(&ignored_path)).unwrap();
@@ -368,16 +439,47 @@ async fn recorded_staging_uses_effective_files_and_keeps_checkout_yaml_separate(
     let guard = save.lock();
     let staged = guard.as_ref().unwrap();
     let (mut local, versioned) = staged
-        .recorded_files(&recorded, checkout.path(), &staged.effects().unwrap())
+        .recorded_files(checkout.path(), &staged.effects().unwrap())
         .unwrap();
     assert_eq!(local.len(), 1);
     assert!(local[0].bytes.is_none());
     check_local_provenance(&project, checkout.path(), &mut local).unwrap();
-    assert_eq!(versioned.len(), 1);
+    assert_eq!(versioned.len(), 2);
     assert_eq!(versioned[0].base.as_deref(), Some(b"recorded".as_slice()));
+    assert_eq!(versioned[1].base.as_deref(), Some(observed_yaml.as_bytes()));
+    let git_dir = jj::store_git_dir(&store).unwrap();
+    let planned =
+        replan_recorded_files(&project, &authority, &git_dir, &disjoint, &versioned).unwrap();
+    let commit = build_commit(root, Some(&git_dir), &disjoint, &planned, "settings save")
+        .unwrap()
+        .unwrap();
+    let merged = read_recorded_settings(&store, &commit).unwrap().unwrap();
+    let yaml = String::from_utf8(merged).unwrap();
+    assert!(yaml.contains("# current note"));
+    assert!(yaml.contains("defaultBranch: main"));
+    assert!(yaml.contains("saved"));
+
+    let overlap = advance("# latest note\nsetupCommands: [other]\ndefaultBranch: main\n");
+    let refusal = replan_recorded_files(&project, &authority, &git_dir, &overlap, &versioned)
+        .err()
+        .unwrap();
+    assert!(refusal.contains("Settings conflict"), "{refusal}");
+    assert!(
+        refusal.contains("\"keys\":[\"setupCommands\"]"),
+        "{refusal}"
+    );
+    assert!(refusal.contains(&overlap), "{refusal}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(root, &["symbolic-ref", "--short", "HEAD"]), "feature");
+    assert_eq!(git(root, &["rev-parse", "refs/heads/main"]), main);
+    assert_eq!(git(root, &["ls-files", "--stage"]), index);
+    assert_eq!(
+        std::fs::read(root.join(CONFIG_REL_PATH)).unwrap(),
+        dirty_yaml
+    );
     let over_broken = vec![("skills/Linked/SKILL.md".to_string(), Some(b"new".to_vec()))];
     let refusal = staged
-        .recorded_files(&recorded, checkout.path(), &over_broken)
+        .recorded_files(checkout.path(), &over_broken)
         .err()
         .expect("a save must not write into a package it could not read");
     assert!(refusal.contains("skills/linked/guide.md"), "{refusal}");

@@ -416,6 +416,16 @@ mod tests {
         let local = LocalDb::open_migrated_for_test(temp.path().join("db.turso.db"))
             .await
             .unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        local
+            .execute(
+                "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('p', 'default', 'P', 'nsc', ?1, 1, 1)",
+                (checkout.to_string_lossy().into_owned(),),
+            )
+            .await
+            .unwrap();
         let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
         let orch = Orchestrator::builder(
             Arc::new(DbState::new(Arc::new(local), search)),

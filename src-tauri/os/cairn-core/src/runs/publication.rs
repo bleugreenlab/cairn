@@ -1019,15 +1019,6 @@ async fn exact_request_coordinate(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &target.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let stored_default = db
-        .query_opt(
-            "SELECT default_branch FROM projects WHERE id = ?1",
-            cairn_db::turso::params![target.project_id.as_str()],
-            |row| row.opt_text(0),
-        )
-        .await
-        .map_err(|error| format!("the project is unreadable: {error}"))?
-        .ok_or_else(|| format!("project {} is gone", target.project_id))?;
     let config = crate::config::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
@@ -1035,10 +1026,7 @@ async fn exact_request_coordinate(
     )
     .await
     .map_err(|error| format!("the project's config source could not be selected: {error}"))?;
-    let default_branch = crate::config::project_settings::effective_default_branch(
-        Some(&config.source()),
-        stored_default.as_deref(),
-    );
+    let default_branch = config.effective_live_default_branch(&orch.config_dir)?;
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let tip = cairn_core_base::jj::default_base_commit(&jj, &target.store_dir, &default_branch)?
         .ok_or_else(|| {

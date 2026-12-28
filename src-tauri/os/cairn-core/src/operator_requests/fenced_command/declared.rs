@@ -7,7 +7,6 @@ use cairn_common::requests::{
     DeclaredThen, DeclaredVersionRead, FencedCommandAct, ThenList,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
-use cairn_db::turso::params;
 use cairn_fleet::connection::AttachedMachine;
 
 use super::ExecutorFloor;
@@ -16,7 +15,6 @@ use crate::config::project_settings::{
     ApprovedCommandSpec, ApprovedCommandThen, REHEARSE_MAIN,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
 
 use crate::config::project_source::{resolve as resolve_project_config, Revision, CONFIG_REL_PATH};
 use crate::config::project_source_context::ProjectSourceContext;
@@ -142,19 +140,6 @@ async fn default_tip_in(
     orch: &Orchestrator,
     config: &ProjectSourceContext,
 ) -> Result<DefaultTip, String> {
-    let project_id = config.project_id.as_str();
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let stored_default = db
-        .query_opt(
-            "SELECT default_branch FROM projects WHERE id = ?1",
-            params![project_id],
-            |row| row.opt_text(0),
-        )
-        .await
-        .map_err(|error| format!("the project is unreadable: {error}"))?
-        .ok_or_else(|| format!("project {project_id} is gone"))?;
     let source = config.source();
     if let Some(checkout) = crate::config::project_settings::untrusted_checkout(&source) {
         return Err(crate::config::library::untrusted_config_reason(
@@ -162,10 +147,7 @@ async fn default_tip_in(
             "Its approved commands",
         ));
     }
-    let branch = crate::config::project_settings::effective_default_branch(
-        Some(&config.source()),
-        stored_default.as_deref(),
-    );
+    let branch = config.effective_live_default_branch(&orch.config_dir)?;
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &config.checkout);
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let tip = cairn_core_base::jj::default_base_commit(&jj, &store, &branch)?

@@ -99,7 +99,10 @@ pub async fn plan(
     let resolution = crate::runs::branch::resolve_current_for_read(orch, request)
         .await
         .ok()?;
-    let posture = run_posture(orch, &agent.run_id, &resolution.project_id, &command).await;
+    let posture = match run_posture(orch, &agent.run_id, &resolution.project_id, &command).await {
+        Ok(posture) => posture,
+        Err(error) => return Some(Err(error)),
+    };
     posture.label()?;
     let executor = crate::fleet::management::public_name(orch, &executor_id);
 

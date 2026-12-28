@@ -209,14 +209,32 @@ impl ObjectReader {
         paths
             .iter()
             .map(|path| {
-                named_blob_entry(&tree, path).map(|entry| entry.map(|entry| entry.id().to_string()))
+                named_blob_entry(&tree, path, false)
+                    .map(|entry| entry.map(|entry| entry.id().to_string()))
             })
             .collect()
     }
 
     pub fn read_commit_file(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+        self.read_commit_blob(commit, path, false)
+    }
+
+    pub fn read_regular_commit_file(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.read_commit_blob(commit, path, true)
+    }
+
+    fn read_commit_blob(
+        &self,
+        commit: &str,
+        path: &str,
+        regular_only: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         let tree = self.commit_tree(commit)?;
-        named_blob_entry(&tree, path)?
+        named_blob_entry(&tree, path, regular_only)?
             .map(|entry| {
                 let object = entry
                     .object()
@@ -410,6 +428,7 @@ fn named_tree_entry<'repo>(
 fn named_blob_entry<'repo>(
     tree: &gix::Tree<'repo>,
     path: &str,
+    regular_only: bool,
 ) -> Result<Option<gix::object::tree::Entry<'repo>>, String> {
     if path.is_empty()
         || path
@@ -430,6 +449,11 @@ fn named_blob_entry<'repo>(
             break Some(entry);
         }
         if !entry.mode().is_tree() {
+            if regular_only {
+                return Err(format!(
+                    "tree path {path:?} includes non-directory {component:?}"
+                ));
+            }
             return Ok(None);
         }
         subtree = Some(
@@ -440,10 +464,14 @@ fn named_blob_entry<'repo>(
                 .map_err(|error| format!("read tree path {path}: {error}"))?,
         );
     };
-    if entry
-        .as_ref()
-        .is_some_and(|entry| !entry.mode().is_blob() && !entry.mode().is_link())
-    {
+    if entry.as_ref().is_some_and(|entry| {
+        let mode = entry.mode();
+        if mode.is_link() {
+            regular_only
+        } else {
+            !mode.is_blob()
+        }
+    }) {
         return Err(format!("tree path {path} is not a blob"));
     }
     Ok(entry)
@@ -874,7 +902,7 @@ mod named_path_tests {
                 b"invalid tree".to_vec(),
                 &objects.repo,
             );
-            assert!(named_blob_entry(&corrupt, "absent").is_err());
+            assert!(named_blob_entry(&corrupt, "absent", false).is_err());
             assert_eq!(
                 objects
                     .named_path_blob_ids(&commit, &["nested/policy", "absent"])

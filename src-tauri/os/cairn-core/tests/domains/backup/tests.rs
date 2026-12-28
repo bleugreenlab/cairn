@@ -648,6 +648,14 @@ fn git(repo: &Path, args: &[&str]) {
     cairn_vcs::jj::testing::git(repo, args);
 }
 
+fn seed_backed_store(root: &Path, repo: &Path) -> PathBuf {
+    let store = cairn_core_base::jj::project_store_dir(root, repo).join(".jj/repo/store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("git_target"), ".git").unwrap();
+    git(&store, &["init", "-q", "-b", "main"]);
+    store.join(".git")
+}
+
 #[tokio::test]
 async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
     use cairn_core::backup::jj_job::{CaptureHook, StoreLayout, CAPTURE_HOOK};
@@ -1722,8 +1730,7 @@ async fn an_unreachable_named_destination_records_only_the_requested_subjects() 
     save_destinations(&root, vec![gone]);
 
     let repo = root.join("repo");
-    let store = cairn_core_base::jj::project_store_dir(&root, &repo);
-    std::fs::create_dir_all(store.join(".jj")).unwrap();
+    seed_backed_store(&root, &repo);
     orch.db
         .local
         .execute(
@@ -1882,7 +1889,8 @@ async fn retired_jj_failures_stay_in_history_but_not_active_health() {
     let destinations = vec![default.clone(), retired_only];
     save_destinations(&root, destinations.clone());
     let db = &orch.db.local;
-    for (id, key, hidden, repo_exists, target_exists) in [
+    let mut lost_backings = Vec::new();
+    for (id, key, hidden, repo_exists, keeps_backing) in [
         ("p1", "retired", 1_i64, true, false),
         ("p2", "active", 0, true, false),
         ("p3", "hidden-healthy", 1, true, true),
@@ -1893,11 +1901,9 @@ async fn retired_jj_failures_stay_in_history_but_not_active_health() {
         if repo_exists {
             std::fs::create_dir(&repo).unwrap();
         }
-        let store = cairn_core_base::jj::project_store_dir(&root, &repo).join(".jj/repo/store");
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("git_target"), "git").unwrap();
-        if target_exists {
-            std::fs::create_dir(store.join("git")).unwrap();
+        let backing = seed_backed_store(&root, &repo);
+        if !keeps_backing {
+            lost_backings.push(backing);
         }
         db.execute(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, hidden, created_at, updated_at)
@@ -1907,11 +1913,7 @@ async fn retired_jj_failures_stay_in_history_but_not_active_health() {
         .await
         .unwrap();
     }
-    let subjects = jj_job::project_subjects(db, &root).await.unwrap();
-    let ids: Vec<_> = subjects.iter().map(|subject| subject.id.as_str()).collect();
-    assert_eq!(ids, ["p2", "p3", "p5"]);
-
-    let ctx = Arc::new(
+    let open = || {
         JobContext::for_destination(
             &orch,
             &default,
@@ -1920,9 +1922,22 @@ async fn retired_jj_failures_stay_in_history_but_not_active_health() {
             StorageUsePurpose::BackupPass,
             test_cause(),
         )
-        .await
-        .unwrap(),
+    };
+    let ctx = Arc::new(open().await.unwrap());
+    for backing in lost_backings {
+        std::fs::remove_dir_all(backing).unwrap();
+    }
+    let refused = open().await.err().unwrap();
+    assert!(
+        refused.starts_with("Could not read protected reference roots for project ")
+            && refused.contains("finish project setup"),
+        "{refused}"
     );
+
+    let subjects = jj_job::project_subjects(db, &root).await.unwrap();
+    let ids: Vec<_> = subjects.iter().map(|subject| subject.id.as_str()).collect();
+    assert_eq!(ids, ["p2", "p3", "p5"]);
+
     let missing = JjJob.run(&ctx, &subjects[2], None).await;
     assert_eq!(missing.outcome, BackupOutcome::Failed);
     assert!(missing

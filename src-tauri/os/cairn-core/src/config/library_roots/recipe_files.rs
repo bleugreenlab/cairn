@@ -31,7 +31,8 @@ pub(crate) fn in_project(
     let Some(store) = recorded::store(config_dir, ctx)? else {
         return on_disk(&ctx.checkout, &shown, &shown, read);
     };
-    let base = jj::recorded_default_base(&store, &ctx.effective_default_branch())?;
+    let branch = ctx.effective_live_default_branch(config_dir)?;
+    let base = jj::recorded_default_base(&store, &branch)?;
     let objects = ObjectReader::open(&store)?;
     let mut files = match objects.commit_subtree_id(&base.commit, project_source::PROJECT_DIR)? {
         Some(tree) => committed(&objects, &tree, read)?,
