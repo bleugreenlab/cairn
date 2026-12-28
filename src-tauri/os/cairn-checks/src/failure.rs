@@ -1082,6 +1082,19 @@ note: function defined here
     }
 
     #[test]
+    fn the_opaque_external_host_check_explicitly_enables_compile_evidence() {
+        use cairn_common::executor_protocol::CellCommandClass;
+
+        let config = include_str!("../../../../.cairn/config.yaml");
+        let (settings, _) = cairn_config::project_settings::parse_project_settings(config).unwrap();
+        let contract = cairn_config::project_settings::checks_contract_from(settings).unwrap();
+        let check = &contract.checks["external-host"];
+        assert!(!CellCommandClass::classify(&check.command).compiles_rust());
+        assert_eq!(check.compile_evidence, Some(true));
+        assert!(check.compile_evidence_enabled());
+    }
+
+    #[test]
     fn compile_evidence_distinguishes_build_errors_from_failing_tests() {
         let lint = "CAIRN_CHECK_RAW=1 bun run check:rust";
         let failed = stored(

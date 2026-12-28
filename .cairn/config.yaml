@@ -1197,6 +1197,7 @@ checks:
   # for it on demand: `cairn check run external-host`.
   external-host:
     command: bun run check:external-host
+    compileEvidence: true
     executor:
       requiredToolchains:
       - bun
