@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use cairn_common::owner_only;
 use cairn_common::workspace_teardown::{hex_digest, DeletedDataClass, TeardownMode};
 use serde::{Deserialize, Serialize};
 
@@ -72,63 +73,15 @@ pub fn fence_exists(cairn_home: &Path) -> bool {
     fence_path(cairn_home).symlink_metadata().is_ok()
 }
 
-fn owner_only() -> std::fs::OpenOptions {
-    let mut options = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    options
-}
-
 pub fn write_fence(cairn_home: &Path, fence: &TeardownFence) -> std::io::Result<()> {
-    let state = cairn_home.join("state");
-    std::fs::create_dir_all(&state)?;
     let bytes = serde_json::to_vec_pretty(fence).map_err(std::io::Error::other)?;
-    let staged = state.join(format!(".{FENCE_FILE}.{}", uuid::Uuid::new_v4()));
-    let mut file = owner_only().write(true).create_new(true).open(&staged)?;
-    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = written.and_then(|()| std::fs::rename(&staged, fence_path(cairn_home))) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error);
-    }
-    if let Ok(directory) = std::fs::File::open(&state) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
-}
-
-pub fn check_owner_only(path: &Path) -> std::io::Result<()> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.file_type().is_file() {
-        return Err(std::io::Error::other("the fence is not a regular file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::getuid() } || metadata.mode() & 0o777 != 0o600 {
-            return Err(std::io::Error::other(
-                "the fence is not owned by this user with mode 0600",
-            ));
-        }
-    }
-    Ok(())
+    owner_only::replace(&fence_path(cairn_home), &bytes)
 }
 
 pub fn read_fence(cairn_home: &Path) -> std::io::Result<Option<TeardownFence>> {
-    let path = fence_path(cairn_home);
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-        Ok(_) => {}
-    }
-    check_owner_only(&path)?;
-    let bytes = std::fs::read(&path)?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(std::io::Error::other)
+    owner_only::read(&fence_path(cairn_home))?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(std::io::Error::other))
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +138,7 @@ pub fn write_receipt_files(
         }
     }
     for (extension, contents) in [("json", json), ("md", markdown)] {
-        let mut file = owner_only()
+        let mut file = owner_only::options()
             .write(true)
             .create_new(true)
             .open(dir.join(format!("{stem}.{extension}")))?;
@@ -248,7 +201,7 @@ pub enum OutcomeLine {
 pub fn append_outcome(path: &Path, line: &OutcomeLine) -> std::io::Result<()> {
     let mut encoded = serde_json::to_vec(line).map_err(std::io::Error::other)?;
     encoded.push(b'\n');
-    let mut file = owner_only().append(true).create(true).open(path)?;
+    let mut file = owner_only::options().append(true).create(true).open(path)?;
     file.write_all(&encoded)
 }
 

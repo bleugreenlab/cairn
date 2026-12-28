@@ -8,6 +8,8 @@ use crate::SandboxPolicy;
 
 pub(crate) const ENROLLED_CLIENT_DIR: &str = "clients";
 const DEV_INSTANCE_HOME_PREFIX: &str = ".cairn-dev-";
+const REBUILD_STATE_DIR: &str = "rebuilds";
+const START_STATE_DIR: &str = "state";
 
 // WHY: Seatbelt regexes have no lookahead, so the dev-instance exclusion is spelled out.
 #[cfg(any(test, target_os = "macos"))]
@@ -299,7 +301,11 @@ impl OperatorCredentialFloor {
     }
 
     pub fn names_rebuild_state(&self, path: &Path) -> bool {
-        self.names_home_subtree(path, "rebuilds")
+        self.names_home_subtree(path, REBUILD_STATE_DIR)
+    }
+
+    pub fn names_start_state(&self, path: &Path) -> bool {
+        self.names_home_subtree(path, START_STATE_DIR)
     }
 
     fn names_home_subtree(&self, path: &Path, subtree: &str) -> bool {
@@ -367,18 +373,34 @@ impl OperatorCredentialFloor {
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    fn rebuild_sbpl_rules(&self) -> String {
-        let (roots, ancestors) = self.home_subtree_sbpl_filters("rebuilds");
-        if roots.is_empty() {
-            String::new()
-        } else {
+    fn unwritable_subtree_sbpl_rules(&self) -> String {
+        [
+            (
+                REBUILD_STATE_DIR,
+                "rebuild state: non-grantable privileged act and evidence",
+            ),
+            (
+                START_STATE_DIR,
+                "start state: non-grantable record of whether this home may run",
+            ),
+        ]
+        .into_iter()
+        .map(|(subtree, what)| {
+            let (roots, ancestors) = self.home_subtree_sbpl_filters(subtree);
+            if roots.is_empty() {
+                return String::new();
+            }
             let unlink = if ancestors.is_empty() {
                 String::new()
             } else {
                 format!("(deny file-write-unlink {})\n", ancestors.join(" "))
             };
-            format!(";; rebuild state: non-grantable privileged act and evidence\n(deny file-write* {})\n{unlink}", roots.join(" "))
-        }
+            format!(
+                ";; {what}\n(deny file-write* {})\n{unlink}",
+                roots.join(" ")
+            )
+        })
+        .collect()
     }
 
     // WHY: Seatbelt regexes are case-sensitive, so a case variant of a family root keeps its own
@@ -561,9 +583,9 @@ impl OperatorCredentialFloor {
             return String::new();
         }
         home_nodes.dedup();
-        let rebuilds = self.rebuild_sbpl_rules();
+        let unwritable = self.unwritable_subtree_sbpl_rules();
         format!(
-            ";; operator credential boundary: not a fence rule, never granted\n(deny file-read-data file-write* {})\n(deny file-write-unlink {})\n{planted_links}{rebuilds}",
+            ";; operator credential boundary: not a fence rule, never granted\n(deny file-read-data file-write* {})\n(deny file-write-unlink {})\n{planted_links}{unwritable}",
             credentials.join(" "),
             home_nodes.join(" ")
         )
@@ -1374,6 +1396,11 @@ mod tests {
                 assert!(floor.names_rebuild_state(&home.join(suffix)));
             }
             assert!(!floor.names_rebuild_state(&home.join("rebuilds-backup/spec.json")));
+            for suffix in ["state", "state/move.json", "state/teardown-fence.json"] {
+                assert!(floor.names_start_state(&home.join(suffix)));
+                assert!(!floor.names_rebuild_state(&home.join(suffix)));
+            }
+            assert!(!floor.names_start_state(&home.join("state-backup/move.json")));
         }
         let root = os_home.join(".cairn/rebuilds");
         std::fs::create_dir_all(&root).unwrap();

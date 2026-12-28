@@ -729,6 +729,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("fork_landing_upstreams", "projects"),
     owned("upstream_ledger_cursors", "projects"),
     owned("upstream_ledger_coverage", "projects"),
+    keep("installation_move_events", IDENTITY),
     keep("secret_store_escrow_events", IDENTITY),
     keep("storage_settings_events", IDENTITY),
     keep("security_keys", IDENTITY),

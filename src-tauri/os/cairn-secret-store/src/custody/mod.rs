@@ -10,6 +10,8 @@ mod key_file;
 mod keychain;
 #[cfg(any(test, feature = "test-utils"))]
 mod memory;
+#[cfg(unix)]
+pub(crate) mod private_file;
 
 #[cfg(unix)]
 pub use key_file::KeyFileCustody;
@@ -49,6 +51,10 @@ pub trait KeyCustody: Send + Sync {
     fn create(&self, dek: &Dek) -> Result<(), String>;
 
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String>;
+
+    fn leftovers(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 pub fn for_platform(env: &str) -> Result<Arc<dyn KeyCustody>, String> {

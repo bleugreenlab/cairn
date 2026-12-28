@@ -15,6 +15,19 @@ fn is_rebuild_state_path(candidate: &Path, config_dir: &Path) -> bool {
         .names_rebuild_state(candidate)
 }
 
+pub const START_STATE_REFUSAL: &str = concat!(
+    "Denied: ~/.cairn/state records whether this Cairn home may start, for example after the ",
+    "installation moved to another machine. Changing it could bring up a second running copy. ",
+    "No permission answer, approved fence crossing, or allowAll changes this protection. ",
+    "Ordinary reads remain allowed."
+);
+
+fn is_start_state_path(candidate: &Path, config_dir: &Path) -> bool {
+    cairn_sandbox::OperatorCredentialFloor::for_this_machine()
+        .with_home(config_dir)
+        .names_start_state(candidate)
+}
+
 pub const BROKERED_ONLY_REFUSAL: &str = concat!(
     "Denied: the workspace configuration document (~/.cairn/settings.yaml) cannot be written ",
     "directly, because its contents decide what every future agent in this workspace can do and ",
@@ -145,6 +158,9 @@ pub fn denied_path_refusal(config_dir: &Path, path: &Path) -> Option<&'static st
     if is_rebuild_state_path(path, config_dir) {
         return Some(REBUILD_STATE_REFUSAL);
     }
+    if is_start_state_path(path, config_dir) {
+        return Some(START_STATE_REFUSAL);
+    }
     if is_workspace_settings_path(path, config_dir) {
         return Some(BROKERED_ONLY_REFUSAL);
     }
@@ -268,6 +284,12 @@ mod tests {
             denied_path_refusal(&config, &config.join("rebuilds-other/spec.json")),
             None
         );
+        let fence = config.join("state/move.json");
+        assert_eq!(
+            denied_path_refusal(&config, &fence),
+            Some(START_STATE_REFUSAL)
+        );
+        assert_eq!(read_refusal(&config, &fence), None);
         #[cfg(unix)]
         {
             let alias = dir.path().join("alias");

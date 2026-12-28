@@ -42,6 +42,7 @@ pub mod ids;
 pub mod imports;
 pub mod inference_start_events;
 pub mod install_staging;
+pub mod installation_move;
 pub mod js_call;
 pub mod kernel_lock;
 #[cfg(unix)]
@@ -64,6 +65,7 @@ pub mod object_grant;
 pub mod operator_act;
 pub mod operator_floor;
 pub mod operator_stop;
+pub mod owner_only;
 pub mod path_suffix;
 pub mod paths;
 #[cfg(feature = "pinned-tls")]

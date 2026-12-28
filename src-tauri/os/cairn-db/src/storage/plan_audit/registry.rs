@@ -227,6 +227,16 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("authorization_events_no_update", "authorization_events", IMMUTABLE),
     trigger("authorization_events_no_delete", "authorization_events", IMMUTABLE),
     trigger(
+        "installation_move_events_no_update",
+        "installation_move_events",
+        IMMUTABLE,
+    ),
+    trigger(
+        "installation_move_events_no_delete",
+        "installation_move_events",
+        IMMUTABLE,
+    ),
+    trigger(
         "secret_store_escrow_events_no_update",
         "secret_store_escrow_events",
         IMMUTABLE,

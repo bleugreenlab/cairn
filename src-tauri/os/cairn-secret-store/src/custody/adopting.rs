@@ -67,6 +67,10 @@ impl KeyCustody for AdoptingKeyFile {
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String> {
         self.file.mint_lock()
     }
+
+    fn leftovers(&self) -> Vec<std::path::PathBuf> {
+        self.file.leftovers()
+    }
 }
 
 #[cfg(test)]

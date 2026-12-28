@@ -53,6 +53,13 @@ pub trait Subscriptions: Send + Sync {
         account_id: &str,
     ) -> Result<PathBuf, String>;
     fn claude_home_signed_in(&self, host: &dyn ModelHost, account_id: &str) -> bool;
+    fn drain_renewals(
+        &self,
+        _host: &dyn ModelHost,
+        _wait: std::time::Duration,
+    ) -> Result<(), String> {
+        Err("this build cannot show that no login is being renewed".into())
+    }
     // WHY: callers release before removing the account row, because revoking the
     // refresh token needs the credential the row removal deletes.
     fn release_claude_home(&self, host: &dyn ModelHost, account_id: &str) -> Result<(), String>;

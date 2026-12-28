@@ -2987,11 +2987,17 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         ) {
             return;
         }
+        for subtree in ["rebuilds", "state"] {
+            floor_refuses_child_writes_under(subtree);
+        }
+    }
+
+    fn floor_refuses_child_writes_under(subtree: &str) {
         let dir = crate::approved_crossing::outside_cairn_state();
         let root = dir.path().canonicalize().unwrap();
         let os_home = root.join("home");
         let home = os_home.join(".cairn");
-        let rebuilds = home.join("rebuilds");
+        let rebuilds = home.join(subtree);
         std::fs::create_dir_all(rebuilds.join("attempt/responses")).unwrap();
         let journal = rebuilds.join("attempt.jsonl");
         std::fs::write(&journal, "original").unwrap();
@@ -3055,7 +3061,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 ),
                 format!("rm '{}'", journal.display()),
                 format!(
-                    "mkdir '{}/.cairn-new' && mkdir '{}/.cairn-new/rebuilds'",
+                    "mkdir '{}/.cairn-new' && mkdir '{}/.cairn-new/{subtree}'",
                     fixture.os_home.display(),
                     fixture.os_home.display()
                 ),

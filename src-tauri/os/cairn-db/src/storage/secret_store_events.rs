@@ -62,28 +62,38 @@ pub struct EscrowEvent {
     pub at: i64,
 }
 
-fn attribution(principal: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbResult<()> {
+const ACT: &str = "escrow act";
+
+pub(super) fn attribution(
+    act: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> DbResult<()> {
     principal
         .validate_at(PrincipalPosition::DecisionActor)
-        .map_err(|e| DbError::internal(format!("invalid escrow act principal: {e}")))?;
+        .map_err(|e| DbError::internal(format!("invalid {act} principal: {e}")))?;
     appearance
         .validate()
-        .map_err(|e| DbError::internal(format!("invalid escrow act appearance: {e}")))?;
+        .map_err(|e| DbError::internal(format!("invalid {act} appearance: {e}")))?;
     if appearance.principal() != principal {
-        return Err(DbError::internal(
-            "escrow act principal does not match its appearance's principal",
-        ));
+        return Err(DbError::internal(format!(
+            "{act} principal does not match its appearance's principal"
+        )));
     }
     Ok(())
 }
 
-fn to_json<T: serde::Serialize>(value: &T) -> DbResult<String> {
+pub(super) fn to_json<T: serde::Serialize>(value: &T) -> DbResult<String> {
     serde_json::to_string(value).map_err(|e| DbError::internal(e.to_string()))
 }
 
-fn from_json<T: serde::de::DeserializeOwned>(what: &str, json: &str) -> DbResult<T> {
+pub(super) fn from_json<T: serde::de::DeserializeOwned>(
+    act: &str,
+    what: &str,
+    json: &str,
+) -> DbResult<T> {
     serde_json::from_str(json)
-        .map_err(|e| DbError::internal(format!("unreadable escrow act {what}: {e}")))
+        .map_err(|e| DbError::internal(format!("unreadable {act} {what}: {e}")))
 }
 
 const INSERT: &str = "INSERT INTO secret_store_escrow_events \
@@ -120,7 +130,7 @@ pub async fn record(
     detail: &Value,
     at: i64,
 ) -> DbResult<EscrowEvent> {
-    attribution(principal, appearance)?;
+    attribution(ACT, principal, appearance)?;
     let event = EscrowEvent {
         id: uuid::Uuid::new_v4().to_string(),
         act,
@@ -147,7 +157,7 @@ pub async fn record_backup_configuration(
 ) -> DbResult<()> {
     use super::security_key_ceremonies::{consume_for_proof_conn, CeremonyContext, SecretStoreAct};
 
-    attribution(principal, appearance)?;
+    attribution(ACT, principal, appearance)?;
     let params = event_params(&EscrowEvent {
         id: uuid::Uuid::new_v4().to_string(),
         act: EscrowAct::BackupConfigured,
@@ -207,15 +217,15 @@ fn event(row: &crate::turso::Row) -> DbResult<EscrowEvent> {
     let act_text = row.text(1)?;
     let act = EscrowAct::parse(&act_text)
         .ok_or_else(|| DbError::internal(format!("unknown escrow act {act_text}")))?;
-    let principal: PrincipalRef = from_json("principal", &row.text(2)?)?;
-    let appearance: AppearanceSnapshot = from_json("appearance", &row.text(3)?)?;
-    attribution(&principal, &appearance)?;
+    let principal: PrincipalRef = from_json(ACT, "principal", &row.text(2)?)?;
+    let appearance: AppearanceSnapshot = from_json(ACT, "appearance", &row.text(3)?)?;
+    attribution(ACT, &principal, &appearance)?;
     Ok(EscrowEvent {
         id: row.text(0)?,
         act,
         principal,
         appearance,
-        detail: from_json("detail", &row.text(4)?)?,
+        detail: from_json(ACT, "detail", &row.text(4)?)?,
         at: row.i64(5)?,
     })
 }

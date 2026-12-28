@@ -61,6 +61,7 @@ pub mod executor_leases;
 pub mod fork_ledger;
 pub mod history_pack;
 pub mod host_network;
+pub mod installation_moves;
 pub mod js_cell_state;
 pub mod mac_keys;
 pub mod main_incidents;

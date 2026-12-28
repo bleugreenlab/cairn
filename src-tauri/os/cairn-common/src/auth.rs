@@ -22,13 +22,21 @@ pub fn secret_store_key_in_file(os: &str, env: &str) -> bool {
     }
 }
 
-pub fn secret_store_key_path(env: &str) -> Option<std::path::PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
+fn key_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
-    Some(config.join("cairn").join(format!("secret-store-{env}.key")))
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+        .map(|config| config.join("cairn"))
+}
+
+pub fn secret_store_key_path(env: &str) -> Option<std::path::PathBuf> {
+    Some(key_dir()?.join(format!("secret-store-{env}.key")))
+}
+
+pub fn move_recipient_key_path(env: &str) -> Option<std::path::PathBuf> {
+    Some(key_dir()?.join(format!("move-recipient-{env}.key")))
 }
 
 pub fn secret_store_lock_dir() -> Option<std::path::PathBuf> {
@@ -40,6 +48,11 @@ pub fn secret_store_key_paths() -> Vec<std::path::PathBuf> {
         .into_iter()
         .filter(|env| secret_store_key_in_file(std::env::consts::OS, env))
         .filter_map(secret_store_key_path)
+        .chain(
+            ["dev", "prod"]
+                .into_iter()
+                .filter_map(move_recipient_key_path),
+        )
         .collect()
 }
 

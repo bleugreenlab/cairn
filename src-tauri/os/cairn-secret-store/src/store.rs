@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -10,7 +10,7 @@ use crate::escrow::{
     EscrowKind, EscrowRecord, EscrowStatus, IssuedBy, RecoveryCodeRecord, RecoveryCodeStatus,
 };
 use crate::format::{self, DeletedRecord, GroupRecord, SlotRecord, StoreFile};
-use crate::lease::{acquire_credential_lease, DEFAULT_LEASE_WAIT};
+use crate::lease::{acquire_credential_lease, CredentialLease, DEFAULT_LEASE_WAIT};
 use crate::migrate::Gates;
 use crate::model::{
     Expected, Family, GroupGeneration, Locator, MigrationState, Presence, Scope, SecretRef,
@@ -25,7 +25,7 @@ use cairn_common::auth::SECRET_STORE_FILE;
 
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(3);
 
-const LEASE_SCOPE: &str = "secret-store";
+pub(crate) const LEASE_SCOPE: &str = "secret-store";
 const TIMEOUT_REASON: &str =
     "it did not answer; it may be locked or waiting for approval on the desktop";
 
@@ -190,6 +190,10 @@ impl SealedFileStore {
         self.shared.capture_snapshot().map(|(bytes, _, _)| bytes)
     }
 
+    pub(crate) fn capture(&self) -> Result<(Vec<u8>, StoreFile, Arc<Keys>), Unavailable> {
+        self.shared.capture_snapshot()
+    }
+
     pub fn snapshot_for_backup(&self) -> Result<(BackupSnapshot, EscrowStatus), Unavailable> {
         let (bytes, file, keys) = self.shared.capture_snapshot()?;
         let status = escrow_status_of(&file);
@@ -317,7 +321,14 @@ impl Shared {
 
     fn load_key(&self) -> Outcome {
         match self.custody.load() {
-            KeyRead::Present(dek) => Outcome::Ready(Arc::new(Keys::derive(&dek))),
+            KeyRead::Present(dek) => {
+                if !self.custody.leftovers().is_empty() {
+                    if let Ok(_mint) = mint_lease(self.custody.as_ref(), Duration::ZERO) {
+                        sweep_leftovers(self.custody.as_ref());
+                    }
+                }
+                Outcome::Ready(Arc::new(Keys::derive(&dek)))
+            }
             KeyRead::Unavailable(reason) => Outcome::Locked(reason),
             KeyRead::Absent => self.first_run(),
         }
@@ -366,12 +377,10 @@ impl Shared {
         Outcome::Ready(keys)
     }
 
-    // WHY: callers take this before the home's store lease, the only order in which
-    // both are held (first_run, reset_after_key_loss, restore).
-    fn mint_lease(&self) -> Result<crate::lease::CredentialLease, String> {
-        let (dir, scope) = self.custody.mint_lock()?;
-        acquire_credential_lease(&dir, &scope, DEFAULT_LEASE_WAIT)
-            .map_err(|error| error.to_string())
+    fn mint_lease(&self) -> Result<CredentialLease, String> {
+        let lease = mint_lease(self.custody.as_ref(), DEFAULT_LEASE_WAIT)?;
+        sweep_leftovers(self.custody.as_ref());
+        Ok(lease)
     }
 
     fn reset_after_key_loss(self: &Arc<Self>) -> Result<PathBuf, String> {
@@ -759,19 +768,11 @@ impl Shared {
     }
 
     fn install_key(&self, backup: &VerifiedBackup) -> Result<Arc<Keys>, RestoreRefusal> {
-        self.custody.create(backup.keys.dek()).map_err(|error| {
+        install_key(self.custody.as_ref(), &backup.keys).map_err(|error| {
             RestoreRefusal::Unavailable(format!(
                 "the backup's data key could not be stored: {error}. Restore again with the same code to finish."
             ))
-        })?;
-        match self.custody.load() {
-            KeyRead::Present(dek) if Keys::derive(&dek).key_id == backup.file.key_id => {
-                Ok(Arc::new(Keys::derive(&dek)))
-            }
-            _ => Err(RestoreRefusal::Unavailable(
-                "the backup's data key did not persist in its holder".into(),
-            )),
-        }
+        })
     }
 
     fn become_ready(&self, keys: Arc<Keys>) {
@@ -784,18 +785,7 @@ impl Shared {
 
     fn publish(&self, file: &StoreFile) -> Result<(), String> {
         let text = format::render(file)?;
-        std::fs::create_dir_all(&self.home)
-            .map_err(|error| format!("cannot create {}: {error}", self.home.display()))?;
-        let mut staged = tempfile::Builder::new()
-            .prefix(".secrets.sealed.")
-            .suffix(".tmp")
-            .tempfile_in(&self.home)
-            .map_err(|error| format!("cannot stage the store: {error}"))?;
-        restrict(staged.as_file())?;
-        staged
-            .write_all(text.as_bytes())
-            .and_then(|()| staged.as_file().sync_all())
-            .map_err(|error| format!("cannot write the staged store: {error}"))?;
+        let staged = stage_store(&self.home, text.as_bytes())?;
         let published = staged
             .persist(self.path())
             .map_err(|error| format!("cannot replace the store: {}", error.error))?;
@@ -811,6 +801,59 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+// WHY: callers take this before the home's store lease, the only order in which both are held.
+pub(crate) fn mint_lease(
+    custody: &dyn KeyCustody,
+    wait: Duration,
+) -> Result<CredentialLease, String> {
+    let (dir, scope) = custody.mint_lock()?;
+    acquire_credential_lease(&dir, &scope, wait).map_err(|error| error.to_string())
+}
+
+// WHY: the caller holds the mint lease, so no live writer owns a staged key found here.
+pub(crate) fn sweep_leftovers(custody: &dyn KeyCustody) {
+    for path in custody.leftovers() {
+        if let Err(error) = std::fs::remove_file(&path) {
+            log::warn!(
+                "a staged data key at {} could not be removed: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+pub(crate) fn install_key(custody: &dyn KeyCustody, keys: &Keys) -> Result<Arc<Keys>, String> {
+    custody.create(keys.dek())?;
+    match custody.load() {
+        KeyRead::Present(dek) => {
+            let held = Keys::derive(&dek);
+            if held.key_id == keys.key_id {
+                Ok(Arc::new(held))
+            } else {
+                Err("its holder returned a different key".into())
+            }
+        }
+        KeyRead::Absent => Err("it did not persist in its holder".into()),
+        KeyRead::Unavailable(reason) => Err(reason),
+    }
+}
+
+pub(crate) fn stage_store(home: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    std::fs::create_dir_all(home)
+        .map_err(|error| format!("cannot create {}: {error}", home.display()))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".secrets.sealed.")
+        .suffix(".tmp")
+        .tempfile_in(home)
+        .map_err(|error| format!("cannot stage the store: {error}"))?;
+    restrict(staged.as_file())?;
+    staged
+        .write_all(bytes)
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|error| format!("cannot write the staged store: {error}"))?;
+    Ok(staged)
 }
 
 #[cfg(unix)]

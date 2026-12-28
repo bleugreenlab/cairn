@@ -528,11 +528,11 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         "state",
-        "files thread records were copied out of, kept as `.db.imported`, and any still waiting to be copied (paths::thread_db_dir)",
+        "whether this home may start (`move.json` for a move to another machine, `teardown-fence.json` for a teardown), and files thread records were copied out of, kept as `.db.imported`, or still waiting to be copied (paths::thread_db_dir)",
         "harness",
         Lifecycle {
-            keyed_on: "the thread",
-            enforcer: "cairn_core_base::threads::store::remove, when the thread is deleted",
+            keyed_on: "the installation for the start records, the thread for its files",
+            enforcer: "each start record is one file its owner replaces; cairn_core_base::threads::store::remove when a thread is deleted",
         },
     ),
     dir(

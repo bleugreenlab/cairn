@@ -1,4 +1,5 @@
 pub mod custody;
+pub mod handoff;
 pub mod lease;
 pub mod recovery;
 pub mod restore;
@@ -30,6 +31,8 @@ pub use store::{
 
 pub use cairn_common::auth::SECRET_STORE_FILE;
 
+#[cfg(test)]
+mod handoff_tests;
 #[cfg(test)]
 mod migrate_tests;
 #[cfg(test)]
