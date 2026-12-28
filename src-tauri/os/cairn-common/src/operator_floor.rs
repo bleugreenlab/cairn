@@ -929,6 +929,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         Evidence::Any,
         "Changes an execution output item's chat chart pins",
     ),
+    fixed(
+        "set_roadmap_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Pauses, closes, resumes or reopens a project roadmap",
+    ),
     OperatorFloor {
         command: "read_db",
         rule: FloorRule::ResourceScoped,

@@ -25,6 +25,7 @@ pub struct RoadmapPatch {
     pub lead: Option<String>,
     pub idle_after_seconds: Option<i64>,
     pub status: Option<RoadmapStatus>,
+    pub expected_status: Option<RoadmapStatus>,
     pub reason: Option<String>,
     pub slices: Vec<SliceSpec>,
 }
@@ -235,6 +236,7 @@ pub fn parse_patch(payload: &Value) -> Result<RoadmapPatch, String> {
         status: text(map, "status", MAX_TITLE_BYTES)?
             .map(|status| RoadmapStatus::parse(&status))
             .transpose()?,
+        expected_status: None,
         reason: text(map, "reason", MAX_REASON_BYTES)?,
         slices: slices(map)?,
     };

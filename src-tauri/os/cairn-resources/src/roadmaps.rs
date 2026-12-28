@@ -93,6 +93,11 @@ fn roadmap_json(roadmap: &Roadmap) -> Value {
         "status": roadmap.status,
         "idleAfterSeconds": roadmap.idle_after_seconds,
         "progress": roadmap.progress(),
+        "stalled": roadmap
+            .slices
+            .iter()
+            .filter(|slice| slice.state == SliceState::Ready && slice.owner_stalled_at.is_some())
+            .count(),
         "createdAt": roadmap.created_at,
         "updatedAt": roadmap.updated_at,
         "endedAt": roadmap.ended_at,
@@ -341,6 +346,41 @@ fn render(roadmap: &Roadmap) -> String {
         }
     }
     out
+}
+
+pub async fn set_roadmap_status_as_operator(
+    orch: &Orchestrator,
+    uri: &str,
+    from: &str,
+    status: &str,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let Some(cairn_uri::CairnResource::ProjectRoadmap { project, slug }) =
+        cairn_uri::parse_uri(uri)
+    else {
+        return Err(format!("{uri} is not a roadmap address"));
+    };
+    if RoadmapStatus::parse(status)? == RoadmapStatus::Done {
+        return Err("a roadmap becomes done when its last slice lands".to_string());
+    }
+    let mut payload = json!({ "status": status });
+    if let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        payload["reason"] = reason.into();
+    }
+    let patch = roadmaps::RoadmapPatch {
+        expected_status: Some(RoadmapStatus::parse(from)?),
+        ..roadmaps::parse_patch(&payload)?
+    };
+    roadmaps::patch(
+        orch,
+        &project,
+        &slug,
+        &roadmaps::Actor::Operator,
+        patch,
+        false,
+    )
+    .await
+    .map(drop)
 }
 
 pub(super) async fn dated_rows(

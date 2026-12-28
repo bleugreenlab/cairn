@@ -167,6 +167,137 @@ async fn the_collection_filters_by_status_owner_and_lead_and_pages_by_slug() {
     assert!(refused.contains("is not active, paused"), "{refused}");
 }
 
+async fn lead_notices(orch: &Orchestrator) -> Vec<String> {
+    use cairn_core_base::storage::RowExt;
+    orch.db
+        .local
+        .query_all(
+            "SELECT content FROM messages WHERE content LIKE 'The operator %' ORDER BY rowid"
+                .to_string(),
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_changes_a_roadmaps_status_and_its_lead_is_told() {
+    use cairn_resources::set_roadmap_status_as_operator as set;
+    let (orch, _) = seeded().await;
+    create(&orch).await;
+    let status = || async {
+        read_json(&orch, &format!("{ENTITY}?format=json")).await["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    set(&orch, ENTITY, "active", "paused", Some("  "))
+        .await
+        .unwrap();
+    assert_eq!(status().await, "paused");
+    set(&orch, ENTITY, "paused", "active", None).await.unwrap();
+    assert_eq!(status().await, "active");
+    set(&orch, ENTITY, "active", "closed", Some("Superseded"))
+        .await
+        .unwrap();
+    assert_eq!(status().await, "closed");
+    let stale = set(&orch, ENTITY, "active", "paused", None)
+        .await
+        .unwrap_err();
+    assert!(stale.contains("is closed now"), "{stale}");
+    let after = read_json(&orch, &format!("{ENTITY}?format=json")).await;
+    assert_eq!(after["status"], "closed");
+    assert!(after["endedAt"].is_i64(), "{after}");
+    set(&orch, ENTITY, "closed", "active", None).await.unwrap();
+    assert_eq!(status().await, "active");
+    assert_eq!(
+        lead_notices(&orch).await,
+        [
+            format!("The operator paused the roadmap you lead: Device pairing ({ENTITY})."),
+            format!(
+                "The operator closed the roadmap you lead: Device pairing ({ENTITY}). Reason: Superseded"
+            ),
+        ]
+    );
+
+    for (uri, status, refusal) in [
+        (COLLECTION, "paused", "is not a roadmap address"),
+        ("cairn://p/prj/7", "paused", "is not a roadmap address"),
+        ("cairn://p/prj/roadmaps/none", "paused", "does not exist"),
+        (ENTITY, "done", "when its last slice lands"),
+        (ENTITY, "open", "unknown roadmap status"),
+    ] {
+        let error = set(&orch, uri, "active", status, None).await.unwrap_err();
+        assert!(error.contains(refusal), "{uri} {status}: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_cannot_reopen_a_roadmap_whose_slices_have_all_landed() {
+    let (orch, _) = seeded().await;
+    create(&orch).await;
+    write(
+        &orch,
+        Some("roadmap-run"),
+        ENTITY,
+        ChangeMode::Patch,
+        json!({"slices": [{"slug": "boot", "dropped": true, "reason": "cut"}]}),
+    )
+    .await
+    .unwrap();
+    orch.db
+        .local
+        .execute("UPDATE issues SET status = 'merged' WHERE number = 7", ())
+        .await
+        .unwrap();
+    use cairn_resources::set_roadmap_status_as_operator as set;
+    for swept in [false, true] {
+        if swept {
+            cairn_core::roadmaps::sweep(&orch).await;
+        }
+        let stale = set(&orch, ENTITY, "active", "paused", None)
+            .await
+            .unwrap_err();
+        assert!(stale.contains("is done now"), "swept: {swept}: {stale}");
+    }
+    let error = set(&orch, ENTITY, "done", "active", None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("has landed"), "{error}");
+    assert!(lead_notices(&orch).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_ready_slice_whose_owner_was_reminded_counts_as_stalled() {
+    let (orch, _) = seeded().await;
+    create(&orch).await;
+    let stalled = || async {
+        let list = read_json(&orch, &format!("{COLLECTION}?format=json")).await;
+        list["roadmaps"][0]["stalled"].as_i64().unwrap()
+    };
+    let db = &orch.db.local;
+    db.execute(
+        "UPDATE roadmap_slices SET owner_stalled_at = 5 WHERE slug = 'core'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stalled().await, 0, "an in-progress slice is not stalled");
+    db.execute("UPDATE issues SET status = 'backlog' WHERE number = 7", ())
+        .await
+        .unwrap();
+    assert_eq!(stalled().await, 1);
+    db.execute(
+        "UPDATE roadmap_slices SET owner_stalled_at = NULL, ready_notified_at = 5",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stalled().await, 0, "the first notice is not a stall");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_changes_slices_and_a_written_state_is_refused() {
     let (orch, _) = seeded().await;

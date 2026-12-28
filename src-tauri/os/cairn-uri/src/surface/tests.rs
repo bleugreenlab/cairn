@@ -45,6 +45,17 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             },
         ),
         (
+            "cairn://p/cairn/roadmaps",
+            Surface::ProjectRoadmaps { project: p() },
+        ),
+        (
+            "cairn://p/cairn/roadmaps/device%20pairing",
+            Surface::ProjectRoadmap {
+                project: p(),
+                slug: "device pairing".into(),
+            },
+        ),
+        (
             "cairn://p/cairn/messages",
             Surface::ProjectIssues { project: p() },
         ),

@@ -44,6 +44,15 @@ pub enum Surface {
         project: String,
         name: String,
     },
+    /// The project's roadmaps.
+    ProjectRoadmaps {
+        project: String,
+    },
+    /// One roadmap: its goal, status and slices.
+    ProjectRoadmap {
+        project: String,
+        slug: String,
+    },
     /// The project's thread list.
     ProjectThreads {
         project: String,
@@ -386,6 +395,13 @@ impl CairnResource {
                 project: project.clone(),
                 name: name.clone(),
             },
+            Self::ProjectRoadmaps { project } => Surface::ProjectRoadmaps {
+                project: project.clone(),
+            },
+            Self::ProjectRoadmap { project, slug } => Surface::ProjectRoadmap {
+                project: project.clone(),
+                slug: slug.clone(),
+            },
             Self::ProjectThreads { project } => Surface::ProjectThreads {
                 project: project.clone(),
             },
@@ -440,8 +456,6 @@ impl CairnResource {
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
             | Self::ProjectPullRequests { .. }
-            | Self::ProjectRoadmaps { .. }
-            | Self::ProjectRoadmap { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }

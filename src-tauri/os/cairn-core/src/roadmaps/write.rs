@@ -346,6 +346,20 @@ impl Scope<'_> {
             )
             .await?;
         let before = self.checked(&id).await?;
+        if let Some(expected) = patch.expected_status {
+            let current =
+                if before.status == RoadmapStatus::Active && before.progress().is_complete() {
+                    RoadmapStatus::Done
+                } else {
+                    before.status
+                };
+            if current != expected {
+                return refused(format!(
+                    "This roadmap is {} now, so it was left as it is",
+                    current.as_str()
+                ));
+            }
+        }
         let status = patch.status.unwrap_or(before.status);
         if !patch.slices.is_empty() && status.is_ended() && before.status.is_ended() {
             return refused(format!(

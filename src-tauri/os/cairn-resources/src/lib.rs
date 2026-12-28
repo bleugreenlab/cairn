@@ -91,6 +91,7 @@ pub(crate) mod events;
 mod execution_output;
 mod scratch;
 pub use execution_output::patch_pins_as_operator;
+pub use roadmaps::set_roadmap_status_as_operator;
 pub(crate) mod executors;
 pub(crate) mod feed;
 mod files;
