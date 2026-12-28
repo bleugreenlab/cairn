@@ -363,6 +363,65 @@ fn benchmark_model_request(
     benchmark_model_origin(request.origin.as_ref()) && request.is_model_facing()
 }
 
+async fn benchmark_outputs(
+    db: &cairn_core_base::storage::LocalDb,
+    run: &cairn_core_base::run_context::RunContext,
+) -> Result<crate::benchmark_containment::Outputs, ()> {
+    use cairn_core_base::jobs::queries::home_uri_for_job;
+    use cairn_core_base::storage::RowExt;
+
+    if run.issue_number.is_none() || run.exec_seq.is_none() {
+        return Err(());
+    }
+    let mut scope = crate::benchmark_containment::Outputs {
+        home: home_uri_for_job(db, &run.job_id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?,
+        ..Default::default()
+    };
+    match run.agent_config_id.as_deref() {
+        Some("agent") => {
+            let reviews = db.query_all(
+                "SELECT child.id FROM jobs child JOIN jobs owner ON child.parent_job_id = owner.id
+                 WHERE owner.id = ?1 AND owner.parent_job_id IS NULL
+                   AND child.agent_config_id = 'review'
+                   AND child.execution_id = owner.execution_id AND child.project_id = owner.project_id",
+                (run.job_id.clone(),),
+                |row| row.text(0),
+            ).await.map_err(|_| ())?;
+            scope.builder = db
+                .query_opt(
+                    "SELECT 1 FROM jobs WHERE id = ?1 AND parent_job_id IS NULL",
+                    (run.job_id.clone(),),
+                    |_| Ok(()),
+                )
+                .await
+                .map_err(|_| ())?
+                .is_some();
+            for id in reviews {
+                scope
+                    .reviews
+                    .push(home_uri_for_job(db, &id).await.map_err(|_| ())?.ok_or(())?);
+            }
+        }
+        Some("review") => {
+            let parent = db.query_text(
+                "SELECT owner.id FROM jobs child JOIN jobs owner ON child.parent_job_id = owner.id
+                 WHERE child.id = ?1 AND owner.agent_config_id = 'agent' AND owner.parent_job_id IS NULL
+                   AND child.execution_id = owner.execution_id AND child.project_id = owner.project_id",
+                (run.job_id.clone(),),
+            ).await.map_err(|_| ())?;
+            if let Some(id) = parent {
+                scope.parent = home_uri_for_job(db, &id).await.map_err(|_| ())?;
+                scope.reviewer = scope.parent.is_some();
+            }
+        }
+        _ => {}
+    }
+    Ok(scope)
+}
+
 async fn benchmark_projection(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -374,6 +433,28 @@ async fn benchmark_projection(
         Mode::Default => return Ok(None),
         Mode::Closed => return Err(()),
         Mode::Project => {}
+    }
+    if matches!(
+        request.origin,
+        Some(cairn_common::protocol::DispatchOrigin::DesktopOperator)
+    ) {
+        if request.run_id.is_some() {
+            return Err(());
+        }
+        for target in policy::operator_read_paths(&request.tool, &request.payload).ok_or(())? {
+            if let Some(project) =
+                policy::operator_read_project(target.as_str().ok_or(())?).ok_or(())?
+            {
+                let path = crate::handlers::skills_resources::project_path_by_key(orch, &project)
+                    .await
+                    .map_err(|_| ())?;
+                let root = policy::configured_root(path.to_str().ok_or(())?).ok_or(())?;
+                if root != path || !policy::store_allowed(&orch.config_dir, &root) {
+                    return Err(());
+                }
+            }
+        }
+        return Ok(None);
     }
     if !benchmark_model_request(request) {
         return Err(());
@@ -392,7 +473,6 @@ async fn benchmark_projection(
     let root = policy::configured_root(&project).ok_or(())?;
     if root.as_os_str() != std::ffi::OsStr::new(&project)
         || !policy::store_allowed(&orch.config_dir, &root)
-        || !policy::allows(&root, &request.tool, &request.payload)
         || (request.tool == "run" && policy::executor_id().is_none())
         || !matches!(
             resolve_run_fence(orch, request).await,
@@ -400,6 +480,15 @@ async fn benchmark_projection(
         )
     {
         return Err(());
+    }
+    if !policy::allows(&root, &request.tool, &request.payload) {
+        if !matches!(request.tool.as_str(), "read" | "read_batch" | "write") {
+            return Err(());
+        }
+        let outputs = benchmark_outputs(&db, &run).await?;
+        if !policy::allows_with_outputs(&root, &request.tool, &request.payload, Some(&outputs)) {
+            return Err(());
+        }
     }
     // WHY: shell placement owns its checkout; only direct file tools use the logical projection.
     Ok((request.tool != "run").then_some(project))
