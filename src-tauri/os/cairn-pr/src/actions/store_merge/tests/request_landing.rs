@@ -529,11 +529,17 @@ async fn an_ownerless_request_row_never_reaches_a_job_lookup_and_is_kept() {
 
 mod declared_lands {
     use super::*;
-    use cairn_common::requests::FencedCommandAct;
+    use cairn_common::executor_protocol::{CellOutcome, CheckoutSettlement};
+    use cairn_common::requests::{
+        ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct, FencedCommandReport,
+        RequestAttemptOutcome,
+    };
+    use cairn_core::internal::fleet::CoreFleetExt2 as _;
     use cairn_core::operator_requests::fenced_command::consumer::{
-        perform_lands, CommandRun, LandsEnd, LandsRunner, Observed,
+        lands_report, perform_lands, CommandRun, LandsEnd, LandsRunner, Observed,
     };
     use cairn_core::operator_requests::fenced_command::declared;
+    use cairn_core::operator_requests::wait::{render_fenced_command, FencedCommandOutput};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const CONFIG: &str = r#"approvedCommands:
@@ -667,6 +673,7 @@ mod declared_lands {
                     stopped: None,
                     teardown: None,
                     started_at_ms: None,
+                    checkout: None,
                     device_id: String::new(),
                     connection_generation: 4,
                 },
@@ -678,6 +685,245 @@ mod declared_lands {
         async fn recheck(&self, _: &Orchestrator) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    struct CellRun<'a> {
+        fx: &'a MergeFixture,
+        name: &'static str,
+        exit_code: i32,
+        delta: bool,
+        races: bool,
+        settlement: Option<CheckoutSettlement>,
+        only_first_unclean: bool,
+        runs: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl LandsRunner for CellRun<'_> {
+        async fn run(&self, orch: &Orchestrator, base: &str) -> CommandRun {
+            let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+            let (request, delta) = request_delta(
+                self.fx,
+                &format!("req-{}-{run}", self.name),
+                base,
+                &[("package.json", &package("1.2.4"))],
+            );
+            if self.races && run == 1 {
+                push_main_outside_cairn(self.fx, "outside.rs");
+            }
+            let mut metadata = orch.fleet.execution_meta_for_test();
+            metadata.executor_device_id = "device-1".into();
+            metadata.executor_connection_generation = 4;
+            metadata.checkout_settlement = self
+                .settlement
+                .clone()
+                .filter(|_| run == 1 || !self.only_first_unclean);
+            let outcome = CellOutcome::Completed {
+                request_id: request.request_id.clone(),
+                attempt_id: request.attempt_id.clone(),
+                exit_code: Some(self.exit_code),
+                output: "bumped\n".into(),
+                timed_out: false,
+                metadata,
+                mutation_delta: self.delta.then(|| Box::new(delta)),
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            };
+            CommandRun::from_cell(request, &outcome)
+        }
+
+        async fn recheck(&self, _: &Orchestrator) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    async fn land_cell(
+        fx: &MergeFixture,
+        run: &CellRun<'_>,
+    ) -> (RequestAttemptOutcome, FencedCommandReport, String) {
+        let accepted = FencedCommandAcceptance {
+            act: frozen(fx, "sm"),
+            witness: ExecutorFloorWitness {
+                connection_generation: 4,
+                executor_build_id: "build-9".into(),
+                boot_generation: "boot-1".into(),
+                floor_fingerprint: "f".repeat(64),
+                floor_measured_at_unix_ms: 1,
+            },
+            scratch_head: None,
+        };
+        let attempt = format!("att-{}", run.name);
+        let landed = perform_lands(&fx.orch, &attempt, &accepted.act, run).await;
+        let report = lands_report(&landed, &accepted, "mac", &attempt).unwrap();
+        let body: FencedCommandReport = serde_json::from_value(report.document).unwrap();
+        let filer = render_fenced_command(
+            "cairn://requests/1",
+            &body,
+            &report.outcome,
+            FencedCommandOutput::Window,
+        );
+        (report.outcome, body, filer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(jj)]
+    async fn a_run_with_nothing_to_land_says_whether_its_changes_were_lost_or_never_made() {
+        const UNCHANGED: &str = "the command changed no tracked file, so there is nothing to land";
+        const UNSAVED: &str = "the command exited 0, but Cairn could not save its changes to a commit, so nothing landed. Anything it did outside the checkout stands; check that before asking to run it again";
+        const UNCLEANED: &str = "the command exited 0, but it returned no changes and its checkout cleanup failed, so whether it changed a tracked file is unknown; nothing landed. Anything it did outside the checkout stands; check that before asking to run it again";
+        const UPLOAD: &str = "failed to upload sealed mutation delta after execution: the runner could not be reached. Commit abc123 keeps a copy on this machine only, at `refs/cairn/rescue/1`.";
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin).await;
+        let main = git_stdout(&fx.origin_path, &["rev-parse", "main"]);
+        let settlement = |publication: Option<&str>, cleanup: Option<&str>, nested: &[&str]| {
+            Some(CheckoutSettlement {
+                publication_failure: publication.map(Into::into),
+                cleanup_failure: cleanup.map(Into::into),
+                excluded_nested_repositories: nested.iter().map(|path| path.to_string()).collect(),
+            })
+        };
+        for (name, exit_code, settlement, detail, said) in [
+            ("unchanged", 0, None, UNCHANGED, vec![]),
+            (
+                "unsealed",
+                0,
+                settlement(Some("seal cell delta: index is locked"), None, &[]),
+                UNSAVED,
+                vec!["seal cell delta: index is locked"],
+            ),
+            (
+                "unuploaded",
+                0,
+                settlement(Some(UPLOAD), None, &["vendor/tool"]),
+                UNSAVED,
+                vec![UPLOAD, "their files were not committed: vendor/tool"],
+            ),
+            (
+                "uncleaned",
+                0,
+                settlement(None, Some("device busy"), &[]),
+                UNCLEANED,
+                vec!["Checkout cleanup failed: device busy"],
+            ),
+            (
+                "uncleaned-after-the-check",
+                0,
+                settlement(None, Some("persist released cell authority: disk full"), &[]),
+                UNCLEANED,
+                vec!["Checkout cleanup failed: persist released cell authority: disk full"],
+            ),
+            (
+                "nested",
+                0,
+                settlement(None, None, &["vendor/tool"]),
+                "no tracked file changed outside the nested Git repositories left out of the commit, so there is nothing to land",
+                vec!["their files were not committed: vendor/tool"],
+            ),
+            (
+                "exited",
+                3,
+                settlement(Some(UPLOAD), Some("device busy"), &[]),
+                "the command exited 3; nothing lands",
+                vec![UPLOAD, "Checkout cleanup failed: device busy"],
+            ),
+        ] {
+            let run = CellRun {
+                fx: &fx,
+                name,
+                exit_code,
+                delta: false,
+                races: false,
+                settlement,
+                only_first_unclean: false,
+                runs: AtomicU32::new(0),
+            };
+            let (outcome, body, filer) = land_cell(&fx, &run).await;
+            assert_eq!(run.runs.load(Ordering::SeqCst), 1, "{name}");
+            assert_eq!(outcome, RequestAttemptOutcome::Failed, "{name}");
+            assert!(body.ran, "{name}");
+            assert_eq!(body.exit_code, Some(exit_code), "{name}");
+            assert_eq!(body.output, "bumped\n", "{name}");
+            assert_eq!(body.landed_commit, None, "{name}");
+            assert_eq!(body.detail.as_deref(), Some(detail), "{name}");
+            assert_eq!(body.checkout_notes.len(), said.len(), "{name}");
+            for said in said {
+                assert!(filer.contains(said), "{name}: {filer}");
+            }
+            assert_eq!(filer.contains(UNCHANGED), name == "unchanged", "{filer}");
+            assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), main);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(jj)]
+    async fn a_failed_cleanup_after_a_landing_leaves_it_landed_and_names_each_run() {
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin).await;
+        let run = CellRun {
+            fx: &fx,
+            name: "landed",
+            exit_code: 0,
+            delta: true,
+            races: true,
+            settlement: Some(CheckoutSettlement {
+                cleanup_failure: Some("device busy".into()),
+                excluded_nested_repositories: vec!["vendor/tool".into()],
+                ..Default::default()
+            }),
+            only_first_unclean: false,
+            runs: AtomicU32::new(0),
+        };
+        let (outcome, body, filer) = land_cell(&fx, &run).await;
+        assert_eq!(outcome, RequestAttemptOutcome::Done, "{filer}");
+        assert_eq!(
+            body.landed_commit,
+            Some(git_stdout(&fx.origin_path, &["rev-parse", "main"]))
+        );
+        assert_eq!(
+            run.runs.load(Ordering::SeqCst),
+            2,
+            "only main moving reruns it"
+        );
+        for said in [
+            "\nRun 1: Checkout cleanup failed: device busy\n",
+            "\nCheckout cleanup failed: device busy\n",
+            "their files were not committed: vendor/tool",
+        ] {
+            assert!(filer.contains(said), "{filer}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial(jj)]
+    async fn a_clean_landing_attributes_an_earlier_runs_failed_cleanup_to_that_run() {
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin).await;
+        let run = CellRun {
+            fx: &fx,
+            name: "landed-clean",
+            exit_code: 0,
+            delta: true,
+            races: true,
+            settlement: Some(CheckoutSettlement {
+                cleanup_failure: Some("device busy".into()),
+                ..Default::default()
+            }),
+            only_first_unclean: true,
+            runs: AtomicU32::new(0),
+        };
+        let (outcome, body, filer) = land_cell(&fx, &run).await;
+        assert_eq!(outcome, RequestAttemptOutcome::Done, "{filer}");
+        assert_eq!(run.runs.load(Ordering::SeqCst), 2);
+        let notes: Vec<_> = body
+            .checkout_notes
+            .iter()
+            .map(|note| (note.earlier_run, note.text.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [(true, "Run 1: Checkout cleanup failed: device busy")]
+        );
     }
 
     fn set_main(jj: &cairn_core_base::jj::JjEnv, store: &Path, commit: &str) {

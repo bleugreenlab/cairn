@@ -1111,6 +1111,23 @@ impl HeldRunInputFailure {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckoutNoteKind {
+    CleanupFailed,
+    ChangesNotSaved,
+    NestedRepositoriesExcluded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutNote {
+    pub kind: CheckoutNoteKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_run: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FencedCommandReport {
@@ -1152,6 +1169,8 @@ pub struct FencedCommandReport {
     pub teardown: Option<crate::wire_vocabulary::CommandTeardown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkout_notes: Vec<CheckoutNote>,
 }
 
 impl FencedCommandReport {

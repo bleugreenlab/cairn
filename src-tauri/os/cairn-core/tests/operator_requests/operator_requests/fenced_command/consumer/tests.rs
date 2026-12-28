@@ -54,6 +54,7 @@ fn ran(exit_code: i32, device: &str, generation: u64) -> Observed {
         stopped: None,
         teardown: None,
         started_at_ms: Some(5_000),
+        checkout: None,
     }
 }
 
@@ -82,6 +83,7 @@ fn refused(exit_code: i32, timed_out: bool) -> Observed {
         stopped: None,
         teardown: None,
         started_at_ms: Some(1_000),
+        checkout: None,
     }
 }
 
@@ -608,6 +610,85 @@ fn the_report_carries_the_sandbox_denials_the_item_recorded() {
     );
 }
 
+fn unclean_checkout(mut observed: Observed, why: &str) -> Observed {
+    if let Observed::Ran { checkout, .. } = &mut observed {
+        *checkout = Some(Box::new(
+            cairn_common::executor_protocol::CheckoutSettlement {
+                cleanup_failure: Some(why.into()),
+                ..Default::default()
+            },
+        ));
+    }
+    observed
+}
+
+#[test]
+fn a_failed_checkout_cleanup_is_reported_without_failing_the_command() {
+    let mut metadata = cairn_core::internal::fleet::open_test_fleet().execution_meta_for_test();
+    metadata.executor_device_id = "device-1".into();
+    metadata.executor_connection_generation = 4;
+    metadata.checkout_settlement = Some(cairn_common::executor_protocol::CheckoutSettlement {
+        cleanup_failure: Some("device busy".into()),
+        ..Default::default()
+    });
+    let outcome = CellOutcome::Completed {
+        request_id: "fenced_command:att".into(),
+        attempt_id: "att".into(),
+        exit_code: Some(0),
+        output: "installed\n".into(),
+        timed_out: false,
+        metadata,
+        mutation_delta: None,
+        sandbox_denials: Vec::new(),
+        tracked_modifications: None,
+        node_scratch: None,
+    };
+    let report = report_for(observe(&outcome), &accepted(), "mac", "att", None);
+    assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+    let body = read(&report);
+    assert_eq!(body.exit_code, Some(0));
+    assert_eq!(body.output, "installed\n");
+    assert_eq!(body.detail, None);
+    assert_eq!(body.checkout_notes.len(), 1);
+    assert_eq!(
+        body.checkout_notes[0].text,
+        "Checkout cleanup failed: device busy"
+    );
+
+    let clean = report_for(ran(0, "device-1", 4), &accepted(), "mac", "att", None);
+    assert!(clean.document.get("checkoutNotes").is_none());
+}
+
+#[tokio::test]
+async fn a_rerun_keeps_the_first_runs_failed_cleanup() {
+    let (events, report) = perform(
+        &accepted(),
+        vec![
+            act_run(unclean_checkout(refused(64, false), "first busy")),
+            act_run(unclean_checkout(ran(0, "device-1", 4), "second busy")),
+        ],
+        Ok(()),
+    )
+    .await;
+    assert_eq!(events, [FIRST, "recheck None", RERUN, "report"]);
+    assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+    let texts: Vec<_> = read(&report)
+        .checkout_notes
+        .into_iter()
+        .map(|note| (note.earlier_run, note.text))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            (
+                true,
+                "First run: Checkout cleanup failed: first busy".to_string()
+            ),
+            (false, "Checkout cleanup failed: second busy".to_string())
+        ]
+    );
+}
+
 #[test]
 fn a_reconnect_is_recorded_and_another_device_is_never_claimed_as_success() {
     let reconnected = report_for(ran(0, "device-1", 5), &accepted(), "mac", "att", None);
@@ -792,6 +873,7 @@ async fn a_lands_run_whose_link_closes_after_its_grant_is_never_nothing_ran() {
             runs: 1,
             end,
             notes: Vec::new(),
+            earlier_checkout_notes: Vec::new(),
         };
         lands_report(&outcome, &accepted, "mac", attempt).unwrap()
     };
@@ -838,6 +920,7 @@ fn a_lands_report_carries_the_landed_commit_and_only_then() {
             base: Some("b".repeat(40)),
         },
         notes: Vec::new(),
+        earlier_checkout_notes: Vec::new(),
     };
     let report = lands_report(&landed, &accepted(), "mac", "att").unwrap();
     assert_eq!(report.outcome, RequestAttemptOutcome::Done);
@@ -884,6 +967,7 @@ fn scratch_contention_stays_typed_in_raw_and_landing_reports() {
         observed: Some(observed.clone()),
         runs: 1,
         notes: Vec::new(),
+        earlier_checkout_notes: Vec::new(),
     };
     for report in [
         report_for(observed, &accepted, "studio", "att", None),

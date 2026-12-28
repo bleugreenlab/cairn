@@ -933,6 +933,7 @@ pub fn render_fenced_command(
     if let Some(detail) = report.detail.as_deref().filter(|detail| !detail.is_empty()) {
         lines.push(format!("Detail: {detail}"));
     }
+    lines.extend(report.checkout_notes.iter().map(|note| note.text.clone()));
     if report
         .not_run_reason
         .is_some_and(|reason| reason.waits_on_the_agent())
@@ -1170,6 +1171,7 @@ mod tests {
             stopped: None,
             teardown: None,
             started_at_ms: None,
+            checkout_notes: Vec::new(),
         }, "builtCommit": null})
     }
 
@@ -1268,6 +1270,26 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("continue:"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_cleanup_shows_beside_the_exit_code_and_before_the_output() {
+        let mut report = fenced(true, Some(0), "installed");
+        report["evidence"]["checkoutNotes"] = json!([
+            {"kind": "cleanupFailed", "text": "Checkout cleanup failed: device busy"}
+        ]);
+        let text = render_outcome(&with_attempt(
+            request(RequestKind::FencedCommand, RequestState::Done),
+            "a1",
+            RequestAttemptOutcome::Done,
+            report,
+        ));
+        let exited = text.find("the command exited 0.").unwrap();
+        let note = text
+            .find("\nCheckout cleanup failed: device busy\n")
+            .unwrap();
+        let output = text.find("installed").unwrap();
+        assert!(exited < note && note < output, "{text}");
     }
 
     #[test]

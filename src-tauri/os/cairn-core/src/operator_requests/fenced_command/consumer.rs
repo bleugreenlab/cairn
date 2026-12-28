@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{
-    CellOutcome, CellRequest, CellUnavailableReason, CommandStop, CommandTeardown, MutationPolicy,
-    NodeScratchGrant, OperatorEnvironment, ProcessBatchItemOutcome, ProcessSandboxMode,
-    ProfileRefusal, SandboxDenialEvidence, ScratchSyncReport, ScratchWriteBackOutcome,
+    CellOutcome, CellRequest, CellUnavailableReason, CheckoutSettlement, CommandStop,
+    CommandTeardown, MutationPolicy, NodeScratchGrant, OperatorEnvironment,
+    ProcessBatchItemOutcome, ProcessSandboxMode, ProfileRefusal, SandboxDenialEvidence,
+    ScratchSyncReport, ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{
-    DeclaredPublish, FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
-    FencedCommandRefusedAttempt, FencedCommandReport, RequestAcceptance, RequestAttemptOutcome,
-    RequestKind,
+    CheckoutNote, CheckoutNoteKind, DeclaredPublish, FencedCommandAcceptance, FencedCommandAct,
+    FencedCommandExecutorReport, FencedCommandRefusedAttempt, FencedCommandReport,
+    RequestAcceptance, RequestAttemptOutcome, RequestKind,
 };
 use cairn_db::storage::requests as store;
 
@@ -293,6 +294,7 @@ pub enum Observed {
         stopped: Option<Box<CommandStop>>,
         teardown: Option<Box<CommandTeardown>>,
         started_at_ms: Option<u64>,
+        checkout: Option<Box<CheckoutSettlement>>,
     },
     NotRun(String),
     InputRefused(cairn_common::requests::HeldRunInputFailure, String),
@@ -379,6 +381,7 @@ pub fn observe(outcome: &CellOutcome) -> Observed {
                 stopped: item.stopped.map(Box::new),
                 teardown: item.teardown.map(Box::new),
                 started_at_ms: item.started_at_ms,
+                checkout: metadata.checkout_settlement.clone().map(Box::new),
             }
         }
         CellOutcome::Unavailable { reason, diagnostic } => unavailable(reason, diagnostic),
@@ -542,6 +545,64 @@ fn head_and_tail(output: &str, cap: usize, head: usize) -> String {
     )
 }
 
+fn checkout_notes(observed: &Observed) -> Vec<CheckoutNote> {
+    let Observed::Ran {
+        checkout: Some(settlement),
+        ..
+    } = observed
+    else {
+        return Vec::new();
+    };
+    let CheckoutSettlement {
+        cleanup_failure,
+        publication_failure,
+        excluded_nested_repositories,
+    } = (**settlement).clone();
+    [
+        (
+            CheckoutNoteKind::ChangesNotSaved,
+            CheckoutSettlement {
+                publication_failure,
+                ..Default::default()
+            },
+        ),
+        (
+            CheckoutNoteKind::CleanupFailed,
+            CheckoutSettlement {
+                cleanup_failure,
+                ..Default::default()
+            },
+        ),
+        (
+            CheckoutNoteKind::NestedRepositoriesExcluded,
+            CheckoutSettlement {
+                excluded_nested_repositories,
+                ..Default::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(kind, part)| {
+        part.notes().into_iter().map(move |text| CheckoutNote {
+            kind,
+            text,
+            earlier_run: false,
+        })
+    })
+    .collect()
+}
+
+fn earlier_checkout_notes(run: &str, observed: &Observed) -> Vec<CheckoutNote> {
+    checkout_notes(observed)
+        .into_iter()
+        .map(|note| CheckoutNote {
+            text: format!("{run}: {}", note.text),
+            earlier_run: true,
+            ..note
+        })
+        .collect()
+}
+
 fn empty_report(attempt_id: &str) -> FencedCommandReport {
     FencedCommandReport {
         ran: false,
@@ -565,6 +626,7 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
         stopped: None,
         teardown: None,
         started_at_ms: None,
+        checkout_notes: Vec::new(),
     }
 }
 
@@ -576,6 +638,7 @@ fn apply_observed(
     sandbox: ProcessSandboxMode,
     notes: &mut Vec<String>,
 ) -> RequestAttemptOutcome {
+    report.checkout_notes.extend(checkout_notes(&observed));
     match observed {
         Observed::Ran {
             exit_code,
@@ -590,6 +653,7 @@ fn apply_observed(
             stopped,
             teardown,
             started_at_ms,
+            checkout: _,
         } => {
             report.started_at_ms = started_at_ms;
             report.sandbox_denials = sandbox_denials;
@@ -735,6 +799,7 @@ pub async fn settle_raw_report(
                     fallback.started_at_ms = evidence.started_at_ms;
                     fallback.exit_code = evidence.exit_code;
                     fallback.timed_out = evidence.timed_out;
+                    fallback.checkout_notes = evidence.checkout_notes;
                 }
             }
             context
@@ -1017,7 +1082,8 @@ pub struct CommandRun {
 }
 
 impl CommandRun {
-    fn from_cell(request: CellRequest, outcome: &CellOutcome) -> Self {
+    #[doc(hidden)]
+    pub fn from_cell(request: CellRequest, outcome: &CellOutcome) -> Self {
         let delta = match outcome {
             CellOutcome::Completed {
                 mutation_delta: Some(delta),
@@ -1057,6 +1123,7 @@ pub struct LandsOutcome {
     pub runs: u32,
     pub end: LandsEnd,
     pub notes: Vec<String>,
+    pub earlier_checkout_notes: Vec<CheckoutNote>,
 }
 
 pub async fn perform_lands(
@@ -1070,6 +1137,7 @@ pub async fn perform_lands(
         runs: 0,
         end: LandsEnd::Failed(String::new()),
         notes: Vec::new(),
+        earlier_checkout_notes: Vec::new(),
     };
     outcome.end = lands_loop(orch, attempt_id, act, runner, &mut outcome).await;
     outcome
@@ -1113,6 +1181,29 @@ pub fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
             Some(LandsEnd::Inconclusive(detail.clone()))
         }
     }
+}
+
+fn nothing_to_land(observed: &Observed) -> String {
+    let settlement = match observed {
+        Observed::Ran {
+            checkout: Some(settlement),
+            ..
+        } => settlement.as_ref().clone(),
+        _ => CheckoutSettlement::default(),
+    };
+    let why = if settlement.publication_failure.is_some() {
+        "but Cairn could not save its changes to a commit, so nothing landed"
+    } else if settlement.cleanup_failure.is_some() {
+        // WHY: a cleanup can fail before or after the executor looks for changes, and its result does not say which.
+        "but it returned no changes and its checkout cleanup failed, so whether it changed a tracked file is unknown; nothing landed"
+    } else if !settlement.excluded_nested_repositories.is_empty() {
+        return "no tracked file changed outside the nested Git repositories left out of the commit, so there is nothing to land".into();
+    } else {
+        return "the command changed no tracked file, so there is nothing to land".into();
+    };
+    format!(
+        "the command exited 0, {why}. Anything it did outside the checkout stands; check that before asking to run it again"
+    )
 }
 
 async fn discarded(
@@ -1168,6 +1259,14 @@ async fn lands_loop(
             Ok(Standing::Current(tip)) => tip,
             Err(error) => return LandsEnd::Failed(error),
         };
+        if let Some(previous) = &outcome.observed {
+            outcome
+                .earlier_checkout_notes
+                .extend(earlier_checkout_notes(
+                    &format!("Run {}", outcome.runs),
+                    previous,
+                ));
+        }
         outcome.runs += 1;
         let run = runner.run(orch, &tip.tip).await;
         outcome.observed = Some(run.observed.clone());
@@ -1175,9 +1274,7 @@ async fn lands_loop(
             return end;
         }
         let Some(delta) = run.delta else {
-            return LandsEnd::Failed(
-                "the command changed no tracked file, so there is nothing to land".into(),
-            );
+            return LandsEnd::Failed(nothing_to_land(&run.observed));
         };
         if delta.base_commit != tip.tip {
             return LandsEnd::Failed(format!(
@@ -1304,6 +1401,7 @@ pub fn lands_report(
     attempt_id: &str,
 ) -> Option<ConsumerReport> {
     let mut report = empty_report(attempt_id);
+    report.checkout_notes = outcome.earlier_checkout_notes.clone();
     let mut notes = Vec::new();
     if let Some(observed) = &outcome.observed {
         apply_observed(
@@ -1630,6 +1728,7 @@ fn raw_report(
         }
         Some(rerun) => match rerun.observed {
             ran @ Observed::Ran { .. } => {
+                report.checkout_notes = earlier_checkout_notes("First run", &first.observed);
                 let result = apply_observed(
                     &mut report,
                     ran,
@@ -2024,6 +2123,7 @@ async fn recover_lands(
                 base: None,
             },
             notes,
+            earlier_checkout_notes: Vec::new(),
         };
         return Ok(lands_report(&outcome, accepted, &name, attempt_id));
     }
