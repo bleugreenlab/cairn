@@ -134,7 +134,7 @@ fn watch_for_stalls(
     let spawned = std::thread::Builder::new()
         .name("secret-store-migration-watch".into())
         .spawn(move || {
-            let mut shown = reason();
+            let mut shown = None;
             while ended.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout) {
                 let now = reason();
                 if now != shown {
@@ -813,6 +813,27 @@ mod tests {
             let ran = tokio::time::timeout(LIMIT, passes.recv()).await.unwrap();
             assert_eq!(ran, Some(retry));
         }
+    }
+
+    #[test]
+    fn a_stall_that_begins_before_the_watcher_runs_is_announced_once() {
+        let (checked, events) = mpsc::channel();
+        let announced = checked.clone();
+        let _running = watch_for_stalls(
+            Duration::from_millis(1),
+            move || {
+                let _ = checked.send("checked");
+                Some("waiting".to_string())
+            },
+            move || {
+                let _ = announced.send("announced");
+            },
+        )
+        .expect("the watcher starts");
+        let seen: Vec<_> = (0..4)
+            .map(|_| events.recv_timeout(Duration::from_secs(30)).unwrap())
+            .collect();
+        assert_eq!(seen, ["checked", "announced", "checked", "checked"]);
     }
 
     #[test]
