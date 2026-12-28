@@ -4699,7 +4699,8 @@ impl ReviewGroupRecorder {
                 }
                 Err(
                     crate::execution::checks::CheckExecutionFailure::Process(error)
-                    | crate::execution::checks::CheckExecutionFailure::UnknownExecutorName(error),
+                    | crate::execution::checks::CheckExecutionFailure::UnknownExecutorName(error)
+                    | crate::execution::checks::CheckExecutionFailure::BaseCompileHeld(error),
                 ) => error.clone(),
                 Err(error) => format!("{error:?}"),
             };

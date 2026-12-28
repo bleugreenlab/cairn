@@ -1970,6 +1970,7 @@ struct PlacementJoin<'a> {
 }
 
 enum JoinedPlacement {
+    Withdrawn,
     Stale,
     Refused(Box<PlacementRefusal>),
     Joined(tokio::sync::mpsc::UnboundedReceiver<Delivery>),
@@ -2012,6 +2013,10 @@ impl<H> FleetRuntime<H> {
             pinned_interactive_compile(request, |name| self.executor_ids_named(name));
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
+        // WHY: Pricing awaits outside placement; withdrawal may have already released its accounting.
+        if self.queue.state_of(entry_id).is_none() {
+            return JoinedPlacement::Withdrawn;
+        }
         let fresh = connections.len() == figured.seen.len()
             && connections
                 .keys()
@@ -2648,13 +2653,27 @@ impl<H> Drop for PendingSharedGrant<'_, H> {
 
 impl<H> FleetRuntime<H> {
     pub fn leave_dispatcher(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
+        self.leave_dispatcher_with_handoff(entry_id, true, refused);
+    }
+
+    pub(crate) fn withdraw_dispatcher(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
+        self.leave_dispatcher_with_handoff(entry_id, false, refused);
+    }
+
+    fn leave_dispatcher_with_handoff(
+        &self,
+        entry_id: &str,
+        preserve_handoff: bool,
+        refused: impl FnOnce(Vec<String>),
+    ) {
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
-        if placing
-            .pending
-            .get(entry_id)
-            .and_then(|pending| placing.warm_handoffs.get(&pending.request.request_id))
-            .is_some_and(|handoff| handoff == entry_id)
+        if preserve_handoff
+            && placing
+                .pending
+                .get(entry_id)
+                .and_then(|pending| placing.warm_handoffs.get(&pending.request.request_id))
+                .is_some_and(|handoff| handoff == entry_id)
         {
             return;
         }
@@ -3973,6 +3992,7 @@ impl<H> FleetRuntime<H> {
                 || host.seat_snapshot(&identity),
                 |rooms| host.room_refused(rooms),
             ) {
+                JoinedPlacement::Withdrawn => return Err(cancelled()),
                 JoinedPlacement::Stale => {
                     if !matches!(
                         self.queue.state_of(entry_id),
@@ -4346,6 +4366,7 @@ impl<H> FleetRuntime<H> {
 #[cfg(test)]
 mod tests {
     use crate::testing::{fleet_entry, place, targeted_request};
+    use cairn_common::wire_vocabulary::CellAdmissionKind;
     use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 
     #[test]
@@ -4620,7 +4641,7 @@ mod tests {
         use crate::dispatcher::tests::{need, room};
         use cairn_common::executor_protocol::{HeadroomRoomHold, StatedReservation};
         use cairn_common::pipe_health::PipeFloorWork;
-        use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
+        use cairn_common::wire_vocabulary::CellPriority;
         use std::sync::Arc;
         use std::time::Duration;
         use tokio::time::{sleep, timeout, Instant};
@@ -4814,6 +4835,97 @@ mod tests {
         assert!(!opening.assigned[0].reserve);
     }
 
+    #[tokio::test]
+    async fn queued_review_hold_releases_placement_and_fences_a_late_join() {
+        let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+        let mut request = crate::testing::provenance_request();
+        let now = unix_time_ms();
+        request.wait_horizon_unix_ms = now + 60_000;
+        let physical = (request.request_id.clone(), request.attempt_id.clone());
+        let subscriber = crate::coalescing::check_subscriber(&request);
+        let (send, mut receive) = tokio::sync::oneshot::channel();
+        crate::testing::register_coalesced(
+            &pool,
+            &physical,
+            vec![(subscriber.clone(), send, "job")],
+        );
+        pool.bind_check_subscriber(subscriber, physical, "suite", "turn_end", "review");
+        let (entry_id, _outcome) = pool
+            .queue
+            .enqueue(
+                queue::NewEntry {
+                    request: request.clone(),
+                    admission_kind: CellAdmissionKind::Command,
+                    interactive: false,
+                    execution_residency: None,
+                    hosted_work: None,
+                    seat: crate::seat::Seat::Ordinary,
+                },
+                now,
+            )
+            .unwrap();
+        let join = || {
+            pool.join_figured(
+                PlacementJoin {
+                    entry_id: &entry_id,
+                    request: &request,
+                    plan: None,
+                    figured: Figured {
+                        memory_charges: Default::default(),
+                        restart_dependent: false,
+                        restart: None,
+                        return_candidate: None,
+                        candidates: HashMap::new(),
+                        resolved: HashMap::new(),
+                        excluded: Vec::new(),
+                        away: Vec::new(),
+                        seen: HashMap::new(),
+                    },
+                    refusal: None,
+                    stamp: None,
+                    interactive: false,
+                    execution_residency: None,
+                    hosted_work: None,
+                    queued_at: now,
+                    sequence: 0,
+                    now,
+                },
+                || crate::seat::Seat::Ordinary.into(),
+                |_| {},
+            )
+        };
+        let JoinedPlacement::Joined(mut deliveries) = join() else {
+            panic!("queue entry did not join placement");
+        };
+        {
+            let mut placing = pool.lock_placing();
+            assert!(placing.pending.contains_key(&entry_id));
+            assert!(placing.core.candidates(&entry_id).is_some());
+            placing
+                .warm_handoffs
+                .insert(request.request_id.clone(), entry_id.clone());
+        }
+        assert_eq!(
+            pool.hold_queued_turn_end_check("review", "suite", "held".into(), async { Ok(true) })
+                .await,
+            Ok(true)
+        );
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Err(crate::coalescing::CoalescedWaitError::Held(_)))
+        ));
+        assert!(pool.queue.state_of(&entry_id).is_none());
+        assert!(matches!(
+            deliveries.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(join(), JoinedPlacement::Withdrawn));
+        let placing = pool.lock_placing();
+        assert!(!placing.pending.contains_key(&entry_id));
+        assert!(placing.core.candidates(&entry_id).is_none());
+        assert!(!placing.warm_handoffs.contains_key(&request.request_id));
+    }
+
     #[test]
     fn preview_shaped_request_requires_a_binding_compile_pin() {
         let request: CellRequest = serde_json::from_value(serde_json::json!({
@@ -4867,9 +4979,23 @@ mod tests {
                 away: Vec::new(),
                 seen: HashMap::new(),
             };
+            let (entry_id, _outcome) = pool
+                .queue
+                .enqueue(
+                    queue::NewEntry {
+                        request: request.clone(),
+                        admission_kind: CellAdmissionKind::Command,
+                        interactive: true,
+                        execution_residency: None,
+                        hosted_work: None,
+                        seat: crate::seat::Seat::Ordinary,
+                    },
+                    now,
+                )
+                .unwrap();
             let joined = pool.join_figured(
                 PlacementJoin {
-                    entry_id: "preview",
+                    entry_id: &entry_id,
                     request: &request,
                     plan: None,
                     figured,
@@ -4887,7 +5013,7 @@ mod tests {
             );
             assert!(matches!(joined, JoinedPlacement::Joined(_)));
             assert_eq!(
-                pool.lock_placing().core.compile_pin("preview"),
+                pool.lock_placing().core.compile_pin(&entry_id),
                 expected,
                 "{kind}"
             );

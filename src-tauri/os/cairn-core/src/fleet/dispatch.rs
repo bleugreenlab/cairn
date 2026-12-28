@@ -544,6 +544,14 @@ impl DispatchFleetInternal for Fleet {
             }),
         );
         drop(adoption_admission);
+        if newly_claimed.is_none()
+            && joining_metadata
+                .as_ref()
+                .is_some_and(|source| source.consumer == "turn_end")
+        {
+            orch.check_queue_registered(&request.project_id, &physical)
+                .await;
+        }
         if !manual_publications.is_empty() {
             let mut subscriber_guard = CoalescedSubscriberDropGuard {
                 pool: self.clone(),

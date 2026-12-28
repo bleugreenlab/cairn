@@ -1115,11 +1115,23 @@ mod queued_withdrawal {
         PersistDeclined,
         WaiterLeft,
         FilerLeft,
+        LeaderCompleted { committed: bool },
+        LogicalDeadline { committed: bool },
     }
 
-    async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase) {
-        let shared = matches!(case, QueuedWithdrawalCase::SharedWork);
-        let committed = !matches!(case, QueuedWithdrawalCase::PersistDeclined);
+    async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase, hold: bool) {
+        let shared = matches!(
+            case,
+            QueuedWithdrawalCase::SharedWork
+                | QueuedWithdrawalCase::LeaderCompleted { .. }
+                | QueuedWithdrawalCase::LogicalDeadline { .. }
+        );
+        let committed = match case {
+            QueuedWithdrawalCase::PersistDeclined => false,
+            QueuedWithdrawalCase::LeaderCompleted { committed }
+            | QueuedWithdrawalCase::LogicalDeadline { committed } => committed,
+            _ => true,
+        };
         let waiter_left = matches!(case, QueuedWithdrawalCase::WaiterLeft);
         let filer_left = matches!(case, QueuedWithdrawalCase::FilerLeft);
         let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
@@ -1146,7 +1158,7 @@ mod queued_withdrawal {
             subscriber.clone(),
             leader.clone(),
             "suite",
-            "requested",
+            if hold { "turn_end" } else { "requested" },
             "own-row",
         );
         if shared {
@@ -1192,18 +1204,105 @@ mod queued_withdrawal {
         };
         let (entered_tx, mut entered_rx) = oneshot::channel();
         let (persist_tx, persist_rx) = oneshot::channel();
-        let mut withdrawal = Box::pin(pool.withdraw_queued_check_request(
-            "own-row",
-            CancelCause::Superseded,
-            false,
-            async move {
+        if hold {
+            assert_eq!(
+                pool.queued_turn_end_checks(Some(&leader)),
+                vec![("own-row".into(), "suite".into())]
+            );
+            assert_eq!(
+                pool.hold_queued_turn_end_check("own-row", "other-suite", "held".into(), async {
+                    panic!("a different suite cannot hold this waiter")
+                })
+                .await,
+                Ok(false)
+            );
+        }
+        let mut withdrawal = Box::pin(async {
+            let persist = async move {
                 entered_tx.send(()).unwrap();
                 Ok(persist_rx.await.unwrap())
-            },
-        ));
+            };
+            if hold {
+                pool.hold_queued_turn_end_check("own-row", "suite", "held".into(), persist)
+                    .await
+            } else {
+                pool.withdraw_queued_check_request(
+                    "own-row",
+                    CancelCause::Superseded,
+                    false,
+                    persist,
+                )
+                .await
+            }
+        });
         tokio::select! {
             entered = &mut entered_rx => entered.unwrap(),
             result = &mut withdrawal => panic!("withdrawal returned before persistence: {result:?}"),
+        }
+
+        if matches!(case, QueuedWithdrawalCase::LogicalDeadline { .. }) {
+            let mut waiting = Box::pin(pool.await_coalesced(subscriber.clone(), 0, own_rx));
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("deadline bypassed hold persistence"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(!pool
+                .in_flight
+                .lock()
+                .unwrap()
+                .subscriber_keys
+                .contains_key(&subscriber));
+            assert!(matches!(
+                other_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            persist_tx.send(committed).unwrap();
+            assert_eq!(withdrawal.await, Ok(committed));
+            if committed {
+                assert_eq!(
+                    waiting.await.err(),
+                    Some(CoalescedWaitError::Held("held".into()))
+                );
+            } else {
+                assert!(
+                    matches!(waiting.await, Err(CoalescedWaitError::Refused(outcome))
+                    if matches!(*outcome, CellOutcome::Unavailable { reason: CellUnavailableReason::Deadline { .. }, .. }))
+                );
+            }
+            assert!(matches!(
+                pool.queue.state_of(&entry_id),
+                Some(queue::EntryState::Offered { .. })
+            ));
+            assert!(executor_rx.try_recv().is_err());
+            return;
+        }
+
+        if matches!(case, QueuedWithdrawalCase::LeaderCompleted { .. }) {
+            pool.queue
+                .withdraw(&leader, "leader ended".into(), unix_time_ms());
+            assert!(pool.complete_coalesced_for_leader(
+                &key,
+                crate::coalescing::LeaderSettlement::Vanished
+            ));
+            assert!(matches!(
+                other_rx.try_recv(),
+                Ok(Err(CoalescedWaitError::LeaderVanished))
+            ));
+            assert!(matches!(
+                own_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            persist_tx.send(committed).unwrap();
+            assert_eq!(withdrawal.await, Ok(committed));
+            let expected = if committed {
+                CoalescedWaitError::Held("held".into())
+            } else {
+                CoalescedWaitError::LeaderVanished
+            };
+            assert_eq!(own_rx.await.unwrap().err(), Some(expected));
+            assert!(executor_rx.try_recv().is_err());
+            return;
         }
 
         claim();
@@ -1240,8 +1339,21 @@ mod queued_withdrawal {
         } else if committed {
             assert_eq!(
                 own_rx.await.unwrap().err(),
-                Some(CoalescedWaitError::Cancelled(CancelCause::Superseded))
+                Some(if hold {
+                    CoalescedWaitError::Held("held".into())
+                } else {
+                    CoalescedWaitError::Cancelled(CancelCause::Superseded)
+                })
             );
+            if hold {
+                assert_eq!(
+                    pool.hold_queued_turn_end_check("own-row", "suite", "held".into(), async {
+                        panic!("a held waiter cannot settle again")
+                    })
+                    .await,
+                    Ok(false)
+                );
+            }
         } else {
             assert!(matches!(
                 own_rx.try_recv(),
@@ -1250,6 +1362,15 @@ mod queued_withdrawal {
         }
         if committed && !shared {
             assert_eq!(pool.queue.state_of(&entry_id), None);
+            if hold {
+                assert!(!pool.cancelled_leaders.lock().unwrap().contains(&leader));
+                assert!(pool.cancel_causes.lock().unwrap().take(&leader).is_none());
+                assert_eq!(
+                    pool.await_offer_answer(&entry_id, 0, |_, _, _| {}, |_| {})
+                        .await,
+                    crate::placement_dispatch::OfferAnswer::Gone
+                );
+            }
             assert!(
                 matches!(executor_rx.try_recv(), Ok(ExecutorMessage::Lost { entry_id: lost }) if lost == entry_id)
             );
@@ -1274,6 +1395,16 @@ mod queued_withdrawal {
                     1
                 );
             }
+            if hold && !committed {
+                assert!(pool.queued_turn_end_checks(None).is_empty());
+                assert_eq!(
+                    pool.hold_queued_turn_end_check("own-row", "suite", "held".into(), async {
+                        panic!("a claimed waiter cannot be held")
+                    })
+                    .await,
+                    Ok(false)
+                );
+            }
             let consumer = if shared { "other-row" } else { "own-row" };
             assert_eq!(
                 pool.withdraw_queued_check_request(
@@ -1290,28 +1421,59 @@ mod queued_withdrawal {
     }
 
     #[tokio::test]
+    async fn queued_review_hold_arbitrates_the_logical_waiter_deadline() {
+        for committed in [true, false] {
+            queued_check_withdrawal_race(QueuedWithdrawalCase::LogicalDeadline { committed }, true)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_review_hold_controls_only_its_delivery_if_the_physical_leader_ends() {
+        for committed in [true, false] {
+            queued_check_withdrawal_race(QueuedWithdrawalCase::LeaderCompleted { committed }, true)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_review_hold_retires_a_sole_offer_without_sending_cancel() {
+        queued_check_withdrawal_race(QueuedWithdrawalCase::SoleConsumer, true).await;
+    }
+
+    #[tokio::test]
+    async fn queued_review_hold_detaches_only_the_review_subscriber() {
+        queued_check_withdrawal_race(QueuedWithdrawalCase::SharedWork, true).await;
+    }
+
+    #[tokio::test]
+    async fn queued_review_hold_releases_a_deferred_claim_if_persistence_declines() {
+        queued_check_withdrawal_race(QueuedWithdrawalCase::PersistDeclined, true).await;
+    }
+
+    #[tokio::test]
     async fn queued_check_withdrawal_retires_an_offer_without_granting_it() {
-        queued_check_withdrawal_race(QueuedWithdrawalCase::SoleConsumer).await;
+        queued_check_withdrawal_race(QueuedWithdrawalCase::SoleConsumer, false).await;
     }
 
     #[tokio::test]
     async fn queued_check_withdrawal_leaves_shared_work_to_its_other_consumer() {
-        queued_check_withdrawal_race(QueuedWithdrawalCase::SharedWork).await;
+        queued_check_withdrawal_race(QueuedWithdrawalCase::SharedWork, false).await;
     }
 
     #[tokio::test]
     async fn queued_check_withdrawal_aborted_by_persistence_releases_a_waiting_claim() {
-        queued_check_withdrawal_race(QueuedWithdrawalCase::PersistDeclined).await;
+        queued_check_withdrawal_race(QueuedWithdrawalCase::PersistDeclined, false).await;
     }
 
     #[tokio::test]
     async fn queued_check_withdrawal_retires_a_deferred_claim_when_the_waiter_already_left() {
-        queued_check_withdrawal_race(QueuedWithdrawalCase::WaiterLeft).await;
+        queued_check_withdrawal_race(QueuedWithdrawalCase::WaiterLeft, false).await;
     }
 
     #[tokio::test]
     async fn queued_check_withdrawal_keeps_the_claim_fenced_after_the_filer_leaves() {
-        queued_check_withdrawal_race(QueuedWithdrawalCase::FilerLeft).await;
+        queued_check_withdrawal_race(QueuedWithdrawalCase::FilerLeft, false).await;
     }
 }
 

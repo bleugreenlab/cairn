@@ -360,19 +360,27 @@ note: function defined here
     }
 
     #[tokio::test]
-    async fn a_held_review_lane_never_reaches_the_fleet_and_its_siblings_still_run() {
+    async fn main_compile_evidence_withdraws_unstarted_review_lanes_and_rearms_them_after_repair() {
+        use cairn_checks::board::CheckStatusBoard;
+        use cairn_checks::failure::CheckExecutionFailure;
         use cairn_config::project_source::ConfigRevision;
         use cairn_core::config::project_settings::CheckResourceClass;
         use cairn_core::execution::cache::{InfraScopes, SealedCheckCoordinate};
         use cairn_core::execution::checks::planning::head_infra_scopes;
         use cairn_core::execution::checks::planning::run_planned_checks_with_board;
         use cairn_core::execution::checks::planning::submit_turn_end_check_with_compile_gate;
-        use cairn_core::execution::checks::planning::CheckRunCommit;
+        use cairn_core::execution::checks::planning::{
+            submit_planned_check, CheckRunCommit, SUBMISSION_GATES,
+        };
         use cairn_core::execution::checks::{
             CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckFailureKind,
-            CheckProducer, PlannedCheckBatchItem, PlannedCheckRequest,
+            CheckGroupCompletion, CheckProducer, PlannedCheckBatchItem, PlannedCheckRequest,
+        };
+        use cairn_core::execution::checks_main::{
+            try_report_lane, Attempted, CadenceLane, CadenceRow, CadenceVerdict, LaneVerdict,
         };
         use cairn_core::execution::selection::{CheckPlan, CheckScope};
+        use cairn_core::internal::fleet::{CoreFleetExt, DispatchFleetExt, TestingFleetExt};
         use cairn_core_base::storage::RowExt;
         use std::sync::{Arc, Mutex};
 
@@ -404,34 +412,52 @@ note: function defined here
         let seed = format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
-               VALUES('p','w','Project','cairn','/tmp/repo','{base}',1,1);
+               VALUES('p','w','Project','cairn','{repo}','{base}',1,1);
              INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
                VALUES('i','p',1,'I','active','active','none',1,1);
              INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
                VALUES('e','r','i','p','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,created_at,updated_at)
-               VALUES('j','p','i','e','running','builder','builder',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,created_at,updated_at)
+               VALUES('j','p','i','e','running','builder','builder','{head}',1,1);
              INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
-               VALUES('a1','j','running',1,1),('a2','j','running',1,1),('a3','j','running',1,1);"
+               VALUES('a1','j','running',1,1),('a2','j','running',1,1),('a3','j','running',1,1),
+                     ('parked','j','submitted',1,1),('late','j','submitted',1,1),
+                     ('joined','j','submitted',1,1);",
+            repo = project.path().to_string_lossy(),
         );
         db.execute_script(&seed).await.unwrap();
-        db.execute(
-            "INSERT INTO check_result_observations
+        cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
+        cairn_core::internal::orchestrator::lifecycle::review_push_testing::attach_build_topology(
+            &db,
+            "j",
+            cairn_core::internal::orchestrator::lifecycle::review_push_testing::NodeRole::Builder,
+        )
+        .await;
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+               VALUES('testing','p','testing','active','none',1,1);
+             INSERT INTO jobs(id,thread_id,project_id,node_name,uri_segment,status,created_at,updated_at)
+               VALUES('thread-job','testing','p','thread','thread','idle',1,1);",
+        )
+        .await
+        .unwrap();
+        let insert_break = || {
+            db.execute(
+                "INSERT INTO check_result_observations
              (id, project_id, commit_sha, tree_hash, check_name, input_hash,
               environment_fingerprint, exit_code, verdict, complete, reusable,
               parser_version, result_schema_version, ran_at, duration_ms, cadence,
               output_tail, verdict_platform, compile_diagnostic_json)
              VALUES('main-break','p',?1,'tree','macos-compile','input','env',101,'failed',1,1,1,1,
               ?2,5,'main','',?3,?4)",
-            cairn_db::turso::params![
-                base.as_str(),
-                chrono::Utc::now().timestamp_millis(),
-                host,
-                main_compile_witness()
-            ],
-        )
-        .await
-        .unwrap();
+                cairn_db::turso::params![
+                    base.as_str(),
+                    chrono::Utc::now().timestamp_millis(),
+                    host,
+                    main_compile_witness()
+                ],
+            )
+        };
         let observations = |check: &'static str| {
             let (db, head) = (&db, head.as_str());
             async move {
@@ -450,15 +476,24 @@ note: function defined here
             cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
                 .unwrap(),
         );
-        let orch = crate::execution::armed(
-            cairn_core::internal::orchestrator::Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
-                home.path().to_path_buf(),
-                cairn_core::surface_testing::surface_ports(),
+        let start_runner = || {
+            crate::execution::armed(
+                cairn_core::internal::orchestrator::Orchestrator::builder(
+                    Arc::new(cairn_core_base::db::DbState::new(
+                        db.clone(),
+                        search.clone(),
+                    )),
+                    Arc::new(
+                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                    ),
+                    home.path().to_path_buf(),
+                    cairn_core::surface_testing::surface_ports(),
+                )
+                .jj_binary_path(bin.clone())
+                .build(),
             )
-            .build(),
-        );
+        };
+        let orch = start_runner();
         let proof = |krate: &str| library_proof(&[host], &[krate]);
         let gate = cairn_core::execution::checks_base_compile::review::ReviewCompileGate {
             db: db.clone(),
@@ -478,10 +513,7 @@ note: function defined here
                 ("rust-api".to_string(), proof("cairn-api")),
             ]),
         };
-        assert_eq!(
-            gate.refresh().await.into_keys().collect::<Vec<_>>(),
-            ["rust-tests"]
-        );
+        assert!(gate.refresh().await.is_empty());
 
         let revision = ConfigRevision::InTreeCommit(head.clone());
         let plan = |name: &str, platform: &str| CheckPlan {
@@ -501,10 +533,19 @@ note: function defined here
             memory_class: Default::default(),
             fixes: false,
         };
-        let producer = CheckProducer::new(CheckConsumer::TurnEnd, "a1");
-        let request = |name: &str, platform: &str| {
+        let request_for = |name: &str, platform: &str, attempt: &str| {
+            let consumer = if attempt == "manual" {
+                CheckConsumer::Requested
+            } else {
+                CheckConsumer::TurnEnd
+            };
+            let producer = CheckProducer::new(consumer, attempt);
             let plan = plan(name, platform);
-            let input_hash = format!("input-{name}");
+            let input_hash = if matches!(attempt, "manual" | "joined") {
+                format!("shared-input-{name}")
+            } else {
+                format!("input-{name}")
+            };
             let coordinate =
                 SealedCheckCoordinate::new(&head, revision.clone(), "tree", &input_hash);
             PlannedCheckRequest {
@@ -562,7 +603,217 @@ note: function defined here
             }
         };
         let bounded = std::time::Duration::from_secs(30);
+        let spawn = |name: &str, attempt: &str| {
+            let mut request = request_for(name, host, attempt);
+            let board = CheckStatusBoard::new([name.to_string()], Arc::new(|_, _| {}));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let completions = seen.clone();
+            let complete: CheckGroupCompletion = Arc::new(move |results| {
+                completions
+                    .lock()
+                    .unwrap()
+                    .extend(results.values().map(|result| {
+                        matches!(result, Err(CheckExecutionFailure::BaseCompileHeld(_)))
+                    }));
+                Box::pin(async { Default::default() })
+            });
+            request.status_board = Some(board.clone());
+            request.on_complete = Some(complete);
+            let (orch, gate) = (orch.clone(), gate.clone());
+            let worker = cairn_common::task::spawn(async move {
+                if request.producer.consumer == CheckConsumer::Requested {
+                    return submit_planned_check(&orch, request).await.map(|_| None);
+                }
+                submit_turn_end_check_with_compile_gate(&orch, request, &gate, None).await
+            });
+            (worker, board, seen)
+        };
+        let mut machine = orch
+            .fleet
+            .attach_reported_remote_for_test("review-host", "p");
+        orch.fleet.set_update_hold_for_test("review-host", true);
+        let (journal_tx, mut journal) = tokio::sync::mpsc::unbounded_channel();
+        orch.fleet.queue.attach_journal(journal_tx);
+        let (parked, parked_board, parked_seen) = spawn("rust-tests", "parked");
+        let (sibling, sibling_board, sibling_seen) = spawn("frontend-tests", "parked");
+        let (manual, manual_board, manual_seen) = spawn("rust-tests", "manual");
+        let queued = |board: &CheckStatusBoard| {
+            let id = board.request.lock().unwrap().clone()?;
+            orch.fleet.queue.attempt_identity_of(&id).map(|_| id)
+        };
+        let (parked_id, sibling_id, manual_id) = tokio::time::timeout(bounded, async {
+            loop {
+                if let (Some(parked_id), Some(sibling_id), Some(manual_id)) = (
+                    queued(&parked_board),
+                    queued(&sibling_board),
+                    queued(&manual_board),
+                ) {
+                    break (parked_id, sibling_id, manual_id);
+                }
+                assert!(!parked.is_finished() && !sibling.is_finished() && !manual.is_finished());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both suites park before main publishes evidence");
 
+        let pause = Arc::new(tokio::sync::Semaphore::new(0));
+        SUBMISSION_GATES
+            .lock()
+            .unwrap()
+            .insert(orch.config_dir.clone(), pause.clone());
+        let before_fleet = |board: CheckStatusBoard| {
+            tokio::time::timeout(bounded, async move {
+                loop {
+                    if let Some(id) = board.request.lock().unwrap().clone() {
+                        break id;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let manual_identity = orch.fleet.queue.attempt_identity_of(&manual_id).unwrap();
+        let (joined, joined_board, joined_seen) = spawn("rust-tests", "joined");
+        let joined_id = before_fleet(joined_board).await.unwrap();
+        let (late, late_board, late_seen) = spawn("rust-tests", "late");
+        let late_id = before_fleet(late_board).await.unwrap();
+        assert!(!orch.fleet.is_request_in_flight(&joined_id));
+        assert!(!orch.fleet.is_request_in_flight(&late_id));
+
+        insert_break().await.unwrap();
+        let lane = CadenceLane {
+            check: "macos-compile".into(),
+            compile_evidence: true,
+            platform: host.into(),
+            notify: "testing".into(),
+            verdict: LaneVerdict::Exit,
+        };
+        let row = CadenceRow {
+            id: "main-break".into(),
+            reference: "check:main-break".into(),
+            commit: base.clone(),
+            governing_revision: None,
+            input_hash: "input".into(),
+            cadence: "main".into(),
+            platform: host.into(),
+            executor_id: None,
+            executor: None,
+            ran_at_ms: chrono::Utc::now().timestamp_millis(),
+            verdict_passed: false,
+            exit_code: 101,
+            complete: true,
+            selection: None,
+            tests: Default::default(),
+            output_tail: SOURCE_ERROR.into(),
+            failure_kind: None,
+            lane_started_at_ms: None,
+            plan_audit: None,
+        };
+        try_report_lane(
+            &orch,
+            &db,
+            "p",
+            "cairn",
+            None,
+            &lane,
+            Some(&base),
+            CadenceVerdict::Complete(row),
+            &Attempted::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(tokio::time::timeout(bounded, parked)
+            .await
+            .expect("main sweep settles the parked lane without machine capacity")
+            .unwrap()
+            .unwrap()
+            .is_none());
+        assert_eq!(*parked_seen.lock().unwrap(), [true]);
+        assert!(orch.fleet.queue.attempt_identity_of(&parked_id).is_none());
+        assert_eq!(queued(&sibling_board), Some(sibling_id.clone()));
+        assert!(sibling_seen.lock().unwrap().is_empty());
+        assert!(!late.is_finished());
+
+        pause.add_permits(1);
+        assert!(tokio::time::timeout(bounded, joined)
+            .await
+            .expect("the coalesced review waiter settles without the manual leader")
+            .unwrap()
+            .unwrap()
+            .is_none());
+        assert_eq!(*joined_seen.lock().unwrap(), [true]);
+        assert_eq!(
+            orch.fleet.queue.attempt_identity_of(&manual_id),
+            Some(manual_identity),
+        );
+        assert!(orch.fleet.queue.attempt_identity_of(&joined_id).is_none());
+        let journal_rows = std::iter::from_fn(|| journal.try_recv().ok())
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(journal_rows.iter().any(|row| row.request_id == manual_id));
+        assert!(
+            journal_rows.iter().all(|row| row.request_id != joined_id),
+            "the review waiter joined the manual placement rather than enqueueing its own",
+        );
+        assert!(!manual.is_finished());
+        assert!(manual_seen.lock().unwrap().is_empty());
+        orch.fleet.cancel_request(&manual_id);
+        tokio::time::timeout(bounded, manual)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(*manual_seen.lock().unwrap(), [false]);
+
+        orch.fleet.cancel_request(&sibling_id);
+        tokio::time::timeout(bounded, sibling)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(*sibling_seen.lock().unwrap(), [false]);
+        orch.fleet.set_update_hold_for_test("review-host", false);
+
+        SUBMISSION_GATES.lock().unwrap().remove(&orch.config_dir);
+        pause.add_permits(1);
+        assert!(tokio::time::timeout(bounded, late)
+            .await
+            .expect("registration sees the evidence missed at admission")
+            .unwrap()
+            .unwrap()
+            .is_none());
+        assert_eq!(*late_seen.lock().unwrap(), [true]);
+        assert!(orch.fleet.queue.attempt_identity_of(&late_id).is_none());
+        assert_eq!(observations("rust-tests").await, 0);
+        let holds =
+            cairn_core::execution::checks_base_compile::store::held_for_head(&db, "j", &head)
+                .await
+                .unwrap();
+        assert_eq!(
+            holds
+                .iter()
+                .map(|hold| (
+                    hold.key.attempt_id.as_str(),
+                    hold.key.check_name.as_str(),
+                    hold.evidence.observation_id.as_str(),
+                ))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                ("parked", "rust-tests", "main-break"),
+                ("late", "rust-tests", "main-break"),
+                ("joined", "rust-tests", "main-break"),
+            ]),
+        );
+        while let Ok(frame) = machine.try_recv() {
+            assert!(!matches!(
+                frame,
+                cairn_common::executor_protocol::ExecutorMessage::Offer { .. }
+                    | cairn_common::executor_protocol::ExecutorMessage::Granted { .. },
+            ));
+        }
+
+        let request = |name: &str, platform: &str| request_for(name, platform, "a1");
         let held = tokio::time::timeout(
             bounded,
             submit_turn_end_check_with_compile_gate(
@@ -583,9 +834,11 @@ note: function defined here
             cairn_core::execution::checks_base_compile::store::held_for_head(&db, "j", &head)
                 .await
                 .unwrap();
-        let [record] = holds.as_slice() else {
-            panic!("exactly the Rust lane is held: {holds:?}");
-        };
+        assert_eq!(holds.len(), 4);
+        let record = holds
+            .iter()
+            .find(|hold| hold.key.attempt_id == "a1")
+            .unwrap();
         assert_eq!(
             (
                 record.key.attempt_id.as_str(),
@@ -623,7 +876,7 @@ note: function defined here
                 .await
                 .unwrap()
                 .len(),
-            1
+            4
         );
 
         let plans = vec![
@@ -697,35 +950,173 @@ note: function defined here
         assert_eq!(observations("rust-tests").await, 0);
         assert_eq!(observations("frontend-tests").await, 1);
 
-        let (outcomes, executed) = run(CheckConsumer::Requested, head.clone(), "a1").await;
-        assert!(executed.contains(&"rust-tests".to_string()), "{executed:?}");
-        assert!(outcomes[0].passed);
-        assert_eq!(observations("rust-tests").await, 1);
-
-        let base_gate = cairn_core::execution::checks_base_compile::review::ReviewCompileGate {
-            head: base.clone(),
-            ..gate
+        let recovery_rows = || {
+            db.query_all(
+                "SELECT attempt_id,state,successor_attempt_id FROM check_compile_holds
+                 WHERE attempt_id IN ('parked','late') ORDER BY attempt_id",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+            )
         };
-        let reason = base_gate.for_lane("rust-tests").await.unwrap();
-        for (consumer, attempt) in [
-            (CheckConsumer::MainCadence, "a2"),
-            (CheckConsumer::Requested, "a3"),
-        ] {
-            assert!(base_gate
-                .settle(
-                    "j",
-                    attempt,
-                    "rust-tests",
-                    "input-rust-tests",
-                    reason.clone(),
-                    cairn_core::execution::checks_base_compile::store::HoldOrigin::Admission,
+        assert_eq!(
+            recovery_rows().await.unwrap(),
+            [
+                ("late".to_string(), "held".to_string(), None),
+                ("parked".to_string(), "held".to_string(), None),
+            ],
+        );
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('intent-issue','p',2,'Interrupted intent','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot)
+               SELECT 'intent-execution',recipe_id,'intent-issue',project_id,status,1,1,snapshot
+               FROM executions WHERE id='e';
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,recipe_node_id,created_at,updated_at)
+               SELECT 'intent-job',project_id,'intent-issue','intent-execution',status,node_name,'intent-job',branch,recipe_node_id,1,1
+               FROM jobs WHERE id='j';
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('pre-confirm','intent-session','intent-job',1,'complete','initial',1,1);
+             INSERT INTO turn_end_check_attempts(id,job_id,state,sealed_commit,created_at,updated_at)
+               SELECT 'pre-confirm','intent-job','submitted',sealed_commit,1,1
+               FROM check_compile_holds WHERE attempt_id='parked';
+             INSERT INTO check_compile_holds
+                (job_id,sealed_commit,attempt_id,check_name,project_id,input_hash,origin,merge_base,
+                 observed_commit,fingerprint_json,observation_id,observation_uri,state,created_at_ms,updated_at_ms)
+               SELECT 'intent-job',sealed_commit,'pre-confirm',check_name,project_id,input_hash,origin,merge_base,
+                      observed_commit,fingerprint_json,observation_id,observation_uri,'intent',created_at_ms,updated_at_ms
+               FROM check_compile_holds WHERE attempt_id='parked';
+             UPDATE jobs SET current_turn_id='pre-confirm',turn_end_check_attempt_id='pre-confirm'
+               WHERE id='intent-job';
+             UPDATE jobs SET turn_end_check_attempt_id='parked' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE turn_end_check_attempts SET sealed_commit=?1 WHERE id IN ('parked','late','joined')",
+            (head.as_str(),),
+        )
+        .await
+        .unwrap();
+        drop(orch);
+
+        let restarted = start_runner();
+        restarted
+            .reconcile_turn_end_check_attempts_on_startup()
+            .await;
+        for attempt in ["parked", "pre-confirm"] {
+            let row = db
+                .query_one(
+                    "SELECT state,reason FROM turn_end_check_attempts WHERE id=?1",
+                    (attempt,),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
                 )
                 .await
-                .unwrap());
-            let (outcomes, executed) = run(consumer, base.clone(), attempt).await;
-            assert!(executed.iter().any(|name| name == "rust-tests"));
-            assert!(outcomes[0].passed && !outcomes[0].cached, "{consumer:?}");
+                .unwrap();
+            assert!(
+                cairn_core::execution::checks_turn_end::attempt_interrupted_by_restart(
+                    &row.0,
+                    Some(&row.1),
+                )
+            );
         }
+        let startup = cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup;
+        let attempts = |job: &'static str| {
+            db.query_all(
+                "SELECT id FROM turn_end_check_attempts WHERE job_id=?1 ORDER BY id",
+                (job,),
+                |row| row.text(0),
+            )
+        };
+        let review_before = attempts("j").await.unwrap();
+        startup(&restarted).await;
+        assert_eq!(
+            recovery_rows().await.unwrap(),
+            [
+                ("late".to_string(), "held".to_string(), None),
+                ("parked".to_string(), "held".to_string(), None),
+            ],
+            "an interrupted callback does not undo a confirmed hold",
+        );
+        assert_eq!(attempts("j").await.unwrap(), review_before);
+        let intent_recovery = attempts("intent-job").await.unwrap();
+        assert_eq!(
+            intent_recovery.len(),
+            2,
+            "intent does not block ordinary restart recovery"
+        );
+        assert!(
+            cairn_core::execution::checks_base_compile::store::held_for_head(
+                &db,
+                "intent-job",
+                &head
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "the unconfirmed intent is not presented as a hold",
+        );
+        startup(&restarted).await;
+        assert_eq!(attempts("intent-job").await.unwrap(), intent_recovery);
+        drop(restarted);
+
+        git(&["checkout", "-b", "repair", &base]);
+        std::fs::write(
+            project
+                .path()
+                .join("src-tauri/os/cairn-core/src/pages/read.rs"),
+            "// repaired source",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "repair main"]);
+        let repair = git(&["rev-parse", "HEAD"]).trim().to_string();
+        jj::ensure_project_store(&gate.jj, &gate.repository, project.path()).unwrap();
+        assert_eq!(
+            cairn_vcs::resolve_coordinate(&gate.repository, &repair)
+                .await
+                .unwrap(),
+            repair,
+        );
+        db.execute(
+            "UPDATE projects SET default_branch=?1 WHERE id='p'",
+            (repair.as_str(),),
+        )
+        .await
+        .unwrap();
+        let restarted = start_runner();
+        startup(&restarted).await;
+        startup(&restarted).await;
+        assert_eq!(attempts("intent-job").await.unwrap(), intent_recovery);
+
+        let recovered = recovery_rows().await.unwrap();
+        let [(_, late_state, Some(late_successor)), (_, parked_state, Some(parked_successor))] =
+            recovered.as_slice()
+        else {
+            panic!("both withdrawn lanes owe recovery: {recovered:?}");
+        };
+        assert_eq!(
+            (late_state.as_str(), parked_state.as_str()),
+            ("rearmed", "rearmed")
+        );
+        assert_eq!(parked_successor, late_successor);
+        assert_eq!(
+            db.query_all(
+                "SELECT id FROM turn_end_check_attempts
+                 WHERE job_id='j' AND id NOT IN ('a1','a2','a3','parked','late','joined')",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap(),
+            std::slice::from_ref(parked_successor),
+        );
+        assert_eq!(
+            cairn_core::execution::cache::resolve_job_logical_head(&restarted, "j")
+                .await
+                .unwrap(),
+            head,
+            "the repair re-arms the unmoved review branch",
+        );
     }
 
     #[tokio::test]

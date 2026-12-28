@@ -141,6 +141,11 @@ pub struct QueueEntry {
 }
 
 impl QueueEntry {
+    fn is_unclaimed(&self) -> bool {
+        matches!(self.state, EntryState::Queued | EntryState::Offered { .. })
+            && self.connection_drops_since_claim.is_none()
+    }
+
     pub fn identity(&self) -> RequestIdentity {
         (
             self.request.request_id.clone(),
@@ -976,16 +981,16 @@ impl ExecutionQueue {
         true
     }
 
+    pub(crate) fn is_unclaimed(&self, identity: &RequestIdentity) -> bool {
+        self.with_entry_by_identity(identity, QueueEntry::is_unclaimed)
+            .unwrap_or_default()
+    }
+
     pub fn reserve_queued_withdrawal(&self, identity: &RequestIdentity) -> Option<EntryId> {
         let mut state = self.entries.lock().unwrap();
         let id = state.by_identity.get(identity)?.clone();
-        if state
-            .entries
-            .get(&id)?
-            .connection_drops_since_claim
-            .is_some()
-            || state.queued_withdrawals.contains_key(&id)
-        {
+        let entry = state.entries.get(&id)?;
+        if !entry.is_unclaimed() || state.queued_withdrawals.contains_key(&id) {
             return None;
         }
         state.queued_withdrawals.insert(id.clone(), None);

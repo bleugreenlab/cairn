@@ -94,6 +94,19 @@ impl FleetHost for Orchestrator {
         })
     }
 
+    fn check_queue_registered<'a>(
+        &'a self,
+        project: &'a str,
+        physical: &'a cairn_fleet::RequestIdentity,
+    ) -> BoxFuture<'a, ()> {
+        // WHY: The main observation sweep can miss a placement not yet registered. Reading
+        // committed evidence after registration closes that window before a new queue offer.
+        Box::pin(
+            self.parked_review_lanes
+                .reconcile(self, project, Some(physical)),
+        )
+    }
+
     fn annotate_placement_refusal<'a>(
         &'a self,
         outcome: &'a mut cairn_common::executor_protocol::CellOutcome,

@@ -940,6 +940,7 @@ impl OrchestratorBuilder {
             adoption: Arc::default(),
             turn_end_checks_in_flight: Arc::new(Mutex::new(HashMap::new())),
             review_deferrals: Arc::default(),
+            parked_review_lanes: Default::default(),
             review_durability_errors: Arc::new(Mutex::new(HashMap::new())),
             review_log_generations: Arc::new(Mutex::new(HashMap::new())),
             recent_turn_end_check_requests: self.recent_turn_end_check_requests,
@@ -1542,6 +1543,8 @@ pub struct Orchestrator {
     turn_end_checks_in_flight: Arc<Mutex<HashMap<String, TurnEndCancel>>>,
     #[doc(hidden)]
     pub review_deferrals: Arc<crate::execution::checks_turn_end::ReviewDeferrals>,
+    pub(crate) parked_review_lanes:
+        crate::execution::checks_base_compile::review::ParkedReviewLanes,
     review_durability_errors:
         Arc<Mutex<HashMap<String, Vec<crate::execution::checks_turn_end::ReviewDurabilityError>>>>,
     review_log_generations: Arc<Mutex<HashMap<String, ReviewLogGeneration>>>,

@@ -689,6 +689,7 @@ pub type CoalescedDelivery<H> = Result<CoalescedCellOutcome<H>, CoalescedWaitErr
 pub enum CoalescedWaitError {
     Refused(Box<CellOutcome>),
     Cancelled(CancelCause),
+    Held(String),
     LeaderVanished,
     Orphaned,
 }
@@ -1137,6 +1138,15 @@ impl<H: Send + 'static> FleetRuntime<H> {
         identity: &RequestIdentity,
         on_behalf: Option<CancelCause>,
     ) -> Detachment {
+        self.detach_coalesced_waiter(identity, on_behalf.map(CoalescedWaitError::Cancelled))
+    }
+
+    pub(crate) fn detach_coalesced_waiter(
+        self: &Arc<Self>,
+        identity: &RequestIdentity,
+        outcome: Option<CoalescedWaitError>,
+    ) -> Detachment {
+        let held = matches!(&outcome, Some(CoalescedWaitError::Held(_)));
         drop(self.take_check_consumer_guard(identity));
         let (leader, (remaining, removed, leader_to_cancel)) = {
             let mut registry = self.in_flight.lock().unwrap();
@@ -1144,9 +1154,12 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 return Detachment::Unknown;
             };
             let Some(detached) = registry.detach(identity, |leader| {
+                if held {
+                    return;
+                }
                 // WHY: Whoever consumes the retirement reads its cause next, so the cause is
                 // recorded first.
-                if let Some(cause) = on_behalf.clone() {
+                if let Some(CoalescedWaitError::Cancelled(cause)) = outcome.clone() {
                     self.cancel_causes
                         .lock()
                         .unwrap()
@@ -1161,10 +1174,8 @@ impl<H: Send + 'static> FleetRuntime<H> {
             };
             (leader, detached)
         };
-        if let (Some(cause), Some(subscriber)) = (on_behalf, removed) {
-            let _ = subscriber
-                .waiter
-                .send(Err(CoalescedWaitError::Cancelled(cause)));
+        if let (Some(outcome), Some(subscriber)) = (outcome, removed) {
+            let _ = subscriber.waiter.send(Err(outcome));
         }
         let Some(leader) = leader_to_cancel else {
             self.reseat_leader(&leader, |machines| {
@@ -1172,6 +1183,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
             });
             return Detachment::Released { remaining };
         };
+        if held {
+            return Detachment::Retired { leader };
+        }
         if self.runner_stop.at().is_some() && self.adoption_owner(&leader).is_some() {
             self.cancelled_leaders.lock().unwrap().remove(&leader);
             self.cancel_causes.lock().unwrap().take(&leader);
@@ -1442,7 +1456,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             armed: true,
         };
         let mut execution_started = false;
-        loop {
+        let delivery = loop {
             let now = unix_time_ms();
             if self
                 .coalesced_leader(&identity)
@@ -1455,9 +1469,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             if !execution_started && remaining == 0 {
                 let substrate =
                     self.leader_deadline_evidence(self.coalesced_leader(&identity).as_ref());
-                self.detach_coalesced_subscriber(&identity, None);
-                guard.disarm();
-                return Err(CoalescedWaitError::refused(CellOutcome::Unavailable {
+                let refusal = CoalescedWaitError::refused(CellOutcome::Unavailable {
                     diagnostic: format!(
                         "cell subscriber deadline elapsed with {:?}; last progress at {}",
                         substrate.state, substrate.last_progress_unix_ms
@@ -1466,29 +1478,27 @@ impl<H: Send + 'static> FleetRuntime<H> {
                         host_pressure: None,
                         substrate: Some(substrate),
                     },
-                }));
+                });
+                self.detach_coalesced_waiter(&identity, Some(refusal));
+                break rx.await;
             }
             let wait = if execution_started {
                 Duration::from_millis(250)
             } else {
                 Duration::from_millis(remaining.clamp(1, 250))
             };
-            match tokio::time::timeout(wait, &mut rx).await {
-                Ok(Ok(delivery)) => {
-                    guard.disarm();
-                    return delivery;
-                }
-                Ok(Err(_)) => {
-                    guard.disarm();
-                    log::error!(
-                        "coalesced result channel for {identity:?} closed with nothing sent; \
-                         every path that removes a waiter answers it first, so this is a bug"
-                    );
-                    return Err(CoalescedWaitError::Orphaned);
-                }
-                Err(_) => {}
+            if let Ok(delivery) = tokio::time::timeout(wait, &mut rx).await {
+                break delivery;
             }
-        }
+        };
+        guard.disarm();
+        delivery.unwrap_or_else(|_| {
+            log::error!(
+                "coalesced result channel for {identity:?} closed with nothing sent; \
+                 every path that removes a waiter answers it first, so this is a bug"
+            );
+            Err(CoalescedWaitError::Orphaned)
+        })
     }
 }
 

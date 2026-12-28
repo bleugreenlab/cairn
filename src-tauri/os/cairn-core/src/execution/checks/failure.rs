@@ -114,6 +114,7 @@ pub fn check_result_from_delivery(
             &cairn_fleet::execution_lifetime::CellAccount::default(),
             None,
         ),
+        Err(CoalescedWaitError::Held(line)) => Err(CheckExecutionFailure::BaseCompileHeld(line)),
         Err(CoalescedWaitError::Cancelled(cause)) => Err(cancelled_check(cause)),
         Err(CoalescedWaitError::LeaderVanished) => Err(CheckExecutionFailure::substrate(
             SubstrateFailureShape::RunnerFault,

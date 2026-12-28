@@ -12274,6 +12274,11 @@ pub struct LearnedResourceEstimate {
 /// node report may name the account holding each key. The verdict, its evidence
 /// lines and the profile keep their forms, so an older executor's PASS says only
 /// what that executor checks, as it always has.
+///
+/// The runner can detach an unstarted review check because of a recorded main
+/// compile break. A withdrawn offer still answers a racing claim with `Lost`;
+/// a shared offer still follows the ordinary claim path. The hold is local to
+/// the runner, so an older executor receives no new message, field, or meaning.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

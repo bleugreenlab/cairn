@@ -458,7 +458,7 @@ pub(crate) fn failure_verdict(target: &str, failure: &CheckExecutionFailure) -> 
         CheckExecutionFailure::Suppressed(_) => LegVerdict::Failed(
             "submission declined: this leg's retry budget at this commit is spent".into(),
         ),
-        CheckExecutionFailure::ConfigUnreadable(why) => {
+        CheckExecutionFailure::ConfigUnreadable(why) | CheckExecutionFailure::BaseCompileHeld(why) => {
             LegVerdict::Failed(format!("the project's execution policy does not load: {why}"))
         }
         CheckExecutionFailure::Cancelled(cause) => {

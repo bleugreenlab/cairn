@@ -1682,6 +1682,7 @@ impl SubstrateFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CheckExecutionFailure {
+    BaseCompileHeld(String),
     LeftRunning(cairn_fleet::execution_lifetime::LeftRunningAttempt),
     Process(String),
     Substrate(SubstrateFailure),

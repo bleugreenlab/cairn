@@ -2517,7 +2517,8 @@ fn describe_failure(failure: &CheckExecutionFailure) -> String {
         CheckExecutionFailure::Suppressed(_) => {
             "submission declined: this batch's retry budget at this commit is spent".to_string()
         }
-        CheckExecutionFailure::ConfigUnreadable(why) => {
+        CheckExecutionFailure::ConfigUnreadable(why)
+        | CheckExecutionFailure::BaseCompileHeld(why) => {
             format!("the project's execution policy does not load: {why}")
         }
         CheckExecutionFailure::Cancelled(cause) => format!("cancelled: {cause:?}"),

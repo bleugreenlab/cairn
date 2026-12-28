@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::config::project_settings::{CheckCommand, CheckWhen};
 use crate::execution::inputs::{ResolvedInputs, TreeSnapshot};
@@ -70,6 +70,134 @@ pub struct ReviewCompileGate {
     pub head: String,
     pub proofs: HashMap<String, LaneProof>,
     pub evidence_lanes: BTreeSet<String>,
+}
+
+type ProjectReviewLanes = HashMap<(String, String), Arc<ParkedReviewLane>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct ParkedReviewLanes {
+    projects: Arc<Mutex<HashMap<String, ProjectReviewLanes>>>,
+}
+
+struct ParkedReviewLane {
+    gate: ReviewCompileGate,
+    job: String,
+    attempt: String,
+    name: String,
+    input_hash: String,
+}
+
+pub(crate) struct ParkedReviewRegistration {
+    lanes: ParkedReviewLanes,
+    lane: Arc<ParkedReviewLane>,
+}
+
+impl Drop for ParkedReviewRegistration {
+    fn drop(&mut self) {
+        let mut projects = self.lanes.projects.lock().unwrap();
+        let lane = &self.lane;
+        if let Some(lanes) = projects.get_mut(&lane.gate.project) {
+            let key = (lane.attempt.clone(), lane.name.clone());
+            if lanes
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, lane))
+            {
+                lanes.remove(&key);
+            }
+            if lanes.is_empty() {
+                projects.remove(&lane.gate.project);
+            }
+        }
+    }
+}
+
+impl ParkedReviewLanes {
+    pub(crate) fn register(
+        &self,
+        mut gate: ReviewCompileGate,
+        job: String,
+        attempt: String,
+        name: String,
+        input_hash: String,
+    ) -> Option<ParkedReviewRegistration> {
+        gate.proofs.retain(|candidate, _| candidate == &name);
+        if gate.proofs.is_empty() {
+            return None;
+        }
+        let key = (attempt.clone(), name.clone());
+        let project = gate.project.clone();
+        let lane = Arc::new(ParkedReviewLane {
+            gate,
+            job,
+            attempt,
+            name,
+            input_hash,
+        });
+        self.projects
+            .lock()
+            .unwrap()
+            .entry(project)
+            .or_default()
+            .insert(key, lane.clone());
+        Some(ParkedReviewRegistration {
+            lanes: self.clone(),
+            lane,
+        })
+    }
+
+    pub(crate) async fn reconcile(
+        &self,
+        orch: &crate::orchestrator::Orchestrator,
+        project: &str,
+        physical: Option<&cairn_fleet::RequestIdentity>,
+    ) {
+        if !self.projects.lock().unwrap().contains_key(project) {
+            return;
+        }
+        let queued = orch.fleet.queued_turn_end_checks(physical);
+        let candidates: Vec<_> = {
+            let projects = self.projects.lock().unwrap();
+            let Some(lanes) = projects.get(project) else {
+                return;
+            };
+            queued
+                .into_iter()
+                .filter_map(|key| lanes.get(&key).cloned())
+                .collect()
+        };
+        for lane in candidates {
+            let Some(reason) = lane.gate.for_lane(&lane.name).await else {
+                continue;
+            };
+            let persisted = lane.clone();
+            if let Err(error) = orch
+                .fleet
+                .hold_queued_turn_end_check(&lane.attempt, &lane.name, reason.line(), async move {
+                    // WHY: The fleet holds the queue claim fence across this transaction. A
+                    // crash before commit leaves the wave interrupted; after commit recovery
+                    // sees a confirmed hold even if the in-memory callback was not delivered.
+                    persisted
+                        .gate
+                        .settle(
+                            &persisted.job,
+                            &persisted.attempt,
+                            &persisted.name,
+                            &persisted.input_hash,
+                            reason,
+                            HoldOrigin::Admission,
+                        )
+                        .await
+                })
+                .await
+            {
+                log::warn!(
+                    "could not hold parked review check {} / {}: {error}",
+                    lane.attempt,
+                    lane.name
+                );
+            }
+        }
+    }
 }
 
 impl ReviewCompileGate {

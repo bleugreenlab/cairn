@@ -337,7 +337,8 @@ pub(crate) async fn execute_job_verdict(
             CheckExecutionFailure::Suppressed(suppressed) => suppressed_check_message(&suppressed),
             CheckExecutionFailure::NotPlaceable(reason)
             | CheckExecutionFailure::UnknownExecutorName(reason)
-            | CheckExecutionFailure::ConfigUnreadable(reason) => reason,
+            | CheckExecutionFailure::ConfigUnreadable(reason)
+            | CheckExecutionFailure::BaseCompileHeld(reason) => reason,
             CheckExecutionFailure::LeftRunning(attempt) => left_running_message(&attempt),
             CheckExecutionFailure::Cancelled(cause) => format!(
                 "Cairn cancelled this check before it produced a verdict: {}.",
@@ -877,7 +878,8 @@ impl GroupWait {
     }
 }
 
-pub(crate) async fn submit_planned_check(
+#[doc(hidden)]
+pub async fn submit_planned_check(
     orch: &Orchestrator,
     request: PlannedCheckRequest,
 ) -> Result<PlannedCheckBatchOutcome, String> {
@@ -933,6 +935,13 @@ pub async fn submit_turn_end_check_with_compile_gate(
             return Ok(Some(CheckOutcome::base_compile_held(name.clone(), line)));
         }
     }
+    let _registration = orch.parked_review_lanes.register(
+        gate,
+        request.requesting_job_id.clone(),
+        request.producer.consumer_ref.clone(),
+        name.clone(),
+        request.item.input_hash.clone(),
+    );
     let mut batch = request.into_batch(MutationPolicy::PureVerdict);
     batch.project_caches = project_caches;
     submit_admitted_check_batch(orch, batch).await?;
@@ -1564,8 +1573,15 @@ async fn submit_single_planned_check_batch(
             })
         });
     let result = match left_running {
-        Some(attempt) => Err(CheckExecutionFailure::LeftRunning(attempt)),
-        None => check_result_from_delivery(submitted),
+        Some(attempt)
+            if !matches!(
+                &submitted,
+                Err(cairn_fleet::coalescing::CoalescedWaitError::Held(_))
+            ) =>
+        {
+            Err(CheckExecutionFailure::LeftRunning(attempt))
+        }
+        _ => check_result_from_delivery(submitted),
     };
     if durable_write {
         if let Ok(result) = &result {
@@ -1639,7 +1655,7 @@ pub(super) async fn settle_unrecordable_delivery(
     request: &CellRequest,
     results: &CheckGroupResults,
 ) {
-    if results.values().any(|result| matches!(result, Err(error) if !matches!(error, CheckExecutionFailure::LeftRunning(_)))) {
+    if results.values().any(|result| matches!(result, Err(error) if !matches!(error, CheckExecutionFailure::LeftRunning(_) | CheckExecutionFailure::BaseCompileHeld(_)))) {
         lose_check_claim(
             orch, &(request.request_id.clone(), request.attempt_id.clone()),
             "the granted check did not deliver every item to its recorder",
@@ -2123,6 +2139,11 @@ where
                         board.transition(index, "unverified", summary_annotation(&outcome));
                         return (index, outcome);
                     }
+                    Err(CheckExecutionFailure::BaseCompileHeld(line)) => {
+                        let outcome = CheckOutcome::base_compile_held(plan.name.clone(), line);
+                        board.transition(index, "unverified", Some(outcome.output_tail.clone()));
+                        return (index, outcome);
+                    }
                     Err(CheckExecutionFailure::LeftRunning(attempt)) => {
                         let outcome = record_left_running_check(&plan.name, attempt);
                         board.transition(index, "unverified", Some(outcome.output_tail.clone()));
@@ -2199,6 +2220,7 @@ where
                         | CheckExecutionFailure::UnknownExecutorName(_)
                         | CheckExecutionFailure::ConfigUnreadable(_)
                         | CheckExecutionFailure::Cancelled(_)
+                        | CheckExecutionFailure::BaseCompileHeld(_)
                         | CheckExecutionFailure::LeftRunning(_),
                     ) => {
                         unreachable!("a refused submission returns above")

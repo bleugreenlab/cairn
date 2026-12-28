@@ -619,32 +619,99 @@ impl<H: Send + 'static> FleetRuntime<H> {
     }
 
     pub fn requested_subscribers(&self, row_id: &str) -> Vec<RequestIdentity> {
+        self.check_subscribers("requested", row_id, None)
+    }
+
+    pub(crate) fn check_subscribers(
+        &self,
+        consumer: &str,
+        consumer_ref: &str,
+        check_name: Option<&str>,
+    ) -> Vec<RequestIdentity> {
         self.check_adoptions
             .lock()
             .unwrap()
             .subscriber_consumers
             .iter()
             .filter(|(_, binding)| {
-                binding.consumer == "requested" && binding.consumer_ref == row_id
+                binding.consumer == consumer
+                    && binding.consumer_ref == consumer_ref
+                    && check_name.is_none_or(|name| binding.check_name == name)
             })
             .map(|(subscriber, _)| subscriber.clone())
             .collect()
     }
 
-    pub fn retire_queued_adoption_consumer(&self, subscriber: &RequestIdentity) {
+    pub fn queued_turn_end_checks(
+        &self,
+        physical: Option<&RequestIdentity>,
+    ) -> Vec<(String, String)> {
+        let candidates: Vec<_> = self
+            .check_adoptions
+            .lock()
+            .unwrap()
+            .subscriber_consumers
+            .iter()
+            .filter(|(_, binding)| {
+                binding.consumer == "turn_end"
+                    && physical.is_none_or(|physical| physical == &binding.physical)
+            })
+            .map(|(subscriber, binding)| (subscriber.clone(), binding.clone()))
+            .collect();
+        let registry = self.in_flight.lock().unwrap();
+        candidates
+            .into_iter()
+            .filter_map(|(subscriber, binding)| {
+                (registry.leader_of(&subscriber).as_ref() == Some(&binding.physical)
+                    && self.queue.is_unclaimed(&binding.physical))
+                .then_some((binding.consumer_ref, binding.check_name))
+            })
+            .collect()
+    }
+
+    pub(crate) fn retire_queued_adoption_consumer(
+        &self,
+        subscriber: &RequestIdentity,
+        evidence: &str,
+    ) {
         let mut state = self.check_adoptions.lock().unwrap();
         let Some(consumer) = state.subscriber_consumers.get(subscriber).cloned() else {
             return;
         };
-        if let Some(waiters) = state.durable.consumers.get_mut(&consumer.physical) {
-            for waiter in waiters.iter_mut().filter(|waiter| {
-                waiter.check_name == consumer.check_name
-                    && waiter.consumer == consumer.consumer
-                    && waiter.consumer_ref == consumer.consumer_ref
-            }) {
-                waiter.state = "cancelled".into();
-                waiter.evidence = Some("superseded before any machine claimed it".into());
+        let template_item = state.templates.get(&consumer.physical).and_then(|claim| {
+            if claim.consumer != consumer.consumer || claim.consumer_ref != consumer.consumer_ref {
+                return None;
             }
+            claim
+                .check_names
+                .iter()
+                .position(|name| name == &consumer.check_name)
+        });
+        let waiters = state
+            .durable
+            .consumers
+            .entry(consumer.physical.clone())
+            .or_default();
+        if let Some(waiter) = waiters.iter_mut().find(|waiter| {
+            waiter.check_name == consumer.check_name
+                && waiter.consumer == consumer.consumer
+                && waiter.consumer_ref == consumer.consumer_ref
+        }) {
+            waiter.state = "cancelled".into();
+            waiter.evidence = Some(evidence.into());
+        } else if let Some(item_index) = template_item {
+            waiters.push(store::Waiter {
+                request_id: consumer.physical.0,
+                attempt_id: consumer.physical.1,
+                check_name: consumer.check_name,
+                item_index,
+                consumer: consumer.consumer,
+                consumer_ref: consumer.consumer_ref,
+                state: "cancelled".into(),
+                observation_id: None,
+                evidence: Some(evidence.into()),
+                updated_ms: unix_time_ms() as i64,
+            });
         }
     }
 

@@ -3235,12 +3235,20 @@ pub async fn try_report_lane(
         captured_at,
     )
     .await;
+    let compile_observation = verdict.row().is_some() && lane.compile_evidence;
+    if compile_observation {
+        // WHY: Adopted rows become main evidence at source capture; direct main rows
+        // are already evidence even if capture fails.
+        orch.parked_review_lanes
+            .reconcile(orch, project_id, None)
+            .await;
+    }
     if let Err(error) = &source {
         return Err(format!(
             "main incident source capture failed: {error}; outcome: {verdict:?}"
         ));
     }
-    if verdict.row().is_some() && lane.compile_evidence {
+    if compile_observation {
         let orch = orch.clone();
         let project = project_id.to_string();
         cairn_common::task::spawn(async move {

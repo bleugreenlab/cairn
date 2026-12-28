@@ -79,6 +79,14 @@ pub trait FleetHost: CallbackSink {
         project_id: &'a str,
     ) -> BoxFuture<'a, Result<std::sync::Arc<cairn_db::storage::LocalDb>, String>>;
 
+    fn check_queue_registered<'a>(
+        &'a self,
+        _project: &'a str,
+        _physical: &'a crate::RequestIdentity,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     fn mark_superseded_check_request<'a>(
         &'a self,
         project_id: &'a str,

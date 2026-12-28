@@ -5458,6 +5458,17 @@ impl<H> FleetRuntime<H> {
             cause: None,
             armed: true,
         };
+        if request.mutation_policy == cairn_common::executor_protocol::MutationPolicy::PureVerdict {
+            orch.check_queue_registered(&request.project_id, &key).await;
+            if self.queue.state_of(&entry_id).is_none() {
+                guard.disarm();
+                return CellOutcome::Cancelled {
+                    request_id: key.0,
+                    attempt_id: key.1,
+                }
+                .into();
+            }
+        }
         let plan = Arc::new(plan);
         let _joined = CommandPlacementGuard {
             runtime: self,
@@ -6408,7 +6419,78 @@ impl<H: Send + 'static> Drop for QueuedCheckWithdrawal<'_, H> {
     }
 }
 
+struct QueuedHoldDelivery<'a, H: Send + 'static> {
+    fleet: &'a FleetRuntime<H>,
+    subscriber: RequestIdentity,
+    key: crate::coalescing::CoalescingKey,
+    original: Option<oneshot::Sender<crate::coalescing::CoalescedDelivery<H>>>,
+    deferred: Option<oneshot::Receiver<crate::coalescing::CoalescedDelivery<H>>>,
+}
+
+impl<H: Send + 'static> QueuedHoldDelivery<'_, H> {
+    fn settle(mut self, line: String) {
+        if let Some(original) = self.original.take() {
+            let _ = original.send(Err(crate::coalescing::CoalescedWaitError::Held(line)));
+        }
+    }
+}
+
+impl<H: Send + 'static> Drop for QueuedHoldDelivery<'_, H> {
+    fn drop(&mut self) {
+        let Some(original) = self.original.take() else {
+            return;
+        };
+        {
+            let mut registry = self.fleet.in_flight.lock().unwrap();
+            if registry.subscriber_keys.get(&self.subscriber) == Some(&self.key) {
+                if let Some(waiter) = registry
+                    .by_key
+                    .get_mut(&self.key)
+                    .and_then(|execution| execution.subscribers.get_mut(&self.subscriber))
+                {
+                    waiter.waiter = original;
+                    return;
+                }
+            }
+        }
+        if let Some(deferred) = self.deferred.take() {
+            self.fleet.spawn_placement_task(async move {
+                if let Ok(delivery) = deferred.await {
+                    let _ = original.send(delivery);
+                }
+            });
+        }
+    }
+}
+
+enum QueuedCheckWithdrawalTarget {
+    Request(String, CancelCause, bool),
+    TurnEnd {
+        consumer_ref: String,
+        check_name: String,
+        line: String,
+    },
+}
+
 impl<H: Send + 'static> FleetRuntime<H> {
+    pub async fn hold_queued_turn_end_check(
+        self: &Arc<Self>,
+        consumer_ref: &str,
+        check_name: &str,
+        line: String,
+        persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
+    ) -> Result<bool, String> {
+        self.settle_queued_check_withdrawal(
+            QueuedCheckWithdrawalTarget::TurnEnd {
+                consumer_ref: consumer_ref.into(),
+                check_name: check_name.into(),
+                line,
+            },
+            persist,
+        )
+        .await
+    }
+
     pub async fn withdraw_queued_check_request(
         self: &Arc<Self>,
         row_id: &str,
@@ -6416,13 +6498,22 @@ impl<H: Send + 'static> FleetRuntime<H> {
         allow_unsubmitted: bool,
         persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
     ) -> Result<bool, String> {
+        self.settle_queued_check_withdrawal(
+            QueuedCheckWithdrawalTarget::Request(row_id.into(), cause, allow_unsubmitted),
+            persist,
+        )
+        .await
+    }
+
+    async fn settle_queued_check_withdrawal(
+        self: &Arc<Self>,
+        target: QueuedCheckWithdrawalTarget,
+        persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
+    ) -> Result<bool, String> {
         let fleet = self.clone();
-        let row_id = row_id.to_string();
         let (send, receive) = oneshot::channel();
         self.spawn_placement_task(async move {
-            let result = fleet
-                .withdraw_queued_check_consumer(row_id, cause, allow_unsubmitted, persist)
-                .await;
+            let result = fleet.withdraw_queued_check_consumer(target, persist).await;
             let _ = send.send(result);
         });
         receive
@@ -6432,19 +6523,32 @@ impl<H: Send + 'static> FleetRuntime<H> {
 
     async fn withdraw_queued_check_consumer(
         self: &Arc<Self>,
-        row_id: String,
-        cause: CancelCause,
-        allow_unsubmitted: bool,
+        target: QueuedCheckWithdrawalTarget,
         persist: impl std::future::Future<Output = Result<bool, String>> + Send,
     ) -> Result<bool, String> {
         let gate = self.check_adoption_mutation();
         let _adoption = gate.lock().await;
-        let subscribers = self.requested_subscribers(&row_id);
-        if allow_unsubmitted && subscribers.is_empty() {
-            return persist.await;
-        }
-        let (subscriber, leader, reservation) = {
-            let registry = self.in_flight.lock().unwrap();
+        use crate::coalescing::CoalescedWaitError;
+        let (subscribers, outcome) = match target {
+            QueuedCheckWithdrawalTarget::Request(row_id, cause, allow_unsubmitted) => {
+                let subscribers = self.requested_subscribers(&row_id);
+                if allow_unsubmitted && subscribers.is_empty() {
+                    return persist.await;
+                }
+                (subscribers, CoalescedWaitError::Cancelled(cause))
+            }
+            QueuedCheckWithdrawalTarget::TurnEnd {
+                consumer_ref,
+                check_name,
+                line,
+            } => (
+                self.check_subscribers("turn_end", &consumer_ref, Some(&check_name)),
+                CoalescedWaitError::Held(line),
+            ),
+        };
+        let held = matches!(&outcome, CoalescedWaitError::Held(_));
+        let (subscriber, leader, reservation, hold_delivery) = {
+            let mut registry = self.in_flight.lock().unwrap();
             let mut candidates = subscribers.iter().filter_map(|subscriber| {
                 let key = registry.subscriber_keys.get(subscriber)?;
                 Some((subscriber, key))
@@ -6455,9 +6559,30 @@ impl<H: Send + 'static> FleetRuntime<H> {
             if candidates.next().is_some() {
                 return Ok(false);
             }
+            let key = key.clone();
+            let Some(waiter) = registry
+                .by_key
+                .get_mut(&key)
+                .and_then(|execution| execution.subscribers.get_mut(subscriber))
+            else {
+                return Ok(false);
+            };
             let Some(entry_id) = self.queue.reserve_queued_withdrawal(&key.leader) else {
                 return Ok(false);
             };
+            // WHY: Physical completion can remove this execution during persistence, but only
+            // the hold decision owns delivery to this subscriber until persistence settles.
+            let hold_delivery = held.then(|| {
+                let (send, receive) = oneshot::channel();
+                let original = std::mem::replace(&mut waiter.waiter, send);
+                QueuedHoldDelivery {
+                    fleet: self,
+                    subscriber: subscriber.clone(),
+                    key: key.clone(),
+                    original: Some(original),
+                    deferred: Some(receive),
+                }
+            });
             (
                 subscriber.clone(),
                 key.leader.clone(),
@@ -6465,13 +6590,30 @@ impl<H: Send + 'static> FleetRuntime<H> {
                     fleet: self,
                     entry_id,
                 },
+                hold_delivery,
             )
         };
         if !persist.await? {
             return Ok(false);
         }
-        self.retire_queued_adoption_consumer(&subscriber);
-        let retired = match self.detach_coalesced_subscriber(&subscriber, Some(cause)) {
+        let evidence = match &outcome {
+            CoalescedWaitError::Held(line) => line.as_str(),
+            _ => "superseded before any machine claimed it",
+        };
+        self.retire_queued_adoption_consumer(&subscriber, evidence);
+        let detail = match &outcome {
+            CoalescedWaitError::Held(line) => line.clone(),
+            _ => "withdrawn before any machine claimed it".into(),
+        };
+        let remove_placement = || {
+            self.queue.withdraw(&leader, detail.clone(), unix_time_ms());
+            if held {
+                self.withdraw_dispatcher(&reservation.entry_id, |rooms| {
+                    self.note_dispatch_room_refusals(rooms)
+                });
+            }
+        };
+        let retired = match self.detach_coalesced_waiter(&subscriber, Some(outcome)) {
             crate::coalescing::Detachment::Retired { .. } => true,
             crate::coalescing::Detachment::Released { .. } => false,
             crate::coalescing::Detachment::Unknown => !self
@@ -6483,13 +6625,12 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 .any(|(key, execution)| key.leader == leader && !execution.subscribers.is_empty()),
         };
         if retired {
-            self.queue.withdraw(
-                &leader,
-                "withdrawn before any machine claimed it".into(),
-                unix_time_ms(),
-            );
+            remove_placement();
         }
         drop(reservation);
+        if let Some(delivery) = hold_delivery {
+            delivery.settle(detail);
+        }
         Ok(true)
     }
 }
