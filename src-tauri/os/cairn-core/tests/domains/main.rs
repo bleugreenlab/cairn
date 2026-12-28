@@ -14,6 +14,9 @@ ctor::declarative::ctor! {
         }
         cairn_common::test_seal::seal_process();
         cairn_checkenv::install_test_identity();
+        if let Some(code) = cairn_core::backup::compact_helper::dispatch() {
+            std::process::exit(code);
+        }
     }
 }
 

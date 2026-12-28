@@ -12,8 +12,10 @@ use cairn_storage::backup::pipeline::{self, Expected};
 use cairn_storage::backup::BackupError;
 use cairn_storage::keys;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::compact_helper::{self, Compaction};
 use super::{
     backup_error, list_snapshots, remove_tree, BackupJob, JobContext, RestoreOptions,
     SnapshotSource, SnapshotSummary, Subject, DB_SUBJECT,
@@ -68,32 +70,12 @@ async fn live_estimate(db: &LocalDb) -> Result<u64, String> {
     Ok((pages.saturating_sub(free).max(0) as u64).saturating_mul(size.max(0) as u64))
 }
 
-async fn on_own_thread<T, F, Fut>(name: &str, make: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<T, String>>,
-{
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            let outcome = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| format!("start the backup runtime: {error}"))
-                .and_then(|runtime| runtime.block_on(make()));
-            let _ = tx.send(outcome);
-        })
-        .map_err(|error| format!("start the backup thread: {error}"))?;
-    rx.await
-        .map_err(|_| "the backup thread ended without an answer".to_string())?
-}
-
-struct Compacted {
-    source_set_bytes: u64,
-    verify: DbVerifySummary,
-    migration_head: Option<String>,
+#[doc(hidden)]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Compacted {
+    pub source_set_bytes: u64,
+    pub verify: DbVerifySummary,
+    pub migration_head: Option<String>,
 }
 
 async fn migration_head(db: &LocalDb) -> Result<Option<String>, String> {
@@ -114,10 +96,14 @@ pub(crate) async fn open_store(path: &Path) -> Result<LocalDb, String> {
     opened.map_err(|error| format!("open {}: {error}", path.display()))
 }
 
-async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, String> {
+pub(super) async fn compact_and_verify(
+    clone: PathBuf,
+    out: PathBuf,
+    headroom: u64,
+) -> Result<Compacted, String> {
     let baseline = cairn_common::memory::own_resident_bytes()
         .ok_or("the process's resident memory cannot be read, so the compaction's cap could not be enforced")?;
-    let limits = ReclaimLimits::with_cap(baseline.saturating_add(COMPACT_MEMORY_HEADROOM));
+    let limits = ReclaimLimits::with_cap(baseline.saturating_add(headroom));
     let staged = open_store(&clone).await?;
     staged
         .execute_script(
@@ -300,14 +286,17 @@ impl DbJob {
         if let Err(error) = std::fs::create_dir_all(out.parent().expect("has a parent")) {
             return failed("staging", error);
         }
-        let (clone_for, out_for) = (clone.clone(), out.clone());
-        let compacted = match on_own_thread("backup-compact", move || {
-            compact_and_verify(clone_for, out_for)
-        })
-        .await
-        {
-            Ok(compacted) => compacted,
-            Err(error) => {
+        let compaction =
+            compact_helper::compact(&clone, &out, COMPACT_MEMORY_HEADROOM, ctx.cancel.clone())
+                .await;
+        let compacted = match compaction {
+            Compaction::Done(compacted) => compacted,
+            Compaction::Cancelled => {
+                let mut finish = RunFinish::new(BackupOutcome::Interrupted);
+                finish.lock_held_ms = Some(lock_held_ms);
+                return finish;
+            }
+            Compaction::Failed(error) => {
                 let mut finish = failed("compact", error);
                 finish.lock_held_ms = Some(lock_held_ms);
                 return finish;

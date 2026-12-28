@@ -132,7 +132,7 @@ async fn seed_small(db: &LocalDb) {
     seed(db, 4, 16 * 1024).await;
 }
 
-async fn seed(db: &LocalDb, rows: u64, row_bytes: usize) {
+pub(super) async fn seed(db: &LocalDb, rows: u64, row_bytes: usize) {
     db.execute_script(cairn_core_base::storage::TEST_PROJECT_SQL)
         .await
         .unwrap();
@@ -155,7 +155,7 @@ async fn seed(db: &LocalDb, rows: u64, row_bytes: usize) {
     .unwrap();
 }
 
-fn db_subject() -> Subject {
+pub(super) fn db_subject() -> Subject {
     Subject {
         id: DB_SUBJECT.into(),
         label: DB_SUBJECT.into(),
@@ -574,6 +574,7 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
         )
         .await;
         assert_eq!(finish.outcome, BackupOutcome::Failed, "{:?}", finish.detail);
+        assert!(!root.join(STAGING_DIR).exists());
         assert_eq!(
             s3.count(Op::Delete, &prefix),
             0,

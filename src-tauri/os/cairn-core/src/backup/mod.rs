@@ -1,3 +1,4 @@
+pub mod compact_helper;
 pub mod db_job;
 pub mod destination;
 pub mod jj_job;
