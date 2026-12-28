@@ -189,7 +189,7 @@ fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("CAIRN_ASSET_CACHE_DIR") {
         return Some(PathBuf::from(dir));
     }
-    // WHY: mirrors scripts/lib/cache-home.ts (docs/executor.md); an unmounted build volume must fail, never fall back to the internal disk.
+    // WHY: mirrors scripts/lib/cache-home.ts (docs/executor-admission.md); an unmounted build volume must fail, never fall back to the internal disk.
     if let Some(home) = env::var_os("CAIRN_CACHE_HOME").filter(|home| !home.is_empty()) {
         let home = PathBuf::from(home);
         if !home.is_dir() {

@@ -15159,7 +15159,7 @@ pub struct CompileSlots {
 }
 
 // WHY: Measured: a cold cargo check costs nothing extra at this width on a shared 20-core machine
-// and 12 percent on an idle 32-core one. docs/executor.md has the table.
+// and 12 percent on an idle 32-core one. docs/executor-admission.md has the table.
 pub const COMPILE_SLOT_JOBS: u32 = 8;
 
 impl CompileSlots {
