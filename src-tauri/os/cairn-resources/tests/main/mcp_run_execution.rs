@@ -2441,7 +2441,7 @@ mod callback_surface {
     #[tokio::test]
     async fn a_supplied_tool_use_id_is_used_as_given() {
         let (_temp, db, orch, cwd) = setup("run-native-loop").await;
-        let batch = json!({ "commands": [{ "command": "echo native" }] });
+        let mut batch = json!({ "commands": [{ "command": "echo native" }] });
         seed_suspendable_run(
             &db,
             &orch,
@@ -2453,6 +2453,10 @@ mod callback_surface {
         let marker = {
             let _serialized = GRACE_OVERRIDE.lock().await;
             std::env::set_var("CAIRN_RUN_GRACE_MS", IMMEDIATE_GRACE_MS);
+            cairn_common::protocol::stamp_callback_origin(
+                &mut batch,
+                cairn_common::protocol::MODEL_FACING_ORIGIN,
+            );
             let marker = run_text(
                 &handle_run(
                     &orch,
@@ -2479,7 +2483,7 @@ mod callback_surface {
     #[tokio::test]
     async fn a_suspension_binds_to_its_own_call_among_siblings() {
         let (_temp, db, orch, cwd) = setup("run-sibling").await;
-        let mine = json!({ "commands": [{ "command": "sleep 6; echo mine" }] });
+        let mut mine = json!({ "commands": [{ "command": "sleep 6; echo mine" }] });
         let newest_sibling = json!({ "commands": [{ "command": "echo sibling" }] });
         seed_suspendable_run_with_calls(
             &db,
@@ -2492,6 +2496,10 @@ mod callback_surface {
         let marker = {
             let _serialized = GRACE_OVERRIDE.lock().await;
             std::env::set_var("CAIRN_RUN_GRACE_MS", IMMEDIATE_GRACE_MS);
+            cairn_common::protocol::stamp_callback_origin(
+                &mut mine,
+                cairn_common::protocol::MODEL_FACING_ORIGIN,
+            );
             let marker =
                 run_text(&handle_run(&orch, &request(&cwd, Some("run-sibling"), mine)).await);
             std::env::remove_var("CAIRN_RUN_GRACE_MS");

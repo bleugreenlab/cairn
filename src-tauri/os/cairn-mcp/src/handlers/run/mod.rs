@@ -2219,10 +2219,11 @@ pub async fn handle_nested_run(
     }
 }
 
-fn unresumable_reason(control: &BatchControl) -> &'static str {
+fn unresumable_reason(control: &BatchControl, request: &McpCallbackRequest) -> &'static str {
     match control.nested.get() {
         Some(NestedAnswer::InlineChild) => INLINE_CHILD_DETACHED,
         Some(_) => NESTED_IN_WRITE,
+        None if !request.is_model_facing() => SCRIPT_CANNOT_PARK,
         None => NO_RESUMABLE_CALL,
     }
 }
@@ -5858,6 +5859,8 @@ pub struct DetachedRecord {
 pub const NO_RESUMABLE_CALL: &str =
     "its carrier cannot suspend a nested tool call and resume it in place";
 
+const SCRIPT_CANNOT_PARK: &str = "a script or CLI call cannot park an agent turn";
+
 const RUNNER_STOPPED_WHILE_RUNNING: &str =
     "this runner stopped while the batch ran on another machine, and the next runner settles it";
 
@@ -6327,7 +6330,9 @@ impl CallAnswer {
     }
 
     async fn reply_has_no_reader(&self) -> bool {
-        if !cannot_resume_in_place(&self.orch, &self.request).await {
+        if (self.control.nested.get().is_none() && !self.request.is_model_facing())
+            || !cannot_resume_in_place(&self.orch, &self.request).await
+        {
             return false;
         }
         let Some(run_id) = self.request.run_id.as_deref() else {
@@ -6586,7 +6591,7 @@ impl CallAnswer {
                 .await;
         }
         if self.never_parks {
-            let reason = unresumable_reason(&self.control);
+            let reason = unresumable_reason(&self.control, &self.request);
             return self.cannot_park(reason).await;
         }
         let admit_by = self.give_up();
@@ -6952,7 +6957,7 @@ pub async fn answer_call(
         let Some(run_id) = request.run_id.as_deref() else {
             return;
         };
-        if control.nested.get().is_some() {
+        if control.nested.get().is_some() || !request.is_model_facing() {
             return;
         }
         if !known_own_call(orch, request) && !transcript_records_call(orch, request, turn_id).await
@@ -6967,7 +6972,7 @@ pub async fn answer_call(
             &control,
         );
         let window_ends = tokio::time::Instant::now() + PENDING_STEER_WINDOW;
-        if !request.is_model_facing() || pending_steer_at_open(orch, run_id).await.is_none() {
+        if pending_steer_at_open(orch, run_id).await.is_none() {
             return;
         }
         #[cfg(test)]
@@ -7036,9 +7041,10 @@ async fn serve_batch_call(
             }
         }
     }
-    call.never_parks =
-        control.nested.get().is_some() || cannot_resume_in_place(orch, request).await;
-    let unresumable = unresumable_reason(&control);
+    call.never_parks = control.nested.get().is_some()
+        || !request.is_model_facing()
+        || cannot_resume_in_place(orch, request).await;
+    let unresumable = unresumable_reason(&control, request);
     if deadlines.holds_past_grace() && call.control.facts().may_park && call.never_parks {
         match tokio::time::timeout_at(
             deadlines.work,
@@ -8935,7 +8941,13 @@ pub mod host_batch_testing {
         (header, spec): (String, RunSpec),
         parkable: bool,
     ) -> (RunBatchSettlement, HostBatch) {
-        if !parkable {
+        let mut payload = json!({"commands": [{"target": "cairn://responses/slow"}]});
+        if parkable {
+            cairn_common::protocol::stamp_callback_origin(
+                &mut payload,
+                cairn_common::protocol::MODEL_FACING_ORIGIN,
+            );
+        } else {
             carried_by_codex(orch).await;
         }
         let request = McpCallbackRequest {
@@ -8945,7 +8957,7 @@ pub mod host_batch_testing {
             run_id: Some("run-1".into()),
             tool: "run".into(),
             tool_use_id: parkable.then(|| "tool-1".to_string()),
-            payload: json!({"commands": [{"target": "cairn://responses/slow"}]}),
+            payload,
             origin: None,
             callback_id: None,
         };
@@ -10443,6 +10455,121 @@ pub(crate) mod host_batch_tests {
         orch.process_state.processes.lock().unwrap().remove("run-1");
         assert!(cannot_resume_in_place(&orch, &request).await);
     }
+    fn script_request(payload: serde_json::Value) -> McpCallbackRequest {
+        McpCallbackRequest {
+            payload,
+            tool_use_id: None,
+            ..call_request(json!({}))
+        }
+    }
+
+    async fn script_receives_result_through_turn_changes(codex: bool) {
+        let orch = env().await;
+        if codex {
+            carried_by_codex(&orch).await;
+        } else {
+            as_claude_session(&orch);
+        }
+        let request = script_request(json!({"commands": [{"command": "cargo test"}]}));
+        for state in ["running", "yielded", "completed"] {
+            orch.db
+                .local
+                .execute("UPDATE turns SET state='running' WHERE id='pred-turn'", ())
+                .await
+                .unwrap();
+            let control = BatchControl::new(false);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let deadlines = CallDeadlines::new(
+                tokio::time::Instant::now(),
+                ms(5_000),
+                ms(500),
+                ms(6_000),
+                None,
+            );
+            let mut call =
+                std::pin::pin!(answer_call(&orch, &request, deadlines, control.clone(), rx));
+            tokio::select! {
+                biased;
+                reply = &mut call => panic!("call answered before the batch: {reply}"),
+                () = std::future::ready(()) => {}
+            }
+            orch.db
+                .local
+                .execute("UPDATE turns SET state=?1 WHERE id='pred-turn'", (state,))
+                .await
+                .unwrap();
+            assert!(tx.send(batch_answer("script output")).is_ok());
+            assert_eq!(envelope_text(&call.await), "script output", "{state}");
+            assert_eq!(detached_state(&orch, &control.request_id).await, None);
+            assert_eq!(run_batch_notices(&orch).await, 0);
+            assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_script_receives_result_through_turn_changes() {
+        script_receives_result_through_turn_changes(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_script_receives_result_through_turn_changes() {
+        script_receives_result_through_turn_changes(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_scripts_declared_window_keeps_the_result_inline_past_grace() {
+        let orch = env().await;
+        as_claude_session(&orch);
+        let request = script_request(declared_payload());
+        let control = BatchControl::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let call = cairn_common::task::spawn({
+            let (orch, control) = (orch.clone(), control.clone());
+            async move {
+                let deadlines = CallDeadlines::new(
+                    tokio::time::Instant::now(),
+                    ms(20),
+                    ms(2_500),
+                    ms(10_000),
+                    Some(ms(7_000)),
+                );
+                answer_call(&orch, &request, deadlines, control, rx).await
+            }
+        });
+        eventually(Duration::from_secs(3), || {
+            detached_state(&orch, &control.request_id)
+        })
+        .await
+        .expect("past grace the batch is recoverable without holding the turn");
+        assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
+        assert!(tx.send(batch_answer("script output")).is_ok());
+        assert_eq!(envelope_text(&call.await.unwrap()), "script output");
+        assert_eq!(run_batch_notices(&orch).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_scripts_undeclared_window_ends_with_a_handle_not_a_turn_park() {
+        let orch = env().await;
+        as_claude_session(&orch);
+        let request = script_request(json!({"commands": [{"command": "cargo test"}]}));
+        let control = BatchControl::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let deadlines = CallDeadlines::new(
+            tokio::time::Instant::now(),
+            ms(20),
+            ms(2_500),
+            ms(2_900),
+            None,
+        );
+        let reply = answer_call(&orch, &request, deadlines, control.clone(), rx).await;
+        assert_eq!(
+            envelope_text(&reply),
+            detached::detach_answer_text(&control.handle(), SCRIPT_CANNOT_PARK)
+        );
+        assert_eq!(count(&orch, "SELECT COUNT(*) FROM agent_waits").await, 0);
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "script output").await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_answering_after_a_sibling_parked_its_codex_turn_reaches_the_job() {
         let orch = env().await;
@@ -10720,7 +10847,7 @@ pub(crate) mod host_batch_tests {
         std::sync::Arc<BatchControl>,
         tokio::sync::oneshot::Sender<BatchAnswer>,
     ) {
-        let request = call_request(pin_status_payload());
+        let request = script_request(pin_status_payload());
         let deadlines = CallDeadlines::new(
             tokio::time::Instant::now(),
             ms(5_000),
@@ -10774,12 +10901,12 @@ pub(crate) mod host_batch_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transport_closed_batch_settles_with_its_own_verdict_when_its_result_arrives() {
         let orch = env().await;
+        carried_by_codex(&orch).await;
         let (control, tx) = a_call_whose_transport_closed(&orch).await;
         control.set_verdict("succeeded".to_string());
-        let _ = tx.send(batch_answer("codex pin is current"));
-        let (verdict, output) = settled_verdict_and_output(&orch, &control.request_id).await;
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "codex pin is current").await;
+        let (verdict, _) = settled_verdict_and_output(&orch, &control.request_id).await;
         assert_eq!(verdict, "succeeded");
-        assert!(output.contains("codex pin is current"), "{output}");
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_transport_closed_batch_stopped_while_queued_settles_never_placed_naming_its_hold() {
@@ -13656,18 +13783,12 @@ pub(crate) mod host_batch_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_pending_steer_does_not_take_a_codex_scripts_batch_result() {
+    async fn pending_and_live_steers_leave_a_codex_scripts_batch_inline() {
         let orch = env().await;
         carried_by_codex(&orch).await;
         cairn_core::internal::runs::durable_suspend::testing::seed_direct(&orch, "steer").await;
 
-        let request = McpCallbackRequest {
-            payload: declared_payload(),
-            tool_use_id: None,
-            ..call_request(json!({}))
-        };
-        assert!(known_own_call(&orch, &request));
-        assert!(!request.is_model_facing());
+        let request = script_request(declared_payload());
         let control = BatchControl::new(false);
         control.prepared_for_steering.notify_one();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -13689,6 +13810,8 @@ pub(crate) mod host_batch_tests {
         })
         .await
         .expect("past grace the unparkable call has its durable batch row");
+        let steering = set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation()));
+        assert!(steering.is_empty());
         assert!(control.steered_by().is_none());
         assert!(!call.is_finished());
         assert!(tx.send(batch_answer("the script's real result")).is_ok());
