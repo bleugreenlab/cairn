@@ -829,10 +829,10 @@ pub fn remote_bookmark_target(
 
 pub(crate) fn snapshot_remote(store: &Path, remote: &str) -> Result<RemoteSnapshot, String> {
     futures::executor::block_on(async {
-        let repo = crate::load_repo_at_head(store)
+        let settled = crate::repo_cache::settled_view(store)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(remote_state(repo.view(), remote))
+        Ok(remote_state(&settled.view, remote))
     })
 }
 

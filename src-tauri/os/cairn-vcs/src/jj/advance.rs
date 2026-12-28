@@ -409,27 +409,15 @@ fn capture_replay_typed(
     })?;
     let lease = super::object_lease::ObjectLease::acquire(&git_dir)
         .map_err(AdvanceCaptureError::Repository)?;
-    let workspace = crate::load_workspace(store).map_err(AdvanceCaptureError::Repository)?;
-    let loader = workspace.repo_loader();
-    let repo = futures::executor::block_on(async {
-        let operation = match crate::settled_head_of(
-            workspace.repo_path(),
-            loader,
-            crate::AncestorHeads::Prune,
-        )
-        .await
-        .map_err(AdvanceCaptureError::Repository)?
-        {
-            crate::OperationHeads::Settled(operation) => operation,
-            crate::OperationHeads::Split(heads) => {
-                return Err(AdvanceCaptureError::UnsettledOperations { heads: heads.len() });
+    let repo =
+        futures::executor::block_on(crate::repo_cache::settled_repo(store)).map_err(|error| {
+            match error {
+                crate::CoordinateResolutionError::Unsettled { heads } => {
+                    AdvanceCaptureError::UnsettledOperations { heads: heads.len() }
+                }
+                error => AdvanceCaptureError::Repository(error.to_string()),
             }
-        };
-        loader
-            .load_at(&operation)
-            .await
-            .map_err(|error| AdvanceCaptureError::Repository(error.to_string()))
-    })?;
+        })?;
     let unresolved = |name: &str| AdvanceCaptureError::UnresolvedCoordinate { name: name.into() };
     let coordinate = AdvanceCoordinate {
         branch: branch.to_string(),

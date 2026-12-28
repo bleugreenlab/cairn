@@ -144,6 +144,136 @@ fn measure(calls: usize, cold: bool, store: &Path, mut read: impl FnMut()) -> Co
     }
 }
 
+const IMPORTED_COMMITS: usize = 20_000;
+
+fn build_large_store(path: &Path) -> (String, String) {
+    futures::executor::block_on(async {
+        Workspace::init_colocated_git(&settings(), path)
+            .await
+            .unwrap();
+    });
+    let mut stream = String::new();
+    for n in 1..=IMPORTED_COMMITS {
+        let message = format!("commit {n}");
+        stream.push_str(&format!(
+            "commit refs/heads/main\nmark :{n}\ncommitter Cairn Test <test@cairn.local> {} +0000\ndata {}\n{message}\n",
+            1_700_000_000 + n,
+            message.len()
+        ));
+    }
+    let git = |args: &[&str], input: &str| {
+        use std::io::Write as _;
+        let mut child = cairn_platform::env::git()
+            .current_dir(path)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    git(&["fast-import", "--quiet"], &stream);
+    let tip = git(&["rev-parse", "main"], "");
+    let first = git(&["rev-list", "--max-parents=0", "main"], "");
+    commit_with(path, |repo| {
+        let id = jj_lib::backend::CommitId::try_from_hex(&tip).unwrap();
+        let commit = repo.store().get_commit(&id).unwrap();
+        futures::executor::block_on(repo.add_head(&commit)).unwrap();
+        repo.set_local_bookmark_target(RefName::new("main"), RefTarget::normal(id));
+    });
+    (first, tip)
+}
+
+fn commit_with(store: &Path, change: impl FnOnce(&mut jj_lib::repo::MutableRepo)) {
+    let workspace = Workspace::load(
+        &settings(),
+        store,
+        &jj_lib::repo::StoreFactories::default(),
+        &jj_lib::workspace::default_working_copy_factories(),
+    )
+    .unwrap();
+    let repo = futures::executor::block_on(workspace.repo_loader().load_at_head()).unwrap();
+    let mut tx = repo.start_transaction();
+    change(tx.repo_mut());
+    futures::executor::block_on(tx.commit("change")).unwrap();
+}
+
+fn largest_file(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap())
+        .filter(std::fs::Metadata::is_file)
+        .map(|metadata| metadata.len())
+        .max()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn reopening_or_advancing_a_store_copies_neither_its_metadata_table_nor_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path();
+    let (first, tip) = build_large_store(store);
+    let table = largest_file(&store.join(".jj/repo/store/extra"));
+    let index = largest_file(&store.join(".jj/repo/index/segments"));
+    assert!(
+        table.min(index) > 512 * 1024,
+        "table {table} and index {index} are too small to tell a copy from other work"
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let read = || {
+        let stamp = runtime
+            .block_on(cairn_vcs::commit_stamp(store, &tip, Some(&first)))
+            .unwrap();
+        assert_eq!(stamp.contains, Some(true));
+    };
+    let mut costs = Vec::new();
+    let mut cost = |what: &'static str, bound: u64| {
+        let cost = measure(1, false, store, read);
+        println!(
+            "{what}: {} bytes in {:?} (table {table}, index {index})",
+            cost.bytes_per_call, cost.time_per_call
+        );
+        costs.push((what, cost.bytes_per_call, bound));
+    };
+    read();
+
+    commit_with(store, |repo| {
+        repo.set_local_bookmark_target(
+            RefName::new("advanced"),
+            RefTarget::normal(jj_lib::backend::CommitId::try_from_hex(&first).unwrap()),
+        );
+    });
+    cost("after an operation advance", index);
+
+    let pack = cairn_vcs::jj::store_git_dir(store)
+        .unwrap()
+        .join("objects/pack/landed.keep");
+    std::fs::write(&pack, "").unwrap();
+    cost("after a pack-directory change", table.min(index));
+
+    cairn_vcs::forget_cached_store(store);
+    cost("after a cold open", table.min(index));
+    for (what, bytes, bound) in costs {
+        assert!(
+            bytes < bound,
+            "{what} a read allocated {bytes} bytes, at least the {bound} of a segment it must not copy"
+        );
+    }
+}
+
 #[test]
 fn a_warm_read_allocates_a_fiftieth_of_a_cold_one() {
     let dir = tempfile::tempdir().unwrap();

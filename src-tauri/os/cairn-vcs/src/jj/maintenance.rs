@@ -12,6 +12,7 @@ use jj_lib::operation::Operation;
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::stacked_table::TableStore;
 
+use super::index_files::{self, FileFootprint};
 use super::packed_refs::{with_packed_refs_patience, PackedRefs};
 
 const NO_GC_REF_PREFIX: &str = "refs/jj/keep/";
@@ -1047,14 +1048,20 @@ pub struct StoreGarbageCollection {
     pub keep_refs_removed: u64,
     pub keep_refs_created: u64,
     pub keep_refs_locked: u64,
+    pub metadata_before: FileFootprint,
+    pub metadata_after: FileFootprint,
+    pub index_before: FileFootprint,
+    pub index_after: FileFootprint,
+    pub index_links_removed: u64,
     pub op_store_gc: Duration,
     pub ref_phase: Duration,
+    pub segment_phase: Duration,
 }
 
 pub fn collect_store_garbage(
     store: &Path,
     op_store_newer: SystemTime,
-    extras_newer: SystemTime,
+    segments_newer: SystemTime,
     keep_refs_newer: SystemTime,
 ) -> Result<StoreGarbageCollection, String> {
     let _reclamation = super::object_lease::Reclamation::for_store(
@@ -1064,7 +1071,7 @@ pub fn collect_store_garbage(
     let collected = block_on(collect_store_garbage_inner(
         store,
         op_store_newer,
-        extras_newer,
+        segments_newer,
         keep_refs_newer,
     ));
     // WHY: the collection deletes operations and metadata a cached loader may hold.
@@ -1075,7 +1082,7 @@ pub fn collect_store_garbage(
 async fn collect_store_garbage_inner(
     store: &Path,
     op_store_newer: SystemTime,
-    extras_newer: SystemTime,
+    segments_newer: SystemTime,
     keep_refs_newer: SystemTime,
 ) -> Result<StoreGarbageCollection, String> {
     let git_dir = store_git_dir(store)
@@ -1111,17 +1118,28 @@ async fn collect_store_garbage_inner(
         .collect();
     report.index_heads = heads.len() as u64;
     recreate_keep_refs(store, &git_dir, &heads, keep_refs_newer, &mut report)?;
-    let extras = TableStore::load(
-        store.join(".jj").join("repo").join("store").join("extra"),
-        COMMIT_ID_LENGTH,
-    );
+    report.ref_phase = started.elapsed();
+
+    let started = Instant::now();
+    let extras_dir = store.join(".jj").join("repo").join("store").join("extra");
+    report.metadata_before = FileFootprint::measure(&extras_dir);
+    let extras = TableStore::load(extras_dir.clone(), COMMIT_ID_LENGTH);
     let extras_head = extras
         .get_head()
         .map_err(|error| format!("read the commit metadata table: {error}"))?;
     extras
-        .gc(&extras_head, extras_newer)
+        .gc(&extras_head, segments_newer)
         .map_err(|error| format!("collect the commit metadata table: {error}"))?;
-    report.ref_phase = started.elapsed();
+    report.metadata_after = FileFootprint::measure(&extras_dir);
+
+    report.index_before = index_files::measure_index(store);
+    report.index_links_removed = index_files::remove_dead_links(
+        store,
+        &repo.op_store().root_operation_id().hex(),
+        segments_newer,
+    )?;
+    report.index_after = index_files::measure_index(store);
+    report.segment_phase = started.elapsed();
     Ok(report)
 }
 
@@ -2792,6 +2810,108 @@ mod tests {
         assert!(gc.op_store_bytes_before > gc.op_store_bytes_after, "{gc:?}");
         assert!(gc.operations_before > gc.operations_after, "{gc:?}");
         fx.jj(&["log", "-r", "all()", "--no-graph"]);
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn the_collection_drops_dead_links_and_superseded_metadata_and_nothing_reindexes() {
+        let Some(fx) = Fixture::new() else {
+            eprintln!("skipping index collection test: jj not resolvable");
+            return;
+        };
+        let cutoff = cut_after_rewrites(&fx);
+        write_operations(&fx.store, 5, "inside the window");
+        let commits = all_commits(&fx);
+        truncate(&fx.store, cutoff, far_deadline()).unwrap();
+        write_operations(&fx.store, 3, "after the truncation");
+        let repo = fx.store.join(".jj/repo");
+        let (links, segments) = (repo.join("index/op_links"), repo.join("index/segments"));
+        let extra = repo.join("store/extra");
+        let abandoned = file_names(&links)
+            .difference(&file_names(&repo.join("op_store/operations")))
+            .count();
+        assert_eq!(
+            abandoned, 1,
+            "precondition: only the root has no operation file"
+        );
+
+        let future = SystemTime::now() + Duration::from_secs(60);
+        let past = SystemTime::now() - DAY;
+        let (links_before, segments_before) = (file_names(&links), file_names(&segments));
+        let young = collect_store_garbage(&fx.store, future, past, future).unwrap();
+        assert_eq!(young.index_links_removed, 0);
+        assert_eq!(young.metadata_before, young.metadata_after);
+        assert_eq!(file_names(&links), links_before);
+        assert_eq!(file_names(&segments), segments_before);
+
+        let gc = collect_store_garbage(&fx.store, future, future, future).unwrap();
+        assert!(gc.index_links_removed > 0, "{gc:?}");
+        assert_eq!(
+            gc.index_before.files - gc.index_after.files,
+            gc.index_links_removed
+        );
+        assert_eq!(file_names(&segments), segments_before);
+        assert!(gc.metadata_after.files < gc.metadata_before.files, "{gc:?}");
+        assert_eq!(gc.metadata_after, FileFootprint::measure(&extra));
+        let root = "0".repeat(128);
+        let mut retained = file_names(&repo.join("op_store/operations"));
+        retained.insert(root.clone());
+        let links_after = file_names(&links);
+        assert!(links_after.is_subset(&retained));
+        assert!(links_after.contains(&root));
+        assert!(links_after.contains(&op_heads(&fx.store)[0]));
+
+        let segments_after = file_names(&segments);
+        block_on(async {
+            let workspace = crate::load_workspace(&fx.store)?;
+            let loader = workspace.repo_loader();
+            for link in &links_after {
+                let id = jj_lib::op_store::OperationId::try_from_hex(link).unwrap();
+                let operation = loader.load_operation(&id).await.unwrap();
+                loader.load_at(&operation).await.unwrap();
+            }
+            let head = load_repo(&fx.store).await?;
+            for commit in &commits {
+                let id = jj_lib::backend::CommitId::try_from_hex(commit).unwrap();
+                assert!(head.index().has_id(&id).unwrap(), "{commit} is not indexed");
+                head.store().get_commit(&id).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            file_names(&segments),
+            segments_after,
+            "no load rebuilt the index"
+        );
+        assert_eq!(file_names(&links), links_after);
+        fx.jj(&["log", "-r", "all()", "--no-graph"]);
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_backup_reading_the_store_defers_the_segment_collection() {
+        let Some(fx) = Fixture::new() else {
+            eprintln!("skipping backup overlap test: jj not resolvable");
+            return;
+        };
+        write_operations(&fx.store, 5, "indexed");
+        cut_after_rewrites(&fx);
+        let extra = fx.store.join(".jj/repo/store/extra");
+        let before = file_names(&extra);
+        let future = SystemTime::now() + Duration::from_secs(60);
+
+        let reader = super::super::StableStoreReader::for_store(&fx.store).unwrap();
+        let error = collect_store_garbage(&fx.store, future, future, future).unwrap_err();
+        assert!(
+            error.starts_with(super::super::RECLAMATION_DEFERRED),
+            "{error}"
+        );
+        assert_eq!(file_names(&extra), before);
+        drop(reader);
+
+        collect_store_garbage(&fx.store, future, future, future).unwrap();
+        assert!(file_names(&extra).len() < before.len());
     }
 
     fn age_op_store(store: &Path, age: Duration) {

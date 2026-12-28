@@ -45,6 +45,10 @@ const BOOKMARK_BUDGET: Duration = Duration::from_secs(15 * 60);
 const BOOKMARK_SLICE: usize = 100;
 const BOOKMARK_RESERVE_WAIT: Duration = Duration::from_millis(200);
 
+// WHY: a superseded metadata segment holds nothing its successor lacks, and an index link is
+// useless without its operation, so this only has to outlast a process still opening one.
+const SEGMENT_GRACE: Duration = Duration::from_secs(DAY);
+
 const KEEP_REF_GRACE: Duration = Duration::from_secs(60 * 60);
 
 const CHECK_REF_GRACE: Duration = Duration::from_secs(60 * 60);
@@ -766,7 +770,7 @@ async fn run_prune(
             cairn_core_base::jj::collect_store_garbage(
                 &store,
                 now - OP_STORE_GC_GRACE,
-                now - RETENTION,
+                now - SEGMENT_GRACE,
                 now - KEEP_REF_GRACE,
             )
         }
@@ -996,15 +1000,25 @@ fn prune_summary(store: &Path, report: &PruneReport) -> String {
     }
     if let Some(gc) = &report.gc {
         parts.push(format!(
-            "abandoned {} operation(s), deleted {} view(s) freeing {} (op-store gc {:.1}s, keep \
-             refs and commit metadata {:.1}s, without the lock)",
+            "abandoned {} operation(s), deleted {} view(s) freeing {}, {} metadata file(s) freeing \
+             {} and {} index link(s) (op-store gc {:.1}s, keep refs {:.1}s, metadata \
+             and index {:.1}s, without the lock)",
             gc.operations_before.saturating_sub(gc.operations_after),
             gc.views_before.saturating_sub(gc.views_after),
             mib(gc
                 .op_store_bytes_before
                 .saturating_sub(gc.op_store_bytes_after)),
+            gc.metadata_before
+                .files
+                .saturating_sub(gc.metadata_after.files),
+            mib(gc
+                .metadata_before
+                .bytes
+                .saturating_sub(gc.metadata_after.bytes)),
+            gc.index_links_removed,
             gc.op_store_gc.as_secs_f64(),
-            gc.ref_phase.as_secs_f64()
+            gc.ref_phase.as_secs_f64(),
+            gc.segment_phase.as_secs_f64()
         ));
     }
     format!(
@@ -1775,6 +1789,16 @@ async fn record_prune(
             "op_store_bytes_after": gc.op_store_bytes_after,
             "op_store_gc_ms": gc.op_store_gc.as_millis() as u64,
             "ref_phase_ms": gc.ref_phase.as_millis() as u64,
+            "metadata_files_before": gc.metadata_before.files,
+            "metadata_files_after": gc.metadata_after.files,
+            "metadata_bytes_before": gc.metadata_before.bytes,
+            "metadata_bytes_after": gc.metadata_after.bytes,
+            "index_files_before": gc.index_before.files,
+            "index_files_after": gc.index_after.files,
+            "index_bytes_before": gc.index_before.bytes,
+            "index_bytes_after": gc.index_after.bytes,
+            "index_links_removed": gc.index_links_removed,
+            "segment_phase_ms": gc.segment_phase.as_millis() as u64,
         })),
         "objects": match (&report.reclaim, &report.reclaim_skipped, &report.reclaim_failed) {
             (Some(reclaim), _, _) => json!({

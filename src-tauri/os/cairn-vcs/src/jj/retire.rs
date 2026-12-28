@@ -2,6 +2,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{RefName, RemoteRefSymbol};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use jj_lib::view::View;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,16 +25,20 @@ pub enum Retirement {
 
 pub fn read_local_branch_state(store: &Path, branch: &str) -> Result<LocalBranchState, String> {
     block_on(async {
-        let repo = settled_repo(store).await?;
-        state_at(&repo, store, branch)
+        let settled = crate::repo_cache::settled_view(store)
+            .await
+            .map_err(unsettled)?;
+        state_at(&settled.view, store, branch)
     })
 }
 
 pub fn local_bookmark_names(store: &Path) -> Result<std::collections::BTreeSet<String>, String> {
     block_on(async {
-        let repo = settled_repo(store).await?;
-        Ok(repo
-            .view()
+        let settled = crate::repo_cache::settled_view(store)
+            .await
+            .map_err(unsettled)?;
+        Ok(settled
+            .view
             .local_bookmarks()
             .map(|(name, _)| name.as_str().to_owned())
             .collect())
@@ -49,7 +54,7 @@ pub fn retire_bookmark_expecting(
 ) -> Result<Retirement, String> {
     block_on(async {
         let repo = settled_repo(store).await?;
-        let now = state_at(&repo, store, branch)?;
+        let now = state_at(repo.view(), store, branch)?;
         if now.bookmark != expected.bookmark || now.git_ref != expected.git_ref {
             return Ok(Retirement::Refused(format!(
                 "`{branch}` moved since it was judged (bookmark {:?} -> {:?}, git ref {:?} -> {:?})",
@@ -93,7 +98,7 @@ pub fn create_bookmark_expecting_absent(
         .ok_or_else(|| format!("`{commit}` is not a full hexadecimal commit id"))?;
     block_on(async {
         let repo = settled_repo(store).await?;
-        let now = state_at(&repo, store, branch)?;
+        let now = state_at(repo.view(), store, branch)?;
         if now.bookmark.is_some() || now.git_ref.is_some() {
             return Err(format!(
                 "`{branch}` already exists (bookmark {:?}, git ref {:?}), so it was not created",
@@ -124,27 +129,27 @@ pub fn create_bookmark_expecting_absent(
 async fn settled_repo(store: &Path) -> Result<Arc<ReadonlyRepo>, String> {
     crate::repo_cache::settled_repo(store)
         .await
-        .map_err(|error| match error {
-            crate::CoordinateResolutionError::Unsettled { heads } => format!(
-                "the store has {} operation heads; a branch is retired only from one settled \
-                 operation",
-                heads.len()
-            ),
-            error => format!("load the store at its operation: {error}"),
-        })
+        .map_err(unsettled)
 }
 
-fn state_at(repo: &ReadonlyRepo, store: &Path, branch: &str) -> Result<LocalBranchState, String> {
-    let bookmark = match repo
-        .view()
-        .get_local_bookmark(RefName::new(branch))
-        .as_resolved()
-    {
+fn unsettled(error: crate::CoordinateResolutionError) -> String {
+    match error {
+        crate::CoordinateResolutionError::Unsettled { heads } => format!(
+            "the store has {} operation heads; a branch is retired only from one settled \
+             operation",
+            heads.len()
+        ),
+        error => format!("load the store at its operation: {error}"),
+    }
+}
+
+fn state_at(view: &View, store: &Path, branch: &str) -> Result<LocalBranchState, String> {
+    let bookmark = match view.get_local_bookmark(RefName::new(branch)).as_resolved() {
         Some(Some(id)) => Some(id.hex()),
         Some(None) => None,
         None => return Err(format!("the bookmark `{branch}` is conflicted")),
     };
-    let origin = repo.view().get_remote_bookmark(RemoteRefSymbol {
+    let origin = view.get_remote_bookmark(RemoteRefSymbol {
         name: branch.as_ref(),
         remote: "origin".as_ref(),
     });

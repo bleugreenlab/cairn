@@ -232,23 +232,24 @@ pub fn find_keyed_publication(
         .build()
         .map_err(|error| format!("start publication lookup runtime: {error}"))?
         .block_on(async {
-            let settings = jj_settings(None)?;
-            let stores = StoreFactories::default();
-            let mut working_copies: WorkingCopyFactories = HashMap::new();
-            working_copies.insert(
-                LocalWorkingCopy::name().to_string(),
-                Box::new(LocalWorkingCopyFactory {}),
-            );
-            let workspace = Workspace::load(&settings, repository_path, &stores, &working_copies)
-                .map_err(|error| {
-                format!("load repository for a publication lookup: {error}")
-            })?;
-            let repo = workspace
-                .repo_loader()
-                .load_at_head()
-                .await
-                .map_err(|error| format!("load operation for a publication lookup: {error}"))?;
-            let head = repo.operation().clone();
+            let head = match repo_cache::settled_view(repository_path).await {
+                Ok(settled) => settled.operation,
+                // WHY: a publication on either side of a split log must be found, so this merges.
+                Err(CoordinateResolutionError::Unsettled { .. }) => {
+                    load_workspace(repository_path)?
+                        .repo_loader()
+                        .load_at_head()
+                        .await
+                        .map_err(|error| {
+                            format!("load operation for a publication lookup: {error}")
+                        })?
+                        .operation()
+                        .clone()
+                }
+                Err(error) => {
+                    return Err(format!("load repository for a publication lookup: {error}"))
+                }
+            };
             let operations = jj_lib::op_walk::walk_ancestors(std::slice::from_ref(&head));
             let mut operations = std::pin::pin!(operations);
             while let Some(operation) = operations.next().await {

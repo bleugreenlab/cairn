@@ -756,10 +756,10 @@ fn commits_in_process(store: &Path, revs: &[&str]) -> Option<Vec<Commit>> {
         .iter()
         .map(|rev| CommitId::try_from_hex(rev).filter(|_| !rev.is_empty()))
         .collect::<Option<Vec<_>>>()?;
-    let workspace = crate::load_workspace(store)
+    let cached = crate::repo_cache::store(store)
         .map_err(|error| log::debug!("merge sides are read through jj: {error}"))
         .ok()?;
-    let commits = workspace.repo_loader().store().clone();
+    let commits = cached.loader().store().clone();
     ids.iter()
         .map(|id| commits.get_commit(id))
         .collect::<Result<Vec<_>, _>>()

@@ -10,6 +10,7 @@ mod errors;
 mod export;
 mod heal;
 mod in_place;
+mod index_files;
 mod landing_gate;
 mod leased_push;
 mod maintenance;
@@ -46,6 +47,7 @@ pub use errors::*;
 pub use export::*;
 pub use heal::*;
 pub use in_place::in_place_blocking;
+pub use index_files::FileFootprint;
 pub use landing_gate::*;
 pub use leased_push::{
     advance_local_bookmark, confirm_leased_push, plan_divergence_merge, plan_upstream_merge,
