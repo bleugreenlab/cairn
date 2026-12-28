@@ -573,7 +573,8 @@ mod failure_contract_tests {
             | RunFailure::NotPublished(_)
             | RunFailure::Cancelled(_)
             | RunFailure::LostToRestart { .. }
-            | RunFailure::LostWithProcess { .. } => {}
+            | RunFailure::LostWithProcess { .. }
+            | RunFailure::Unreadable(_) => {}
         }
         vec![
             RunFailure::NotExecuted("its environment could not be reached (timeout).".to_string()),
@@ -588,7 +589,15 @@ mod failure_contract_tests {
                 detail: "cache checkpoint callback: runner refused.".to_string(),
                 commits: false,
             }),
-            RunFailure::NotPublished("their result could not be read back (eof).".to_string()),
+            RunFailure::NotPublished("disk full.".to_string()),
+            RunFailure::Unreadable(UnreadableResult {
+                error: "eof".to_string(),
+                commit: None,
+            }),
+            RunFailure::Unreadable(UnreadableResult {
+                error: "eof".to_string(),
+                commit: Some(CommitLanding::NotLanded),
+            }),
             RunFailure::Cancelled(None),
             RunFailure::Cancelled(Some("it exceeded the 6-hour ceiling for a single `run` batch and was killed. A process meant to keep running belongs in a terminal: `write cairn:~/terminal/<slug>`.".to_string())),
             RunFailure::LostToRestart { commits: true },
@@ -627,10 +636,8 @@ mod failure_contract_tests {
             "RUN_CANCELLED",
         ] {
             let expected = match identifier {
-                "RUN_OUTCOME_UNKNOWN" => 4,
-                "RUN_CANCELLED" => 3,
-                "RUN_NOT_EXECUTED" => 3,
-                _ => 2,
+                "RUN_OUTCOME_UNKNOWN" => 5,
+                _ => 3,
             };
             assert_eq!(
                 production.matches(identifier).count(),

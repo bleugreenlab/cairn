@@ -4,8 +4,8 @@ use super::output::{
     run_envelope, run_envelope_with_data, run_structure_bytes, water_fill_budgets, RunOutputBudget,
 };
 use super::records::{
-    BatchResidence, PersistedSettlement, RunBatchSettlement, SnapshotAttribution, RUN_CANCELLED,
-    RUN_NOT_EXECUTED, RUN_NOT_PUBLISHED, RUN_OUTCOME_UNKNOWN,
+    BatchResidence, CommitLanding, PersistedSettlement, RunBatchSettlement, SnapshotAttribution,
+    RUN_CANCELLED, RUN_NOT_EXECUTED, RUN_NOT_PUBLISHED, RUN_OUTCOME_UNKNOWN,
 };
 use super::types::{ItemOutcome, RunPayload};
 use super::{detached, held, pace};
@@ -14,8 +14,8 @@ use crate::fleet::placement_default::with_default_suffix;
 use crate::fleet::{CellOutcome, CellRequest};
 use crate::orchestrator::Orchestrator;
 use crate::runs::publication::{
-    climb_landing_rungs, finalize_delta_receipt, logical_commit_barrier, LandingRungs,
-    RoutedLanding, SealedPublication, SlotPublication, SlotPublicationError,
+    batch_landing, climb_landing_rungs, finalize_delta_receipt, logical_commit_barrier,
+    LandingRungs, RoutedLanding, SealedPublication, SlotPublication, SlotPublicationError,
     SlotPublicationOutcome,
 };
 use cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
@@ -33,6 +33,39 @@ pub enum RunFailure {
     Cancelled(Option<String>),
     LostToRestart { commits: bool },
     LostWithProcess { commits: bool, opening: String },
+    Unreadable(UnreadableResult),
+}
+
+pub struct UnreadableResult {
+    pub error: String,
+    pub commit: Option<CommitLanding>,
+}
+
+impl UnreadableResult {
+    fn text(&self) -> String {
+        let error = &self.error;
+        let consequence = match &self.commit {
+            Some(CommitLanding::NotLanded) => {
+                return format!(
+                    "{RUN_NOT_PUBLISHED}: their result could not be read back ({error}). Nothing the batch made is on the branch. Check what else its commands did, then re-run it with its commit_msg to publish its changes."
+                )
+            }
+            None => "The batch committed nothing. Its commands may have had other effects, so check for them before re-running it.".to_string(),
+            Some(CommitLanding::Unknown) => what_a_lost_batch_landed(true).to_string(),
+            Some(CommitLanding::Landed(head)) => format!(
+                "Its changes are already on the branch, so do not re-run it to commit them.\n\n{}",
+                commit_barrier::committed_changes_line(commit_barrier::CommittedChanges {
+                    sha: head,
+                    stat: None,
+                    item_failed: false,
+                    notes: vec!["an earlier Cairn process published this batch before it ended".into()],
+                })
+            ),
+        };
+        format!(
+            "{RUN_OUTCOME_UNKNOWN}: its commands ran, but their result could not be read back ({error}). {consequence}"
+        )
+    }
 }
 
 fn what_a_lost_batch_landed(commits: bool) -> &'static str {
@@ -52,7 +85,7 @@ impl RunFailure {
             | Self::DispatchedWithoutResult(_)
             | Self::LostToRestart { .. }
             | Self::LostWithProcess { .. } => RunItemEnd::Lost,
-            Self::NotPublished(_) => RunItemEnd::Exited,
+            Self::NotPublished(_) | Self::Unreadable(_) => RunItemEnd::Exited,
             Self::Cancelled(_) => RunItemEnd::Cancelled,
         })
     }
@@ -84,6 +117,7 @@ impl RunFailure {
                 "{RUN_OUTCOME_UNKNOWN}: {opening} {}",
                 what_a_lost_batch_landed(*commits)
             ),
+            Self::Unreadable(result) => result.text(),
         }
     }
 }
@@ -556,6 +590,7 @@ pub async fn settle_routed_run_batch(
         );
     }
     let CellOutcome::Completed {
+        request_id,
         attempt_id,
         output,
         mutation_delta,
@@ -685,9 +720,14 @@ pub async fn settle_routed_run_batch(
                 (outcomes, mutation_delta, tracked_modifications, attribution)
             }
             Err(error) => {
-                let failure = RunFailure::NotPublished(format!(
-                    "their result could not be read back ({error})."
-                ));
+                let commit = match (settlement.commit_msg.as_ref(), mutation_delta.as_ref()) {
+                    (Some(_), Some(_)) => Some(settlement.earlier_landing(&request_id).await),
+                    _ => None,
+                };
+                let failure = RunFailure::Unreadable(UnreadableResult {
+                    error: error.to_string(),
+                    commit,
+                });
                 let checkout = metadata.checkout_settlement.as_ref();
                 let mut text = failure.text();
                 for note in checkout_notes(
@@ -723,6 +763,31 @@ pub async fn settle_routed_run_batch(
         settled.text.push_str(&attribution);
     }
     settled
+}
+
+impl RunBatchSettlement {
+    async fn earlier_landing(&self, request_id: &str) -> CommitLanding {
+        let Some(since) = self.prior_publication_since_ms else {
+            return CommitLanding::NotLanded;
+        };
+        match self.logical_resolution.as_ref() {
+            Some(resolution) => {
+                batch_landing(
+                    &resolution.repository_path,
+                    &resolution.rev,
+                    request_id,
+                    since,
+                )
+                .await
+            }
+            None => CommitLanding::Unknown,
+        }
+    }
+}
+
+pub(super) fn unreadable_output(outcome: &CellOutcome) -> bool {
+    matches!(outcome, CellOutcome::Completed { output, .. }
+        if serde_json::from_str::<Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>>(output).is_err())
 }
 
 async fn compile_footer(
@@ -993,13 +1058,18 @@ pub(crate) fn compose_adopted_result(
             let body = compose_run_output(&outcomes, budget).output();
             (outcomes, body)
         }
-        Err(error) => (
-            Vec::new(),
-            cairn_common::read::AnchoredText::new(
-                format!("(its output could not be read back: {error})"),
-                Vec::new(),
-            ),
-        ),
+        Err(error) => {
+            let failure = RunFailure::Unreadable(UnreadableResult {
+                error: error.to_string(),
+                commit: mutation_delta.as_ref().map(|_| CommitLanding::Unknown),
+            });
+            let settled = SettledRunBatch::failure(
+                format!("{}\n\n{}{notes}", failure.text(), adopted_ran_on(machine)),
+                failure.status(),
+            )
+            .with_checkout_settlement(checkout);
+            return (settled.text, settled.verdict);
+        }
     };
     if composed.is_empty() {
         composed.push_str("(no output)");

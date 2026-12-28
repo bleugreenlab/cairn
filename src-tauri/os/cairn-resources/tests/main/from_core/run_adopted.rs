@@ -77,16 +77,19 @@ async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
         outcome_json: "{}".into(),
         state: "publishing".into(),
         report: None,
+        verdict: None,
     };
-    let sealed = record_settlement(&db, &row, "incarnation", "completed")
+    let sealed = record_settlement(&db, &row, "incarnation", "succeeded", "completed")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(sealed, format!("completed\n\nNote: {note}."));
-    assert!(record_settlement(&db, &row, "incarnation", "different")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        record_settlement(&db, &row, "incarnation", "succeeded", "different")
+            .await
+            .unwrap()
+            .is_none()
+    );
     db.execute("UPDATE agent_waits SET condition_json=json_remove(condition_json,'$.settlement.late_cancel') WHERE id='wait-note'", ()).await.unwrap();
     detached::record_publication_cancel(&db, "parked-note", "after-seal")
         .await

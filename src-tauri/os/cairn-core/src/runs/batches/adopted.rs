@@ -21,7 +21,7 @@ const REAUTHORIZE_BOUND: Duration = Duration::from_secs(120);
 
 // WHY: The row is written before the batch settles, so this window only absorbs
 // clock skew between the store's operation log and the database.
-const PUBLICATION_LOOKBACK_MS: i64 = 10 * 60 * 1000;
+pub(super) const PUBLICATION_LOOKBACK_MS: i64 = 10 * 60 * 1000;
 
 #[doc(hidden)]
 pub struct AdoptionState {
@@ -368,7 +368,8 @@ pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
         orch.adoption.undecided.lock().unwrap().push(result);
         return Adoption::Undecided;
     }
-    let late = late_report_of(&detached::handle_for(orch, &request_id).await, &result);
+    let handle = detached::handle_for(orch, &request_id).await;
+    let late = late_report_of(&handle, &result.outcome, &machine);
     for db in orch.db.all_dbs().await {
         settle_captures(orch, &db, &request_id, &attempt_id, &result.outcome).await;
         match detached::report_late(orch, &db, &request_id, &late, &result.outcome).await {
@@ -394,10 +395,9 @@ pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
     Adoption::Unclaimed
 }
 
-fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport {
-    let (_, verdict) =
-        super::settlement::compose_adopted_result(handle, &result.outcome, &result.machine, None);
-    let (commit, checkout_settlement) = match &result.outcome {
+fn late_report_of(handle: &str, outcome: &CellOutcome, machine: &str) -> detached::LateReport {
+    let (_, verdict) = super::settlement::compose_adopted_result(handle, outcome, machine, None);
+    let (commit, checkout_settlement) = match outcome {
         CellOutcome::Completed {
             mutation_delta,
             metadata,
@@ -412,9 +412,10 @@ fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport 
     };
     detached::LateReport {
         verdict,
-        machine: result.machine.clone(),
+        machine: machine.to_string(),
         received_ms: chrono::Utc::now().timestamp_millis(),
         commit,
+        landing: Default::default(),
         checkout_settlement,
         compile_footer: String::new(),
     }
@@ -428,9 +429,10 @@ pub struct AdoptedRow {
     pub outcome_json: String,
     pub state: String,
     pub report: Option<String>,
+    pub verdict: Option<String>,
 }
 
-const OPEN_ROWS: &str = "SELECT request_id,attempt_id,executor_id,machine,outcome_json,state,report FROM run_batch_adopted_outcomes WHERE state <> 'delivered'";
+const OPEN_ROWS: &str = "SELECT request_id,attempt_id,executor_id,machine,outcome_json,state,report,verdict FROM run_batch_adopted_outcomes WHERE state <> 'delivered'";
 
 fn adopted_row(row: &cairn_db::turso::Row) -> DbResult<AdoptedRow> {
     Ok(AdoptedRow {
@@ -441,6 +443,7 @@ fn adopted_row(row: &cairn_db::turso::Row) -> DbResult<AdoptedRow> {
         outcome_json: row.text(4)?,
         state: row.text(5)?,
         report: row.opt_text(6)?,
+        verdict: row.opt_text(7)?,
     })
 }
 
@@ -491,27 +494,18 @@ enum Interrupted {
     Retry(String),
 }
 
-fn recorded_verdict(row: &AdoptedRow, text: &str) -> String {
-    match serde_json::from_str::<CellOutcome>(&row.outcome_json) {
-        Ok(CellOutcome::Completed { metadata, .. })
-            if metadata
-                .checkout_settlement
-                .as_ref()
-                .is_some_and(|checkout| checkout.has_failure()) =>
-        {
-            detached::CHECKOUT_SETTLEMENT_FAILED_VERDICT.into()
-        }
-        _ => detached::verdict_from_text(text),
-    }
-}
-
 async fn drive_row(orch: &Orchestrator, db: &Arc<LocalDb>, row: AdoptedRow) {
     let incarnation = orch.adoption.incarnation.clone();
     if row.state == "published" {
         let text = row.report.clone().unwrap_or_default();
         orch.fleet
             .send_result_ack(&row.executor_id, &row.request_id, &row.attempt_id);
-        deliver(orch, db, &row, &recorded_verdict(&row, &text), &text).await;
+        // WHY: a row published by a build older than the verdict column holds only its text.
+        let verdict = row
+            .verdict
+            .clone()
+            .unwrap_or_else(|| detached::verdict_from_text(&text));
+        deliver(orch, db, &row, &verdict, &text).await;
         return;
     }
     let claimed = db
@@ -559,7 +553,7 @@ async fn drive_row(orch: &Orchestrator, db: &Arc<LocalDb>, row: AdoptedRow) {
             return;
         }
     };
-    let recorded = record_settlement(db, &row, &incarnation, &text).await;
+    let recorded = record_settlement(db, &row, &incarnation, &verdict, &text).await;
     let mut text = text;
     match recorded {
         Ok(Some(report)) => {
@@ -585,6 +579,7 @@ pub async fn record_settlement(
     db: &LocalDb,
     row: &AdoptedRow,
     incarnation: &str,
+    verdict: &str,
     text: &str,
 ) -> DbResult<Option<String>> {
     let values = (
@@ -593,9 +588,10 @@ pub async fn record_settlement(
         incarnation.to_string(),
         text.to_string(),
         cairn_core_base::git::commit_report::run_commit_sha(text),
+        verdict.to_string(),
     );
     db.write(move |c| {
-        let (request_id, attempt_id, incarnation, text, commit) = values.clone();
+        let (request_id, attempt_id, incarnation, text, commit, verdict) = values.clone();
         Box::pin(async move {
             let wait_note = durable_suspend::active_run_batch_wait_conn(c, &request_id)
                 .await?
@@ -611,11 +607,11 @@ pub async fn record_settlement(
                  report=?3 || COALESCE(char(10) || char(10) || 'Note: ' || COALESCE(?7,
                    (SELECT json_extract(settlement_json,'$.late_cancel')
                     FROM run_batch_detached WHERE request_id=?1)) || '.',''),
-                 published_commit=?4,settled_ms=?5
+                 published_commit=?4,settled_ms=?5,verdict=?8
                  WHERE request_id=?1 AND attempt_id=?2 AND state='publishing' AND claimed_by_incarnation=?6
                  RETURNING report",
                 params![request_id.as_str(), attempt_id, text, commit.as_deref(),
-                    chrono::Utc::now().timestamp_millis(), incarnation, wait_note.as_deref()],
+                    chrono::Utc::now().timestamp_millis(), incarnation, wait_note.as_deref(), verdict],
             ).await?;
             match rows.next().await? {
                 Some(row) => Ok(Some(row.text(0)?)),
@@ -658,7 +654,7 @@ async fn settle(
             unpublished,
         ));
     };
-    if settlement.commits() {
+    if settlement.commits() && !super::settlement::unreadable_output(&outcome) {
         if let Err(reason) = recover_delta(orch, settlement, row, &mut outcome).await? {
             let (mut text, verdict) = super::settlement::compose_adopted_result(
                 &handle,
@@ -1460,6 +1456,18 @@ pub mod parked_cancel_testing {
         (orch, db)
     }
 
+    pub async fn report_late(
+        orch: &Orchestrator,
+        db: &LocalDb,
+        request_id: &str,
+        outcome: &CellOutcome,
+    ) -> bool {
+        let late = late_report_of(request_id, outcome, "fake executor");
+        detached::report_late(orch, db, request_id, &late, outcome)
+            .await
+            .unwrap()
+    }
+
     pub async fn park_condition(db: &LocalDb, wait_id: &str, condition: Condition) {
         let record = Record {
             id: wait_id.into(),
@@ -1602,6 +1610,7 @@ mod parked_cancel_tests {
             outcome_json,
             state: "publishing".into(),
             report: None,
+            verdict: None,
         }
     }
     fn cancelled_outcome(request_id: &str) -> CellOutcome {
@@ -1886,7 +1895,7 @@ mod parked_cancel_tests {
                 panic!("the result did not settle");
             };
             assert_eq!(verdict, "checkout settlement failed");
-            record_settlement(&db, &row, "incarnation", &text)
+            record_settlement(&db, &row, "incarnation", &verdict, &text)
                 .await
                 .unwrap()
                 .expect("the report is recorded before delivery");
@@ -1902,6 +1911,196 @@ mod parked_cancel_tests {
             assert!(
                 delivered.output.as_deref().unwrap().contains(RECOVERY_REF),
                 "{delivered:?}"
+            );
+        }
+    }
+
+    fn completed_with_output(id: &str, output: String, delta: Option<&str>) -> CellOutcome {
+        let mut outcome = completed_with(id, "", serde_json::json!({}), delta);
+        let CellOutcome::Completed { output: slot, .. } = &mut outcome else {
+            unreachable!()
+        };
+        *slot = output;
+        outcome
+    }
+
+    fn items_exiting(codes: &[i32]) -> String {
+        serde_json::Value::from_iter(codes.iter().map(|code| {
+            serde_json::json!({
+                "header": "shell", "body": "", "succeeded": *code == 0, "suspended": false,
+                "exitCode": code, "startedAtUnixMs": 100, "finishedAtUnixMs": 101, "durationMs": 1
+            })
+        }))
+        .to_string()
+    }
+
+    async fn row_state(db: &LocalDb, id: &str) -> Option<String> {
+        db.query_opt_text(
+            "SELECT state FROM run_batch_adopted_outcomes WHERE request_id=?1",
+            params![id],
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_result_recorded_before_a_restart_is_delivered_with_its_own_verdict() {
+        let id = "replayed-verdict";
+        for (codes, expected) in [
+            (&[0][..], "succeeded"),
+            (&[0, 1][..], "1 of 2 items failed"),
+        ] {
+            for parked in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let (orch, db) = fixture(root.path()).await;
+                if parked {
+                    park_condition(&db, "wait-replayed", without_settlement_record(id, false))
+                        .await;
+                    db.execute(
+                        "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,predecessor_id,created_at,updated_at) VALUES ('next','session-1','run-1','job-1',2,'yielded','initial','pred-turn',2,2)",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    detached::insert(
+                        &db,
+                        &detached::DetachedBatch {
+                            job_id: "job-1".into(),
+                            run_id: "run-1".into(),
+                            ..detached::testing::running(id)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                let row = adopted(
+                    &db,
+                    id,
+                    &completed_with_output(id, items_exiting(codes), None),
+                )
+                .await;
+                let Ok((text, verdict)) = settle(&orch, &db, &row).await else {
+                    panic!("the result did not settle");
+                };
+                assert_eq!(verdict, expected);
+                record_settlement(&db, &row, "incarnation", &verdict, &text)
+                    .await
+                    .unwrap()
+                    .expect("the report is recorded before delivery");
+
+                drive(&orch, id).await;
+
+                assert_eq!(row_state(&db, id).await.as_deref(), Some("delivered"));
+                if parked {
+                    let is_error = db
+                        .query_opt_i64(
+                            "SELECT resolution_is_error FROM agent_waits WHERE id='wait-replayed'",
+                            (),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        is_error,
+                        Some((expected != "succeeded") as i64),
+                        "{expected}"
+                    );
+                }
+                let delivered = detached::load(&db, id).await.unwrap().unwrap();
+                assert_eq!(delivered.verdict.as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_published_without_a_verdict_is_still_delivered() {
+        let id = "published-without-verdict";
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = fixture(root.path()).await;
+        detached::insert(
+            &db,
+            &detached::DetachedBatch {
+                job_id: "job-1".into(),
+                run_id: "run-1".into(),
+                ..detached::testing::running(id)
+            },
+        )
+        .await
+        .unwrap();
+        adopted(
+            &db,
+            id,
+            &completed_with_output(id, items_exiting(&[0]), None),
+        )
+        .await;
+        db.execute(
+            "UPDATE run_batch_adopted_outcomes SET state='published',report='the report' WHERE request_id=?1",
+            params![id],
+        )
+        .await
+        .unwrap();
+
+        drive(&orch, id).await;
+
+        assert_eq!(row_state(&db, id).await.as_deref(), Some("delivered"));
+        let delivered = detached::load(&db, id).await.unwrap().unwrap();
+        assert_eq!(delivered.state, detached::DetachedState::Settled);
+        assert_eq!(delivered.output.as_deref(), Some("the report"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_result_never_succeeds_or_denies_a_commit_it_cannot_rule_out() {
+        let id = "unreadable";
+        let sealed = "c".repeat(40);
+        let with_record =
+            |message| run_batch(id, PersistedSettlement::for_test(message, None, None));
+        for (label, claim, delta) in [
+            ("unclaimed", None, None),
+            (
+                "no commit",
+                Some(without_settlement_record(id, false)),
+                None,
+            ),
+            ("no commit, recorded", Some(with_record(None)), None),
+            (
+                "nothing to commit",
+                Some(with_record(Some("feat: it"))),
+                None,
+            ),
+            ("unclaimed commit", None, Some(sealed.as_str())),
+            (
+                "unrecorded commit",
+                Some(without_settlement_record(id, true)),
+                Some(sealed.as_str()),
+            ),
+            (
+                "commit with no known branch",
+                Some(with_record(Some("feat: it"))),
+                Some(sealed.as_str()),
+            ),
+        ] {
+            let (text, verdict) = settled_result(
+                claim,
+                id,
+                completed_with_output(id, "not json".into(), delta),
+            )
+            .await;
+            assert_eq!(verdict, "its outcome is unknown", "{label}: {text}");
+            assert!(
+                text.contains("result could not be read back"),
+                "{label}: {text}"
+            );
+            assert!(!text.contains("could not be published"), "{label}: {text}");
+            assert!(!text.contains("is on the branch"), "{label}: {text}");
+            assert_eq!(
+                text.contains("committed nothing"),
+                delta.is_none(),
+                "{label}: {text}"
+            );
+            assert_eq!(
+                text.contains("may have landed") && text.contains("cairn:@/vcs/log"),
+                delta.is_some(),
+                "{label}: {text}"
             );
         }
     }
@@ -1938,7 +2137,7 @@ mod parked_cancel_tests {
         let id = "adopted-failed-commit";
         let row = adopted(&db, id, &cancelled_outcome(id)).await;
         let report = "1 of 1 item failed: item 1 exited 1.\n\ngrep: \u{2713} Committed changes (abc1234)\n\n\u{26a0}\u{fe0f} Committed changes (0123abcd4567) +1/-1 — despite item failure";
-        let sealed = record_settlement(&db, &row, "incarnation", report)
+        let sealed = record_settlement(&db, &row, "incarnation", "failed", report)
             .await
             .unwrap()
             .unwrap();
@@ -2023,7 +2222,7 @@ mod parked_cancel_tests {
         drop(live);
         assert!(detached::live_control(id).is_none());
         let row = adopted(&db, id, &cancelled_outcome(id)).await;
-        let sealed = record_settlement(&db, &row, "incarnation", "completed")
+        let sealed = record_settlement(&db, &row, "incarnation", "succeeded", "completed")
             .await
             .unwrap()
             .unwrap();
@@ -2106,7 +2305,7 @@ mod parked_cancel_tests {
         assert!(batch.reason.contains(&note), "{}", batch.reason);
 
         let row = adopted(&db, id, &cancelled_outcome(id)).await;
-        let sealed = record_settlement(&db, &row, "incarnation", "completed")
+        let sealed = record_settlement(&db, &row, "incarnation", "succeeded", "completed")
             .await
             .unwrap()
             .unwrap();

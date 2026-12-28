@@ -547,6 +547,136 @@ pub mod slot_publication_testing {
         }
     }
 
+    #[cfg(test)]
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn an_unreadable_result_says_whether_its_commit_is_on_the_branch() {
+        use cairn_core_base::git::commit_report::run_commit_sha;
+
+        for landed in [false, true] {
+            let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+                eprintln!("skipping an_unreadable_result_says_whether: jj not resolvable");
+                return;
+            };
+            let orch = orchestrator(&fx).await;
+            seed_publisher_agent(&orch).await;
+            let batch = bind_adoptable_batch(
+                &orch,
+                &fx,
+                "run-feature",
+                FEATURE_JOB,
+                "32345678-1234-1234-1234-123456789abc",
+            )
+            .await;
+            let before = fx.bookmark();
+            let outcome = |output: String| CellOutcome::Completed {
+                request_id: batch.id.clone(),
+                attempt_id: batch.attempt.clone(),
+                exit_code: Some(0),
+                output,
+                timed_out: false,
+                metadata: serde_json::from_value(serde_json::json!({
+                    "slotId": "home", "cellEpoch": 7, "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+                }))
+                .unwrap(),
+                mutation_delta: Some(Box::new(cairn_common::executor_protocol::MutationDelta {
+                    base_commit: batch.base.clone(),
+                    delta_commit: fx.delta.delta_commit.clone(),
+                    upload_receipt: None,
+                })),
+                sandbox_denials: Vec::new(),
+                tracked_modifications: None,
+                node_scratch: None,
+            };
+            let settle = |output: String| {
+                settle_adopted_result_for_test(
+                    &orch,
+                    &batch.id,
+                    &batch.persisted,
+                    0,
+                    outcome(output),
+                    "fake executor",
+                )
+            };
+            let readable = serde_json::json!([{
+                "header": "true", "body": "", "succeeded": true, "suspended": false,
+                "exitCode": 0, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+            }])
+            .to_string();
+            if landed {
+                let (text, verdict) = settle(readable.clone()).await;
+                assert_eq!(verdict, detached::SUCCEEDED_VERDICT, "{text}");
+                assert_ne!(fx.bookmark(), before);
+            }
+            let head = fx.bookmark();
+
+            let (text, verdict) = settle("not json".into()).await;
+
+            assert_eq!(
+                fx.bookmark(),
+                head,
+                "an unreadable result publishes nothing"
+            );
+            assert!(text.contains("result could not be read back"), "{text}");
+            if landed {
+                assert_eq!(verdict, "its outcome is unknown");
+                assert_eq!(run_commit_sha(&text).as_deref(), Some(head.as_str()));
+                assert!(text.contains("do not re-run it to commit them"), "{text}");
+                assert!(!text.contains("could not be published"), "{text}");
+                assert!(!text.contains("Nothing"), "{text}");
+            } else {
+                assert_eq!(
+                    verdict,
+                    "its commands ran but their changes could not be published"
+                );
+                assert_eq!(run_commit_sha(&text), None);
+                assert!(
+                    text.contains("Nothing the batch made is on the branch"),
+                    "{text}"
+                );
+                assert!(text.contains("re-run it with its commit_msg"), "{text}");
+            }
+
+            let db = &orch.db.local;
+            cancel::cancel_batch(&orch, db, &batch.id, "operator", std::time::Duration::ZERO).await;
+            for output in ["not json".to_string(), readable] {
+                db.execute(
+                    "UPDATE run_batch_detached SET late_report=NULL WHERE request_id=?1",
+                    (batch.id.clone(),),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    cairn_core::internal::runs::batches::adopted::parked_cancel_testing::report_late(
+                        &orch,
+                        db,
+                        &batch.id,
+                        &outcome(output.clone()),
+                    )
+                    .await
+                );
+                let row = detached::load(db, &batch.id).await.unwrap().unwrap();
+                assert_eq!(row.state, detached::DetachedState::Lost);
+                let notice =
+                    detached::late_notice_sentence(&row, row.late_report.as_ref().unwrap());
+                assert_eq!(
+                    notice.contains("its result could not be read back"),
+                    output == "not json",
+                    "{notice}"
+                );
+                assert!(!notice.contains("succeeded"), "{notice}");
+                let named = format!("landed on its branch as {}", &head[..12]);
+                assert_eq!(notice.contains(&named), landed, "{notice}");
+                assert_eq!(notice.contains("was not published"), !landed, "{notice}");
+                assert_eq!(
+                    notice.contains("its commit was discarded"),
+                    !landed,
+                    "{notice}"
+                );
+            }
+        }
+    }
+
     pub async fn finish_adopted_batch(
         orch: &Orchestrator,
         batch: &AdoptableBatch,

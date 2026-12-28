@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::batches::held;
-use super::batches::records::RunBatchSettlement;
+use super::batches::records::{CommitLanding, RunBatchSettlement};
 use super::branch;
 use crate::fleet::CellRequest;
 use crate::orchestrator::base_advance::preparation::{
@@ -1883,6 +1883,41 @@ async fn plan_integration(
     }))
 }
 
+async fn keyed_landing(
+    store_dir: &std::path::Path,
+    branch: &str,
+    key: String,
+    since_ms: i64,
+) -> Result<Option<String>, String> {
+    let (store, bookmark) = (store_dir.to_path_buf(), branch.to_string());
+    tokio::task::spawn_blocking(move || {
+        cairn_vcs::find_keyed_publication(&store, &bookmark, &key, since_ms)
+    })
+    .await
+    .map_err(|error| format!("publication lookup worker failed: {error}"))?
+    .map_err(|error| {
+        format!(
+            "could not read whether an earlier Cairn process already published this batch: {error}"
+        )
+    })
+}
+
+pub(crate) async fn batch_landing(
+    store_dir: &std::path::Path,
+    branch: &str,
+    request_id: &str,
+    since_ms: i64,
+) -> CommitLanding {
+    match keyed_landing(store_dir, branch, publication_key(request_id), since_ms).await {
+        Ok(Some(head)) => CommitLanding::Landed(head),
+        Ok(None) => CommitLanding::NotLanded,
+        Err(error) => {
+            log::warn!("run batch {request_id}: {error}");
+            CommitLanding::Unknown
+        }
+    }
+}
+
 // WHY: Check the keyed landing before rejecting a stale head: this same request
 // may have moved the head before the previous runner stopped.
 async fn recover_prior_publication(
@@ -1915,18 +1950,7 @@ async fn recover_prior_publication(
         return Ok(None);
     };
     let _checking = trace.map(|trace| trace.phase("find prior publication"));
-    let (store, bookmark) = (store_dir.to_path_buf(), branch.to_string());
-    let found = tokio::task::spawn_blocking(move || {
-        cairn_vcs::find_keyed_publication(&store, &bookmark, &key, since)
-    })
-    .await
-    .map_err(|error| format!("publication lookup worker failed: {error}"))?
-    .map_err(|error| {
-        format!(
-            "could not read whether an earlier Cairn process already published this batch: {error}"
-        )
-    })?;
-    match found {
+    match keyed_landing(store_dir, branch, key, since).await? {
         Some(head) => {
             let export = cairn_core_base::jj::export_branch_head(
                 &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),

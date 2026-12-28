@@ -3,6 +3,7 @@ use crate::fleet::DispatchFleetInternal as _;
 use crate::fleet::TestingFleetExt as _;
 use cairn_db::turso::params;
 
+use super::records::CommitLanding;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
@@ -85,6 +86,8 @@ pub struct LateReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "CommitLanding::is_not_landed")]
+    pub(crate) landing: CommitLanding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) checkout_settlement: Option<cairn_common::executor_protocol::CheckoutSettlement>,
 }
@@ -1300,13 +1303,21 @@ fn late_publication_sentence(batch: &DetachedBatch, late: &LateReport) -> String
             "{committed} Its checkout cleanup failed, so this result does not show whether it changed files there."
         );
     }
-    match (late.commit.as_deref(), batch.commits) {
-        (Some(commit), _) => format!(
+    match (late.commit.as_deref(), &late.landing) {
+        (Some(_), CommitLanding::Landed(head)) => format!(
+            "Its commit landed on its branch as {} before the batch was settled, so do not re-run it to commit its changes.",
+            &head[..head.len().min(12)]
+        ),
+        (Some(commit), CommitLanding::Unknown) => format!(
+            "Cairn could not tell whether its commit {} landed before the batch was settled; read `cairn:@/vcs/log` before re-running it.",
+            &commit[..commit.len().min(12)]
+        ),
+        (Some(commit), CommitLanding::NotLanded) => format!(
             "Its commit {} was not published, because the batch had already been settled and its branch released; re-run it if the work still matters.",
             &commit[..commit.len().min(12)]
         ),
-        (None, true) => "Nothing of it was published, because the batch had already been settled and its branch released; re-run it if the work still matters.".to_string(),
-        (None, false) => "It had no commit_msg, so it changed nothing.".to_string(),
+        (None, _) if batch.commits => "Nothing of it was published, because the batch had already been settled and its branch released; re-run it if the work still matters.".to_string(),
+        (None, _) => "It had no commit_msg, so it changed nothing.".to_string(),
     }
 }
 
@@ -2207,6 +2218,26 @@ pub(crate) async fn cancel_unheld(
     Ok(ended)
 }
 
+async fn earlier_landing(batch: &DetachedBatch) -> CommitLanding {
+    match batch
+        .settlement
+        .as_ref()
+        .and_then(|settlement| settlement.resolution.as_ref())
+    {
+        Some(resolution) => {
+            crate::runs::publication::batch_landing(
+                &resolution.repository_path,
+                &resolution.rev,
+                &batch.request_id,
+                batch.created_ms - super::adopted::PUBLICATION_LOOKBACK_MS,
+            )
+            .await
+        }
+        None if batch.published_ms.is_some() => CommitLanding::Unknown,
+        None => CommitLanding::NotLanded,
+    }
+}
+
 pub(crate) async fn report_late(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2220,6 +2251,9 @@ pub(crate) async fn report_late(
             late.compile_footer =
                 super::settlement::adopted_compile_footer(orch, batch.settlement.as_ref(), outcome)
                     .await;
+            if batch.commits && late.commit.is_some() {
+                late.landing = earlier_landing(&batch).await;
+            }
             if let Some(evidence) = batch.lost_evidence.as_deref() {
                 log::info!(
                     "late result for run batch {request_id} discarded ({evidence}): {}",
@@ -2229,16 +2263,28 @@ pub(crate) async fn report_late(
                     .checkout_settlement
                     .as_ref()
                     .is_some_and(|checkout| checkout.has_failure());
-                late.verdict = match (unsettled, late.commit.is_some()) {
-                    (true, true) => {
-                        format!("{evidence}; its commit was discarded and {}", late.verdict)
-                    }
-                    (true, false) => format!("{evidence}; {}", late.verdict),
-                    (false, _) => format!(
-                        "{evidence}; its {} was discarded",
-                        if batch.commits { "commit" } else { "result" }
-                    ),
-                };
+                let mut findings = Vec::new();
+                if late.commit.is_some() {
+                    findings.push(match late.landing {
+                        CommitLanding::NotLanded => "its commit was discarded",
+                        CommitLanding::Landed(_) => "its commit had already landed",
+                        CommitLanding::Unknown => "whether its commit landed is unknown",
+                    });
+                }
+                if super::settlement::unreadable_output(outcome) {
+                    findings.push("its result could not be read back");
+                }
+                if unsettled {
+                    findings.push(CHECKOUT_SETTLEMENT_FAILED_VERDICT);
+                }
+                if findings.is_empty() {
+                    findings.push(if batch.commits {
+                        "its commit was discarded"
+                    } else {
+                        "its result was discarded"
+                    });
+                }
+                late.verdict = format!("{evidence}; {}", findings.join(" and "));
             }
         }
     }

@@ -257,6 +257,21 @@ pub fn envelope_reports_run_failure(text: &str) -> bool {
         .any(|opening| text.starts_with(opening))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitLanding {
+    #[default]
+    NotLanded,
+    Landed(String),
+    Unknown,
+}
+
+impl CommitLanding {
+    pub(crate) fn is_not_landed(&self) -> bool {
+        *self == Self::NotLanded
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchResidence {
     Home,
