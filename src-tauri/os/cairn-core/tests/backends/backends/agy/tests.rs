@@ -65,22 +65,53 @@ fn a_quota_waits_only_on_a_future_reset_agy_printed() {
     }
 }
 
-#[test]
-fn a_conversation_resumes_and_forks_only_on_its_machine() {
-    use cairn_core::sessions::queries::ConversationResidence;
-    let recorded = ConversationResidence {
-        host_id: Some("mac".to_string()),
-        usage_baseline: None,
-    };
-    let refused = check_residence(&recorded, "linux").unwrap_err();
-    assert!(refused.contains("another machine"), "{refused}");
-    assert!(check_residence(&recorded, "mac").is_ok());
+const CONVERSATION: &str = "6f1f2f0a-1111-4222-8333-444455556666";
 
-    let unclaimed = ConversationResidence {
-        host_id: None,
+fn home_holding(conversation: Option<&str>) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(conversation) = conversation {
+        std::fs::write(dir.join(format!("{conversation}.db")), b"").unwrap();
+    }
+    home
+}
+
+#[test]
+fn a_conversation_resumes_only_where_it_lives() {
+    use cairn_core::sessions::queries::ConversationResidence;
+    let recorded = |host: Option<&str>| ConversationResidence {
+        host_id: host.map(str::to_string),
         usage_baseline: None,
     };
-    assert!(check_residence(&unclaimed, "linux").is_ok());
+    let holding = home_holding(Some(CONVERSATION));
+    let empty = home_holding(None);
+    let here = Some("machine:linux");
+    let lives = |host, here, home: &tempfile::TempDir| {
+        conversation_lives_here(&recorded(host), here, home.path(), CONVERSATION)
+    };
+
+    assert!(lives(Some("machine:linux"), here, &empty));
+    assert!(
+        !lives(Some("machine:mac"), here, &empty),
+        "a home made by signing in here does not hold the Mac's conversations"
+    );
+    for unconverted in [None, Some("0a1b2c3d-device-id")] {
+        assert!(lives(unconverted, here, &holding));
+        assert!(!lives(unconverted, here, &empty));
+    }
+    for host in [None, Some("machine:linux"), Some("0a1b2c3d-device-id")] {
+        assert!(
+            !lives(host, None, &holding),
+            "this machine cannot name itself"
+        );
+    }
+    assert!(!conversation_lives_here(
+        &recorded(None),
+        here,
+        holding.path(),
+        "../../../etc/passwd"
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -102,7 +133,7 @@ async fn settle_residence_refuses_cross_machine_resume_and_fork() {
         .await
         .unwrap();
     db.execute_batch(
-        "UPDATE sessions SET backend_id = 'conv-1', host_id = 'mac-a' WHERE id = 'src-sess'",
+        "UPDATE sessions SET backend_id = 'conv-1', host_id = 'machine:mac-a' WHERE id = 'src-sess'",
     )
     .await
     .unwrap();
@@ -117,30 +148,51 @@ async fn settle_residence_refuses_cross_machine_resume_and_fork() {
     };
 
     let db_r = db.clone();
-    let err = tokio::task::spawn_blocking(move || settle_residence(&db_r, &resume, "mac-b"))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(err.contains("another machine"), "{err}");
+    let err = tokio::task::spawn_blocking(move || {
+        settle_residence(
+            &db_r,
+            &resume,
+            Some("machine:mac-b"),
+            std::path::Path::new("/nonexistent"),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.contains("not on this machine"), "{err}");
 
     let db_f = db.clone();
     let fork_clone = fork.clone();
-    let err = tokio::task::spawn_blocking(move || settle_residence(&db_f, &fork_clone, "mac-b"))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(err.contains("another machine"), "{err}");
+    let err = tokio::task::spawn_blocking(move || {
+        settle_residence(
+            &db_f,
+            &fork_clone,
+            Some("machine:mac-b"),
+            std::path::Path::new("/nonexistent"),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.contains("not on this machine"), "{err}");
 
     let db_ok = db.clone();
-    tokio::task::spawn_blocking(move || settle_residence(&db_ok, &fork, "mac-a"))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        settle_residence(
+            &db_ok,
+            &fork,
+            Some("machine:mac-a"),
+            std::path::Path::new("/nonexistent"),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let forked_host = db
         .query_opt_text("SELECT host_id FROM sessions WHERE id = 'fork-sess'", ())
         .await
         .unwrap();
-    assert_eq!(forked_host.as_deref(), Some("mac-a"));
+    assert_eq!(forked_host.as_deref(), Some("machine:mac-a"));
 }
 
 #[tokio::test]

@@ -135,15 +135,26 @@ pub enum SignInStart {
         account_id: Option<String>,
         #[serde(rename = "manualUrl")]
         open_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum SignInStatus {
-    Pending,
-    Reconnecting { email: String },
-    Connected { account: Box<AccountInfo> },
+    Pending {
+        #[serde(rename = "manualUrl", skip_serializing_if = "Option::is_none")]
+        open_url: Option<String>,
+    },
+    Reconnecting {
+        email: String,
+        #[serde(rename = "manualUrl", skip_serializing_if = "Option::is_none")]
+        open_url: Option<String>,
+    },
+    Connected {
+        account: Box<AccountInfo>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -264,6 +275,7 @@ pub struct PendingSignIn {
     pub provider: RoutedProvider,
     pub account_id: Option<String>,
     pub started_at: i64,
+    pub open_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +370,7 @@ mod tests {
             sign_in_ref: "abc".to_string(),
             account_id: None,
             open_url: Some("https://example.invalid/sign-in".to_string()),
+            warning: None,
         })
         .expect("serializes");
         assert_eq!(
@@ -369,7 +382,8 @@ mod tests {
             })
         );
 
-        let waiting = serde_json::to_value(SignInStatus::Pending).expect("serializes");
+        let waiting =
+            serde_json::to_value(SignInStatus::Pending { open_url: None }).expect("serializes");
         assert_eq!(waiting, serde_json::json!({ "status": "pending" }));
 
         let invalid = serde_json::to_value(SubmitCodeResult::InvalidCode {

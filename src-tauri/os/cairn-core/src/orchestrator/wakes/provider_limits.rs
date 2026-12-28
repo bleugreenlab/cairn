@@ -2195,7 +2195,7 @@ pub async fn hold_can_launch(
             project_id.as_deref(),
             snapshot.as_deref(),
         );
-        let legacy = pinned.is_none() && conversation.is_some_and(|id| !id.is_empty());
+        let legacy = pinned.is_none() && conversation.as_deref().is_some_and(|id| !id.is_empty());
         if pinned.is_some() || legacy {
             let source_refused = pinned.as_deref().is_some_and(|source| {
                 agy_source_refused(
@@ -2207,14 +2207,24 @@ pub async fn hold_can_launch(
                     now,
                 )
             });
-            use crate::orchestrator::session::{agy_residence, AgyResidence};
+            use crate::orchestrator::session::{agy_residence, AgyConversation, AgyResidence};
+            let lives_here = crate::backends::agy::agy_conversation_is_here(
+                db,
+                "",
+                conversation.as_deref(),
+                pinned.as_deref(),
+            )
+            .await?;
             match agy_residence(
                 orch,
                 &hold.job_id,
                 project_id.as_deref(),
                 model.as_deref(),
-                pinned.as_deref(),
-                source_refused,
+                AgyConversation {
+                    account: pinned.as_deref(),
+                    refused: source_refused,
+                    lives_here,
+                },
                 now,
             )? {
                 AgyResidence::Resume if legacy && hold.kind == HoldKind::Yield => {

@@ -71,7 +71,7 @@ fn collect_provider(
                     seed.add_credential(&locator, header.value.as_bytes())?;
                 }
             }
-            ProviderAuth::BaseUrl { .. } | ProviderAuth::AgyProfile => {}
+            ProviderAuth::BaseUrl { .. } | ProviderAuth::AgyProfile { .. } => {}
         }
     }
     Ok(())

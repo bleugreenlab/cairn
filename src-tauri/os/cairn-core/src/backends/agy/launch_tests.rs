@@ -332,8 +332,8 @@ async fn a_conversation_pinned_before_the_fix_moves_until_an_account_can_serve_i
     orch.db
         .local
         .execute(
-            "UPDATE sessions SET backend_id=?1, account_id='acc_1f096822-a7da-4c44-bfd5-158e9373d245' WHERE id='s'",
-            (CONVERSATION,),
+            "UPDATE sessions SET backend_id=?1, host_id=?2, account_id='acc_1f096822-a7da-4c44-bfd5-158e9373d245' WHERE id='s'",
+            (CONVERSATION, super::this_machine().unwrap()),
         )
         .await
         .unwrap();
@@ -411,4 +411,40 @@ async fn a_conversation_pinned_before_the_fix_moves_until_an_account_can_serve_i
         Some(0),
         "a refusal is a hold, not something the agent said"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_macs_conversation_continues_from_history_on_a_new_machine() {
+    for host in ["machine:the-mac", "0a1b2c3d-device-id"] {
+        let (orch, host_process) = agy_job("agy-moved-conversation.db").await;
+        let (account, home) = sign_in(&orch, "owner@example.test");
+        orch.db
+            .local
+            .execute(
+                "UPDATE sessions SET backend_id=?1, host_id=?2, account_id=?3 WHERE id='s'",
+                (
+                    "6f1f2f0a-1111-4222-8333-444455556666",
+                    host,
+                    account.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+
+        send(&orch, "continue").await;
+        let prompts = until_prompted(&orch, &host_process, 1).await;
+        let seeded = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(seeded.contains(EARLIER_WORK), "{host}: {seeded}");
+        assert_eq!(host_process.spawned_homes(), [home]);
+        assert!(
+            !host_process
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|frame| frame["method"] == "session/resume"),
+            "{host}: a conversation left on the Mac must not be resumed here"
+        );
+        assert_eq!(session_pin(&orch).await, Some(account));
+    }
 }

@@ -15,6 +15,7 @@ use cairn_models::managed::{ManagedTool, RefusingSource};
 use cairn_models::session::agy::launch::{self, AgyStart};
 use cairn_models::session::agy::{
     AgyCli, AgyControl, RecordedPermission, AGY_LAUNCH_ENV, FOREIGN_IDENTITY_ENV,
+    ISOLATED_LAUNCH_ENV,
 };
 use cairn_models::session::events::{EventReader, ReadEnd, SessionEvent, TurnStatus};
 use cairn_models::session::mcp::{McpServer, McpServers, McpTransport, CAIRN_SERVER_NAME};
@@ -315,6 +316,9 @@ impl SessionHost for ContractHost {
         if let Some(home) = &self.inherited_home {
             cmd.env("HOME", home);
         }
+        if self.isolated.is_none() {
+            cmd.envs(ISOLATED_LAUNCH_ENV.iter().copied());
+        }
         for key in &config.env_remove {
             cmd.env_remove(key);
         }
@@ -463,6 +467,16 @@ impl Contract {
             effort,
             callback: CallbackStub::start()?,
         })
+    }
+
+    pub fn plant_in_home(&self, name: &str, text: &str) -> Result<tempfile::TempPath, String> {
+        let mut file = tempfile::Builder::new()
+            .prefix(name)
+            .tempfile_in(&self.home.private)
+            .map_err(|error| error.to_string())?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| error.to_string())?;
+        Ok(file.into_temp_path())
     }
 
     pub fn installed_version(&self) -> Result<String, String> {

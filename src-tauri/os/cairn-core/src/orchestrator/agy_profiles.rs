@@ -12,24 +12,35 @@ use cairn_models::accounts::{AccountInfo, ProviderAccount, ProviderAuth, RoutedP
 use cairn_models::session::agy::launch::{login_identity, status_email};
 use cairn_models::subscription::{
     PendingSignIn, SignInError, SignInFailureKind, SignInOutcome, SignInReason, SignInStart,
-    SignInStatus, SignInTarget,
+    SignInStatus, SignInTarget, SubmitCodeResult,
 };
-use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{mpsc, watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use super::{account_events, Orchestrator};
-use crate::backends::agy::{self, IsolatedFailure, IsolatedOperation, KEYCHAIN_UNUSABLE};
+use crate::backends::agy::{
+    self, IsolatedFailure, IsolatedOperation, LoginError, SignInPrompt, KEYCHAIN_UNUSABLE,
+};
 use crate::credentials::AccountHoldKind;
 
-#[cfg(not(target_os = "macos"))]
-const UNQUALIFIED: &str =
-    "Isolated Antigravity profiles are unavailable until this host platform is qualified.";
+const UNQUALIFIED: &str = "Isolated Antigravity profiles run only on macOS and Linux.";
 const OLD_LOGIN_KEPT: &str = "Reconnect this Antigravity profile to use it again. Its previous login was not signed out; you can remove it from your Google account's page.";
+// WHY: a caller that gets no link in this time reads it from the sign-in's status.
+const LINK_IN_REPLY: Duration = Duration::from_secs(20);
+const MAX_CODE_BYTES: usize = 8 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 const RESULT_RETENTION: Duration = Duration::from_secs(300);
 
 #[async_trait::async_trait]
 trait ProfileCli: Send + Sync {
     fn qualify(&self) -> Result<(), String>;
+    fn asks_for_code(&self) -> bool;
+    fn has_home(&self, id: &str) -> bool;
+    async fn login(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        prompt: &SignInPrompt,
+    ) -> Result<Output, LoginError>;
     async fn initialize(&self, id: &str, writer: PrincipalRef) -> Result<(), String>;
     async fn run(
         &self,
@@ -47,14 +58,28 @@ struct IsolatedCli;
 #[async_trait::async_trait]
 impl ProfileCli for IsolatedCli {
     fn qualify(&self) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        {
+        if agy::ISOLATED_HOMES_SUPPORTED {
             Ok(())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
+        } else {
             Err(UNQUALIFIED.into())
         }
+    }
+
+    fn asks_for_code(&self) -> bool {
+        agy::SIGN_IN_ASKS_FOR_CODE
+    }
+
+    fn has_home(&self, id: &str) -> bool {
+        agy::isolated_home_exists(id)
+    }
+
+    async fn login(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        prompt: &SignInPrompt,
+    ) -> Result<Output, LoginError> {
+        agy::sign_in_isolated(orch, id, prompt).await
     }
 
     async fn initialize(&self, id: &str, writer: PrincipalRef) -> Result<(), String> {
@@ -110,6 +135,8 @@ struct Attempt {
     expected_email: Option<String>,
     cancel: watch::Sender<bool>,
     publishing: bool,
+    link: watch::Receiver<Option<String>>,
+    code: mpsc::Sender<String>,
     result: Option<Result<SignInStatus, SignInError>>,
 }
 
@@ -136,6 +163,28 @@ impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self::Failed(SignInFailureKind::Other, message)
     }
+}
+
+impl From<LoginError> for Failure {
+    fn from(error: LoginError) -> Self {
+        match error {
+            LoginError::TimedOut(message) => {
+                Self::Failed(SignInFailureKind::Timeout, message.into())
+            }
+            LoginError::CodeRefused => Self::Failed(
+                SignInFailureKind::InvalidCode,
+                "Antigravity could not sign in with that code. Start the sign-in again to get a new link.".into(),
+            ),
+            LoginError::Failed(message) => message.into(),
+        }
+    }
+}
+
+struct SignInRun<'a> {
+    cli: &'a dyn ProfileCli,
+    reference: &'a str,
+    prompt: &'a SignInPrompt,
+    cancelled: &'a watch::Receiver<bool>,
 }
 
 impl From<IsolatedFailure> for Failure {
@@ -168,6 +217,59 @@ async fn cancellable<T>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandAccount {
+    Shared,
+    Separate,
+    Unknown,
+}
+
+struct CommandHost<'a> {
+    colocated: bool,
+    machine: Option<&'a str>,
+    account: Option<u32>,
+}
+
+fn judge_command_account<'a>(
+    hosts: impl Iterator<Item = CommandHost<'a>>,
+    this_machine: &str,
+    own_account: Option<u32>,
+) -> CommandAccount {
+    let mut unknown = false;
+    for host in hosts {
+        if host.colocated {
+            return CommandAccount::Shared;
+        }
+        if host
+            .machine
+            .is_some_and(|machine| machine.trim() != this_machine)
+        {
+            continue;
+        }
+        match (host.machine, host.account, own_account) {
+            (Some(_), Some(account), Some(own)) if account == own => return CommandAccount::Shared,
+            (Some(_), Some(_), Some(_)) => {}
+            _ => unknown = true,
+        }
+    }
+    if unknown {
+        CommandAccount::Unknown
+    } else {
+        CommandAccount::Separate
+    }
+}
+
+fn own_account() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn verified_login(login: Output, status: Output) -> Result<(String, Option<String>), Failure> {
     let login_text = String::from_utf8_lossy(&login.stdout);
     let (email, plan) = login_identity(login.status.success(), &login_text)?;
@@ -189,7 +291,9 @@ impl Orchestrator {
         self.get_credential_store()?
             .accounts
             .iter()
-            .find(|account| account.id == id && matches!(account.auth, ProviderAuth::AgyProfile))
+            .find(|account| {
+                account.id == id && matches!(account.auth, ProviderAuth::AgyProfile { .. })
+            })
             .cloned()
     }
 
@@ -236,10 +340,14 @@ impl Orchestrator {
         let account = self
             .agy_account(id)
             .ok_or("Antigravity profile is unavailable")?;
+        if account.signed_in_elsewhere() {
+            return Err(
+                "This Antigravity account is signed in on another machine; sign in here to use it"
+                    .into(),
+            );
+        }
         if account
-            .health
-            .as_ref()
-            .and_then(|health| health.held.as_ref())
+            .hold()
             .is_some_and(|hold| hold.kind == AccountHoldKind::SignInExpired)
         {
             return Err("Antigravity profile must be reconnected".into());
@@ -342,6 +450,13 @@ impl Orchestrator {
         .await
         .map_err(SignInError::Failed)?;
         let (cancel, cancelled) = watch::channel(false);
+        let (link, shown_link) = watch::channel(None);
+        let (code, entered_code) = mpsc::channel(1);
+        let prompt = SignInPrompt {
+            link,
+            code: tokio::sync::Mutex::new(entered_code),
+        };
+        let asks_for_code = cli.asks_for_code();
         self.agy_profiles.attempts.lock().unwrap().insert(
             sign_in_ref.clone(),
             Attempt {
@@ -350,10 +465,13 @@ impl Orchestrator {
                     provider: RoutedProvider::Agy,
                     account_id: Some(id.clone()),
                     started_at: chrono::Utc::now().timestamp(),
+                    open_url: None,
                 },
                 expected_email,
                 cancel,
                 publishing: false,
+                link: shown_link.clone(),
+                code,
                 result: None,
             },
         );
@@ -363,12 +481,16 @@ impl Orchestrator {
         let pending_id = id.clone();
         cairn_common::task::spawn(async move {
             let existing = target.account_id().is_some();
+            let run = SignInRun {
+                cli: &*cli,
+                reference: &reference,
+                prompt: &prompt,
+                cancelled: &cancelled,
+            };
             let result = if existing {
-                orch.agy_reconnect(&*cli, &id, &reference, writer, &cancelled)
-                    .await
+                orch.agy_reconnect(&run, &id, writer).await
             } else {
-                orch.agy_register(&*cli, &id, &reference, writer, &cancelled)
-                    .await
+                orch.agy_register(&run, &id, writer).await
             };
             let account_id = orch
                 .agy_profiles
@@ -432,6 +554,8 @@ impl Orchestrator {
             {
                 attempt.result = Some(status);
             }
+            // WHY: after the result, because closing the link ends the start call's wait for it.
+            drop(prompt);
             drop(operation);
             tokio::time::sleep(RESULT_RETENTION).await;
             orch.agy_profiles
@@ -440,26 +564,154 @@ impl Orchestrator {
                 .unwrap()
                 .remove(&reference);
         });
+        let open_url = if asks_for_code {
+            let mut link = shown_link;
+            let shown = tokio::time::timeout(LINK_IN_REPLY, link.wait_for(Option::is_some))
+                .await
+                .ok()
+                .and_then(|shown| shown.ok().and_then(|link| link.clone()));
+            if shown.is_none() {
+                let failure = self
+                    .agy_profiles
+                    .attempts
+                    .lock()
+                    .unwrap()
+                    .get(&sign_in_ref)
+                    .and_then(|attempt| attempt.result.clone()?.err());
+                if let Some(failure) = failure {
+                    return Err(failure);
+                }
+            }
+            shown
+        } else {
+            None
+        };
         Ok(SignInStart::Pending {
             sign_in_ref,
             account_id: Some(pending_id),
-            open_url: None,
+            open_url,
+            warning: self.agy_login_warning().map(str::to_string),
         })
     }
 
     pub fn provider_sign_in_status(&self, reference: &str) -> Result<SignInStatus, SignInError> {
         if let Some(attempt) = self.agy_profiles.attempts.lock().unwrap().get(reference) {
+            let open_url = attempt.link.borrow().clone();
             return attempt
                 .result
                 .clone()
                 .unwrap_or_else(|| match &attempt.expected_email {
                     Some(email) => Ok(SignInStatus::Reconnecting {
                         email: email.clone(),
+                        open_url,
                     }),
-                    None => Ok(SignInStatus::Pending),
+                    None => Ok(SignInStatus::Pending { open_url }),
                 });
         }
         self.subscriptions.sign_in_status(reference)
+    }
+
+    pub async fn submit_provider_sign_in_code(
+        &self,
+        reference: String,
+        code: String,
+    ) -> Result<SubmitCodeResult, SignInError> {
+        let sent = {
+            let attempts = self.agy_profiles.attempts.lock().unwrap();
+            attempts.get(&reference).map(|attempt| {
+                let code = code.trim();
+                if code.is_empty()
+                    || code.len() > MAX_CODE_BYTES
+                    || code.chars().any(char::is_control)
+                {
+                    return Ok(Some(
+                        "Paste the whole code from the page, on one line.".to_string(),
+                    ));
+                }
+                if attempt.result.is_some() {
+                    return Ok(None);
+                }
+                // WHY: registered before agy sees it, so any echo of it is scrubbed.
+                crate::security::broker::backend::register_injected(
+                    agy::AGY_BACKEND_KEY,
+                    &format!("sign-in/{reference}/code"),
+                    code,
+                );
+                if attempt.link.borrow().is_none() || attempt.code.try_send(code.into()).is_err() {
+                    return Err(SignInError::BadRequest(
+                        "This Antigravity sign-in is not waiting for a code".into(),
+                    ));
+                }
+                Ok(None)
+            })
+        };
+        let Some(sent) = sent else {
+            return self
+                .subscriptions
+                .submit_sign_in_code(Arc::new(self.clone()), reference, code)
+                .await;
+        };
+        if let Some(message) = sent? {
+            return Ok(SubmitCodeResult::InvalidCode { message });
+        }
+        loop {
+            match self.provider_sign_in_status(&reference)? {
+                SignInStatus::Connected { account } => {
+                    return Ok(SubmitCodeResult::Connected { account })
+                }
+                SignInStatus::Pending { .. } | SignInStatus::Reconnecting { .. } => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+            }
+        }
+    }
+
+    pub fn agy_sign_in_asks_for_code(&self) -> bool {
+        agy::SIGN_IN_ASKS_FOR_CODE
+    }
+
+    pub fn agy_login_warning(&self) -> Option<&'static str> {
+        if !agy::SIGN_IN_ASKS_FOR_CODE {
+            return None;
+        }
+        match self.command_account() {
+            CommandAccount::Separate => None,
+            CommandAccount::Shared => Some(
+                "Commands that agents run on this machine use the same account as Cairn, so they can read this sign-in.",
+            ),
+            CommandAccount::Unknown => Some(
+                "Cairn cannot tell whether commands that agents run on this machine can read this sign-in.",
+            ),
+        }
+    }
+
+    fn command_account(&self) -> CommandAccount {
+        use crate::fleet::CoreFleetInternal2;
+
+        // WHY: the supervised executor runs as this process's account even while its link is down.
+        if self.fleet.colocated_substrate().is_some() {
+            return CommandAccount::Shared;
+        }
+        let Some(this_machine) = cairn_models::accounts::crypto::read_machine_id() else {
+            return CommandAccount::Unknown;
+        };
+        let enrolled =
+            crate::config::settings::load_fleet(&self.config_dir).enrolled_host_identities();
+        let connections = self.fleet.lock_connections();
+        judge_command_account(
+            connections.iter().map(|(id, entry)| CommandHost {
+                colocated: entry.colocated,
+                machine: enrolled.get(id).map(String::as_str),
+                account: entry
+                    .health
+                    .host
+                    .shared_memory
+                    .as_ref()
+                    .and_then(|observation| observation.account_uid),
+            }),
+            &this_machine,
+            own_account(),
+        )
     }
 
     pub fn cancel_provider_sign_in(&self, reference: &str) -> bool {
@@ -480,7 +732,10 @@ impl Orchestrator {
                 .unwrap()
                 .values()
                 .filter(|attempt| attempt.result.is_none())
-                .map(|attempt| attempt.pending.clone()),
+                .map(|attempt| PendingSignIn {
+                    open_url: attempt.link.borrow().clone(),
+                    ..attempt.pending.clone()
+                }),
         );
         pending
     }
@@ -497,12 +752,16 @@ impl Orchestrator {
 
     async fn agy_register(
         &self,
-        cli: &dyn ProfileCli,
+        run: &SignInRun<'_>,
         id: &str,
-        reference: &str,
         writer: PrincipalRef,
-        cancelled: &watch::Receiver<bool>,
     ) -> Result<AccountInfo, Failure> {
+        let SignInRun {
+            cli,
+            reference,
+            cancelled,
+            ..
+        } = *run;
         self.set_agy_phase(id, Some(reference), "staging").await?;
         let result = async {
             cli.initialize(id, writer.clone()).await?;
@@ -511,7 +770,7 @@ impl Orchestrator {
             }
             self.set_agy_phase(id, Some(reference), "staging_login")
                 .await?;
-            let (email, plan) = self.agy_login(cli, id, cancelled).await?;
+            let (email, plan) = self.agy_login(run, id).await?;
             let found = self.edit_agy_store(|store| {
                 if let Some(existing) = store.agy_account_by_email(&email) {
                     Ok(Err(existing.id.clone()))
@@ -560,6 +819,14 @@ impl Orchestrator {
                     .agy_account(&existing)
                     .and_then(|account| account.email)
                     .ok_or("The matching Antigravity account is no longer available".to_string())?;
+                // WHY: with a pasted code, reconnecting here would ask for a second sign-in
+                // right after a successful one, with no sign of why.
+                if cli.asks_for_code() {
+                    return Err(Failure::Failed(
+                        SignInFailureKind::WrongAccount,
+                        format!("{email} is already in this list. Use its own sign-in button instead; nothing was changed."),
+                    ));
+                }
                 if let Some(attempt) = self
                     .agy_profiles
                     .attempts
@@ -570,8 +837,7 @@ impl Orchestrator {
                     attempt.pending.account_id = Some(existing.clone());
                     attempt.expected_email = Some(email);
                 }
-                self.agy_reconnect(cli, &existing, reference, writer, cancelled)
-                    .await
+                self.agy_reconnect(run, &existing, writer).await
             }
         }
     }
@@ -591,11 +857,11 @@ impl Orchestrator {
 
     async fn agy_login(
         &self,
-        cli: &dyn ProfileCli,
+        run: &SignInRun<'_>,
         id: &str,
-        cancelled: &watch::Receiver<bool>,
     ) -> Result<(String, Option<String>), Failure> {
-        let login = cancellable(cancelled, cli.run(self, id, IsolatedOperation::Login)).await??;
+        let SignInRun { cli, cancelled, .. } = *run;
+        let login = cancellable(cancelled, cli.login(self, id, run.prompt)).await??;
         let status = cancellable(cancelled, cli.run(self, id, IsolatedOperation::Status)).await??;
         if *cancelled.borrow() {
             return Err(Failure::Cancelled);
@@ -605,36 +871,63 @@ impl Orchestrator {
 
     async fn agy_reconnect(
         &self,
-        cli: &dyn ProfileCli,
+        run: &SignInRun<'_>,
         id: &str,
-        reference: &str,
         writer: PrincipalRef,
-        cancelled: &watch::Receiver<bool>,
     ) -> Result<AccountInfo, Failure> {
+        let SignInRun {
+            cli,
+            reference,
+            cancelled,
+            ..
+        } = *run;
         if self.agy_phase(id).await?.is_some() {
             return Err("Finish pending Antigravity profile cleanup first"
                 .to_string()
                 .into());
         }
-        let expected = self
+        let account = self
             .agy_account(id)
-            .and_then(|a| a.email)
+            .ok_or("Antigravity profile does not exist".to_string())?;
+        let elsewhere = account.signed_in_elsewhere();
+        let expected = account
+            .email
             .ok_or("Antigravity profile does not have a verified email".to_string())?;
         let _lease = cancellable(cancelled, self.drain_agy_profile(id)).await??;
-        let mut signed_out = false;
-        if !self.agy_keychain_is_unusable(id) {
+        let unusable = self.agy_keychain_is_unusable(id);
+        let had_home = cli.has_home(id);
+        // WHY: an account signed in elsewhere is already out of routing here, and a saved
+        // hold would follow the store back to the machine where it still works.
+        if !elsewhere && !unusable {
             self.disable_agy_profile(id, "Reconnect this Antigravity profile to use it again")?;
-            signed_out = cancellable(cancelled, sign_out(self, cli, id)).await??;
-            if !signed_out {
-                self.disable_agy_profile(id, KEYCHAIN_UNUSABLE)?;
-            }
+        }
+        let signed_out = if unusable {
+            false
+        } else if !had_home {
+            true
+        } else {
+            cancellable(cancelled, sign_out(self, cli, id)).await??
+        };
+        if !elsewhere && !signed_out {
+            self.disable_agy_profile(id, KEYCHAIN_UNUSABLE)?;
         }
         self.clear_provider_account_usage_snapshot("agy", id);
-        cli.renew(id, writer, !signed_out).await?;
-        if !signed_out {
+        if !had_home {
+            if let Err(error) = cli.initialize(id, writer).await {
+                // WHY: a half-made home has nothing to sign out of, so the next attempt could
+                // not get past the sign-out.
+                if let Err(left) = cli.purge(id).await {
+                    log::warn!("Could not remove an unfinished Antigravity home: {left}");
+                }
+                return Err(error.into());
+            }
+        } else {
+            cli.renew(id, writer, !signed_out).await?;
+        }
+        if !elsewhere && !signed_out {
             self.disable_agy_profile(id, OLD_LOGIN_KEPT)?;
         }
-        let login = match self.agy_login(cli, id, cancelled).await {
+        let login = match self.agy_login(run, id).await {
             Ok((email, plan)) if expected.trim().to_lowercase() == email => Ok((email, plan)),
             Ok(_) => Err(Failure::Failed(
                 SignInFailureKind::WrongAccount,
@@ -642,13 +935,16 @@ impl Orchestrator {
             )),
             Err(error) => Err(error),
         };
-        if matches!(
-            &login,
-            Err(Failure::Failed(SignInFailureKind::WrongAccount, _))
-        ) {
+        if login.is_err()
+            && (cli.asks_for_code()
+                || matches!(
+                    &login,
+                    Err(Failure::Failed(SignInFailureKind::WrongAccount, _))
+                ))
+        {
             match cli.run(self, id, IsolatedOperation::Logout).await {
                 Ok(output) if output.status.success() => {}
-                _ => log::warn!("Antigravity could not sign out the rejected identity"),
+                _ => log::warn!("Antigravity could not sign out after a failed sign-in"),
             }
         }
         let (_, plan) = login?;
@@ -658,7 +954,7 @@ impl Orchestrator {
                 .accounts
                 .iter_mut()
                 .find(|account| {
-                    account.id == id && matches!(account.auth, ProviderAuth::AgyProfile)
+                    account.id == id && matches!(account.auth, ProviderAuth::AgyProfile { .. })
                 })
                 .ok_or("Antigravity profile no longer exists")?;
             if let Some(plan) = plan
@@ -668,6 +964,9 @@ impl Orchestrator {
                 account.plan = Some(plan.to_string());
             }
             account.health = None;
+            account.auth = ProviderAuth::AgyProfile {
+                host_id: cairn_models::accounts::crypto::get_machine_id(),
+            };
             store.clear_stale_plan_choices();
             store
                 .accounts
@@ -822,7 +1121,10 @@ impl Orchestrator {
             .map(|store| store.accounts)
             .unwrap_or_default()
             .into_iter()
-            .filter(|account| matches!(account.auth, ProviderAuth::AgyProfile))
+            .filter(|account| {
+                matches!(account.auth, ProviderAuth::AgyProfile { .. })
+                    && !account.signed_in_elsewhere()
+            })
             .map(|account| account.id)
             .collect();
         for id in ids {
@@ -842,8 +1144,11 @@ impl Orchestrator {
         }
     }
 
+    // WHY: a hold on an account signed in elsewhere describes that machine's keychain, not a
+    // home here.
     fn agy_keychain_is_unusable(&self, id: &str) -> bool {
         self.agy_account(id)
+            .filter(|account| !account.signed_in_elsewhere())
             .and_then(|account| account.health?.held)
             .is_some_and(|held| {
                 held.kind == AccountHoldKind::SignInExpired && held.detail == KEYCHAIN_UNUSABLE
@@ -906,7 +1211,7 @@ impl Orchestrator {
         if staging.is_some() && self.agy_account(id).is_some() {
             return Err("Refusing to clean up a published Antigravity home as staging".into());
         }
-        if !unusable && matches!(phase, "staging_login" | "remove_logout") {
+        if !unusable && matches!(phase, "staging_login" | "remove_logout") && cli.has_home(id) {
             sign_out(self, cli, id).await?;
         }
         self.set_agy_phase(id, staging, "purge").await?;
@@ -1014,6 +1319,21 @@ mod tests {
 
     const EMAIL: &str = "owner@example.invalid";
     const KEYCHAIN_LOCKED: &str = "Could not unlock the Antigravity Keychain (OSStatus -25293)";
+    const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=fixture";
+
+    async fn signed_in_output(identity: &str, plan: &str) -> Result<Output, String> {
+        tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf 'Signed in as %s (%s).\n' "$1" "$2""#,
+                "fake-agy",
+                identity,
+                plan,
+            ])
+            .output()
+            .await
+            .map_err(|error| error.to_string())
+    }
 
     struct FakeCli {
         calls: Mutex<Vec<(String, &'static str)>>,
@@ -1021,6 +1341,10 @@ mod tests {
         fail_purge: AtomicBool,
         wrong_status: AtomicBool,
         pause_login: AtomicBool,
+        fail_login: AtomicBool,
+        fail_logout: AtomicBool,
+        asks_for_code: AtomicBool,
+        homeless: Mutex<HashSet<String>>,
         keychain_unusable: AtomicBool,
         login_named: AtomicBool,
     }
@@ -1033,6 +1357,10 @@ mod tests {
                 fail_purge: AtomicBool::new(false),
                 wrong_status: AtomicBool::new(false),
                 pause_login: AtomicBool::new(false),
+                fail_login: AtomicBool::new(false),
+                fail_logout: AtomicBool::new(false),
+                asks_for_code: AtomicBool::new(false),
+                homeless: Mutex::default(),
                 keychain_unusable: AtomicBool::new(false),
                 login_named: AtomicBool::new(false),
             })
@@ -1059,7 +1387,40 @@ mod tests {
             Ok(())
         }
 
+        fn asks_for_code(&self) -> bool {
+            self.asks_for_code.load(Ordering::Relaxed)
+        }
+
+        fn has_home(&self, id: &str) -> bool {
+            !self.homeless.lock().unwrap().contains(id)
+        }
+
+        async fn login(
+            &self,
+            _: &Orchestrator,
+            id: &str,
+            prompt: &SignInPrompt,
+        ) -> Result<Output, LoginError> {
+            self.record(id, "login");
+            if self.pause_login.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            if self.fail_login.load(Ordering::Relaxed) {
+                return Err(LoginError::Failed("agy could not start".into()));
+            }
+            if self.asks_for_code() {
+                prompt.link.send_replace(Some(LINK.into()));
+                let code = prompt.code.lock().await.recv().await.unwrap();
+                prompt.link.send_replace(None);
+                if code != "good" {
+                    return Err(LoginError::CodeRefused);
+                }
+            }
+            Ok(signed_in_output(EMAIL, "Google AI Ultra").await?)
+        }
+
         async fn initialize(&self, id: &str, _: PrincipalRef) -> Result<(), String> {
+            self.homeless.lock().unwrap().remove(id);
             self.record(id, "initialize");
             if self.fail_initialize.load(Ordering::Relaxed) {
                 return Err(KEYCHAIN_LOCKED.into());
@@ -1074,7 +1435,6 @@ mod tests {
             operation: IsolatedOperation,
         ) -> Result<Output, IsolatedFailure> {
             let (action, identity, plan) = match operation {
-                IsolatedOperation::Login => ("login", EMAIL, "Google AI Ultra"),
                 IsolatedOperation::Status => (
                     "status",
                     if self.wrong_status.load(Ordering::Relaxed) {
@@ -1091,20 +1451,10 @@ mod tests {
             if self.keychain_unusable.load(Ordering::Relaxed) {
                 return Err(IsolatedFailure::KeychainUnusable);
             }
-            if action == "login" && self.pause_login.load(Ordering::Relaxed) {
-                std::future::pending::<()>().await;
+            if action == "logout" && self.fail_logout.load(Ordering::Relaxed) {
+                return Err("agy could not sign out".into());
             }
-            tokio::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "printf 'Signed in as %s (%s).\\n' \"$1\" \"$2\"",
-                    "fake-agy",
-                    identity,
-                    plan,
-                ])
-                .output()
-                .await
-                .map_err(|error| error.to_string().into())
+            Ok(signed_in_output(identity, plan).await?)
         }
 
         async fn adopt(&self, id: &str) -> Result<(), IsolatedFailure> {
@@ -1167,7 +1517,7 @@ mod tests {
             loop {
                 match orch.provider_sign_in_status(reference)? {
                     SignInStatus::Connected { account } => return Ok(*account),
-                    SignInStatus::Pending | SignInStatus::Reconnecting { .. } => {
+                    SignInStatus::Pending { .. } | SignInStatus::Reconnecting { .. } => {
                         tokio::time::sleep(Duration::from_millis(10)).await
                     }
                 }
@@ -1495,5 +1845,206 @@ mod tests {
         assert_eq!(cli.actions(&id), ["logout", "purge", "purge"]);
         assert!(orch.agy_account(&id).is_none());
         assert!(orch.agy_phase(&id).await.unwrap().is_none());
+    }
+
+    async fn until_link(orch: &Orchestrator, reference: &str) -> Option<String> {
+        for _ in 0..500 {
+            match orch.provider_sign_in_status(reference).unwrap() {
+                SignInStatus::Pending { open_url }
+                | SignInStatus::Reconnecting { open_url, .. }
+                    if open_url.is_some() =>
+                {
+                    return open_url
+                }
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_pasted_code_finishes_the_sign_in_and_a_refused_one_ends_it() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        cli.asks_for_code.store(true, Ordering::Relaxed);
+
+        let (refused, staged) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        assert_eq!(until_link(&orch, &refused).await.as_deref(), Some(LINK));
+        assert!(matches!(
+            orch.submit_provider_sign_in_code(refused.clone(), " ".into())
+                .await,
+            Ok(SubmitCodeResult::InvalidCode { .. })
+        ));
+        let error = orch
+            .submit_provider_sign_in_code(refused, "wrong".into())
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("new link"), "{error}");
+        assert_eq!(
+            cli.actions(&staged),
+            ["initialize", "login", "logout", "purge"]
+        );
+        assert!(orch.agy_account(&staged).is_none());
+
+        let (accepted, id) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        until_link(&orch, &accepted).await.unwrap();
+        let Ok(SubmitCodeResult::Connected { account }) = orch
+            .submit_provider_sign_in_code(accepted, " good ".into())
+            .await
+        else {
+            panic!("the code is accepted");
+        };
+        assert_eq!(account.id, id);
+
+        let (again, duplicate) = begin(&orch, cli.clone(), SignInTarget::New).await;
+        until_link(&orch, &again).await.unwrap();
+        let error = orch
+            .submit_provider_sign_in_code(again, "good".into())
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("already in this list"), "{error}");
+        assert!(orch.agy_account(&duplicate).is_none());
+        assert!(orch.agy_account(&id).unwrap().hold().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_fails_before_its_link_is_refused_without_waiting_for_one() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        cli.asks_for_code.store(true, Ordering::Relaxed);
+        cli.fail_login.store(true, Ordering::Relaxed);
+        let started = tokio::time::timeout(
+            LINK_IN_REPLY / 2,
+            orch.start_agy_sign_in_with(
+                cli,
+                uuid::Uuid::new_v4().to_string(),
+                SignInTarget::New,
+                None,
+                account_events::SignInInitiator::unattributed(),
+            ),
+        )
+        .await
+        .expect("the start answers as soon as the sign-in ends");
+        assert_eq!(started.unwrap_err().message(), "agy could not start");
+    }
+
+    #[tokio::test]
+    async fn an_account_from_another_machine_signs_in_here_or_is_removed_without_a_home() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        let ids = [(); 2].map(|_| format!("acc_{}", uuid::Uuid::new_v4()));
+        orch.edit_agy_store(|store| {
+            store.register_agy_profile(ids[0].clone(), EMAIL, None, 1)?;
+            store.register_agy_profile(ids[1].clone(), "other@example.invalid", None, 1)?;
+            for account in &mut store.accounts {
+                if matches!(account.auth, ProviderAuth::AgyProfile { .. }) {
+                    account.auth = ProviderAuth::AgyProfile {
+                        host_id: "the-mac".into(),
+                    };
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        cli.homeless.lock().unwrap().extend(ids.clone());
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+        assert!(orch.acquire_agy_profile(&ids[0]).is_err());
+
+        cli.pause_login.store(true, Ordering::Relaxed);
+        let (reference, _) = begin(&orch, cli.clone(), SignInTarget::Account(ids[0].clone())).await;
+        while !cli.actions(&ids[0]).contains(&"login") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        orch.cancel_provider_sign_in(&reference);
+        assert!(finish(&orch, &reference).await.is_err());
+        let account = orch.agy_account(&ids[0]).unwrap();
+        assert!(account.signed_in_elsewhere());
+        assert!(
+            account.health.is_none(),
+            "an unfinished sign-in here must not block the account on its own machine"
+        );
+
+        cli.pause_login.store(false, Ordering::Relaxed);
+        let (reference, _) = begin(&orch, cli.clone(), SignInTarget::Account(ids[0].clone())).await;
+        finish(&orch, &reference).await.unwrap();
+        assert!(!orch.agy_account(&ids[0]).unwrap().signed_in_elsewhere());
+        assert!(orch.acquire_agy_profile(&ids[0]).is_ok());
+
+        orch.remove_agy_profile(&*cli, &ids[1]).await.unwrap();
+        assert_eq!(cli.actions(&ids[1]), ["purge"]);
+        assert!(orch.agy_account(&ids[1]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_home_left_here_must_sign_out_before_it_is_used_and_never_holds_the_account() {
+        let orch = fixture().await;
+        let cli = FakeCli::new();
+        let id = format!("acc_{}", uuid::Uuid::new_v4());
+        orch.edit_agy_store(|store| {
+            store.register_agy_profile(id.clone(), EMAIL, None, 1)?;
+            for account in &mut store.accounts {
+                if account.id == id {
+                    account.auth = ProviderAuth::AgyProfile {
+                        host_id: "the-linux-box".into(),
+                    };
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        cli.login_named.store(true, Ordering::Relaxed);
+        orch.recover_agy_profiles_with(&*cli).await.unwrap();
+        assert!(cli.actions(&id).is_empty());
+
+        cli.fail_logout.store(true, Ordering::Relaxed);
+        let (reference, _) = begin(&orch, cli.clone(), SignInTarget::Account(id.clone())).await;
+        assert!(finish(&orch, &reference).await.is_err());
+        assert_eq!(cli.actions(&id), ["logout"]);
+        assert!(orch.agy_account(&id).unwrap().health.is_none());
+
+        orch.hold_agy_profile_with_unusable_keychain(&id);
+        let (reference, _) = begin(&orch, cli.clone(), SignInTarget::Account(id.clone())).await;
+        assert!(finish(&orch, &reference).await.is_err());
+        assert_eq!(cli.actions(&id), ["logout", "logout"]);
+
+        cli.fail_logout.store(false, Ordering::Relaxed);
+        cli.keychain_unusable.store(true, Ordering::Relaxed);
+        let (reference, _) = begin(&orch, cli.clone(), SignInTarget::Account(id.clone())).await;
+        finish(&orch, &reference).await.unwrap();
+        assert_eq!(
+            cli.actions(&id),
+            ["logout", "logout", "logout", "replace", "login", "status"]
+        );
+        assert!(!orch.agy_account(&id).unwrap().signed_in_elsewhere());
+    }
+
+    #[test]
+    fn the_login_warning_follows_the_account_commands_run_under() {
+        let host = |colocated, machine, account| CommandHost {
+            colocated,
+            machine,
+            account,
+        };
+        let judge = |hosts: Vec<CommandHost<'static>>| {
+            judge_command_account(hosts.into_iter(), "here", Some(1000))
+        };
+        assert_eq!(judge(vec![host(true, None, None)]), CommandAccount::Shared);
+        assert_eq!(
+            judge(vec![host(false, Some("here\n"), Some(1000))]),
+            CommandAccount::Shared
+        );
+        assert_eq!(
+            judge(vec![
+                host(false, Some("here"), Some(1002)),
+                host(false, Some("elsewhere"), Some(1000)),
+            ]),
+            CommandAccount::Separate
+        );
+        for unclear in [
+            host(false, Some("here"), None),
+            host(false, None, Some(1002)),
+        ] {
+            assert_eq!(judge(vec![unclear]), CommandAccount::Unknown);
+        }
     }
 }

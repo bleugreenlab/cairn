@@ -3129,6 +3129,7 @@ async fn render_resource_body(
                     let sign_ins = crate::models::AccountSignIns {
                         pending: orch.pending_provider_sign_ins(),
                         history: orch.account_sign_in_history(&id).await,
+                        agy_login_warning: orch.agy_login_warning(),
                     };
                     crate::models::render_account(orch, &id, &sign_ins)
                 }

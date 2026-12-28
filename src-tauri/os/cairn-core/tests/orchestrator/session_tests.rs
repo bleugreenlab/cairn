@@ -2675,9 +2675,16 @@ async fn seed_session(db: &LocalDb) {
         .unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test(flavor = "current_thread")]
 async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() {
+    fn conversation(account: Option<&str>, refused: bool, lives_here: bool) -> AgyConversation<'_> {
+        AgyConversation {
+            account,
+            refused,
+            lives_here,
+        }
+    }
     let db = Arc::new(migrated_db().await);
     seed_session(&db).await;
     let orch = test_orchestrator(db.clone());
@@ -2686,7 +2693,15 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
     let policy = AccountPolicy::resolve(&orch, provider, Some("p"), Some(missing));
     assert_eq!(policy.explicit_id(), Some(missing));
     assert_eq!(
-        agy_residence(&orch, "j", Some("p"), None, Some(missing), true, 0).unwrap(),
+        agy_residence(
+            &orch,
+            "j",
+            Some("p"),
+            None,
+            conversation(Some(missing), true, true),
+            0
+        )
+        .unwrap(),
         AgyResidence::Wait,
     );
 
@@ -2743,13 +2758,43 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
         id
     });
     orch.save_credential_store(store).unwrap();
-    let residence =
-        |refused| agy_residence(&orch, "j", Some("p"), None, Some(&first), refused, now).unwrap();
-    let legacy = || agy_residence(&orch, "j", Some("p"), None, None, false, now).unwrap();
+    let residence = |refused| {
+        agy_residence(
+            &orch,
+            "j",
+            Some("p"),
+            None,
+            conversation(Some(&first), refused, true),
+            now,
+        )
+        .unwrap()
+    };
+    let accountless = |lives_here| {
+        let conversation = conversation(None, false, lives_here);
+        agy_residence(&orch, "j", Some("p"), None, conversation, now).unwrap()
+    };
+    let legacy = || accountless(true);
     assert_eq!(residence(false), AgyResidence::Wait);
     assert_eq!(legacy(), AgyResidence::Wait);
     orch.recover_agy_profiles().await.unwrap();
     assert_eq!(residence(false), AgyResidence::Resume);
+    let left_elsewhere = conversation(Some(&first), false, false);
+    assert!(matches!(
+        agy_residence(&orch, "j", Some("p"), None, left_elsewhere, now).unwrap(),
+        AgyResidence::Replace(_)
+    ));
+    assert!(matches!(accountless(false), AgyResidence::Replace(_)));
+    let signed_in_here = orch.get_credential_store().unwrap();
+    let mut store = signed_in_here.clone();
+    store.accounts[0].auth = cairn_core::credentials::ProviderAuth::AgyProfile {
+        host_id: "the-mac".into(),
+    };
+    orch.save_credential_store(store).unwrap();
+    assert!(
+        matches!(residence(false), AgyResidence::Replace(account) if account != first),
+        "an account signed in elsewhere never launches here"
+    );
+    orch.save_credential_store(signed_in_here).unwrap();
     assert!(matches!(residence(true), AgyResidence::Replace(_)));
     assert!(matches!(legacy(), AgyResidence::Replace(_)));
 
@@ -2822,6 +2867,11 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
     orch.record_agy_quota_block(&third, now + 3600, now)
         .unwrap();
     assert_eq!(legacy(), AgyResidence::Resume);
+    assert_eq!(
+        accountless(false),
+        AgyResidence::Wait,
+        "a conversation left elsewhere waits for an account rather than resuming"
+    );
     orch.save_credential_store(named).unwrap();
 
     db.execute_script("UPDATE sessions SET account_id=NULL WHERE id='sess'")

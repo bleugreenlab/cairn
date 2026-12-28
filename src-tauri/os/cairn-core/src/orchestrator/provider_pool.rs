@@ -102,7 +102,7 @@ impl Orchestrator {
             rechecks_at: resumes_at.is_none().then(|| hold.next_due_at()).flatten(),
             account_label: account.as_ref().map(|account| account.label.clone()),
             account_hold: account
-                .and_then(|account| account.health?.held)
+                .and_then(|account| account.hold())
                 .filter(|_| resumes_at.is_none()),
             backend: hold.backend,
         })

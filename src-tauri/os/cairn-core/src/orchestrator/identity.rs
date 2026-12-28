@@ -515,7 +515,7 @@ impl Orchestrator {
         auth: ProviderAuth,
         project_id: Option<String>,
     ) -> Result<AccountInfo, String> {
-        if api_provider == ApiProvider::Agy || matches!(auth, ProviderAuth::AgyProfile) {
+        if api_provider == ApiProvider::Agy || matches!(auth, ProviderAuth::AgyProfile { .. }) {
             return Err("Use Antigravity sign-in to register a local profile".into());
         }
         let info = self.edit_account_store(|store| {
@@ -701,7 +701,9 @@ impl Orchestrator {
         let account = store
             .accounts
             .iter_mut()
-            .find(|account| account.id == id && matches!(account.auth, ProviderAuth::AgyProfile))
+            .find(|account| {
+                account.id == id && matches!(account.auth, ProviderAuth::AgyProfile { .. })
+            })
             .ok_or("Antigravity profile is unavailable")?;
         let initial = crate::credentials::ProviderAccountHealth {
             captured_at: now,
@@ -769,7 +771,7 @@ impl Orchestrator {
             .as_mut()
             .and_then(|health| {
                 health.held.take_if(|hold| {
-                    !(matches!(account.auth, ProviderAuth::AgyProfile)
+                    !(matches!(account.auth, ProviderAuth::AgyProfile { .. })
                         && hold.kind == crate::credentials::AccountHoldKind::SignInExpired)
                         && lifts(hold)
                 })
@@ -951,7 +953,7 @@ impl Orchestrator {
         if !snapshot.windows.is_empty() && self.supersedes_codex_usage(account_id, &snapshot) {
             return Ok(());
         }
-        if matches!(account.auth, ProviderAuth::AgyProfile)
+        if matches!(account.auth, ProviderAuth::AgyProfile { .. })
             && snapshot.error_kind
                 == Some(
                     cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
@@ -973,7 +975,7 @@ impl Orchestrator {
             }
         } else if !snapshot.windows.is_empty() {
             let now = chrono::Utc::now().timestamp();
-            let declared_block = if matches!(account.auth, ProviderAuth::AgyProfile) {
+            let declared_block = if matches!(account.auth, ProviderAuth::AgyProfile { .. }) {
                 account
                     .health
                     .as_ref()
@@ -1060,7 +1062,7 @@ impl Orchestrator {
             .into_iter()
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
-        if matches!(account.auth, ProviderAuth::AgyProfile) {
+        if matches!(account.auth, ProviderAuth::AgyProfile { .. }) {
             return Err("Use isolated home cleanup to remove an Antigravity profile".into());
         }
         if matches!(account.auth, ProviderAuth::ClaudeProfile { .. }) {

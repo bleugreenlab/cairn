@@ -126,6 +126,7 @@ checks:
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
+    - scripts/lib/agy-storage-smoke.ts
     - scripts/lib/claude-cli-smoke.ts
     - scripts/lib/codex-app-server-smoke.ts
     - scripts/lib/pinned-download.ts
@@ -211,6 +212,7 @@ checks:
     - scripts/tool-pin.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
+    - scripts/lib/agy-storage-smoke.ts
     - scripts/lib/claude-cli-smoke.ts
     - scripts/lib/codex-app-server-smoke.ts
     - scripts/lib/pinned-download.ts
@@ -246,6 +248,7 @@ checks:
     - scripts/tool-pin.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
+    - scripts/lib/agy-storage-smoke.ts
     - scripts/lib/claude-cli-smoke.ts
     - scripts/lib/codex-app-server-smoke.ts
     - scripts/lib/pinned-download.ts

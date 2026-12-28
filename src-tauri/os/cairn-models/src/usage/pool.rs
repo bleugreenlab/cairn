@@ -98,7 +98,7 @@ pub fn provider_usage_pool(
             windows,
             windows_captured_at,
             blocked_until: health.and_then(|health| health.blocked_until),
-            held: health.and_then(|health| health.held.clone()),
+            held: account.hold(),
             error: snapshot.and_then(|s| s.error.clone()),
             error_kind: snapshot.and_then(|s| s.error_kind),
             reset_credits: snapshot.and_then(|s| s.reset_credits.clone()),
@@ -275,7 +275,9 @@ mod tests {
         let mut store = store;
         store.accounts.push(ProviderAccount {
             api_provider: ApiProvider::Agy,
-            auth: ProviderAuth::AgyProfile,
+            auth: ProviderAuth::AgyProfile {
+                host_id: cairn_credentials::crypto::get_machine_id(),
+            },
             health: None,
             ..claude_account("dedicated", None)
         });

@@ -1503,6 +1503,17 @@ fn reconnect_headline(accounts: &[Value], now: i64) -> Option<String> {
         })
         .map(name)
         .collect();
+    let elsewhere: Vec<String> = accounts
+        .iter()
+        .filter(|account| account["health"]["held"]["kind"].as_str() == Some("signed_in_elsewhere"))
+        .map(name)
+        .collect();
+    if refused.is_empty() && !elsewhere.is_empty() {
+        return Some(format!(
+            "**Sign in here:** {}. Signed in on another machine, so nothing is routed to them from this one.",
+            elsewhere.join(", ")
+        ));
+    }
     if !refused.is_empty() {
         return Some(format!(
             "**Reconnect now:** {}. Their sign-ins can no longer be renewed, so nothing is routed to them.",
@@ -1637,6 +1648,14 @@ fn open_sign_ins(
             "- Sign-in in progress since {}; the account appears here when it completes.",
             when(sign_in.started_at)
         );
+        if let (cairn_models::accounts::RoutedProvider::Agy, Some(url), Some(id)) =
+            (sign_in.provider, &sign_in.open_url, &sign_in.account_id)
+        {
+            let _ = writeln!(
+                out,
+                "  - Waiting for a code. Open {url} on any device, sign in, then patch cairn://models/accounts/{id} with {{action:\"submit_code\", code}} and the code the page shows."
+            );
+        }
     }
     for sign_in in failed
         .iter()
@@ -1711,6 +1730,7 @@ fn history_line(event: &CredentialEvent) -> String {
 pub(crate) struct AccountSignIns {
     pub pending: Vec<PendingSignIn>,
     pub history: Result<Vec<CredentialEvent>, String>,
+    pub agy_login_warning: Option<&'static str>,
 }
 
 pub(crate) fn render_account(
@@ -1747,6 +1767,9 @@ pub(crate) fn render_account(
 
     sign_in_section(id, sign_ins, &mut out);
     if account["authType"].as_str() == Some("agy_profile") {
+        if let Some(warning) = sign_ins.agy_login_warning {
+            let _ = writeln!(out, "\n{warning}");
+        }
         out.push_str("\nReconnect in Settings → Providers or patch {action:\"sign_in\"} with the `workspace/default/settings/accounts:write` grant.\n");
     } else if matches!(
         account["authType"].as_str(),
@@ -1788,7 +1811,12 @@ fn sign_in_section(id: &str, sign_ins: &AccountSignIns, out: &mut String) {
         .find(|sign_in| sign_in.account_id.as_deref() == Some(id))
     {
         if sign_in.provider == cairn_models::accounts::RoutedProvider::Agy {
-            out.push_str("An Antigravity sign-in is in progress. Use this account's email in the browser, or patch {action:\"cancel_sign_in\"} to end it.\n");
+            match &sign_in.open_url {
+                Some(url) => {
+                    let _ = writeln!(out, "An Antigravity sign-in is waiting for a code. Open {url} on any device, sign in with this account's email, then patch {{action:\"submit_code\", code}} with the code the page shows, or patch {{action:\"cancel_sign_in\"}} to end it.");
+                }
+                None => out.push_str("An Antigravity sign-in is in progress. If it opened a browser on this machine, use this account's email there; otherwise read this page again for its link. Patch {action:\"cancel_sign_in\"} to end it.\n"),
+            }
         } else {
             out.push_str("A sign-in is in progress: finish it in the browser, patch {action:\"submit_code\", code} with the code#state Claude's manual path shows, or patch {action:\"cancel_sign_in\"} to end it.\n");
         }

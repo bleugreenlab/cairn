@@ -76,13 +76,13 @@ const MODELS_USAGE_PROVIDER: KeySpec = KeySpec::new(
 const MODELS_ACCOUNT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "sign_in (re-authenticate a subscription account; needs the workspace/default/settings/accounts:write grant) | submit_code (finish its pending Claude sign-in with the pasted code#state) | cancel_sign_in (end its pending sign-in) | refresh_usage (re-measure it now)",
+    "sign_in (re-authenticate a subscription account; needs the workspace/default/settings/accounts:write grant) | submit_code (finish its pending Claude or Antigravity sign-in with the pasted code) | cancel_sign_in (end its pending sign-in) | refresh_usage (re-measure it now)",
 );
 
 const MODELS_SIGN_IN_CODE: KeySpec = KeySpec::new(
     "code",
     KeyType::Str,
-    "with submit_code: the code#state string Claude's sign-in page shows on its manual path",
+    "with submit_code: the whole code the sign-in page shows (Claude's is a code#state string, on its manual path)",
 );
 
 const MODELS_REQUIREMENTS: KeySpec = KeySpec::new(
@@ -513,7 +513,7 @@ pub(crate) const MODELS_ACCOUNT_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsAccount,
     uri_template: "cairn://models/accounts/{id}",
     name: "Model account",
-    description: "One provider account: its credential kind (never the credential), the providers it serves, email, plan, scope, priority, when it was last used, and every usage window it has reported, a sign-in still pending on it, and its sign-in history (who started each sign-in and how it ended, with the reason for a failed one). An account that is no longer here still shows that history. Patch it with action sign_in to re-authenticate a subscription account (needs the `workspace/default/settings/accounts:write` grant; an Ask run is prompted for it and a Deny run is refused; the user finishes in a browser on this machine), submit_code with the pasted code#state to finish a pending Claude sign-in on its manual path, cancel_sign_in to end a pending one, or refresh_usage to re-measure it now. An API key, host, or custom endpoint changes through `cairn://settings` `accounts`. People re-authenticate in Settings → Providers or with `cairn auth login claude --account <id>`; every door runs the same sign-in.",
+    description: "One provider account: its credential kind (never the credential), the providers it serves, email, plan, scope, priority, when it was last used, and every usage window it has reported, a sign-in still pending on it, and its sign-in history (who started each sign-in and how it ended, with the reason for a failed one). An account that is no longer here still shows that history. Patch it with action sign_in to re-authenticate a subscription account (needs the `workspace/default/settings/accounts:write` grant; an Ask run is prompted for it and a Deny run is refused; the user finishes in a browser on this machine, or, for Antigravity on Linux, opens the link it returns on any device), submit_code with the code the page shows to finish a pending Antigravity sign-in or a Claude one on its manual path, cancel_sign_in to end a pending one, or refresh_usage to re-measure it now. An API key, host, or custom endpoint changes through `cairn://settings` `accounts`. People re-authenticate in Settings → Providers or with `cairn auth login claude --account <id>`; every door runs the same sign-in.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

@@ -118,6 +118,17 @@ pub fn status_email(success: bool, stdout: &str) -> Result<String, String> {
     Ok(email)
 }
 
+// WHY: the link goes to the operator's browser, so only Google's own address counts, and
+// only once agy has asked for the code.
+pub fn sign_in_link(output: &str) -> Option<String> {
+    let (before, _) = output.split_once("press Enter")?;
+    before
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://accounts.google.com/"))
+        .map(str::to_string)
+}
+
 pub fn login_identity(success: bool, stdout: &str) -> Result<(String, Option<&str>), String> {
     use cairn_models_types::subscription::{resolve, PlanResolution, SubscriptionProvider};
 
@@ -259,9 +270,15 @@ pub fn create_isolated_home(account_id: uuid::Uuid) -> Result<PathBuf, String> {
         Err(error) => return Err(format!("Could not create profile root: {error}")),
     }
     validate_private_dir(root)?;
-    private_dir
-        .create(&home)
-        .map_err(|error| format!("Could not create Antigravity profile home: {error}"))?;
+    match private_dir.create(&home) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(format!(
+                "Could not create Antigravity profile home: {error}"
+            ))
+        }
+    }
     validate_private_dir(&home)?;
     Ok(home)
 }

@@ -551,22 +551,34 @@ pub enum AgyResidence {
     Replace(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct AgyConversation<'a> {
+    pub account: Option<&'a str>,
+    pub refused: bool,
+    pub lives_here: bool,
+}
+
 #[doc(hidden)]
 pub fn agy_residence(
     orch: &Orchestrator,
     job_id: &str,
     project_id: Option<&str>,
     model: Option<&str>,
-    source: Option<&str>,
-    source_refused: bool,
+    conversation: AgyConversation<'_>,
     now: i64,
 ) -> Result<AgyResidence, String> {
+    let AgyConversation {
+        account: source,
+        refused: source_refused,
+        lives_here,
+    } = conversation;
     let provider = crate::credentials::RoutedProvider::Agy;
     let snapshot = snapshot_account_override_for_job(orch, job_id)?;
     let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot.as_deref());
     // WHY: a conversation with no account lives in the legacy home, so it can
     // resume there whenever no signed-in account takes it over.
-    let unmoved = if source.is_none() && policy.explicit_id().is_none() {
+    let unmoved = if lives_here && source.is_none() && policy.explicit_id().is_none() {
         AgyResidence::Resume
     } else {
         AgyResidence::Wait
@@ -574,6 +586,11 @@ pub fn agy_residence(
     let Some(mut store) = orch.get_credential_store() else {
         return Ok(unmoved);
     };
+    let lives_here = lives_here
+        && !store
+            .accounts
+            .iter()
+            .any(|account| Some(account.id.as_str()) == source && account.signed_in_elsewhere());
     if !store
         .accounts
         .iter()
@@ -584,14 +601,12 @@ pub fn agy_residence(
     if !orch.agy_routing_recovered() {
         return Ok(AgyResidence::Wait);
     }
+    // WHY: a conversation left on another machine never resumes here, whatever its
+    // account's state, so any usable account may carry it on from Cairn's history.
+    let source = source.filter(|_| lives_here);
     if let Some(source) = source.filter(|source| !orch.agy_profile_removal_pending(source)) {
         if let Some(account) = store.accounts.iter().find(|account| account.id == source) {
-            if orch.acquire_agy_profile(source).is_err()
-                || account
-                    .health
-                    .as_ref()
-                    .is_some_and(|health| health.held.is_some())
-            {
+            if orch.acquire_agy_profile(source).is_err() || account.hold().is_some() {
                 return Ok(AgyResidence::Wait);
             }
             if !source_refused && !account.quota_blocks_model(model, now) {

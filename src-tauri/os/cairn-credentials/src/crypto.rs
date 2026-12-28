@@ -7,6 +7,8 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 const IDENTITY_KEY_DOMAIN: &[u8] = b"cairn-identity-v1";
+const MACHINE_MARKER_DOMAIN: &[u8] = b"cairn-machine-marker-v1\0";
+pub const MACHINE_MARKER_PREFIX: &str = "machine:";
 
 const FORMAT_VERSION: u8 = 0x01;
 const NONCE_LEN: usize = 12;
@@ -72,6 +74,35 @@ fn derive_key(machine_id: &str) -> [u8; 32] {
 }
 
 pub fn get_machine_id() -> String {
+    read_machine_id().unwrap_or_else(|| {
+        let hostname = hostname::get()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "unknown-host".to_string());
+        format!("{}-{}", hostname, whoami::username())
+    })
+}
+
+pub fn read_machine_id() -> Option<String> {
+    static KNOWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(id) = KNOWN.get() {
+        return Some(id.clone());
+    }
+    let id = probe_machine_id()?;
+    Some(KNOWN.get_or_init(|| id).clone())
+}
+
+// WHY: the raw machine id derives this store's encryption key, so records name a
+// machine only by this digest.
+pub fn machine_marker(machine_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(MACHINE_MARKER_DOMAIN);
+    hasher.update(machine_id.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{MACHINE_MARKER_PREFIX}{hex}")
+}
+
+fn probe_machine_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = cairn_common::spawn::command("ioreg")
@@ -82,7 +113,7 @@ pub fn get_machine_id() -> String {
             for line in stdout.lines() {
                 if line.contains("IOPlatformUUID") {
                     if let Some(uuid) = line.split('"').nth(3) {
-                        return uuid.to_string();
+                        return Some(uuid.to_string());
                     }
                 }
             }
@@ -94,16 +125,12 @@ pub fn get_machine_id() -> String {
         if let Ok(id) = std::fs::read_to_string("/etc/machine-id") {
             let id = id.trim();
             if !id.is_empty() {
-                return id.to_string();
+                return Some(id.to_string());
             }
         }
     }
 
-    let hostname = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "unknown-host".to_string());
-    let username = whoami::username();
-    format!("{}-{}", hostname, username)
+    None
 }
 
 #[cfg(test)]

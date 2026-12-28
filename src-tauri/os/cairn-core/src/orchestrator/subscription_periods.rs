@@ -50,7 +50,7 @@ impl Orchestrator {
         let Some(account) = store.accounts.iter_mut().find(|account| {
             account.id == account_id
                 && account.api_provider == ApiProvider::Agy
-                && matches!(account.auth, ProviderAuth::AgyProfile)
+                && matches!(account.auth, ProviderAuth::AgyProfile { .. })
         }) else {
             return;
         };

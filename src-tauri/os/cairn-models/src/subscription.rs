@@ -1002,6 +1002,7 @@ pub mod testing {
                 );
                 Ok(SignInStart::Pending {
                     open_url: Some(Self::open_url(request.provider)),
+                    warning: None,
                     sign_in_ref: request.sign_in_ref,
                     account_id,
                 })
@@ -1010,7 +1011,7 @@ pub mod testing {
 
         fn sign_in_status(&self, sign_in_ref: &str) -> Result<SignInStatus, SignInError> {
             if self.sign_ins.lock().unwrap().contains_key(sign_in_ref) {
-                Ok(SignInStatus::Pending)
+                Ok(SignInStatus::Pending { open_url: None })
             } else {
                 Err(no_pending_sign_in())
             }
@@ -1095,6 +1096,7 @@ pub mod testing {
                     provider: entry.provider,
                     account_id: entry.account_id.clone(),
                     started_at: entry.started_at,
+                    open_url: None,
                 })
                 .collect();
             pending.sort_by_key(|entry| entry.started_at);

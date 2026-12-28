@@ -2,6 +2,7 @@ use cairn_common::authorization::{AuthorityDecision, AuthorityRequest};
 use cairn_common::contract::SIGN_IN_PROVIDERS;
 use cairn_models::accounts::{AccountInfo, ApiProvider, RoutedProvider};
 use cairn_models::interface::{ModelScope, Models};
+use cairn_models::subscription::PendingSignIn;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
 
@@ -259,33 +260,53 @@ fn refresh_provider(
     }
 }
 
+fn submit_code(account_id: &str, payload: Option<&Value>) -> Result<ModelAccountChange, String> {
+    match payload_text(payload, "code") {
+        Some(code) if !code.is_empty() => Ok(ModelAccountChange::SubmitCode {
+            account_id: account_id.to_string(),
+            code: code.to_string(),
+        }),
+        _ => Err(
+            "payload.code is required with submit_code: the whole code the sign-in page shows."
+                .to_string(),
+        ),
+    }
+}
+
+// WHY: a new Antigravity account has no row until it is signed in, so what continues its
+// sign-in is matched here rather than against the accounts.
+fn unlisted_sign_in_change(
+    pending: &[PendingSignIn],
+    id: &str,
+    payload: Option<&Value>,
+) -> Option<Result<ModelAccountChange, String>> {
+    pending.iter().find(|pending| {
+        pending.provider == RoutedProvider::Agy && pending.account_id.as_deref() == Some(id)
+    })?;
+    match payload_text(payload, "action")? {
+        "submit_code" => Some(submit_code(id, payload)),
+        "cancel_sign_in" => Some(Ok(ModelAccountChange::CancelSignIn {
+            account_id: id.to_string(),
+        })),
+        _ => None,
+    }
+}
+
 fn account_change(
     orch: &Orchestrator,
     id: &str,
     payload: Option<&Value>,
 ) -> Result<ModelAccountChange, String> {
-    let action = payload_text(payload, "action");
-    if action == Some("cancel_sign_in")
-        && orch.pending_provider_sign_ins().iter().any(|pending| {
-            pending.provider == RoutedProvider::Agy && pending.account_id.as_deref() == Some(id)
-        })
-    {
-        return Ok(ModelAccountChange::CancelSignIn {
-            account_id: id.to_string(),
-        });
+    if let Some(change) = unlisted_sign_in_change(&orch.pending_provider_sign_ins(), id, payload) {
+        return change;
     }
+    let action = payload_text(payload, "action");
     let account = workspace_account(orch, id)?;
     let account_id = account.id.clone();
     match action {
         Some("sign_in") => subscription_of(&account)
             .map(|provider| ModelAccountChange::ReSignIn { account_id, provider }),
-        Some("submit_code") => match payload_text(payload, "code") {
-            Some(code) if !code.is_empty() => Ok(ModelAccountChange::SubmitCode {
-                account_id,
-                code: code.to_string(),
-            }),
-            _ => Err("payload.code is required with submit_code: the code#state string Claude's sign-in page shows.".to_string()),
-        },
+        Some("submit_code") => submit_code(&account_id, payload),
         Some("cancel_sign_in") => Ok(ModelAccountChange::CancelSignIn { account_id }),
         Some("refresh_usage") => Ok(ModelAccountChange::RefreshAccount {
             backend: usage_backend(&account),
@@ -341,4 +362,36 @@ pub(crate) async fn authorize_sign_in(
     let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     let (principal, appearance) = agent.appearance(orch.services.clock.now())?;
     SignInInitiator::attributed(principal, appearance, event_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_new_antigravity_sign_in_takes_its_code_before_the_account_exists() {
+        let pending = [PendingSignIn {
+            sign_in_ref: "ref".into(),
+            provider: RoutedProvider::Agy,
+            account_id: Some("acc_new".into()),
+            started_at: 0,
+            open_url: None,
+        }];
+        let change =
+            |id: &str, payload: Value| unlisted_sign_in_change(&pending, id, Some(&payload));
+        assert_eq!(
+            change("acc_new", json!({"action": "submit_code", "code": "abc"})),
+            Some(Ok(ModelAccountChange::SubmitCode {
+                account_id: "acc_new".into(),
+                code: "abc".into(),
+            }))
+        );
+        assert!(matches!(
+            change("acc_new", json!({"action": "submit_code"})),
+            Some(Err(_))
+        ));
+        assert!(change("acc_new", json!({"action": "sign_in"})).is_none());
+        assert!(change("acc_other", json!({"action": "cancel_sign_in"})).is_none());
+    }
 }

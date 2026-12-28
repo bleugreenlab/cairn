@@ -20,6 +20,7 @@ printf '%s\n' "$HOME" > spawned
 [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 12
 [ -z "${GEMINI_API_KEY+x}${GOOGLE_API_KEY+x}${GOOGLE_APPLICATION_CREDENTIALS+x}${GOOGLE_GENAI_USE_VERTEXAI+x}${GOOGLE_CLOUD_PROJECT+x}${XDG_CONFIG_HOME+x}${XDG_DATA_HOME+x}${XDG_STATE_HOME+x}${XDG_CACHE_HOME+x}${CLOUDSDK_CONFIG+x}" ] || exit 13
 IFS= read -r conversation < "$HOME/conversation" || exit 14
+[ "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-keyring}" = "$(cat "$HOME/storage")" ] || exit 16
 while IFS= read -r frame; do
     id=${frame#*'"id":'}
     id=${id%%[!0-9]*}
@@ -49,6 +50,12 @@ fn isolated_home_contract() {
         let conversation = format!("fake-conversation-{number}");
         std::fs::create_dir_all(&private).unwrap();
         std::fs::write(private.join("conversation"), format!("{conversation}\n")).unwrap();
+        let storage = if cfg!(target_os = "linux") {
+            "true"
+        } else {
+            "keyring"
+        };
+        std::fs::write(private.join("storage"), storage).unwrap();
         let cwd = root.path().join(format!("residence-{number}"));
         let home = AgyHome {
             private: private.to_str().unwrap().into(),

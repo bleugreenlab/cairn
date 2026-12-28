@@ -99,6 +99,13 @@ fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
         opened_at,
         released_at: None,
     };
+    if account.signed_in_elsewhere() {
+        return Some(hold(
+            format!("{}:elsewhere", account.id),
+            format!("Sign in as {who} ({provider}) on this machine from Settings → Providers: it is signed in on another machine, and nothing is routed to it here until then."),
+            account.created_at,
+        ));
+    }
     if let Some(refused) = account
         .health
         .as_ref()

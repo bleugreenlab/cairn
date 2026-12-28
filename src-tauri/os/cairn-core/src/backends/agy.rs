@@ -14,6 +14,7 @@ use crate::orchestrator::session::{
 };
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, RowExt};
+use cairn_models::accounts::crypto::{machine_marker, read_machine_id, MACHINE_MARKER_PREFIX};
 use cairn_models::interface::session::{
     AgyHome, AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
 };
@@ -36,8 +37,10 @@ mod acp_pipe;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod keychain;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod launch_tests;
+#[cfg(all(test, unix))]
+mod sign_in_tests;
 
 pub struct AgyBackend;
 
@@ -146,12 +149,18 @@ impl AgentBackend for AgyBackend {
         let session_id = Some(config.session_start.session_id().to_string());
         let run_db = resolve_run_db(AGY_BACKEND_NAME, orch, &run_id)?;
 
-        settle_residence(
-            &run_db,
-            &config.session_start,
-            &orch.anon_device_manager.device_id(),
-        )
-        .inspect_err(|message| insert_error_event(orch, &run_id, session_id.as_deref(), message))?;
+        agy_home(config.account_id.as_deref())
+            .and_then(|home| {
+                settle_residence(
+                    &run_db,
+                    &config.session_start,
+                    this_machine().as_deref(),
+                    std::path::Path::new(&home.private),
+                )
+            })
+            .inspect_err(|message| {
+                insert_error_event(orch, &run_id, session_id.as_deref(), message)
+            })?;
 
         // WHY: Lineage authenticates without writing a separate secret into agy's on-disk MCP configuration.
         let bearer = config
@@ -391,40 +400,91 @@ pub fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<(), Str
     }
 }
 
-// WHY: Older agy conversations without a recorded host were opened on the database owner's machine.
+fn conversation_file(home: &std::path::Path, conversation: &str) -> Option<std::path::PathBuf> {
+    let id = uuid::Uuid::parse_str(conversation).ok()?;
+    Some(
+        home.join(".gemini/antigravity-cli/conversations")
+            .join(format!("{id}.db")),
+    )
+}
+
+// WHY: Cairn's device id moves with its database, so a record made under it says nothing
+// about this machine. Such a record counts only if agy's own conversation is in this home.
+#[doc(hidden)]
+pub fn conversation_lives_here(
+    residence: &crate::sessions::queries::ConversationResidence,
+    here: Option<&str>,
+    home: &std::path::Path,
+    conversation: &str,
+) -> bool {
+    let Some(here) = here else {
+        return false;
+    };
+    match residence.host_id.as_deref() {
+        Some(host) if host.starts_with(MACHINE_MARKER_PREFIX) => host == here,
+        _ => conversation_file(home, conversation).is_some_and(|file| file.is_file()),
+    }
+}
+
+pub(crate) fn this_machine() -> Option<String> {
+    read_machine_id().map(|id| machine_marker(&id))
+}
+
+pub(crate) async fn agy_conversation_is_here(
+    db: &cairn_core_base::storage::LocalDb,
+    session_id: &str,
+    conversation: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<bool, String> {
+    let Some(conversation) = conversation.filter(|id| !id.is_empty()) else {
+        return Ok(true);
+    };
+    let home = match account_id {
+        Some(id) => match cairn_common::paths::resolve_agy_profile_home(id) {
+            Ok(home) => home,
+            Err(_) => return Ok(false),
+        },
+        None => cairn_common::paths::agy_home(),
+    };
+    let residence =
+        crate::sessions::queries::conversation_residence(db, session_id, Some(conversation))
+            .await?;
+    Ok(conversation_lives_here(
+        &residence,
+        this_machine().as_deref(),
+        &home,
+        conversation,
+    ))
+}
+
 #[doc(hidden)]
 pub fn settle_residence(
     run_db: &Arc<cairn_core_base::storage::LocalDb>,
     start: &SessionStart,
-    here: &str,
+    here: Option<&str>,
+    home: &std::path::Path,
 ) -> Result<(), String> {
     let session = start.session_id().to_string();
-    let backend_id = start.replayed_backend_id().map(str::to_string);
-    let db = run_db.clone();
-    let residence = run_backend_db(AGY_BACKEND_NAME, async move {
-        crate::sessions::queries::conversation_residence(&db, &session, backend_id.as_deref()).await
-    })?;
-    check_residence(&residence, here)?;
-    let db = run_db.clone();
-    let session = start.session_id().to_string();
-    let here = here.to_string();
-    run_backend_db(AGY_BACKEND_NAME, async move {
-        crate::sessions::queries::claim_host_if_unset(&db, &session, &here).await
-    })?;
-    Ok(())
-}
-
-#[doc(hidden)]
-pub fn check_residence(
-    residence: &crate::sessions::queries::ConversationResidence,
-    here: &str,
-) -> Result<(), String> {
-    if let Some(host) = residence.host_id.as_deref().filter(|host| *host != here) {
-        return Err(format!(
-            "This Antigravity conversation lives in agy's state on another machine (device {host}), not this one (device {here}). Continue it from Cairn on that machine: a conversation never moves between machines."
-        ));
+    if let Some(conversation) = start.replayed_backend_id().map(str::to_string) {
+        let db = run_db.clone();
+        let (id, backend_id) = (session.clone(), conversation.clone());
+        let residence = run_backend_db(AGY_BACKEND_NAME, async move {
+            crate::sessions::queries::conversation_residence(&db, &id, Some(&backend_id)).await
+        })?;
+        if !conversation_lives_here(&residence, here, home, &conversation) {
+            return Err(
+                "This Antigravity conversation is not on this machine. Cairn keeps its history; send a message to continue it here as a new conversation."
+                    .to_string(),
+            );
+        }
     }
-    Ok(())
+    let Some(here) = here.map(str::to_string) else {
+        return Ok(());
+    };
+    let db = run_db.clone();
+    run_backend_db(AGY_BACKEND_NAME, async move {
+        crate::sessions::queries::claim_machine(&db, &session, &here).await
+    })
 }
 
 #[doc(hidden)]
@@ -870,13 +930,12 @@ pub fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
     }
 }
 
-async fn run_agy_command(
+fn agy_command(
     agy_path: &str,
     home: &std::path::Path,
     args: &[&str],
-    timeout: std::time::Duration,
     isolated: bool,
-) -> Result<std::process::Output, String> {
+) -> tokio::process::Command {
     let mut command = cairn_common::spawn::tokio_command(agy_path);
     command
         .current_dir(home)
@@ -893,11 +952,31 @@ async fn run_agy_command(
         for name in cairn_models::session::agy::ISOLATED_CONFIG_OVERRIDES {
             command.env_remove(name);
         }
+        command.envs(
+            cairn_models::session::agy::ISOLATED_LAUNCH_ENV
+                .iter()
+                .copied(),
+        );
+        cairn_platform::process::keep_files_private(command.as_std_mut());
     }
-    tokio::time::timeout(timeout, command.args(args).output())
-        .await
-        .map_err(|_| "Antigravity CLI command timed out".to_string())?
-        .map_err(|error| format!("Could not run Antigravity CLI: {error}"))
+    command.args(args);
+    command
+}
+
+async fn run_agy_command(
+    agy_path: &str,
+    home: &std::path::Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+    isolated: bool,
+) -> Result<std::process::Output, String> {
+    tokio::time::timeout(
+        timeout,
+        agy_command(agy_path, home, args, isolated).output(),
+    )
+    .await
+    .map_err(|_| "Antigravity CLI command timed out".to_string())?
+    .map_err(|error| format!("Could not run Antigravity CLI: {error}"))
 }
 
 pub(crate) const KEYCHAIN_UNUSABLE: &str = "macOS would not open this profile's keychain, so the account needs a new sign-in. Cairn could not sign the old login out; you can remove it from your Google account's page.";
@@ -944,10 +1023,30 @@ impl std::fmt::Display for IsolatedFailure {
 
 #[derive(Clone, Copy)]
 pub(crate) enum IsolatedOperation {
-    Login,
     Status,
     Logout,
     Usage,
+}
+
+pub(crate) const ISOLATED_HOMES_SUPPORTED: bool =
+    cfg!(any(target_os = "macos", target_os = "linux"));
+pub(crate) const SIGN_IN_ASKS_FOR_CODE: bool = cfg!(target_os = "linux");
+
+async fn isolated_program(
+    orch: &Orchestrator,
+    account_id: &str,
+) -> Result<(String, std::path::PathBuf), IsolatedFailure> {
+    let home = cairn_common::paths::resolve_agy_profile_home(account_id)?;
+    let host = orch.models_runtime().host.clone();
+    let id = account_id.to_string();
+    let program = tokio::task::spawn_blocking(move || {
+        let path = host.resolve_agy().map_err(|error| error.to_string())?;
+        unlock_isolated_home(&id)?;
+        Ok::<_, IsolatedFailure>(path)
+    })
+    .await
+    .map_err(|_| "Could not prepare isolated Antigravity command")??;
+    Ok((program, home))
 }
 
 pub(crate) async fn run_isolated_operation(
@@ -955,41 +1054,203 @@ pub(crate) async fn run_isolated_operation(
     account_id: &str,
     operation: IsolatedOperation,
 ) -> Result<std::process::Output, IsolatedFailure> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (orch, account_id, operation);
-        Err("Isolated Antigravity usage is unavailable on this host".into())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::time::Duration;
+    use std::time::Duration;
 
-        let home = cairn_common::paths::resolve_agy_profile_home(account_id)?;
-        let host = orch.models_runtime().host.clone();
-        let id = account_id.to_string();
-        let program = tokio::task::spawn_blocking(move || {
-            let path = host.resolve_agy().map_err(|error| error.to_string())?;
-            unlock_isolated_home(&id)?;
-            Ok::<_, IsolatedFailure>(path)
-        })
-        .await
-        .map_err(|_| "Could not prepare isolated Antigravity command")??;
-        let (args, timeout): (&[&str], _) = match operation {
-            IsolatedOperation::Login => (&["login"], Duration::from_secs(300)),
-            IsolatedOperation::Status => (
-                cairn_models::session::agy::launch::LOGIN_STATUS_ARGS,
-                Duration::from_secs(30),
-            ),
-            IsolatedOperation::Logout => (&["logout"], Duration::from_secs(30)),
-            IsolatedOperation::Usage => (
-                cairn_models::usage::agy::AGY_USAGE_ARGS,
-                crate::orchestrator::usage_refresh::USAGE_REFRESH_TIMEOUT,
-            ),
-        };
-        run_agy_command(&program, &home, args, timeout, true)
-            .await
-            .map_err(IsolatedFailure::from)
+    let (program, home) = isolated_program(orch, account_id).await?;
+    let (args, timeout): (&[&str], _) = match operation {
+        IsolatedOperation::Status => (
+            cairn_models::session::agy::launch::LOGIN_STATUS_ARGS,
+            Duration::from_secs(30),
+        ),
+        IsolatedOperation::Logout => (&["logout"], Duration::from_secs(30)),
+        IsolatedOperation::Usage => (
+            cairn_models::usage::agy::AGY_USAGE_ARGS,
+            crate::orchestrator::usage_refresh::USAGE_REFRESH_TIMEOUT,
+        ),
+    };
+    Ok(run_agy_command(&program, &home, args, timeout, true).await?)
+}
+
+pub(crate) struct SignInPrompt {
+    pub link: tokio::sync::watch::Sender<Option<String>>,
+    pub code: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>,
+}
+
+pub(crate) enum LoginError {
+    TimedOut(&'static str),
+    CodeRefused,
+    Failed(String),
+}
+
+impl From<IsolatedFailure> for LoginError {
+    fn from(failure: IsolatedFailure) -> Self {
+        Self::Failed(failure.to_string())
     }
+}
+
+impl From<String> for LoginError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+pub(crate) async fn sign_in_isolated(
+    orch: &Orchestrator,
+    account_id: &str,
+    prompt: &SignInPrompt,
+) -> Result<std::process::Output, LoginError> {
+    let (program, home) = isolated_program(orch, account_id).await?;
+    if !SIGN_IN_ASKS_FOR_CODE {
+        return Ok(run_agy_command(
+            &program,
+            &home,
+            &["login"],
+            std::time::Duration::from_secs(300),
+            true,
+        )
+        .await?);
+    }
+    let output = sign_in_with_code(&program, &home, prompt).await?;
+    #[cfg(unix)]
+    {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || require_private_files(&home))
+            .await
+            .map_err(|_| "Could not check Antigravity's saved files".to_string())??;
+    }
+    Ok(output)
+}
+
+const LINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const CODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const CODE_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub(crate) async fn sign_in_with_code(
+    program: &str,
+    home: &std::path::Path,
+    prompt: &SignInPrompt,
+) -> Result<std::process::Output, LoginError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut code = prompt.code.lock().await;
+    while code.try_recv().is_ok() {}
+    prompt.link.send_replace(None);
+    let mut child = agy_command(program, home, &["login", "--no-browser"], true)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not run Antigravity CLI: {error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Antigravity has no input".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("Antigravity has no output".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("Antigravity has no output".to_string())?;
+    let errors = cairn_common::task::spawn(async move {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text).await;
+        text
+    });
+
+    let link = tokio::time::timeout(LINK_TIMEOUT, async {
+        let mut text = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stdout.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return None;
+            }
+            text.extend_from_slice(&chunk[..read]);
+            if let Some(link) =
+                cairn_models::session::agy::launch::sign_in_link(&String::from_utf8_lossy(&text))
+            {
+                return Some(link);
+            }
+        }
+    })
+    .await
+    .map_err(|_| LoginError::TimedOut("Antigravity did not show a sign-in link in time"))?
+    .ok_or_else(|| "Antigravity stopped before it showed a sign-in link".to_string())?;
+    prompt.link.send_replace(Some(link));
+
+    let entered = tokio::select! {
+        entered = code.recv() => {
+            entered.ok_or_else(|| "Antigravity sign-in was abandoned".to_string())?
+        }
+        _ = child.wait() => {
+            prompt.link.send_replace(None);
+            return Err("Antigravity stopped while waiting for the sign-in code".to_string().into());
+        }
+        _ = tokio::time::sleep(CODE_TIMEOUT) => {
+            prompt.link.send_replace(None);
+            return Err(LoginError::TimedOut(
+                "No sign-in code arrived within 10 minutes. Start the sign-in again to get a new link.",
+            ));
+        }
+    };
+    prompt.link.send_replace(None);
+    stdin
+        .write_all(format!("{entered}\n").as_bytes())
+        .await
+        .map_err(|_| "Antigravity did not accept the sign-in code".to_string())?;
+    drop(stdin);
+    let (status, stdout) = tokio::time::timeout(CODE_EXCHANGE_TIMEOUT, async {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text).await;
+        (child.wait().await, text)
+    })
+    .await
+    .map_err(|_| LoginError::TimedOut("Google did not answer the sign-in in time"))?;
+    let status = status.map_err(|error| format!("Could not run Antigravity CLI: {error}"))?;
+    if !status.success() {
+        return Err(LoginError::CodeRefused);
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: errors.await.unwrap_or_default(),
+    })
+}
+
+// WHY: checks owner and mode only. agy's login is in one of these files, and Cairn never
+// opens it.
+#[cfg(unix)]
+pub(crate) fn require_private_files(home: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = unsafe { libc::geteuid() };
+    let mut pending = vec![home.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not check Antigravity's saved files: {error}"
+                ))
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            return Err(format!(
+                "Antigravity left {} readable by other accounts on this machine, so Cairn did not keep this sign-in",
+                path.strip_prefix(home).unwrap_or(&path).display()
+            ));
+        }
+        if metadata.is_dir() {
+            let entries = std::fs::read_dir(&path)
+                .map_err(|error| format!("Could not check Antigravity's saved files: {error}"))?;
+            pending.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn unlock_for_session(account_id: &str) -> Result<(), SessionError> {
@@ -1029,7 +1290,12 @@ fn unlock_isolated_home(account_id: &str) -> Result<(), IsolatedFailure> {
     {
         keychain::unlock(account_id)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        cairn_common::paths::resolve_agy_profile_home(account_id)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = account_id;
         Err("Isolated Antigravity accounts are unavailable on this host".into())
@@ -1040,42 +1306,49 @@ pub(crate) fn initialize_isolated_home(
     account_id: &str,
     writer: cairn_common::identity::PrincipalRef,
 ) -> Result<(), String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
         let _ = (account_id, writer);
         Err("Isolated Antigravity sign-in is unavailable on this host".into())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let id = cairn_common::paths::parse_agy_account_id(account_id)
             .ok_or("Invalid Antigravity profile ID")?;
         cairn_models::session::agy::launch::create_isolated_home(id)?;
-        keychain::install(account_id, writer)
+        #[cfg(target_os = "macos")]
+        keychain::install(account_id, writer)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = writer;
+        Ok(())
     }
 }
 
+pub(crate) fn isolated_home_exists(account_id: &str) -> bool {
+    cairn_common::paths::parse_agy_account_id(account_id).is_some_and(|id| {
+        !matches!(
+            std::fs::symlink_metadata(cairn_common::paths::agy_profile_home(id)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    })
+}
+
 pub(crate) fn finish_isolated_cleanup(account_id: &str) -> Result<(), String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = account_id;
-        Err("Isolated Antigravity cleanup is unavailable on this host".into())
+    let id = cairn_common::paths::parse_agy_account_id(account_id)
+        .ok_or("Invalid Antigravity profile ID")?;
+    let path = cairn_common::paths::agy_profile_home(id);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let validated = cairn_common::paths::resolve_agy_profile_home(account_id)?;
+            std::fs::remove_dir_all(validated)
+                .map_err(|error| format!("Could not remove profile home: {error}"))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not inspect profile home: {error}")),
     }
     #[cfg(target_os = "macos")]
-    {
-        let id = cairn_common::paths::parse_agy_account_id(account_id)
-            .ok_or("Invalid Antigravity profile ID")?;
-        let path = cairn_common::paths::agy_profile_home(id);
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                let validated = cairn_common::paths::resolve_agy_profile_home(account_id)?;
-                std::fs::remove_dir_all(validated)
-                    .map_err(|error| format!("Could not remove profile home: {error}"))?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Could not inspect profile home: {error}")),
-        }
-        keychain::forget_password(account_id)
-    }
+    keychain::forget_password(account_id)?;
+    Ok(())
 }
 
 pub async fn collect_agy_usage_snapshot(

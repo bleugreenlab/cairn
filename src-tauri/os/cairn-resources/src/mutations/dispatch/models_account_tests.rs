@@ -462,16 +462,33 @@ async fn an_antigravity_failure_is_explained_after_its_account_is_cleaned_up() {
         ))
         .await
         .unwrap();
-    let reply = super::models_accounts::started(
-        RoutedProvider::Agy,
-        None,
-        cairn_models::subscription::SignInStart::Pending {
-            sign_in_ref: "ref-agy".into(),
-            account_id: Some(id.into()),
-            open_url: None,
-        },
-    );
+    let started = |asks_for_code, open_url: Option<&str>| {
+        super::models_accounts::started(
+            RoutedProvider::Agy,
+            None,
+            asks_for_code,
+            cairn_models::subscription::SignInStart::Pending {
+                sign_in_ref: "ref-agy".into(),
+                account_id: Some(id.into()),
+                open_url: open_url.map(Into::into),
+                warning: Some("commands can read this sign-in".into()),
+            },
+        )
+    };
+    let reply = started(false, None);
     assert!(reply.contains("has not opened a page yet"), "{reply}");
+    let by_code = started(true, Some("https://accounts.example/link"));
+    for part in [
+        "https://accounts.example/link",
+        "submit_code",
+        "or why it failed",
+        "commands can read this sign-in",
+    ] {
+        assert!(by_code.contains(part), "{part}: {by_code}");
+    }
+    let late = started(true, None);
+    assert!(late.contains("link is not ready yet"), "{late}");
+    assert!(!late.contains("browser on this machine"), "{late}");
     let failed = f.orch.recent_failed_sign_ins().await;
     assert_eq!(failed.as_ref().unwrap().len(), 1);
     use cairn_models::interface::{ModelScope, Models};

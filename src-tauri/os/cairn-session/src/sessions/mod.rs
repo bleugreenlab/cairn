@@ -249,13 +249,10 @@ pub async fn conversation_residence(
     Ok(residence)
 }
 
-pub async fn claim_host_if_unset(
-    db: &LocalDb,
-    session_id: &str,
-    host_id: &str,
-) -> Result<(), String> {
+pub async fn claim_machine(db: &LocalDb, session_id: &str, host_id: &str) -> Result<(), String> {
     db.execute(
-        "UPDATE sessions SET host_id = ?1, updated_at = ?2 WHERE id = ?3 AND host_id IS NULL",
+        "UPDATE sessions SET host_id = ?1, updated_at = ?2
+         WHERE id = ?3 AND (host_id IS NULL OR host_id NOT LIKE 'machine:%')",
         params![host_id, chrono::Utc::now().timestamp(), session_id],
     )
     .await
@@ -378,15 +375,15 @@ mod tests {
                 .unwrap(),
             ConversationResidence::default()
         );
-        claim_host_if_unset(&db, "first", "mac").await.unwrap();
-        claim_host_if_unset(&db, "first", "linux").await.unwrap();
+        claim_machine(&db, "first", "machine:mac").await.unwrap();
+        claim_machine(&db, "first", "machine:linux").await.unwrap();
         set_usage_baseline(&db, "first", Some(r#"{"input_tokens":5}"#))
             .await
             .unwrap();
         let residence = conversation_residence(&db, "second", Some("conv"))
             .await
             .unwrap();
-        assert_eq!(residence.host_id.as_deref(), Some("mac"));
+        assert_eq!(residence.host_id.as_deref(), Some("machine:mac"));
         assert_eq!(
             residence.usage_baseline.as_deref(),
             Some(r#"{"input_tokens":5}"#)

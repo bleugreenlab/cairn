@@ -30,6 +30,32 @@ pub(crate) enum AuthCommand {
 pub(crate) enum AuthProvider {
     /// A Claude subscription (Pro/Max/Team), through the Claude CLI.
     Claude,
+    /// A Google AI subscription, through the Antigravity CLI. A macOS runner
+    /// prints no URL: finish in the browser that opens there.
+    Agy,
+}
+
+impl AuthProvider {
+    fn api_provider(self) -> &'static str {
+        match self {
+            Self::Claude => "anthropic",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Agy => "Antigravity",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -54,14 +80,27 @@ enum ConnectResponse {
         login_id: String,
         #[serde(default)]
         manual_url: Option<String>,
+        #[serde(default)]
+        warning: Option<String>,
     },
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 enum PollResponse {
-    Pending,
-    Connected { account: Account },
+    #[serde(rename_all = "camelCase")]
+    Pending {
+        #[serde(default)]
+        manual_url: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Reconnecting {
+        #[serde(default)]
+        manual_url: Option<String>,
+    },
+    Connected {
+        account: Account,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +113,7 @@ enum SubmitResponse {
 trait SignInApi {
     async fn connect(
         &self,
+        provider: AuthProvider,
         project: Option<&str>,
         account: Option<&str>,
     ) -> Result<ConnectResponse, String>;
@@ -85,12 +125,13 @@ trait SignInApi {
 impl SignInApi for InvokeClient {
     async fn connect(
         &self,
+        provider: AuthProvider,
         project: Option<&str>,
         account: Option<&str>,
     ) -> Result<ConnectResponse, String> {
         self.invoke(
             "connect_provider_oauth",
-            json!({ "apiProvider": "anthropic", "projectId": project, "accountId": account }),
+            json!({ "apiProvider": provider.api_provider(), "projectId": project, "accountId": account }),
         )
         .await
     }
@@ -133,6 +174,17 @@ impl SignInOutcome {
 
 const PROMPT: &str = "Code: ";
 
+fn show_link(url: &str, out: &mut impl Write, err: &mut impl Write) {
+    let _ = writeln!(
+        err,
+        "Open this URL on any device, sign in, then paste the code it shows:"
+    );
+    let _ = writeln!(out, "{url}");
+    let _ = out.flush();
+    let _ = write!(err, "{PROMPT}");
+    let _ = err.flush();
+}
+
 async fn sign_in(
     api: &impl SignInApi,
     request: &LoginRequest,
@@ -145,32 +197,39 @@ async fn sign_in(
     tokio::pin!(interrupt);
 
     let started = tokio::select! {
-        started = api.connect(request.project.as_deref(), request.account.as_deref()) => started,
+        started = api.connect(request.provider, request.project.as_deref(), request.account.as_deref()) => started,
         () = &mut interrupt => return SignInOutcome::Cancelled { interrupted: true },
     };
-    let (login_id, manual_url) = match started {
+    let (login_id, manual_url, warning) = match started {
         Err(error) => return SignInOutcome::Failed(error),
         Ok(ConnectResponse::Connected { account }) => return SignInOutcome::Connected(account),
         Ok(ConnectResponse::Pending {
             login_id,
             manual_url,
-        }) => (login_id, manual_url),
+            warning,
+        }) => (login_id, manual_url, warning),
     };
-    let Some(manual_url) = manual_url else {
+    if manual_url.is_none() && request.provider == AuthProvider::Claude {
         let _ = api.cancel(&login_id).await;
-        return SignInOutcome::Failed(
-            "the Claude CLI started signing in but printed no paste-code URL, so there is no way to finish from here. Check the runner log for its output.".into(),
-        );
-    };
+        return SignInOutcome::Failed(format!(
+            "the {} CLI started signing in but printed no paste-code URL, so there is no way to finish from here. Check the runner log for its output.",
+            request.provider.name()
+        ));
+    }
 
-    let _ = writeln!(
-        err,
-        "Open this URL on any device, sign in, then paste the code it shows:"
-    );
-    let _ = writeln!(out, "{manual_url}");
-    let _ = out.flush();
-    let _ = write!(err, "{PROMPT}");
-    let _ = err.flush();
+    if let Some(warning) = warning {
+        let _ = writeln!(err, "{warning}");
+    }
+    let mut link_shown = manual_url.is_some();
+    match &manual_url {
+        Some(url) => show_link(url, out, err),
+        None => {
+            let _ = writeln!(
+                err,
+                "Waiting for the sign-in URL. If a browser opens on the runner's machine, finish there instead."
+            );
+        }
+    }
 
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -182,7 +241,16 @@ async fn sign_in(
             line = lines.recv() => line,
             _ = ticker.tick() => {
                 match api.poll(&login_id).await {
-                    Ok(PollResponse::Pending) => continue,
+                    Ok(
+                        PollResponse::Pending { manual_url }
+                        | PollResponse::Reconnecting { manual_url },
+                    ) => {
+                        if let (false, Some(url)) = (link_shown, manual_url) {
+                            show_link(&url, out, err);
+                            link_shown = true;
+                        }
+                        continue;
+                    }
                     Ok(PollResponse::Connected { account }) => {
                         let _ = writeln!(err);
                         return SignInOutcome::Connected(account);
@@ -204,6 +272,10 @@ async fn sign_in(
             let _ = api.cancel(&login_id).await;
             return SignInOutcome::Cancelled { interrupted: false };
         };
+        if !link_shown {
+            let _ = writeln!(err, "The sign-in URL is not ready yet.");
+            continue;
+        }
         let code = line.trim();
         if code.is_empty() {
             let _ = write!(err, "{PROMPT}");
@@ -241,13 +313,14 @@ async fn sign_in(
 
 #[derive(Debug, Clone, PartialEq)]
 struct LoginRequest {
+    provider: AuthProvider,
     account: Option<String>,
     project: Option<String>,
 }
 
 impl LoginRequest {
     fn command_line(&self) -> String {
-        let mut command = "cairn auth login claude".to_string();
+        let mut command = format!("cairn auth login {}", self.provider.argument());
         if let Some(account) = &self.account {
             command.push_str(&format!(" --account {account}"));
         }
@@ -265,11 +338,12 @@ fn format_connected(account: &Account, request: &LoginRequest) -> String {
         "new account"
     };
     format!(
-        "Signed in to Claude: {}\n  email:   {}\n  plan:    {}\n  account: {} ({kind})\nNew Claude sessions on this runner can now route to this profile.",
+        "Signed in to {name}: {}\n  email:   {}\n  plan:    {}\n  account: {} ({kind})\nNew {name} sessions on this runner can now route to this profile.",
         account.label,
         account.email.as_deref().unwrap_or("-"),
         account.plan.as_deref().unwrap_or("-"),
         account.id,
+        name = request.provider.name(),
     )
 }
 
@@ -295,11 +369,15 @@ fn stdin_lines() -> mpsc::Receiver<String> {
 
 pub(crate) async fn run(command: AuthCommand) -> i32 {
     let AuthCommand::Login {
-        provider: AuthProvider::Claude,
+        provider,
         account,
         project,
     } = command;
-    let request = LoginRequest { account, project };
+    let request = LoginRequest {
+        provider,
+        account,
+        project,
+    };
     let client = InvokeClient::from_environment();
     let interrupt = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -370,6 +448,7 @@ mod tests {
     impl SignInApi for ScriptedApi {
         async fn connect(
             &self,
+            _provider: AuthProvider,
             project: Option<&str>,
             account: Option<&str>,
         ) -> Result<ConnectResponse, String> {
@@ -383,7 +462,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(Ok(PollResponse::Pending))
+                .unwrap_or(Ok(PollResponse::Pending { manual_url: None }))
         }
 
         async fn submit(&self, login_id: &str, code: &str) -> Result<SubmitResponse, String> {
@@ -414,6 +493,7 @@ mod tests {
         Ok(ConnectResponse::Pending {
             login_id: "login-1".into(),
             manual_url: manual_url.map(Into::into),
+            warning: None,
         })
     }
 
@@ -421,6 +501,7 @@ mod tests {
 
     fn new_account() -> LoginRequest {
         LoginRequest {
+            provider: AuthProvider::Claude,
             account: None,
             project: None,
         }
@@ -527,6 +608,7 @@ mod tests {
             "Login failed: Request failed with status code 400".into(),
         )]);
         let request = LoginRequest {
+            provider: AuthProvider::Claude,
             account: Some("acc_9".into()),
             project: None,
         };
@@ -572,6 +654,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_antigravity_link_that_arrives_late_is_shown_once_and_takes_the_code() {
+        let reconnecting: PollResponse = serde_json::from_value(json!({
+            "status": "reconnecting", "email": "op@example.com", "manualUrl": URL,
+        }))
+        .unwrap();
+        let api = ScriptedApi::new(pending(None))
+            .polls(vec![
+                Ok(PollResponse::Pending { manual_url: None }),
+                Ok(reconnecting),
+                Ok(PollResponse::Pending {
+                    manual_url: Some(URL.into()),
+                }),
+            ])
+            .submits(vec![Ok(SubmitResponse::Connected {
+                account: account("acc_1"),
+            })]);
+        let request = LoginRequest {
+            provider: AuthProvider::Agy,
+            ..new_account()
+        };
+        let (tx, rx) = mpsc::channel(2);
+        tx.try_send("early\n".into()).unwrap();
+        let typing = async {
+            let polls = || {
+                api.calls()
+                    .iter()
+                    .filter(|call| *call == "poll login-1")
+                    .count()
+            };
+            while polls() < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tx.send("good\n".into()).await.unwrap();
+        };
+        let (run, ()) = tokio::join!(drive(&api, &request, rx, std::future::pending()), typing);
+
+        assert_eq!(run.outcome, SignInOutcome::Connected(account("acc_1")));
+        assert_eq!(run.out, format!("{URL}\n"));
+        let calls = api.calls();
+        assert!(!calls.iter().any(|call| call.starts_with("cancel")));
+        assert_eq!(calls.last().unwrap(), "submit login-1 good");
+    }
+
+    #[tokio::test]
     async fn end_of_input_cancels_the_session() {
         let api = ScriptedApi::new(pending(Some(URL)));
         let run = drive(
@@ -610,7 +736,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_that_settles_by_itself_ends_the_wait() {
         let api = ScriptedApi::new(pending(Some(URL))).polls(vec![
-            Ok(PollResponse::Pending),
+            Ok(PollResponse::Pending { manual_url: None }),
             Ok(PollResponse::Connected {
                 account: account("acc_1"),
             }),
@@ -652,7 +778,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             pending,
-            ConnectResponse::Pending { login_id, manual_url: Some(url) } if login_id == "abc" && url == URL
+            ConnectResponse::Pending { login_id, manual_url: Some(url), .. } if login_id == "abc" && url == URL
         ));
         let invalid: SubmitResponse =
             serde_json::from_value(json!({ "status": "invalidCode", "message": "Invalid code." }))
@@ -679,9 +805,16 @@ mod tests {
         assert!(report.contains("plan:    max"), "{report}");
         assert!(report.contains("can now route to this profile"), "{report}");
         let reauth = LoginRequest {
+            provider: AuthProvider::Claude,
             account: Some("acc_1".into()),
             project: None,
         };
         assert!(format_connected(&account("acc_1"), &reauth).contains("(re-authenticated)"));
+        let agy = LoginRequest {
+            provider: AuthProvider::Agy,
+            ..new_account()
+        };
+        assert_eq!(agy.command_line(), "cairn auth login agy");
+        assert!(format_connected(&account("acc_1"), &agy).starts_with("Signed in to Antigravity:"));
     }
 }

@@ -535,8 +535,7 @@ fn store_from_v2_file(
             }
         };
         match (&api_provider, &acc_file.auth, &acc_file.source) {
-            (ApiProvider::Agy, AuthFile::AgyProfile { host_id }, SourceFile::Configured)
-                if host_id == machine_id => {}
+            (ApiProvider::Agy, AuthFile::AgyProfile { .. }, SourceFile::Configured) => {}
             (ApiProvider::Agy, _, _) | (_, AuthFile::AgyProfile { .. }, _) => continue,
             _ => {}
         }
@@ -623,7 +622,7 @@ fn store_from_v2_file(
                     images,
                 }
             }
-            AuthFile::AgyProfile { .. } => ProviderAuth::AgyProfile,
+            AuthFile::AgyProfile { host_id } => ProviderAuth::AgyProfile { host_id },
             AuthFile::ClaudeProfile { encrypted_oauth } => ProviderAuth::ClaudeProfile {
                 oauth: encrypted_oauth
                     .map(|encrypted| decrypt_credential(&encrypted, machine_id))
@@ -687,14 +686,14 @@ fn store_to_v2_file(
 
     for account in &store.accounts {
         if (account.api_provider == ApiProvider::Agy
-            || matches!(account.auth, ProviderAuth::AgyProfile))
+            || matches!(account.auth, ProviderAuth::AgyProfile { .. }))
             && !account.serves_backend("agy")
         {
             return Err("Antigravity requires a local profile, not a stored credential".into());
         }
         let auth = match &account.auth {
-            ProviderAuth::AgyProfile => AuthFile::AgyProfile {
-                host_id: machine_id.to_string(),
+            ProviderAuth::AgyProfile { host_id } => AuthFile::AgyProfile {
+                host_id: host_id.clone(),
             },
             ProviderAuth::ApiKey { value } => AuthFile::ApiKey {
                 encrypted: encrypt_credential(value, machine_id)?,
@@ -918,18 +917,22 @@ mod tests {
             store.provider_account_overrides("agy", &id).unwrap(),
         );
 
-        let saved = store_to_v2_file(&store, "local-host").unwrap();
+        let here = get_machine_id();
+        let saved = store_to_v2_file(&store, &here).unwrap();
         let json = serde_json::to_string(&saved).unwrap();
         let public = serde_json::to_string(&info).unwrap();
-        assert!(json.contains("local-host"));
-        assert!(!public.contains("local-host"));
+        assert!(json.contains(&here));
+        assert!(!public.contains(&here));
         assert!(!public.contains("apiKey"));
-        let (remote, _) =
-            store_from_v2_file(serde_json::from_str(&json).unwrap(), "other-host").unwrap();
+        let (remote, _) = store_from_v2_file(
+            serde_json::from_str(&json.replace(&here, "other-host")).unwrap(),
+            &here,
+        )
+        .unwrap();
         assert!(!remote.routes_any(crate::RoutedProvider::Agy, Some("project")));
 
         let (mut local, _) =
-            store_from_v2_file(serde_json::from_str(&json).unwrap(), "local-host").unwrap();
+            store_from_v2_file(serde_json::from_str(&json).unwrap(), &here).unwrap();
         assert_eq!(
             local.routed_project_override(crate::RoutedProvider::Agy, Some("project")),
             Some(id.as_str())
@@ -966,9 +969,47 @@ mod tests {
             },
         ] {
             local.add_account(ApiProvider::Agy, "Invalid".into(), auth, None, 2);
-            assert!(store_to_v2_file(&local, "local-host").is_err());
+            assert!(store_to_v2_file(&local, &here).is_err());
             local.accounts.clear();
         }
+    }
+
+    #[test]
+    fn an_account_signed_in_on_another_machine_survives_a_save_here() {
+        let dir = TempDir::new().unwrap();
+        let id = format!("acc_{}", uuid::Uuid::new_v4());
+        let mut store = credential_store("user", Vec::new(), Vec::new());
+        store
+            .register_agy_profile(id.clone(), "owner@example.test", None, 1)
+            .unwrap();
+        store.accounts[0].auth = ProviderAuth::AgyProfile {
+            host_id: "the-mac".into(),
+        };
+        save_credential_store(dir.path(), &store).unwrap();
+
+        for _ in 0..2 {
+            let loaded = load_credential_store(dir.path()).unwrap().unwrap();
+            let account = &loaded.accounts[0];
+            assert!(
+                matches!(&account.auth, ProviderAuth::AgyProfile { host_id } if host_id == "the-mac")
+            );
+            assert_eq!(
+                account.hold().unwrap().kind,
+                crate::AccountHoldKind::SignedInElsewhere
+            );
+            assert!(
+                account.health.is_none(),
+                "the state is never saved as a hold"
+            );
+            assert!(!loaded.routes_any(crate::RoutedProvider::Agy, None));
+            save_credential_store(dir.path(), &loaded).unwrap();
+        }
+
+        let mut back = load_credential_store(dir.path()).unwrap().unwrap();
+        back.accounts[0].auth = ProviderAuth::AgyProfile {
+            host_id: get_machine_id(),
+        };
+        assert!(back.accounts[0].hold().is_none());
     }
 
     #[test]

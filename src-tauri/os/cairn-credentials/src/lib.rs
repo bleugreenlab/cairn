@@ -158,8 +158,8 @@ impl ActualTargetKind {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ProviderAuth {
-    #[serde(rename = "agy_profile")]
-    AgyProfile,
+    #[serde(rename = "agy_profile", rename_all = "camelCase")]
+    AgyProfile { host_id: String },
     #[serde(rename = "api_key")]
     ApiKey { value: String },
     #[serde(rename = "oauth_token", alias = "o_auth_token")]
@@ -215,7 +215,7 @@ impl std::fmt::Debug for ProviderAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted = |secret: &Option<String>| secret.as_ref().map(|_| REDACTED);
         match self {
-            ProviderAuth::AgyProfile => f.write_str("AgyProfile"),
+            ProviderAuth::AgyProfile { .. } => f.write_str("AgyProfile"),
             ProviderAuth::ApiKey { .. } => {
                 f.debug_struct("ApiKey").field("value", &REDACTED).finish()
             }
@@ -609,13 +609,13 @@ impl ProviderAuth {
             ProviderAuth::CustomEndpoint { api_key, .. } => api_key.as_deref(),
             ProviderAuth::BaseUrl { .. }
             | ProviderAuth::ClaudeProfile { .. }
-            | ProviderAuth::AgyProfile => None,
+            | ProviderAuth::AgyProfile { .. } => None,
         }
     }
 
     fn auth_type_label(&self) -> &'static str {
         match self {
-            ProviderAuth::AgyProfile => "agy_profile",
+            ProviderAuth::AgyProfile { .. } => "agy_profile",
             ProviderAuth::ApiKey { .. } => "api_key",
             ProviderAuth::OAuthToken { .. } => "oauth_token",
             ProviderAuth::BaseUrl { .. } => "base_url",
@@ -755,12 +755,36 @@ impl ProviderAccount {
         })
     }
 
+    pub fn signed_in_elsewhere(&self) -> bool {
+        matches!(&self.auth, ProviderAuth::AgyProfile { host_id } if *host_id != crypto::get_machine_id())
+    }
+
+    // WHY: being signed in on another machine is worked out here and never saved, so
+    // a store that returns to that machine finds the account usable again.
+    pub fn hold(&self) -> Option<AccountHold> {
+        if self.signed_in_elsewhere() {
+            return Some(AccountHold {
+                since: self.created_at,
+                kind: AccountHoldKind::SignedInElsewhere,
+                detail: "Signed in on another machine. Sign in here to use it.".into(),
+            });
+        }
+        self.health.as_ref().and_then(|health| health.held.clone())
+    }
+
+    fn health_with_hold(&self) -> Option<ProviderAccountHealth> {
+        if !self.signed_in_elsewhere() {
+            return self.health.clone();
+        }
+        Some(ProviderAccountHealth {
+            held: self.hold(),
+            ..self.health.clone().unwrap_or_default()
+        })
+    }
+
     fn is_available_for_model(&self, requested_model: Option<&str>, now: i64) -> bool {
         !self.sign_in_lapsed(now)
-            && !self
-                .health
-                .as_ref()
-                .is_some_and(|health| health.held.is_some())
+            && self.hold().is_none()
             && !self.quota_blocks_model(requested_model, now)
     }
 
@@ -771,7 +795,7 @@ impl ProviderAccount {
             }
             (ApiProvider::Anthropic, ProviderAuth::ApiKey { .. }) => vec!["claude", "native"],
             (ApiProvider::OpenAI, ProviderAuth::ApiKey { .. }) => vec!["codex", "native"],
-            (ApiProvider::Agy, ProviderAuth::AgyProfile)
+            (ApiProvider::Agy, ProviderAuth::AgyProfile { .. })
                 if self.source == AccountSource::Configured =>
             {
                 vec!["agy"]
@@ -850,7 +874,7 @@ impl RoutedProvider {
         match self {
             Self::Claude => matches!(auth, ProviderAuth::ClaudeProfile { .. }),
             Self::Codex => matches!(auth, ProviderAuth::OAuthToken { .. }),
-            Self::Agy => matches!(auth, ProviderAuth::AgyProfile),
+            Self::Agy => matches!(auth, ProviderAuth::AgyProfile { .. }),
         }
     }
 }
@@ -1100,7 +1124,9 @@ impl CredentialStore {
             label: email.to_string(),
             api_provider: ApiProvider::Agy,
             source: AccountSource::Configured,
-            auth: ProviderAuth::AgyProfile,
+            auth: ProviderAuth::AgyProfile {
+                host_id: crypto::get_machine_id(),
+            },
             project_id: None,
             sort_order: self.next_sort_order(ApiProvider::Agy, None),
             created_at: now,
@@ -1432,7 +1458,8 @@ impl CredentialStore {
 
     fn routed_profile_is_available(provider: RoutedProvider, account: &ProviderAccount) -> bool {
         provider != RoutedProvider::Agy
-            || (cfg!(target_os = "macos")
+            || (cfg!(any(target_os = "macos", target_os = "linux"))
+                && !account.signed_in_elsewhere()
                 && cairn_common::paths::resolve_agy_profile_home(&account.id).is_ok())
     }
 
@@ -1553,7 +1580,7 @@ impl CredentialStore {
                 | ProviderAuth::BaseUrl { .. }
                 | ProviderAuth::ActualTarget { .. }
                 | ProviderAuth::CustomEndpoint { .. }
-                | ProviderAuth::AgyProfile => None,
+                | ProviderAuth::AgyProfile { .. } => None,
             });
 
         let codex_auth = self
@@ -1565,7 +1592,7 @@ impl CredentialStore {
                 | ProviderAuth::ActualTarget { .. }
                 | ProviderAuth::CustomEndpoint { .. }
                 | ProviderAuth::ClaudeProfile { .. }
-                | ProviderAuth::AgyProfile => None,
+                | ProviderAuth::AgyProfile { .. } => None,
             });
 
         let github_token = self
@@ -1737,7 +1764,7 @@ impl From<&ProviderAccount> for AccountInfo {
             email: account.email.clone(),
             plan: account.plan.clone(),
             subscription: account.account_plan(),
-            health: account.health.clone(),
+            health: account.health_with_hold(),
             sign_in_expiry: account.sign_in_expiry(),
             reconnect_advice: account.reconnect_advice().map(str::to_string),
         }

@@ -43,6 +43,7 @@ fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, Stri
 pub(super) fn started(
     provider: RoutedProvider,
     re_auth: Option<&str>,
+    asks_for_code: bool,
     start: SignInStart,
 ) -> String {
     match start {
@@ -54,6 +55,7 @@ pub(super) fn started(
         SignInStart::Pending {
             account_id,
             open_url,
+            warning,
             ..
         } => {
             let watch = re_auth.map_or_else(
@@ -70,6 +72,18 @@ pub(super) fn started(
                         account_uri(id)
                     )
                 });
+                let warning = warning.map_or_else(String::new, |warning| format!(" {warning}"));
+                if let (Some(url), Some(id)) = (&open_url, &account_id) {
+                    return format!(
+                        "Started an Antigravity sign-in. Open {url} on any device, sign in with that account, then patch {} with {{action:\"submit_code\", code:\"...\"}} and the code the page shows. {result}{warning}{cancel}",
+                        account_uri(id)
+                    );
+                }
+                if asks_for_code {
+                    return format!(
+                        "Started an Antigravity sign-in. Its link is not ready yet; read {watch} for it.{warning}{cancel}"
+                    );
+                }
                 return format!(
                     "Started an Antigravity sign-in. Cairn is preparing its profile and has not opened a page yet; when it does, the user finishes in a browser on this machine. {result}{cancel}"
                 );
@@ -183,9 +197,14 @@ pub(super) async fn dispatch(
             let authority = authority.expect("a sign-in start crosses the accounts boundary");
             if dry_run {
                 return Ok(Some(format!(
-                    "Would {} (scope {}); the user would finish it in a browser on this machine.",
+                    "Would {} (scope {}); {}.",
                     authority.summary,
-                    authority.scope.shorthand()
+                    authority.scope.shorthand(),
+                    if provider == RoutedProvider::Agy && orch.agy_sign_in_asks_for_code() {
+                        "it would return a link to open on any device"
+                    } else {
+                        "the user would finish it in a browser on this machine"
+                    }
                 )));
             }
             let initiator = authorize_sign_in(orch, request, &authority)
@@ -198,7 +217,12 @@ pub(super) async fn dispatch(
                 .start_provider_sign_in(provider, target, None, initiator)
                 .await
                 .map_err(|error| fail(clean_failure_text(error.recordable())))?;
-            started(provider, re_auth.as_deref(), start)
+            started(
+                provider,
+                re_auth.as_deref(),
+                orch.agy_sign_in_asks_for_code(),
+                start,
+            )
         }
         ModelAccountChange::SubmitCode { account_id, code } => {
             let sign_in_ref = pending_sign_in(orch, &account_id).map_err(fail)?;
@@ -208,8 +232,7 @@ pub(super) async fn dispatch(
                 )));
             }
             match orch
-                .subscriptions()
-                .submit_sign_in_code(std::sync::Arc::new(orch.clone()), sign_in_ref, code)
+                .submit_provider_sign_in_code(sign_in_ref, code)
                 .await
                 .map_err(|error| fail(clean_failure_text(error.recordable())))?
             {
@@ -219,7 +242,7 @@ pub(super) async fn dispatch(
                     account_uri(&account.id)
                 ),
                 SubmitCodeResult::InvalidCode { .. } => {
-                    "The code was refused and the sign-in is still waiting. Paste the full code#state again with submit_code.".to_string()
+                    "The code was refused and the sign-in is still waiting. Submit the whole code the page shows again with submit_code.".to_string()
                 }
             }
         }

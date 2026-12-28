@@ -65,7 +65,7 @@ pub fn subscription_plan(
                 resolve(SubscriptionProvider::Codex, plan.as_deref(), None),
             ))
         }
-        (ApiProvider::Agy, ProviderAuth::AgyProfile) => {
+        (ApiProvider::Agy, ProviderAuth::AgyProfile { .. }) => {
             let plan =
                 cairn_models_types::subscription::recognized_agy_plan(account.plan.as_deref()?)?;
             Some((

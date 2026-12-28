@@ -31,6 +31,7 @@ pub struct SpawnConfig {
     pub env_remove: Vec<String>,
     pub inherited_secret: Option<InheritedSecret>,
     pub priority: SpawnPriority,
+    pub private_files: bool,
 }
 
 impl SpawnConfig {
@@ -47,7 +48,13 @@ impl SpawnConfig {
             env_remove: Vec::new(),
             inherited_secret: None,
             priority: SpawnPriority::Inherited,
+            private_files: false,
         }
+    }
+
+    pub fn private_files(mut self) -> Self {
+        self.private_files = true;
+        self
     }
 
     pub fn priority(mut self, priority: SpawnPriority) -> Self {
@@ -214,6 +221,10 @@ pub(super) fn build_command(config: &SpawnConfig) -> Result<std::process::Comman
         .confinement
         .install_pre_exec(&mut cmd)
         .map_err(|e| format!("Failed to spawn process: {e}"))?;
+
+    if config.private_files {
+        crate::process::keep_files_private(&mut cmd);
+    }
 
     #[cfg(windows)]
     {

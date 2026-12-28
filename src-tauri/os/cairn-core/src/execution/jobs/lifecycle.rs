@@ -4558,14 +4558,23 @@ fn continue_job_launch_locked_inner(
                 } else {
                     false
                 };
-                use crate::orchestrator::session::{agy_residence, AgyResidence};
+                use crate::orchestrator::session::{agy_residence, AgyConversation, AgyResidence};
+                let lives_here = run_db_borrowed(crate::backends::agy::agy_conversation_is_here(
+                    &owning_db,
+                    &session.id,
+                    session.backend_id.as_deref(),
+                    source,
+                ))?;
                 match agy_residence(
                     orch,
                     job_id,
                     Some(&project_id),
                     job.model.as_deref(),
-                    source,
-                    source_refused,
+                    AgyConversation {
+                        account: source,
+                        refused: source_refused,
+                        lives_here,
+                    },
                     i64::from(now),
                 )? {
                     AgyResidence::Resume => None,
@@ -4998,7 +5007,9 @@ fn continue_job_launch_locked_inner(
                                         .filter(|_| parent.backend == session.backend);
                                     let transcript_missing =
                                         fork_source.as_deref().is_some_and(|source| {
-                                            !fork_source_present(orch, &job, &parent, source)
+                                            !fork_source_present(
+                                                orch, &owning_db, &job, &parent, source,
+                                            )
                                         });
                                     if transcript_missing {
                                         warn_fork_transcript_missing(&parent, &session.id);
@@ -7145,19 +7156,30 @@ impl From<ComposeRefusal> for String {
 #[doc(hidden)]
 pub fn fork_source_present(
     orch: &Orchestrator,
+    db: &Arc<LocalDb>,
     job: &DbJob,
     parent: &Session,
     source_backend_id: &str,
 ) -> bool {
     if parent.backend == crate::backends::agy::AGY_BACKEND_KEY {
-        use crate::orchestrator::session::{agy_residence, AgyResidence};
+        use crate::orchestrator::session::{agy_residence, AgyConversation, AgyResidence};
+        let lives_here = run_db_borrowed(crate::backends::agy::agy_conversation_is_here(
+            db,
+            &parent.id,
+            Some(source_backend_id),
+            parent.account_id.as_deref(),
+        ))
+        .unwrap_or(false);
         return agy_residence(
             orch,
             &job.id,
             Some(&job.project_id),
             job.model.as_deref(),
-            parent.account_id.as_deref(),
-            false,
+            AgyConversation {
+                account: parent.account_id.as_deref(),
+                refused: false,
+                lives_here,
+            },
             chrono::Utc::now().timestamp(),
         )
         .unwrap_or_else(|error| {
@@ -7337,7 +7359,7 @@ fn first_launch_fork_fallback(
         let db = owning_db.clone();
         run_db(async move { crate::sessions::queries::get(db.as_ref(), &parent_id).await })?
     };
-    if fork_source_present(orch, job, &parent, source_backend_id) {
+    if fork_source_present(orch, owning_db, job, &parent, source_backend_id) {
         return Ok((session_start, None, None));
     }
     warn_fork_transcript_missing(&parent, &session.id);

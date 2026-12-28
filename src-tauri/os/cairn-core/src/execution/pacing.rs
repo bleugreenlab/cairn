@@ -287,6 +287,9 @@ pub fn pace(
     if !account.is_routed_subscription() {
         return Err(Refusal::NotSubscription);
     }
+    if account.signed_in_elsewhere() {
+        return Err(Refusal::Blocked);
+    }
     pace_reading(
         account.health.as_ref().ok_or(Refusal::Unmeasured)?,
         requested_model,

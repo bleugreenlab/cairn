@@ -50,6 +50,13 @@ pub const ISOLATED_CONFIG_OVERRIDES: &[&str] = &[
     "CLOUDSDK_CONFIG",
 ];
 
+// WHY: when agy on Linux can reach a session bus it saves logins in that user's one
+// keyring, where two isolated homes would share an entry.
+#[cfg(target_os = "linux")]
+pub const ISOLATED_LAUNCH_ENV: &[(&str, &str)] = &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")];
+#[cfg(not(target_os = "linux"))]
+pub const ISOLATED_LAUNCH_ENV: &[(&str, &str)] = &[];
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WARMUP_SETTLE_DELAY: Duration = Duration::from_millis(200);
 const WARMUP_CEILING: Duration = Duration::from_secs(10);
@@ -134,6 +141,10 @@ impl AgyCli {
             for &name in ISOLATED_CONFIG_OVERRIDES {
                 config = config.env_remove(name);
             }
+            for (name, value) in ISOLATED_LAUNCH_ENV {
+                config = config.env(name, value);
+            }
+            config = config.private_files();
         }
         Ok(AgyLaunch {
             config,

@@ -334,15 +334,19 @@ mod tests {
         let job = super::load_job(db.clone(), "j".into(), "the job")
             .await
             .unwrap();
-        assert!(!super::fork_source_present(&orch, &job, &claude, SOURCE));
-        assert!(super::fork_source_present(&orch, &job, &codex, SOURCE));
+        assert!(!super::fork_source_present(
+            &orch, &db, &job, &claude, SOURCE
+        ));
+        assert!(super::fork_source_present(&orch, &db, &job, &codex, SOURCE));
 
         let root = orch.credential_store_handle().config_dir().to_path_buf();
         assert!(!root.as_os_str().is_empty());
         let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(format!("{SOURCE}.jsonl")), "{}\n").unwrap();
-        assert!(super::fork_source_present(&orch, &job, &claude, SOURCE));
+        assert!(super::fork_source_present(
+            &orch, &db, &job, &claude, SOURCE
+        ));
 
         let outcome = super::ReseedOutcome {
             new_session_id: "successor".into(),

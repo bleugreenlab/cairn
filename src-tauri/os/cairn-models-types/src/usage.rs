@@ -64,6 +64,7 @@ pub enum AccountHoldKind {
     // every request.
     TermsAcceptance,
     SignInExpired,
+    SignedInElsewhere,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +84,7 @@ impl AccountHoldKind {
                 "the account must accept the provider's updated Consumer Terms"
             }
             AccountHoldKind::SignInExpired => "the provider will no longer renew its sign-in",
+            AccountHoldKind::SignedInElsewhere => "it is signed in on another machine",
         }
     }
 
@@ -94,6 +96,9 @@ impl AccountHoldKind {
             ),
             AccountHoldKind::SignInExpired => format!(
                 "Reconnect {signed_in_as} from Settings → Providers."
+            ),
+            AccountHoldKind::SignedInElsewhere => format!(
+                "Sign in as {signed_in_as} on this machine from Settings → Providers."
             ),
         }
     }
@@ -109,6 +114,13 @@ pub fn agent_account_name<'a>(id: &'a str, label: &'a str) -> &'a str {
 
 impl AccountHold {
     pub fn describe(&self, since: &str, signed_in_as: &str) -> String {
+        if self.kind == AccountHoldKind::SignedInElsewhere {
+            return format!(
+                "{}. {}",
+                self.kind.summary(),
+                self.kind.operator_action(signed_in_as)
+            );
+        }
         format!(
             "{} since {since} ({}). {}",
             self.kind.summary(),

@@ -196,6 +196,23 @@ pub fn bounded_command_output_reaped(
     run_bounded(command, timeout, ctx, Some(reap_deadline))
 }
 
+// WHY: this forces fork, which holds every malloc zone lock on macOS, so only Linux
+// callers use it.
+pub fn keep_files_private(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
 fn run_bounded(
     command: &mut Command,
     timeout: Duration,
