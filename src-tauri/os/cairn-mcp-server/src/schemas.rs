@@ -5,7 +5,7 @@ fn change_schema() -> schemars::Schema {
             "type": "object",
             "properties": {
                 "changes": {
-                    "description": "Ordered mutations to apply. By default, matching items apply and failures are reported per item; set atomic:true to stop at the first apply failure.",
+                    "description": "Mutations, applied in order.",
                     "type": "array",
                     "items": {
                         "type": "object",
@@ -13,16 +13,16 @@ fn change_schema() -> schemars::Schema {
                         "properties": {
                             "target": {
                                 "type": "string",
-                                "description": "File URI like file:src/lib.rs (worktree-relative) or file:/abs/path, or a canonical cairn://p/... resource URI"
+                                "description": "A `file:` or `cairn:` URI."
                             },
                             "mode": {
                                 "type": "string",
                                 "enum": ["create", "append", "patch", "unified_patch", "replace", "delete", "rename", "apply", "revert"],
-                                "description": "Mutation mode. Use unified_patch for native *** Begin Patch envelopes on file: targets, rename for an ast-grep-backed structural identifier rename on a file: target, apply only with the apply_uri from a pending preview, and revert only as a sole bare-file: item naming an immutable commit. Unsupported target/mode pairs fail explicitly."
+                                "description": "What to do to the target. `apply` takes only the `apply_uri` of a pending preview. An unsupported target/mode pair fails explicitly."
                             },
                             "payload": {
                                 "type": "object",
-                                "description": "This item's keys, for file and resource targets alike. The tool description lists each file mode's keys. revert takes exactly {commit}, the full immutable commit object ID; it requires bare file:, must be the sole change, always creates a new child commit, and does not support preview or atomic:false. For a resource, read the target URI for its exact keys.",
+                                "description": "This item's keys, for file and resource targets alike.",
                                 "additionalProperties": true
                             }
                         }
@@ -30,19 +30,19 @@ fn change_schema() -> schemars::Schema {
                 },
                 "commit_msg": {
                     "type": "string",
-                    "description": "Git commit message. REQUIRED when the batch contains any file-target change (the edits are committed so they survive worktree cleanup); omit it for resource-only batches. Use '^' to commit with the previous commit's description instead of a new one; on an agent branch this always creates a new commit, and the previous commit is never rewritten in place. Without a commit_msg, a batch that dirties the worktree is restored to HEAD."
+                    "description": "Message of the one commit this call's file edits make. Omit it and Cairn writes one from the targets and says so. \"^\" commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous one. Resource-only calls need none."
                 },
                 "preview": {
                     "type": "boolean",
-                    "description": "When true, validate and compute the change report without applying side effects. Apply later with a single change item using mode=apply and the returned apply_uri."
+                    "description": "Validate and report without side effects. Land it by sending one item whose target is the returned `apply_uri`, with `mode:\"apply\"`."
                 },
                 "atomic": {
                     "type": "boolean",
-                    "description": "Apply-phase atomicity opt-in. Default false applies every item whose anchor matches, reports per-item failures, and commits only files that applied. true preserves fail-fast behavior."
+                    "description": "Default false: every item that matches applies, failures are reported per item, and only files that applied are committed. true stops at the first failure and commits no file edit; resource writes already made stay."
                 },
                 "conflict_markers_reason": {
                     "type": "string",
-                    "description": "A short written reason for committing content that contains literal Git conflict markers (lines starting `<<<<<<<`/`=======`/`>>>>>>>`); without it such a commit is REFUSED. Only for a deliberate literal example in documentation or a test fixture; the reason is recorded with the commit."
+                    "description": "Why this commit deliberately contains literal Git conflict markers (a documentation example or test fixture); without it such a commit is REFUSED. Recorded with the commit."
                 }
             }
         }))
@@ -128,22 +128,12 @@ impl schemars::JsonSchema for RawReadInput {
     }
 }
 
-/// Input for the always-array read tool.
-///
-/// `paths` is a non-empty list of self-contained target URIs. All per-target
-/// scoping (`offset`, `limit`, `grep`, `issue_history`, `branch`) rides in each
-/// URI's query string (e.g. `file:x.rs?offset=10&limit=20`,
-/// `cairn:~/diff?view=patch&file=src/lib.rs`). There is no top-level offset/limit:
-/// they are meaningless across N targets, and query-string scoping is the one
-/// canonical per-target mechanism.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ReadFileInput {
-    /// One or more targets to read, applied in order. Each is a canonical file
-    /// URI (`file:...`, bare `file:` for the worktree root), a Cairn resource URI (`cairn://...`), or a
-    /// web/PDF URL. Append `?key=value&...` to a URI for per-target scoping.
+    /// Target URIs, read in order, each with its own `?key=value&...` scoping; there is no call-level `offset` or `limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<String>>,
-    /// Instead of paths: an async JavaScript or TypeScript body with read-only Cairn bindings.
+    /// Instead of paths: an async JavaScript or TypeScript body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js: Option<String>,
 }
@@ -246,18 +236,15 @@ impl schemars::JsonSchema for RawRunInput {
     }
 }
 
-/// Input for run tool: an ordered batch of invocations.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunInput {
     /// Instead of commands: an async JavaScript or TypeScript body.
-    /// Apply command options to a nested cairn.run call, not here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js: Option<String>,
-    /// Ordered invocations, each exactly one of a shell `command`, inline `code` with an
-    /// `interpreter`, or a `target`.
+    /// Each exactly one of `command`, `code` with `interpreter`, `target`, or `waitFor`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<RunItemInput>,
-    /// Only with `from`: the timeout every re-run item gets (e.g. `"15m"`, `"90s"`, or integer milliseconds).
+    /// With `from`: every item's timeout.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -265,51 +252,35 @@ pub struct RunInput {
     )]
     #[schemars(with = "Option<WaitDurationInput>")]
     pub timeout: Option<u32>,
-    /// Run items in input order instead of concurrently (default: false = parallel).
+    /// Default false: items run in parallel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequential: Option<bool>,
-    /// In sequential mode, abort remaining items after a failure (default: true).
+    /// With `sequential`. Default true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_on_error: Option<bool>,
-    /// Commits the tracked changes a batch leaves, once, when it settles:
-    /// a failed item does not prevent the commit. "^" commits with the previous
-    /// commit's description; on an agent branch this always creates a new commit
-    /// and never rewrites the previous one. Without it a managed batch's changes
-    /// are discarded. Cannot be combined with `branch`.
+    /// Commits the batch's tracked changes.
     #[serde(
         rename = "commit_msg",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub commit_msg: Option<String>,
-    /// Run the batch against another revision (a branch name, a commit, or a node URI).
-    /// Verdict-only: its tracked writes are discarded, and commit_msg, MCP, and REPL items
-    /// are rejected.
+    /// Another revision to run against, verdict-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Where this batch runs. Omit it by default; state it for a platform, toolchain or
-    /// host the work genuinely needs. It overrides the node default for this call.
+    /// Omit by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<RunExecutorSelectorInput>,
-    /// Standing grants this batch cites by label (`["sgpd-rig"]`): a host
-    /// login or a signed-in tool your project holds, listed at `cairn://grants?view=reach`.
-    /// The batch runs on the grant's machine with that reach added to your own
-    /// fence, with no card. A label your project does not hold, a revoked one,
-    /// or an `executor` naming another machine is refused, naming why.
+    /// Labels of standing grants your project holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
-    /// Read-only bucket prefixes exposed at `$CAIRN_BUCKETS_DIR/<alias>` for tree-bound items.
-    /// Omit to inherit on replay; pass `[]` to clear inherited projections.
+    /// Read-only thread-bucket folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buckets: Option<Vec<RunBucketProjectionInput>>,
-    /// What Cairn cannot see inside inline code or a script, stated once for the whole
-    /// batch. Applies only when it has a `command`, inline `code` or skill-script item.
+    /// Heavy work hidden inside inline code or a script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<RunAdmissionInput>,
-    /// A short written reason for committing files that contain literal Git
-    /// conflict markers; without it such a commit is REFUSED and the working
-    /// tree left intact. Only for a deliberate literal example in documentation
-    /// or a test fixture; the reason is recorded with the commit.
+    /// Why this commit deliberately contains literal Git conflict markers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_markers_reason: Option<String>,
     /// Unmodeled keys retained when typed callers validate a run. The shared
@@ -324,56 +295,38 @@ pub struct RunInput {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunBucketProjectionInput {
-    /// Thread bucket or directory-prefix URI.
+    /// Thread bucket or folder URI.
     pub uri: String,
-    /// One path component. Defaults to the last prefix component or the bucket name.
+    /// One path component.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#as: Option<String>,
 }
 
-/// Which machine a batch is asking for: `os` for any machine on a platform,
-/// optionally refined by `requiredToolchains`, or `name` for one executor
-/// (never both `os` and `name`). Unknown keys are refused rather than ignored.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunExecutorSelectorInput {
-    /// One executor's public name, for host-specific debugging or choosing a
-    /// machine-service MCP host; omit it for ordinary work.
+    /// One machine. Never with `os`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The operating system the batch needs (`linux`, `macos`, `windows`).
+    /// `linux`, `macos` or `windows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
-    /// Toolchains the chosen machine must advertise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_toolchains: Vec<String>,
 }
 
-/// A single run item: exactly one of `command` (shell), inline `code` (with an
-/// `interpreter`), or `target` (skill script / MCP tool URI).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunItemInput {
-    /// Chat charts the first one or two reported metric keys when omitted.
-    /// Set `[]` to hide chat charts or, for example, `["loss", "rate"]` to
-    /// choose keys in order. All reported metrics remain chartable in Output.
+    /// Metric keys to chart in chat, in order. Omitted, the first one or two; `[]`, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_metrics: Option<Vec<String>>,
-    /// Shell command to execute. Mutually exclusive with `code` and `target`.
+    /// A shell command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Short description of what this command does (5-10 words).
+    /// What this command does, in 5-10 words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
-    /// Kill bound for this item, as a duration (`"15m"`, `"90s"`) or integer milliseconds. It ends there
-    /// and reports what it produced. For a shell, code, or skill-script item the bound
-    /// counts from when a machine is granted the batch, so preparing its cell (checkout,
-    /// project setup) is charged to it and waiting in the queue is not. A batch's timeouts
-    /// are one schedule from that grant: an item may use the longest timeout of each group
-    /// of items that ran before it (every earlier item of a sequential batch) plus its own,
-    /// never runs longer than its own once started, and is reported timed out without
-    /// starting if its share is spent first. Omit it to let the item run to completion
-    /// under the 6-hour ceiling, which also clamps a larger value. A REPL or decide item is
-    /// capped at the 120-second window.
+    /// Kills this item: `"15m"`, `"90s"` or milliseconds.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -381,43 +334,27 @@ pub struct RunItemInput {
     )]
     #[schemars(with = "Option<WaitDurationInput>")]
     pub timeout: Option<u32>,
-    /// A `cairn://skills/<id>/scripts/<name>` target. Mutually exclusive with `command` and `code`.
+    /// The `cairn:` address of a skill script, tool or other runnable resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// Structured args for a `target` skill script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload: Option<RunItemPayloadInput>,
-    /// Inline source to execute. Requires `interpreter`; excludes `command` and `target`.
+    /// Source for `interpreter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    /// Language for an inline `code` item: `typescript`/`ts` or `javascript`/`js`
-    /// (both via bun), or `python`/`py` (via the bundled `uv`, with PEP 723 deps
-    /// and project-env pickup), or `matlab` (via `matlab -batch`). Required iff
-    /// `code` is present.
+    /// `typescript` (`ts`), `javascript` (`js`), `python` (`py`) or `matlab`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpreter: Option<String>,
-    /// Route this item's inline `code` into the live stateful REPL session with
-    /// this slug, so variables/imports/defs persist across `run` calls. Requires
-    /// `code` + `interpreter` matching the REPL's language; create the REPL
-    /// first with a `write` to `cairn:~/repl/<slug>`.
+    /// Slug of a session at `cairn:~/repl/<slug>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repl: Option<String>,
-    /// Whether the call waits for this workflow, MCP-tool or response item; other items
-    /// ignore it. `true` answers at once, with a workflow's URI (it wakes you when it
-    /// completes) or the batch's handle (its result arrives as a notice). `false` waits as
-    /// a declared `timeout` does.
+    /// MCP-tool, response and workflow items: `true` answers at once, `false` waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    /// Suspend this turn until a run batch or checks settle, a terminal exits or prints a
-    /// phrase, or a duration elapses. The only item in its batch. A checks wait whose work
-    /// no machine has taken for 20 minutes resumes with `outcome:"not_placed"` and the
-    /// reasons, leaving the work queued.
+    /// The only item in its batch.
     #[serde(default, rename = "waitFor", skip_serializing_if = "Option::is_none")]
     pub wait_for: Option<WaitForInput>,
-    /// The call-level `admission` for this item alone (`command`, inline `code` and skill
-    /// scripts). Items combine: the heaviest class, floors summed in a parallel batch (the
-    /// largest in a sequential one), and exclusive if any says so. Prefer the call-level
-    /// key.
+    /// For this item alone. Prefer the call-level key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<RunAdmissionInput>,
     /// Keys an item does not define, captured to be refused by name (see
@@ -427,18 +364,16 @@ pub struct RunItemInput {
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
 }
 
-/// What a run call or item states about work Cairn cannot see inside it.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunAdmissionInput {
-    /// The class of the hidden work: `releaseBuild`, `cargoClippy`,
-    /// `cargoTest`, `cargoCheck`, `build`, `typecheck` or `vitest`.
+    /// `releaseBuild`, `cargoClippy`, `cargoTest`, `cargoCheck`, `build`, `typecheck` or `vitest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
-    /// A memory floor: integer bytes or a size such as `"18GiB"`.
+    /// A floor: bytes or `"18GiB"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<RunAdmissionMemoryInput>,
-    /// Hold the machine alone from admission until the batch's processes end.
+    /// Hold the machine alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive: Option<bool>,
 }
@@ -518,15 +453,12 @@ pub enum ChecksWaitEventInput {
     Verdict,
 }
 
-/// Structured args for a `target`: positional `args` for a skill script, or a
-/// named-argument `args_json` object for an MCP tool call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunItemPayloadInput {
-    /// Positional arguments appended to the script's argv (skill-script targets).
+    /// Positional arguments for a skill script.
     #[serde(default)]
     args: Vec<String>,
-    /// Named-argument object for an MCP tool call
-    /// (`cairn://mcp/<server>/<tool>`), forwarded to the server's `tools/call`.
+    /// Named arguments for every other target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     args_json: Option<serde_json::Value>,
     /// Keys a payload does not define, captured to be refused by name (see

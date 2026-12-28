@@ -134,11 +134,11 @@ spans resources rather than belonging to any single one:
   `patch`, `old_string`/`new_string`, `replace_all`) ride under `payload`,
   exactly where resource-target keys live.
 - `commit_msg: "Add X"` commits the batch's file-target changes as a new commit.
+  Without one, Cairn writes the message from the targets and reports it.
 - `commit_msg: "^"` commits with the previous commit's description. On an agent
   branch it always creates a new commit; the previous one is never rewritten.
-- Your branch is the only durable record. `write` requires a `commit_msg` for
-  file-target edits, and a mutating `run` commits to the same branch; without a
-  `commit_msg`, a run's changes are undone.
+- Your branch is the only durable record. A `run` with a `commit_msg` commits to
+  the same branch; without one, its tracked changes are discarded.
 - When the base branch advances, nothing happens to your branch until your next
   commit, a check or run that names it, or a merge needs the current base; then
   Cairn carries it onto the base once. Resolve any reported conflict with
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(authoring.matches("## Version Control").count(), 1);
         assert_eq!(authoring.matches("## Placing What You Learn").count(), 1);
         for (phrase, count) in [
-            ("must carry a `commit_msg`", 1),
+            ("the message you pass *is* the commit", 1),
             ("Relative `file:` targets", 1),
             ("do not call `sleep`", 1),
             ("cairn:~/checks", 0),
@@ -273,8 +273,8 @@ mod tests {
         ] {
             assert_eq!(authoring.matches(phrase).count(), count, "{phrase}");
         }
+        assert!(HELP_GRAMMAR.contains("the previous commit's description"));
         for surface in [authoring.as_str(), HELP_GRAMMAR] {
-            assert!(surface.contains("the previous commit's description"));
             assert!(!surface.contains("amend"), "{surface}");
         }
         assert!(!cairn_help().contains("symlink[]"));

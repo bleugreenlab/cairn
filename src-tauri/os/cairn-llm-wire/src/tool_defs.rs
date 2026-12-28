@@ -56,6 +56,8 @@ fn replayable(mut schema: Value) -> Value {
     schema
 }
 
+const COMMIT_MSG: &str = "Commits the tracked changes this call makes. \"^\" commits with the previous commit's description, always as a new commit.";
+
 pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
     // WHY: Anthropic Messages requires an object-typed `input_schema` at the
     // root of every tool.
@@ -108,7 +110,7 @@ pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "changes": { "type": "array", "items": { "type": "object" }, "minItems": 1 },
-                    "commit_msg": { "type": "string" },
+                    "commit_msg": { "type": "string", "description": COMMIT_MSG },
                     "preview": { "type": "boolean" },
                     "atomic": { "type": "boolean" }
                 }
@@ -122,7 +124,7 @@ pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "commands": { "type": "array", "items": { "type": "object" }, "minItems": 1 },
                     "js": { "type": "string", "minLength": 1 },
-                    "commit_msg": { "type": "string" },
+                    "commit_msg": { "type": "string", "description": COMMIT_MSG },
                     "sequential": { "type": "boolean" },
                     "stop_on_error": { "type": "boolean" }
                 }

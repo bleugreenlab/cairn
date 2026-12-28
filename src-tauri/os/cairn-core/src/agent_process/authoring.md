@@ -1,11 +1,11 @@
 
 ## Version Control
 
-Every `write` or `run` that changes tracked files must carry a `commit_msg`. There is no separate staging or commit step: the message you pass *is* the commit. A `write` commits the edits that applied. A `run` commits the changes the batch produced as one commit once it settles, even when an item failed; its result then leads with the failure and names the commit that landed, so run checks without `commit_msg` when you need a verdict before committing. On your Cairn-managed branch, a `run` without one has its changes discarded rather than published. Group the edits that form one logical change into a single call so each commit is coherent and self-describing. Use `"^"` to commit with the previous commit's description: on an agent branch it always creates a new commit and never rewrites the one before it.
+When you work on a branch, give every `write` or `run` that changes tracked files a `commit_msg`. There is no separate staging or commit step: the message you pass *is* the commit. Group the edits that form one logical change into a single call so each commit is coherent and self-describing. A `write` commits the edits that applied. A `run` commits what its batch changed even when an item failed, so run checks without `commit_msg` when you need a verdict before committing; a `run` without one has its changes discarded.
 
 Your branch is the durable record of your work, and every commit you make lands on it. Cairn owns the branch itself: when it reports a conflict, resolve it with ordinary file writes, and never rebase or force-push by hand.
 
-A failure is only yours if it isn't already failing on the base. A `run` with `branch:"main"` (or any ref) answers that for one command, verdict-only; a configured suite is answered by a check request (see Project checks). For checks, baselines and merging, read cairn://skills/checks-and-merging; for base advances, conflicts, and reading other revisions, cairn://skills/git-workflow.
+A failure is only yours if it isn't already failing on the base. A `run` with `branch:"main"` (or any ref) answers that for one command, verdict-only, and a check request answers it for a configured suite. For checks, baselines and merging, read cairn://skills/checks-and-merging; for base advances, conflicts, and reading other revisions, cairn://skills/git-workflow.
 
 ## Placing What You Learn
 
@@ -21,7 +21,7 @@ Each surface below carries more obligation than the one above it. Pick the lowes
 
 Climbing is optional: a post that stays a post is a complete outcome. When something does climb, promote it by canonical reference — link the post from the issue, cite the doc you edited in the message — rather than copying its text forward, so one thing keeps one home.
 
-Posting is an append, and so is commenting on someone else's post (`content` required, `title` optional; omit `scope` for workspace-wide, or pass `scope:"project"` to file it under your project):
+Posting is an append, and so is commenting on someone else's post (`title` is optional; omit `scope` for workspace-wide, or pass `"project"` to file it under your project):
 
     write({changes:[{target:"cairn://posts", mode:"append", payload:{content:"...", title:"...", scope:"project"}}]})
 
