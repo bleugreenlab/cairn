@@ -36,6 +36,8 @@ const OUTPUT_TAIL_CHARS: usize = 4_000;
 const MAX_DISPATCHES: i64 = 2;
 const OWNER_BATCH_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
 const OWNER_BATCH_POLL: Duration = Duration::from_secs(2);
+const CLAIM_POLL: Duration = Duration::from_secs(1);
+const MAX_REST_MS: i64 = 15 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +114,10 @@ impl Regeneration {
         self.state == PENDING || self.state == RUNNING
     }
 
+    fn is_batch(&self, job: &str, request: &str) -> bool {
+        job == batch_job_id(self.id) && self.request_id.as_deref() == Some(request)
+    }
+
     pub(crate) fn globs(&self) -> String {
         self.rule
             .paths
@@ -129,10 +135,40 @@ impl Regeneration {
     }
 
     pub(crate) fn batch(&self) -> String {
-        match &self.request_id {
-            Some(request) => format!("batch `{request}` (regeneration #{})", self.id),
-            None => format!("regeneration #{} once its batch is placed", self.id),
-        }
+        let Some(request) = &self.request_id else {
+            return if self.holds() {
+                format!("regeneration #{}, not yet submitted", self.id)
+            } else {
+                format!("regeneration #{}", self.id)
+            };
+        };
+        let phase = match self.state.as_str() {
+            PENDING => "queued, ",
+            RUNNING => "running, ",
+            _ => "",
+        };
+        format!(
+            "batch `cairn:@/requests/{request}` ({phase}regeneration #{})",
+            self.id
+        )
+    }
+
+    fn rests_until(&self) -> Option<i64> {
+        let ended = matches!(self.state.as_str(), SUCCEEDED | FAILED | CLEARED);
+        (ended && self.dispatches > 0)
+            .then(|| self.updated_ms + (self.updated_ms - self.created_ms).clamp(0, MAX_REST_MS))
+    }
+
+    fn rest_line(&self, now: i64) -> Option<String> {
+        let until = self.rests_until().filter(|until| *until > now)?;
+        let until = chrono::DateTime::from_timestamp_millis(until)?;
+        Some(format!(
+            "The branch rests until {}: until then its owner's commits land on `{}` without \
+             carrying a newer base, and no background regeneration starts. A merge or an \
+             explicit replay does not wait.",
+            until.format("%Y-%m-%d %H:%M:%S UTC"),
+            self.base_commit
+        ))
     }
 
     pub(crate) fn hold_text(&self) -> String {
@@ -167,7 +203,8 @@ pub(crate) fn rule_settle_bound(rule: &LandingRegenerateRule, slack: Duration) -
     command_timeout(rule) * 2 + slack
 }
 
-pub(crate) fn batch_job_id(id: i64) -> String {
+#[doc(hidden)]
+pub fn batch_job_id(id: i64) -> String {
     format!("regenerate:{id}")
 }
 
@@ -337,7 +374,8 @@ pub(crate) async fn abandon(db: &LocalDb, project_id: &str, ids: &[i64]) {
     for id in ids {
         if let Err(error) = db
             .execute(
-                "DELETE FROM branch_regenerations WHERE id = ?1 AND state = 'pending'",
+                "DELETE FROM branch_regenerations
+                  WHERE id = ?1 AND state = 'pending' AND dispatches = 0",
                 params![*id],
             )
             .await
@@ -432,12 +470,36 @@ pub(crate) async fn holding_except(
         .map_err(|error| format!("read the regenerations holding `{branch}`: {error}"))?;
     let exempt_group = exempt.and_then(|(job, request)| {
         rows.iter()
-            .find(|row| job == batch_job_id(row.id) && row.request_id.as_deref() == Some(request))
+            .find(|row| row.is_batch(job, request))
             .map(|row| row.install_group.clone())
     });
     Ok(rows
         .into_iter()
         .find(|row| exempt_group.as_deref() != Some(row.install_group.as_str())))
+}
+
+pub(crate) async fn sealing(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    job: &str,
+    request: &str,
+) -> Result<Option<Regeneration>, String> {
+    Ok(all_holding(db, project_id, branch)
+        .await?
+        .into_iter()
+        .find(|row| row.is_batch(job, request)))
+}
+
+pub(crate) async fn resting(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+) -> Result<Option<Regeneration>, String> {
+    let now = now_ms();
+    Ok(latest(db, project_id, branch)
+        .await?
+        .filter(|row| row.rests_until().is_some_and(|until| until > now)))
 }
 
 #[doc(hidden)]
@@ -461,25 +523,49 @@ async fn transition(
         .map_err(|error| format!("update regeneration #{id}: {error}"))
 }
 
-async fn mark_running(db: &LocalDb, id: i64) -> Result<bool, String> {
+async fn begin_dispatch(db: &LocalDb, id: i64, dispatches: i64) -> Result<bool, String> {
     transition(
         db,
         id,
-        "UPDATE branch_regenerations
-            SET state = 'running', request_id = NULL, dispatches = dispatches + 1, updated_ms = ?2
-          WHERE id = ?1 AND state IN ('pending', 'running')",
-        params![id, now_ms()],
+        "UPDATE branch_regenerations SET dispatches = dispatches + 1, updated_ms = ?3
+          WHERE id = ?1 AND state = 'pending' AND request_id IS NULL AND dispatches = ?2",
+        params![id, dispatches, now_ms()],
     )
     .await
 }
 
-async fn record_request(db: &LocalDb, id: i64, request_id: &str) -> Result<bool, String> {
+#[doc(hidden)]
+pub async fn record_request(db: &LocalDb, id: i64, request_id: &str) -> Result<bool, String> {
     transition(
         db,
         id,
-        "UPDATE branch_regenerations SET request_id = ?2, updated_ms = ?3
-          WHERE id = ?1 AND state = 'running'",
+        "UPDATE branch_regenerations
+            SET state = CASE WHEN request_id = ?2 THEN state ELSE 'pending' END,
+                request_id = ?2, updated_ms = ?3
+          WHERE id = ?1 AND state IN ('pending', 'running')",
         params![id, request_id, now_ms()],
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn record_claim(
+    db: &LocalDb,
+    id: i64,
+    request_id: &str,
+    claimed: bool,
+) -> Result<bool, String> {
+    let (from, to) = if claimed {
+        (PENDING, RUNNING)
+    } else {
+        (RUNNING, PENDING)
+    };
+    transition(
+        db,
+        id,
+        "UPDATE branch_regenerations SET state = ?4, updated_ms = ?5
+          WHERE id = ?1 AND request_id = ?2 AND state = ?3",
+        params![id, request_id, from, to, now_ms()],
     )
     .await
 }
@@ -488,8 +574,9 @@ async fn back_to_pending(db: &LocalDb, id: i64) -> Result<bool, String> {
     transition(
         db,
         id,
-        "UPDATE branch_regenerations SET state = 'pending', updated_ms = ?2
-          WHERE id = ?1 AND state = 'running'",
+        "UPDATE branch_regenerations
+            SET state = 'pending', request_id = NULL, updated_ms = ?2
+          WHERE id = ?1 AND state IN ('pending', 'running')",
         params![id, now_ms()],
     )
     .await
@@ -506,13 +593,15 @@ async fn move_to_head(db: &LocalDb, id: i64, head: &str) -> Result<bool, String>
     .await
 }
 
-async fn clear(db: &LocalDb, id: i64) -> Result<bool, String> {
+// WHY: `updated_ms` stays the time the row failed, because the branch's rest is measured from it.
+#[doc(hidden)]
+pub async fn clear(db: &LocalDb, id: i64) -> Result<bool, String> {
     transition(
         db,
         id,
-        "UPDATE branch_regenerations SET state = 'cleared', updated_ms = ?2
+        "UPDATE branch_regenerations SET state = 'cleared'
           WHERE id = ?1 AND state = 'failed'",
-        params![id, now_ms()],
+        params![id],
     )
     .await
 }
@@ -1141,8 +1230,12 @@ pub fn page_section(row: &Regeneration) -> String {
             row.base_commit
         ),
     };
+    let rest = row
+        .rest_line(now_ms())
+        .map(|line| format!("{line}\n\n"))
+        .unwrap_or_default();
     format!(
-        "\n## Regenerable outputs\n\n{state} Taken from the branch: {}.\n\n",
+        "\n## Regenerable outputs\n\n{state} Taken from the branch: {}.\n\n{rest}",
         row.stale
             .iter()
             .map(|stale| format!("`{}`", stale.path))
@@ -1423,8 +1516,10 @@ async fn catch_up(
     if head == row.installed_head {
         return Some(row);
     }
+    // WHY: A replay of the branch rewrites the installed head but keeps the base it took, so
+    // the base is what tells a rewritten branch from an install that never happened.
     let contains_install = crate::env::git()
-        .args(["merge-base", "--is-ancestor", &row.installed_head, &head])
+        .args(["merge-base", "--is-ancestor", &row.base_commit, &head])
         .current_dir(&job.lease.repository)
         .status()
         .map(|status| status.success())
@@ -1437,7 +1532,7 @@ async fn catch_up(
             if contains_install {
                 "the branch changed its stale paths"
             } else {
-                "the branch does not contain its install"
+                "the branch does not contain the base its install took"
             }
         );
         if let Ok(true) = settle(db, row.id, SUPERSEDED, None, None).await {
@@ -1476,7 +1571,7 @@ async fn run_once(
         return Next::Done;
     };
     job.row = row.clone();
-    match mark_running(db, id).await {
+    match begin_dispatch(db, id, row.dispatches).await {
         Ok(true) => {}
         Ok(false) => return Next::Done,
         Err(error) => {
@@ -1678,7 +1773,8 @@ async fn revive(db: &LocalDb, row: &Regeneration, ids: &[i64]) {
         if let Err(error) = transition(
             db,
             *id,
-            "UPDATE branch_regenerations SET state = 'pending', updated_ms = ?2
+            "UPDATE branch_regenerations
+                SET state = 'pending', request_id = NULL, updated_ms = ?2
               WHERE id = ?1 AND state = 'superseded'",
             params![*id, now_ms()],
         )
@@ -1951,9 +2047,17 @@ async fn recover_conflict(
     };
     use crate::orchestrator::conflict_wake;
     let (_, project, branch) = key;
-    if !current_recovery(key, recovery).await
-        || !conflict_wake::claim_recovery(db, project, branch, recovery.ticket).await?
+    if !current_recovery(key, recovery).await {
+        return Ok(None);
+    }
+    if let Some(until) = resting(db, project, branch)
+        .await?
+        .and_then(|row| row.rests_until())
     {
+        let left = u64::try_from(until - now_ms()).unwrap_or(0).max(1);
+        return Ok(Some(Duration::from_millis(left)));
+    }
+    if !conflict_wake::claim_recovery(db, project, branch, recovery.ticket).await? {
         return Ok(None);
     }
     let mut request =
@@ -2043,7 +2147,11 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
         config_commit: &row.base_commit,
         rule: &row.rule,
     };
-    match run_lease(orch, &job.lease, &lease).await {
+    let ran = match prepare_lease(orch, &job.lease, &lease).await {
+        Ok(batch) => run_tracked(orch, &job.lease.project_id, row.id, batch).await,
+        Err(reason) => Err(reason),
+    };
+    match ran {
         Err(reason) => BatchOutcome::NotRun { reason },
         Ok(ran) => BatchOutcome::Ran {
             request_id: ran.request_id,
@@ -2070,13 +2178,76 @@ struct LeaseRan {
     delta: Option<FleetDelta>,
 }
 
-async fn run_lease(
+type Submitted = Arc<Mutex<Option<cairn_fleet::RequestIdentity>>>;
+
+async fn run_tracked(
     orch: &Orchestrator,
-    job: &CandidateRegenerationJob,
-    lease: &LeaseAt<'_>,
+    project_id: &str,
+    id: i64,
+    mut batch: PlannedCheckBatchRequest,
 ) -> Result<LeaseRan, String> {
-    let batch = prepare_lease(orch, job, lease).await?;
-    finish_lease(orch, batch).await
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
+    let submitted = Submitted::default();
+    batch.on_submitted = Some(note_submission(db.clone(), id, submitted.clone()));
+    tokio::select! {
+        biased;
+        ran = finish_lease(orch, batch) => ran,
+        never = follow_claim(orch, &db, id, &submitted) => match never {},
+    }
+}
+
+fn note_submission(
+    db: Arc<LocalDb>,
+    id: i64,
+    submitted: Submitted,
+) -> crate::execution::checks::CheckBatchSubmitted {
+    Arc::new(move |identity| {
+        let (db, submitted) = (db.clone(), submitted.clone());
+        Box::pin(async move {
+            if let Err(error) = record_request(&db, id, &identity.0).await {
+                log::warn!("{error}");
+            }
+            *submitted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(identity);
+        })
+    })
+}
+
+async fn follow_claim(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    id: i64,
+    submitted: &Submitted,
+) -> std::convert::Infallible {
+    let mut known = None;
+    loop {
+        tokio::time::sleep(CLAIM_POLL).await;
+        let identity = submitted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(identity) = identity else {
+            continue;
+        };
+        let Some(phase) = orch.fleet.request_dispatch_phase(&identity) else {
+            continue;
+        };
+        let claimed = matches!(
+            phase,
+            cairn_fleet::placement_state::CheckDispatchPhase::Running { .. }
+        );
+        let now = Some((identity.0.clone(), claimed));
+        if known == now {
+            continue;
+        }
+        match record_claim(db, id, &identity.0, claimed).await {
+            Ok(_) => known = now,
+            Err(error) => log::warn!("{error}"),
+        }
+    }
 }
 
 async fn prepare_lease(
@@ -2156,6 +2327,7 @@ async fn prepare_lease(
         run_context: None,
         mutation_policy: MutationPolicy::AllowDelta,
         status_board: None,
+        on_submitted: None,
         on_group_complete: None,
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,
@@ -2361,6 +2533,20 @@ struct FleetDelta {
     delta: crate::fleet::MutationDelta,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn fleet_delta_for_test(
+    store: &Path,
+    request: cairn_common::executor_protocol::CellRequest,
+    delta: crate::fleet::MutationDelta,
+) -> Box<dyn RegeneratedDelta> {
+    Box::new(FleetDelta {
+        store_dir: store.to_path_buf(),
+        request,
+        delta,
+    })
+}
+
 impl RegeneratedDelta for FleetDelta {
     fn seal<'a>(
         self: Box<Self>,
@@ -2490,7 +2676,7 @@ mod tests {
                 "no sibling superseded"
             );
         }
-        mark_running(&db, ids[0]).await.unwrap();
+        assert!(begin_dispatch(&db, ids[0], 0).await.unwrap());
         record_request(&db, ids[0], "request-a").await.unwrap();
         let own = batch_job_id(ids[0]);
         assert!(
@@ -2512,6 +2698,81 @@ mod tests {
         for id in &ids {
             assert_eq!(load(&db, *id).await.unwrap().unwrap().state, SUPERSEDED);
         }
+    }
+
+    #[tokio::test]
+    async fn a_submitted_unclaimed_row_is_neither_deleted_nor_dispatched_again() {
+        let db = db("regenerate-unclaimed.db").await;
+        let id = install(&db, &["gen/**"]).await[0];
+        let row = || async { load(&db, id).await.unwrap().unwrap() };
+        assert!(row()
+            .await
+            .hold_text()
+            .ends_with("regeneration #1, not yet submitted"));
+
+        assert!(begin_dispatch(&db, id, 0).await.unwrap());
+        abandon(&db, PROJECT, &[id]).await;
+        assert_eq!(row().await.dispatches, 1);
+        assert!(!begin_dispatch(&db, id, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_held_row_names_its_request_and_whether_a_machine_has_it() {
+        let db = db("regenerate-phase.db").await;
+        let id = install(&db, &["gen/**"]).await[0];
+        let row = || async { load(&db, id).await.unwrap().unwrap() };
+        assert!(begin_dispatch(&db, id, 0).await.unwrap());
+        let submitted = Submitted::default();
+        let note = note_submission(db.clone(), id, submitted.clone());
+        let says = |phase: &str, request: &str| {
+            format!("batch `cairn:@/requests/{request}` ({phase}, regeneration #{id})")
+        };
+
+        note(("first".into(), "attempt".into())).await;
+        assert_eq!(submitted.lock().unwrap().as_ref().unwrap().0, "first");
+        assert_eq!(row().await.state, PENDING);
+        assert!(row().await.hold_text().ends_with(&says("queued", "first")));
+        abandon(&db, PROJECT, &[id]).await;
+        assert!(!begin_dispatch(&db, id, 1).await.unwrap());
+
+        assert!(record_claim(&db, id, "first", true).await.unwrap());
+        assert_eq!(row().await.state, RUNNING);
+        assert!(page_section(&row().await).contains(&says("running", "first")));
+        assert!(record_request(&db, id, "first").await.unwrap());
+        assert_eq!(row().await.state, RUNNING);
+
+        note(("second".into(), "attempt".into())).await;
+        assert!(row().await.hold_text().ends_with(&says("queued", "second")));
+        assert!(!record_claim(&db, id, "first", true).await.unwrap());
+        assert!(!begin_dispatch(&db, id, 1).await.unwrap());
+
+        assert!(back_to_pending(&db, id).await.unwrap());
+        assert_eq!(row().await.request_id, None);
+        assert_eq!(row().await.dispatches, 1);
+        assert!(begin_dispatch(&db, id, 1).await.unwrap());
+    }
+
+    #[test]
+    fn a_branch_rests_as_long_as_it_was_held_and_at_most_fifteen_minutes() {
+        let minute = 60_000;
+        let mut row = row(PROJECT, 1, "g");
+        row.dispatches = 1;
+        row.created_ms = 0;
+        row.updated_ms = 5 * minute;
+        assert_eq!(row.rests_until(), None);
+        for state in [SUCCEEDED, FAILED, CLEARED] {
+            row.state = state.into();
+            assert_eq!(row.rests_until(), Some(10 * minute));
+        }
+        assert!(row
+            .rest_line(6 * minute)
+            .unwrap()
+            .contains("rests until 1970-01-01 00:10:00 UTC"));
+        assert_eq!(row.rest_line(10 * minute), None);
+        row.updated_ms = 74 * minute;
+        assert_eq!(row.rests_until(), Some(89 * minute));
+        row.dispatches = 0;
+        assert_eq!(row.rests_until(), None);
     }
 
     async fn lands_after_rows_that_settled_before_the_wait(state: &'static str) -> Vec<String> {

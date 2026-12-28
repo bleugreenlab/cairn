@@ -825,6 +825,7 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
         run_context: None,
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: Some(board),
+        on_submitted: None,
         on_group_complete: None,
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,

@@ -900,6 +900,13 @@ pub type CheckGroupCompletion = Arc<
         + Sync,
 >;
 
+#[doc(hidden)]
+pub type CheckBatchSubmitted = Arc<
+    dyn Fn(cairn_fleet::RequestIdentity) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
 pub(crate) const OBSERVATION_WRITE_FAILED: &str = "the observation write failed: ";
 
 #[derive(Clone)]
@@ -939,6 +946,7 @@ impl PlannedCheckRequest {
             run_context: self.run_context,
             mutation_policy,
             status_board: self.status_board,
+            on_submitted: None,
             on_group_complete: self.on_complete,
             seat: self.seat,
             publication: self.publication,
@@ -963,6 +971,7 @@ pub struct PlannedCheckBatchRequest {
     pub run_context: Option<RunContext>,
     pub mutation_policy: MutationPolicy,
     pub status_board: Option<CheckStatusBoard>,
+    pub on_submitted: Option<CheckBatchSubmitted>,
     pub on_group_complete: Option<CheckGroupCompletion>,
     pub seat: cairn_fleet::seat::CheckSeat,
     pub publication: Option<crate::fleet::PublicationCustody>,

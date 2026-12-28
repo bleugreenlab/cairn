@@ -303,6 +303,7 @@ fn lane_with_env(
         run_context: None,
         mutation_policy: cairn_common::executor_protocol::MutationPolicy::AllowDelta,
         status_board: None,
+        on_submitted: None,
         on_group_complete: None,
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,

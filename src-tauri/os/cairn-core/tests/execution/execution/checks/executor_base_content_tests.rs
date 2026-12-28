@@ -100,6 +100,7 @@ fn manual_check_wire(
         run_context: None,
         mutation_policy: MutationPolicy::PureVerdict,
         status_board: None,
+        on_submitted: None,
         on_group_complete: None,
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
         publication: None,

@@ -1384,6 +1384,9 @@ async fn submit_single_planned_check_batch(
             Some(wait.description.clone()),
         );
     }
+    if let Some(on_submitted) = &batch.on_submitted {
+        on_submitted(identity.clone()).await;
+    }
     #[cfg(any(test, feature = "test-utils"))]
     pause_before_fleet_submission(&orch.config_dir).await;
     let placement_stop = if batch.producer.consumer == CheckConsumer::Write {

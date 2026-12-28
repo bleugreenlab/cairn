@@ -2534,9 +2534,14 @@ impl Context<'_> {
             return self.direct_target(guard, relationship, attempt).await;
         }
         let (guard, snapshot) = self.capture(guard, &relationship).await?;
-        let (guard, snapshot) = self
-            .pin_session_base(guard, &relationship, snapshot)
-            .await?;
+        let (guard, snapshot, on_regenerated_base) =
+            off_frame(|| self.pin_regenerated_base(guard, &relationship, snapshot)).await?;
+        let (guard, snapshot) = if on_regenerated_base {
+            (guard, snapshot)
+        } else {
+            self.pin_session_base(guard, &relationship, snapshot)
+                .await?
+        };
         let coordinate = snapshot.coordinate().clone();
         if let Some(expected) = &request.recovery_base {
             if *expected != coordinate.base {
@@ -2610,18 +2615,22 @@ impl Context<'_> {
         };
         if let Some(tree) = prepared {
             drop(guard);
-            crate::orchestrator::conflict_wake::clean_ordered(
-                self.orch,
-                self.db,
-                &request.project_id,
-                branch,
-                &coordinate.head,
-                &coordinate.base,
-                self.observation_ticket
-                    .load(std::sync::atomic::Ordering::SeqCst),
-            )
-            .await
-            .map_err(PreparationRefusal::Repository)?;
+            // WHY: A regenerated base says nothing about the live one, and claiming a newer
+            // ticket here would drop the recovery waiting to carry the branch onto it.
+            if !on_regenerated_base {
+                crate::orchestrator::conflict_wake::clean_ordered(
+                    self.orch,
+                    self.db,
+                    &request.project_id,
+                    branch,
+                    &coordinate.head,
+                    &coordinate.base,
+                    self.observation_ticket
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+                .await
+                .map_err(PreparationRefusal::Repository)?;
+            }
             let warnings = match &debt {
                 Some(debt) => vec![format!(
                     "acceptance {} of this branch is {}; no writer may publish onto it until it \
@@ -4024,6 +4033,104 @@ impl Context<'_> {
                 Ok(None)
             }
         }
+    }
+
+    async fn regenerated_base(
+        &self,
+        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+    ) -> Result<Option<String>, PreparationRefusal> {
+        let request = self.request;
+        if request.purpose != PreparationPurpose::OwnerCommit
+            || request.explicit_replay
+            || request.exact_destination.is_some()
+            || request.recovery_base.is_some()
+            || request.carry.is_some()
+            || request.carry_base.is_some()
+            || request.integration_withdrawal.is_some()
+        {
+            return Ok(None);
+        }
+        let sealing = match &request.sealed {
+            Some(sealed) => super::regenerate::sealing(
+                self.db,
+                &request.project_id,
+                &request.branch,
+                sealed.job_id(),
+                sealed.request_id(),
+            )
+            .await
+            .map_err(PreparationRefusal::Repository)?,
+            None => None,
+        };
+        let row = match sealing {
+            Some(row) => row,
+            None => {
+                let resting =
+                    super::regenerate::resting(self.db, &request.project_id, &request.branch)
+                        .await
+                        .map_err(PreparationRefusal::Repository)?;
+                let Some(row) = resting else {
+                    return Ok(None);
+                };
+                if load_active_session(self.db, &request.branch)
+                    .await
+                    .map_err(PreparationRefusal::Repository)?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                row
+            }
+        };
+        let base = row.base_commit;
+        if base == coordinate.base {
+            return Ok(None);
+        }
+        let contains = |ancestor: String, descendant: String| async move {
+            cairn_vcs::history::contains(&self.store, &ancestor, &descendant)
+                .await
+                .map_err(|error| {
+                    PreparationRefusal::Repository(format!(
+                        "whether {descendant} contains {ancestor} could not be read: {error}"
+                    ))
+                })
+        };
+        let usable = contains(base.clone(), coordinate.head.clone()).await?
+            && contains(base.clone(), coordinate.base.clone()).await?
+            && !contains(coordinate.base.clone(), coordinate.head.clone()).await?;
+        Ok(usable.then_some(base))
+    }
+
+    async fn pin_regenerated_base(
+        &self,
+        guard: JjStoreGuard,
+        relationship: &BaseRelationship,
+        snapshot: cairn_core_base::jj::BranchAdvanceSnapshot,
+    ) -> Result<
+        (
+            JjStoreGuard,
+            cairn_core_base::jj::BranchAdvanceSnapshot,
+            bool,
+        ),
+        PreparationRefusal,
+    > {
+        let coordinate = snapshot.coordinate().clone();
+        let Some(base) = self.regenerated_base(&coordinate).await? else {
+            return Ok((guard, snapshot, false));
+        };
+        drop(snapshot);
+        log::info!(
+            "branch preparation of `{}`: kept on its regenerated base {base}, not `{}` at {}",
+            self.request.branch,
+            coordinate.base_branch,
+            coordinate.base
+        );
+        *self.pinned.lock().unwrap() = Some(base);
+        let (guard, captured) = self
+            .capture_once(guard, &self.request.branch, &relationship.base_branch)
+            .await?;
+        let snapshot = captured.map_err(|error| capture_refusal(error, &self.store))?;
+        Ok((guard, snapshot, true))
     }
 
     async fn pin_session_base(

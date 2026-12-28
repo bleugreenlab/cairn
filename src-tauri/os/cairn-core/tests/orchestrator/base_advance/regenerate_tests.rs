@@ -26,6 +26,7 @@ enum Plan {
     Supersede(Option<&'static str>),
     Held,
     Fresh,
+    Publish(&'static str),
 }
 
 struct Fake {
@@ -35,6 +36,7 @@ struct Fake {
     jj: cairn_core_base::jj::JjEnv,
     ws: PathBuf,
     store: PathBuf,
+    repo: PathBuf,
 }
 
 impl Fake {
@@ -50,6 +52,7 @@ impl Fake {
             jj: h.jj.clone(),
             ws: h.branch_ws.clone(),
             store: h.store.clone(),
+            repo: h.repo.clone(),
         });
         orchestrator::base_advance::preparation::testing::unbound_compute(&h.store);
         regenerate::install_test_runner(&h.store, fake.clone());
@@ -86,7 +89,8 @@ impl RegenerationRunner for Fake {
                     executor: Some("bgsrv-ub".to_string()),
                 })
             };
-            let request_id = Some(format!("request-{}-{}", job.row.id, self.runs()));
+            let request = format!("request-{}-{}", job.row.id, self.runs());
+            let request_id = Some(request.clone());
             let delta = |content: Option<&'static str>,
                          superseding: Option<Option<&'static str>>,
                          refused: bool| {
@@ -125,6 +129,12 @@ impl RegenerationRunner for Fake {
                     regenerate: ended(0, ""),
                     check: ended(0, ""),
                     delta: delta(None, None, true),
+                },
+                Plan::Publish(content) => BatchOutcome::Ran {
+                    request_id,
+                    regenerate: ended(0, ""),
+                    check: ended(0, ""),
+                    delta: Some(self.fleet_delta(job, request, content)),
                 },
                 Plan::Fresh => BatchOutcome::Ran {
                     request_id,
@@ -222,6 +232,50 @@ impl RegeneratedDelta for FakeDelta {
             .await
             .unwrap()
         })
+    }
+}
+
+impl Fake {
+    fn fleet_delta(
+        &self,
+        job: &RegenerationJob,
+        request_id: String,
+        content: &str,
+    ) -> Box<dyn RegeneratedDelta> {
+        use cairn_common::executor_protocol::{MutationDelta, MutationPolicy, RepositoryLocator};
+        let head = &job.row.installed_head;
+        let scratch = tempfile::tempdir().unwrap();
+        let tree = scratch.path().join("delta");
+        let at = tree.to_string_lossy().into_owned();
+        git(
+            &self.repo,
+            &["worktree", "add", "-q", "--detach", &at, head],
+        );
+        std::fs::write(tree.join(&job.row.stale[0].path), content).unwrap();
+        git(&tree, &["commit", "-q", "-am", "the batch's delta"]);
+        let delta_commit = git(&tree, &["rev-parse", "HEAD"]);
+        git(&self.repo, &["worktree", "remove", "--force", &at]);
+
+        let mut request =
+            cairn_core::runs::publication::testing::identity_request(PROJECT, "repository");
+        request.repository = RepositoryLocator::ColocatedPath {
+            project_id: PROJECT.into(),
+            repository_id: "repository".into(),
+            absolute_path: self.repo.to_string_lossy().into_owned(),
+        };
+        request.request_id = request_id;
+        request.requesting_job_id = Some(regenerate::batch_job_id(job.row.id));
+        request.base_commit = head.clone();
+        request.mutation_policy = MutationPolicy::AllowDelta;
+        regenerate::fleet_delta_for_test(
+            &self.store,
+            request,
+            MutationDelta {
+                base_commit: head.clone(),
+                delta_commit,
+                upload_receipt: None,
+            },
+        )
     }
 }
 
@@ -1399,5 +1453,315 @@ async fn failed_lane_lines_reads_impact_at_base_commit() {
     assert!(
         lines[0].starts_with("`generated` is red, and "),
         "{lines:?}"
+    );
+}
+
+async fn until<F, Fut>(what: &str, mut ready: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(SETTLE, async {
+        while !ready().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+async fn lands_though_main_moved(
+    h: &Harness,
+    content: &'static str,
+    advance: impl FnOnce(&Harness),
+) -> regenerate::Regeneration {
+    diverge(h, false);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake = Fake::install(
+        h,
+        Some(gate.clone()),
+        vec![Plan::Publish(content), Plan::Publish("derived again\n")],
+    );
+    let prepared = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    advance(h);
+    gate.add_permits(2);
+    let row = settled(h).await;
+    assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
+    assert_eq!(fake.runs(), 1);
+    let head = h.tip(BRANCH);
+    assert_eq!(row.commit.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        git(&h.repo, &["rev-parse", &format!("{head}^")]),
+        prepared.head_after,
+        "the result lands on the head it was tested on"
+    );
+    assert_eq!(show(h, &head, "out.gen"), content.trim());
+    row
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_result_lands_though_main_advanced_while_its_batch_ran() {
+    let h = harness_or_skip!("regenerate-main-advances.db");
+    lands_though_main_moved(&h, "derived from both\n", |h| {
+        h.advance_main("elsewhere.txt", "main's\n");
+    })
+    .await;
+    h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
+    let head = h.tip(BRANCH);
+    assert!(h.is_ancestor(&h.tip("main"), &head));
+    assert_eq!(show(&h, &head, "out.gen"), "derived from both");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_result_lands_though_main_now_conflicts_elsewhere() {
+    let h = harness_or_skip!("regenerate-main-conflicts.db");
+    lands_though_main_moved(&h, "derived from both\n", |h| {
+        h.advance_main("src-b.txt", "main's\n");
+    })
+    .await;
+}
+
+async fn rest_for(h: &Harness, id: i64, held: Duration) -> i64 {
+    let now = chrono::Utc::now().timestamp_millis();
+    let held = held.as_millis() as i64;
+    h.db.execute(
+        "UPDATE branch_regenerations SET created_ms = ?2, updated_ms = ?3 WHERE id = ?1",
+        cairn_db::turso::params![id, now - held, now],
+    )
+    .await
+    .unwrap();
+    now + held
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_newer_generated_conflict_regenerates_again_once_the_branch_has_rested() {
+    use orchestrator::base_advance::preparation::testing::JOB;
+    let h = harness_or_skip!("regenerate-rest.db");
+    let first = lands_though_main_moved(&h, "derived from both\n", |h| {
+        h.advance_main("out.gen", "derived by a newer main\n");
+    })
+    .await;
+    let landed = h.tip(BRANCH);
+    let rested = rest_for(&h, first.id, Duration::from_secs(10)).await;
+    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+
+    let kept = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    assert!(!kept.advanced);
+    assert_eq!(kept.head_after, landed);
+    assert_eq!(kept.base_commit, first.base_commit);
+
+    until(
+        "the background recovery regenerates after the rest",
+        || async {
+            let row = regenerate::latest(&h.db, PROJECT, BRANCH)
+                .await
+                .unwrap()
+                .unwrap();
+            row.id != first.id && !row.holds()
+        },
+    )
+    .await;
+    let second = settled(&h).await;
+    assert_eq!(second.state, regenerate::SUCCEEDED, "{second:?}");
+    assert_eq!(second.base_commit, h.tip("main"));
+    let created =
+        h.db.query_opt_i64(
+            "SELECT created_ms FROM branch_regenerations WHERE id = ?1",
+            (second.id,),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        created >= rested,
+        "{created} is inside the rest to {rested}"
+    );
+    assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "derived again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_merge_does_not_wait_for_the_rest() {
+    let h = harness_or_skip!("regenerate-rest-merge.db");
+    let first = lands_though_main_moved(&h, "derived from both\n", |h| {
+        h.advance_main("elsewhere.txt", "main's\n");
+    })
+    .await;
+    rest_for(&h, first.id, Duration::from_secs(600)).await;
+    let merged = h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
+    assert_eq!(merged.base_commit, h.tip("main"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_rewritten_branch_that_keeps_the_taken_bytes_runs_once_more() {
+    let h = harness_or_skip!("regenerate-rewritten.db");
+    diverge(&h, false);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake = Fake::install(
+        &h,
+        Some(gate.clone()),
+        vec![Plan::Publish("lost\n"), Plan::Publish("derived again\n")],
+    );
+    let prepared = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    h.jj.run(
+        &h.store,
+        &[
+            "describe",
+            BRANCH,
+            "-m",
+            "rewritten",
+            "--ignore-working-copy",
+        ],
+        "rewrite the branch head",
+    )
+    .unwrap();
+    let rewritten = h.tip(BRANCH);
+    assert!(!h.is_ancestor(&prepared.head_after, &rewritten));
+    gate.add_permits(2);
+    let row = settled(&h).await;
+    assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
+    assert_eq!(fake.runs(), 2);
+    let head = h.tip(BRANCH);
+    assert!(h.is_ancestor(&rewritten, &head));
+    assert_eq!(show(&h, &head, "out.gen"), "derived again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn an_inputs_digest_makes_two_sided_changes_regenerate_though_the_rest_would_merge() {
+    let h = harness_or_skip!("regenerate-digest.db");
+    let generated = |digest: &str, first: &str, last: &str| {
+        format!("# inputs: {digest}\n\n\n{first}\n\n\n\n\n\n\n{last}\n")
+    };
+    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
+    h.advance_main(".cairn/config.yaml", CONFIG);
+    let fork = h.advance_main("out.gen", &generated("fork", "a = 1", "z = 1"));
+    h.set_bookmark(BRANCH, &fork);
+    h.commit(
+        &h.branch_ws,
+        BRANCH,
+        "out.gen",
+        &generated("branch", "a = 2", "z = 1"),
+    );
+    h.advance_main("out.gen", &generated("main", "a = 1", "z = 2"));
+    let fake = Fake::install(&h, None, vec![Plan::Publish("derived from both\n")]);
+    h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    let row = settled(&h).await;
+    assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
+    assert_eq!(fake.runs(), 1);
+    assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "derived from both");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_fleet_batch_is_named_as_queued_then_running_while_it_holds_the_branch() {
+    use cairn_common::executor_protocol::ExecutorMessage;
+    use cairn_core::internal::fleet::{
+        CoreFleetExt as _, DispatchFleetExt as _, COLOCATED_EXECUTOR_ID,
+    };
+    let h = harness_or_skip!("regenerate-fleet-phase.db");
+    diverge(&h, false);
+    orchestrator::base_advance::preparation::testing::unbound_compute(&h.store);
+    cairn_core::projects::library_trust::trust_for_test(&h.db, PROJECT).await;
+    h.orch.fleet.enter_test_admission();
+    let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+    let generation = h.orch.fleet.attach_announced_executor(sender);
+    h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+
+    let offered = tokio::time::timeout(SETTLE, async {
+        loop {
+            if let ExecutorMessage::Offer { entry_id, .. } =
+                machine.recv().await.expect("the machine stays attached")
+            {
+                break entry_id;
+            }
+        }
+    })
+    .await;
+    let Ok(entry_id) = offered else {
+        let row = regenerate::latest(&h.db, PROJECT, BRANCH).await;
+        panic!("the regeneration was never offered: {row:?}");
+    };
+    let request =
+        h.db.query_opt_text(
+            "SELECT request_id FROM branch_regenerations ORDER BY id DESC LIMIT 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .expect("the row names its request before a machine is offered it");
+    let refusal = || async {
+        h.prepare(PreparationPurpose::OwnerCommit)
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    let queued = refusal().await;
+    let named = format!("batch `cairn:@/requests/{request}` (");
+    assert!(queued.contains(&format!("{named}queued, ")), "{queued}");
+
+    h.orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Claim { entry_id },
+    );
+    until("the row says a machine has claimed it", || async {
+        refusal().await.contains(&format!("{named}running, "))
+    })
+    .await;
+    let row = regenerate::latest(&h.db, PROJECT, BRANCH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "running");
+    assert!(regenerate::page_section(&row).contains(&format!("{named}running, ")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_proving_lane_that_clears_a_failure_does_not_end_the_rest() {
+    use orchestrator::base_advance::preparation::testing::JOB;
+    let h = harness_or_skip!("regenerate-rest-cleared.db");
+    diverge(&h, false);
+    Fake::install(
+        &h,
+        None,
+        vec![Plan::Fail(3), Plan::Publish("derived again\n")],
+    );
+    h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    let failed = settled(&h).await;
+    assert_eq!(failed.state, regenerate::FAILED, "{failed:?}");
+    let head = h.tip(BRANCH);
+    let rested = rest_for(&h, failed.id, Duration::from_secs(10)).await;
+    assert!(regenerate::clear(&h.db, failed.id).await.unwrap());
+
+    h.advance_main("out.gen", "derived by a newer main\n");
+    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    let kept = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    assert_eq!(kept.head_after, head, "the owner's commit takes no carry");
+
+    until("the recovery regenerates after the rest", || async {
+        let row = regenerate::latest(&h.db, PROJECT, BRANCH)
+            .await
+            .unwrap()
+            .unwrap();
+        row.id != failed.id && !row.holds()
+    })
+    .await;
+    let created =
+        h.db.query_opt_i64(
+            "SELECT created_ms FROM branch_regenerations ORDER BY id DESC LIMIT 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        created >= rested,
+        "{created} is inside the rest to {rested}"
     );
 }
