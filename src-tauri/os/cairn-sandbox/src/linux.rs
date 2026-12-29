@@ -123,7 +123,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         format!("refused-on-linux[{}]", policy.writable_regex.len())
     };
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={} kernel-floor={} own-thread-names={}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] write-globs={write_globs} resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={} kernel-floor={} own-thread-names={} launcher-own-thread-names={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
@@ -138,6 +138,7 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         user_runtime::host().summary(),
         seccomp::KERNEL_FLOOR_DESCRIPTION,
         thread_names::describe(policy, thread_names::Host::measure()),
+        thread_names::describe_launcher(policy, thread_names::Host::measure()),
     )
 }
 
@@ -212,13 +213,7 @@ fn install_pre_exec_given(
 ) -> io::Result<()> {
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("XDG_RUNTIME_DIR");
-    if let Some(reason) = unavailable {
-        return Err(crate::fence_unavailable_error(&reason));
-    }
-    if let Some(reason) = unenforceable(policy) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
-    }
-    require_read_allowlist_abi(&policy.reach.reads, kernel_abi())?;
+    let fence = resolve_fence_given(policy, unavailable)?;
     let runtime_mask = if bucket_view.is_some() {
         cmd.env_remove("DBUS_SYSTEM_BUS_ADDRESS");
         user_runtime::bucket_runtime_mask()?
@@ -228,25 +223,8 @@ fn install_pre_exec_given(
             _ => None,
         }
     };
-    let (writable, resolvable) = rule_paths(policy);
-    let readable = match &policy.reach.reads {
-        ReadScope::Broad => None,
-        ReadScope::Allowlist { roots } => {
-            let mut roots = roots.clone();
-            roots.extend(policy.readonly_projections.iter().cloned());
-            Some(roots)
-        }
-    };
-    let relay = match &policy.reach.network {
-        NetworkScope::Ambient => None,
-        NetworkScope::RelayOnly { port } => Some(*port),
-    };
-    let kernel_floor = seccomp::kernel_floor();
-
-    // SAFETY: the closure runs in the forked child before exec. The mask makes
-    // only syscalls on prepared data; the ruleset calls landlock syscalls and
-    // allocates; the kernel floor was built before the fork -- no shared-state
-    // mutation that would be unsafe across the fork.
+    let _ = seccomp::kernel_floor();
+    // SAFETY: the closure uses prepared mask data and installs the kernel fence.
     unsafe {
         cmd.pre_exec(move || {
             if let Some(view) = &bucket_view {
@@ -254,8 +232,7 @@ fn install_pre_exec_given(
             } else if let Some(mask) = &runtime_mask {
                 mask.install()?;
             }
-            restrict(&writable, &resolvable, readable.as_deref(), relay)?;
-            seccomp::install(kernel_floor)
+            apply_linux_fence(&fence, None)
         });
     }
     if thread_names::withheld(policy, host).is_none() {
@@ -296,6 +273,122 @@ fn require_read_allowlist_abi(reads: &ReadScope, version: Option<i32>) -> io::Re
     Ok(())
 }
 
+type LinuxFence = cairn_common::command_launcher::LinuxFence;
+
+pub fn resolve_linux_fence(policy: &SandboxPolicy) -> io::Result<LinuxFence> {
+    let mut fence = resolve_launcher_fence(policy)?;
+    fence.runtime_mask_roots = user_runtime::at_launch().into_required_roots()?;
+    Ok(fence)
+}
+
+pub fn resolve_linux_projection_fence(
+    policy: &SandboxPolicy,
+    projection: cairn_common::command_launcher::ProjectionView,
+) -> io::Result<LinuxFence> {
+    let mut fence = resolve_launcher_fence(policy)?;
+    if let Some(mask) = user_runtime::bucket_runtime_mask()? {
+        fence.runtime_mask_roots = mask.roots().to_vec();
+    }
+    fence.projection = Some(projection);
+    Ok(fence)
+}
+
+fn resolve_launcher_fence(policy: &SandboxPolicy) -> io::Result<LinuxFence> {
+    let (fence, unsupervised) =
+        resolve_launcher_fence_given(policy, fence_unavailable(), thread_names::Host::measure())?;
+    if unsupervised {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            tracing::warn!(
+                reason = thread_names::LAUNCHER_UNSUPERVISED,
+                "a launched command cannot name its own threads through /proc, so CUDA will not start in it"
+            );
+        });
+    }
+    Ok(fence)
+}
+
+fn resolve_launcher_fence_given(
+    policy: &SandboxPolicy,
+    unavailable: Option<String>,
+    host: thread_names::Host,
+) -> io::Result<(LinuxFence, bool)> {
+    let fence = resolve_fence_given(policy, unavailable)?;
+    Ok((
+        fence,
+        thread_names::launcher_loses_supervision(policy, host),
+    ))
+}
+
+fn resolve_fence_given(
+    policy: &SandboxPolicy,
+    unavailable: Option<String>,
+) -> io::Result<LinuxFence> {
+    if let Some(reason) = unavailable {
+        return Err(crate::fence_unavailable_error(&reason));
+    }
+    if let Some(reason) = unenforceable(policy) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
+    }
+    require_read_allowlist_abi(&policy.reach.reads, kernel_abi())?;
+    let (writable, resolvable) = rule_paths(policy);
+    let readable = match &policy.reach.reads {
+        ReadScope::Broad => None,
+        ReadScope::Allowlist { roots } => {
+            let mut roots = roots.clone();
+            roots.extend(policy.readonly_projections.iter().cloned());
+            Some(roots)
+        }
+    };
+    let relay = match policy.reach.network {
+        NetworkScope::Ambient => None,
+        NetworkScope::RelayOnly { port } => Some(port),
+    };
+    Ok(LinuxFence {
+        writable,
+        resolvable,
+        readable,
+        relay,
+        runtime_mask_roots: Vec::new(),
+        projection: None,
+        node_scratch: None,
+    })
+}
+
+pub fn apply_linux_launcher_fence(
+    fence: &LinuxFence,
+    mut pins: Vec<std::os::fd::OwnedFd>,
+) -> io::Result<()> {
+    let scratch = fence
+        .node_scratch
+        .as_ref()
+        .map(|view| {
+            pins.pop().map(|pin| (view, pin)).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing node scratch pin")
+            })
+        })
+        .transpose()?;
+    let mounted_scratch = user_runtime::install_launcher_view(
+        fence.projection.as_ref(),
+        pins,
+        &fence.runtime_mask_roots,
+        scratch,
+    )?;
+    apply_linux_fence(fence, mounted_scratch)
+}
+
+fn apply_linux_fence(fence: &LinuxFence, mounted_scratch: Option<std::fs::File>) -> io::Result<()> {
+    let kernel_floor = seccomp::kernel_floor();
+    restrict(
+        &fence.writable,
+        &fence.resolvable,
+        fence.readable.as_deref(),
+        fence.relay,
+        mounted_scratch,
+    )?;
+    seccomp::install(kernel_floor)
+}
+
 fn rule_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut writable = policy.writable_paths();
     writable.push(PathBuf::from("/dev"));
@@ -307,6 +400,7 @@ fn restrict(
     resolvable: &[PathBuf],
     readable: Option<&[PathBuf]>,
     relay: Option<u16>,
+    mounted_scratch: Option<std::fs::File>,
 ) -> io::Result<()> {
     let handled = match readable {
         None => handled_rights(),
@@ -352,6 +446,11 @@ fn restrict(
         .map_err(to_io)?
         .add_rules(landlock::path_beneath_rules(resolvable, resolvable_grant()))
         .map_err(to_io)?;
+    if let Some(directory) = mounted_scratch {
+        ruleset = ruleset
+            .add_rule(landlock::PathBeneath::new(directory, write_grant))
+            .map_err(to_io)?;
+    }
     if let Some(readable) = readable {
         ruleset = ruleset
             .add_rules(landlock::path_beneath_rules(
@@ -440,6 +539,48 @@ mod tests {
         assert_eq!(refused.raw_os_error(), None);
         let message = refused.to_string();
         assert!(message.contains("no Landlock (ABI none)"), "{message}");
+    }
+
+    #[test]
+    fn a_gpu_host_keeps_the_launcher_fence_and_reports_unsupervised_thread_names() {
+        let gpu = thread_names::Host {
+            nvidia: true,
+            executor_unit: true,
+            kernel_shortfall: || None,
+        };
+        let plain = thread_names::Host {
+            nvidia: false,
+            ..gpu
+        };
+        for policy in [
+            SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new()),
+            SandboxPolicy::for_readonly_checkout(Path::new("/work/wt"), &[], Vec::new()),
+        ] {
+            let (fence, unsupervised) = resolve_launcher_fence_given(&policy, None, gpu).unwrap();
+            let (writable, resolvable) = rule_paths(&policy);
+            assert_eq!((fence.writable, fence.resolvable), (writable, resolvable));
+            assert!(unsupervised);
+            assert_eq!(thread_names::describe(&policy, gpu), "brokered");
+            assert_eq!(
+                thread_names::describe_launcher(&policy, gpu),
+                format!("refused ({})", thread_names::LAUNCHER_UNSUPERVISED)
+            );
+
+            let (_, unsupervised) = resolve_launcher_fence_given(&policy, None, plain).unwrap();
+            assert!(!unsupervised);
+            assert_eq!(
+                thread_names::describe_launcher(&policy, plain),
+                thread_names::describe(&policy, plain)
+            );
+
+            let refused = resolve_launcher_fence_given(
+                &policy,
+                crate::landlock_floor_shortfall(None, false),
+                gpu,
+            )
+            .expect_err("a GPU host without the filesystem fence is refused");
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+        }
     }
 
     #[test]

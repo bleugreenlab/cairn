@@ -8,6 +8,8 @@ pub mod host_temp_refusal;
 mod isolated;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{apply_linux_launcher_fence, resolve_linux_fence, resolve_linux_projection_fence};
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod nested;

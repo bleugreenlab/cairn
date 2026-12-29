@@ -494,6 +494,9 @@ fn a_socket_in_the_user_runtime_directory_is_hidden_exactly_where_the_host_says(
                     "pty={pty}: {name} must be hidden ({})",
                     mask.summary()
                 ),
+                RuntimeMask::NothingToHide => {
+                    panic!("{name} is served where the host found no runtime directory")
+                }
                 RuntimeMask::Unavailable(reason) => {
                     assert!(!sockets_refused());
                     assert_eq!(
@@ -549,7 +552,7 @@ fn the_host_socket_probe_reports_what_this_kernel_enforces() {
                 RuntimeMask::Unavailable(_) => {
                     Some("is reachable because this host cannot hide it")
                 }
-                RuntimeMask::NotNeeded => None,
+                RuntimeMask::NotNeeded | RuntimeMask::NothingToHide => None,
             };
             if let Some(expected) = expected.filter(|_| runtime_measured) {
                 assert!(

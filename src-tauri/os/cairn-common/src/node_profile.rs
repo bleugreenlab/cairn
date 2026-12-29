@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub const NODE_PROFILE_VERSION: u32 = 1;
 // WHY: /run covers a host whose root filesystem is read-only; only root can create either file.
-pub const NODE_PROFILE_PATHS: [&str; 2] = ["/etc/cairn/node.json", "/run/cairn/node.json"];
+pub const INSTALLED_NODE_PROFILE_PATH: &str = "/etc/cairn/node.json";
+pub const NODE_PROFILE_PATHS: [&str; 2] = [INSTALLED_NODE_PROFILE_PATH, "/run/cairn/node.json"];
 pub const NODE_REPORT_PATH: &str = "/run/cairn/node-report.json";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +76,8 @@ pub struct NodeProfile {
     pub version: u32,
     pub executor: NodeAccount,
     pub command: NodeAccount,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_launcher: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<NodeOrchestrator>,
     pub checkout_group: NodeGroup,
@@ -173,16 +176,200 @@ impl NodeProfile {
 
     #[cfg(unix)]
     pub fn load_from(path: &Path) -> io::Result<Self> {
-        Self::parse(&read_root_owned(path)?)
+        Self::parse(&read_root_owned(path, None)?)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn load_installed() -> io::Result<Self> {
+        Self::parse(&read_root_owned(
+            Path::new(INSTALLED_NODE_PROFILE_PATH),
+            Some(0o644),
+        )?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn load_for_command_launcher() -> io::Result<Self> {
+        let profile = Self::load_installed()?;
+        if !profile.command_launcher {
+            return Err(invalid("the command launcher is not provisioned"));
+        }
+        profile.validate_launcher_accounts(&read_root_owned(Path::new("/etc/passwd"), None)?)?;
+        Ok(profile)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_launcher_accounts(&self, passwd: &[u8]) -> io::Result<()> {
+        const RESERVED: &[&[u8]] = &[
+            b"root",
+            b"cairn-orch",
+            b"cairn-publish",
+            b"cairn-release",
+            b"gha-runner",
+        ];
+        let command = self.command.account.as_bytes();
+        let executor = self.executor.account.as_bytes();
+        let orchestrator = self
+            .orchestrator
+            .as_ref()
+            .map(|account| account.account.as_bytes());
+        if RESERVED.contains(&command)
+            || RESERVED.contains(&executor)
+            || orchestrator == Some(command)
+            || orchestrator == Some(executor)
+        {
+            return Err(invalid(
+                "a reserved local account is named as executor or command",
+            ));
+        }
+        let mut command_matches = 0;
+        let mut executor_matches = 0;
+        // WHY: The privileged launcher reads the local account file, without loading NSS plugins.
+        for line in passwd.split(|&byte| byte == b'\n') {
+            let mut fields = line.split(|&byte| byte == b':');
+            let Some(name) = fields.next() else { continue };
+            if name != command
+                && name != executor
+                && orchestrator != Some(name)
+                && !RESERVED.contains(&name)
+            {
+                continue;
+            }
+            let id = |field: Option<&[u8]>| {
+                field
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|digits| digits.parse::<u32>().ok())
+                    .ok_or_else(|| invalid("invalid UID or GID in the local account file"))
+            };
+            let _password = fields.next();
+            let uid = id(fields.next())?;
+            let gid = id(fields.next())?;
+            if name == command && (uid, gid) == (self.command.uid, self.command.gid) {
+                command_matches += 1;
+            } else if name == executor && (uid, gid) == (self.executor.uid, self.executor.gid) {
+                executor_matches += 1;
+            } else if name == command
+                || name == executor
+                || [self.command.uid, self.executor.uid].contains(&uid)
+                || [self.command.gid, self.executor.gid, self.checkout_group.gid].contains(&gid)
+            {
+                return Err(invalid(
+                    "a local account conflicts with the command launcher profile",
+                ));
+            }
+        }
+        if command_matches != 1 || executor_matches != 1 {
+            return Err(invalid(
+                "the command launcher profile does not match unique local accounts",
+            ));
+        }
+        Ok(())
     }
 }
 
 #[cfg(unix)]
-fn read_root_owned(path: &Path) -> io::Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+struct PathFacts {
+    directory: bool,
+    uid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn require_root_ancestors(
+    path: &Path,
+    inspect: impl Fn(&Path) -> io::Result<PathFacts>,
+    unmapped_owner: impl Fn() -> Option<u32>,
+) -> io::Result<()> {
+    let untrusted = |ancestor: &Path| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a root-owned directory only root can write",
+                ancestor.display()
+            ),
+        )
+    };
+    let mut unproven = None;
+    // WHY: Validate from the root downward before opening through any ancestor.
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let facts = inspect(ancestor)?;
+        if !facts.directory || facts.mode & 0o022 != 0 {
+            return Err(untrusted(ancestor));
+        }
+        if facts.uid != 0 {
+            if unmapped_owner() != Some(facts.uid) {
+                return Err(untrusted(ancestor));
+            }
+            unproven.get_or_insert(ancestor);
+        }
+    }
+    // WHY: A user namespace that does not map the host's root hides who owns these directories.
+    // They can still show that the file is absent, but never that a present file is root's.
+    match unproven {
+        Some(ancestor) => {
+            inspect(path)?;
+            Err(untrusted(ancestor))
+        }
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unmapped_owner() -> Option<u32> {
+    unmapped_owner_in(
+        &std::fs::read_to_string("/proc/self/uid_map").ok()?,
+        &std::fs::read_to_string("/proc/sys/kernel/overflowuid").ok()?,
+    )
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unmapped_owner() -> Option<u32> {
+    None
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn unmapped_owner_in(uid_map: &str, overflow_uid: &str) -> Option<u32> {
+    let overflow = overflow_uid.trim().parse::<u32>().ok()?;
+    let mapped = uid_map
+        .lines()
+        .map(|line| {
+            let fields = line
+                .split_whitespace()
+                .map(|field| field.parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            match fields[..] {
+                [start, _, count] => Some(IdRange { start, count }),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // WHY: Where the overflow UID is mapped, it also names a real account.
+    (!mapped.is_empty() && !mapped.iter().any(|range| range.contains(overflow))).then_some(overflow)
+}
+
+#[cfg(unix)]
+fn read_root_owned(path: &Path, exact_mode: Option<u32>) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     const MAX_BYTES: u64 = 64 * 1024;
+    require_root_ancestors(
+        path,
+        |entry| {
+            let metadata = std::fs::symlink_metadata(entry)?;
+            Ok(PathFacts {
+                directory: metadata.is_dir(),
+                uid: metadata.uid(),
+                mode: metadata.mode(),
+            })
+        },
+        unmapped_owner,
+    )?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -191,31 +378,22 @@ fn read_root_owned(path: &Path) -> io::Result<Vec<u8>> {
     if !metadata.is_file()
         || metadata.uid() != 0
         || metadata.mode() & 0o022 != 0
+        || exact_mode.is_some_and(|mode| metadata.mode() & 0o7777 != mode)
         || metadata.len() > MAX_BYTES
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{} must be a root-owned file only root can write",
+                "{} has an untrusted owner, type, mode or size",
                 path.display()
             ),
         ));
     }
-    // WHY: A trusted file is not enough if another account can replace a directory above it.
-    for ancestor in path.ancestors().skip(1) {
-        let metadata = std::fs::symlink_metadata(ancestor)?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} must be a root-owned directory only root can write",
-                    ancestor.display()
-                ),
-            ));
-        }
-    }
     let mut bytes = Vec::new();
-    file.by_ref().take(MAX_BYTES).read_to_end(&mut bytes)?;
+    file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("trusted file exceeds its size limit"));
+    }
     Ok(bytes)
 }
 
@@ -287,7 +465,10 @@ pub struct NodeReport {
 impl NodeReport {
     #[cfg(unix)]
     pub fn load(boot_id: &str) -> io::Result<Self> {
-        Self::parse(&read_root_owned(Path::new(NODE_REPORT_PATH))?, boot_id)
+        Self::parse(
+            &read_root_owned(Path::new(NODE_REPORT_PATH), None)?,
+            boot_id,
+        )
     }
 
     pub fn parse(bytes: &[u8], boot_id: &str) -> io::Result<Self> {
@@ -419,6 +600,42 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_rejects_reserved_local_account_aliases_and_primary_groups() {
+        let profile = parse(&profile()).unwrap();
+        let accounts =
+            b"root:x:0:0::/:/bin/sh\ndev:x:1000:1000::/:/bin/sh\ncairn-cmd:x:971:970::/:/bin/sh\n";
+        assert!(profile.validate_launcher_accounts(accounts).is_ok());
+        for reserved in [
+            "cairn-orch:x:971:972",
+            "cairn-publish:x:973:970",
+            "gha-runner:x:974:969",
+            "cairn-release:x:1000:975",
+        ] {
+            let mut passwd = accounts.to_vec();
+            passwd.extend_from_slice(format!("{reserved}::/:/bin/sh\n").as_bytes());
+            assert!(
+                profile.validate_launcher_accounts(&passwd).is_err(),
+                "{reserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_only_does_not_opt_into_the_command_launcher() {
+        let value = profile();
+        let parsed = parse(&value).unwrap();
+        assert!(!parsed.command_launcher);
+        assert!(serde_json::to_value(parsed)
+            .unwrap()
+            .get("commandLauncher")
+            .is_none());
+        let mut enabled = value;
+        enabled["commandLauncher"] = json!(true);
+        assert!(parse(&enabled).unwrap().command_launcher);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_profile_another_account_could_replace_is_refused() {
@@ -429,6 +646,110 @@ mod tests {
             NodeProfile::load_from(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unmapped_root_can_prove_a_profile_absent_but_never_trusted() {
+        use io::ErrorKind::{NotFound, PermissionDenied};
+
+        const OVERFLOW: u32 = 65534;
+        const EXECUTOR: u32 = 1000;
+        type Entry = (&'static str, Result<(bool, u32, u32), io::ErrorKind>);
+
+        let check = |entries: &[Entry], unmapped: Option<u32>| {
+            require_root_ancestors(
+                Path::new(INSTALLED_NODE_PROFILE_PATH),
+                |path| {
+                    let (_, facts) = entries
+                        .iter()
+                        .find(|(entry, _)| Path::new(entry) == path)
+                        .unwrap_or_else(|| panic!("unexpected look at {}", path.display()));
+                    facts
+                        .map(|(directory, uid, mode)| PathFacts {
+                            directory,
+                            uid,
+                            mode,
+                        })
+                        .map_err(io::Error::from)
+                },
+                || unmapped,
+            )
+            .map_err(|error| error.kind())
+        };
+        let directory = |uid| Ok((true, uid, 0o755));
+        let file = |uid| Ok((false, uid, 0o644));
+        let host = |uid, parent, profile| {
+            [
+                ("/", directory(uid)),
+                ("/etc", directory(uid)),
+                ("/etc/cairn", parent),
+                (INSTALLED_NODE_PROFILE_PATH, profile),
+            ]
+        };
+        let unmapped = Some(OVERFLOW);
+
+        for absent in [
+            host(OVERFLOW, Err(NotFound), Err(NotFound)),
+            host(OVERFLOW, directory(OVERFLOW), Err(NotFound)),
+        ] {
+            assert_eq!(check(&absent, unmapped), Err(NotFound));
+            assert_eq!(check(&absent, None), Err(PermissionDenied));
+        }
+        for indeterminate in [
+            host(OVERFLOW, directory(OVERFLOW), file(OVERFLOW)),
+            host(OVERFLOW, directory(OVERFLOW), file(0)),
+            host(OVERFLOW, directory(OVERFLOW), Err(PermissionDenied)),
+            host(OVERFLOW, Err(PermissionDenied), Err(NotFound)),
+            host(OVERFLOW, directory(EXECUTOR), Err(NotFound)),
+            host(OVERFLOW, Ok((true, OVERFLOW, 0o777)), Err(NotFound)),
+            host(OVERFLOW, Ok((false, OVERFLOW, 0o755)), Err(NotFound)),
+        ] {
+            assert_eq!(check(&indeterminate, unmapped), Err(PermissionDenied));
+        }
+        assert_eq!(check(&host(0, directory(0), file(0)), None), Ok(()));
+        assert_eq!(
+            check(&host(0, Err(NotFound), Err(NotFound)), None),
+            Err(NotFound)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unmapped_overflow_uid_stands_for_a_hidden_owner() {
+        for (uid_map, expected) in [
+            ("0 0 4294967295\n", None),
+            ("      1000       1000          1\n", Some(65534)),
+            ("0 1000 1\n", Some(65534)),
+            ("0 1000 1\n1 100000 65536\n", None),
+            ("", None),
+            ("1000 1000\n", None),
+            ("0 0 many\n", None),
+        ] {
+            assert_eq!(unmapped_owner_in(uid_map, "65534\n"), expected, "{uid_map}");
+        }
+        assert_eq!(unmapped_owner_in("0 1000 1\n", ""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_hosts_absent_profile_loads_as_absent() {
+        let absent = std::fs::symlink_metadata(INSTALLED_NODE_PROFILE_PATH)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        if absent {
+            assert_eq!(
+                NodeProfile::load_installed().unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        if unmapped_owner().is_some() {
+            assert_eq!(
+                read_root_owned(Path::new("/etc/passwd"), None)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]
