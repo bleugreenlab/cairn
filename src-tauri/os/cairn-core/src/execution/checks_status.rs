@@ -8,7 +8,6 @@ use crate::execution::check_evidence::{
 use crate::execution::check_parsers::{
     anchored_tail, extract_running_tests, format_failure_excerpt, format_failure_names,
     is_test_runner_parser, join_failure_names, report_excerpt, ParsedCheckResult, VerdictFacts,
-    MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::{
     check_input_hashes_under_semantics, head_verdicts, head_verdicts_conn,
@@ -27,6 +26,7 @@ use crate::execution::selection::plan_checks;
 use crate::merge_requests::lane_snapshot::{classify_lane, incidents_for_reds};
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::render::{failed_annotation, format_check_duration, join_capped};
 pub use cairn_checks::verdict::*;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::jj::{logical_changed_files, logical_tree_hash};
@@ -3694,79 +3694,6 @@ fn wake_failure_detail(
         .collect::<Vec<_>>()
         .join("\n");
     format!("{header}\n{indented}")
-}
-
-pub(crate) fn failed_annotation(
-    failure_kind: Option<CheckFailureKind>,
-    duration_ms: Option<i64>,
-    passed: Option<usize>,
-    failed: Option<usize>,
-    suite_failures: Option<usize>,
-    names: &[String],
-) -> Option<String> {
-    if let Some(kind) = failure_kind {
-        let mut s = if kind == CheckFailureKind::RunnerError {
-            match passed.unwrap_or(0) {
-                0 => "test runner failed before reporting tests".to_string(),
-                passed => format!(
-                    "test runner failed after {passed} tests passed with no assertion failures"
-                ),
-            }
-        } else {
-            kind.describe(duration_ms.unwrap_or(0))
-        };
-        if kind == CheckFailureKind::TimedOut && !names.is_empty() {
-            s.push_str(&format!(
-                "; still running: {}",
-                join_capped(names, MAX_FAILURE_NAMES)
-            ));
-        }
-        return Some(s);
-    }
-    let (Some(failed), Some(passed)) = (failed, passed) else {
-        return None;
-    };
-    let suites = suite_failures.unwrap_or(0);
-    let mut segments = Vec::new();
-    let audit = names
-        .iter()
-        .filter(|name| name.starts_with(PLAN_AUDIT_FAILURE_PREFIX))
-        .count();
-    if failed == 0 && passed == 0 && suites == 0 && audit == 0 {
-        return Some("check failed before reporting test failures — unverified".to_string());
-    }
-    if audit > 0 {
-        segments.push(format!("plan audit: {audit} gating"));
-        if failed == 0 && suites == 0 {
-            segments.push(format!("all {passed} passed"));
-        }
-    }
-    if failed > 0 {
-        segments.push(format!("{failed} of {} failed", failed + passed));
-    }
-    if suites > 0 {
-        let noun = if suites == 1 { "suite" } else { "suites" };
-        segments.push(format!("{suites} {noun} failed to load"));
-    }
-    Some(segments.join(", "))
-}
-
-pub(crate) fn join_capped(names: &[String], max: usize) -> String {
-    let shown: Vec<&str> = names.iter().take(max).map(String::as_str).collect();
-    let more = names.len().saturating_sub(shown.len());
-    if more > 0 {
-        format!("{}, +{more} more", shown.join(", "))
-    } else {
-        shown.join(", ")
-    }
-}
-
-fn format_check_duration(ms: i64) -> String {
-    if ms >= 1000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    } else {
-        format!("{ms}ms")
-    }
 }
 
 pub(crate) fn formatted_failure_names(status: &NodeCheckStatus) -> Option<String> {

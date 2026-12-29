@@ -1,4 +1,4 @@
 pub(crate) use cairn_checks::board::{
-    check_phase_status, wave_status_notify, BatchProgress, CheckPhaseStatus, CheckStatusBoard,
-    WaveProgress, WaveStage, WriteWaveBoards,
+    wave_status_notify, BatchProgress, CheckPhaseStatus, CheckStatusBoard, WaveProgress, WaveStage,
+    WriteWaveBoards,
 };

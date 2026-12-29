@@ -14,7 +14,12 @@ verdict evidence without depending on the orchestrator.
   runner evidence. [`cache`](src/cache.rs) provides `store_check_result` and
   `get_reusable_check_result`.
 - [`board::CheckStatusBoard`](src/board.rs) tracks lane progress and
-  implements `cairn_fleet::CheckProgress`.
+  implements `cairn_fleet::CheckProgress`. [`render`](src/render.rs) words
+  placement waits and a `CheckOutcome` for people.
+- [`base_attribution`](src/base_attribution.rs) says which failures main
+  already had at a branch's base, reading rows through
+  [`cadence_rows`](src/cadence_rows.rs). The caller supplies the checks
+  contract at that base.
 
 ## Dependency boundaries
 

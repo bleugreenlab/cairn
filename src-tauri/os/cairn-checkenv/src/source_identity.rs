@@ -16,6 +16,8 @@ pub const CHECK_SEMANTICS_ROOTS: &[&str] = &[
     "os/cairn-checks/src/check_parsers.rs",
     "os/cairn-checks/src/check_evidence.rs",
     "os/cairn-checks/src/failure.rs",
+    "os/cairn-checks/src/outcome.rs",
+    "os/cairn-checks/src/render.rs",
     "os/cairn-checks/src/selection.rs",
     "os/cairn-checks/src/inputs.rs",
     "os/cairn-core/src/execution/impact_slice.rs",

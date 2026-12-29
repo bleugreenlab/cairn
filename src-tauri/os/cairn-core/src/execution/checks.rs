@@ -21,8 +21,7 @@ use crate::execution::cache::{
     infra_suppression_scope, list_latest_passing_check_results_for_job,
     record_cached_check_observation, record_fresh_check_observation, store_check_result,
     CachedCheckObservationWrite, CheckExecutionClaim, CheckResultCacheEntry, CheckResultCacheWrite,
-    CheckTestResultRow, FreshCheckObservationWrite, InfraRepairDomain, InfraScopes,
-    SuppressedCheck,
+    CheckTestResultRow, FreshCheckObservationWrite, InfraScopes, SuppressedCheck,
 };
 use crate::execution::inputs::{
     any_check_declares_inputs, InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot,
@@ -51,22 +50,22 @@ pub mod requests;
 #[doc(hidden)]
 pub mod write_wave;
 
-use board::{check_phase_status, wave_status_notify, WaveProgress, WaveStage};
+use board::{wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
 use cairn_checks::check_placement::unmet_placement;
+pub use cairn_checks::outcome::CheckOutcome;
 pub use failure::CheckFailureKind;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,
     append_tracked_modification_evidence, check_result_from_delivery, classified_output_excerpt,
     classify_check_failure, fail_unapplied_fix, failure_cause_and_evidence, infra_repair_domain,
-    infrastructure_failure_log_line, stopped_command_failure, substrate_failure_kind, tail_lines,
+    infrastructure_failure_log_line, stopped_command_failure, substrate_failure_kind,
     with_build_service_advisory, FailureClassification,
 };
 pub(crate) use failure::{
-    cargo_json_compile_errors, check_result_from_cell_outcome, compile_failure,
-    human_compile_errors, reported_cargo_packages, rust_error_code, CheckExecutionFailure,
-    CompileErrorRecord, CompileFingerprint, CompileSite, RustcSpan, StopEnding,
-    StoredCompileEvidence, SubstrateFailure, SubstrateFailureShape, OUTPUT_TAIL_CHARS,
+    check_result_from_cell_outcome, compile_failure, reported_cargo_packages,
+    CheckExecutionFailure, CompileFingerprint, StopEnding, SubstrateFailure, SubstrateFailureShape,
+    OUTPUT_TAIL_CHARS,
 };
 #[cfg(test)]
 use manual::run_manual_configured_check_with_progress;
@@ -104,7 +103,7 @@ pub use planning::BranchAdvance;
 pub(crate) use planning::CheckPlacementQuestion;
 pub(crate) use planning::CheckRunCommit;
 pub(crate) use planning::InfraScopeInputs;
-use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
+use planning::{needs_execution, sealed_coordinates, slot_check_env};
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
 use render::{
     board_entry, check_dispatch, describe_ms, live_node_base, narrate_dispatch, run_evidence,
@@ -1037,10 +1036,7 @@ impl PlannedCheckBatchOutcome {
     }
 }
 
-use crate::execution::check_parsers::{
-    extract_running_tests, format_failure_excerpt, format_failure_names, is_lint_parser,
-    parse_check_output, ParsedCheckResult, MAX_FAILURE_NAMES,
-};
+use crate::execution::check_parsers::{is_lint_parser, parse_check_output, ParsedCheckResult};
 use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
 use crate::execution::selection::{plan_checks, CheckPlan, CheckScope};
 use crate::orchestrator::Orchestrator;
@@ -1524,74 +1520,6 @@ fn selected_changed_files_for_miss(
     )
 }
 
-#[derive(Clone)]
-pub struct CheckOutcome {
-    #[doc(hidden)]
-    pub consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
-    #[doc(hidden)]
-    pub left_running: Option<cairn_fleet::execution_lifetime::LeftRunningAttempt>,
-    #[doc(hidden)]
-    pub name: String,
-    #[doc(hidden)]
-    pub passed: bool,
-    #[doc(hidden)]
-    pub exit_code: Option<i32>,
-    #[doc(hidden)]
-    pub failure_kind: Option<CheckFailureKind>,
-    #[doc(hidden)]
-    pub parsed: Option<ParsedCheckResult>,
-    #[doc(hidden)]
-    pub output_tail: String,
-    #[doc(hidden)]
-    pub cached: bool,
-    #[doc(hidden)]
-    pub duration_ms: i64,
-    #[doc(hidden)]
-    pub suppressed_after: Option<i64>,
-    #[doc(hidden)]
-    pub recorded: Option<cairn_domain::RecordedCheckObservation>,
-    #[doc(hidden)]
-    pub not_recorded: Option<String>,
-    #[doc(hidden)]
-    pub cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
-}
-
-impl CheckOutcome {
-    #[doc(hidden)]
-    pub fn base_compile_held(name: String, line: String) -> Self {
-        Self::not_attempted(name, CheckFailureKind::BaseCompileHeld, line)
-    }
-
-    pub(crate) fn not_attempted(name: String, kind: CheckFailureKind, line: String) -> Self {
-        Self {
-            consumer_guard: None,
-            cancelled: None,
-            left_running: None,
-            name,
-            passed: false,
-            exit_code: None,
-            failure_kind: Some(kind),
-            parsed: None,
-            output_tail: line,
-            cached: false,
-            duration_ms: 0,
-            suppressed_after: None,
-            recorded: None,
-            not_recorded: None,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn is_genuine_failure(&self) -> bool {
-        !self.passed
-            && self.left_running.is_none()
-            && self.suppressed_after.is_none()
-            && self
-                .failure_kind
-                .is_none_or(CheckFailureKind::is_verdict_about_the_code)
-    }
-}
-
 #[doc(hidden)]
 pub fn check_environment_fingerprint(variable_names: impl IntoIterator<Item = String>) -> String {
     cairn_checkenv::local_fingerprint(variable_names)
@@ -1800,20 +1728,15 @@ pub(crate) fn key_base_entries(
         .flatten()
 }
 
+#[doc(hidden)]
+pub use cairn_checks::render::unix_time_ms_for_checks;
+
 pub(crate) use cairn_checks::check_identity::{
     check_input_hashes, check_input_hashes_under_semantics, whole_suite_input_hashes,
 };
 
 #[doc(hidden)]
 pub use cairn_checks::cache::reusable_verdict_for_plan;
-
-#[doc(hidden)]
-pub fn unix_time_ms_for_checks() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 // WHY: the per-test outcome ledger and open incidents key tests by full module
 // path, so these modules keep their pre-split names whatever file holds them.

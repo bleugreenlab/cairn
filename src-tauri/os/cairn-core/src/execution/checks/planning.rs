@@ -3,6 +3,10 @@ use crate::execution::cache::ReusableCheckLookup;
 use crate::fleet::DispatchFleetInternal as _;
 use crate::fleet::RequirementsFleetInternal as _;
 use crate::fleet::SelectionFleetInternal as _;
+#[doc(hidden)]
+pub use cairn_checks::outcome::holds_no_verdict;
+#[doc(hidden)]
+pub use cairn_checks::render::GroupWait;
 use cairn_config::project_source::ConfigRevision;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -782,14 +786,6 @@ pub(super) struct CheckPatience {
     pub(super) work_class: crate::fleet::PlacementWorkClass,
 }
 
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct GroupWait {
-    pub(super) description: String,
-    pub(super) relief_ms: Option<u64>,
-    pub(super) unforecastable: bool,
-}
-
 impl CheckPatience {
     pub(super) fn declare(batch: &PlannedCheckBatchRequest) -> Self {
         Self {
@@ -869,40 +865,6 @@ impl CheckPatience {
                 caller_jobs: [None, None],
             },
         ))
-    }
-}
-
-impl GroupWait {
-    #[doc(hidden)]
-    pub fn from_occupancy(occupancy: cairn_fleet::occupancy::MachineOccupancy) -> Self {
-        match occupancy {
-            cairn_fleet::occupancy::MachineOccupancy::Predicted(forecast) => {
-                let others = match forecast.occupant_count.saturating_sub(1) {
-                    0 => String::new(),
-                    1 => ", with 1 other cell running there".to_string(),
-                    more => format!(", with {more} other cells running there"),
-                };
-                Self {
-                    description: format!(
-                        "parked behind {}, predicted to finish in {}{others}; holding this check's queue entry until capacity is released",
-                        forecast.blocking,
-                        describe_ms(forecast.relief_ms),
-                    ),
-                    relief_ms: Some(forecast.relief_ms),
-                    unforecastable: false,
-                }
-            }
-            cairn_fleet::occupancy::MachineOccupancy::Unforecastable => Self {
-                description: "parked behind resident or external work with no measured duration; holding this check's queue entry until capacity is released".into(),
-                relief_ms: None,
-                unforecastable: true,
-            },
-            cairn_fleet::occupancy::MachineOccupancy::Idle => Self {
-                description: "parked in the admission queue; holding this check's queue entry until capacity is released".into(),
-                relief_ms: None,
-                unforecastable: false,
-            },
-        }
     }
 }
 
@@ -3397,14 +3359,6 @@ pub(super) fn record_left_running_check(
         consumer_guard: None,
         cancelled: None,
     }
-}
-
-#[doc(hidden)]
-pub fn holds_no_verdict(outcome: &CheckOutcome) -> bool {
-    outcome.left_running.is_some()
-        || outcome
-            .failure_kind
-            .is_some_and(|kind| kind.attempted_nothing() || kind == CheckFailureKind::Cancelled)
 }
 
 pub(super) async fn submit_review_check(

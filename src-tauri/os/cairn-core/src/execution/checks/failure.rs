@@ -1,6 +1,6 @@
 use super::*;
 pub use cairn_checks::failure::CheckFailureKind;
-pub(crate) use cairn_checks::failure::{RustcSpan, SubstrateFailureShape};
+pub(crate) use cairn_checks::failure::SubstrateFailureShape;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[doc(hidden)]
@@ -60,9 +60,7 @@ impl StopEnding {
 }
 
 pub(crate) use cairn_checks::failure::{
-    cargo_json_compile_errors, compile_failure, human_compile_errors, main_compile_evidence,
-    reported_cargo_packages, rust_error_code, CompileErrorRecord, CompileFingerprint, CompileSite,
-    StoredCompileEvidence,
+    compile_failure, main_compile_evidence, reported_cargo_packages, CompileFingerprint,
 };
 
 pub(super) fn with_build_service_advisory(
@@ -129,8 +127,8 @@ pub fn check_result_from_delivery(
 
 pub(crate) use cairn_checks::failure::{
     append_sandbox_denial_evidence, append_tracked_modification_evidence, cancelled_check,
-    infra_repair_domain, stopped_command_failure, substrate_failure_kind, tail_lines,
-    CheckExecutionFailure, SubstrateFailure,
+    infra_repair_domain, stopped_command_failure, substrate_failure_kind, CheckExecutionFailure,
+    SubstrateFailure,
 };
 
 #[doc(hidden)]

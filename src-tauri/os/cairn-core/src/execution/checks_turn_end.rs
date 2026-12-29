@@ -1,5 +1,7 @@
 use crate::config::project_source::{resolve, Revision};
 use crate::config::tree_readers::JjStoreTree;
+#[doc(hidden)]
+pub use cairn_checks::base_attribution::JobCoords;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -4180,30 +4182,6 @@ fn push_check_lines(
             "\nPlacement waits are summarized; each lane's full placement account is at {uri}.\n"
         ));
     }
-}
-
-#[doc(hidden)]
-pub struct JobCoords {
-    #[doc(hidden)]
-    pub project_id: String,
-    #[doc(hidden)]
-    pub repository_path: String,
-    #[doc(hidden)]
-    pub branch: String,
-    #[doc(hidden)]
-    pub base_branch: Option<String>,
-    #[doc(hidden)]
-    pub project_key: String,
-    #[doc(hidden)]
-    pub number: i32,
-    #[doc(hidden)]
-    pub exec_seq: i32,
-    #[doc(hidden)]
-    pub node_segment: String,
-    #[doc(hidden)]
-    pub parent_segment: Option<String>,
-    #[doc(hidden)]
-    pub is_workflow: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]

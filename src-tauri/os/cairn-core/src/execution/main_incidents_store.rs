@@ -1,19 +1,19 @@
 use crate::issues::crud::IssueCreationContext;
 use crate::issues::{crud, relations};
 use crate::models::CreateIssue;
+pub use cairn_checks::incident_evidence::{
+    compile_incident_owners_sql, filed_compile_observations, filed_observation_binds, fix_links,
+    linked_issue_uri, open_filed_evidence_sql, open_identity_incident_sql,
+    open_repair_for_observation, open_test_incidents, pending_status, FiledCompileObservation,
+    FixLinkRow, IncidentDraft, OpenTestIncidents, PendingStatus, COVERING_GENERATION_SQL,
+    FILED_COMPILE_OBSERVATION_SQL, ISSUE_RESOLUTION_SQL, LINKED_ISSUE_KEY_SQL,
+    OPEN_INCIDENT_ISSUE_SQL, OPEN_REPAIR_SQL,
+};
 use cairn_checks::incident_evidence::{
     enqueued_incident_uri, pending_incident_keys, persist_incident_intents,
 };
-pub use cairn_checks::incident_evidence::{
-    filed_compile_observations, filed_observation_binds, fix_links, linked_issue_uri,
-    open_filed_evidence_sql, open_identity_incident_sql, open_repair_for_observation,
-    open_test_incidents, pending_status, FiledCompileObservation, FixLinkRow, IncidentDraft,
-    OpenTestIncidents, PendingStatus, COVERING_GENERATION_SQL, FILED_COMPILE_OBSERVATION_SQL,
-    ISSUE_RESOLUTION_SQL, LINKED_ISSUE_KEY_SQL, OPEN_INCIDENT_ISSUE_SQL, OPEN_REPAIR_SQL,
-};
 use cairn_checks::incident_evidence::{
-    identity_owned, issue_accepts_evidence, linked_target_conn, open_identity_incident_conn,
-    OpenIdentityIncident,
+    issue_accepts_evidence, linked_target_conn, open_identity_incident_conn, OpenIdentityIncident,
 };
 pub use cairn_checks::incident_sources::*;
 use cairn_common::ids;
@@ -268,117 +268,6 @@ pub(crate) async fn set_fix_links_conn(
         change.added.push(label.clone());
     }
     Ok(Ok(change))
-}
-
-pub(super) async fn open_identity_issue_uri(
-    db: &LocalDb,
-    project_id: &str,
-    class: &str,
-    identity: &str,
-) -> DbResult<Option<String>> {
-    if !identity_owned(class) {
-        return Ok(None);
-    }
-    let project_id = project_id.to_string();
-    let class = class.to_string();
-    let identity = identity.to_string();
-    db.read(|conn| {
-        let project_id = project_id.clone();
-        let class = class.clone();
-        let identity = identity.clone();
-        Box::pin(async move {
-            match open_identity_incident_conn(conn, &project_id, &class, &identity).await? {
-                Some(open) => Ok(Some(
-                    relations::issue_uri_for_id(conn, &open.issue_id).await?,
-                )),
-                None => Ok(None),
-            }
-        })
-    })
-    .await
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) struct CompileIncidentLinks {
-    pub(super) uri: String,
-    pub(super) fixes: Vec<String>,
-    pub(super) landings: Vec<String>,
-}
-
-pub(super) async fn compile_incident_links(
-    db: &LocalDb,
-    project: &str,
-    issue: &str,
-) -> DbResult<Option<CompileIncidentLinks>> {
-    let (project, issue) = (project.to_string(), issue.to_string());
-    db.read(|conn| {
-        let (project, issue) = (project.clone(), issue.clone());
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    compile_incident_owners_sql(),
-                    params![project.as_str(), issue.as_str()],
-                )
-                .await?;
-            let Some(incident) = rows.next().await? else {
-                return Ok(None);
-            };
-            if incident.i64(0)? != 0 || incident.i64(2)? == 0 {
-                return Ok(None);
-            }
-            let uri = relations::issue_uri_for_id(conn, &issue).await?;
-            let mut fixes = Vec::new();
-            let mut owners = vec![issue];
-            while let Some(fix) = rows.next().await? {
-                let id = fix.text(1)?;
-                if fix.i64(2)? != 0 {
-                    fixes.push(relations::issue_uri_for_id(conn, &id).await?);
-                }
-                owners.push(id);
-            }
-            fixes.sort_unstable();
-            let owners = serde_json::to_string(&owners).map_err(|e| DbError::Row(e.to_string()))?;
-            let mut rows = conn
-                .query(
-                    "SELECT DISTINCT m.merged_commit FROM merge_requests m
-                 LEFT JOIN jobs j ON j.project_id=m.project_id AND j.id=COALESCE(
-                     (SELECT a.parent_job_id FROM action_runs a WHERE a.id=m.job_id),m.job_id)
-                 WHERE m.project_id=?1 AND m.status='merged'
-                   AND m.merged_commit IS NOT NULL
-                   AND COALESCE(m.issue_id,j.issue_id) IN (SELECT value FROM json_each(?2))
-                 ORDER BY m.merged_commit LIMIT 129",
-                    params![project.as_str(), owners.as_str()],
-                )
-                .await?;
-            let mut landings = Vec::new();
-            while let Some(row) = rows.next().await? {
-                landings.push(row.text(0)?);
-                if landings.len() > 128 {
-                    return Err(DbError::Row(
-                        "repair landings exceeded the advisory bound".into(),
-                    ));
-                }
-            }
-            Ok(Some(CompileIncidentLinks {
-                uri,
-                fixes,
-                landings,
-            }))
-        })
-    })
-    .await
-}
-
-#[doc(hidden)]
-pub fn compile_incident_owners_sql() -> String {
-    format!(
-        "SELECT 0,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM issues i WHERE +i.project_id=?1 AND i.id=?2
-         UNION ALL
-         SELECT 1,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM main_incident_fixes f
-         JOIN issues i ON i.id=f.fix_issue_id
-         WHERE f.project_id=?1 AND f.incident_issue_id=?2 AND f.cleared_at IS NULL
-         ORDER BY 1,2"
-    )
 }
 
 fn signature_change_note(prior: &OpenIdentityIncident, draft: &IncidentDraft) -> String {
