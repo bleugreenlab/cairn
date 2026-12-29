@@ -43,8 +43,8 @@ impl Grantee {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn session(session_id: Option<String>) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn session(session_id: Option<String>) -> Self {
         Self {
             session_id,
             call: None,

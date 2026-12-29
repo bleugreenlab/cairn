@@ -3534,6 +3534,17 @@ fn validate_preclaimed_successor(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub fn continue_provider_refusal_failover_for_test(
+    orch: &Orchestrator,
+    job_id: &str,
+    retry_turn_id: &str,
+    continuation_note: &str,
+) -> Result<Run, String> {
+    continue_provider_refusal_failover(orch, job_id, retry_turn_id, continuation_note)
+}
+
 pub(crate) fn continue_provider_refusal_failover(
     orch: &Orchestrator,
     job_id: &str,

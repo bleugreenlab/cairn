@@ -1250,6 +1250,15 @@ impl BatchControl {
         Some(persisted)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn persist_cancel_notes_for_test(
+        &self,
+        db: &cairn_core_base::storage::LocalDb,
+    ) -> Result<(), String> {
+        self.persist_cancel_notes(db).await
+    }
+
     // WHY: a cancel can arrive after a durable snapshot but before its insert, so the row is
     // re-read after insertion; later cancels can already patch it themselves.
     pub(crate) async fn persist_cancel_notes(

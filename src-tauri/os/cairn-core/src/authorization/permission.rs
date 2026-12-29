@@ -1668,6 +1668,11 @@ pub(crate) fn parses_as_crossing(tool_input: &str) -> Option<String> {
 }
 
 impl CrossingDetail {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn replay_request_for_test(&self, run_id: &str) -> McpCallbackRequest {
+        self.replay_request(run_id)
+    }
+
     pub(super) fn replay_request(&self, run_id: &str) -> McpCallbackRequest {
         let mut request = self.request.clone();
         if matches!(self.verb.as_str(), "read" | "read_batch")

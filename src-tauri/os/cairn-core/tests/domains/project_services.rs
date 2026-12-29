@@ -1,1 +1,2 @@
+mod authority;
 mod supervisor;

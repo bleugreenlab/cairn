@@ -8,8 +8,9 @@ pub mod filing_receipt;
 pub mod incident_fix;
 pub mod mutations;
 pub mod relations;
-#[cfg(test)]
-pub(crate) mod resolution_tests;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod resolution_tests;
 pub mod status;
 
 pub const DEPENDS_ON_RETIRED: &str = "depends_on retired into after: an issue no longer carries dependency edges. File a HELD execution that starts by itself once its gates are satisfied, e.g. write({changes:[{target:\"cairn://p/PROJECT/NUMBER/executions\",mode:\"append\",payload:{after:[{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/OTHER\",resolution:\"merged\"}]}}]}). Creating the issue, pass the same `after` inside its `execution` object.";

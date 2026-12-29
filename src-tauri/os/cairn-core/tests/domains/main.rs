@@ -22,16 +22,23 @@ ctor::declarative::ctor! {
 
 mod agent_process;
 mod approvals_client;
+mod artifacts;
 mod attached_executor;
+mod authorization;
 mod backup;
 mod buckets;
 mod build_center;
+// WHY: source audits exempt credential unwrapping only in modules declared test-only.
+#[cfg(test)]
+mod callback;
 mod common;
 mod companion_projection;
 mod config;
+mod dev_instances;
 mod effects;
 mod ended_jobs;
 mod gateway;
+mod ingress;
 mod issues;
 mod messages;
 mod node_scratch;
@@ -40,6 +47,7 @@ mod notify;
 mod pages;
 mod project_services;
 mod projects;
+mod publications;
 #[cfg(target_os = "macos")]
 mod rebuilds;
 mod resource_notices;

@@ -250,10 +250,8 @@ impl ResourcePort for ResourceTripwire {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct EventSeedResourcePort;
+pub struct EventSeedResourcePort;
 
-#[cfg(test)]
 impl ResourcePort for EventSeedResourcePort {
     fn read_resource<'a>(
         &'a self,

@@ -87,3 +87,4 @@ mod wakes;
 mod wakes_tests;
 mod weight_peers;
 mod workflow_configs;
+mod workflow_host;

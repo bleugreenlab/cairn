@@ -1443,7 +1443,8 @@ pub fn store_tool_result_event_with_resolution(
     .map(|_| ())
 }
 
-pub(crate) struct AttentionDelivery<'a> {
+#[doc(hidden)]
+pub struct AttentionDelivery<'a> {
     pub content: &'a str,
     pub items: &'a serde_json::Value,
 }
@@ -1489,4 +1490,45 @@ pub(crate) fn store_attention_push_event(
         transcript_event,
         Carries::Pushes(pushes),
     )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+
+    pub fn store_user_event_with_turn(
+        orch: &Orchestrator,
+        run_id: &str,
+        session_id: &str,
+        content: &str,
+        now: i32,
+        turn_id: Option<&str>,
+    ) -> Result<(), String> {
+        super::store_user_event_with_turn(orch, run_id, session_id, content, now, turn_id)
+    }
+
+    pub fn store_seed_event_with_turn(
+        orch: &Orchestrator,
+        run_id: &str,
+        session_id: &str,
+        content: &str,
+        handoff: Option<&str>,
+        now: i32,
+        turn_id: Option<&str>,
+    ) -> Result<bool, String> {
+        super::store_seed_event_with_turn(orch, run_id, session_id, content, handoff, now, turn_id)
+    }
+
+    pub fn store_attention_push_event(
+        orch: &Orchestrator,
+        run_id: &str,
+        session_id: &str,
+        delivery: AttentionDelivery<'_>,
+        pushes: &[crate::orchestrator::attention_push::PushReceipt],
+        now: i32,
+        turn_id: Option<&str>,
+    ) -> Result<String, String> {
+        super::store_attention_push_event(orch, run_id, session_id, delivery, pushes, now, turn_id)
+    }
 }

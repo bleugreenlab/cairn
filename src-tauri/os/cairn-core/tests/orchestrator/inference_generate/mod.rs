@@ -3,6 +3,7 @@ mod lifecycle;
 mod profile;
 mod promotion;
 mod replacement;
+mod scope;
 mod settlement;
 mod summary;
 mod trial;

@@ -460,6 +460,45 @@ pub(super) async fn dispatch_ready_agent_jobs(
         .map(|_| ())
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+
+    pub async fn lookup_run_context(
+        db: &LocalDb,
+        run_id: &str,
+    ) -> Result<ParentRunContext, String> {
+        super::lookup_run_context(db, run_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_task_packet(
+        db: &LocalDb,
+        existing: &[crate::models::DelegatedWorkPacket],
+        parent_ctx: &ParentRunContext,
+        payload: &DelegatedTaskPayload,
+        agent_config: &AgentConfig,
+        cwd: &str,
+        parent_tool_use_id: Option<&str>,
+        background: bool,
+        select_skills: impl FnOnce() -> Result<cairn_domain::TaskSkillSelection, String>,
+    ) -> Result<(crate::models::DelegatedWorkPacket, bool), String> {
+        super::prepare_task_packet(
+            db,
+            existing,
+            parent_ctx,
+            payload,
+            agent_config,
+            cwd,
+            parent_tool_use_id,
+            background,
+            select_skills,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

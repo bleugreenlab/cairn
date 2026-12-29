@@ -4,6 +4,7 @@ mod lifecycle;
 mod node_selection;
 mod ordinary_admission;
 mod persistence;
+mod refusal_failover;
 mod snapshots;
 mod stale_plan;
 mod turns;

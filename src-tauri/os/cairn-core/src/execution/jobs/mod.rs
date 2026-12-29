@@ -49,7 +49,11 @@ pub use ordinary_admission::promote_private_lane;
 pub use ordinary_admission::start_leased_for_test;
 pub mod persistence;
 pub mod private_lane;
-pub(crate) mod refusal_failover;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod refusal_failover;
+#[cfg(not(any(test, feature = "test-utils")))]
+mod refusal_failover;
 pub(crate) use refusal_failover::handle_provider_refusal;
 #[doc(hidden)]
 pub mod replacement;
@@ -151,10 +155,7 @@ pub(crate) use slash_commands::resolve_skill_slash_command;
 pub use snapshots::deliver_queued_messages_for_test;
 pub(crate) use snapshots::{job_prompt_pins, queued_transcript_event};
 #[cfg(test)]
-pub(crate) use snapshots::{
-    store_attention_push_event, store_seed_event_with_turn, store_user_event_with_turn,
-    AttentionDelivery,
-};
+pub(crate) use snapshots::{store_seed_event_with_turn, store_user_event_with_turn};
 pub use speech::ResumeMessage;
 #[doc(hidden)]
 pub use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};

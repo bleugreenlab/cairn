@@ -5,11 +5,15 @@ use crate::orchestrator::Orchestrator;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotAttribution {
-    pub(crate) ran_commit: String,
-    pub(crate) branch: String,
-    pub(crate) current_commit: Option<String>,
+    #[doc(hidden)]
+    pub ran_commit: String,
+    #[doc(hidden)]
+    pub branch: String,
+    #[doc(hidden)]
+    pub current_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) requested_commit: Option<String>,
+    #[doc(hidden)]
+    pub requested_commit: Option<String>,
 }
 
 impl SnapshotAttribution {
@@ -92,7 +96,8 @@ pub struct PersistedSettlement {
     #[serde(default)]
     pub(crate) resolution: Option<PersistedResolution>,
     #[serde(default)]
-    pub(crate) snapshot_attribution: Option<SnapshotAttribution>,
+    #[doc(hidden)]
+    pub snapshot_attribution: Option<SnapshotAttribution>,
     #[serde(default)]
     pub(crate) store_lock: Option<std::path::PathBuf>,
     #[serde(default)]
@@ -117,7 +122,8 @@ pub struct PersistedSettlement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_cancel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) cancelled: Option<DurableCancel>,
+    #[doc(hidden)]
+    pub cancelled: Option<DurableCancel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -127,7 +133,8 @@ pub struct DurableCancel {
 }
 
 impl DurableCancel {
-    pub(crate) fn now(by: &str) -> Self {
+    #[doc(hidden)]
+    pub fn now(by: &str) -> Self {
         Self {
             by: by.to_owned(),
             at_ms: chrono::Utc::now().timestamp_millis(),
@@ -227,7 +234,17 @@ impl PersistedSettlement {
             .map(|resolved| resolved.commit_id.as_str())
     }
 
-    pub(crate) fn commits(&self) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn grant_for_test(&mut self, attempt: Option<(&str, &str, &str)>) {
+        self.grant = attempt.map(|(attempt_id, executor_id, base_commit)| GrantedAttempt {
+            attempt_id: attempt_id.into(),
+            executor_id: executor_id.into(),
+            base_commit: base_commit.into(),
+        });
+    }
+
+    #[doc(hidden)]
+    pub fn commits(&self) -> bool {
         self.commit_msg.is_some()
     }
 

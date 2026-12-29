@@ -95,8 +95,9 @@ pub use stop::park_owned_turn;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use stop::park_queue_boundary;
-#[cfg(test)]
-pub(crate) use stop::resolution_kill_gate;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use stop::resolution_kill_gate;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use stop::revoke_descendants_for_test;

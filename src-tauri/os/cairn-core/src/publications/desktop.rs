@@ -11,9 +11,11 @@ use crate::messages::queued::DeliveryUrgency;
 
 const LEG_SCRIPT: &str = "scripts/desktop-release-leg.ts";
 
-pub(super) const WINDOWS: &str = "x86_64-pc-windows-msvc";
+#[doc(hidden)]
+pub const WINDOWS: &str = "x86_64-pc-windows-msvc";
 
-pub(super) const DESKTOP_TARGETS: [&str; 3] =
+#[doc(hidden)]
+pub const DESKTOP_TARGETS: [&str; 3] =
     ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", WINDOWS];
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(8 * 60 * 60);
@@ -160,7 +162,8 @@ pub(super) fn notify_of(desktop: Option<&DesktopPublishSettings>) -> Option<Stri
     desktop.and_then(|desktop| desktop.notify.clone())
 }
 
-pub(crate) trait ReleaseEffects: Send + Sync {
+#[doc(hidden)]
+pub trait ReleaseEffects: Send + Sync {
     fn tag(
         &self,
         tag: String,

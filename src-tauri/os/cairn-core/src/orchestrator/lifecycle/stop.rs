@@ -1548,7 +1548,7 @@ pub(crate) fn end_resolution_runs(
                 let Some(run) = runs.get(index) else {
                     break;
                 };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-utils"))]
                 if let Some(error) = resolution_kill_gate::pass(run) {
                     failures.lock().unwrap().push((run.clone(), error));
                     continue;
@@ -1562,8 +1562,9 @@ pub(crate) fn end_resolution_runs(
     failures.into_inner().unwrap()
 }
 
-#[cfg(test)]
-pub(crate) mod resolution_kill_gate {
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod resolution_kill_gate {
     use std::collections::HashMap;
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::Duration;
@@ -1576,18 +1577,18 @@ pub(crate) mod resolution_kill_gate {
     }
 
     #[derive(Default)]
-    pub(crate) struct Gate {
+    pub struct Gate {
         state: Mutex<State>,
         changed: Condvar,
     }
 
     impl Gate {
-        pub(crate) fn release(&self) {
+        pub fn release(&self) {
             self.state.lock().unwrap().open = true;
             self.changed.notify_all();
         }
 
-        pub(crate) fn fail(&self, error: &str) {
+        pub fn fail(&self, error: &str) {
             let mut state = self.state.lock().unwrap();
             state.failure = Some(error.to_string());
             state.open = true;
@@ -1595,7 +1596,7 @@ pub(crate) mod resolution_kill_gate {
             self.changed.notify_all();
         }
 
-        pub(crate) fn wait_reached(&self, count: usize, timeout: Duration) -> bool {
+        pub fn wait_reached(&self, count: usize, timeout: Duration) -> bool {
             let state = self.state.lock().unwrap();
             let (state, _) = self
                 .changed
@@ -1620,7 +1621,7 @@ pub(crate) mod resolution_kill_gate {
         GATES.get_or_init(Default::default)
     }
 
-    pub(crate) fn hold(runs: impl IntoIterator<Item = String>) -> Arc<Gate> {
+    pub fn hold(runs: impl IntoIterator<Item = String>) -> Arc<Gate> {
         let gate = Arc::new(Gate::default());
         let mut gates = gates().lock().unwrap();
         for run in runs {
