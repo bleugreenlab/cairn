@@ -255,6 +255,7 @@ pub struct RunHandle {
     pub pooled_thread: Option<Arc<crate::backends::codex::pool::PooledAttachment>>,
     input_unconfirmed: bool,
     unconfirmed_watched: bool,
+    retiring: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +328,7 @@ impl RunHandle {
             pooled_thread: None,
             input_unconfirmed: false,
             unconfirmed_watched: false,
+            retiring: false,
         }
     }
 
@@ -1738,6 +1740,22 @@ impl AgentProcessState {
     pub fn get_model(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id).and_then(|p| p.model.clone())
+    }
+
+    pub fn mark_retiring(&self, run_id: &str) {
+        if let Ok(mut processes) = self.processes.lock() {
+            if let Some(process) = processes.get_mut(run_id) {
+                process.retiring = true;
+            }
+        }
+    }
+
+    pub fn is_retiring(&self, run_id: &str) -> bool {
+        self.processes.lock().is_ok_and(|processes| {
+            processes
+                .get(run_id)
+                .is_some_and(|process| process.retiring)
+        })
     }
 
     pub fn mark_input_unconfirmed(&self, run_id: &str) {

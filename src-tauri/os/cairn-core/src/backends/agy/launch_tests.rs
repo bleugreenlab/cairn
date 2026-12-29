@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cairn_core_base::db::DbState;
@@ -14,6 +14,7 @@ use crate::models::{
     ExecutionSnapshot, Model, ModelSelection, RecipeSnapshot, RecipeTrigger, TriggerContext,
     TriggerType,
 };
+use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
 use crate::orchestrator::models::ModelRuntime;
 use crate::orchestrator::wakes::release_holds_on_supply_change;
 use crate::orchestrator::Orchestrator;
@@ -596,8 +597,10 @@ async fn exhaustion_moves_the_work(
     let prompted = until_prompted(orch, host, 1).await.len();
     fake.until_asked(orch).await;
     queue(orch, QUEUED_IN_HOLD).await;
+    let (_hook, stops) = watch_stops(orch);
     fake.answer(&usage(0.0, reset));
     assert_eq!(until_held(orch, account).await, reset);
+    assert_eq!(*stops.lock().unwrap(), [LAUNCHES_SHUT_OUT]);
 
     let (spare, spare_home) = sign_in(orch, "spare@example.test");
     let now = chrono::Utc::now().timestamp();
@@ -607,6 +610,337 @@ async fn exhaustion_moves_the_work(
     assert!(moved.contains(QUEUED_IN_HOLD), "{moved}");
     assert_eq!(host.spawned_homes().last(), Some(&spare_home));
     assert_eq!(session_pin(orch).await, Some(spare));
+}
+
+const LAUNCHES_SHUT_OUT: bool = true;
+
+fn watch_stops(orch: &Orchestrator) -> (test_hooks::HookGuard, Arc<Mutex<Vec<bool>>>) {
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let (watched, seen) = (orch.clone(), stops.clone());
+    let hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeIdleProcessStops,
+        Arc::new(move || {
+            let shut_out = watched.job_launch_lock("j").try_lock().is_err();
+            seen.lock().unwrap().push(shut_out);
+        }),
+    );
+    (hook, stops)
+}
+
+async fn turn_ends(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT state || ':' || COALESCE(end_reason,'') FROM turns WHERE id<>'turn-0' ORDER BY sequence",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+async fn until_turns(orch: &Orchestrator, expected: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let ends = turn_ends(orch).await;
+        if ends == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{ends:?}, not {expected:?}: {}",
+            launch_state(orch).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn processes_prompted_with(host: &AcpPipeHost, text: &str) -> Vec<usize> {
+    let frames = host.frames.lock().unwrap().clone();
+    let mut process = 0;
+    let mut prompted = Vec::new();
+    for frame in &frames {
+        process += usize::from(frame["method"] == "initialize");
+        if is_real_prompt(frame) && frame.to_string().contains(text) {
+            prompted.push(process);
+        }
+    }
+    prompted
+}
+
+async fn begun_with_a_message_queued(name: &str) -> (Orchestrator, Arc<AcpPipeHost>, Value) {
+    let (orch, host) = agy_job(name).await;
+    on_legacy_login(&orch).await;
+    *host.stopped_pipes_close_late.lock().unwrap() = Some(Default::default());
+    send(&orch, "begin").await;
+    let prompt = until_prompted(&orch, &host, 1).await.remove(0);
+    queue(&orch, QUEUED).await;
+    (orch, host, prompt)
+}
+
+async fn the_queued_message_is_acted_on_once(
+    orch: &Orchestrator,
+    host: &AcpPipeHost,
+    stops: &Mutex<Vec<bool>>,
+) {
+    let prompt = until_prompted(orch, host, 2).await.remove(1);
+    assert_eq!(processes_prompted_with(host, QUEUED), [2]);
+    assert_eq!(*stops.lock().unwrap(), [LAUNCHES_SHUT_OUT]);
+    let resumed = host
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == "session/resume")
+        .count();
+    assert_eq!(resumed, 2, "both processes serve the same conversation");
+
+    let running = ["interrupted:provider_failure", "running:"];
+    until_turns(orch, &running).await;
+    assert_eq!(host.close_stopped_pipes(), 1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        turn_ends(orch).await,
+        running,
+        "the old process closing leaves the new turn alone"
+    );
+    let runs = orch
+        .db
+        .local
+        .query_all(
+            "SELECT r.status FROM turns t JOIN runs r ON r.id=t.run_id WHERE t.id<>'turn-0' ORDER BY t.sequence",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs[1], "live", "{runs:?}");
+    assert_ne!(runs[0], "live", "{runs:?}");
+
+    host.reply(&prompt, "Done.");
+    until_turns(orch, &["interrupted:provider_failure", "complete:"]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(processes_prompted_with(host, QUEUED), [2]);
+    assert_eq!(until_prompted(orch, host, 2).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_queued_behind_a_provider_error_runs_on_a_new_process() {
+    let (orch, host, prompt) = begun_with_a_message_queued("agy-fail-error.db").await;
+    let (_hook, stops) = watch_stops(&orch);
+    host.answer(
+        &prompt,
+        serde_json::json!({"error": {"code": -32000, "message": "model exploded"}}),
+    );
+    the_queued_message_is_acted_on_once(&orch, &host, &stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_queued_behind_a_cancel_nobody_asked_for_runs_on_a_new_process() {
+    let (orch, host, prompt) = begun_with_a_message_queued("agy-fail-cancel.db").await;
+    let (_hook, stops) = watch_stops(&orch);
+    host.answer(
+        &prompt,
+        serde_json::json!({"result": {"stopReason": "cancelled"}}),
+    );
+    the_queued_message_is_acted_on_once(&orch, &host, &stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_queued_behind_a_refusal_that_cannot_be_held_runs_on_a_new_process() {
+    let (orch, host, prompt) = begun_with_a_message_queued("agy-fail-unheld.db").await;
+    orch.db
+        .local
+        .execute_batch(
+            "CREATE TRIGGER refuse_holds BEFORE INSERT ON provider_limit_holds
+             BEGIN SELECT RAISE(ABORT, 'no holds'); END",
+        )
+        .await
+        .unwrap();
+    let (_hook, stops) = watch_stops(&orch);
+    host.answer(
+        &prompt,
+        serde_json::json!({"error": {"code": -32000, "message": "Authentication required"}}),
+    );
+    the_queued_message_is_acted_on_once(&orch, &host, &stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_queued_behind_a_turn_agy_died_in_runs_on_a_new_process() {
+    let (orch, host, _) = begun_with_a_message_queued("agy-fail-exit.db").await;
+    let (_hook, stops) = watch_stops(&orch);
+    host.exit();
+    the_queued_message_is_acted_on_once(&orch, &host, &stops).await;
+}
+
+async fn refuse_admission_releases(orch: &Orchestrator) {
+    orch.db
+        .local
+        .execute_batch(
+            "CREATE TRIGGER refuse_releases BEFORE UPDATE ON runtime_admission_requests
+             WHEN NEW.state = 'released'
+             BEGIN SELECT RAISE(ABORT, 'no releases'); END",
+        )
+        .await
+        .unwrap();
+}
+
+async fn nothing_reaches_a_process_that_would_not_stop(
+    orch: &Orchestrator,
+    host: &AcpPipeHost,
+    stops: &Mutex<Vec<bool>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stops.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "{}", launch_state(orch).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(orch.process_state.processes.lock().unwrap().len(), 1);
+
+    let sender = orch.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        continue_job_impl(
+            WakeCause::Operator,
+            &sender,
+            "j",
+            Some(ResumeMessage::operator("while it would not stop")),
+            None,
+            None,
+        )
+        .map(|_| ())
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(refused.contains("could not be stopped"), "{refused}");
+    assert_eq!(until_prompted(orch, host, 1).await.len(), 1);
+    let waiting = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM queued_messages WHERE delivered_at IS NULL",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waiting, Some(1), "the queued message still shows as queued");
+
+    orch.db
+        .local
+        .execute_batch("DROP TRIGGER refuse_releases")
+        .await
+        .unwrap();
+    host.homes_out_of_quota.lock().unwrap().clear();
+    send(orch, "after").await;
+    until_prompted(orch, host, 2).await;
+    assert_eq!(processes_prompted_with(host, QUEUED), [2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_process_that_would_not_stop_takes_no_more_messages() {
+    let (orch, host, prompt) = begun_with_a_message_queued("agy-fail-unstopped.db").await;
+    refuse_admission_releases(&orch).await;
+    let (_hook, stops) = watch_stops(&orch);
+    host.answer(
+        &prompt,
+        serde_json::json!({"error": {"code": -32000, "message": "model exploded"}}),
+    );
+    nothing_reaches_a_process_that_would_not_stop(&orch, &host, &stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_process_that_would_not_stop_takes_no_more_messages() {
+    let (orch, host, prompt) = begun_with_a_message_queued("agy-held-unstopped.db").await;
+    refuse_admission_releases(&orch).await;
+    let (_hook, stops) = watch_stops(&orch);
+    host.answer(
+        &prompt,
+        serde_json::json!({"error": {"code": -32000, "message": "Authentication required"}}),
+    );
+    nothing_reaches_a_process_that_would_not_stop(&orch, &host, &stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_stop_outranks_the_failure_settling_after_it() {
+    let (orch, host, prompt) = begun_with_a_message_queued("agy-fail-stopped.db").await;
+    *host.stopped_pipes_close_late.lock().unwrap() = None;
+    let stopper = orch.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeFailedTurnSettles,
+        Arc::new(move || {
+            let _runtime = runtime.enter();
+            crate::orchestrator::lifecycle::stop_job(&stopper, "j").unwrap();
+        }),
+    );
+    host.answer(
+        &prompt,
+        serde_json::json!({"error": {"code": -32000, "message": "model exploded"}}),
+    );
+    until_turns(&orch, &["interrupted:user_stop"]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !orch.process_state.processes.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the failed process was kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(turn_ends(&orch).await, ["interrupted:user_stop"]);
+    assert!(processes_prompted_with(&host, QUEUED).is_empty());
+    let waiting = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM queued_messages WHERE delivered_at IS NULL",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waiting, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_message_never_starts_on_a_process_being_held() {
+    const SENT_DURING_HOLD: &str = "SENT_DURING_HOLD_CANARY";
+    let (orch, host) = agy_job("agy-held-message.db").await;
+    let home = on_legacy_login(&orch).await;
+    host.homes_out_of_quota.lock().unwrap().push(home);
+    let (sender, recovered) = (orch.clone(), host.clone());
+    let sent = Arc::new(Mutex::new(None));
+    let outcome = sent.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeIdleProcessStops,
+        Arc::new(move || {
+            recovered.homes_out_of_quota.lock().unwrap().clear();
+            let (sender, outcome, runtime) = (sender.clone(), outcome.clone(), runtime.clone());
+            std::thread::spawn(move || {
+                let _runtime = runtime.enter();
+                let result = continue_job_impl(
+                    WakeCause::Operator,
+                    &sender,
+                    "j",
+                    Some(ResumeMessage::operator(SENT_DURING_HOLD)),
+                    None,
+                    None,
+                );
+                *outcome.lock().unwrap() = Some(result.map(|_| ()));
+            });
+            std::thread::sleep(Duration::from_millis(700));
+        }),
+    );
+    send(&orch, "begin").await;
+    let prompts = until_prompted(&orch, &host, 2).await;
+    assert!(
+        prompts[1].to_string().contains(SENT_DURING_HOLD),
+        "{}",
+        prompts[1]
+    );
+    assert_eq!(processes_prompted_with(&host, SENT_DURING_HOLD), [2]);
+    assert_eq!(*sent.lock().unwrap(), Some(Ok(())));
 }
 
 // WHY: one test, because every test process of a run shares the legacy login's home.
@@ -654,9 +988,8 @@ async fn a_silent_end_is_settled_by_a_reading_taken_after_it() {
     until_prompted(&orch, &host, 4).await;
 
     for (message, left) in [("fifth", 0.0), ("sixth", 0.9)] {
-        use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
         fake.until_asked(&orch).await;
-        let (stopper, stopped) = (orch.clone(), Arc::new(std::sync::Mutex::new(false)));
+        let (stopper, stopped) = (orch.clone(), Arc::new(Mutex::new(false)));
         let seen = stopped.clone();
         let runtime = tokio::runtime::Handle::current();
         let hook = test_hooks::set(

@@ -8,7 +8,7 @@ use crate::models::RunStatus;
 use crate::orchestrator::lifecycle::common::turn_state;
 use crate::orchestrator::lifecycle::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, fail_owned_turn,
-    was_host_interrupted, ClaudeTurnContext,
+    was_host_interrupted, ClaudeTurnContext, ProcessAfterTurn,
 };
 use crate::orchestrator::session::{
     assemble_prompt_segments, flatten_prompt_segments, insert_error_event,
@@ -607,10 +607,10 @@ fn hold_run_for_refusal(
         .await
         .map_err(|error| error.to_string())
     })?;
-    let launch_lock = owner.map(|_| orch.job_launch_lock(&job_id));
+    let launch_lock = orch.job_launch_lock(&job_id);
     let launch_guard = launch_lock
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if owner.is_some_and(|owner| owner.turn_id() != turn_id || !turn_still_runs(orch, owner)) {
         return Ok(HoldOutcome::TurnGone);
     }
@@ -641,21 +641,16 @@ fn hold_run_for_refusal(
         let _ = emitter.emit("db-change", change);
         Ok::<_, String>(())
     })?;
-    let warmed = match owner {
-        Some(owner) => {
-            orch.process_state.transition_to_warm_if_owned(owner);
-            drop(launch_guard);
-            false
-        }
-        None => crate::orchestrator::lifecycle::warm_provider_held_run(orch, run_id),
+    let idle = match owner {
+        Some(owner) => orch.process_state.transition_to_warm_if_owned(owner),
+        None => orch.process_state.transition_to_warm(run_id),
     };
-    if !warmed {
-        if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
-            log::error!("Failed to recompute held Antigravity job {job_id}: {error}");
-        }
+    if idle {
+        crate::orchestrator::lifecycle::stop_process_launch_locked(orch, run_id);
     }
-    if owner.is_none() || orch.process_state.is_warm(run_id) {
-        crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
+    drop(launch_guard);
+    if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
+        log::error!("Failed to recompute held Antigravity job {job_id}: {error}");
     }
     if recheck_supply {
         orch.supply_changed().notify_one();
@@ -761,11 +756,7 @@ impl AgyReaderHost {
         let ended_at = chrono::Utc::now().timestamp();
         self.wait_for_launch_lock();
         let processes = &self.orch.process_state;
-        let owner = processes
-            .capture_process_identity(&self.run_id)
-            .and_then(|identity| processes.capture_turn_owner_for_identity(&identity))
-            .filter(|owner| turn_still_runs(&self.orch, owner));
-        let Some(owner) = owner else {
+        let Some(owner) = self.running_turn() else {
             self.settle_completed(terminal_tool_called);
             return;
         };
@@ -814,7 +805,16 @@ impl AgyReaderHost {
             &owner,
             self.session_id.as_deref(),
             &message,
+            ProcessAfterTurn::Kept,
         );
+    }
+
+    fn running_turn(&self) -> Option<ProcessTurnOwner> {
+        let processes = &self.orch.process_state;
+        processes
+            .capture_process_identity(&self.run_id)
+            .and_then(|identity| processes.capture_turn_owner_for_identity(&identity))
+            .filter(|owner| turn_still_runs(&self.orch, owner))
     }
 
     // WHY: the ACP reader is a std thread, and the probe needs the orchestrator's Tokio runtime.
@@ -859,7 +859,27 @@ impl AgyReaderHost {
     }
 
     fn retire(&self, message: &str) {
-        if !self.host_owns_the_end() {
+        self.wait_for_launch_lock();
+        let owner = self.running_turn();
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::orchestrator::lifecycle::test_hooks::reach(
+            &self.orch.db.local,
+            crate::orchestrator::lifecycle::test_hooks::Seam::BeforeFailedTurnSettles,
+        );
+        let settled = owner.as_ref().is_some_and(|owner| {
+            fail_owned_turn(
+                &self.orch,
+                &self.emitter,
+                owner,
+                self.session_id.as_deref(),
+                message,
+                ProcessAfterTurn::Stopped,
+            )
+        });
+        let still_this_turn = owner
+            .as_ref()
+            .is_none_or(|owner| turn_still_runs(&self.orch, owner));
+        if !settled && still_this_turn && !self.host_owns_the_end() {
             apply_claude_turn_completion(
                 &self.orch,
                 &self.emitter,
@@ -874,7 +894,7 @@ impl AgyReaderHost {
                 },
             );
         }
-        crate::orchestrator::lifecycle::release_and_stop_process(&self.orch, &self.run_id);
+        crate::orchestrator::lifecycle::stop_process_if_idle(&self.orch, &self.run_id);
     }
 
     fn hold(

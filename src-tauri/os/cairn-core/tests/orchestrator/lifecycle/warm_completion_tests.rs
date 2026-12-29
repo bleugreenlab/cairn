@@ -1507,7 +1507,7 @@ async fn finalize_exit_terminalizes_nodeless_workflow_child_and_resumes_parent()
 }
 #[tokio::test]
 async fn an_owned_failure_ends_a_call_child_and_answers_its_caller() {
-    use cairn_core::internal::orchestrator::lifecycle::fail_owned_turn;
+    use cairn_core::internal::orchestrator::lifecycle::{fail_owned_turn, ProcessAfterTurn};
     let db = test_db().await;
     seed_suspended_parent_with_completed_nodeless_child(
         &db,
@@ -1531,12 +1531,26 @@ async fn an_owned_failure_ends_a_call_child_and_answers_its_caller() {
         .unwrap();
 
     orch.process_state.set_current_turn_id("run-child", None);
-    assert!(!fail_owned_turn(&orch, &emitter, &owner, None, "no reply"));
+    assert!(!fail_owned_turn(
+        &orch,
+        &emitter,
+        &owner,
+        None,
+        "no reply",
+        ProcessAfterTurn::Kept
+    ));
     assert_eq!(turn_state(&orch, "child-turn").await, "running");
 
     orch.process_state
         .set_current_turn_id("run-child", Some("child-turn"));
-    assert!(fail_owned_turn(&orch, &emitter, &owner, None, "no reply"));
+    assert!(fail_owned_turn(
+        &orch,
+        &emitter,
+        &owner,
+        None,
+        "no reply",
+        ProcessAfterTurn::Kept
+    ));
     assert_eq!(orch.process_state.has_process("run-child"), Some(false));
     assert_eq!(turn_state(&orch, "child-turn").await, "failed");
     assert_eq!(turn_state(&orch, "succ").await, "complete");

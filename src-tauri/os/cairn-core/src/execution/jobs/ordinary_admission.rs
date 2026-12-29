@@ -1833,6 +1833,7 @@ pub fn start_leased_inner(
     if let Some(warm_run_id) = orch
         .process_state
         .find_warm_by_session(&snapshot.session_id)
+        .filter(|warm| !orch.process_state.is_retiring(warm))
     {
         if !orch.process_state.input_unconfirmed(&warm_run_id) {
             return resume_warm_race(orch, lease, &snapshot, &warm_run_id, launch_guard);
@@ -2412,7 +2413,7 @@ fn withdraw_unlaunched(
 }
 
 fn reap_stale_occupant(orch: &Orchestrator, occupant: &str) -> bool {
-    if !occupant_is_stale(orch, occupant) {
+    if !orch.process_state.is_retiring(occupant) && !occupant_is_stale(orch, occupant) {
         return false;
     }
     log::warn!(

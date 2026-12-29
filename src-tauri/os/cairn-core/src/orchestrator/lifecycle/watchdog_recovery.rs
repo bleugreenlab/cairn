@@ -47,6 +47,8 @@ pub mod test_hooks {
         ExitReasonRecorded,
         TurnEndTailStep(&'static str),
         BeforeSilentEndSettles,
+        BeforeFailedTurnSettles,
+        BeforeIdleProcessStops,
     }
 
     #[doc(hidden)]

@@ -62,7 +62,11 @@ pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
 pub(crate) use common::FailureOwner;
 pub(crate) use dead_air::sweep_dead_air;
-pub(crate) use finalize::{end_session_after_refused_handoff, EndedHandoff, HANDOFF_RELEASE_WAIT};
+pub use finalize::ProcessAfterTurn;
+pub(crate) use finalize::{
+    end_session_after_refused_handoff, stop_process_if_idle, stop_process_launch_locked,
+    EndedHandoff, HANDOFF_RELEASE_WAIT,
+};
 pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
 pub use finalize::{
     finalize_owned_completion, finalize_run_for_operator_compact, finalize_run_for_recovery,

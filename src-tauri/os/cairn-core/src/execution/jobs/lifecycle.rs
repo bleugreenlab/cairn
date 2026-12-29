@@ -5290,6 +5290,10 @@ fn continue_job_launch_locked_inner(
                 "Resume deferred: single-turn run {found_run_id} for job {job_id} is still open"
             ));
         }
+        Some(found_run_id) if orch.process_state.is_retiring(&found_run_id) => {
+            retire_process_before_resume(orch, job_id, &found_run_id)?;
+            None
+        }
         Some(found_run_id) if orch.process_state.input_unconfirmed(&found_run_id) => {
             replace_unconfirmed_process(orch, job_id, &found_run_id)?;
             None

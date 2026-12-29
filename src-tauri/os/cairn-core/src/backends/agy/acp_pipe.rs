@@ -14,9 +14,14 @@ pub(crate) const QUOTA_NOTICE_SECONDS: i64 = 219_027;
 type Frames = Arc<Mutex<Vec<Value>>>;
 type Placed = Arc<Mutex<Vec<(String, String)>>>;
 
+type Unclosed = Arc<Mutex<Vec<UnixStream>>>;
+
 struct PipeChild {
     stdin: Option<UnixStream>,
     stdout: Option<UnixStream>,
+    pipe: UnixStream,
+    closes_late: Option<Unclosed>,
+    killed: bool,
 }
 
 impl ChildProcess for PipeChild {
@@ -37,9 +42,17 @@ impl ChildProcess for PipeChild {
             .map(|input| Box::new(input) as Box<dyn Write + Send>)
     }
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        Ok(None)
+        use std::os::unix::process::ExitStatusExt;
+        Ok(self
+            .killed
+            .then(|| std::process::ExitStatus::from_raw(libc::SIGKILL)))
     }
     fn kill(&mut self) -> std::io::Result<()> {
+        self.killed = true;
+        match &self.closes_late {
+            Some(unclosed) => unclosed.lock().unwrap().push(self.pipe.try_clone()?),
+            None => self.pipe.shutdown(std::net::Shutdown::Both)?,
+        }
         Ok(())
     }
 }
@@ -141,10 +154,43 @@ pub(crate) struct AcpPipeHost {
     pub scripted_turns: Mutex<Vec<(String, Vec<Value>)>>,
     pub cli: Mutex<Option<String>>,
     pub unusable_keychains: Mutex<Vec<String>>,
+    pub agy: Mutex<Option<UnixStream>>,
+    pub stopped_pipes_close_late: Mutex<Option<Unclosed>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl AcpPipeHost {
+    pub fn answer(&self, prompt: &Value, outcome: Value) {
+        let mut answer = outcome;
+        answer["jsonrpc"] = json!("2.0");
+        answer["id"] = prompt["id"].clone();
+        send(self.agy.lock().unwrap().as_mut().unwrap(), answer);
+    }
+
+    pub fn reply(&self, prompt: &Value, text: &str) {
+        send(
+            self.agy.lock().unwrap().as_mut().unwrap(),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "conv-successor", "update": text_chunk(text)
+            }}),
+        );
+        self.answer(prompt, json!({"result": {"stopReason": "end_turn"}}));
+    }
+
+    pub fn exit(&self) {
+        let agy = self.agy.lock().unwrap();
+        let _ = agy.as_ref().unwrap().shutdown(std::net::Shutdown::Both);
+    }
+
+    pub fn close_stopped_pipes(&self) -> usize {
+        let unclosed = self.stopped_pipes_close_late.lock().unwrap().take();
+        let pipes = std::mem::take(&mut *unclosed.unwrap().lock().unwrap());
+        for pipe in &pipes {
+            let _ = pipe.shutdown(std::net::Shutdown::Both);
+        }
+        pipes.len()
+    }
+
     pub fn spawned_homes(&self) -> Vec<String> {
         self.spawned
             .lock()
@@ -209,10 +255,14 @@ impl SessionHost for AcpPipeHost {
         };
         self.spawned.lock().unwrap().push(config);
         let (cairn_end, agy_end) = UnixStream::pair().map_err(|e| e.to_string())?;
+        *self.agy.lock().unwrap() = Some(agy_end.try_clone().map_err(|e| e.to_string())?);
         let frames = Arc::clone(&self.frames);
         let placed = Arc::clone(&self.placed);
         thread::spawn(move || serve(agy_end, frames, placed, turn));
         Ok(Box::new(PipeChild {
+            pipe: cairn_end.try_clone().map_err(|e| e.to_string())?,
+            closes_late: self.stopped_pipes_close_late.lock().unwrap().clone(),
+            killed: false,
             stdin: Some(cairn_end.try_clone().map_err(|e| e.to_string())?),
             stdout: Some(cairn_end),
         }))

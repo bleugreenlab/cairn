@@ -105,18 +105,49 @@ pub fn release_owned_completion(
     release_completion(orch, identity, owner, outcome, failure_owner, OweTail::No).is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessAfterTurn {
+    Kept,
+    Stopped,
+}
+
+// WHY: the caller holds the job's launch lock from the moment the process turns idle until this
+// returns; without that hold a message can start on the process being stopped and be lost with it.
+pub(crate) fn stop_process_launch_locked(orch: &Orchestrator, run_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    super::test_hooks::reach(
+        &orch.db.local,
+        super::test_hooks::Seam::BeforeIdleProcessStops,
+    );
+    // WHY: the stop gives up when the admission release cannot be written, and the process then
+    // stays registered; the mark keeps every resume off it until a retried stop succeeds.
+    orch.process_state.mark_retiring(run_id);
+    release_and_stop_process(orch, run_id)
+}
+
+pub(crate) fn stop_process_if_idle(orch: &Orchestrator, run_id: &str) {
+    let launch_lock = job_id_for_run(orch, run_id).map(|job_id| orch.job_launch_lock(&job_id));
+    let _launch_guard = launch_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    if orch.process_state.is_warm(run_id) {
+        stop_process_launch_locked(orch, run_id);
+    }
+}
+
 pub(super) fn release_running_turn(
     orch: &Orchestrator,
     owner: &ProcessTurnOwner,
     outcome: (TurnState, Option<TurnEndReason>),
     failure_owner: FailureOwner,
+    process: ProcessAfterTurn,
 ) -> bool {
     let launch_lock =
         job_id_for_run(orch, owner.run_id()).map(|job_id| orch.job_launch_lock(&job_id));
     let _launch_guard = launch_lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    turn_state(orch, owner.turn_id()).as_deref() == Some("running")
+    let released = turn_state(orch, owner.turn_id()).as_deref() == Some("running")
         && release_completion_locked(
             orch,
             owner.process_identity(),
@@ -125,7 +156,11 @@ pub(super) fn release_running_turn(
             failure_owner,
             None,
             OweTail::No,
-        )
+        );
+    if released && process == ProcessAfterTurn::Stopped {
+        stop_process_launch_locked(orch, owner.run_id());
+    }
+    released
 }
 
 fn release_completion(

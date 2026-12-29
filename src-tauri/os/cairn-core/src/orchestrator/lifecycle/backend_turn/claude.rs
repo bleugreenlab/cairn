@@ -1,7 +1,7 @@
 use crate::agent_process::completion::ClaudeTurnOutcome;
 use crate::agent_process::process::ProcessTurnOwner;
 use crate::models::{RunStatus, TurnEndReason, TurnState};
-use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state};
+use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state, ProcessAfterTurn};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::services::EventEmitter;
@@ -69,6 +69,7 @@ pub fn fail_owned_turn(
     owner: &ProcessTurnOwner,
     session_id: Option<&str>,
     message: &str,
+    process: ProcessAfterTurn,
 ) -> bool {
     let report = || {
         crate::orchestrator::session::insert_error_event_on_turn(
@@ -101,6 +102,7 @@ pub fn fail_owned_turn(
         owner,
         (TurnState::Interrupted, Some(TurnEndReason::ProviderFailure)),
         super::super::common::FailureOwner::Operator,
+        process,
     ) {
         return false;
     }
@@ -110,6 +112,7 @@ pub fn fail_owned_turn(
 }
 
 fn follow_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
+    let is_warm = orch.process_state.is_warm(run_id);
     if let Some(job_id) = super::super::common::job_id_for_run(orch, run_id) {
         if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
             log::error!("Failed to recompute provider-failed job {job_id}: {error}");
@@ -117,7 +120,7 @@ fn follow_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>,
     }
     let _ = emitter.emit(
         "run-turn-completed",
-        serde_json::json!({"run_id":run_id,"is_warm":true}),
+        serde_json::json!({"run_id":run_id,"is_warm":is_warm}),
     );
     if let Err(error) = crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id) {
         log::warn!("provider-failure queued delivery flush failed: {error}");
