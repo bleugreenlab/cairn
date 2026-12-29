@@ -49,7 +49,7 @@ impl Notifier {
         }
     }
 
-    pub(crate) async fn artifact_deleted(
+    pub async fn artifact_deleted(
         &self,
         db: &cairn_core_base::storage::LocalDb,
         job_id: &str,

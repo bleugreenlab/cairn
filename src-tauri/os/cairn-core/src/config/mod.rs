@@ -76,8 +76,6 @@ pub fn ensure_config_dirs(config_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) use cairn_config::slugify_resource_segment;
-
 pub fn library_index(
     roots: &library::LibraryRoots,
 ) -> std::collections::BTreeMap<

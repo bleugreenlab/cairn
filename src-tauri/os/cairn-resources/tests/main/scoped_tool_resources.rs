@@ -24,7 +24,7 @@ pub(crate) async fn change(
 #[tokio::test]
 async fn scoped_tool_resource_crud_requires_the_exact_owner() {
     let (orch, _) =
-        cairn_core::pages::testing::seeded_with(cairn_core::surface_testing::surface_ports()).await;
+        cairn_pages::testing::seeded_with(cairn_core::surface_testing::surface_ports()).await;
     for (home, owner) in [
         ("cairn://p/prj/roadmap", "roadmap-run"),
         ("cairn://p/prj/7/1/builder", "node-run"),
@@ -119,7 +119,7 @@ async fn scoped_tool_resource_crud_requires_the_exact_owner() {
 
 #[tokio::test]
 async fn scoped_tool_child_tasks_can_read_only_canonical_parent_thread_tools() {
-    use cairn_core::pages::testing::{seed_run, seeded_with};
+    use cairn_pages::testing::{seed_run, seeded_with};
     let (orch, _) = seeded_with(cairn_core::surface_testing::surface_ports()).await;
     orch.db.local.execute_script(
         "UPDATE issues SET parent_thread_id = (

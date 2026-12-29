@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 6712f6fc6d507c39a7d88d74714775d76e71801cfcf210e95fd865d709090291
+# inputs-fingerprint: f5c2bbefcbf15cf52d036c598c36a607533d9b02a8f3b889093249eac708012f
 
 [package]
 name = "cairn-workspace-hack"
@@ -43,6 +43,7 @@ ws-cairn-judgment = ["dep:cairn-judgment", "cairn-judgment/test-utils"]
 ws-cairn-mcp = ["dep:cairn-mcp", "cairn-mcp/test-utils"]
 ws-cairn-models = ["dep:cairn-models", "cairn-models/test-utils"]
 ws-cairn-packs = ["dep:cairn-packs", "cairn-packs/test-support"]
+ws-cairn-pages = ["dep:cairn-pages", "cairn-pages/test-utils"]
 ws-cairn-platform = ["dep:cairn-platform", "cairn-platform/test-utils"]
 ws-cairn-pr = ["dep:cairn-pr", "cairn-pr/test-utils"]
 ws-cairn-procmem = ["dep:cairn-procmem", "cairn-procmem/test-utils"]
@@ -75,6 +76,7 @@ cairn-judgment = { path = "../cairn-judgment", optional = true, default-features
 cairn-mcp = { path = "../cairn-mcp", optional = true, default-features = false }
 cairn-models = { path = "../cairn-models", optional = true, default-features = false }
 cairn-packs = { path = "../cairn-packs", optional = true, default-features = false }
+cairn-pages = { path = "../cairn-pages", optional = true, default-features = false }
 cairn-platform = { path = "../cairn-platform", optional = true, default-features = false }
 cairn-pr = { path = "../cairn-pr", optional = true, default-features = false }
 cairn-procmem = { path = "../cairn-procmem", optional = true, default-features = false }

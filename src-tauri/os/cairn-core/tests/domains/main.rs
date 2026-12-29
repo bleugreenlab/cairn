@@ -44,7 +44,6 @@ mod messages;
 mod node_scratch;
 mod notifications;
 mod notify;
-mod pages;
 mod project_services;
 mod projects;
 mod publications;

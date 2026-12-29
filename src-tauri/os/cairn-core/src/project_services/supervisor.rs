@@ -725,7 +725,7 @@ pub async fn call(orch: &Orchestrator, request: CallRequest) -> Result<Value, Ca
     call_recording(orch, request).await.result
 }
 
-pub(crate) async fn call_recording(orch: &Orchestrator, request: CallRequest) -> CallOutcome {
+pub async fn call_recording(orch: &Orchestrator, request: CallRequest) -> CallOutcome {
     let mut outcome = call_detached(orch, request).await;
     outcome.result = outcome.result.map_err(|error| sanitized(orch, error));
     outcome

@@ -2,10 +2,10 @@ use cairn_common::protocol::{DispatchOrigin, RowWriteInstrument, RowWriteOrigin}
 use cairn_uri::{canonical_project, parse_uri, CairnResource};
 use serde_json::{json, Value};
 
-use crate::callback::types::McpCallbackRequest;
-use crate::orchestrator::Orchestrator;
-use crate::pages::PageOperator;
 use crate::row_writes::{self, GatedChange, InputError};
+use crate::PageOperator;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 const MAX_READ_PATHS: usize = 16;
 

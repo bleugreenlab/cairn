@@ -12,6 +12,7 @@ cairn-embeddings = { path = "../cairn-embeddings" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-js-cell = { path = "../cairn-js-cell" }
+cairn-pages = { path = "../cairn-pages" }
 cairn-pr = { path = "../cairn-pr" }
 cairn-search = { path = "../cairn-search" }
 cairn-checks = { path = "../cairn-checks" }

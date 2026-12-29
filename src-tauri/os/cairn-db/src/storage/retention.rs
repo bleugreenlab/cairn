@@ -277,7 +277,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned_by(
         "page_calls",
-        "cairn-core pages::log",
+        "cairn-pages log",
         "newest N calls per page",
     ),
     owned_by(

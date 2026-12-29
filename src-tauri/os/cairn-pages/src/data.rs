@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub const PAGE_ARTIFACT_TYPE: &str = "page";
 
@@ -29,51 +29,6 @@ pub fn validate_page_name(name: &str) -> Result<(), String> {
     }
 }
 
-pub fn compose(
-    base: Option<&Value>,
-    payload: &Value,
-    is_patch: bool,
-    default_entry: &str,
-) -> Result<Value, String> {
-    let changes = payload
-        .as_object()
-        .ok_or_else(|| "the payload is an object".to_string())?;
-    let mut page: Map<String, Value> = if is_patch {
-        base.and_then(Value::as_object).cloned().ok_or_else(|| {
-            "there is nothing here to patch yet: write it first with mode `create`".to_string()
-        })?
-    } else {
-        Map::new()
-    };
-    for (key, value) in changes {
-        if is_patch && key == "files" {
-            let edits = value.as_object().ok_or_else(|| {
-                "payload.files must be an object of path -> text, with null deleting a file"
-                    .to_string()
-            })?;
-            let files = page
-                .entry("files")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| "the stored page's files are not an object".to_string())?;
-            for (path, content) in edits {
-                if content.is_null() {
-                    files.remove(path);
-                } else {
-                    files.insert(path.clone(), content.clone());
-                }
-            }
-        } else if value.is_null() {
-            page.remove(key);
-        } else {
-            page.insert(key.clone(), value.clone());
-        }
-    }
-    page.entry("entry")
-        .or_insert_with(|| Value::String(default_entry.to_string()));
-    Ok(Value::Object(page))
-}
-
 pub fn validate(page: &Value) -> Result<(), String> {
     // WHY: Validate before schema matching so malformed entries get their specific refusal.
     if page.pointer("/manifest/network").is_some() {
@@ -83,8 +38,8 @@ pub fn validate(page: &Value) -> Result<(), String> {
     if let Some(badge) = page_badge(page) {
         badge?;
     }
-    let schema = crate::output_schemas::load_embedded_preset_schema(PAGE_ARTIFACT_TYPE)?;
-    crate::artifacts::writes::validate_against_schema(&schema, page)
+    let schema = cairn_core::output_schemas::load_embedded_preset_schema(PAGE_ARTIFACT_TYPE)?;
+    cairn_core::artifacts::writes::validate_against_schema(&schema, page)
         .map_err(|error| error.replacen("Artifact does not match", "Page does not match", 1))?;
 
     let files = page

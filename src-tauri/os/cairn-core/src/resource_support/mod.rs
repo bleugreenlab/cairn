@@ -1,5 +1,6 @@
 pub mod affordance;
 pub mod blocking;
+pub mod bundle;
 pub mod channels;
 pub mod executors;
 pub mod grants;

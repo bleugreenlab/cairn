@@ -4543,7 +4543,7 @@ async fn render_resource_body(
             }
         }).await?,
         CairnResource::ProjectPages { project } => off_frame(|| async move {
-            cairn_core::pages::read_project_pages(
+            cairn_pages::read_project_pages(
                 orch,
                 request,
                 db,
@@ -4562,21 +4562,21 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("pages", &params) {
                 Err(error)
             } else {
-                cairn_core::pages::read_pages(
+                cairn_pages::read_pages(
                     orch, request, db, &project, number, exec_seq, &node_id,
                 )
                 .await
             }
         }).await?,
         page @ CairnResource::NodePage { .. } => off_frame(|| async move {
-            let address = cairn_core::pages::PageAddress::from_resource(&page)
+            let address = cairn_pages::PageAddress::from_resource(&page)
                 .expect("a NodePage names a page");
-            cairn_core::pages::read_page(orch, request, db, &address, &params).await
+            cairn_pages::read_page(orch, request, db, &address, &params).await
         }).await?,
         log @ CairnResource::NodePageLog { .. } => off_frame(|| async move {
-            let address = cairn_core::pages::PageAddress::from_resource(&log)
+            let address = cairn_pages::PageAddress::from_resource(&log)
                 .expect("a NodePageLog names a page");
-            cairn_core::pages::read_page_log(
+            cairn_pages::read_page_log(
                 &orch.db.local,
                 db,
                 &address,
@@ -5920,8 +5920,8 @@ mod tests {
                 include_str!("../../cairn-mcp/src/handlers/skills_resources.rs"),
             ),
             (
-                "core/pages/render.rs",
-                include_str!("../../cairn-core/src/pages/render.rs"),
+                "cairn-pages/render.rs",
+                include_str!("../../cairn-pages/src/render.rs"),
             ),
         ];
         let flattenings = [

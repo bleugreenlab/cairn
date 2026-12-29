@@ -172,6 +172,16 @@ pub mod durable_content {
     pub use crate::durable_content::*;
 }
 
+pub mod threads {
+    pub async fn thread_id_for_coordinate_conn(
+        conn: &cairn_core_base::storage::TrackedConnection,
+        project_key: &str,
+        home: &cairn_uri::ThreadHome,
+    ) -> cairn_core_base::storage::DbResult<String> {
+        crate::threads::thread_id_for_coordinate_conn(conn, project_key, home).await
+    }
+}
+
 pub mod project_services {
     pub use crate::project_services::*;
 }

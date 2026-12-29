@@ -5,15 +5,17 @@ use serde_json::{json, Value};
 
 use super::log::{record, PageCall, PageCallOutcome, PageCallVerb};
 use super::store::{load_page, PageAddress, PageOwner, PageRow};
-use crate::callback::api_client;
-use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL};
-use crate::callback::types::McpCallbackRequest;
-use crate::orchestrator::Orchestrator;
-use crate::resource_support::sql_policy::{
+use cairn_common::protocol::{ApiClientOrigin, DispatchOrigin};
+use cairn_core::internal::callback::api_client;
+use cairn_core::internal::callback::read_policy::{
+    is_run_less_readable, RUN_LESS_HOST_READ_REFUSAL,
+};
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::sql_policy::{
     referenced_tables, sql_identifiers, validate_read_only_sql, CatalogEntry,
 };
-use crate::threads::namespace::{query_all, SqlSource};
-use cairn_common::protocol::{ApiClientOrigin, DispatchOrigin};
+use cairn_core::threads::namespace::{query_all, SqlSource};
 use cairn_core_base::run_context::{project_installation_read_access, InstallationReadAccess};
 use cairn_core_base::storage::RowExt;
 use turso_ast::{Cmd, Stmt};
@@ -378,14 +380,15 @@ fn gate_target(
     has_thread: bool,
     target: &str,
 ) -> Result<PageTarget, String> {
-    let resolved = if crate::resource_support::home::is_home_relative_target(target) {
+    let resolved = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
+    {
         if !has_thread && target.starts_with("cairn:~/db") {
             return Err(
                 "a draft page has no thread database; its thread adopts it first, and then cairn:~/db is that thread's"
                     .to_string(),
             );
         }
-        crate::resource_support::home::resolve_home_relative_against(home, target)
+        cairn_core::internal::resource_support::home::resolve_home_relative_against(home, target)
             .ok_or_else(|| format!("could not resolve against the page's owner {home}"))?
     } else {
         target.to_string()
@@ -861,4 +864,36 @@ pub async fn page_log_event(
     )
     .await
     .map_err(PageCallError::Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_db::storage::served_api::ServedApiClient;
+
+    #[test]
+    fn a_client_reader_is_refused_a_pages_database_rows() {
+        let client = api_client::origin(&ServedApiClient {
+            id: "cli_00aa".into(),
+            workspace_id: "default".into(),
+            name: "dig".into(),
+            key_hash: "hash".into(),
+            key_hint: None,
+            source: "minted".into(),
+            created_at: 1,
+            revoked_at: None,
+            revoked_by: None,
+        })
+        .unwrap();
+        let page = PageAddress::parse("cairn://p/prj/roadmap/pages/board").unwrap();
+        let targets = gate_targets(&page, &["cairn:~/db/attempts".into()]).unwrap();
+        assert_eq!(
+            PageReader::Client(Box::new(client)).narrow(&targets),
+            Err(vec![format!(
+                "{}: {}",
+                targets[0].uri,
+                api_client::DB_READ_REFUSAL
+            )])
+        );
+    }
 }

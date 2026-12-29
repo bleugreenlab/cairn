@@ -32,7 +32,7 @@ durable workflow advancement; `cairn-session` owns the provider session
 runtime. Core supplies those engines with application context and policy.
 
 Principal direct callers are `cairn-transport`, `cairn-orch`, `cairn-server`,
-`cairn-resources`, `cairn-mcp`, and `cairn-pr`. In the private tree,
+`cairn-resources`, `cairn-mcp`, `cairn-pages`, and `cairn-pr`. In the private tree,
 `desktop_and_bootstrap_crates_do_not_depend_on_runtime` in
 `src-tauri/tests/desktop_dependencies.rs` guards the desktop and bootstrap
 dependency graphs.

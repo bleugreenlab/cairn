@@ -2,10 +2,9 @@ use cairn_db::turso::params;
 use cairn_uri::{build_node_page_uri, build_node_uri, CairnResource, NodeAddress};
 use serde_json::Value;
 
-use super::data::{
-    compose, output_name, validate, validate_page_name, DEFAULT_ENTRY, PAGE_ARTIFACT_TYPE,
-};
-use crate::orchestrator::Orchestrator;
+use super::data::{output_name, validate, validate_page_name, DEFAULT_ENTRY, PAGE_ARTIFACT_TYPE};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::bundle::compose;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +86,10 @@ impl PageOwner {
     fn scope(&self) -> (String, String) {
         match self {
             Self::Thread { thread_id } => (
-                format!("j.thread_id = ?1 AND {}", crate::threads::SESSION_JOB_SHAPE),
+                format!(
+                    "j.thread_id = ?1 AND {}",
+                    cairn_core::threads::SESSION_JOB_SHAPE
+                ),
                 thread_id.clone(),
             ),
             Self::Node { job_id } => ("a.job_id = ?1".to_string(), job_id.clone()),
@@ -129,8 +131,12 @@ async fn resolve_owner_conn(
 ) -> DbResult<Result<PageOwner, String>> {
     match address.thread_home() {
         Some(thread) => {
-            match crate::threads::thread_id_for_coordinate_conn(conn, &address.project, &thread)
-                .await
+            match cairn_core::internal::threads::thread_id_for_coordinate_conn(
+                conn,
+                &address.project,
+                &thread,
+            )
+            .await
             {
                 Ok(thread_id) => Ok(Ok(PageOwner::Thread { thread_id })),
                 Err(DbError::Internal(message)) => Ok(Err(message)),
@@ -203,7 +209,7 @@ pub async fn named_artifact_for_job(
     db: &LocalDb,
     job_id: &str,
     output_name: &str,
-) -> Result<Option<crate::models::Artifact>, String> {
+) -> Result<Option<cairn_core::models::Artifact>, String> {
     if let Some(name) = output_name.strip_prefix("pages/") {
         let (job, name) = (job_id.to_string(), name.to_string());
         let newest = db
@@ -216,7 +222,7 @@ pub async fn named_artifact_for_job(
                                 "SELECT j.thread_id FROM jobs j
                                  WHERE j.id = ?1 AND j.thread_id IS NOT NULL
                                    AND {}",
-                                crate::threads::SESSION_JOB_SHAPE
+                                cairn_core::threads::SESSION_JOB_SHAPE
                             ),
                             params![job.as_str()],
                         )
@@ -234,12 +240,12 @@ pub async fn named_artifact_for_job(
             .await
             .map_err(|error| format!("Failed to resolve the thread's page: {error}"))?;
         if let Some(artifact_id) = newest {
-            return crate::artifacts::queries::get(db, &artifact_id)
+            return cairn_core::artifacts::queries::get(db, &artifact_id)
                 .await
                 .map(Some);
         }
     }
-    crate::artifacts::queries::get_named(db, job_id, output_name).await
+    cairn_core::artifacts::queries::get_named(db, job_id, output_name).await
 }
 
 pub(crate) async fn list_owner_pages(
@@ -399,7 +405,7 @@ async fn store_conn(
     };
     let (job_id, draft) = match &owner {
         PageOwner::Thread { thread_id } => (
-            crate::threads::ensure_thread_session_conn(conn, thread_id, None).await?,
+            cairn_core::threads::ensure_thread_session_conn(conn, thread_id, None).await?,
             false,
         ),
         PageOwner::Node { job_id } => (job_id.clone(), true),
@@ -606,7 +612,7 @@ pub async fn write_page(
             .await
             .map_err(|error| format!("Failed to resolve the page's owner: {error}"))??;
         match job_id {
-            Some(job_id) => crate::artifacts::written_at_commit(orch, &db, &job_id).await,
+            Some(job_id) => cairn_core::artifacts::written_at_commit(orch, &db, &job_id).await,
             None => None,
         }
     } else {
@@ -658,7 +664,7 @@ async fn notify_page_written(
     row: &PageRow,
 ) {
     let uri = address.uri();
-    let artifact = crate::models::Artifact {
+    let artifact = cairn_core::models::Artifact {
         id: row.id.clone(),
         job_id: Some(row.job_id.clone()),
         artifact_type: PAGE_ARTIFACT_TYPE.to_string(),
@@ -692,7 +698,7 @@ pub async fn inline_page_save(
 
     let (project, home) = super::read::resolve_inline_thread(orch, project_id, thread).await?;
     let thread = cairn_uri::build_thread_uri(&project, &home);
-    let normalized = crate::config::slugify_resource_segment(title);
+    let normalized = cairn_config::slugify_resource_segment(title);
     let name = normalized
         .get(..normalized.len().min(63))
         .unwrap_or("")

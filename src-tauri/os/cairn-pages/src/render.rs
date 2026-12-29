@@ -7,9 +7,9 @@ use super::index::{list_project_pages, PageIndexFilter};
 use super::log::{list as list_calls, PageCallOutcome, PageCallVerb};
 use super::read::{is_page_read, PageReader};
 use super::store::{list_owner_pages, load_page, PageAddress, PageOwner, PageRow};
-use crate::callback::types::McpCallbackRequest;
-use crate::orchestrator::Orchestrator;
-use crate::resource_support::paging::ReadLimits;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core_base::storage::LocalDb;
 
 const INDEX_DEFAULT_LIMIT: usize = 50;
@@ -314,7 +314,7 @@ fn rendered_body(
     sections.push(format!(
         "---\nv{} of {latest} · written {} · {owner} · {} · {render}{badge}\nSource: {uri}?format=json · Call log: {uri}/log",
         row.version,
-        crate::clock::age(row.updated_at),
+        cairn_platform::clock::age(row.updated_at),
         if promoted { "promoted" } else { "not promoted" },
     ));
     let mut out = sections.join("\n\n");
@@ -385,7 +385,7 @@ pub async fn read_pages(
             badge_suffix(badge.as_ref()),
             row.version,
             if promoted { "promoted" } else { "not promoted" },
-            crate::clock::age(row.updated_at),
+            cairn_platform::clock::age(row.updated_at),
             badge_note(badge.as_ref()),
         ));
     }
@@ -465,7 +465,7 @@ pub async fn read_page_log(
     }
     out.push_str(&format!("{} call(s), newest first\n\n", calls.len()));
     for call in calls {
-        let at = crate::clock::stamp(call.created_at / 1000).unwrap_or_default();
+        let at = cairn_platform::clock::stamp(call.created_at / 1000).unwrap_or_default();
         out.push_str(&format!(
             "- {at} · {} · {} · v{} · viewer: {}\n",
             call.verb,

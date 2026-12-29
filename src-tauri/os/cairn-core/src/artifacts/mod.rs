@@ -8,7 +8,7 @@ pub mod writes;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, RowExt};
 
-pub(crate) async fn written_at_commit(
+pub async fn written_at_commit(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,

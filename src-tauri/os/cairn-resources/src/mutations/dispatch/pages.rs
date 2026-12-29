@@ -20,7 +20,7 @@ pub(super) async fn dispatch(
         return Ok(None);
     };
     let address =
-        cairn_core::pages::PageAddress::from_resource(resource).expect("a NodePage names a page");
+        cairn_pages::PageAddress::from_resource(resource).expect("a NodePage names a page");
     if request.run_id.as_deref().is_none_or(str::is_empty) {
         return Err(build_failure(
             index,
@@ -38,11 +38,11 @@ pub(super) async fn dispatch(
                 format!("A page write must come from a run Cairn can resolve: {error}"),
             )
         })?;
-    let writer = cairn_core::pages::PageWriter {
+    let writer = cairn_pages::PageWriter {
         job_id: agent.job_id,
     };
     if matches!(mode, ChangeMode::Delete) {
-        return cairn_core::pages::delete_page(orch, &address, &writer, dry_run)
+        return cairn_pages::delete_page(orch, &address, &writer, dry_run)
             .await
             .map(Some)
             .map_err(|error| build_failure(index, item, error));
@@ -54,7 +54,7 @@ pub(super) async fn dispatch(
             format!("mode={} requires a page payload", mode_name(mode)),
         )
     })?;
-    cairn_core::pages::write_page(
+    cairn_pages::write_page(
         orch,
         &address,
         &writer,

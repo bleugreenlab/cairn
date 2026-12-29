@@ -1736,6 +1736,7 @@ dependencies = [
  "cairn-js-cell",
  "cairn-models",
  "cairn-packs",
+ "cairn-pages",
  "cairn-platform",
  "cairn-pr",
  "cairn-sandbox",
@@ -1874,6 +1875,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-pages"
+version = "0.14.14"
+dependencies = [
+ "cairn-checkenv",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-fleet",
+ "cairn-platform",
+ "cairn-sandbox",
+ "cairn-session",
+ "cairn-uri",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "turso_ast",
+ "turso_parser",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-platform"
 version = "0.14.14"
 dependencies = [
@@ -1966,6 +1996,7 @@ dependencies = [
  "cairn-models",
  "cairn-object-serve",
  "cairn-packs",
+ "cairn-pages",
  "cairn-platform",
  "cairn-pr",
  "cairn-procmem",
@@ -2411,6 +2442,7 @@ dependencies = [
  "cairn-mcp",
  "cairn-models",
  "cairn-packs",
+ "cairn-pages",
  "cairn-platform",
  "cairn-pr",
  "cairn-procmem",

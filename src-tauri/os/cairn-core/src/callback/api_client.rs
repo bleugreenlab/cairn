@@ -402,14 +402,6 @@ mod tests {
         );
         assert!(grant_missing(&origin, &clients::read_scope(), NOTHING_RAN)
             .contains("workspace/default:read, so it cannot read or watch"));
-        let page = crate::pages::PageAddress::parse("cairn://p/prj/roadmap/pages/board").unwrap();
-        let targets =
-            crate::pages::read::gate_targets(&page, &["cairn:~/db/attempts".into()]).unwrap();
-        assert_eq!(
-            crate::pages::read::PageReader::Client(Box::new(origin.clone())).narrow(&targets),
-            Err(vec![format!("{}: {DB_READ_REFUSAL}", targets[0].uri)])
-        );
-
         let mut request = McpCallbackRequest::default();
         bind(&mut request, origin);
         assert_eq!(

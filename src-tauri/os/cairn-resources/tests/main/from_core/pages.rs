@@ -1,11 +1,11 @@
 use cairn_common::protocol::DispatchOrigin;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::pages::read::envelope_or_error;
-use cairn_core::pages::testing::*;
-use cairn_core::pages::*;
 use cairn_core_base::services::testing::CapturingEmitter;
 use cairn_core_base::storage::RowExt;
+use cairn_pages::read::envelope_or_error;
+use cairn_pages::testing::*;
+use cairn_pages::*;
 use headless::render;
 use headless::PageCallAnswerer;
 use headless::RenderLimits;
@@ -1041,13 +1041,9 @@ async fn a_page_read_carries_a_large_target_without_a_size_refusal() {
     let (orch, _) = seeded().await;
     let description = seed_large_issue(&orch).await;
 
-    let raw = cairn_core::pages::read::dispatch_as_owner(
-        &orch,
-        "p",
-        &["cairn://p/prj/7".to_string()],
-        true,
-    )
-    .await;
+    let raw =
+        cairn_pages::read::dispatch_as_owner(&orch, "p", &["cairn://p/prj/7".to_string()], true)
+            .await;
     let envelope = envelope_or_error(&raw).unwrap();
     let segment = &envelope.segments[0];
     assert_eq!(segment.kind, cairn_common::read::SegmentKind::Resource);
@@ -1964,9 +1960,9 @@ async fn render_page(
     uri: &str,
     settle: std::time::Duration,
     answerer: &dyn PageCallAnswerer,
-) -> cairn_core::pages::headless::RenderedPage {
+) -> cairn_pages::headless::RenderedPage {
     let address = PageAddress::parse(uri).unwrap();
-    let (_, row) = cairn_core::pages::store::load_page(&orch.db.local, &address, None)
+    let (_, row) = cairn_pages::store::load_page(&orch.db.local, &address, None)
         .await
         .unwrap()
         .unwrap();

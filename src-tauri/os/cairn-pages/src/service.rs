@@ -4,9 +4,9 @@ use std::time::Instant;
 use super::data::{service_names, DeclaredService};
 use super::log::{PageCallOutcome, PageCallVerb};
 use super::read::{log_call, resolve, PageCallError, ResolvedPage};
-use crate::orchestrator::Orchestrator;
-use crate::project_services::supervisor::{self};
-use crate::project_services::thread_store;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::project_services::supervisor::{self};
+use cairn_core::internal::project_services::thread_store;
 use cairn_fleet::project_services::protocol::{
     CallerFrame, CallerKind, Instrument, MAX_PARAMS_BYTES,
 };
@@ -200,7 +200,7 @@ pub async fn page_service(
     match outcome.result {
         Ok(mut value) => {
             let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
-            crate::security::Sanitizer::structural(&policy).json(&mut value);
+            cairn_core::security::Sanitizer::structural(&policy).json(&mut value);
             let bytes = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());
             if bytes > MAX_ANSWER_BYTES {
                 let message = format!(

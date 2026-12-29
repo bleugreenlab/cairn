@@ -26,6 +26,7 @@ the dependency versions Cairn ships.
 | [`cairn-checks`](src-tauri/os/cairn-checks/README.md) | Check substrate below the engine: placement policy, status boards, input selection, result parsing and failure evidence, verdict storage and reuse, lint baselines, platform coverage, lane bookkeeping, and the main cadence |
 | [`cairn-fleet`](src-tauri/os/cairn-fleet/README.md) | Executor connections and admission, executor and model placement, execution queue and journal, durable check recovery, and project service infrastructure below the engine |
 | [`cairn-resources`](src-tauri/os/cairn-resources/README.md) | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
+| [`cairn-pages`](src-tauri/os/cairn-pages/README.md) | Thread pages and the database browser above the engine: page storage, gated reads and row writes, badges, and headless rendering |
 | [`cairn-search`](src-tauri/os/cairn-search/README.md) | Search query execution, indexing sources, stored results and attribution above the engine; implements its search port |
 | [`cairn-workflow`](src-tauri/os/cairn-workflow/README.md) | Durable recipe advancement, effect processing, and workflow persistence |
 | [`cairn-session`](src-tauri/os/cairn-session/README.md) | Agent session runtime and provider process protocols |

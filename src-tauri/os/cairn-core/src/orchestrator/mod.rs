@@ -91,6 +91,7 @@ pub mod parent_wake;
 #[doc(hidden)]
 pub mod pipe_floor;
 pub mod provider_pool;
+pub mod render_slots;
 pub mod replay_base;
 pub mod served_api;
 pub mod session;
@@ -1488,7 +1489,7 @@ pub struct Orchestrator {
     #[doc(hidden)]
     pub resolution_responses: Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,
     pub approval_keys: Arc<crate::approvals_client::ApprovalKeys>,
-    pub(crate) page_renders: Arc<crate::pages::RenderSlots>,
+    pub page_renders: Arc<render_slots::RenderSlots>,
     pub host_scratch: Arc<crate::scratch::residences::ResidenceState>,
     pub relay: Arc<crate::ingress::channel::RelaySignals>,
     pub private_lanes: Arc<crate::execution::jobs::PrivateLaneLedger>,

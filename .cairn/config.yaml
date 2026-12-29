@@ -2053,7 +2053,7 @@ checks:
     - src-tauri/cairn-transport/src/routes/pages.rs
     - src-tauri/cairn-transport/src/routes/pages_shell.*
     - src-tauri/os/cairn-common/src/sandboxed_document.js
-    - src-tauri/os/cairn-core/src/pages/page_imports.js
+    - src-tauri/os/cairn-pages/src/page_imports.js
     - scripts/check-page-sandbox.ts
     - scripts/page-sandbox/**
     - scripts/lib/discovery-host.ts
@@ -2160,7 +2160,7 @@ extraInputs:
   # serves, and the bundle config.
   - src-tauri/cairn-transport/src/routes/pages_shell.js
   - src-tauri/os/cairn-common/src/preview_shell/shell.js
-  - src-tauri/os/cairn-core/src/pages/page_imports.js
+  - src-tauri/os/cairn-pages/src/page_imports.js
   - src-tauri/tauri.conf.json
   # The formatter's split vocabulary is generated from the backend registry.
   - packages/ui/src/generated/query-keys.json
@@ -2170,7 +2170,7 @@ extraInputs:
   - src-tauri/os/cairn-core/src/pressure/load_admission_cases.json
   ts:@cairn/page-kit:
   # The headless host runs the app's own page bridge.
-  - src-tauri/os/cairn-core/src/pages/page_imports.js
+  - src-tauri/os/cairn-pages/src/page_imports.js
   - src/lib/pages/bridge.ts
   - src/lib/pages/protocol.ts
   ts:@cairn/sdk:
@@ -2270,7 +2270,7 @@ extraInputs:
   - src-tauri/os/cairn-core/src/resource_notices.rs
   - src-tauri/os/cairn-mcp/src/handlers/mcp_resources.rs
   - src-tauri/os/cairn-mcp/src/handlers/skills_resources.rs
-  - src-tauri/os/cairn-core/src/pages/render.rs
+  - src-tauri/os/cairn-pages/src/render.rs
   rust:cairn-build-id:
   # build.rs compiles the identity's walk and hash from cairn-checkenv by #[path].
   - src-tauri/os/cairn-checkenv/src/source_identity.rs

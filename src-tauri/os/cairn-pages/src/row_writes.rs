@@ -3,8 +3,8 @@ use cairn_common::protocol::{DispatchOrigin, RowWriteOrigin};
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::{Map, Value};
 
-use crate::callback::types::McpCallbackRequest;
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 pub(crate) struct Change<'a> {
     pub object: &'a Map<String, Value>,
@@ -286,7 +286,7 @@ pub(crate) async fn journal(
     report: &Value,
     gated: &[GatedChange],
 ) {
-    let entries: Vec<crate::authorization::InstrumentedWrite> = report
+    let entries: Vec<cairn_core::authorization::InstrumentedWrite> = report
         .get("applied")
         .and_then(Value::as_array)
         .map(|applied| {
@@ -300,7 +300,7 @@ pub(crate) async fn journal(
                         .or_else(|| change.get("target"))
                         .and_then(Value::as_str)?
                         .to_string();
-                    Some(crate::authorization::InstrumentedWrite {
+                    Some(cairn_core::authorization::InstrumentedWrite {
                         mutation: gated.mutation,
                         collection: gated.collection.clone(),
                         summary,
@@ -312,8 +312,8 @@ pub(crate) async fn journal(
     if entries.is_empty() {
         return;
     }
-    let authority = crate::authorization::row_write_actor(orch, origin);
-    crate::authorization::journal_instrumented_write(&authority, &origin.appearance, &entries)
+    let authority = cairn_core::authorization::row_write_actor(orch, origin);
+    cairn_core::authorization::journal_instrumented_write(&authority, &origin.appearance, &entries)
         .await;
 }
 

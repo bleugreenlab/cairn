@@ -38,6 +38,7 @@ members = [
   "os/cairn-models-types",
   "os/cairn-object-serve",
   "os/cairn-packs",
+  "os/cairn-pages",
   "os/cairn-platform",
   "os/cairn-pr",
   "os/cairn-procmem",

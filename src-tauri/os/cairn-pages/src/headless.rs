@@ -1,14 +1,13 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 
 use super::data::DEFAULT_ENTRY;
 use super::log::{PageCallOutcome, PageCallVerb};
@@ -17,7 +16,8 @@ use super::read::{
     PageReader,
 };
 use super::store::{PageAddress, PageRow};
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::render_slots::{RenderSlots, MAX_CONCURRENT_RENDERS};
+use cairn_core::internal::orchestrator::Orchestrator;
 
 pub(crate) const DEFAULT_SETTLE: Duration = Duration::from_secs(10);
 const HARD_GRACE: Duration = Duration::from_secs(5);
@@ -27,7 +27,6 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_READS: usize = 1000;
 const MAX_READS_IN_FLIGHT: usize = 8;
-const MAX_CONCURRENT_RENDERS: usize = 2;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LOGGED_DIAGNOSTICS: usize = 20;
 const MAX_LISTED_DIAGNOSTICS: usize = 5;
@@ -112,20 +111,6 @@ impl RenderedPage {
     }
 }
 
-pub(crate) struct RenderSlots {
-    permits: Semaphore,
-    readers: Mutex<HashMap<String, usize>>,
-}
-
-impl Default for RenderSlots {
-    fn default() -> Self {
-        Self {
-            permits: Semaphore::new(MAX_CONCURRENT_RENDERS),
-            readers: Mutex::default(),
-        }
-    }
-}
-
 struct ReaderSlot<'a> {
     slots: &'a RenderSlots,
     key: Option<String>,
@@ -185,7 +170,7 @@ pub async fn render(
             "Rendered reads need kernel confinement, which this host lacks ({why}); read ?format=json for the page's source"
         ));
     }
-    let bundle = match tokio::task::spawn_blocking(crate::runtime::page_render_bundle).await {
+    let bundle = match tokio::task::spawn_blocking(cairn_core::runtime::page_render_bundle).await {
         Ok(Ok(bundle)) => bundle,
         Ok(Err(error)) => return RenderedPage::refused(error),
         Err(error) => {
@@ -228,7 +213,7 @@ pub async fn render(
 }
 
 fn bun_program() -> Result<PathBuf, String> {
-    let bun = crate::env::resolve_sidecar("bun");
+    let bun = cairn_platform::env::resolve_sidecar("bun");
     let path = PathBuf::from(&bun);
     if !path.is_absolute() {
         return Err("bun is not installed beside Cairn or on PATH, so pages cannot render here; read ?format=json for the source".to_string());
@@ -419,7 +404,7 @@ fn kill_group(pid: Option<u32>) {
 fn kill_group(_pid: Option<u32>) {}
 
 fn resident_bytes(pid: Option<u32>) -> Option<u64> {
-    use crate::agent_process::memory::{MemoryProbe, OsMemoryProbe};
+    use cairn_session::agent_process::memory::{MemoryProbe, OsMemoryProbe};
     OsMemoryProbe.process_rss_bytes(pid?)
 }
 
@@ -454,7 +439,7 @@ async fn run_child(
     scratch: &Path,
 ) -> Result<RenderedPage, String> {
     let bun = bun_program()?;
-    let host = bundle.join(crate::runtime::PAGE_RENDER_HOST);
+    let host = bundle.join(cairn_core::runtime::PAGE_RENDER_HOST);
     let isolated = cairn_sandbox::IsolatedChild::new(&bun, vec![bundle.to_path_buf()], scratch);
     let (program, args) = isolated.wrap_argv(&[
         "--smol".to_string(),

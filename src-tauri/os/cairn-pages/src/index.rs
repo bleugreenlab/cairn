@@ -59,7 +59,7 @@ pub async fn list_project_pages(
                  WHERE t.project_id = ?1 AND {}
                    AND a.artifact_type = '{PAGE_ARTIFACT_TYPE}' AND a.output_name LIKE 'pages/%'
                  ORDER BY t.id, a.output_name, a.version DESC, a.created_at DESC",
-                crate::threads::SESSION_JOB_SHAPE
+                cairn_core::threads::SESSION_JOB_SHAPE
             ),
             params![project_id.as_str()],
             |row| {

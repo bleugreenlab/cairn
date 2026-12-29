@@ -1,8 +1,9 @@
-use cairn_core::pages::data::{compose, page_badge, validate, MAX_PAGE_BYTES};
-use cairn_core::pages::log::{list, record_retaining, truncate_detail, PageCall, DETAIL_MAX_BYTES};
-use cairn_core::pages::read::{envelope_or_error, gate_targets};
-pub use cairn_core::pages::testing::*;
-use cairn_core::pages::*;
+use crate::data::{page_badge, validate, MAX_PAGE_BYTES};
+use crate::log::{list, record_retaining, truncate_detail, PageCall, DETAIL_MAX_BYTES};
+use crate::read::{envelope_or_error, gate_targets};
+use crate::testing::*;
+use crate::*;
+use cairn_core::internal::resource_support::bundle::compose;
 use serde_json::{json, Value};
 #[test]
 fn the_entry_must_be_a_js_module_among_the_files() {
@@ -19,11 +20,8 @@ fn refusals_say_a_page_call_cannot_fetch_an_outside_source() {
     let retired = validate(&network).unwrap_err();
     for text in [
         retired.as_str(),
-        cairn_core::pages::read::ROWS_ONLY,
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/pages/page_imports.js"
-        )),
+        crate::read::ROWS_ONLY,
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/page_imports.js")),
     ] {
         assert!(
             text.contains("on the service's schedule, or when an agent calls it"),
@@ -102,28 +100,6 @@ fn page_names_are_short_lowercase_segments() {
     for bad in ["", "-a", "Board", "a_b", "a.b", &"a".repeat(64)] {
         assert!(validate_page_name(bad).is_err(), "{bad}");
     }
-}
-#[test]
-fn patch_merges_files_per_path_null_deletes_and_other_keys_replace() {
-    let base = json!({"title": "Old", "description": "d", "entry": "index.js",
-                      "files": {"index.js": "a", "chart.js": "b", "old.js": "c"}});
-    let patched = compose(
-        Some(&base),
-        &json!({"title": "New", "description": null,
-                "files": {"chart.js": "b2", "old.js": null, "new.js": "d"}}),
-        true,
-        "index.js",
-    )
-    .unwrap();
-    assert_eq!(patched["title"], "New");
-    assert!(patched.get("description").is_none());
-    assert_eq!(
-        patched["files"],
-        json!({"index.js": "a", "chart.js": "b2", "new.js": "d"})
-    );
-    assert_eq!(patched["entry"], "index.js");
-
-    compose(None, &json!({"files": {}}), true, "index.js").unwrap_err();
 }
 #[test]
 fn row_targets_expand_against_the_owner_and_carry_the_row_cap_and_json() {

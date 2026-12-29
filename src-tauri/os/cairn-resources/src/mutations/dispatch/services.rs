@@ -388,14 +388,10 @@ pub(super) async fn dispatch(
                 cairn_fleet::project_services::ServiceOwner::Thread { home, .. } => home.path(),
                 _ => String::new(),
             };
-            let pages = cairn_core::pages::pages_declaring_service(
-                orch,
-                &target.project_key,
-                &thread,
-                &uri,
-            )
-            .await
-            .unwrap_or_default();
+            let pages =
+                cairn_pages::pages_declaring_service(orch, &target.project_key, &thread, &uri)
+                    .await
+                    .unwrap_or_default();
             delete_report(&uri, &deleted, &pages)
         }
         ChangeMode::Append => {

@@ -8,7 +8,7 @@ use super::data::{page_badge, PageBadge};
 use super::log::{record, PageCall, PageCallOutcome, PageCallVerb};
 use super::read::{resolve, PageCallError, PageReadShape, PageReader, PageStore, PageTarget};
 use super::store::{PageAddress, PageOwner, PageRow};
-use crate::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone)]
 pub struct PageBadgeRequest {
@@ -130,14 +130,18 @@ pub(crate) async fn evaluate(
         );
     }
     let owner_db = orch.db.for_project(subject.project_key).await;
-    let db = match crate::threads::db_store::ThreadStore::open(&owner_db, thread_id).await {
+    let db = match cairn_core::threads::db_store::ThreadStore::open(&owner_db, thread_id).await {
         Ok(db) => db,
         Err(error) => {
             return Some(fail(orch, subject, actor, state, Some(&table_uri), error).await)
         }
     };
-    match crate::resource_support::sql_rows::count_matching_rows(&db, &badge.table, &badge.terms)
-        .await
+    match cairn_core::internal::resource_support::sql_rows::count_matching_rows(
+        &db,
+        &badge.table,
+        &badge.terms,
+    )
+    .await
     {
         Ok(Some(count)) => {
             forget_failure(subject);
@@ -145,7 +149,8 @@ pub(crate) async fn evaluate(
             Some(state)
         }
         Ok(None) => {
-            let why = crate::resource_support::sql_rows::no_table(&db_root, &badge.table);
+            let why =
+                cairn_core::internal::resource_support::sql_rows::no_table(&db_root, &badge.table);
             Some(fail(orch, subject, actor, state, Some(&table_uri), why).await)
         }
         Err(why) => Some(fail(orch, subject, actor, state, Some(&table_uri), why).await),

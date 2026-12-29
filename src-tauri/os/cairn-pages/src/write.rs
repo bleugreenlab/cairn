@@ -7,8 +7,8 @@ use super::data::{own_thread_table, write_scopes};
 use super::log::{PageCallOutcome, PageCallVerb};
 use super::read::{log_call, resolve, PageCallError, ResolvedPage};
 use super::store::{load_page, PageAddress, PageOwner};
-use crate::orchestrator::Orchestrator;
 use crate::row_writes::{self, GatedChange, InputError};
+use cairn_core::internal::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone)]
 pub struct PageWriteRequest {
@@ -69,22 +69,25 @@ fn gate_write_targets(
             ));
             continue;
         }
-        let resolved = if crate::resource_support::home::is_home_relative_target(target) {
-            match crate::resource_support::home::resolve_home_relative_against(&home, target) {
-                Some(resolved) => resolved,
-                None => {
-                    refusals.push(format!(
-                        "{target}: could not resolve against the page's owner {home}"
-                    ));
-                    continue;
+        let resolved =
+            if cairn_core::internal::resource_support::home::is_home_relative_target(target) {
+                match cairn_core::internal::resource_support::home::resolve_home_relative_against(
+                    &home, target,
+                ) {
+                    Some(resolved) => resolved,
+                    None => {
+                        refusals.push(format!(
+                            "{target}: could not resolve against the page's owner {home}"
+                        ));
+                        continue;
+                    }
                 }
-            }
-        } else if target.starts_with("cairn://") {
-            target.to_string()
-        } else {
-            refusals.push(manifest_refusal(target));
-            continue;
-        };
+            } else if target.starts_with("cairn://") {
+                target.to_string()
+            } else {
+                refusals.push(manifest_refusal(target));
+                continue;
+            };
         let row_target = match row_writes::row_target(&resolved, target) {
             Ok(Some(row_target)) => row_target,
             Ok(None) => {

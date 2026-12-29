@@ -150,20 +150,6 @@ async fn artifact_versions_keep_the_producing_bookmark_not_checkout_head() {
     )
     .await
     .unwrap();
-    db.execute(
-        "UPDATE jobs SET uri_segment = 'builder', node_name = 'builder' WHERE id = 'j-call'",
-        (),
-    )
-    .await
-    .unwrap();
-    cairn_core::pages::write_page(
-            &orch,
-            &cairn_core::pages::PageAddress::parse("cairn://p/prj/7/1/builder/pages/sketch").unwrap(),
-            &cairn_core::pages::PageWriter { job_id: "j-call".into() },
-            &json!({"title": "Sketch", "files": {"index.js": "export default function Page() { return null; }"}}),
-            false,
-            false,
-        ).await.unwrap();
     cairn_core_base::jj::set_bookmark_at(&jj, &store, "producer", &checkout_head).unwrap();
     let v2 = cairn_core::artifacts::writes::store_artifact(
         &orch,
@@ -223,7 +209,6 @@ async fn artifact_versions_keep_the_producing_bookmark_not_checkout_head() {
         provenance,
         vec![
             ("notes".into(), 1, None),
-            ("pages/sketch".into(), 1, Some(baseline.clone())),
             ("plan".into(), 1, Some(baseline)),
             ("plan".into(), 2, Some(checkout_head.clone())),
             ("plan".into(), 3, Some(checkout_head.clone())),
@@ -254,7 +239,7 @@ async fn artifact_versions_keep_the_producing_bookmark_not_checkout_head() {
             .await
             .unwrap();
     assert_eq!(commit, None);
-    assert_eq!(artifact_count(&db, "j-call").await, 7);
+    assert_eq!(artifact_count(&db, "j-call").await, 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]

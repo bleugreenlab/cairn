@@ -1,11 +1,12 @@
 mod badge;
 pub mod data;
+pub mod db_browser;
 pub mod headless;
-pub(crate) use headless::RenderSlots;
 mod index;
 pub mod log;
 pub mod read;
 mod render;
+mod row_writes;
 mod service;
 pub mod store;
 mod write;
@@ -16,8 +17,8 @@ pub mod testing {
     use super::*;
     use cairn_core_base::db::DbState;
 
-    use crate::models::CreateThread;
-    use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
+    use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
+    use cairn_core::models::CreateThread;
     use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
     use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use serde_json::{json, Value};
@@ -25,11 +26,11 @@ pub mod testing {
     use std::sync::Arc;
 
     pub async fn seeded() -> (Orchestrator, Arc<CapturingEmitter>) {
-        seeded_with(crate::surface_testing::surface_ports()).await
+        seeded_with(cairn_core::surface_testing::surface_ports()).await
     }
 
     pub async fn seeded_with(
-        resources: crate::surface_ports::SurfacePorts,
+        resources: cairn_core::internal::SurfacePorts,
     ) -> (Orchestrator, Arc<CapturingEmitter>) {
         let local =
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("p.db"))
@@ -65,7 +66,7 @@ pub mod testing {
         )
         .build();
         for name in ["roadmap", "devops"] {
-            crate::threads::crud::create(
+            cairn_core::threads::crud::create(
                 &orch.db.local,
                 CreateThread {
                     parent_thread_id: None,
@@ -128,7 +129,7 @@ pub mod testing {
                 format!(
                     "SELECT j.id FROM jobs j JOIN threads t ON t.id = j.thread_id
                      WHERE t.name = ?1 AND {} ORDER BY j.created_at, j.rowid",
-                    crate::threads::SESSION_JOB_SHAPE
+                    cairn_core::threads::SESSION_JOB_SHAPE
                 ),
                 cairn_db::turso::params![thread],
                 |row| row.text(0),
@@ -142,14 +143,13 @@ pub mod testing {
     }
 }
 
-pub(crate) use data::compose;
 pub use data::{validate_page_name, MAX_PAGE_BYTES, PAGE_ARTIFACT_TYPE};
 
 // WHY: The frame and headless host share this classic script so their loaders resolve relative imports identically.
 pub const PAGE_IMPORTS_JS: &str = include_str!("page_imports.js");
+pub use self::log::{PageCallOutcome, PageCallVerb};
 pub use badge::{page_badge_state, page_badge_state_for_reader, PageBadgeRequest, PageBadgeState};
 pub use index::{list_project_pages, PageIndexFilter, PageSummary};
-pub use log::{PageCallOutcome, PageCallVerb};
 pub use read::{
     inline_page_read, page_log_event, page_read, AgentReader, PageCallError, PageLogEvent,
     PageReadPurpose, PageReadRequest, PageReader, UnattributedReader,
@@ -159,3 +159,17 @@ pub use service::{page_service, pages_declaring_service, PageServiceRequest};
 pub use store::named_artifact_for_job;
 pub use store::{delete_page, inline_page_save, write_page, PageAddress, PageWriter};
 pub use write::{page_write, PageOperator, PageWriteRequest};
+
+#[cfg(test)]
+mod page_tests;
+#[cfg(test)]
+mod provenance_tests;
+
+#[cfg(test)]
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn seal_test_process() {
+        cairn_common::test_seal::seal_process();
+        cairn_checkenv::install_test_identity();
+    }
+}

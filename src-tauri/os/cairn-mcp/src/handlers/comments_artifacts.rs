@@ -920,7 +920,7 @@ fn merge_artifact_payload(base: serde_json::Value, patch: &serde_json::Value) ->
 }
 
 fn refuse_generic_page(artifact_type: Option<&str>) -> Result<(), String> {
-    if artifact_type == Some(cairn_core::pages::PAGE_ARTIFACT_TYPE) {
+    if artifact_type == Some(cairn_pages::PAGE_ARTIFACT_TYPE) {
         return Err(
             "A page is written at cairn:~/pages/<name>, which checks its files and versions it across the thread's sessions; a generic artifact named `page` is refused."
                 .to_string(),

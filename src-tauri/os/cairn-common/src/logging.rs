@@ -142,7 +142,7 @@ impl LogLevel {
             LogLevel::Quiet => "warn,profiler=off",
             LogLevel::Standard => "info,profiler=off",
             LogLevel::Verbose => {
-                "info,cairn_lib=debug,cairn_checks=debug,cairn_core=debug,cairn_judgment=debug,cairn_search=debug,cairn_tenets=debug,cairn_cmd=debug,profiler=info"
+                "info,cairn_lib=debug,cairn_checks=debug,cairn_core=debug,cairn_judgment=debug,cairn_pages=debug,cairn_search=debug,cairn_tenets=debug,cairn_cmd=debug,profiler=info"
             }
         }
     }
