@@ -9,6 +9,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 
+const ENDPOINT_MARKER: &str = "CAIRN_BOX_SETUP_ENDPOINT ";
+
 fn identity() -> Identity {
     let keys = rcgen::generate_simple_self_signed(vec!["box-setup.invalid".into()]).unwrap();
     Identity::new(
@@ -33,10 +35,8 @@ fn endpoint() {
         // WHY: This executable and its stdout pipe are a test-only fixture; never route a production prompt here.
         endpoint
             .display_new_code(|code| {
-                let port = port.to_be_bytes();
-                let mut frame = port.to_vec();
-                frame.extend_from_slice(code.digits());
-                std::io::Write::write_all(&mut std::io::stdout(), &frame).unwrap();
+                let digits = std::str::from_utf8(code.digits()).unwrap();
+                println!("{ENDPOINT_MARKER}{port} {digits}");
                 std::io::Write::flush(&mut std::io::stdout()).unwrap();
             })
             .await
@@ -69,16 +69,22 @@ async fn separate_process_wrong_code_then_pair_and_resume_through_opaque_relay()
             .spawn()
             .unwrap();
         let mut output = BufReader::new(process.stdout.take().unwrap());
-        loop {
+        // WHY: under --nocapture libtest can print `test <name> ... ` without a
+        // newline before the test body runs, so the marker may sit mid-line.
+        let (port, code) = loop {
             let mut line = String::new();
-            assert_ne!(output.read_line(&mut line).await.unwrap(), 0);
-            if line.trim() == "running 1 test" {
-                break;
+            assert_ne!(
+                output.read_line(&mut line).await.unwrap(),
+                0,
+                "endpoint exited before announcing itself"
+            );
+            if let Some((_, frame)) = line.split_once(ENDPOINT_MARKER) {
+                let (port, digits) = frame.trim_end().split_once(' ').unwrap();
+                let code: [u8; DEFAULT_CODE_LENGTH as usize] =
+                    digits.as_bytes().try_into().unwrap();
+                break (port.parse::<u16>().unwrap(), code);
             }
-        }
-        let port = output.read_u16().await.unwrap();
-        let mut code = [0u8; DEFAULT_CODE_LENGTH as usize];
-        output.read_exact(&mut code).await.unwrap();
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_address = listener.local_addr().unwrap();
         let relay = tokio::spawn(async move {
