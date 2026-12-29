@@ -571,6 +571,7 @@ mod failure_contract_tests {
             | RunFailure::Unaccounted(_)
             | RunFailure::DispatchedWithoutResult(_)
             | RunFailure::NotPublished(_)
+            | RunFailure::LandingUnknown(_)
             | RunFailure::Cancelled(_)
             | RunFailure::LostToRestart { .. }
             | RunFailure::LostWithProcess { .. }
@@ -590,6 +591,7 @@ mod failure_contract_tests {
                 commits: false,
             }),
             RunFailure::NotPublished("disk full.".to_string()),
+            RunFailure::LandingUnknown("its branch could not be read.".to_string()),
             RunFailure::Unreadable(UnreadableResult {
                 error: "eof".to_string(),
                 commit: None,
@@ -636,7 +638,7 @@ mod failure_contract_tests {
             "RUN_CANCELLED",
         ] {
             let expected = match identifier {
-                "RUN_OUTCOME_UNKNOWN" => 5,
+                "RUN_OUTCOME_UNKNOWN" => 6,
                 _ => 3,
             };
             assert_eq!(

@@ -303,8 +303,13 @@ pub struct RunBatchSettlement {
     pub node_default: Option<crate::fleet::placement_default::PlacementDefault>,
     pub default_clear_notice: Option<String>,
     pub machine_notes: Vec<(usize, String)>,
-    pub prior_publication_since_ms: Option<i64>,
+    pub prior_publication: Option<PriorPublication>,
     pub item_count: usize,
+}
+
+pub struct PriorPublication {
+    pub(crate) request_id: String,
+    pub(crate) since_ms: i64,
 }
 
 impl RunBatchSettlement {
@@ -360,6 +365,7 @@ impl RunBatchSettlement {
 
     pub(crate) async fn reconstruct(
         orch: &Orchestrator,
+        request_id: &str,
         persisted: &PersistedSettlement,
         started_ms: i64,
     ) -> (Self, BatchResidence) {
@@ -414,7 +420,10 @@ impl RunBatchSettlement {
             node_default: None,
             default_clear_notice: persisted.default_clear_notice.clone(),
             machine_notes: persisted.machine_notes.clone(),
-            prior_publication_since_ms: Some(started_ms),
+            prior_publication: Some(PriorPublication {
+                request_id: request_id.to_string(),
+                since_ms: started_ms,
+            }),
             item_count: 0,
         };
         let residence = if persisted.detached {

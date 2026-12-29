@@ -212,7 +212,7 @@ mod adoption {
 
         let resolution = resolution(&orch).await;
         assert!(
-            resolution.starts_with(cairn_core::runs::batches::records::RUN_NOT_PUBLISHED),
+            resolution.starts_with(cairn_core::runs::batches::records::RUN_OUTCOME_UNKNOWN),
             "{resolution}"
         );
         assert!(resolution.contains("pin gone"), "{resolution}");

@@ -30,6 +30,7 @@ pub enum RunFailure {
     Unaccounted(String),
     DispatchedWithoutResult(BatchWithoutResult),
     NotPublished(String),
+    LandingUnknown(String),
     Cancelled(Option<String>),
     LostToRestart { commits: bool },
     LostWithProcess { commits: bool, opening: String },
@@ -85,7 +86,9 @@ impl RunFailure {
             | Self::DispatchedWithoutResult(_)
             | Self::LostToRestart { .. }
             | Self::LostWithProcess { .. } => RunItemEnd::Lost,
-            Self::NotPublished(_) | Self::Unreadable(_) => RunItemEnd::Exited,
+            Self::NotPublished(_) | Self::LandingUnknown(_) | Self::Unreadable(_) => {
+                RunItemEnd::Exited
+            }
             Self::Cancelled(_) => RunItemEnd::Cancelled,
         })
     }
@@ -107,6 +110,7 @@ impl RunFailure {
                 batch.describe(crate::clock::host(), cairn_fleet::unix_time_ms())
             ),
             Self::NotPublished(detail) => format!("{RUN_NOT_PUBLISHED}: {detail}"),
+            Self::LandingUnknown(detail) => format!("{RUN_OUTCOME_UNKNOWN}: {detail}"),
             Self::Cancelled(None) => format!("{RUN_CANCELLED} before it finished."),
             Self::Cancelled(Some(detail)) => format!("{RUN_CANCELLED}: {detail}"),
             Self::LostToRestart { commits } => format!(
@@ -590,7 +594,6 @@ pub async fn settle_routed_run_batch(
         );
     }
     let CellOutcome::Completed {
-        request_id,
         attempt_id,
         output,
         mutation_delta,
@@ -721,7 +724,7 @@ pub async fn settle_routed_run_batch(
             }
             Err(error) => {
                 let commit = match (settlement.commit_msg.as_ref(), mutation_delta.as_ref()) {
-                    (Some(_), Some(_)) => Some(settlement.earlier_landing(&request_id).await),
+                    (Some(_), Some(_)) => Some(settlement.earlier_landing().await),
                     _ => None,
                 };
                 let failure = RunFailure::Unreadable(UnreadableResult {
@@ -766,8 +769,8 @@ pub async fn settle_routed_run_batch(
 }
 
 impl RunBatchSettlement {
-    async fn earlier_landing(&self, request_id: &str) -> CommitLanding {
-        let Some(since) = self.prior_publication_since_ms else {
+    async fn earlier_landing(&self) -> CommitLanding {
+        let Some(prior) = self.prior_publication.as_ref() else {
             return CommitLanding::NotLanded;
         };
         match self.logical_resolution.as_ref() {
@@ -775,8 +778,25 @@ impl RunBatchSettlement {
                 batch_landing(
                     &resolution.repository_path,
                     &resolution.rev,
+                    &prior.request_id,
+                    prior.since_ms,
+                )
+                .await
+            }
+            None => CommitLanding::Unknown,
+        }
+    }
+}
+
+impl PersistedSettlement {
+    pub(super) async fn earlier_landing(&self, request_id: &str, since_ms: i64) -> CommitLanding {
+        match self.resolution.as_ref() {
+            Some(resolution) => {
+                batch_landing(
+                    &resolution.repository_path,
+                    &resolution.rev,
                     request_id,
-                    since,
+                    since_ms,
                 )
                 .await
             }
@@ -900,7 +920,7 @@ pub async fn settle_adopted_result(
     machine: &str,
 ) -> (String, String) {
     let (settlement, residence) =
-        RunBatchSettlement::reconstruct(orch, persisted, started_ms).await;
+        RunBatchSettlement::reconstruct(orch, request_id, persisted, started_ms).await;
     let notes = PlacementNotes {
         ran_on: Some(adopted_ran_on(machine)),
         ..PlacementNotes::default()
@@ -956,7 +976,8 @@ pub mod testing {
         item_count: usize,
         outcome: CellOutcome,
     ) -> SettledRunBatch {
-        let (mut settlement, residence) = RunBatchSettlement::reconstruct(orch, persisted, 0).await;
+        let (mut settlement, residence) =
+            RunBatchSettlement::reconstruct(orch, request_id, persisted, 0).await;
         settlement.item_count = item_count;
         let handle = detached::handle_for(orch, request_id).await;
         settle_routed_run_batch(
@@ -993,11 +1014,17 @@ pub mod testing {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Unpublished<'a> {
+    pub(super) reason: &'a str,
+    pub(super) landing_known: bool,
+}
+
 pub(crate) fn compose_adopted_result(
     handle: &str,
     outcome: &CellOutcome,
     machine: &str,
-    unpublished: Option<&str>,
+    unpublished: Option<Unpublished<'_>>,
 ) -> (String, String) {
     let notes = PlacementNotes {
         ran_on: Some(adopted_ran_on(machine)),
@@ -1021,7 +1048,7 @@ pub(crate) fn compose_adopted_result(
     let checkout = metadata.checkout_settlement.as_ref();
     let notes = bounded_checkout_notes(checkout, unpublished.is_some() && mutation_delta.is_none());
     let ran_on = format!("{}\n\n", adopted_ran_on(machine));
-    let failure = unpublished.map(|reason| {
+    let failure = unpublished.map(|unpublished| {
         let sealed = match mutation_delta.as_deref() {
             Some(delta) => format!(
                 "the commands ran and sealed commit {} on {machine}",
@@ -1032,8 +1059,13 @@ pub(crate) fn compose_adopted_result(
         let reason = if checkout.is_some_and(|checkout| checkout.publication_failure.is_some()) {
             "its executor could not save its changes, as reported below"
         } else {
-            reason
+            unpublished.reason
         };
+        if mutation_delta.is_some() && !unpublished.landing_known {
+            return RunFailure::LandingUnknown(format!(
+                "{sealed}, and Cairn cannot tell whether that commit landed. It could not publish it now because {reason}. Its `commit_msg` may have landed before Cairn restarted, so look for that message in `cairn:@/vcs/log` and read the files before re-running the batch."
+            ));
+        }
         RunFailure::NotPublished(format!(
             "{sealed}, but it was not published because {reason}. Re-run the batch with its commit_msg to publish its changes; nothing it made is on the branch."
         ))
@@ -1489,12 +1521,12 @@ pub async fn settle_run_batch(
                     worktree_changed: false,
                     committed: false,
                 },
-                Some(Ok((publication, target))) => {
+                Some(Ok(publication)) => {
                     let SlotPublication {
                         consume_receipt,
                         mut outcome,
                     } = publication;
-                    outcome.capture_patch(&target.repository);
+                    outcome.capture_patch(&resolution.object_repository_path);
                     if consume_receipt {
                         if let Some(delta) = routed_delta.as_ref() {
                             if let Err(error) = finalize_delta_receipt(orch, delta) {
@@ -1520,16 +1552,12 @@ pub async fn settle_run_batch(
                             committed: false,
                         },
                         SlotPublicationOutcome::PublishedEarlier { head, export } => {
-                            let resolution = s
-                                .logical_resolution
-                                .as_ref()
-                                .expect("a routed publication has a logical resolution");
                             let rungs = climb_landing_rungs(
                                 orch,
                                 &LandingRungs {
                                     project_id: &resolution.project_id,
-                                    store_dir: &target.store_dir,
-                                    branch: &target.branch,
+                                    store_dir: &resolution.repository_path,
+                                    branch: &resolution.rev,
                                     routed: routed.as_ref().map(|(run, db)| RoutedLanding {
                                         job_id: &run.job_id,
                                         project_id: &run.project_id,
@@ -1591,8 +1619,8 @@ pub async fn settle_run_batch(
                                 orch,
                                 &LandingRungs {
                                     project_id: &resolution.project_id,
-                                    store_dir: &target.store_dir,
-                                    branch: &target.branch,
+                                    store_dir: &resolution.repository_path,
+                                    branch: &resolution.rev,
                                     routed: routed.as_ref().map(|(run, db)| RoutedLanding {
                                         job_id: &run.job_id,
                                         project_id: &run.project_id,

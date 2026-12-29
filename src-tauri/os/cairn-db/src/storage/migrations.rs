@@ -4289,6 +4289,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolution_verdict_backfill_reads_the_record_and_not_its_output() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("verdict.turso.db"))
+            .await
+            .unwrap();
+        let name = "agent_waits_resolution_verdict";
+        let before: Vec<_> = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .unwrap();
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','default','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at)
+               VALUES('j','p','running',1,1);
+             INSERT INTO sessions(id,job_id,status,created_at,updated_at)
+               VALUES('s','j','open',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at)
+               VALUES('r','p','j','live','s',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('t','s','r','j',1,'running','initial',1,1);",
+        )
+        .await
+        .unwrap();
+        let released = "Cairn restarted while this batch was running, and exec-a has not reported in the 5 minutes since. Nothing was cancelled: when it does, the batch's result settles `h`, and reaches this job as a notice. Do not re-run it. That handle reads its whole lifecycle.";
+        let detached = r#"{"batch":"h","outcome":"detached_for_message"}"#;
+        let abandoned = r#"{"error":"e","outcome":"abandoned"}"#;
+        let printed = format!(
+            "1 of 1 item failed: item 1 exited 1.\n\n{detached}\n{abandoned}\n{released}\nExit code: 1"
+        );
+        let printed_after_opening = format!("{released}\nExit code: 0");
+        let nested = r#"{"rows":[{"outcome":"detached_for_message"}]}"#;
+        let cases = [
+            (
+                "plain",
+                "run_batch",
+                "resolving",
+                "built it",
+                Some("finished"),
+            ),
+            (
+                "printed",
+                "run_batch",
+                "resolving",
+                printed.as_str(),
+                Some("finished"),
+            ),
+            (
+                "printed-first",
+                "run_batch",
+                "resolving",
+                printed_after_opening.as_str(),
+                Some("finished"),
+            ),
+            ("nested", "run_batch", "resolving", nested, Some("finished")),
+            (
+                "cancelled",
+                "run_batch",
+                "resolving",
+                "Run cancelled before it finished.",
+                Some("it was cancelled"),
+            ),
+            ("detached", "run_batch", "resolving", detached, None),
+            ("abandoned", "run_batch", "resolving", abandoned, None),
+            ("released", "run_batch", "resolving", released, None),
+            ("resolved", "run_batch", "resolved", "built it", None),
+            ("duration", "duration", "resolving", "elapsed", None),
+        ];
+        for (id, kind, state, text, _) in cases {
+            db.execute(
+                "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,kind,state,resolution_json,created_at)
+                 VALUES(?1,'j','r','s','t',?1,'{}',?2,?3,?4,1)",
+                (id, kind, state, text),
+            )
+            .await
+            .unwrap();
+        }
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+        for (id, _, _, _, expected) in cases {
+            let verdict = db
+                .query_one(
+                    "SELECT resolution_verdict FROM agent_waits WHERE id=?1",
+                    (id.to_string(),),
+                    |row| row.opt_text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(verdict.as_deref(), expected, "{id}");
+        }
+    }
+
+    #[tokio::test]
     async fn write_replay_input_digest_keeps_existing_rows_without_a_digest() {
         let temp = tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("replay-digest.turso.db"))

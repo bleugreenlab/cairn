@@ -14,7 +14,7 @@ account_credential_events id:0v sign_in_ref:0v provider:0v account_id:0v kind:0v
 action_configs id:0o name:0o description:0o command_template:0o input_schema:0o output_schema:0o is_builtin:0o workspace_id:0o project_id:0o created_at:0o updated_at:0o tool_name:0o tool_description:0o
 action_runs id:0o execution_id:0o recipe_node_id:0o action_config_id:0o issue_id:0o project_id:0o status:0o inputs:0o output:0o error_message:0o started_at:0o completed_at:0o created_at:0o parent_job_id:0o uri_segment:0o
 address_counters kind:0o scope:0o last:0o
-agent_waits id:0o job_id:0o run_id:0o session_id:0o predecessor_turn_id:0o tool_use_id:0o condition_json:0o deadline_ms:0o state:0o resolution_json:0o successor_turn_id:0o result_stored_at:0o created_at:0o resolved_at:0o hold:0o resolving_at:0o kind:0o due_at_ms:0o next_poll_at_ms:0o pending_prompt_id:0o resume_cause:0o resolution_is_error:0o
+agent_waits id:0o job_id:0o run_id:0o session_id:0o predecessor_turn_id:0o tool_use_id:0o condition_json:0o deadline_ms:0o state:0o resolution_json:0o successor_turn_id:0o result_stored_at:0o created_at:0o resolved_at:0o hold:0o resolving_at:0o kind:0o due_at_ms:0o next_poll_at_ms:0o pending_prompt_id:0o resume_cause:0o resolution_is_error:0o resolution_verdict:0o
 agy_profile_operations account_id:0o sign_in_ref:0o phase:0o
 analytics_rollup_backfill_state id:0o backfilled_at:0o tool_results_backfilled_at:0o reported_models_through:0o tool_error_text_backfilled_at:0o
 anon_device device_id:0o jwt_encrypted:0s jwt_expires_at:0o created_at:0o updated_at:0o

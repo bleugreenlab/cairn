@@ -12,6 +12,7 @@ use crate::runs::durable_suspend::{self, Condition, Record};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_fleet::execution_lifetime::{RequestReport, UnboundResult};
 
+use super::records::CommitLanding;
 use super::{detached, PersistedSettlement, PlacedOn};
 
 #[doc(hidden)]
@@ -644,9 +645,10 @@ async fn settle(
     };
     super::ledger::record_adopted_result(db, &row.request_id, &outcome).await;
     let Some(settlement) = claim.settlement.as_ref() else {
-        let unpublished = claim.commits.then_some(
-            "its durable record predates what Cairn needs to publish it after a restart",
-        );
+        let unpublished = claim.commits.then_some(super::settlement::Unpublished {
+            reason: "its durable record predates what Cairn needs to publish it after a restart",
+            landing_known: false,
+        });
         return Ok(super::settlement::compose_adopted_result(
             &handle,
             &outcome,
@@ -654,25 +656,42 @@ async fn settle(
             unpublished,
         ));
     };
-    if settlement.commits() && !super::settlement::unreadable_output(&outcome) {
-        if let Err(reason) = recover_delta(orch, settlement, row, &mut outcome).await? {
-            let (mut text, verdict) = super::settlement::compose_adopted_result(
-                &handle,
-                &outcome,
-                &row.machine,
-                Some(&reason),
-            );
-            text.push_str(
-                &super::settlement::adopted_compile_footer(orch, Some(settlement), &outcome).await,
-            );
-            return Ok((text, verdict));
+    let since_ms = claim.created_ms - PUBLICATION_LOOKBACK_MS;
+    let sealed = matches!(
+        outcome,
+        CellOutcome::Completed {
+            mutation_delta: Some(_),
+            ..
+        }
+    );
+    if settlement.commits() && sealed && !super::settlement::unreadable_output(&outcome) {
+        // WHY: A commit an earlier process landed needs no upload, so the branch is read before the
+        // machine is asked for one it may no longer hold.
+        let landing = settlement.earlier_landing(&row.request_id, since_ms).await;
+        if !matches!(landing, CommitLanding::Landed(_)) {
+            if let Err(reason) = recover_delta(orch, settlement, row, &mut outcome).await? {
+                let (mut text, verdict) = super::settlement::compose_adopted_result(
+                    &handle,
+                    &outcome,
+                    &row.machine,
+                    Some(super::settlement::Unpublished {
+                        reason: &reason,
+                        landing_known: landing.is_not_landed(),
+                    }),
+                );
+                text.push_str(
+                    &super::settlement::adopted_compile_footer(orch, Some(settlement), &outcome)
+                        .await,
+                );
+                return Ok((text, verdict));
+            }
         }
     }
     Ok(super::settlement::settle_adopted_result(
         orch,
         &row.request_id,
         settlement,
-        claim.created_ms - PUBLICATION_LOOKBACK_MS,
+        since_ms,
         outcome,
         &row.machine,
     )
@@ -1109,7 +1128,7 @@ pub async fn deliver_batch_result(
                 orch,
                 db,
                 &record,
-                durable_suspend::Answer::new(text, is_error),
+                durable_suspend::Answer::settled_batch(text, is_error, verdict),
                 false,
             )
             .await;
@@ -1185,22 +1204,16 @@ pub(crate) async fn resolve_wait(
     request_id: &str,
     text: &str,
 ) {
+    let verdict = detached::verdict_from_text(text);
     durable_suspend::drive_resolution(
         orch,
         db,
         record,
-        durable_suspend::Answer::new(text, true),
+        durable_suspend::Answer::settled_batch(text, true, &verdict),
         false,
     )
     .await;
-    detached::settle_after_park(
-        orch,
-        db,
-        request_id,
-        &detached::verdict_from_text(text),
-        text,
-    )
-    .await;
+    detached::settle_after_park(orch, db, request_id, &verdict, text).await;
 }
 
 async fn release_wait(orch: &Orchestrator, db: &LocalDb, record: &Record, text: &str) {
@@ -1250,7 +1263,14 @@ async fn release_wait(orch: &Orchestrator, db: &LocalDb, record: &Record, text: 
             return;
         }
     }
-    durable_suspend::drive_resolution(orch, db, record, text, false).await;
+    durable_suspend::drive_resolution(
+        orch,
+        db,
+        record,
+        durable_suspend::Answer::running_batch(text),
+        false,
+    )
+    .await;
 }
 
 fn heard_here(orch: &Orchestrator, request_id: &str) -> bool {
@@ -1866,8 +1886,8 @@ mod parked_cancel_tests {
         )
         .await;
         assert_eq!(
-            verdict,
-            "its commands ran but their changes could not be published"
+            verdict, "its outcome is unknown",
+            "no branch is recorded to look on: {text}"
         );
         assert!(text.contains("vendor/nested"), "{text}");
     }

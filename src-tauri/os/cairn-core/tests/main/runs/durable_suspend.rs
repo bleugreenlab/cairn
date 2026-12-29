@@ -4373,6 +4373,180 @@ async fn a_replayed_resolution_keeps_its_recorded_error_flag() {
 
     assert_eq!(tool_result_errors(&orch).await, vec![true]);
 }
+async fn wait_whose_turn_ended(orch: &Orchestrator, base: Record, id: &str) -> Record {
+    let record = Record {
+        id: id.into(),
+        ..base
+    };
+    insert(&orch.db.local, &record).await.unwrap();
+    register_warm(orch);
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO turns (id,session_id,run_id,job_id,sequence,state,start_reason,predecessor_id,created_at,updated_at) VALUES ('next','session-1','run-1','job-1',2,'yielded','initial','pred-turn',2,2)",
+            (),
+        )
+        .await
+        .unwrap();
+    record
+}
+async fn batch_standing(orch: &Orchestrator) -> (String, Option<String>, Option<bool>) {
+    orch.db
+        .local
+        .query_one(
+            "SELECT d.state,d.verdict,json_extract(w.late_tool_result_json,'$.is_error')
+             FROM run_batch_detached d
+             LEFT JOIN suppressed_wakes w ON w.source_kind='run_batch' AND w.source_ref=d.request_id
+             WHERE d.request_id='request-1'",
+            (),
+            |r| {
+                Ok((
+                    r.text(0)?,
+                    r.opt_text(1)?,
+                    r.opt_i64(2)?.map(|error| error != 0),
+                ))
+            },
+        )
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn a_batch_keeps_its_verdict_when_its_delivery_is_retried_or_redriven() {
+    for (verdict, is_error) in [("succeeded", false), ("2 of 3 items failed", true)] {
+        for restarted in [false, true] {
+            let (orch, base, _) = durable_env().await;
+            let record =
+                wait_whose_turn_ended(&orch, run_batch_record(&base, false), "wait-verdict").await;
+            let deliver = adopted::deliver_batch_result(
+                &orch,
+                &orch.db.local,
+                "request-1",
+                verdict,
+                "the batch's output",
+            );
+            if restarted {
+                arm_result_append_failures(&record.id, usize::MAX);
+                tokio::select! {
+                    biased;
+                    () = await_wait_state(&orch, &record.id, "resolving") => {}
+                    () = deliver => panic!("the delivery ended before the restart"),
+                }
+                arm_result_append_failures(&record.id, 0);
+                reconcile(&orch).await;
+                await_wait_state(&orch, &record.id, "resolved").await;
+                for _ in 0..400 {
+                    if batch_standing(&orch).await.0 != "running" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } else {
+                arm_result_append_failures(&record.id, 1);
+                deliver.await;
+            }
+            assert_eq!(
+                batch_standing(&orch).await,
+                ("settled".into(), Some(verdict.into()), Some(is_error)),
+                "restarted: {restarted}"
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn a_lost_or_cancelled_batch_is_not_left_running_when_its_delivery_is_retried() {
+    use cairn_core::runs::batches::{cancel, PersistedSettlement, PlacedOn};
+    for cancelled in [false, true] {
+        let (orch, base, _) = durable_env().await;
+        let mut record = run_batch_record(&base, false);
+        with_settlement(
+            &mut record,
+            PersistedSettlement::for_test(
+                None,
+                None,
+                Some(PlacedOn {
+                    executor_id: "exec-a".into(),
+                    name: "exec-a".into(),
+                }),
+            ),
+        );
+        let record = wait_whose_turn_ended(&orch, record, "wait-lost").await;
+        let _frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        arm_result_append_failures(&record.id, 1);
+
+        if cancelled {
+            cancel::cancel_batch(
+                &orch,
+                &orch.db.local,
+                "request-1",
+                "operator",
+                Duration::ZERO,
+            )
+            .await;
+        } else {
+            adopted::judge_unheard(&orch).await;
+        }
+
+        assert_eq!(wait_row(&orch, &record.id).await.0, "resolved");
+        let (state, _, is_error) = batch_standing(&orch).await;
+        assert_eq!(state, if cancelled { "lost" } else { "settled" });
+        assert_eq!(is_error, Some(true), "cancelled: {cancelled}");
+    }
+}
+#[tokio::test]
+async fn an_answer_that_omits_its_batchs_standing_still_settles_it() {
+    let (orch, base, _) = durable_env().await;
+    let record =
+        wait_whose_turn_ended(&orch, run_batch_record(&base, false), "wait-unstated").await;
+    arm_result_append_failures(&record.id, 1);
+
+    drive_resolution(
+        &orch,
+        &orch.db.local,
+        &record,
+        "Run cancelled before it finished.",
+        false,
+    )
+    .await;
+
+    assert_eq!(
+        batch_standing(&orch).await,
+        (
+            "settled".into(),
+            Some("it was cancelled".into()),
+            Some(true)
+        )
+    );
+}
+#[tokio::test]
+async fn a_released_batch_keeps_running_when_its_release_is_retried() {
+    let (orch, base, _) = durable_env().await;
+    let record =
+        wait_whose_turn_ended(&orch, run_batch_record(&base, false), "wait-released").await;
+    orch.adoption.backdate_for_test(adopted::RELEASE_AFTER);
+    arm_result_append_failures(&record.id, 1);
+
+    adopted::judge_unheard(&orch).await;
+
+    assert_eq!(wait_row(&orch, &record.id).await.0, "resolved");
+    assert_eq!(
+        batch_standing(&orch).await,
+        ("running".into(), None, None),
+        "nothing has reported on the batch yet"
+    );
+
+    adopted::deliver_batch_result(
+        &orch,
+        &orch.db.local,
+        "request-1",
+        "succeeded",
+        "finished while away",
+    )
+    .await;
+    assert_eq!(
+        batch_standing(&orch).await,
+        ("settled".into(), Some("succeeded".into()), Some(false))
+    );
+}
 #[tokio::test]
 async fn a_failed_result_append_is_retried_without_a_restart() {
     let (orch, base, _) = durable_env().await;

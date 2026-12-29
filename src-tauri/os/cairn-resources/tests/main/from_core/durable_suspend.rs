@@ -156,17 +156,11 @@ async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_l
     assert!(!direct_push_delivered(&orch).await);
 }
 
-#[tokio::test]
-#[serial_test::serial(jj)]
-async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again() {
+async fn adopting_env(
+    fx: &mut cairn_core::internal::runs::publication::testing::Straddle,
+) -> (Orchestrator, Record) {
     use cairn_common::executor_protocol::RepositoryLocator;
-    use cairn_core::internal::runs::publication::testing::{stage_upload, straddle};
-    use cairn_core_base::jj::tests::git_stdout;
 
-    let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
-        eprintln!("skipping an_adopted_commit_is_published_once: jj not resolvable");
-        return;
-    };
     let (seeded, base, _) = durable_env().await;
     let orch = Orchestrator::builder(
         seeded.db.clone(),
@@ -198,7 +192,179 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
         repository_id: "repository".into(),
         absolute_path: fx.repository.to_string_lossy().into_owned(),
     };
-    let mut record = run_batch_record(&base, true);
+    (orch, run_batch_record(&base, true))
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_commit_that_cannot_be_uploaded_again_is_looked_for_on_its_branch() {
+    use cairn_core::internal::runs::publication::testing::straddle;
+    use cairn_core_base::git::commit_report::run_commit_sha;
+    use cairn_core_base::jj::tests::git_stdout;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Upload {
+        Refused,
+        NotHeld,
+        NoRequest,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Landing {
+        Absent,
+        Unreadable,
+        Landed,
+    }
+    let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+        eprintln!("skipping a_commit_that_cannot_be_uploaded_again: jj not resolvable");
+        return;
+    };
+    let absent_store = tempfile::tempdir().unwrap();
+    for (landing, upload) in [
+        (Landing::Absent, Upload::Refused),
+        (Landing::Absent, Upload::NotHeld),
+        (Landing::Unreadable, Upload::Refused),
+        (Landing::Landed, Upload::Refused),
+        (Landing::Landed, Upload::NotHeld),
+        (Landing::Landed, Upload::NoRequest),
+    ] {
+        let label = format!("{landing:?}, {upload:?}");
+        let (orch, mut record) = adopting_env(&mut fx).await;
+        let exported = || {
+            git_stdout(
+                &fx.repository,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/heads/feature",
+                ],
+            )
+        };
+        let settlement = |request| {
+            let store = match landing {
+                Landing::Unreadable => absent_store.path(),
+                Landing::Absent | Landing::Landed => fx.store(),
+            };
+            PersistedSettlement::for_test(Some("feat: the batch"), request, None)
+                .publishing_to_for_test("p", &fx.repository, store, "feature", &fx.base)
+        };
+        if landing == Landing::Landed && fx.bookmark() == fx.base {
+            let (store, base, delta) = (
+                fx.store().to_path_buf(),
+                fx.base.clone(),
+                fx.delta.delta_commit.clone(),
+            );
+            let landed = tokio::task::spawn_blocking(move || {
+                cairn_vcs::publish_logical_head_recorded(
+                    &store,
+                    "feature",
+                    &base,
+                    &delta,
+                    None,
+                    cairn_vcs::PublicationMode::Child {
+                        description: "feat: the batch".into(),
+                    },
+                    Some("run-batch:request-1"),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fx.bookmark(), landed.head, "{label}");
+            assert_ne!(exported(), landed.head, "{label}: not exported yet");
+        }
+        let head = fx.bookmark();
+        let request = (upload != Upload::NoRequest).then(|| fx.request.clone());
+        with_settlement(&mut record, settlement(request));
+        park_record(&orch, &record).await;
+        let mut frames = orch
+            .fleet
+            .attach_reported_machine_for_test("exec-a", &[("request-1", "attempt-1")]);
+        let waves_before = opened_check_wave_count(&orch);
+        start_adopted_batch_polling(&orch);
+        let gone = "d".repeat(40);
+        orch.fleet.handle_executor_message(
+            "exec-a",
+            1,
+            result(completed(&orch, "built it", Some(&gone))),
+        );
+        while let ExecutorMessage::ReauthorizeTransfers {
+            request_id,
+            attempt_id,
+        } = next_frame(&mut frames, |frame| {
+            matches!(
+                frame,
+                ExecutorMessage::ResultAck { .. } | ExecutorMessage::ReauthorizeTransfers { .. }
+            )
+        })
+        .await
+        {
+            let transfers = match upload {
+                Upload::NotHeld => Vec::new(),
+                Upload::Refused | Upload::NoRequest => {
+                    vec![ReauthorizedTransfer::Delta(Err("pin gone".into()))]
+                }
+            };
+            orch.fleet.handle_executor_message(
+                "exec-a",
+                1,
+                ExecutorMessage::TransfersReauthorized {
+                    request_id,
+                    attempt_id,
+                    transfers,
+                },
+            );
+        }
+
+        let text = resolution(&orch).await;
+        assert!(text.contains("built it"), "{label}: {text}");
+        assert_eq!(fx.bookmark(), head, "{label}: nothing lands twice");
+        let is_error = stored_is_error(&orch.db.local, "wait-1").await.unwrap();
+        assert_eq!(is_error, landing != Landing::Landed, "{label}: {text}");
+        let named = run_commit_sha(&text);
+        let denied = text.contains("nothing it made is on the branch");
+        let reason = match upload {
+            Upload::NotHeld => "holds no delta",
+            Upload::Refused | Upload::NoRequest => "pin gone",
+        };
+        match landing {
+            Landing::Absent => {
+                assert_eq!(named, None, "{label}: {text}");
+                assert!(
+                    denied && text.contains("Re-run the batch"),
+                    "{label}: {text}"
+                );
+                assert!(text.contains(reason), "{label}: {text}");
+            }
+            Landing::Unreadable => {
+                assert_eq!(named, None, "{label}: {text}");
+                assert!(!denied, "{label}: {text}");
+                assert!(text.contains("cannot tell"), "{label}: {text}");
+                assert!(text.contains(reason), "{label}: {text}");
+            }
+            Landing::Landed => {
+                assert_eq!(named.as_deref(), Some(head.as_str()), "{label}: {text}");
+                assert!(!denied && !text.contains("Re-run"), "{label}: {text}");
+                assert_eq!(exported(), head, "{label}: the branch is exported");
+                assert!(
+                    opened_check_wave_count(&orch) > waves_before,
+                    "{label}: the landed commit's write checks start"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again() {
+    use cairn_core::internal::runs::publication::testing::{stage_upload, straddle};
+    use cairn_core_base::jj::tests::git_stdout;
+
+    let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+        eprintln!("skipping an_adopted_commit_is_published_once: jj not resolvable");
+        return;
+    };
+    let (orch, mut record) = adopting_env(&mut fx).await;
     with_settlement(
         &mut record,
         PersistedSettlement::for_test(Some("feat: the batch"), Some(fx.request.clone()), None)

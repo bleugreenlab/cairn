@@ -1142,7 +1142,7 @@ pub mod slot_publication_testing {
             node_default: None,
             default_clear_notice: None,
             machine_notes: Vec::new(),
-            prior_publication_since_ms: None,
+            prior_publication: None,
             item_count: 1,
         };
         let settled_live = settle_bound_joined_batch(
@@ -3861,7 +3861,7 @@ async fn prepare_and_run_batch(
                 status_before,
                 marker_escape: marker_escape.clone(),
                 machine_notes,
-                prior_publication_since_ms: None,
+                prior_publication: None,
                 item_count,
             };
             return off_frame(|| {
@@ -3907,7 +3907,7 @@ async fn prepare_and_run_batch(
         node_default: None,
         default_clear_notice: None,
         machine_notes,
-        prior_publication_since_ms: None,
+        prior_publication: None,
         item_count,
     };
     let suspendable = batch.may_outlive_grace();
@@ -5988,18 +5988,18 @@ fn spawn_parked_resolver(
         // WHY: a withdrawn permission hands the row back, so its release is awaited before settling;
         // otherwise a restart finds the row pending.
         durable_suspend::await_inner_wait_release(&db, &record).await;
+        let (verdict, output) = control.detached_settlement(&answer.resume_text);
         durable_suspend::drive_resolution(
             &orch,
             &db,
             &record,
-            durable_suspend::Answer::new(&answer.resume_text, answer.is_error),
+            durable_suspend::Answer::settled_batch(&answer.resume_text, answer.is_error, &verdict),
             false,
         )
         .await;
         control
             .ledger
             .end(ledger::End::Resumed, None, Some(answer.resume_text.len()));
-        let (verdict, output) = control.detached_settlement(&answer.resume_text);
         control.persist_snapshot(&db).await;
         detached::settle_after_park(&orch, &db, &control.request_id, &verdict, &output).await;
     });
@@ -9153,7 +9153,7 @@ pub mod host_batch_testing {
             node_default: None,
             default_clear_notice: None,
             machine_notes: Vec::new(),
-            prior_publication_since_ms: None,
+            prior_publication: None,
             item_count: 0,
         };
         let batch = HostBatch {

@@ -692,8 +692,8 @@ pub struct AvailableDelta {
 }
 
 // WHY: Only this module mints proof that a batch can publish nothing more:
-// its delta was installed and verified, or settlement won the gate and read
-// back no delta. The exemption names the batch's own job, not the branch owner.
+// its delta was installed and verified, settlement won the gate and read back
+// no delta, or an earlier process already landed the one it sealed. The exemption names the batch's own job, not the branch owner.
 #[derive(Debug, Clone)]
 pub struct SealedPublication {
     pub(crate) job_id: String,
@@ -718,14 +718,14 @@ impl SealedPublication {
         })
     }
 
-    fn verified_empty(
+    fn nothing_left(
         s: &RunBatchSettlement,
         resolution: &branch::BranchResolution,
-        request: &CellRequest,
+        request_id: &str,
     ) -> Option<Self> {
         Some(Self {
             job_id: s.run_context.as_ref()?.job_id.clone(),
-            request_id: request.request_id.clone(),
+            request_id: request_id.to_string(),
             project_id: resolution.project_id.clone(),
             store_key: strict_store_key(&resolution.repository_path)?,
             branch: resolution.rev.clone(),
@@ -1550,7 +1550,7 @@ pub async fn delta_barrier(
     (barrier.drained, landed)
 }
 
-type RoutedPublication = Result<(SlotPublication, RunnerPublicationTarget), SlotPublicationError>;
+type RoutedPublication = Result<SlotPublication, SlotPublicationError>;
 
 fn not_in_store(delta: &crate::fleet::MutationDelta, error: String) -> SlotPublicationError {
     SlotPublicationError::NotInStore {
@@ -1558,6 +1558,99 @@ fn not_in_store(delta: &crate::fleet::MutationDelta, error: String) -> SlotPubli
         error,
         upload_staged: false,
     }
+}
+
+// WHY: The landing is recognised without the delta, whose objects the machine and this repository
+// may both have dropped. A follow-up that fails is reported beside the commit, never instead of it.
+async fn recover_earlier_landing(
+    orch: &Orchestrator,
+    s: &RunBatchSettlement,
+    resolution: &branch::BranchResolution,
+    delta: &crate::fleet::MutationDelta,
+    job_id: Option<&str>,
+    operation: &str,
+) -> Option<(SlotPublication, Option<SealedPublication>)> {
+    let prior = s.prior_publication.as_ref()?;
+    let key = publication_key(&prior.request_id);
+    let head = keyed_landing(
+        &resolution.repository_path,
+        &resolution.rev,
+        key.clone(),
+        prior.since_ms,
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let sealed = SealedPublication::nothing_left(s, resolution, &prior.request_id);
+    let recovered: Result<Option<SlotPublicationOutcome>, PublishFailure> = async {
+        let no_lock = || "the branch's store has no lock to publish under".to_string();
+        let store = s.store_lock.as_deref();
+        let _reservation = orch
+            .reserve_branches(
+                store.ok_or_else(no_lock)?,
+                &[resolution.rev.as_str()],
+                operation,
+                STORE_LOCK_TIMEOUT,
+            )
+            .await?;
+        let guard = acquire_store_lock(
+            orch,
+            store,
+            crate::orchestrator::StoreLockClass::Foreground,
+            operation,
+            STORE_LOCK_TIMEOUT,
+        )
+        .await?
+        .ok_or_else(no_lock)?;
+        let trace = guard.trace();
+        recover_prior_publication(
+            orch,
+            &DeltaPublication {
+                repository: &resolution.object_repository_path,
+                store_dir: &resolution.repository_path,
+                project_id: &resolution.project_id,
+                branch: &resolution.rev,
+                base_commit: &delta.base_commit,
+                delta_commit: &delta.delta_commit,
+                message: "",
+                author: None,
+                job_id,
+                run_id: s.request.run_id.as_deref(),
+                trace: Some(&trace),
+                admission: crate::orchestrator::BatchAdmission::of(sealed.as_ref()),
+                key: Some(key),
+                prior_since_ms: Some(prior.since_ms),
+            },
+        )
+        .await
+    }
+    .await;
+    let outcome = match recovered {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => SlotPublicationOutcome::PublishedEarlier {
+            head,
+            export: Err("its landing could not be read a second time".into()),
+        },
+        Err(failure) => SlotPublicationOutcome::PublishedEarlier {
+            head,
+            export: Err(match failure {
+                PublishFailure::Failed(error) => error,
+                PublishFailure::Retired(retired) => retired.to_string(),
+                PublishFailure::Conflicted { head, .. } => format!("the branch moved to {head}"),
+            }),
+        },
+    };
+    let consume_receipt = delta
+        .upload_receipt
+        .as_ref()
+        .is_some_and(|receipt| orch.object_plane.staged_delta(receipt).is_some());
+    Some((
+        SlotPublication {
+            consume_receipt,
+            outcome,
+        },
+        sealed,
+    ))
 }
 
 pub(crate) async fn logical_commit_barrier(
@@ -1580,8 +1673,9 @@ pub(crate) async fn logical_commit_barrier(
         .as_ref()
         .map(|context| context.job_id.as_str());
     let Some(delta) = delta else {
-        let sealed =
-            request.and_then(|request| SealedPublication::verified_empty(s, resolution, request));
+        let sealed = request.and_then(|request| {
+            SealedPublication::nothing_left(s, resolution, &request.request_id)
+        });
         let key = PreparationKey {
             project_id: &resolution.project_id,
             branch: &resolution.rev,
@@ -1591,6 +1685,22 @@ pub(crate) async fn logical_commit_barrier(
         let barrier = prepared_barrier(orch, store, OPERATION, true, key, None).await;
         return (None, barrier.drained, sealed);
     };
+    let publisher = request
+        .and_then(|request| request.owner.as_ref())
+        .and_then(|owner| owner.job_id.as_deref())
+        .or(owner_job_id);
+    if let Some((publication, sealed)) =
+        recover_earlier_landing(orch, s, resolution, delta, publisher, OPERATION).await
+    {
+        let key = PreparationKey {
+            project_id: &resolution.project_id,
+            branch: &resolution.rev,
+            owner_job_id,
+            sealed: sealed.as_ref(),
+        };
+        let barrier = prepared_barrier(orch, store, OPERATION, true, key, None).await;
+        return (Some(Ok(publication)), barrier.drained, sealed);
+    }
     let prepared = match (store, request) {
         (Some(_), Some(request)) => match resolve_runner_publication_target(resolution, request) {
             Ok(target) => {
@@ -1598,7 +1708,8 @@ pub(crate) async fn logical_commit_barrier(
                 {
                     Ok(mut slot) => {
                         slot.run_id = s.request.run_id.clone();
-                        slot.prior_since_ms = s.prior_publication_since_ms;
+                        slot.prior_since_ms =
+                            s.prior_publication.as_ref().map(|prior| prior.since_ms);
                         Ok((target, slot, request))
                     }
                     Err(error) => Err(error),
@@ -1634,11 +1745,7 @@ pub(crate) async fn logical_commit_barrier(
                 },
             )
             .await;
-            let routed = match landed {
-                Ok(publication) => Ok((publication, target)),
-                Err(error) => Err(error),
-            };
-            (Some(routed), drained, sealed)
+            (Some(landed), drained, sealed)
         }
         Err(failed) => {
             let key = PreparationKey {

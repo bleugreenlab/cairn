@@ -461,15 +461,6 @@ fn unplaced_wait(condition: &Condition) -> Option<String> {
     detached::live_control(request_id)?.unplaced_wait()
 }
 
-fn is_detached_for_message(resolution: Option<&str>) -> bool {
-    resolution
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .is_some_and(|value| {
-            value.get("outcome").and_then(serde_json::Value::as_str)
-                == Some(DETACHED_FOR_MESSAGE_OUTCOME)
-        })
-}
-
 pub(crate) fn steer_parked_waits(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -2173,15 +2164,16 @@ async fn resolve_inner(
 ) -> Result<(), String> {
     let result = answer.text;
     let (id, out, is_error) = (r.id.clone(), result.to_string(), answer.is_error as i64);
+    let verdict = answer.stored_verdict(&r.condition);
     let claimed = db
         .write(|c| {
-            let (id, out) = (id.clone(), out.clone());
+            let (id, out, verdict) = (id.clone(), out.clone(), verdict.clone());
             Box::pin(async move {
                 let before = wait_now(c, &id).await?;
                 let changed = c
                     .execute(
-                        "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resolution_is_error=?4 WHERE id=?1 AND state='pending'",
-                        params![id.as_str(), out, chrono::Utc::now().timestamp_millis(), is_error],
+                        "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resolution_is_error=?4,resolution_verdict=?5 WHERE id=?1 AND state='pending'",
+                        params![id.as_str(), out, chrono::Utc::now().timestamp_millis(), is_error, verdict],
                     )
                     .await?;
                 moved_if_changed(c, &before, changed, "resolving").await?;
@@ -2190,6 +2182,12 @@ async fn resolve_inner(
         })
         .await
         .map_err(|e| e.to_string())?;
+    if claimed > 0 && answer.omits_batch_standing(&r.condition) {
+        log::error!(
+            "run batch suspension {} was answered without saying whether its batch had settled; its verdict is read from its text",
+            r.id
+        );
+    }
 
     let Some((state, stored_result, stored_successor)) = load_resolution(db, &r.id).await? else {
         return Err(format!("suspension disappeared: {}", r.id));
@@ -2425,7 +2423,7 @@ pub async fn divert_to_job(
             (id.clone(), job_id.clone(), run_id.clone(), condition.clone());
         Box::pin(async move {
             let mut rows = c.query(
-                "SELECT state,resolution_json,successor_turn_id FROM agent_waits WHERE id=?1",
+                "SELECT state,resolution_json,successor_turn_id,resolution_verdict FROM agent_waits WHERE id=?1",
                 params![id.clone()],
             ).await?;
             let Some(row) = rows.next().await? else {
@@ -2434,11 +2432,11 @@ pub async fn divert_to_job(
             let state = row.text(0)?;
             let resolution = row.opt_text(1)?;
             let successor = row.opt_text(2)?;
+            let settled = row.opt_text(3)?;
             drop(rows);
             if state != "resolving" || successor.is_some() || is_abandonment(resolution.as_deref()) {
                 return Ok(None);
             }
-            let steered = is_detached_for_message(resolution.as_deref());
             let now = chrono::Utc::now().timestamp_millis();
             detached::insert_converted(
                 c,
@@ -2459,12 +2457,12 @@ pub async fn divert_to_job(
             if resolved > 0 {
                 let _ = cairn_db::stored_status::jobs::add_open_cairn_waits(c, &job_id, -1).await?;
             }
-            Ok(Some(steered))
+            Ok(Some(settled))
         })
     })
     .await
     .map_err(|e| e.to_string())?;
-    let Some(steered) = diverted else {
+    let Some(settled) = diverted else {
         return Ok(());
     };
     call_batches::announce(orch, &r.job_id);
@@ -2473,15 +2471,8 @@ pub async fn divert_to_job(
         r.id,
         r.job_id
     );
-    if replay && !steered {
-        detached::settle_and_deliver(
-            orch,
-            db,
-            &request_id,
-            &detached::verdict_from_text(result),
-            result,
-        )
-        .await;
+    if let Some(verdict) = settled.filter(|_| replay) {
+        detached::settle_and_deliver(orch, db, &request_id, &verdict, result).await;
     }
     Ok(())
 }
@@ -3537,11 +3528,58 @@ async fn finish_stopped_request_delivery(
 pub struct Answer<'a> {
     pub(crate) text: &'a str,
     pub(crate) is_error: bool,
+    batch: BatchStanding<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BatchStanding<'a> {
+    Unstated,
+    Settled(&'a str),
+    Running,
 }
 
 impl<'a> Answer<'a> {
     pub fn new(text: &'a str, is_error: bool) -> Self {
-        Self { text, is_error }
+        Self {
+            text,
+            is_error,
+            batch: BatchStanding::Unstated,
+        }
+    }
+
+    pub fn settled_batch(text: &'a str, is_error: bool, verdict: &'a str) -> Self {
+        Self {
+            text,
+            is_error,
+            batch: BatchStanding::Settled(verdict),
+        }
+    }
+
+    pub fn running_batch(text: &'a str) -> Self {
+        Self {
+            text,
+            is_error: false,
+            batch: BatchStanding::Running,
+        }
+    }
+
+    // WHY: A stored NULL reads as a batch still running, and nothing would settle one that has
+    // ended, so an answer that does not say is recorded as settled.
+    fn stored_verdict(&self, condition: &Condition) -> Option<String> {
+        match (condition, self.batch) {
+            (Condition::RunBatch { .. }, BatchStanding::Settled(verdict)) => {
+                Some(verdict.to_string())
+            }
+            (Condition::RunBatch { .. }, BatchStanding::Unstated) => {
+                Some(detached::verdict_from_text(self.text))
+            }
+            _ => None,
+        }
+    }
+
+    fn omits_batch_standing(&self, condition: &Condition) -> bool {
+        matches!(condition, Condition::RunBatch { .. })
+            && matches!(self.batch, BatchStanding::Unstated)
     }
 }
 
@@ -4862,15 +4900,12 @@ pub async fn reconcile(orch: &Orchestrator) {
                     Some(result) => result,
                     None => resolution_after_restart(&owned_orch, &owned_db, &record).await,
                 };
-                drive_claimed(
-                    &owned_orch,
-                    &owned_db,
-                    &record,
-                    Answer::from(&result),
-                    true,
-                    &guard,
-                )
-                .await;
+                let verdict = detached::verdict_from_text(&result);
+                let answer = match &record.condition {
+                    Condition::RunBatch { .. } => Answer::settled_batch(&result, false, &verdict),
+                    _ => Answer::from(&result),
+                };
+                drive_claimed(&owned_orch, &owned_db, &record, answer, true, &guard).await;
             });
         }
     }
