@@ -329,6 +329,7 @@ pub(super) async fn apply_projects_create(
     }
 
     cairn_core::projects::library_trust::refresh(&orch.db, principal).await?;
+    cairn_core::threads::root::route_initial_provider(orch, &project.id).await;
     emit_db_change(orch, "insert");
     Ok(format!("Created project {key}"))
 }

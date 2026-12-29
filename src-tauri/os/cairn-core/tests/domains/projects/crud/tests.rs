@@ -1,9 +1,7 @@
 use cairn_core::models::CreateProject;
 use cairn_core::projects::crud::*;
 use cairn_core_base::project_config_store::ProjectConfigStore;
-use cairn_core_base::projects::crud::{
-    create_db, get_db, seed_workspace_project_db, unhide_workspace_project_db,
-};
+use cairn_core_base::projects::crud::{create_db, get_db, unhide_workspace_project_db};
 use cairn_core_base::services::Clock;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::path::Path;
@@ -297,11 +295,16 @@ async fn workspace_creation_bootstraps_plain_and_unborn_without_checkout_config(
             &["log", "-1", "--format=%B", "refs/heads/config"],
         );
         assert!(message.contains("creation-test"), "{message}");
-        assert!(db
-            .query_opt_text("SELECT id FROM threads WHERE project_id = ?1", (id,))
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT group_concat(name) FROM threads WHERE project_id = ?1",
+                (id,)
+            )
             .await
             .unwrap()
-            .is_none());
+            .as_deref(),
+            Some("root")
+        );
     }
 }
 
@@ -1107,6 +1110,63 @@ async fn seed_workspace_project_is_visible_and_idempotent() {
             .unwrap(),
         Some(1)
     );
+}
+
+async fn root_threads(db: &LocalDb, project_id: &str) -> usize {
+    cairn_core_base::threads::queries::list(db, project_id)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|thread| thread.is_root)
+        .count()
+}
+
+#[tokio::test]
+async fn a_new_project_and_a_fresh_workspace_are_born_with_a_root_thread() {
+    let db = migrated_db().await;
+    let project = create(
+        &db,
+        &FixedClock,
+        CreateProject {
+            upstream: None,
+            config_source: cairn_core::models::CreateProjectConfigSource::InTree,
+            id: None,
+            name: "Born".into(),
+            key: "born".into(),
+            repo_path: String::new(),
+        },
+        None,
+        None,
+        "test-device",
+    )
+    .await
+    .unwrap();
+    assert_eq!(root_threads(&db, &project.id).await, 1);
+    delete_db(&db, &project.id, "test-device").await.unwrap();
+    assert_eq!(
+        db.query_opt_i64("SELECT count(*) FROM threads", ())
+            .await
+            .unwrap(),
+        Some(0),
+        "deleting the project takes its root thread with it"
+    );
+
+    for _ in 0..2 {
+        seed_workspace_project_db(&db, &FixedClock, Path::new("/tmp/cairn-home"))
+            .await
+            .unwrap();
+        assert_eq!(root_threads(&db, "workspace").await, 1);
+    }
+}
+
+#[tokio::test]
+async fn booting_an_existing_workspace_leaves_its_root_to_the_operator() {
+    let db = migrated_db().await;
+    insert_legacy_workspace_project(&db).await;
+    seed_workspace_project_db(&db, &FixedClock, Path::new("/tmp/cairn-home"))
+        .await
+        .unwrap();
+    assert_eq!(root_threads(&db, "workspace").await, 0);
 }
 
 async fn insert_legacy_workspace_project(db: &LocalDb) {

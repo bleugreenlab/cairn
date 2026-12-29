@@ -3,7 +3,7 @@ use crate::error::CairnError;
 use crate::models::CreateProject;
 use cairn_config::project_source::ConfigSourceKind;
 use cairn_core_base::projects::crud::{
-    create_db_with_default_branch, get_db, list_db, seed_default_branch_db,
+    get_db, insert_project_conn, list_db, seed_default_branch_db, seed_workspace_project_conn,
 };
 use cairn_core_base::services::Clock;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -13,6 +13,58 @@ use std::path::Path;
 pub struct StoreInit<'a> {
     pub jj_binary_path: &'a str,
     pub config_dir: &'a Path,
+}
+
+async fn insert_with_root(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    input: &CreateProject,
+    default_branch: &str,
+    config_source: ConfigSourceKind,
+) -> Result<DbProject, CairnError> {
+    let id = input
+        .id
+        .clone()
+        .unwrap_or_else(cairn_common::ids::mint_local);
+    let now = clock.now();
+    db.write(|conn| {
+        let (id, input, default_branch) = (id.clone(), input.clone(), default_branch.to_string());
+        Box::pin(async move {
+            insert_project_conn(conn, &id, &input, &default_branch, config_source, now).await?;
+            crate::threads::root::birth_conn(conn, &id, now).await?;
+            Ok(())
+        })
+    })
+    .await?;
+    get_db(db, &id).await?.ok_or_else(|| CairnError::NotFound {
+        entity: "project",
+        id,
+    })
+}
+
+pub async fn seed_workspace_project_db(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    repo_path: &Path,
+) -> Result<(), CairnError> {
+    let now = clock.now();
+    let repo_path = repo_path.to_string_lossy().to_string();
+    db.write(|conn| {
+        let repo_path = repo_path.clone();
+        Box::pin(async move {
+            if seed_workspace_project_conn(conn, &repo_path, now).await? {
+                crate::threads::root::birth_conn(
+                    conn,
+                    crate::threads::onboarding::WORKSPACE_PROJECT_ID,
+                    now,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(())
 }
 
 pub async fn create(
@@ -152,8 +204,7 @@ async fn create_with_source(
     } else {
         crate::config::project_settings::effective_default_branch(None, detected_branch.as_deref())
     };
-    let db_project =
-        create_db_with_default_branch(db, clock, &input, &initial_default, source_kind).await?;
+    let db_project = insert_with_root(db, clock, &input, &initial_default, source_kind).await?;
 
     if !input.repo_path.is_empty() {
         let repo_path = Path::new(&input.repo_path);
@@ -804,7 +855,7 @@ pub async fn delete_db(db: &LocalDb, id: &str, device_id: &str) -> Result<bool, 
 mod tests {
     use super::*;
 
-    use cairn_core_base::projects::crud::{create_db, seed_workspace_project_db};
+    use cairn_core_base::projects::crud::create_db;
     use cairn_core_base::services::Clock;
     use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;

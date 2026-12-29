@@ -14,10 +14,13 @@ const COLUMNS: &str = "id, project_id, name, jurisdiction, status, attention,
     (SELECT parent.name FROM threads parent WHERE parent.id = threads.parent_thread_id)";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
+    let name = row.text(2)?;
+    let parent_name = row.opt_text(12)?;
+    let is_root = cairn_db::lineage::thread_home(name.clone(), parent_name.clone()).is_root();
     Ok(Thread {
         id: row.text(0)?,
         project_id: row.text(1)?,
-        name: row.text(2)?,
+        name,
         jurisdiction: row.opt_text(3)?,
         status: ThreadStatus::parse(&row.text(4)?).map_err(DbError::Row)?,
         attention: row.text(5)?,
@@ -27,7 +30,8 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
         last_child_activity_at: row.opt_i64(9)?,
         active_child_count: row.i64(10)?,
         parent_thread_id: row.opt_text(11)?,
-        parent_name: row.opt_text(12)?,
+        parent_name,
+        is_root,
     })
 }
 

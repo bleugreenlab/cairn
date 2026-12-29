@@ -79,6 +79,8 @@ mod resolved_issue_filing_tests;
 #[cfg(test)]
 mod resource_gate_tests;
 #[cfg(test)]
+mod root_thread_tests;
+#[cfg(test)]
 pub(crate) mod thread_adoption_tests;
 #[cfg(test)]
 mod thread_move_tests;

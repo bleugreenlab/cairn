@@ -44,6 +44,14 @@ pub fn decode_act(target: Option<&str>) -> Result<CreateThreadAct, String> {
     serde_json::from_str(target).map_err(|error| format!("the thread act is unreadable: {error}"))
 }
 
+pub fn refuse_root(ask: &ThreadAsk) -> Result<(), String> {
+    crate::threads::root::refuse_name(&ask.name)?;
+    match &ask.parent {
+        Some(parent) => crate::threads::root::refuse_parent_home(parent),
+        None => Ok(()),
+    }
+}
+
 pub async fn freeze(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -62,6 +70,7 @@ pub async fn freeze(
         Some(_) => cairn_uri::thread_name::validate_child_thread_name(&ask.name)?,
         None => cairn_uri::thread_name::validate_thread_name(&ask.name)?,
     }
+    refuse_root(&ask)?;
     if let Some(definition) = ask.definition.as_deref() {
         crate::threads::resolve_thread_definition(Some(definition))?;
     }
@@ -590,6 +599,7 @@ async fn birth(
     let birth = crate::threads::crud::Birth {
         id: Some(id.clone()),
         refuse_former_address: true,
+        root: false,
         host,
     };
     let now = super::now();
@@ -718,6 +728,7 @@ pub(crate) async fn deliver_birth(orch: &Orchestrator, payload: &Value) -> Resul
         "db-change",
         crate::notify::thread_db_change(&thread, "insert"),
     );
+    crate::threads::route_initial_provider(orch, &thread.id).await;
     if birth_opening(payload).is_some() && thread.status.is_active() {
         let job = crate::threads::ensure_thread_session(&db, &thread.id).await?;
         let orch = orch.clone();

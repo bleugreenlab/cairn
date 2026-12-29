@@ -5665,6 +5665,13 @@ fn continue_job_launch_locked_inner(
     if spoken.is_empty() {
         spoken.relayed(SYNTHETIC_CONTINUATION_PROMPT);
     }
+    if reseed_outcome.is_none() {
+        reseed_outcome = root_opening(orch, &owning_db, &job).map(|seed_content| ReseedOutcome {
+            new_session_id: session_id.clone(),
+            seed_content,
+            handoff: None,
+        });
+    }
     // WHY: before the prompt takes the seed, because storing can replace it. A fresh timestamp could
     // sort the boundary after its opening events in (created_at, rowid) order.
     record_reseed_markers(
@@ -7868,6 +7875,33 @@ pub fn session_occupancy(orch: &Orchestrator, session_id: &str) -> Option<(i64, 
             .ok()
             .flatten()?;
     Some((state.used_tokens, state.context_window?))
+}
+
+// WHY: a thread seed is composed from a transcript, so a root thread that has never run would
+// start with neither its carried-over digest nor its briefing.
+fn root_opening(orch: &Orchestrator, owning_db: &Arc<LocalDb>, job: &DbJob) -> Option<String> {
+    if job.thread_id.is_none() || job.parent_job_id.is_some() {
+        return None;
+    }
+    let opening = node_selection::has_run_on_a_provider(owning_db, &job.id).and_then(|ran| {
+        if ran {
+            return Ok(None);
+        }
+        let (orch, db, job_id) = (orch.clone(), owning_db.clone(), job.id.clone());
+        let now = orch.services.clock.now();
+        run_db(async move {
+            orch.resources()
+                .compose_root_opening(&db, &job_id, now)
+                .await
+        })
+    });
+    opening.unwrap_or_else(|error| {
+        log::warn!(
+            "Thread job {} starts without its opening briefing: {error}",
+            job.id
+        );
+        None
+    })
 }
 
 fn compose_thread_seed_blocking(

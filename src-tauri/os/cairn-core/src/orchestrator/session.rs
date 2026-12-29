@@ -1250,6 +1250,17 @@ pub struct SessionDbContext {
     project_roots: Vec<(i64, String)>,
 }
 
+impl SessionDbContext {
+    #[doc(hidden)]
+    pub fn is_root_thread_session(&self) -> bool {
+        self.clear_native_goal
+            && cairn_uri::parse_uri(&self.home_uri)
+                .as_ref()
+                .and_then(cairn_uri::thread_root)
+                .is_some_and(|(_, home)| home.is_root())
+    }
+}
+
 const PROJECT_ROOTS_SHOWN: usize = 30;
 
 #[doc(hidden)]
@@ -3483,6 +3494,13 @@ fn role_prompt_head(
                         "\nAn indented thread is a child of the thread above it and reports to it. Route to the parent unless the child's charter names the thing exactly.\n",
                     );
         }
+    }
+
+    if db_context.is_root_thread_session() {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(crate::threads::reporting::root_section());
     }
 
     if let Some(section) = db_context

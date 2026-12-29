@@ -347,6 +347,7 @@ fn chartered_options_are_active_threads_with_a_jurisdiction_carrying_a_digest() 
         definition: None,
         created_at: 1,
         updated_at: 1,
+        is_root: false,
         last_child_activity_at: None,
         active_child_count: 0,
         parent_thread_id: None,

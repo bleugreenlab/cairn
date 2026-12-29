@@ -539,7 +539,8 @@ async fn current_session(orch: &Orchestrator, thread_id: &str) -> (String, Strin
 async fn same_provider_thread_model_patch_keeps_the_native_session() {
     let orch = seeded_orch().await;
     let thread_id = seed_thread(&orch).await;
-    let before = current_session(&orch, &thread_id).await;
+    let (session, provider) = current_session(&orch, &thread_id).await;
+    assert_eq!(provider, cairn_core::threads::UNROUTED_PROVIDER);
 
     apply(&orch, &patch(serde_json::json!({ "model": "fable" })))
         .await
@@ -550,7 +551,17 @@ async fn same_provider_thread_model_patch_keeps_the_native_session() {
         Some("fable"),
         "the edit updates the job's launch model"
     );
-    assert_eq!(current_session(&orch, &thread_id).await, before);
+    let chosen = (session, "claude".to_string());
+    assert_eq!(
+        current_session(&orch, &thread_id).await,
+        chosen,
+        "choosing a model for an unopened session routes it in place"
+    );
+
+    apply(&orch, &patch(serde_json::json!({ "model": "opus" })))
+        .await
+        .unwrap();
+    assert_eq!(current_session(&orch, &thread_id).await, chosen);
 }
 
 #[tokio::test]

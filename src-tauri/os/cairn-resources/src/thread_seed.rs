@@ -148,10 +148,11 @@ pub(crate) async fn compose_thread_seed_with_policy(
     hydrate_armed_merges(orch, db, &mut children).await;
     let place = match thread_id.as_deref() {
         Some(id) => format!(
-            "{}{}{}",
+            "{}{}{}{}",
             crate::child_threads::section(db, id).await,
             crate::child_threads::requested_section(db, id).await,
-            crate::roadmaps::seed_section(db, id).await
+            crate::roadmaps::seed_section(db, id).await,
+            crate::root_briefing::section(db, id, job_id, now).await
         ),
         None => String::new(),
     };

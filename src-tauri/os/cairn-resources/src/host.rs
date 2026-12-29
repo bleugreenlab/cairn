@@ -364,6 +364,15 @@ impl ResourcePort for ResourcesHost {
         ))
     }
 
+    fn compose_root_opening<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(crate::root_briefing::opening(db, job_id, now))
+    }
+
     fn compose_replacement_seed<'a>(
         &'a self,
         orch: &'a Orchestrator,

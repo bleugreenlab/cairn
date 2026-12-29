@@ -175,6 +175,12 @@ pub trait ResourcePort: Send + Sync {
         policy: SeedPolicy,
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<ThreadSeed, String>>;
+    fn compose_root_opening<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<Option<String>, String>>;
     #[allow(clippy::too_many_arguments)]
     fn compose_replacement_seed<'a>(
         &'a self,

@@ -131,7 +131,7 @@ fn slice_json(roadmap: &Roadmap, slice: &Slice) -> Value {
     out
 }
 
-fn progress_text(roadmap: &Roadmap) -> String {
+pub(crate) fn progress_text(roadmap: &Roadmap) -> String {
     let progress = roadmap.progress();
     let mut parts = vec![format!("{}/{} done", progress.done, progress.total)];
     for (count, name) in [

@@ -333,7 +333,10 @@ fn select_host_model(
     .map_err(|refusal| refusal.context(format!("{agent_id} cannot launch")))
 }
 
-fn has_run_on_a_provider(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
+pub(super) fn has_run_on_a_provider(
+    owning_db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<bool, String> {
     let job_id = job_id.to_string();
     run_db({
         let db = owning_db.clone();

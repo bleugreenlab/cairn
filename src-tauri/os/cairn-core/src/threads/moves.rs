@@ -250,6 +250,7 @@ fn validate_requested_name(input: &MoveThread) -> Result<(), CairnError> {
             Some(_) => cairn_uri::thread_name::validate_child_thread_name(name),
             None => cairn_uri::thread_name::validate_thread_name(name),
         }
+        .and_then(|()| super::root::refuse_name(name))
         .map_err(CairnError::Internal)?;
     }
     Ok(())
@@ -308,6 +309,8 @@ async fn move_conn(
     let previous = cairn_core_base::threads::queries::get_conn(conn, &input.id)
         .await?
         .ok_or_else(|| DbError::Row("thread not found".into()))?;
+    super::root::refuse_move(&previous)
+        .map_err(|error| DbError::Row(format!("{error}. Nothing changed.")))?;
     let old_uri = thread_uri_conn(conn, &previous.id).await?;
     let old_parent_uri = match previous.parent_thread_id.as_deref() {
         Some(parent) => Some(thread_uri_conn(conn, parent).await?),
@@ -334,6 +337,8 @@ async fn move_conn(
         let parent = cairn_core_base::threads::queries::get_conn(conn, parent_id)
             .await?
             .ok_or_else(|| DbError::Row("the parent thread does not exist".into()))?;
+        super::root::refuse_parent(&parent)
+            .map_err(|error| DbError::Row(format!("{error}. Nothing changed.")))?;
         let parent_uri = thread_uri_conn(conn, parent_id).await?;
         if parent.project_id != previous.project_id {
             return Err(DbError::Row(format!(

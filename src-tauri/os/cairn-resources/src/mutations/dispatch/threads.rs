@@ -1252,6 +1252,8 @@ pub(super) async fn dispatch(
                 .map_err(|e| build_failure(index, item, e))?;
             match mode {
                 ChangeMode::Delete => {
+                    cairn_core::threads::root::refuse_delete(&thread)
+                        .map_err(|e| build_failure(index, item, e))?;
                     if dry_run {
                         format!("Would delete thread {project}/{name}")
                     } else {
@@ -1414,6 +1416,12 @@ pub(super) async fn dispatch(
                         .map(cairn_db::models::ThreadStatus::parse)
                         .transpose()
                         .map_err(|e| build_failure(index, item, e))?;
+                    cairn_core::threads::root::refuse_edit(
+                        &thread,
+                        payload.get("name").and_then(|v| v.as_str()),
+                        status,
+                    )
+                    .map_err(|e| build_failure(index, item, e))?;
                     if let Some(definition) = payload.get("definition").and_then(|v| v.as_str()) {
                         cairn_core::threads::resolve_thread_definition(Some(definition))
                             .map_err(|e| build_failure(index, item, e))?;
@@ -1764,6 +1772,7 @@ async fn file_thread_request(
     applied_data: &mut Option<serde_json::Value>,
 ) -> ResourceMutationResult<String> {
     use cairn_core::operator_requests::create_thread;
+    create_thread::refuse_root(&ask).map_err(|e| build_failure(index, item, e))?;
     if dry_run {
         let home = match &ask.parent {
             Some(parent) => cairn_uri::ThreadHome::nested(parent.path(), ask.name.clone()),

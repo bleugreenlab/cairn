@@ -16,6 +16,7 @@ fn test_thread(name: &str) -> models::Thread {
         definition: None,
         created_at: 1000,
         updated_at: 2000,
+        is_root: false,
         last_child_activity_at: None,
         active_child_count: 0,
         parent_thread_id: None,

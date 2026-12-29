@@ -104,6 +104,10 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "writes",
 ];
 
+// WHY: absent from RESERVED_PROJECT_SEGMENTS because the parser refuses those as
+// threads, and `cairn://p/<P>/root` is a thread. The thread lifecycle reserves it.
+pub const ROOT_THREAD_NAME: &str = "root";
+
 pub fn validate_child_thread_name(name: &str) -> Result<(), String> {
     if RESERVED_THREAD_SEGMENTS.contains(&name) {
         return Err(format!(

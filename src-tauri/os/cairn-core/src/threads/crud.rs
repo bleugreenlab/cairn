@@ -212,7 +212,7 @@ pub async fn create_with_admission(
         )?);
     }
     let host = prepare_host(orch, db, &input).await?;
-    create_prepared(
+    let thread = create_prepared(
         db,
         input,
         Birth {
@@ -220,13 +220,16 @@ pub async fn create_with_admission(
             ..Birth::default()
         },
     )
-    .await
+    .await?;
+    super::route_initial_provider(orch, &thread.id).await;
+    Ok(thread)
 }
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Birth {
     pub id: Option<String>,
     pub refuse_former_address: bool,
+    pub root: bool,
     pub host: Option<crate::execution::jobs::PreparedHost>,
 }
 
@@ -275,6 +278,7 @@ pub(crate) fn validate_create(input: &CreateThread) -> Result<(), CairnError> {
             validate_thread_name(name)
         }
         .map_err(CairnError::Internal)?;
+        super::root::refuse_name(name).map_err(CairnError::Internal)?;
     }
     if input.parent_thread_id.is_some() && input.name.is_none() {
         return Err(CairnError::Internal(
@@ -320,6 +324,9 @@ pub(crate) async fn birth_conn(
         Some(name) => name,
         None => allocate_placeholder_name(conn, &input.project_id, now).await?,
     };
+    if !birth.root {
+        super::root::refuse_name(&name).map_err(DbError::Row)?;
+    }
     if let Some(parent_id) = input.parent_thread_id.as_deref() {
         let parent = get_conn(conn, parent_id)
             .await?
@@ -329,6 +336,7 @@ pub(crate) async fn birth_conn(
                 "a child thread lives in its parent's project".into(),
             ));
         }
+        super::root::refuse_parent(&parent).map_err(DbError::Row)?;
         if parent.parent_thread_id.is_some() {
             return Err(DbError::Row(format!(
                             "thread '{}' is itself a child thread, and child threads are one level deep: it cannot have child threads of its own",
@@ -476,6 +484,8 @@ pub async fn update_by(
             let previous = get_conn(conn, &id)
                 .await?
                 .ok_or_else(|| DbError::Row("thread not found".into()))?;
+            super::root::refuse_edit(&previous, input_name.as_deref(), input_status)
+                .map_err(DbError::Row)?;
             let name = input_name.unwrap_or_else(|| previous.name.clone());
             let jurisdiction =
                 input_jurisdiction.unwrap_or_else(|| previous.jurisdiction.clone());
@@ -642,6 +652,9 @@ pub async fn delete(
             let device_id = device_id.clone();
             let process_state = process_state.clone();
             Box::pin(async move {
+                if let Some(thread) = get_conn(conn, &id).await? {
+                    super::root::refuse_delete(&thread).map_err(DbError::Row)?;
+                }
                 let parent = conn
                     .query(
                         "SELECT parent_thread_id FROM threads WHERE id = ?1",

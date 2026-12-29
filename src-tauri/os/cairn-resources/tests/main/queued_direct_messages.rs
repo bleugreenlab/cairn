@@ -191,7 +191,7 @@ async fn node_messages_append_routes_like_bare_node() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn workspace_general_accepts_a_cross_project_append_after_boot() {
-    use cairn_core_base::projects::crud::seed_workspace_project_db;
+    use cairn_core::projects::crud::seed_workspace_project_db;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::RowExt;
 

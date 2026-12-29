@@ -357,6 +357,103 @@ pub(super) mod tests {
         );
     }
 
+    async fn unmodelled_root() -> (Orchestrator, Arc<LocalDb>, String, String) {
+        let orch = crate::execution::armed(bare_orchestrator().await);
+        let agents = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("thread.md"),
+            "---\nname: Thread\ndescription: Holds a topic\nmodels: [lg]\n---\nHold the topic.\n",
+        )
+        .unwrap();
+        let db = orch.db.local.clone();
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let root = cairn_core::threads::root::initialize(
+            &db,
+            "p",
+            cairn_core::threads::root::RootSource::Fresh,
+        )
+        .await
+        .unwrap()
+        .thread;
+        let session = cairn_core::threads::crud::session_job_id(&db, &root.id)
+            .await
+            .unwrap()
+            .unwrap();
+        (orch, db, root.id, session)
+    }
+
+    async fn session_provider(db: &LocalDb, job_id: &str) -> String {
+        db.query_opt_text(
+            "SELECT s.backend FROM jobs j JOIN sessions s ON s.id = j.current_session_id
+              WHERE j.id = ?1",
+            params![job_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_root_thread_born_with_no_provider_claims_none_and_launches_once_one_is_added() {
+        use cairn_core::threads::{route_initial_provider, UNROUTED_PROVIDER};
+        let (orch, db, root, session) = unmodelled_root().await;
+        orch.update_settings(UpdateSettings {
+            enabled_providers: Some(vec!["ollama".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        route_initial_provider(&orch, &root).await;
+        assert_eq!(session_provider(&db, &session).await, UNROUTED_PROVIDER);
+
+        let refusal = launch(&orch, &db, &session).unwrap_err();
+        assert!(!refusal.trim().is_empty());
+        assert_eq!(job(&db, &session).model, None, "a refusal pins nothing");
+        assert_eq!(session_provider(&db, &session).await, UNROUTED_PROVIDER);
+
+        let member = format!("ollama/{OLLAMA_TAG}");
+        orch.update_settings(UpdateSettings {
+            models: Some(ladder(&[(member.as_str(), "lg")])),
+            ..Default::default()
+        })
+        .unwrap();
+        orch.seed_model_catalog_for_test(ProviderModelCatalog {
+            backend: "ollama".into(),
+            models: vec![chat(OLLAMA_TAG)],
+            options: Vec::new(),
+            refreshed_at: Some(1),
+            error: None,
+        });
+        assert_eq!(
+            model_ref(&launch(&orch, &db, &session).unwrap().chosen),
+            member
+        );
+        assert_eq!(session_provider(&db, &session).await, "ollama");
+    }
+
+    #[tokio::test]
+    async fn an_unmodelled_thread_defaults_to_its_pools_provider_and_the_first_turn_routes_again() {
+        let (orch, db, root, session) = unmodelled_root().await;
+        serve_only_ollama(&orch);
+        cairn_core::threads::route_initial_provider(&orch, &root).await;
+        assert_eq!(session_provider(&db, &session).await, "ollama");
+        assert_eq!(job(&db, &session).model, None);
+        assert!(orch.job_selection(&session).unwrap().is_none());
+
+        serve_claude_and_codex(&orch, codex_on_top());
+        assert_eq!(
+            model_ref(&launch(&orch, &db, &session).unwrap().chosen),
+            "codex/gpt-5.6-sol"
+        );
+        assert_eq!(session_provider(&db, &session).await, "codex");
+    }
+
     #[tokio::test]
     async fn a_known_off_provider_pair_is_not_saved() {
         let (orch, db, _repo) = execution(two_makers(), &[("build-1", None, None)]).await;

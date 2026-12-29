@@ -13,6 +13,7 @@ pub mod namespace;
 pub mod onboarding;
 pub mod record;
 pub mod reporting;
+pub mod root;
 pub mod search_rows;
 pub mod store_import;
 #[cfg(any(test, feature = "test-utils"))]
@@ -219,6 +220,59 @@ pub fn thread_artifact_refusal(name: Option<&str>) -> String {
     }
 }
 
+// WHY: sessions.backend is NOT NULL and defaults to 'claude', and a session born without a
+// model has no provider until the first launch selects one.
+pub const UNROUTED_PROVIDER: &str = "unrouted";
+
+// WHY: writes no model or selection, so the first turn still chooses from what is available then.
+pub async fn route_initial_provider(orch: &crate::orchestrator::Orchestrator, thread_id: &str) {
+    if let Err(error) = try_route_initial_provider(orch, thread_id).await {
+        log::info!("thread {thread_id} starts with no provider routed: {error}");
+    }
+}
+
+async fn try_route_initial_provider(
+    orch: &crate::orchestrator::Orchestrator,
+    thread_id: &str,
+) -> Result<(), String> {
+    let db = &orch.db.local;
+    let Some(job_id) = crud::session_job_id(db, thread_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let waiting = db
+        .query_opt_i64(
+            "SELECT 1 FROM jobs j JOIN sessions s ON s.id = j.current_session_id
+              WHERE j.id = ?1 AND j.model IS NULL AND s.backend = ?2",
+            cairn_db::turso::params![job_id.as_str(), UNROUTED_PROVIDER],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if waiting.is_none() {
+        return Ok(());
+    }
+    let (probe_orch, probe_job) = (orch.clone(), job_id.clone());
+    let probe = tokio::task::spawn_blocking(move || {
+        crate::execution::jobs::probe_launch(&probe_orch, &probe_job)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let Some(backend) = probe.backend else {
+        return Ok(());
+    };
+    db.execute(
+        "UPDATE sessions SET backend = ?1
+          WHERE id = (SELECT current_session_id FROM jobs WHERE id = ?2 AND model IS NULL)
+            AND backend = ?3 AND backend_id IS NULL AND status = 'open'",
+        cairn_db::turso::params![backend.as_str(), job_id.as_str(), UNROUTED_PROVIDER],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub async fn ensure_thread_session_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -279,7 +333,7 @@ pub async fn ensure_thread_session_conn(
                 job_id.as_str(),
                 model
                     .map(|selection| selection.backend.as_str())
-                    .unwrap_or("claude"),
+                    .unwrap_or(UNROUTED_PROVIDER),
                 now
             ],
         )

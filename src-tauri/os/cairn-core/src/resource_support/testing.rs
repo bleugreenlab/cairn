@@ -203,6 +203,14 @@ impl ResourcePort for ResourceTripwire {
     ) -> BoxFuture<'a, Result<ThreadSeed, String>> {
         tripped("compose_thread_seed_with_policy")
     }
+    fn compose_root_opening<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: i64,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
     fn compose_replacement_seed<'a>(
         &'a self,
         _: &'a Orchestrator,
@@ -466,6 +474,14 @@ impl ResourcePort for EventSeedResourcePort {
         observer: &'a WorkObserver,
     ) -> BoxFuture<'a, Result<ThreadSeed, String>> {
         ResourceTripwire.compose_thread_seed_with_policy(orch, db, job_id, now, policy, observer)
+    }
+    fn compose_root_opening<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        job_id: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        ResourceTripwire.compose_root_opening(db, job_id, now)
     }
     fn compose_replacement_seed<'a>(
         &'a self,

@@ -4522,10 +4522,28 @@ impl Orchestrator {
         for backend_name in backends {
             self.refresh_provider_model_catalog_blocking(&backend_name);
         }
+        self.model_catalog_refreshed();
+    }
+
+    // WHY: a fresh Workspace's root thread is born while the database opens, before any
+    // provider's models are known, so it is routed once a refresh has published them.
+    fn model_catalog_refreshed(&self) {
         let _ = self.services.emitter.emit(
             "config-changed",
             serde_json::json!({"entity_type": "model_catalog"}),
         );
+        let orch = self.clone();
+        let routed = crate::execution::jobs::run_db(async move {
+            crate::threads::root::route_initial_provider(
+                &orch,
+                crate::threads::onboarding::WORKSPACE_PROJECT_ID,
+            )
+            .await;
+            Ok(())
+        });
+        if let Err(error) = routed {
+            log::warn!("the Workspace root thread could not be routed: {error}");
+        }
     }
 
     pub async fn run_provider_model_catalog_refresh(
@@ -4573,10 +4591,7 @@ impl Orchestrator {
             for backend in &backends {
                 orch.refresh_provider_model_catalog_blocking(backend);
             }
-            let _ = orch.services.emitter.emit(
-                "config-changed",
-                serde_json::json!({"entity_type": "model_catalog"}),
-            );
+            orch.model_catalog_refreshed();
         });
     }
 }

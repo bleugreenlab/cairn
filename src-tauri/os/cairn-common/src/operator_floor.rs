@@ -561,6 +561,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Starts the operator's first-run conversation",
     ),
     fixed(
+        "initialize_root_thread",
+        OperatorCredential,
+        Evidence::Any,
+        "Creates a project's Home chat from the operator's choice of starting point",
+    ),
+    fixed(
         "update_thread",
         OperatorCredential,
         Evidence::Any,
@@ -1250,6 +1256,7 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
         ("get_latest_check_results", ProjectId("projectId"), Read),
         ("get_declared_project_checks", ProjectId("projectId"), Read),
         ("list_threads", ProjectId("projectId"), Read),
+        ("get_root_thread_state", ProjectId("projectId"), Read),
         ("list_issues", ProjectId("projectId"), Read),
         ("list_project_home", ProjectId("projectId"), Read),
         ("list_project_headlines", ProjectId("projectId"), Read),

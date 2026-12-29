@@ -10,7 +10,7 @@ async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {
     let db = Arc::new(migrated_test_db(name).await);
     let root = tempfile::tempdir().unwrap().keep();
     let services = Arc::new(TestServicesBuilder::new().build());
-    cairn_core_base::projects::crud::seed_workspace_project_db(&db, services.clock.as_ref(), &root)
+    cairn_core::projects::crud::seed_workspace_project_db(&db, services.clock.as_ref(), &root)
         .await
         .unwrap();
     let state = Arc::new(DbState::new(
@@ -36,19 +36,26 @@ async fn open_threads(db: &LocalDb) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn starting_twice_makes_one_general_thread_kicked_off_by_the_system() {
+async fn starting_twice_kicks_off_the_workspace_root_once() {
     let (db, orch) = seeded("onboarding-start-twice").await;
-    assert!(find(&db).await.unwrap().is_none());
-    assert_eq!(open_threads(&db).await, 0);
+    assert_eq!(open_threads(&db).await, 1, "a fresh workspace has its root");
+    assert!(
+        find(&db).await.unwrap().is_none(),
+        "a root nobody has written to is not a finished first run"
+    );
 
     let first = start(&orch, &db).await.unwrap();
-    assert!(first.created);
-    assert_eq!(first.thread.name, THREAD_NAME);
+    assert!(!first.created);
+    assert!(first.thread.is_root);
     assert_eq!(first.thread.definition, None);
     let second = start(&orch, &db).await.unwrap();
     assert!(!second.created);
     assert_eq!(second.thread.id, first.thread.id);
     assert_eq!(open_threads(&db).await, 1);
+    assert_eq!(
+        find(&db).await.unwrap().map(|thread| thread.id),
+        Some(first.thread.id.clone())
+    );
 
     assert_eq!(
         kickoffs(&db, &first.thread.id).await,
@@ -116,7 +123,21 @@ async fn a_general_thread_left_without_its_kickoff_gets_it_on_the_next_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_renamed_general_thread_is_still_the_one_started() {
     let (db, orch) = seeded("onboarding-renamed").await;
+    let general = cairn_core::threads::crud::create(
+        &db,
+        CreateThread {
+            project_id: WORKSPACE_PROJECT_ID.to_string(),
+            name: Some(THREAD_NAME.to_string()),
+            jurisdiction: None,
+            definition: None,
+            model: None,
+            parent_thread_id: None,
+        },
+    )
+    .await
+    .unwrap();
     let first = start(&orch, &db).await.unwrap();
+    assert_eq!(first.thread.id, general.id);
     cairn_core::threads::crud::update(
         &db,
         cairn_core::models::UpdateThread {
@@ -134,5 +155,5 @@ async fn a_renamed_general_thread_is_still_the_one_started() {
     assert!(!again.created);
     assert_eq!(again.thread.id, first.thread.id);
     assert_eq!(again.thread.name, "first-steps");
-    assert_eq!(open_threads(&db).await, 1);
+    assert_eq!(open_threads(&db).await, 2);
 }

@@ -76,6 +76,19 @@ pub async fn apply_for_job(
         return Ok(false);
     };
 
+    if session.backend == crate::threads::UNROUTED_PROVIDER && session.backend_id.is_none() {
+        db.execute(
+            "UPDATE sessions SET backend = ?1 WHERE id = ?2 AND backend_id IS NULL",
+            (to_backend.to_string(), session.id.clone()),
+        )
+        .await
+        .map_err(|error| format!("Failed to route the job's unopened session: {error}"))?;
+        if let Some(model) = model.unwritten() {
+            set_job_model(db, job_id, model).await?;
+        }
+        return Ok(false);
+    }
+
     let active_run_id = db
         .query_text(
             "SELECT id FROM runs WHERE job_id = ?1 AND status IN ('starting', 'live')

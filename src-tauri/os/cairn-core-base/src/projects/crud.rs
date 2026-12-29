@@ -95,23 +95,29 @@ pub async fn create_db(
     if input.config_source != cairn_db::models::CreateProjectConfigSource::InTree {
         return Err(CairnError::Internal("Database-only project creation requires explicit configSource: in_tree; Workspace creation requires an authenticated principal and the workspace creation API".into()));
     }
-    create_db_with_default_branch(db, clock, input, "main", ConfigSourceKind::InTree).await
+    let id = input.id.clone().unwrap_or_else(ids::mint_local);
+    let now = clock.now();
+    db.write(|conn| {
+        let (id, input) = (id.clone(), input.clone());
+        Box::pin(async move {
+            insert_project_conn(conn, &id, &input, "main", ConfigSourceKind::InTree, now).await
+        })
+    })
+    .await?;
+    get_db(db, &id).await?.ok_or_else(|| CairnError::NotFound {
+        entity: "project",
+        id,
+    })
 }
 
-pub async fn create_db_with_default_branch(
-    db: &LocalDb,
-    clock: &dyn Clock,
+pub async fn insert_project_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    id: &str,
     input: &CreateProject,
     default_branch: &str,
     config_source: ConfigSourceKind,
-) -> Result<DbProject, CairnError> {
-    let now = clock.now() as i32;
-    let id = input.id.clone().unwrap_or_else(ids::mint_local);
-    let name = input.name.clone();
-    let key = input.key.clone();
-    let repo_path = input.repo_path.clone();
-    let repository_id = id.clone();
-    let default_branch = default_branch.to_string();
+    now: i64,
+) -> cairn_db::storage::DbResult<()> {
     let (upstream_full_name, upstream_default_branch) = match &input.upstream {
         Some(upstream) => (
             Some(upstream.full_name.clone()),
@@ -119,48 +125,27 @@ pub async fn create_db_with_default_branch(
         ),
         None => (None, None),
     };
-
-    db.write(|conn| {
-        let id = id.clone();
-        let name = name.clone();
-        let key = key.clone();
-        let repo_path = repo_path.clone();
-        let repository_id = repository_id.clone();
-        let default_branch = default_branch.clone();
-        let upstream_full_name = upstream_full_name.clone();
-        let upstream_default_branch = upstream_default_branch.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO projects(
-                    id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
-                    default_branch, next_issue_number, created_at, updated_at,
-                    is_workspace, config_source, upstream_full_name, upstream_default_branch
-                 )
-                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0, ?9, ?10, ?11)",
-                cairn_db::turso::params![
-                    id.as_str(),
-                    name.as_str(),
-                    key.as_str(),
-                    repo_path.as_str(),
-                    repository_id.as_str(),
-                    default_branch.as_str(),
-                    now,
-                    now,
-                    config_source.as_str(),
-                    upstream_full_name,
-                    upstream_default_branch,
-                ],
-            )
-            .await?;
-            Ok(())
-        })
-    })
+    conn.execute(
+        "INSERT INTO projects(
+            id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
+            default_branch, next_issue_number, created_at, updated_at,
+            is_workspace, config_source, upstream_full_name, upstream_default_branch
+         )
+         VALUES (?1, 'default', ?2, ?3, ?4, ?1, '', 1, ?5, 1, ?6, ?6, 0, ?7, ?8, ?9)",
+        cairn_db::turso::params![
+            id,
+            input.name.as_str(),
+            input.key.as_str(),
+            input.repo_path.as_str(),
+            default_branch,
+            now,
+            config_source.as_str(),
+            upstream_full_name,
+            upstream_default_branch,
+        ],
+    )
     .await?;
-
-    get_db(db, &id).await?.ok_or_else(|| CairnError::NotFound {
-        entity: "project",
-        id,
-    })
+    Ok(())
 }
 
 pub async fn owning_db(dbs: &crate::db::DbState, _id: &str) -> Result<Arc<LocalDb>, CairnError> {
@@ -248,43 +233,35 @@ pub async fn list_db(db: &LocalDb) -> Result<Vec<DbProject>, CairnError> {
     .map_err(CairnError::from)
 }
 
-pub async fn seed_workspace_project_db(
-    db: &LocalDb,
-    clock: &dyn Clock,
-    repo_path: &Path,
-) -> Result<(), CairnError> {
-    let now = clock.now() as i32;
-    let repo_path = repo_path.to_string_lossy().to_string();
-    // WHY: boot has no authenticated principal to author a project configuration store, so this
-    // workspace-library row keeps its home-backed InTree semantics.
-    db.write(|conn| {
-        let repo_path = repo_path.clone();
-        Box::pin(async move {
-            conn.execute(
-                "UPDATE projects SET key = 'ws'
-                 WHERE id = 'workspace' AND is_workspace = 1 AND key = 'WS'",
-                (),
-            )
-            .await?;
-            conn.execute(
-                "INSERT INTO projects(
-                    id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
-                    default_branch, next_issue_number, created_at, updated_at,
-                    hidden, is_workspace, config_source
-                 )
-                 SELECT 'workspace', 'default', 'Workspace', 'ws', ?1, 'workspace', '', 1,
-                        'main', 1, ?2, ?3, 0, 1, 'in_tree'
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM projects WHERE id = 'workspace' AND is_workspace = 1 AND key = 'ws'
-                 )",
-                (repo_path.as_str(), now, now),
-            )
-            .await?;
-            Ok(())
-        })
-    })
+// WHY: boot has no authenticated principal to author a project configuration store, so this
+// workspace-library row keeps its home-backed InTree semantics.
+pub async fn seed_workspace_project_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    repo_path: &str,
+    now: i64,
+) -> cairn_db::storage::DbResult<bool> {
+    conn.execute(
+        "UPDATE projects SET key = 'ws'
+         WHERE id = 'workspace' AND is_workspace = 1 AND key = 'WS'",
+        (),
+    )
     .await?;
-    Ok(())
+    let inserted = conn
+        .execute(
+            "INSERT INTO projects(
+                id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
+                default_branch, next_issue_number, created_at, updated_at,
+                hidden, is_workspace, config_source
+             )
+             SELECT 'workspace', 'default', 'Workspace', 'ws', ?1, 'workspace', '', 1,
+                    'main', 1, ?2, ?3, 0, 1, 'in_tree'
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM projects WHERE id = 'workspace' AND is_workspace = 1 AND key = 'ws'
+             )",
+            (repo_path, now, now),
+        )
+        .await?;
+    Ok(inserted > 0)
 }
 
 pub async fn team_workspace_project(team_db: &LocalDb) -> Result<Option<DbProject>, CairnError> {

@@ -1,10 +1,13 @@
 use super::{DbResult, LocalDb, RowExt, TrackedConnection};
 use turso::params;
 
+use cairn_uri::thread_name::ROOT_THREAD_NAME;
+
 // WHY: thread ids are random, so rowid breaks a tie between threads born in one second.
+// The root thread sorts last: a default recipient is a peer whenever there is one.
 const OPEN_TOP_LEVEL_THREADS: &str = "FROM threads
      WHERE project_id = ?1 AND status != 'closed' AND parent_thread_id IS NULL
-     ORDER BY created_at, rowid";
+     ORDER BY name IN (?2), created_at, rowid";
 
 pub async fn oldest_open_thread_conn(
     conn: &TrackedConnection,
@@ -13,7 +16,7 @@ pub async fn oldest_open_thread_conn(
     let mut rows = conn
         .query(
             format!("SELECT id, name {OPEN_TOP_LEVEL_THREADS} LIMIT 1"),
-            params![project_id],
+            params![project_id, ROOT_THREAD_NAME],
         )
         .await?;
     rows.next()
@@ -22,19 +25,23 @@ pub async fn oldest_open_thread_conn(
         .transpose()
 }
 
+// WHY: the audience of project-wide notices leaves out the root thread, whose chat is
+// the operator's Home.
 pub async fn open_top_level_threads_conn(
     conn: &TrackedConnection,
     project_id: &str,
 ) -> DbResult<Vec<String>> {
     let mut rows = conn
         .query(
-            format!("SELECT id {OPEN_TOP_LEVEL_THREADS}"),
-            params![project_id],
+            format!("SELECT id, name {OPEN_TOP_LEVEL_THREADS}"),
+            params![project_id, ROOT_THREAD_NAME],
         )
         .await?;
     let mut threads = Vec::new();
     while let Some(row) = rows.next().await? {
-        threads.push(row.text(0)?);
+        if row.text(1)? != ROOT_THREAD_NAME {
+            threads.push(row.text(0)?);
+        }
     }
     Ok(threads)
 }
@@ -114,6 +121,28 @@ mod tests {
                 .unwrap()
             }
         };
+        db.execute_script(
+            "INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
+             VALUES ('t-root', 'p', 'root', 'active', 0, 0), ('q-root', 'q', 'root', 'active', 0, 0);
+             UPDATE threads SET status = 'closed' WHERE id = 'q-x';",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.open_top_level_threads("p").await.unwrap(),
+            ["t-general", "t-devops"],
+            "project-wide notices leave out the root thread"
+        );
+        assert_eq!(
+            db.oldest_open_thread("p").await.unwrap(),
+            Some(("t-general".to_string(), "general".to_string())),
+            "a peer is the default recipient even when root is older"
+        );
+        assert_eq!(
+            db.oldest_open_thread("q").await.unwrap(),
+            Some(("q-root".to_string(), "root".to_string())),
+            "root is the default recipient when it is alone"
+        );
         assert!(member("t-devops").await);
         assert!(!member("t-old").await);
         assert!(!member("t-kid").await);

@@ -188,7 +188,7 @@ pub enum CreateProjectConfigSource {
     InTree,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProject {
     pub id: Option<String>,

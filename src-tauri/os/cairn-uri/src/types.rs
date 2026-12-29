@@ -214,6 +214,10 @@ impl ThreadHome {
         self.child.is_some()
     }
 
+    pub fn is_root(&self) -> bool {
+        self.top_level() == Some(crate::thread_name::ROOT_THREAD_NAME)
+    }
+
     pub fn parent_home(&self) -> Option<ThreadHome> {
         self.child.as_ref().map(|_| Self::top(self.name.clone()))
     }

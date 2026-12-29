@@ -180,8 +180,8 @@ pub(crate) const PROJECT_QUEUE_CONTRACT: ResourceContract = ResourceContract {
 pub(crate) const PROJECT_HOME_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectHome,
     uri_template: "cairn://p/{project}/home",
-    name: "Project home",
-    description: "A bounded newest-first merge of thread speech and messages; delivered transcript echoes are excluded structurally",
+    name: "Project merged feed",
+    description: "A bounded newest-first merge of every thread's speech and messages; delivered transcript echoes are excluded structurally. The project's Home chat is its root thread, cairn://p/{project}/root",
     read_projections: &[
         ProjectionSpec { key: "format", values: "json for the structured home payload" },
         ProjectionSpec { key: "limit", values: "N (default 50, maximum 200)" },

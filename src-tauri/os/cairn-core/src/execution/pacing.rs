@@ -529,7 +529,7 @@ async fn planned(db: &LocalDb, job_id: &str) -> Result<Option<Planned>, String> 
     let backend = chosen
         .and_then(|chosen| chosen["backend"].as_str())
         .map(str::to_string)
-        .or(session_backend);
+        .or(session_backend.filter(|backend| backend != crate::threads::UNROUTED_PROVIDER));
     let routed = chosen
         .and_then(|chosen| chosen["backend"].as_str())
         .and_then(crate::credentials::RoutedProvider::for_backend)

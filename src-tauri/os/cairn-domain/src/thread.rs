@@ -59,6 +59,8 @@ pub struct Thread {
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub parent_name: Option<String>,
+    #[serde(default)]
+    pub is_root: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
