@@ -213,6 +213,7 @@ async fn execute_js_binding(
                 &paths,
                 if binding == Binding::ReadMany {
                     ProgramReadLimits {
+                        max_targets: cairn_js_cell::READ_CALL_LIMIT,
                         total_bytes: 10 << 20,
                         ..ProgramReadLimits::DEFAULT
                     }

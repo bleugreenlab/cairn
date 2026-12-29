@@ -55,8 +55,8 @@ use cairn_core::execution::checks::render::{format_check_summary, narrate_dispat
 use cairn_core::execution::checks::write_wave::{
     await_write_check_wave, fix_is_attributed_to_declared_fixers, hand_off_wave_outcome, lane_key,
     lanes_left_to_run, late_write_check_message, split_write_check_batch_outcome, split_write_wave,
-    stamp_substrate_elapsed, verdict_survives_fix, InlineWaitBounds, LaneAt, LateWave,
-    OfferedOutcome, WriteChecksInFlightGuard, WriteWaveRequests, WriteWaveSplit,
+    stamp_substrate_elapsed, verdict_survives_fix, write_check_wait_bounds, InlineWaitBounds,
+    LaneAt, LateWave, OfferedOutcome, WriteChecksInFlightGuard, WriteWaveRequests, WriteWaveSplit,
     WRITE_CHECK_INLINE_WAIT,
 };
 use cairn_core::execution::checks::{
@@ -396,6 +396,44 @@ async fn admission_extends_the_wait_and_the_verdict_returns_inline() {
         delivered.recv().await.is_none(),
         "an outcome returned inline is not also delivered late"
     );
+}
+
+#[tokio::test]
+async fn a_cells_child_write_stops_waiting_for_checks_before_the_cell_ends() {
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery};
+    let temp = TempDir::new().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let guard = WriteChecksInFlightGuard::new(&orch, "job-a");
+    let (_progress, seen) = tokio::sync::watch::channel(running_progress("bgsrv-mac"));
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (delivered_tx, mut delivered) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let verdict = "Checks: \u{2713} rust-fmt (0.4s)";
+    let top_level = write_check_wait_bounds();
+    assert_eq!(top_level.total, WRITE_CHECK_INLINE_WAIT);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+    let summary = serve_delivery(Delivery::inline_child(deadline), async {
+        await_write_check_wave(
+            guard,
+            write_check_wait_bounds(),
+            seen,
+            async move {
+                let _ = released.await;
+                Some(verdict.to_string())
+            },
+            move |late: String| async move {
+                let _ = delivered_tx.send(late);
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(std::time::Instant::now() < deadline);
+    assert!(summary.contains("pending"), "{summary}");
+
+    release.send(()).unwrap();
+    assert_eq!(delivered.recv().await.as_deref(), Some(verdict));
 }
 
 #[tokio::test]

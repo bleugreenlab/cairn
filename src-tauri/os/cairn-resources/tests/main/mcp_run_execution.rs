@@ -1716,20 +1716,69 @@ mod callback_surface {
 
             if count == 32 {
                 let parallel = format!(
-                    "const paths = {}; await Promise.all([cairn.readMany(paths), cairn.readMany(paths)]);",
+                    "const paths = {}; const batches = await Promise.all([cairn.readMany(paths), cairn.readMany(paths)]); return batches.flat().filter(r => r.body).length;",
                     json!(paths)
                 );
                 let cell = dispatch("read_batch", &parallel, DispatchOrigin::InProcessModel).await;
-                assert!(cell.js_failed);
-                assert!(
-                    cell.text.contains(
-                        "cairn.readMany exceeded the 16777216-byte aggregate host crossing ceiling"
-                    ),
-                    "{}",
-                    cell.text
-                );
+                assert!(!cell.js_failed, "{}", cell.text);
+                assert_eq!(returned(&cell), "64");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn javascript_cells_finish_wide_reads_large_output_state_and_writes() {
+        use cairn_common::js_call::CellEnvelope;
+        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+
+        let run_id = "run-javascript-wide";
+        let (_temp, _db, orch, cwd) = setup(run_id).await;
+        let run_js = |source: &str| {
+            let mut payload = json!({"js": source});
+            stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+            let request = request(&cwd, Some(run_id), payload);
+            let orch = &orch;
+            async move {
+                let answer = cairn_mcp::dispatch::dispatch_tool(orch, &request).await;
+                assert!(answer.refusal.is_none(), "{}", answer.content);
+                let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
+                assert!(!cell.js_failed, "{}", cell.text);
+                cell
+            }
+        };
+
+        let wide = run_js(
+            r#"
+            const uris = Array(70).fill("file:README.md");
+            const many = await cairn.readMany(uris);
+            const each = await Promise.all(uris.map(uri => cairn.read(uri)));
+            store("plan", "p".repeat(200000));
+            return [many, each].map(all => all.filter(r => r.body?.includes("initial")).length);
+            "#,
+        )
+        .await;
+        assert_eq!(returned(&wide), "[70,70]");
+
+        let state = run_js("return load('plan').length;").await;
+        assert_eq!(returned(&state), "200000");
+
+        let large = run_js("text('x\\n'.repeat(150000)); return 'the end';").await;
+        assert!(large.text.len() <= 100_000, "{}", large.text.len());
+        assert!(large.text.contains("tail kept below"));
+        assert!(returned(&large).ends_with("the end"));
+
+        let written = run_js(
+            r#"
+            const changes = ["a", "b"].map(name => ({
+                target: "file:large-" + name + ".txt", mode: "create",
+                payload: {content: (name.repeat(99) + "\n").repeat(7000)},
+            }));
+            const report = await cairn.write(changes, {commit_msg: "Add two large files"});
+            return [report.applied.length, report.failures?.length ?? 0];
+            "#,
+        )
+        .await;
+        assert_eq!(returned(&written), "[2,0]");
     }
 
     #[tokio::test]

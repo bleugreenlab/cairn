@@ -638,7 +638,7 @@ async fn run_write_checks_after_seal_for_suite(
     let (progress, progress_seen) = tokio::sync::watch::channel(WaveProgress::default());
     let answer = await_write_check_wave(
         guard,
-        WRITE_CHECK_INLINE_WAIT_BOUNDS,
+        write_check_wait_bounds(),
         progress_seen,
         async move {
             run_write_checks_after_seal_filtered(
@@ -712,6 +712,21 @@ pub(super) const WRITE_CHECK_INLINE_WAIT_BOUNDS: InlineWaitBounds = InlineWaitBo
     ),
     total: WRITE_CHECK_INLINE_WAIT,
 };
+
+// WHY: a cell drops a child write that outlasts it, losing the report of a commit that landed.
+#[doc(hidden)]
+pub fn write_check_wait_bounds() -> InlineWaitBounds {
+    use crate::callback::delivery::{inline_wait_budget, serving_inline_child};
+    let bounds = WRITE_CHECK_INLINE_WAIT_BOUNDS;
+    if !serving_inline_child() {
+        return bounds;
+    }
+    let room = inline_wait_budget(bounds.total);
+    InlineWaitBounds {
+        start: bounds.start.min(room),
+        total: bounds.total.min(room),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InlineWaitOutcome {

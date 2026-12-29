@@ -2,9 +2,9 @@ use super::{DbError, LocalDb, RowExt};
 use crate::turso::params;
 
 pub const MAX_KEY_BYTES: usize = 128;
-pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
 pub const MAX_KEYS_PER_OWNER: usize = 128;
-pub const MAX_OWNER_BYTES: usize = 1024 * 1024;
+pub const MAX_OWNER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsCellStateOwner {
@@ -349,12 +349,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owner_holds_at_most_one_mebibyte() {
+    async fn an_owner_holds_at_most_eight_mebibytes() {
         let db = seeded("js-cell-state-bytes").await;
         let owner = job("job-a");
         let full = json!("x".repeat(MAX_VALUE_BYTES - 2));
         let mut held = 0;
-        for n in 0..15 {
+        for n in 0..MAX_OWNER_BYTES / MAX_VALUE_BYTES - 1 {
             let key = format!("k{n:02}");
             store(&db, &owner, &key, &full, 1).await.unwrap();
             held += key.len() + MAX_VALUE_BYTES;

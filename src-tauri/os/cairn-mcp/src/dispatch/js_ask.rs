@@ -155,7 +155,7 @@ fn cell_bound(deadline: tokio::time::Instant) -> InvocationBound {
         cap: Some(BoundCap {
             name: "JavaScript cell deadline",
             requested: None,
-            why: "every cairn.ask shares its cell's 90-second deadline",
+            why: "every cairn.ask shares its cell's deadline",
         }),
     }
 }
