@@ -744,6 +744,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("github_app", IDENTITY),
     keep("github_installations", IDENTITY),
     keep("relay_channel", IDENTITY),
+    keep("box_setups", IDENTITY),
     keep("executor_enrollment_grants", IDENTITY),
     keep("executor_enrollments", IDENTITY),
     keep("operator_notification_dismissals", IDENTITY),

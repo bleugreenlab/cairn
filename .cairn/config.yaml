@@ -1161,7 +1161,6 @@ checks:
     - src-tauri/resources/schemas/**
     - src-tauri/thread_migrations/**
     - src-tauri/turso_migrations/**
-    - src-tauri/vendor/cpace/**
     - scripts/mirror-os.ts
     - scripts/mirror-os.allow
     - scripts/check-mirror-guard.ts
@@ -1223,7 +1222,6 @@ checks:
     # scripts/mirror-os.test.ts holds this list to them.
     - src-tauri/build-assets.json
     - src-tauri/os/**
-    - src-tauri/vendor/cpace/**
     - src-tauri/packs/axon/services/**
     - src-tauri/*/Cargo.toml
     - docs/search.md

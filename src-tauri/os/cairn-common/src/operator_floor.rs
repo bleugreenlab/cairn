@@ -1440,6 +1440,94 @@ const STORAGE_REVIEW: &str =
 const SECRET_CUSTODY: &str = "it changes who holds the secret store itself";
 const HOST_ACT: &str = "it acts on the orchestrator's own machine";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WithheldRemote {
+    HardwareBackedDevice,
+    SignedApproval,
+}
+
+pub struct WithheldCommand {
+    pub floor: OperatorFloor,
+    pub remote: WithheldRemote,
+}
+
+const fn withheld(
+    command: &'static str,
+    level: VerificationLevel,
+    evidence: Evidence,
+    remote: WithheldRemote,
+    reason: &'static str,
+) -> WithheldCommand {
+    WithheldCommand {
+        floor: fixed(command, level, evidence, reason),
+        remote,
+    }
+}
+
+// WHY: these commands have their authority settled but no handler. They stay out of every live table until box pairing passes the gate in cairn-box-setup-host's README and a separate change gives them one.
+pub const WITHHELD_COMMANDS: &[WithheldCommand] = {
+    use WithheldRemote::{HardwareBackedDevice, SignedApproval};
+
+    &[
+        withheld(
+            "box_setup_make_stick",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Creates a setup stick's one-use token and returns it once",
+        ),
+        withheld(
+            "box_setup_pair_stick",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Pairs with a new box by its setup stick",
+        ),
+        withheld(
+            "box_setup_resume",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Reconnects to a paired box by its stored pin",
+        ),
+        withheld(
+            "box_setup_record_removal",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Asks for the setup stick to be removed and records the result",
+        ),
+        withheld(
+            "box_setup_cancel",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Closes a box setup and retires its token",
+        ),
+        withheld(
+            "box_setup_status",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Reads a box setup's progress",
+        ),
+        withheld(
+            "box_setup_prepare_approval",
+            OperatorCredential,
+            Evidence::Any,
+            HardwareBackedDevice,
+            "Issues the challenge for an install or join approval without applying it",
+        ),
+        withheld(
+            "box_setup_approve",
+            LocalUserVerification,
+            Evidence::Signature,
+            SignedApproval,
+            "Lets a box erase the named disks or join the fleet",
+        ),
+    ]
+};
+
 pub fn remote_approval_scope(command: &str) -> Option<RemoteClientScope> {
     REMOTE_APPROVAL_COMMANDS
         .iter()
@@ -1669,6 +1757,29 @@ mod tests {
         }
         for (command, _, _) in REMOTE_CLIENT_COMMANDS {
             assert!(!approved.contains(command), "{command} is declared twice");
+        }
+    }
+
+    #[test]
+    fn a_withheld_command_is_complete_and_in_no_live_table() {
+        let mut seen = std::collections::BTreeSet::new();
+        for WithheldCommand { floor, remote } in WITHHELD_COMMANDS {
+            let command = floor.command;
+            assert!(
+                seen.insert(command),
+                "duplicate withheld command: {command}"
+            );
+            assert!(!floor.reason.is_empty(), "{command}");
+            let signed = floor.rule.maximum() > OperatorCredential;
+            assert_eq!(signed, floor.evidence == Evidence::Signature, "{command}");
+            assert_eq!(
+                signed,
+                *remote == WithheldRemote::SignedApproval,
+                "{command}"
+            );
+            assert!(declaration(command).is_none(), "{command}");
+            assert!(remote_client_scope(command).is_none(), "{command}");
+            assert!(remote_approval_refusal(command).is_none(), "{command}");
         }
     }
 

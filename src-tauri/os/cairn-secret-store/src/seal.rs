@@ -51,6 +51,7 @@ pub(crate) struct Keys {
     manifest: Zeroizing<[u8; 32]>,
     escrow_meta: Zeroizing<[u8; 32]>,
     backup_envelope: Zeroizing<[u8; 32]>,
+    box_setup: Zeroizing<[u8; 32]>,
     pub key_id: String,
 }
 
@@ -73,6 +74,7 @@ impl Keys {
             manifest: expand(format!("cairn-secret-store/v1/manifest/{key_id}")),
             escrow_meta: expand(format!("cairn-secret-store/v2/escrow-meta/{key_id}")),
             backup_envelope: expand(format!("cairn-secret-store/backup-envelope/v1/{key_id}")),
+            box_setup: expand(format!("cairn-secret-store/box-setup/v1/{key_id}")),
             key_id,
         }
     }
@@ -95,6 +97,14 @@ impl Keys {
 
     pub fn open_backup_envelope(&self, aad: &[u8], sealed: &str) -> Option<Zeroizing<Vec<u8>>> {
         open(&self.backup_envelope, aad, sealed)
+    }
+
+    pub fn seal_box_setup(&self, plaintext: &[u8]) -> String {
+        seal(&self.box_setup, self.key_id.as_bytes(), plaintext)
+    }
+
+    pub fn open_box_setup(&self, sealed: &str) -> Option<Zeroizing<Vec<u8>>> {
+        open(&self.box_setup, self.key_id.as_bytes(), sealed)
     }
 
     pub fn manifest_tag(&self, aad: &[u8]) -> String {

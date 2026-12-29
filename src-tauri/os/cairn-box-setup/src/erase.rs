@@ -188,7 +188,7 @@ pub struct EraseReady<'a, S> {
 pub async fn await_erase_ready<S: AsyncRead + AsyncWrite + Unpin>(
     paired: &mut Paired<S>,
 ) -> Result<EraseReady<'_, S>, EraseError> {
-    if paired.box_context.is_some() {
+    if paired.box_certificate.is_some() {
         return Err(EraseError::Cancelled);
     }
     let mut response = [0; 33];

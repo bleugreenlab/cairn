@@ -1,8 +1,10 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use cairn_common::auth::{
+    BOX_SETUP_CUSTODY_FILE, MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE,
+};
 use cairn_common::auth::{CREDENTIAL_FILES, HOME_FAMILY_PREFIX};
-use cairn_common::auth::{MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE};
 
 use crate::SandboxPolicy;
 
@@ -280,6 +282,7 @@ impl OperatorCredentialFloor {
         }
         same_name(name, OPERATOR_SECRET_FILE)
             || same_name(name, SECRET_STORE_FILE)
+            || same_name(name, BOX_SETUP_CUSTODY_FILE)
             || (same_name(name, MCP_SECRET_FILE) && !self.is_another_installs_dev_home(dir))
     }
 
@@ -546,8 +549,10 @@ impl OperatorCredentialFloor {
                     })
                     .map(|home| literal_rule(&home.join(MCP_SECRET_FILE))),
             );
-            let store = regex_literal(SECRET_STORE_FILE);
-            credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{store}$\")"));
+            for sealed in [SECRET_STORE_FILE, BOX_SETUP_CUSTODY_FILE] {
+                let sealed = regex_literal(sealed);
+                credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{sealed}$\")"));
+            }
             home_nodes.push(format!("(regex #\"^{base}/{family}[^/]*$\")"));
             // WHY: a symlink planted at a family name would relocate a future home past every rule
             // above.
@@ -656,6 +661,8 @@ fn credential_label(file: &str) -> &'static str {
         "the enrolled client credential directory clients/"
     } else if file == SECRET_STORE_FILE {
         "the sealed secret store secrets.sealed"
+    } else if file == BOX_SETUP_CUSTODY_FILE {
+        "the box setup tokens box-setup.sealed"
     } else {
         "the machine secret mcp_auth_secret"
     }
@@ -1560,8 +1567,9 @@ mod tests {
             r#"(deny file-read-data file-write* (regex #"^/Users/x/\.cairn[^/]*/operator_auth_secret$") (regex #"^/Users/x/\.cairn("#
         ));
         assert!(rules.contains(
-            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret") (literal "/opt/cairn/home/secrets.sealed")"#
+            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret") (literal "/opt/cairn/home/secrets.sealed") (literal "/opt/cairn/home/box-setup.sealed")"#
         ));
+        assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/box-setup\.sealed$")"#));
         assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/secrets\.sealed$")"#));
         assert!(floor.names_credential(Path::new("/Users/x/.cairn-dev-feature/secrets.sealed")));
         assert!(floor.names_credential(Path::new("/opt/cairn/home/secrets.sealed")));

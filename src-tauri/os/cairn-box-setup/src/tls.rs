@@ -190,12 +190,15 @@ pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
 pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
     identity: &Identity,
-    pins: Option<Vec<Fingerprint>>,
+    pins: Vec<Fingerprint>,
 ) -> Result<TlsStream<S>, PairingError> {
     let provider = provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_client_cert_verifier(Arc::new(VerifyPeer { provider, pins }))
+        .with_client_cert_verifier(Arc::new(VerifyPeer {
+            provider,
+            pins: Some(pins),
+        }))
         .with_single_cert(
             vec![identity.certificate.clone()],
             identity.private_key.clone_key(),
@@ -237,36 +240,68 @@ pub(crate) fn peer_fingerprint<S>(stream: &TlsStream<S>) -> Result<Fingerprint, 
         .ok_or(PairingError::Protocol)
 }
 
-pub(crate) fn exporters<S>(stream: &TlsStream<S>) -> Result<([u8; 16], [u8; 32]), PairingError> {
-    let export = |stream: &TlsStream<S>, sid, label: &[u8]| match stream {
-        TlsStream::Client(client) => client.get_ref().1.export_keying_material(sid, label, None),
-        TlsStream::Server(server) => server.get_ref().1.export_keying_material(sid, label, None),
-    };
-    let sid = export(stream, [0u8; 16], b"EXPORTER-cairn-box-setup-sid-v1")?;
-    let label = b"EXPORTER-cairn-box-setup-v1";
-    let context = match stream {
-        TlsStream::Client(client) => client
-            .get_ref()
-            .1
-            .export_keying_material([0u8; 32], label, None),
-        TlsStream::Server(server) => server
-            .get_ref()
-            .1
-            .export_keying_material([0u8; 32], label, None),
-    }?;
-    Ok((sid, context))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn identity() -> Identity {
-        let cert = rcgen::generate_simple_self_signed(vec!["box-setup.invalid".into()]).unwrap();
-        Identity::new(
-            cert.cert.der().clone(),
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )
+    use crate::pairing::tests::{identity, stick_box};
+
+    #[derive(Debug)]
+    struct Presents(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::client::ResolvesClientCert for Presents {
+        fn resolve(
+            &self,
+            _: &[&[u8]],
+            _: &[SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_the_pinned_certificate_and_its_key_is_sent_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let orchestrator = identity();
+        let other = identity();
+        for (certificate, key) in [(&other, &other), (&orchestrator, &other)] {
+            let endpoint = stick_box(&orchestrator);
+            let presented = rustls::sign::CertifiedKey::new(
+                vec![certificate.certificate.clone()],
+                crypto::aws_lc_rs::sign::any_supported_type(&key.private_key).unwrap(),
+            );
+            let provider = provider();
+            let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(VerifyPeer {
+                    provider,
+                    pins: None,
+                }))
+                .with_client_cert_resolver(Arc::new(Presents(Arc::new(presented))));
+            config.alpn_protocols = vec![ALPN.to_vec()];
+            let (io, box_io) = tokio::io::duplex(4096);
+            let attacker = async {
+                let mut received = Vec::new();
+                let connected = tokio_rustls::TlsConnector::from(Arc::new(config))
+                    .connect(ServerName::try_from("box-setup.invalid").unwrap(), io)
+                    .await;
+                if let Ok(mut stream) = connected {
+                    let _ = stream.write_all(&[2, 1]).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.read_to_end(&mut received).await;
+                }
+                received
+            };
+            let (received, accepted) = tokio::join!(attacker, endpoint.accept(box_io));
+            assert!(received.is_empty());
+            assert!(accepted.is_err());
+        }
     }
 
     #[tokio::test]
@@ -296,7 +331,10 @@ mod tests {
                 ServerName::try_from("box-setup.invalid").unwrap(),
                 client_io,
             );
-            let (client, server) = tokio::join!(attempt, accept(box_io, &box_key, None));
+            let (client, server) = tokio::join!(
+                attempt,
+                accept(box_io, &box_key, vec![client_key.fingerprint()])
+            );
             assert!(client.is_err());
             assert!(server.is_err());
         }

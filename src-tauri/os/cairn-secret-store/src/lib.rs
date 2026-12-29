@@ -1,3 +1,4 @@
+pub mod box_setup_custody;
 pub mod custody;
 pub mod handoff;
 pub mod lease;
@@ -33,6 +34,9 @@ pub use cairn_common::auth::SECRET_STORE_FILE;
 
 #[cfg(test)]
 mod handoff_tests;
+
+#[cfg(test)]
+mod box_setup_custody_tests;
 #[cfg(test)]
 mod migrate_tests;
 #[cfg(test)]

@@ -81,7 +81,7 @@ struct Cached {
 type Listener = Arc<dyn Fn() + Send + Sync>;
 
 pub(crate) struct Shared {
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     custody: Arc<dyn KeyCustody>,
     deadline: Duration,
     inner: Mutex<Inner>,
@@ -246,7 +246,7 @@ impl Shared {
         ))
     }
 
-    fn keys(self: &Arc<Self>) -> Result<Arc<Keys>, Unavailable> {
+    pub(crate) fn keys(self: &Arc<Self>) -> Result<Arc<Keys>, Unavailable> {
         let mut inner = lock(&self.inner);
         match &inner.phase {
             Phase::Ready(keys) => return Ok(keys.clone()),
@@ -857,14 +857,14 @@ pub(crate) fn stage_store(home: &Path, bytes: &[u8]) -> Result<tempfile::NamedTe
 }
 
 #[cfg(unix)]
-fn restrict(file: &std::fs::File) -> Result<(), String> {
+pub(crate) fn restrict(file: &std::fs::File) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|error| format!("cannot make the staged store private: {error}"))
 }
 
 #[cfg(not(unix))]
-fn restrict(_file: &std::fs::File) -> Result<(), String> {
+pub(crate) fn restrict(_file: &std::fs::File) -> Result<(), String> {
     Ok(())
 }
 

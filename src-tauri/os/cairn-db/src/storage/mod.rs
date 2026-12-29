@@ -53,6 +53,7 @@ pub mod address_lookup;
 pub mod address_numbers;
 pub mod authority;
 pub mod backups;
+pub mod box_setups;
 pub mod content_store;
 pub mod criteria;
 pub mod cut_resume_ledger;
@@ -221,12 +222,16 @@ pub const PROTECTED_TABLES: &[&str] = &[
     "mac_key_forced_removals",
     "js_cell_state_owners",
     "js_cell_state",
+    "box_setups",
 ];
 
 pub fn protected_table_reason(table: &str) -> &'static str {
     match table {
         "js_cell_state" | "js_cell_state_owners" => {
             "JavaScript cell state is available only through the owning cell's store and load bindings"
+        }
+        "box_setups" => {
+            "it holds hardware text reported by unverified boxes, which is shown only marked as untrusted"
         }
         _ => "it holds credential material",
     }

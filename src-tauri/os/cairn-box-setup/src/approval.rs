@@ -11,7 +11,7 @@ use cairn_common::{
     security_key_verification,
 };
 
-use crate::{Fingerprint, Paired, PairingMode};
+use crate::{Fingerprint, Paired};
 
 pub const APPROVAL_LIFETIME: Duration = Duration::from_secs(600);
 
@@ -86,7 +86,6 @@ pub struct ApprovalSession {
     setup_id: String,
     box_certificate: Fingerprint,
     orchestrator: Fingerprint,
-    paired_by: CairnosPairing,
     keys: Vec<ApprovalKey>,
     challenge: Option<BoxChallenge>,
 }
@@ -98,20 +97,15 @@ impl ApprovalSession {
         setup_id: String,
         keys: Vec<ApprovalKey>,
     ) -> Result<Self, ApprovalError> {
-        let (box_certificate, mode) = paired.box_context.ok_or(ApprovalError::Target)?;
+        let box_certificate = paired.box_certificate.ok_or(ApprovalError::Target)?;
         if !paired.claim_approval_session() {
             return Err(ApprovalError::KeysFixed);
         }
-        let paired_by = match mode {
-            PairingMode::Code => CairnosPairing::ConsoleCode,
-            PairingMode::Stick => CairnosPairing::SetupStick,
-        };
         Ok(Self {
             installation_id,
             setup_id,
             box_certificate,
             orchestrator: paired.pin().peer,
-            paired_by,
             keys,
             challenge: None,
         })
@@ -127,9 +121,7 @@ impl ApprovalSession {
 
     pub(crate) fn check_connection<S>(&self, paired: &Paired<S>) -> Result<(), ApprovalError> {
         if paired.pin().peer != self.orchestrator
-            || !paired
-                .box_context
-                .is_some_and(|(cert, _)| cert == self.box_certificate)
+            || paired.box_certificate != Some(self.box_certificate)
         {
             return Err(ApprovalError::Target);
         }
@@ -177,7 +169,7 @@ impl ApprovalSession {
         if installation_id != self.installation_id
             || target.setup_id != self.setup_id
             || target.box_key_fingerprint != &self.box_certificate
-            || target.paired_by != self.paired_by
+            || target.paired_by != CairnosPairing::SetupStick
         {
             return Err(ApprovalError::Target);
         }
@@ -281,7 +273,6 @@ mod tests {
             setup_id: "setup".into(),
             box_certificate: [0; 32],
             orchestrator: [1; 32],
-            paired_by: CairnosPairing::ConsoleCode,
             keys: Vec::new(),
             challenge: None,
         };

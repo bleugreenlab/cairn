@@ -19,11 +19,10 @@ use tokio::io::duplex;
 use super::*;
 use crate::approval::{ApprovalKey, ApprovalProof, OperatorSignature};
 use crate::image::tests::verified_image_fixture;
-use crate::{pair, BoxPairing, Identity, PairingSecret, StickToken};
+use crate::pairing::tests::{identity, pair_with, stick_box, SETUP};
 
 const CEREMONY: &str = "approval-1";
 const INSTALLATION: &str = "installation-1";
-const SETUP: &str = "setup-1";
 const MAC_ID: &str = "mac-key-1";
 const SENTINEL: &[u8] = b"original disk bytes";
 
@@ -72,14 +71,6 @@ fn security_assertion(signer: &SigningKey, hash: &[u8; 32]) -> security_key::Ass
         protocol: security_key::Protocol::Ctap2,
         attachment: security_key::Attachment::CrossPlatform,
     }
-}
-
-fn identity() -> Identity {
-    let cert = rcgen::generate_simple_self_signed(vec!["box-setup.invalid".into()]).unwrap();
-    Identity::new(
-        cert.cert.der().clone(),
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )
 }
 
 struct DiskImage {
@@ -216,29 +207,10 @@ async fn only_verified_install_permits_can_write_to_disk_images() {
     ] {
         let mac = Mac::fixture();
         let orchestrator = identity();
-        let box_key = identity();
-        let box_fingerprint = box_key.fingerprint();
-        let endpoint = BoxPairing::stick(
-            box_key,
-            StickToken::new([5; 32]),
-            vec![orchestrator.fingerprint()],
-        )
-        .unwrap();
-        let token = StickToken::new([5; 32]);
-        let (left, right) = duplex(4096);
-        let mut attempts = crate::StickAttempts::default();
-        let (client, server) = tokio::join!(
-            pair(
-                left,
-                &orchestrator,
-                PairingSecret::Stick {
-                    token: &token,
-                    attempts: &mut attempts
-                }
-            ),
-            endpoint.accept(right)
-        );
-        let mut client = client.unwrap();
+        let endpoint = stick_box(&orchestrator);
+        let (client, server) = pair_with(&orchestrator, &endpoint).await;
+        let (mut client, offer) = client.unwrap();
+        let box_fingerprint = offer.box_pin;
         let mut server = server.unwrap();
         let signer = SigningKey::from_seed(SigAlg::Ed25519, &[15; 32]).unwrap();
         let security_key = ApprovalKey::SecurityKey {

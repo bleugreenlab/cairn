@@ -6,6 +6,7 @@ members = [
   "os/cairn-analytics",
   "os/cairn-attention",
   "os/cairn-box-setup",
+  "os/cairn-box-setup-host",
   "os/cairn-build-id",
   "os/cairn-cell",
   "os/cairn-cfg-gates",
@@ -62,7 +63,6 @@ members = [
   "os/cairn-workflow-types",
   "os/cairn-workspace-hack",
 ]
-exclude = ["vendor/cpace"]
 resolver = "2"
 
 [workspace.package]

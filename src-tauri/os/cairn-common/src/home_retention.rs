@@ -787,6 +787,15 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Authored("sealed secrets; a reset after a lost key keeps the old file beside it as secrets.sealed.orphaned-<time>, and a restore over a store keeps the replaced file as secrets.sealed.replaced-<time>; both are the operator's to delete"),
     ),
     file(
+        "box-setup.sealed",
+        "cairn-secret-store box setup custody",
+        "identity",
+        Singleton(
+            "open box setups and their one-use tokens: bound to this machine and boot, never \
+             copied into an export, backup, preview seed or migration; a copy is refused",
+        ),
+    ),
+    file(
         "mcp_tools.json",
         "cairn-core MCP tool catalog",
         "performance",

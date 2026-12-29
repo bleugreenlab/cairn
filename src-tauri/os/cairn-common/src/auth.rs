@@ -8,7 +8,14 @@ pub const OPERATOR_SECRET_FILE: &str = "operator_auth_secret";
 
 pub const SECRET_STORE_FILE: &str = "secrets.sealed";
 
-pub const CREDENTIAL_FILES: [&str; 3] = [OPERATOR_SECRET_FILE, MCP_SECRET_FILE, SECRET_STORE_FILE];
+pub const BOX_SETUP_CUSTODY_FILE: &str = "box-setup.sealed";
+
+pub const CREDENTIAL_FILES: [&str; 4] = [
+    OPERATOR_SECRET_FILE,
+    MCP_SECRET_FILE,
+    SECRET_STORE_FILE,
+    BOX_SETUP_CUSTODY_FILE,
+];
 
 pub const HOME_FAMILY_PREFIX: &str = ".cairn";
 

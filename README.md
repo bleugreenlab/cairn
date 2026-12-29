@@ -6,8 +6,7 @@ engine, published from Cairn's private source repository.
 This repository is a path-preserving subset of that one. It holds every crate
 under `src-tauri/os/`, and, at their original paths, exactly the files outside
 `os/` those crates compile in: database migrations, output schemas, bundled
-pack definitions, two frontend action manifests, test fixtures, and the
-vendored crate `src-tauri/vendor/cpace`. Because
+pack definitions, two frontend action manifests, and test fixtures. Because
 the paths are the source repository's own, every crate builds here unchanged.
 The workspace root at `src-tauri/Cargo.toml` and its `Cargo.lock` are generated
 for this repository: every crate under `src-tauri/os/` is a member, pinned to
@@ -48,6 +47,7 @@ the dependency versions Cairn ships.
 | [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |
 | [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared contracts and host utilities for resources, authentication, callback and executor protocols, and processes |
 | [`cairn-box-setup`](src-tauri/os/cairn-box-setup/README.md) | Installer-linkable TLS pairing, signed image staging and box approval verification |
+| `cairn-box-setup-host` | The orchestrator's side of pairing a cairnos box: setup record, one-use stick tokens, approval and ticket order. No shipped binary links it |
 | [`cairn-uri`](src-tauri/os/cairn-uri/README.md) | Grammar, parser, and typed representation of `cairn://` resource addresses |
 | [`cairn-uri-wasm`](src-tauri/os/cairn-uri-wasm/README.md) | WebAssembly bindings for the shared URI grammar and resource address projections |
 
@@ -149,6 +149,4 @@ The legal text is each crate's `LICENSE` file, and [LICENSE](LICENSE) for the
 repository as a whole. Two exceptions are MIT-licensed: `ast-grep-outline`, and
 the portion of `cairn-tokenize` derived from ctok (`LICENSE-ctok`). `cairn-toks`
 links the prebuilt toks library, which is Apache-2.0; its `LICENSE` and `NOTICE`
-ship beside the crate as `LICENSE-toks` and `NOTICE-toks`. The vendored
-`pake-cpace` crate in `src-tauri/vendor/cpace` is 1Password's, under MIT or
-Apache-2.0; both license texts ship beside it.
+ship beside the crate as `LICENSE-toks` and `NOTICE-toks`.

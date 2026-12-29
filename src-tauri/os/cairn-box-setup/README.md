@@ -1,44 +1,47 @@
 # Cairnos box setup
 
-The installer and orchestrator use the same pairing library over a byte
-stream. The first contact requires TLS 1.3 with X25519MLKEM768 and possession
-of both leaf certificate keys. Until the console-code exchange confirms
-both parties, certificates are not identities. Stick mode additionally
-checks the orchestrator certificate against the stick's pins. On a
-successful exchange, peer certificate hashes become the resume pins;
-resumption uses fresh TLS with those pins, expires after two idle hours,
-and does not require entering the code again. An approval challenge
-belongs to the original connection; reconnecting requires a new approval.
-A boot label is a discovery
-hint, not identity.
+The installer and orchestrator use this library over a byte stream. A new box
+pairs only with a setup stick, which carries a setup id, a random 32-byte token
+and the orchestrator's certificate pins.
+
+## The exchange
+
+1. The orchestrator dials the box. The session is TLS 1.3 with X25519MLKEM768
+   only, both sides present a certificate, and there is no resumption or early
+   data.
+2. The box checks the orchestrator's certificate against the stick's pins and
+   its signature. It writes nothing until that handshake has finished.
+3. The box sends its setup id and token.
+4. The orchestrator compares the token's SHA-256, durably records the box's
+   certificate and the token as used, and only then answers "accepted".
+
+Only the pinned orchestrator can receive the token, and only a holder of the
+token can have sent it. A machine between them has no key the box accepts, so it
+is never sent a token to pass on.
+
+The box accepts four connections at once and one exchange at a time, each within
+ten seconds. `pair` takes the orchestrator's decision as a closure and says
+"accepted" only after it returns. The closure is dropped at the deadline, so a
+durable write must be able to finish on its own.
+
+## Afterwards
+
+Each side pins the other's certificate. A lost "accepted" is safe: the box
+offers the same token again to the same orchestrator. A dropped connection
+resumes with fresh TLS and those pins, for up to two idle hours. A box that
+restarts makes a new certificate, so it needs a new stick.
+
+Whoever copies a stick before it is used can appear as the new box. It cannot
+join or erase anything without a signed approval. A stolen listener key could
+pose as the orchestrator to a waiting box; that key also protects every
+executor. Nothing here says which physical machine a box is, and a boot label is
+a discovery hint, not identity.
 
 The approval keys arrive once per pairing, on whichever connection from the
-pinned orchestrator first supplies them, so a connection lost just after
-pairing can be resumed. Later keys are refused. If the box's final proof is
-lost, the box has paired but the orchestrator holds no pin. `pair` returns
-`Unconfirmed`, which a wrong code or token also produces. Calling `pair`
-again with the same orchestrator certificate returns `AlreadyPaired` when
-the box did pair, without spending an attempt. The answer only selects a
-message and authenticates nothing. Restarting the box is the only way out
-of that state, and of a pairing left idle for two hours: a restart makes a
-new certificate and code, or reads the stick again. The console must offer
-the restart while it waits for approval keys.
+pinned orchestrator first supplies them. Later keys are refused. An approval
+challenge belongs to one connection, so reconnecting requires a new approval.
 
-The box counts an attempt just before writing message B, even if the
-connection closes without a proof. Six ASCII digits give 1 in 1,000,000
-per blind online guess. A box allows three guesses per code and five
-guessed codes per boot or explicit local console rearm. A code expires in
-ten minutes, and one that expires without a guess does not count. An
-orchestrator setup allows three attempts, each counted just before sending
-its proof, the first message a false box can test a guess against. A busy
-or refused connection spends none.
-The union bound for one boot epoch and one setup is at most 18 in
-1,000,000 (about 1 in 55,556). A rearm or a new setup is a new budget.
-Stick mode allows at most three attempts at each endpoint per token or
-setup; each blind guess is bounded by 1 in 2^256. The pin is a separate
-requirement. These bounds do not apply after disclosure of a code or
-token, and say nothing about whether a paired device is the intended
-physical machine.
+## Approval and erase
 
 The install challenge is issued only for an already verified, completely
 staged OCI image. Staging needs enough memory for the exact platform
@@ -64,6 +67,6 @@ real exclusive opens and reads the local inventory without modifying it;
 the permit keeps those same handles and the verified image through the
 write. It never reopens a disk by path.
 
-[Vendor provenance and review scope](vendor/README.md). The shipped app
-has no dispatcher for this library. Enabling it requires a separate code
-change after independent review.
+[Box setup host](../cairn-box-setup-host/README.md) is the orchestrator's side
+and says what enabling box setup takes. The label words are described in
+[vendor](vendor/README.md).

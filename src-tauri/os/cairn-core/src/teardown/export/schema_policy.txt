@@ -42,6 +42,7 @@ branch_catch_up_modes project_id:0o store_path:0o bookmark:0o mode:0o job_id:0o 
 branch_conflict_clock project_id:0o branch:0o sequence:0o applied:0o
 branch_conflict_episodes id:0o project_id:0o branch:0o source_head:0o base_head:0o paths_json:0o detail:0o delivery:0o owner_job_id:0o message_key:0o reason:0o created_at:0o closed_at:0o
 branch_regenerations id:0o project_id:0o store_path:0o bookmark:0o install_group:0o rule_json:0o stale_json:0o installed_head:0o base_commit:0o state:0o request_id:0o failure_json:0o commit_id:0o dispatches:0o created_ms:0o updated_ms:0o
+box_setups id:0o revision:0o state:0o closed_reason:0o box_pin:0o stick_id:0o other_box_tried:0o removal_asked_at_ms:0o removal_seen_at_ms:0o act_json:0o ceremony_id:0o executor_id:0o replaces_executor_id:0o removal_json:0o connected_at_ms:0o connection:0o created_at_ms:0o expires_at_ms:0o
 bucket_blobs sha256:0o size_bytes:0o verified_at:0o state:0o collecting_since:0o
 bucket_objects id:0o bucket_id:0o path:0o kind:0o sha256:0o size_bytes:0o content_type:0o creator_principal_json:0o creator_appearance_json:0o run_id:0o job_id:0o issue_uri:0o commit_sha:0o upload_id:0o created_at:0o superseded_by:0o superseded_at:0o
 bucket_uploads id:0o bucket_id:0o path:0o mutation:0o sha256:0o size_bytes:0o content_type:0o principal_json:0o job_id:0o created_at:0o expires_at:0o upload_mode:0o state:0o authorized_grant_id:0o multipart_run_id:0o multipart_part_size:0o multipart_upload_id:0o multipart_phase:0o multipart_redemptions:0o multipart_committed_result:0o
