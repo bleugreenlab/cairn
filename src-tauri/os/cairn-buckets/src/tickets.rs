@@ -306,7 +306,7 @@ impl BucketService<'_> {
             },
         );
         events::record(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Issued,
                 grant_id,

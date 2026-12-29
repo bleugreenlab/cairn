@@ -103,7 +103,7 @@ impl BucketService<'_> {
         project_key: &str,
         home: &cairn_uri::ThreadHome,
     ) -> Result<String, BucketError> {
-        let db = self.orch.db.for_project(project_key).await;
+        let db = self.host.dbs().for_project(project_key).await;
         cairn_core_base::threads::address::resolve_thread_home(&db, project_key, home)
             .await?
             .map(|resolved| resolved.thread_id)
@@ -185,7 +185,8 @@ impl BucketService<'_> {
             .await?;
         let facts = match actor.run() {
             Some(run) => Some(
-                crate::authorization::holder::holder_facts_for_run(self.orch, &run.run_id)
+                self.host
+                    .holder_facts(&run.run_id)
                     .await
                     .map_err(BucketError::Refused)?,
             ),
@@ -200,13 +201,11 @@ impl BucketService<'_> {
                 Some(facts) if facts.thread_id.as_deref() == Some(bucket.thread_id.as_str()) => {
                     true
                 }
-                Some(facts) => crate::authorization::buckets::reads_inside(
-                    &self.orch.db.local,
-                    facts,
-                    &bucket.place(&[])?,
-                )
-                .await
-                .map_err(BucketError::Unavailable)?,
+                Some(facts) => self
+                    .host
+                    .reads_inside(facts, &bucket.place(&[])?)
+                    .await
+                    .map_err(BucketError::Unavailable)?,
             };
             if !visible {
                 continue;
@@ -382,7 +381,7 @@ impl BucketService<'_> {
             holder: None,
         };
         authorize(
-            self.orch,
+            self.host,
             actor,
             Ask {
                 bucket: &bucket,

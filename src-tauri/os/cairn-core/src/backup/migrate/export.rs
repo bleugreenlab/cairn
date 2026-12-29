@@ -16,7 +16,7 @@ use super::super::jj_job::{generation, JjJob, StoreLayout};
 use super::super::{backup_error, remove_tree, BackupJob, JobContext, Subject, DB_SUBJECT};
 use super::preflight::{preflight, PreflightRequest};
 use super::{blobs, move_keys};
-use crate::buckets::BucketBlobStore;
+use cairn_buckets::BucketBlobStore;
 
 fn committed(finish: RunFinish, what: &str) -> Result<(SnapshotId, Option<String>), String> {
     match (finish.outcome, finish.snapshot_id) {

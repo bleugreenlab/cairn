@@ -15,7 +15,9 @@ pub mod address_read;
 pub mod artifacts;
 pub mod authorization;
 pub mod backup;
-pub mod buckets;
+mod bucket_host;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod bucket_testing;
 pub mod channels;
 pub mod companion_projection;
 pub mod config_disables;

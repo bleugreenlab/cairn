@@ -1008,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_scratch_snapshot_survives_gc_after_head_moves_until_settlement() {
-        use crate::buckets::gc::{pass, GcState};
+        use cairn_buckets::gc::{pass, GcState};
         use cairn_db::storage::requests::{HeldRunInputs, HeldRunScratch};
 
         let world = world(None).await;

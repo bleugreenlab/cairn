@@ -3,11 +3,8 @@ use cairn_common::authorization::{
 };
 use cairn_common::bucket_place::BucketAct;
 
-use crate::authorization;
-use crate::orchestrator::Orchestrator;
-
 use super::events::{self, EventKind, GrantEvent, GrantScope};
-use super::{Bucket, BucketActor, BucketError};
+use super::{Bucket, BucketActor, BucketError, BucketHost};
 
 pub(crate) struct Ask<'a> {
     pub bucket: &'a Bucket,
@@ -34,37 +31,37 @@ pub(crate) fn act_of(
 }
 
 pub(crate) async fn authorize(
-    orch: &Orchestrator,
+    host: &dyn BucketHost,
     actor: &BucketActor,
     ask: Ask<'_>,
 ) -> Result<Option<String>, BucketError> {
-    decide(orch, actor, ask, true, None, false).await
+    decide(host, actor, ask, true, None, false).await
 }
 
 pub(crate) async fn authorize_commit(
-    orch: &Orchestrator,
+    host: &dyn BucketHost,
     actor: &BucketActor,
     ask: Ask<'_>,
     held_grant: Option<&str>,
 ) -> Result<(), BucketError> {
-    decide(orch, actor, ask, false, held_grant, false)
+    decide(host, actor, ask, false, held_grant, false)
         .await
         .map(|_| ())
 }
 
 pub(crate) async fn authorize_multipart(
-    orch: &Orchestrator,
+    host: &dyn BucketHost,
     actor: &BucketActor,
     ask: Ask<'_>,
     held_grant: Option<&str>,
 ) -> Result<(), BucketError> {
-    decide(orch, actor, ask, false, held_grant, true)
+    decide(host, actor, ask, false, held_grant, true)
         .await
         .map(|_| ())
 }
 
 async fn decide(
-    orch: &Orchestrator,
+    host: &dyn BucketHost,
     actor: &BucketActor,
     ask: Ask<'_>,
     consume: bool,
@@ -85,17 +82,13 @@ async fn decide(
                 }
                 None => AuthorityRequest::read(place.scope(act.action()), summary),
             };
-            authorization::journal_operator_act(
-                &orch.db.local,
-                &request,
-                actor.appearance().clone(),
-            )
-            .await
-            .map_err(|error| {
-                BucketError::Unavailable(format!(
-                    "the operator's act could not be journaled, so it was not done: {error}"
-                ))
-            })?;
+            host.journal_operator_act(&request, actor.appearance().clone())
+                .await
+                .map_err(|error| {
+                    BucketError::Unavailable(format!(
+                        "the operator's act could not be journaled, so it was not done: {error}"
+                    ))
+                })?;
             return Ok(None);
         }
         let reason = format!(
@@ -103,24 +96,26 @@ async fn decide(
              writing a bucket is its thread's act, or a run's that holds a grant there",
             act.as_str()
         );
-        return Err(refuse(orch, actor, &ask, reason).await);
+        return Err(refuse(host, actor, &ask, reason).await);
     }
 
     let Some(run) = actor.run() else {
-        return Err(refuse(orch, actor, &ask, "no run acts here".into()).await);
+        return Err(refuse(host, actor, &ask, "no run acts here".into()).await);
     };
-    let facts = authorization::holder::holder_facts_for_run(orch, &run.run_id)
+    let facts = host
+        .holder_facts(&run.run_id)
         .await
         .map_err(BucketError::Refused)?;
     let request = match AuthorityRequest::bucket(&place, act, facts, summary) {
         Ok(request) => request,
-        Err(error) => return Err(refuse(orch, actor, &ask, error).await),
+        Err(error) => return Err(refuse(host, actor, &ask, error).await),
     };
     let authority = actor
         .authority()
         .ok_or_else(|| BucketError::Refused("this run's authority could not be resolved".into()))?;
     if let Some(grant_id) = held_grant {
-        if let Some(grant) = authorization::get_grant(&orch.db.local, grant_id)
+        if let Some(grant) = host
+            .grant(grant_id)
             .await
             .map_err(BucketError::Unavailable)?
         {
@@ -134,7 +129,11 @@ async fn decide(
                     consumed_at: if once { None } else { grant.consumed_at },
                     ..grant
                 };
-                if unspent.matches(&request, &authority.context, chrono::Utc::now().timestamp()) {
+                if unspent.matches(
+                    &request,
+                    authority.context(),
+                    chrono::Utc::now().timestamp(),
+                ) {
                     return Ok(Some(unspent.id));
                 }
             }
@@ -142,7 +141,7 @@ async fn decide(
     }
     if require_original && held_grant.is_some() {
         return Err(refuse(
-            orch,
+            host,
             actor,
             &ask,
             "the original upload grant no longer covers this lease".into(),
@@ -150,17 +149,15 @@ async fn decide(
         .await);
     }
     let decision = if consume {
-        authorization::authorize_recorded(authority, &request)
-            .await
-            .map(|(decision, _)| decision)
+        authority.authorize_recorded(&request).await
     } else {
-        authorization::gate(authority, &request).await
+        authority.gate(&request).await
     }
     .map_err(BucketError::Unavailable)?;
     match decision {
         AuthorityDecision::Direct => Ok(None),
         AuthorityDecision::AllowedByGrant { .. } if require_original => Err(refuse(
-            orch,
+            host,
             actor,
             &ask,
             "the original direct authority no longer covers this upload".into(),
@@ -168,11 +165,11 @@ async fn decide(
         .await),
         AuthorityDecision::AllowedByGrant { grant_id, .. } => Ok(Some(grant_id)),
         AuthorityDecision::ApprovalRequired(reason) => Err(BucketError::ApprovalRequired(
-            authorization::refusal_message(&request, reason),
+            host.refusal_message(&request, reason),
         )),
         AuthorityDecision::Forbidden(reason) => {
-            let message = authorization::refusal_message(&request, reason);
-            Err(refuse(orch, actor, &ask, message).await)
+            let message = host.refusal_message(&request, reason);
+            Err(refuse(host, actor, &ask, message).await)
         }
     }
 }
@@ -190,7 +187,9 @@ impl super::BucketService<'_> {
         };
         let bucket = super::load_live_bucket(self.db(), bucket_id).await?;
         let place = bucket.place(path)?;
-        let facts = authorization::holder::holder_facts_for_run(self.orch, &run.run_id)
+        let facts = self
+            .host
+            .holder_facts(&run.run_id)
             .await
             .map_err(BucketError::Refused)?;
         let summary = format!("{} {}", act.as_str(), bucket.address_at(path));
@@ -201,13 +200,13 @@ impl super::BucketService<'_> {
 }
 
 async fn refuse(
-    orch: &Orchestrator,
+    host: &dyn BucketHost,
     actor: &BucketActor,
     ask: &Ask<'_>,
     reason: String,
 ) -> BucketError {
     events::record(
-        orch,
+        host,
         GrantEvent {
             kind: EventKind::Refused,
             grant_id: ask.grant_id,

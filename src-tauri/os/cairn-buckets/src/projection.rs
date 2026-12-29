@@ -5,7 +5,14 @@ use cairn_common::executor_protocol::{BUCKET_PROJECTION_MAX_BYTES, BUCKET_PROJEC
 use cairn_uri::CairnResource;
 
 use super::{gc, int, text, BucketActor, BucketError, BucketService, RowExt};
-use crate::runs::batches::types::RunBucketProjection;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunBucketProjection {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#as: Option<String>,
+}
 
 pub struct BucketProjectionSnapshot {
     pub id: String,

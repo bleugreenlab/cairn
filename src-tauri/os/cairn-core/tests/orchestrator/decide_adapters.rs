@@ -4,7 +4,7 @@ use cairn_common::executor_protocol::AdapterStageOutcome;
 use cairn_common::executor_protocol::EdgeId;
 use cairn_common::executor_protocol::StageFile;
 use cairn_common::identity::PrincipalRef;
-use cairn_core::buckets::testing::{callback, fixture, sql, upload};
+use cairn_core::bucket_testing::{callback, fixture, sql, upload};
 use cairn_core::internal::fleet::containment_gate::EdgeWitness;
 use cairn_core::internal::orchestrator::decide_adapters::*;
 use cairn_core::internal::orchestrator::inference_route::AdapterHost;
@@ -68,7 +68,7 @@ async fn events(orch: &Orchestrator, kind: &str) -> Vec<String> {
         .local
         .query_all(
             "SELECT scope_json FROM object_grant_events WHERE kind = ?1 ORDER BY id",
-            vec![cairn_core::buckets::text(kind)],
+            vec![cairn_buckets::text(kind)],
             |row| row.text(0),
         )
         .await

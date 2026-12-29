@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cairn_common::identity::{
     Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
@@ -14,28 +13,18 @@ use cairn_config::storage::{
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
-use cairn_storage::backend::{ByteStream, Payload};
-use cairn_storage::signing::{presign_url_with, PresignS3Request, SigningCredentials};
 use cairn_storage::testing::MemoryBackend;
-pub use cairn_storage::testing::MockS3;
-use sha2::{Digest, Sha256};
 
-use super::{
+use cairn_buckets::testing::{p, sha, stream};
+use cairn_buckets::{
     int, text, BucketActor, BucketBlobStore, BucketError, Committed, Transfer, UploadGrant,
-    PRESIGN_TTL_SECS,
 };
+
 use crate::operator_requests::{self, secret_slot};
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_common::requests::AcceptOutcome;
 
 pub const S3_SLOT: &str = "s3.bucket-transfers";
-
-pub fn file_store(root: std::path::PathBuf) -> BucketBlobStore {
-    BucketBlobStore::over(
-        Arc::new(cairn_storage::file::FileBackend::new(root)),
-        "buckets/",
-    )
-}
 
 pub fn s3_settings(endpoint: &url::Url) -> StorageSettings {
     crate::security::secret_store::open_for_test();
@@ -60,7 +49,7 @@ pub fn s3_settings(endpoint: &url::Url) -> StorageSettings {
 
 pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore {
     let settings = s3_settings(endpoint);
-    let mut store = super::install_store(db, std::path::Path::new(""), &Ok(settings))
+    let mut store = crate::bucket_host::install(db, std::path::Path::new(""), &Ok(settings))
         .await
         .expect("an S3 bucket store over the mock");
     store.lower_test_thresholds();
@@ -166,29 +155,6 @@ pub async fn supply_s3_slot(
     );
 }
 
-pub const ACCESS_KEY_ID: &str = "AKIDBUCKETTICKETTEST";
-const SECRET_ACCESS_KEY: &str = "bucket-ticket-test-secret-access-key";
-
-pub fn presigned(method: &'static str, key: &str) -> Transfer {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let url = presign_url_with(
-        &SigningCredentials::new(ACCESS_KEY_ID, SECRET_ACCESS_KEY, None).unwrap(),
-        &PresignS3Request {
-            upload_part: None,
-            method: reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-            url: url::Url::parse(&format!("https://s3.bucket-tickets.test/cairn/{key}")).unwrap(),
-            region: "us-east-1".into(),
-            signing_time: UNIX_EPOCH + Duration::from_secs(now),
-            ttl: Duration::from_secs(PRESIGN_TTL_SECS),
-        },
-    )
-    .unwrap();
-    Transfer::Presigned { method, url }
-}
-
 pub async fn sql(orch: &Orchestrator, statement: &str) {
     orch.db.local.execute(statement, ()).await.unwrap();
 }
@@ -276,19 +242,6 @@ pub async fn actor(orch: &Orchestrator, run: &str) -> BucketActor {
     BucketActor::from_request(orch, &callback(run))
         .await
         .unwrap()
-}
-
-pub fn p(path: &str) -> cairn_common::buckets::BucketPath {
-    cairn_common::buckets::BucketPath::parse(path).unwrap()
-}
-
-pub fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-pub fn stream(bytes: &[u8]) -> ByteStream {
-    let bytes = Payload::copy_from_slice(bytes);
-    Box::pin(futures_util::stream::once(async move { Ok(bytes) }))
 }
 
 pub async fn begin(

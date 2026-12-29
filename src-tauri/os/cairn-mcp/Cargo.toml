@@ -8,6 +8,7 @@ repository = "https://github.com/bleugreenlab/cairn"
 homepage = "https://cairn.computer"
 
 [dependencies]
+cairn-buckets = { path = "../cairn-buckets" }
 cairn-embeddings = { path = "../cairn-embeddings" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-fleet = { path = "../cairn-fleet" }
@@ -66,6 +67,7 @@ cairn-vcs = { path = "../cairn-vcs" }
 matfile = "0.5"
 
 [dev-dependencies]
+cairn-buckets = { path = "../cairn-buckets", features = ["test-utils"] }
 serde_yaml = "0.9"
 axum = "0.8"
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }

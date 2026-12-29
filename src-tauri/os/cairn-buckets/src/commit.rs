@@ -420,10 +420,10 @@ impl BucketService<'_> {
                 scope: &scope,
             };
             if lease.multipart.is_some() {
-                authorize_multipart(self.orch, actor, ask, lease.authorized_grant_id.as_deref())
+                authorize_multipart(self.host, actor, ask, lease.authorized_grant_id.as_deref())
                     .await
             } else {
-                authorize_commit(self.orch, actor, ask, lease.authorized_grant_id.as_deref()).await
+                authorize_commit(self.host, actor, ask, lease.authorized_grant_id.as_deref()).await
             }
         };
         let authorized = authorize().await;
@@ -466,7 +466,7 @@ impl BucketService<'_> {
                 .is_some_and(|state| state.phase != "assembled")
             {
                 events::record_for_run(
-                    self.orch,
+                    self.host,
                     GrantEvent {
                         kind: EventKind::Used,
                         grant_id: &lease.id,
@@ -502,9 +502,10 @@ impl BucketService<'_> {
         }
 
         let commit_sha = match actor.run() {
-            Some(run) => crate::runs::branch::resolve_current_for_run(self.orch, &run.run_id)
+            Some(run) => self
+                .host
+                .run_commit(&run.run_id)
                 .await
-                .map(|coordinate| coordinate.commit_id)
                 .map_err(|error| {
                     log::debug!("buckets: no commit for run {}: {error}", run.run_id);
                 })
@@ -939,7 +940,7 @@ impl BucketService<'_> {
             .await
             .is_ok();
         events::record_for_run(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: if aborted {
                     EventKind::Used

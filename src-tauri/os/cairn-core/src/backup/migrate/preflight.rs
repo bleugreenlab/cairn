@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::super::jj_job::StoreLayout;
 use super::{blobs, checkout};
-use crate::buckets::BucketBlobStore;
+use cairn_buckets::BucketBlobStore;
 
 #[derive(Debug, Clone, Default)]
 pub struct PreflightRequest {

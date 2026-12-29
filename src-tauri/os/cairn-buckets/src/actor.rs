@@ -1,11 +1,10 @@
-use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use std::sync::Arc;
 
-use crate::authorization::{self, AuthorityActor};
-use crate::callback::types::McpCallbackRequest;
-use crate::orchestrator::Orchestrator;
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_common::protocol::CallbackRequest;
 use cairn_core_base::run_context::{self, AuthenticatedAgent};
 
-use super::{now_ms, BucketError};
+use super::{now_ms, BucketError, BucketHost, RunAuthority};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExecutorRelayBinding {
@@ -48,18 +47,18 @@ pub struct BucketActor {
     principal: PrincipalRef,
     appearance: AppearanceSnapshot,
     run: Option<RunAttribution>,
-    authority: Option<AuthorityActor>,
+    authority: Option<Arc<dyn RunAuthority>>,
     operator: bool,
     executor_relay: Option<ExecutorRelayBinding>,
 }
 
 impl BucketActor {
     pub async fn from_request(
-        orch: &Orchestrator,
-        request: &McpCallbackRequest,
+        host: &dyn BucketHost,
+        request: &CallbackRequest,
     ) -> Result<Self, BucketError> {
         if request.is_desktop_operator() {
-            return Self::from_operator(orch, request);
+            return Self::from_operator(host, request);
         }
         if request.row_write_origin().is_some()
             || request.speaks_for_no_run()
@@ -67,15 +66,13 @@ impl BucketActor {
         {
             return Err(not_an_actor());
         }
-        let agent = run_context::authenticated_agent(&orch.db, request)
+        let agent = run_context::authenticated_agent(host.dbs(), request)
             .await
             .map_err(BucketError::Refused)?;
-        let authority = authorization::resolve_actor(orch, request)
-            .await
-            .ok_or_else(|| {
-                BucketError::Refused("the calling run's authority could not be resolved".into())
-            })?;
-        let mut actor = Self::from_agent(orch, &agent, authority).await?;
+        let authority = host.run_authority(request).await.ok_or_else(|| {
+            BucketError::Refused("the calling run's authority could not be resolved".into())
+        })?;
+        let mut actor = Self::from_agent(host, &agent, authority).await?;
         actor.executor_relay = EXECUTOR_RELAY
             .try_with(Clone::clone)
             .ok()
@@ -84,12 +81,12 @@ impl BucketActor {
     }
 
     async fn from_agent(
-        orch: &Orchestrator,
+        host: &dyn BucketHost,
         agent: &AuthenticatedAgent,
-        authority: AuthorityActor,
+        authority: Arc<dyn RunAuthority>,
     ) -> Result<Self, BucketError> {
         let (principal, appearance) = agent.appearance(now_ms()).map_err(BucketError::Refused)?;
-        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, &agent.run_id)
+        let db = cairn_core_base::routing::routing_db_for_id(host.dbs(), &agent.run_id)
             .await
             .map_err(|error| BucketError::Unavailable(error.to_string()))?;
         let context = run_context::lookup_run_by_id(&db, &agent.run_id)
@@ -98,7 +95,7 @@ impl BucketActor {
         let service = matches!(
             context.agent_config_id.as_deref(),
             Some("service" | "action")
-        ) || orch.project_services.runs.get(&agent.run_id).is_some();
+        ) || host.is_service_run(&agent.run_id);
         let job_id = agent.job_id.clone();
         let (issue_uri, owning) = db
             .read(move |conn| {
@@ -130,14 +127,15 @@ impl BucketActor {
     }
 
     pub fn from_operator(
-        orch: &Orchestrator,
-        request: &McpCallbackRequest,
+        host: &dyn BucketHost,
+        request: &CallbackRequest,
     ) -> Result<Self, BucketError> {
         if !request.is_desktop_operator() {
             return Err(not_an_actor());
         }
-        let origin =
-            crate::routes::installation_machine_origin(orch).map_err(BucketError::Unavailable)?;
+        let origin = host
+            .installation_authorship()
+            .map_err(BucketError::Unavailable)?;
         Ok(Self {
             principal: origin.author,
             appearance: origin.appearance,
@@ -148,9 +146,8 @@ impl BucketActor {
         })
     }
 
-    #[doc(hidden)]
-    pub fn authority(&self) -> Option<&AuthorityActor> {
-        self.authority.as_ref()
+    pub(crate) fn authority(&self) -> Option<&dyn RunAuthority> {
+        self.authority.as_deref()
     }
 
     pub fn executor_relay(&self) -> Option<&ExecutorRelayBinding> {

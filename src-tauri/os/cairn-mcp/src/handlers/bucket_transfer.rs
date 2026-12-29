@@ -1,5 +1,5 @@
+use cairn_buckets::BucketActor;
 use cairn_common::protocol::{RefusalClass, CALLBACK_ORIGIN_KEY};
-use cairn_core::buckets::BucketActor;
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -51,8 +51,7 @@ async fn delivered(
             })
     };
     let (ticket, grant_id, method) = (field("ticket")?, field("grantId")?, field("method")?);
-    let refused =
-        |error: cairn_core::buckets::BucketError| (error.to_string(), RefusalClass::OutOfScope);
+    let refused = |error: cairn_buckets::BucketError| (error.to_string(), RefusalClass::OutOfScope);
     let actor = BucketActor::from_request(orch, request)
         .await
         .map_err(refused)?;

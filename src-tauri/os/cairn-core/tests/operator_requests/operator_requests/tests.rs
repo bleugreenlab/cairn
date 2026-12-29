@@ -8415,7 +8415,7 @@ mod secret_slot_supply {
             cairn_storage::s3::S3Options::default(),
         )
         .unwrap();
-        let store = Arc::new(cairn_core::buckets::BucketBlobStore::s3(
+        let store = Arc::new(cairn_buckets::BucketBlobStore::s3(
             urls,
             "tenant/buckets/",
             signer,
@@ -8427,10 +8427,10 @@ mod secret_slot_supply {
              VALUES('bucket','project','thread','data',1000,'{\"supersededBlobRetentionDays\":1}','internal','{}','{}','request',1)",
         )
         .await;
-        let actor = cairn_core::buckets::BucketActor::from_request(&orch, &callback("thread-run"))
+        let actor = cairn_buckets::BucketActor::from_request(&orch, &callback("thread-run"))
             .await
             .unwrap();
-        let service = cairn_core::buckets::BucketService::new(&orch, store);
+        let service = cairn_buckets::BucketService::new(&orch, store);
         let grant = service
             .begin_upload(
                 &actor,
@@ -8443,7 +8443,7 @@ mod secret_slot_supply {
             )
             .await
             .unwrap();
-        let cairn_core::buckets::Transfer::Presigned { method, url } = &grant.transfer else {
+        let cairn_buckets::Transfer::Presigned { method, url } = &grant.transfer else {
             panic!("expected a presigned PUT, got {:?}", grant.transfer);
         };
         assert_eq!(*method, "PUT");
@@ -8481,7 +8481,7 @@ mod secret_slot_supply {
             .transfer_ticket(
                 &actor,
                 &grant.upload_id,
-                cairn_core::buckets::TicketTarget::Upload {
+                cairn_buckets::TicketTarget::Upload {
                     upload_id: grant.upload_id.clone(),
                 },
                 grant.transfer,

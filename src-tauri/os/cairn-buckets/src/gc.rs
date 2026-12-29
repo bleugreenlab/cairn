@@ -4,7 +4,6 @@ use std::time::Duration;
 use cairn_storage::backend::ContinuationToken;
 
 use super::{int, text, BucketBlobStore, LEASE_GRACE_MS};
-use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 pub const GC_ENV: &str = "CAIRN_BUCKET_GC";
@@ -130,17 +129,16 @@ fn enabled(setting: Option<&str>) -> bool {
     )
 }
 
-pub fn spawn(orch: &Orchestrator) {
+pub fn spawn(db: Arc<LocalDb>, store: Option<Arc<BucketBlobStore>>) {
     let setting = std::env::var(GC_ENV).ok();
     if !enabled(setting.as_deref()) {
         log::warn!("bucket gc: off ({GC_ENV}={setting:?}); nothing is collected");
         return;
     }
-    let Some(store) = orch.bucket_store.clone() else {
+    let Some(store) = store else {
         return;
     };
     log::info!("bucket gc: on ({GC_ENV}={setting:?}), every {PASS_INTERVAL:?}");
-    let db = orch.db.local.clone();
     cairn_common::task::spawn(async move {
         let mut interval =
             tokio::time::interval_at(tokio::time::Instant::now() + PASS_INTERVAL, PASS_INTERVAL);

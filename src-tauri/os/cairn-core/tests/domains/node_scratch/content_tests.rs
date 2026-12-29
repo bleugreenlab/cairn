@@ -10,7 +10,7 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::RowExt;
 
 use super::test_sync_fixture::{world, World};
-use cairn_core::buckets::gc;
+use cairn_buckets::gc;
 use cairn_core::internal::node_scratch::cas;
 use cairn_core::internal::node_scratch::put::{put, PutFile};
 use cairn_core::internal::orchestrator::Orchestrator;

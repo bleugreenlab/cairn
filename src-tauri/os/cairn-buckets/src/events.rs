@@ -2,9 +2,7 @@ use cairn_common::identity::PrincipalRef;
 use cairn_db::turso::Value;
 use serde::Serialize;
 
-use crate::orchestrator::Orchestrator;
-
-use super::{int, opt_int, opt_text, text};
+use super::{int, opt_int, opt_text, text, BucketHost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventKind {
@@ -58,12 +56,12 @@ pub(crate) struct GrantEvent<'a> {
     pub bytes: Option<u64>,
 }
 
-pub(crate) async fn record(orch: &Orchestrator, event: GrantEvent<'_>) {
-    record_for_run(orch, event, None).await;
+pub(crate) async fn record(host: &dyn BucketHost, event: GrantEvent<'_>) {
+    record_for_run(host, event, None).await;
 }
 
 pub(crate) async fn record_for_run(
-    orch: &Orchestrator,
+    host: &dyn BucketHost,
     event: GrantEvent<'_>,
     run_id: Option<&str>,
 ) {
@@ -76,7 +74,7 @@ pub(crate) async fn record_for_run(
     let values = vec![
         text(event.grant_id),
         text(event.kind.as_str()),
-        Value::Text(principal_json(&orch.object_grant_issuer())),
+        Value::Text(principal_json(&host.grant_issuer())),
         text("first_hand"),
         Value::Text(principal_json(event.principal)),
         opt_text(serde_json::to_string(&scope).ok().as_deref()),
@@ -89,8 +87,8 @@ pub(crate) async fn record_for_run(
         ),
         int(super::now_ms()),
     ];
-    let written = orch
-        .db
+    let written = host
+        .dbs()
         .local
         .execute(
             "INSERT INTO object_grant_events

@@ -11,11 +11,12 @@ use cairn_storage::backend::{
 use cairn_storage::testing::{MemoryBackend, MockS3};
 use futures_util::StreamExt;
 
-use cairn_core::buckets::gc::{self, GcState, STRAY_AGE_MS};
-use cairn_core::buckets::testing::{
-    actor, begin, callback, fixture, fixture_with, insert_bucket, p, sha, sql, stream, upload,
+use cairn_buckets::gc::{self, GcState, STRAY_AGE_MS};
+use cairn_buckets::testing::{p, sha, stream};
+use cairn_buckets::*;
+use cairn_core::bucket_testing::{
+    actor, begin, callback, fixture, fixture_with, insert_bucket, sql, upload,
 };
-use cairn_core::buckets::*;
 use cairn_core_base::storage::LocalDb;
 
 const DAY_MS: i64 = 86_400_000;
@@ -1198,9 +1199,16 @@ async fn signed_bucket_commit_and_gc_flush_directional_usage_on_shutdown() {
     let mock = MockS3::start_with_secret(SECRET).await;
     let (orch, _) = fixture().await;
     let db = &orch.db.local;
-    let store = Arc::new(testing::s3_store(db, mock.endpoint()).await);
+    let store = Arc::new(cairn_core::bucket_testing::s3_store(db, mock.endpoint()).await);
     let caller = callback("thread-run");
-    testing::supply_s3_slot(&orch, &caller, mock.endpoint(), "AKIDBUCKETJOURNAL", SECRET).await;
+    cairn_core::bucket_testing::supply_s3_slot(
+        &orch,
+        &caller,
+        mock.endpoint(),
+        "AKIDBUCKETJOURNAL",
+        SECRET,
+    )
+    .await;
     let service = BucketService::new(&orch, store.clone());
     let who = actor(&orch, "thread-run").await;
     let bytes = b"signed bucket bytes";
@@ -1477,8 +1485,8 @@ fn needs_approval<T: std::fmt::Debug>(result: Result<T, BucketError>) {
 
 #[tokio::test]
 async fn projection_snapshot_requires_read_on_the_requested_prefix() {
+    use cairn_buckets::RunBucketProjection;
     use cairn_common::bucket_place::BucketMode;
-    use cairn_core::runs::batches::types::RunBucketProjection;
 
     let (orch, _) = fixture().await;
     upload(
@@ -1739,7 +1747,10 @@ async fn a_one_time_approval_carries_its_upload_through_commit() {
         &orch.db.local,
         cairn_core::authorization::GrantIssue {
             request,
-            principal: stranger.authority().unwrap().principal.clone(),
+            principal: cairn_core::authorization::resolve_actor(&orch, &callback("other-run"))
+                .await
+                .unwrap()
+                .principal,
             audience: AuthorityAudience::workspace(cairn_core::authorization::WORKSPACE_ID),
             lifetime: AuthorityLifetimeKind::Once,
             request_id: Some("perm-once".into()),

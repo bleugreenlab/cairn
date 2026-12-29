@@ -1,9 +1,9 @@
-use cairn_common::buckets::{format_gib, BucketPath};
-use cairn_common::query::QueryParam;
-use cairn_core::buckets::{
+use cairn_buckets::{
     BucketActor, BucketEntry, BucketError, BucketService, DownloadGrant, TicketTarget, Transfer,
     UploadGrant,
 };
+use cairn_common::buckets::{format_gib, BucketPath};
+use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
@@ -282,7 +282,7 @@ async fn render_object(
     )))
 }
 
-fn render_history(address: &str, rows: &[cairn_core::buckets::HistoryEntry]) -> String {
+fn render_history(address: &str, rows: &[cairn_buckets::HistoryEntry]) -> String {
     let mut out = format!("# History of {address}\n\n");
     if rows.is_empty() {
         out.push_str("Nothing was ever bound here.\n");
@@ -390,7 +390,7 @@ async fn download_descriptor(
         "path": entry.path,
         "sha256": entry.sha256,
         "size": entry.size_bytes,
-        "expiresAt": chrono::Utc::now().timestamp() + cairn_core::buckets::PRESIGN_TTL_SECS as i64,
+        "expiresAt": chrono::Utc::now().timestamp() + cairn_buckets::PRESIGN_TTL_SECS as i64,
         "transfer": transfer_json(service, actor, transfer, &download_id, target, address, Some((entry.sha256.clone(), u64::try_from(entry.size_bytes).map_err(|_| "invalid object size")?))).await?,
     }))
 }

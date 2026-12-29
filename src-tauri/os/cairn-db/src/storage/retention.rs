@@ -382,17 +382,17 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("node_scratch_blob_refs", "node_scratches"),
     owned_by(
         "request_scratch_snapshot_blobs",
-        "cairn-core buckets::gc",
+        "cairn-buckets gc",
         "unsettled approvals hold accepted scratch blobs; bucket GC sweeps settled holds",
     ),
     owned_by(
         "bucket_projection_pins",
-        "cairn-core buckets::gc",
+        "cairn-buckets gc",
         "batch settlement drops projection pins; bucket GC sweeps expired pins",
     ),
     owned_by(
         "node_scratch_blob_pins",
-        "cairn-core buckets::gc",
+        "cairn-buckets gc",
         "expired pins are swept by bucket GC; node closure drops its pins",
     ),
     owned_by(
@@ -563,13 +563,13 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("bucket_objects", "buckets").budget(64),
     owned_by(
         "bucket_blobs",
-        "cairn-core buckets::gc",
+        "cairn-buckets gc",
         "a blob no binding head or unexpired lease names is claimed, its bytes deleted, then its row",
     )
     .budget(16),
     owned_by(
         "bucket_uploads",
-        "cairn-core buckets::gc",
+        "cairn-buckets gc",
         "leases past expires_at plus the collection grace",
     )
     .budget(16),

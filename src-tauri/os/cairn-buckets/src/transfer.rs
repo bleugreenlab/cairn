@@ -1,13 +1,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cairn_common::authorization::{
-    AuthorityAction, AuthorityMutation, PresignRecipient, StorageUsePurpose,
-};
+use cairn_common::authorization::{AuthorityAction, AuthorityMutation};
 use cairn_common::buckets::BucketPath;
 use cairn_storage::backend::{verified_stream, ByteStream, StorageError};
 use cairn_storage::signing::{PresignS3Request, PresignedUrl};
-
-use crate::node_scratch::snapshot::PinnedFile;
 
 use super::authorize::{authorize, Ask};
 use super::commit::{self, Committed, Lease};
@@ -15,7 +11,7 @@ use super::events::{self, EventKind, GrantEvent, GrantScope};
 use super::list::BucketEntry;
 use super::{
     int, load_live_bucket, now_ms, opt_text, text, to_i64, BucketActor, BucketError, BucketService,
-    COMMIT_GRACE_MS, PRESIGN_TTL_SECS,
+    PinnedBlob, COMMIT_GRACE_MS, PRESIGN_TTL_SECS,
 };
 
 const MAX_CONTENT_TYPE_BYTES: usize = 255;
@@ -204,7 +200,7 @@ impl BucketService<'_> {
         bucket_id: &str,
         path: &BucketPath,
         mutation: AuthorityMutation,
-        source: PinnedFile,
+        source: impl PinnedBlob,
         content_type: Option<&str>,
     ) -> Result<Committed, BucketError> {
         let grant = self
@@ -213,8 +209,8 @@ impl BucketService<'_> {
                 bucket_id,
                 path,
                 mutation,
-                &source.entry.digest,
-                source.entry.size,
+                source.digest(),
+                source.size(),
                 content_type,
                 UploadSource::PinnedScratch,
             )
@@ -261,7 +257,7 @@ impl BucketService<'_> {
             holder: None,
         };
         let authorized_grant_id = authorize(
-            self.orch,
+            self.host,
             actor,
             Ask {
                 bucket: &bucket,
@@ -425,7 +421,7 @@ impl BucketService<'_> {
             _ => None,
         };
         events::record_for_run(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Issued,
                 grant_id: &upload_id,
@@ -532,7 +528,7 @@ impl BucketService<'_> {
         })?;
         let key = self.store.staging_key(upload_id);
         if let Err(error) = super::authorize::authorize_multipart(
-            self.orch,
+            self.host,
             actor,
             Ask {
                 bucket: &bucket,
@@ -576,24 +572,13 @@ impl BucketService<'_> {
             )
             .map_err(|_| BucketError::Invalid("invalid upload part".into()))?;
         let attempt = commit::reserve_part_attempt(self.db(), upload_id, geometry, number).await?;
-        let cause = crate::security::broker::slot::storage_use::StorageCause::invoked_as(
-            actor.principal().clone(),
-            actor.appearance().clone(),
-        );
-        let session = presigner
+        let signed = presigner
             .signer
-            .binding()
-            .session(StorageUsePurpose::Presign, cause);
-        let signed = session
-            .presign(
-                &request,
-                PresignRecipient::Principal(actor.principal().clone()),
-            )
+            .presign_for(actor.principal(), actor.appearance(), &request)
             .await;
-        session.finish().await;
         let reason = format!("multipart_part_{number}_attempt_{attempt}");
         events::record_for_run(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: if signed.is_ok() {
                     EventKind::Issued
@@ -702,7 +687,7 @@ impl BucketService<'_> {
             None => Transfer::Local,
         };
         events::record(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Issued,
                 grant_id: &download_id,
@@ -745,7 +730,7 @@ impl BucketService<'_> {
             holder: self.holder.clone(),
         };
         events::record(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Used,
                 grant_id: &use_id,
@@ -808,7 +793,7 @@ impl BucketService<'_> {
             bytes.extend_from_slice(&chunk);
         }
         events::record(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Served,
                 grant_id: &download_id,
@@ -843,7 +828,7 @@ impl BucketService<'_> {
                 ))
             })?;
         events::record(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Served,
                 grant_id: &download_id,
@@ -878,7 +863,7 @@ impl BucketService<'_> {
             holder: self.holder.clone(),
         };
         authorize(
-            self.orch,
+            self.host,
             actor,
             Ask {
                 bucket: &bucket,
@@ -912,14 +897,6 @@ impl BucketService<'_> {
             .presigner()
             .ok_or_else(|| BucketError::Unavailable("this install cannot presign".into()))?;
         let url = presigner.urls.object_url(key)?;
-        let cause = crate::security::broker::slot::storage_use::StorageCause::invoked_as(
-            actor.principal().clone(),
-            actor.appearance().clone(),
-        );
-        let session = presigner
-            .signer
-            .binding()
-            .session(StorageUsePurpose::Presign, cause);
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| BucketError::Unavailable("the clock is before 1970".into()))?
@@ -932,13 +909,10 @@ impl BucketService<'_> {
             signing_time: UNIX_EPOCH + Duration::from_secs(seconds),
             ttl,
         };
-        let signed = session
-            .presign(
-                &request,
-                PresignRecipient::Principal(actor.principal().clone()),
-            )
+        let signed = presigner
+            .signer
+            .presign_for(actor.principal(), actor.appearance(), &request)
             .await;
-        session.finish().await;
         signed.map_err(|error| BucketError::Unavailable(format!("presigning failed: {error}")))
     }
 
@@ -961,7 +935,7 @@ impl BucketService<'_> {
             BucketError::Unavailable(_) => "unavailable",
         };
         events::record(
-            self.orch,
+            self.host,
             GrantEvent {
                 kind: EventKind::Refused,
                 grant_id,

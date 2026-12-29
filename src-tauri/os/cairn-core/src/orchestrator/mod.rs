@@ -182,7 +182,7 @@ pub(crate) type ProviderUsageCaptures = Arc<Mutex<HashSet<(String, String)>>>;
 
 pub struct OrchestratorBuilder {
     db: Arc<DbState>,
-    bucket_store: Option<Arc<crate::buckets::BucketBlobStore>>,
+    bucket_store: Option<Arc<cairn_buckets::BucketBlobStore>>,
     remote_archive: Option<Arc<cairn_core_base::archival::remote::RemoteArchive>>,
     services: Arc<Services>,
     surfaces: crate::surface_ports::SurfacePorts,
@@ -420,9 +420,7 @@ impl OrchestratorBuilder {
 
         Self {
             db,
-            bucket_store: Some(Arc::new(crate::buckets::BucketBlobStore::local(
-                &config_dir,
-            ))),
+            bucket_store: Some(Arc::new(cairn_buckets::BucketBlobStore::local(&config_dir))),
             remote_archive: None,
             services,
             surfaces,
@@ -483,7 +481,7 @@ impl OrchestratorBuilder {
         self
     }
 
-    pub fn bucket_store(mut self, store: Option<Arc<crate::buckets::BucketBlobStore>>) -> Self {
+    pub fn bucket_store(mut self, store: Option<Arc<cairn_buckets::BucketBlobStore>>) -> Self {
         self.bucket_store = store;
         self
     }
@@ -1473,7 +1471,7 @@ pub struct Orchestrator {
     pub project_services: Arc<crate::project_services::ProjectServices>,
     pub warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     pub pty_state: Arc<PtyState>,
-    pub bucket_store: Option<Arc<crate::buckets::BucketBlobStore>>,
+    pub bucket_store: Option<Arc<cairn_buckets::BucketBlobStore>>,
     pub(crate) execution_output_writers: Arc<cairn_core_base::execution_outputs::WriterBook>,
     pub repl_state: Arc<crate::execution::repl::state::ReplState>,
     project_overlays: Arc<cairn_core_base::git::overlay::ProjectOverlayRegistry>,
@@ -3451,7 +3449,7 @@ impl Orchestrator {
                 );
             }
         }
-        crate::buckets::gc::spawn(self);
+        cairn_buckets::gc::spawn(self.db.local.clone(), self.bucket_store.clone());
         self.spawn_attachment_maintenance();
         use cairn_db::storage::retention::{evictor_enabled, EVICTOR_ENV};
         let setting = std::env::var(EVICTOR_ENV).ok();

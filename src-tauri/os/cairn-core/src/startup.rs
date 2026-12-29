@@ -359,8 +359,8 @@ pub async fn install_bucket_store(
     local: &Arc<LocalDb>,
     config_dir: &Path,
     storage: &Result<StorageSettings, String>,
-) -> Option<Arc<crate::buckets::BucketBlobStore>> {
-    crate::buckets::install_store(local, config_dir, storage)
+) -> Option<Arc<cairn_buckets::BucketBlobStore>> {
+    crate::bucket_host::install(local, config_dir, storage)
         .await
         .map(Arc::new)
 }

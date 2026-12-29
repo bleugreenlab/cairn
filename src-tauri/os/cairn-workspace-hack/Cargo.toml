@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: f5c2bbefcbf15cf52d036c598c36a607533d9b02a8f3b889093249eac708012f
+# inputs-fingerprint: 3840ad257218f8dbd496b9e5db08a80734cb2663669693a62ef3e27a9c0e64d5
 
 [package]
 name = "cairn-workspace-hack"
@@ -26,6 +26,7 @@ test = false
 
 [features]
 ws-cairn-attention = ["dep:cairn-attention", "cairn-attention/test-utils"]
+ws-cairn-buckets = ["dep:cairn-buckets", "cairn-buckets/test-utils"]
 ws-cairn-checkenv = ["dep:cairn-checkenv", "cairn-checkenv/test-utils"]
 ws-cairn-checks = ["dep:cairn-checks", "cairn-checks/test-utils"]
 ws-cairn-codec = ["dep:cairn-codec", "cairn-codec/test-utils"]
@@ -59,6 +60,7 @@ ws-cairn-workflow = ["dep:cairn-workflow", "cairn-workflow/test-utils"]
 
 [dependencies]
 cairn-attention = { path = "../cairn-attention", optional = true, default-features = false }
+cairn-buckets = { path = "../cairn-buckets", optional = true, default-features = false }
 cairn-checkenv = { path = "../cairn-checkenv", optional = true, default-features = false }
 cairn-checks = { path = "../cairn-checks", optional = true, default-features = false }
 cairn-codec = { path = "../cairn-codec", optional = true, default-features = false }

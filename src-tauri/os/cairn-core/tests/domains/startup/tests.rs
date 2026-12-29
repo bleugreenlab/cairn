@@ -14,7 +14,7 @@ async fn storeless_private_db(dir: &std::path::Path) -> Arc<LocalDb> {
 #[tokio::test]
 async fn attachment_traffic_is_journaled_as_attachment_use_and_flushed_on_shutdown() {
     use cairn_common::authorization::{SlotUseEnded, SlotUseRecord, StorageUsePurpose};
-    use cairn_core::buckets::testing::{callback, fixture, s3_settings, supply_s3_slot};
+    use cairn_core::bucket_testing::{callback, fixture, s3_settings, supply_s3_slot};
     use cairn_core_base::attachment_objects::{run_maintenance, DrainBudget, MaintenanceCursor};
     use cairn_core_base::attachments::*;
     use cairn_core_base::storage::RowExt;

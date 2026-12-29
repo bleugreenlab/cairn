@@ -2,10 +2,10 @@ use super::host_batch_testing::{call_request, count};
 use super::resolve::resolve_run_item;
 use super::types::{RunItem, RunSpec};
 use super::*;
+use cairn_buckets::BucketActor;
 use cairn_common::authorization::AuthorityMutation;
 use cairn_common::buckets::BucketPath;
 use cairn_common::executor_protocol::{ExecutorMessage, PeerFeature};
-use cairn_core::buckets::BucketActor;
 use cairn_core::internal::runs::publication::testing::{
     orchestrator, seed_publisher_agent, straddle, Straddle,
 };
@@ -138,7 +138,7 @@ async fn bucket_owner() -> (Straddle, Orchestrator) {
         .expect("the pinned jj resolves");
     let seeded = orchestrator(&fx).await;
     seed_publisher_agent(&seeded).await;
-    let store = cairn_core::buckets::testing::file_store(fx.home().join("bucket-blobs"));
+    let store = cairn_buckets::testing::file_store(fx.home().join("bucket-blobs"));
     let orch = Orchestrator::builder(
         seeded.db.clone(),
         Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),

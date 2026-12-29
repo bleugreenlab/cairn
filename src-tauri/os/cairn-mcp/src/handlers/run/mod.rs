@@ -4663,7 +4663,7 @@ async fn prepare_bucket_projection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     request_id: &str,
-    mut buckets: Vec<types::RunBucketProjection>,
+    mut buckets: Vec<cairn_buckets::RunBucketProjection>,
     expires_at: u64,
 ) -> Result<cairn_common::executor_protocol::ProcessBucketProjection, String> {
     use cairn_common::executor_protocol::{ProcessBucketProjection, ProcessBucketProjectionFile};
@@ -4676,7 +4676,7 @@ async fn prepare_bucket_projection(
             )
             .await?;
     }
-    let actor = cairn_core::buckets::BucketActor::from_request(orch, request)
+    let actor = cairn_buckets::BucketActor::from_request(orch, request)
         .await
         .map_err(|error| error.to_string())?;
     let snapshot = orch

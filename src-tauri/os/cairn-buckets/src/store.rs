@@ -1,22 +1,20 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cairn_config::storage::{StorageBackendSettings, StorageSettings};
 use cairn_storage::backend::BlobBackend;
 use cairn_storage::local_cas::LocalCasBackend;
 use cairn_storage::s3::S3Backend;
 use tokio::sync::Semaphore;
 
-use crate::security::broker::slot::storage_use::CoalescedS3Signer;
 use cairn_core_base::storage::LocalDb;
 
-use super::BucketError;
+use super::{BucketError, BucketPresigner};
 
 const CONCURRENT_VERIFICATIONS: usize = 4;
 const SNAPSHOT_SUFFIX: &str = ".verified";
 
 pub(crate) struct Presigner {
-    pub(crate) signer: Arc<CoalescedS3Signer>,
+    pub(crate) signer: Arc<dyn BucketPresigner>,
     pub(crate) urls: S3Backend,
 }
 
@@ -66,7 +64,7 @@ impl BucketBlobStore {
     }
 
     #[doc(hidden)]
-    pub fn s3(backend: S3Backend, prefix: &str, signer: Arc<CoalescedS3Signer>) -> Self {
+    pub fn s3(backend: S3Backend, prefix: &str, signer: Arc<dyn BucketPresigner>) -> Self {
         Self {
             backend: Arc::new(backend.clone()),
             prefix: prefix.to_string(),
@@ -82,7 +80,7 @@ impl BucketBlobStore {
 
     pub async fn finish_journal(&self) {
         if let Some(presigner) = &self.presigner {
-            presigner.signer.finish().await;
+            presigner.signer.finish_journal().await;
         }
     }
 
@@ -95,7 +93,8 @@ impl BucketBlobStore {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn lower_test_thresholds(&mut self) {
+    #[doc(hidden)]
+    pub fn lower_test_thresholds(&mut self) {
         if let Some(presigner) = &mut self.presigner {
             presigner.urls.lower_bucket_test_thresholds();
             self.backend = Arc::new(presigner.urls.clone());
@@ -182,54 +181,4 @@ impl BucketBlobStore {
         let id = tail.strip_suffix(SNAPSHOT_SUFFIX).unwrap_or(tail);
         (!id.is_empty() && !id.contains('/')).then_some(id)
     }
-}
-
-pub(crate) async fn install(
-    local: &Arc<LocalDb>,
-    config_dir: &Path,
-    storage: &Result<StorageSettings, String>,
-) -> Option<BucketBlobStore> {
-    let settings = match storage {
-        Ok(settings) => settings,
-        Err(error) => {
-            log::error!("buckets: storage settings unusable ({error}); bucket storage is off");
-            return None;
-        }
-    };
-    match open(local, config_dir, settings).await {
-        Ok(store) => Some(store),
-        Err(error) => {
-            log::error!("buckets: {error}; bucket storage is off");
-            None
-        }
-    }
-}
-
-async fn open(
-    local: &Arc<LocalDb>,
-    config_dir: &Path,
-    settings: &StorageSettings,
-) -> Result<BucketBlobStore, String> {
-    if matches!(settings.backend, StorageBackendSettings::Local) {
-        let store = BucketBlobStore::local(config_dir);
-        log::info!(
-            "buckets: local store at {}",
-            config_dir
-                .join(cairn_common::home_retention::BUCKET_BLOBS_DIR)
-                .display()
-        );
-        return Ok(store);
-    }
-    let (_, storage_prefix) = cairn_core_base::object_storage::s3_bucket_prefix(settings)?
-        .ok_or_else(|| "storage.backend is not S3".to_string())?;
-    let device_id = cairn_core_base::account::device::installation_device_id(local)
-        .await
-        .map_err(|error| format!("this installation's machine id: {error}"))?;
-    let cause = crate::security::broker::slot::storage_use::StorageCause::orchestrator(&device_id);
-    let (backend, signer) = crate::object_storage::bucket_backend(local.clone(), settings, cause)
-        .await?
-        .ok_or_else(|| "storage.backend is not S3".to_string())?;
-    let prefix = format!("{storage_prefix}buckets/");
-    log::info!("buckets: S3 store under prefix {prefix:?}");
-    Ok(BucketBlobStore::s3(backend, &prefix, signer))
 }

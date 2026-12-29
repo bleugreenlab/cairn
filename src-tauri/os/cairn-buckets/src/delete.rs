@@ -28,7 +28,7 @@ impl BucketService<'_> {
             holder: None,
         };
         authorize(
-            self.orch,
+            self.host,
             actor,
             Ask {
                 bucket: &bucket,
@@ -41,10 +41,7 @@ impl BucketService<'_> {
         )
         .await?;
         let commit_sha = match actor.run() {
-            Some(run) => crate::runs::branch::resolve_current_for_run(self.orch, &run.run_id)
-                .await
-                .ok()
-                .map(|coordinate| coordinate.commit_id),
+            Some(run) => self.host.run_commit(&run.run_id).await.ok(),
             None => None,
         };
         let now = now_ms();
@@ -130,7 +127,7 @@ impl BucketService<'_> {
             holder: None,
         };
         authorize(
-            self.orch,
+            self.host,
             actor,
             Ask {
                 bucket: &bucket,

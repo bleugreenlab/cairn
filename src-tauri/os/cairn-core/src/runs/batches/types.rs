@@ -1,4 +1,5 @@
 use crate::config::mcp_servers::McpServerConfig;
+use cairn_buckets::RunBucketProjection;
 use cairn_common::{
     executor_protocol::ExecutorSelector,
     read::{AnchoredText, ImageBlock},
@@ -27,14 +28,6 @@ pub struct RunPayload {
     pub admission: Option<RunAdmission>,
     #[serde(default)]
     pub conflict_markers_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct RunBucketProjection {
-    pub uri: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub r#as: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

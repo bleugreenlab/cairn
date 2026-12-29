@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cairn_core::buckets::BucketBlobStore;
+use cairn_buckets::BucketBlobStore;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::issues::status::{update_status, ResolutionActor};
 use cairn_core::models::{
@@ -123,7 +123,7 @@ async fn fixture_over(s3: Option<&url::Url>) -> Fixture {
     .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let store = match s3 {
-        Some(endpoint) => cairn_core::buckets::testing::s3_store(&db, endpoint).await,
+        Some(endpoint) => cairn_core::bucket_testing::s3_store(&db, endpoint).await,
         None => BucketBlobStore::local(&temp.path().join("home")),
     };
     let orch = Orchestrator::builder(
@@ -184,9 +184,10 @@ async fn bindings(fixture: &Fixture, path: &str) -> i64 {
 
 #[tokio::test]
 async fn scratch_promotion_binds_authorized_bytes_without_backend_transfer() {
+    use cairn_buckets::testing::MockS3;
     use cairn_common::executor_protocol::{scratch_manifest_digest, ScratchCasEntry, ScratchPath};
     use cairn_common::identity::{Address, AppearanceSnapshot, AppearanceTransport, PrincipalRef};
-    use cairn_core::buckets::testing::{supply_s3_slot, MockS3};
+    use cairn_core::bucket_testing::supply_s3_slot;
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core_base::jj;
 
@@ -773,7 +774,7 @@ fn redemption(
 }
 
 async fn minted(orch: &Orchestrator, run: &str) -> String {
-    let actor = cairn_core::buckets::BucketActor::from_request(
+    let actor = cairn_buckets::BucketActor::from_request(
         orch,
         &cairn_core::internal::callback::types::McpCallbackRequest {
             run_id: Some(run.to_string()),
@@ -787,10 +788,10 @@ async fn minted(orch: &Orchestrator, run: &str) -> String {
         .transfer_ticket(
             &actor,
             "u-1",
-            cairn_core::buckets::TicketTarget::Upload {
+            cairn_buckets::TicketTarget::Upload {
                 upload_id: "u-1".into(),
             },
-            cairn_core::buckets::testing::presigned("PUT", "staging/u-1"),
+            cairn_buckets::testing::presigned("PUT", "staging/u-1"),
             &bucket("data/a.bin"),
         )
         .await
@@ -818,7 +819,7 @@ async fn a_presigned_ticket_is_redeemed_only_by_the_cli_of_the_run_that_minted_i
             cairn_common::security::SecretCategory::ProviderToken,
             "bucket ticket dispatch test",
             cairn_common::security::SecretMaterial::from_string(
-                cairn_core::buckets::testing::ACCESS_KEY_ID.to_string(),
+                cairn_buckets::testing::ACCESS_KEY_ID.to_string(),
             ),
         )
         .unwrap();
@@ -850,10 +851,7 @@ async fn a_presigned_ticket_is_redeemed_only_by_the_cli_of_the_run_that_minted_i
     assert_eq!(answer["method"], "PUT");
     let url = answer["url"].as_str().unwrap();
     assert!(url.contains("X-Amz-Signature="), "{url}");
-    assert!(
-        url.contains(cairn_core::buckets::testing::ACCESS_KEY_ID),
-        "{url}"
-    );
+    assert!(url.contains(cairn_buckets::testing::ACCESS_KEY_ID), "{url}");
     assert!(url.contains("/cairn/staging/u-1?"), "{url}");
 
     let replay = redeemed(orch, redemption(Some(OWNER), None, Some("cli"), &ticket)).await;
@@ -949,7 +947,8 @@ fn first_json(text: &str) -> Value {
 
 #[tokio::test]
 async fn a_presigned_upload_and_download_reach_s3_only_through_a_redeemed_ticket() {
-    use cairn_core::buckets::testing::{supply_s3_slot, MockS3};
+    use cairn_buckets::testing::MockS3;
+    use cairn_core::bucket_testing::supply_s3_slot;
     const ACCESS: &str = "AKIDBUCKETMOCKS3TEST";
     const SECRET: &str = "bucket-mock-s3-secret-Zr41Wq";
     let s3 = MockS3::start_with_secret(SECRET).await;
@@ -1054,7 +1053,8 @@ async fn bucket_cli_write_as(
 
 #[tokio::test]
 async fn multipart_parts_promote_once_and_repeat_commit_returns_the_binding() {
-    use cairn_core::buckets::testing::{supply_s3_slot, MockS3};
+    use cairn_buckets::testing::MockS3;
+    use cairn_core::bucket_testing::supply_s3_slot;
     use cairn_core::internal::callback::types::McpCallbackRequest;
 
     const ACCESS: &str = "AKIDMULTIPARTBUCKETTEST";
@@ -1185,7 +1185,7 @@ async fn multipart_parts_promote_once_and_repeat_commit_returns_the_binding() {
     assert_eq!(deadline["unsettled"][0]["state"], "running");
     let in_flight = bucket_cli_write(orch, &target, "patch", commit.clone()).await;
     assert_eq!(applied(&in_flight)["data"]["status"], "pending");
-    use cairn_core::buckets::{BucketActor, TicketTarget, Transfer};
+    use cairn_buckets::{BucketActor, TicketTarget, Transfer};
     let service = orch.buckets().unwrap();
     let actor = BucketActor::from_request(orch, &caller).await.unwrap();
     let busy = service
@@ -1314,14 +1314,14 @@ async fn multipart_parts_promote_once_and_repeat_commit_returns_the_binding() {
         .await
         .unwrap();
     let store = orch.buckets().unwrap().store().clone();
-    let mut gc = cairn_core::buckets::gc::GcState::default();
+    let mut gc = cairn_buckets::gc::GcState::default();
     s3.refuse_multipart_aborts(true);
-    let first_gc = cairn_core::buckets::gc::pass(&fixture.db, &store, &mut gc, 10_000).await;
+    let first_gc = cairn_buckets::gc::pass(&fixture.db, &store, &mut gc, 10_000).await;
     assert_eq!(first_gc.leases_expired, 1);
     assert!(!first_gc.errors.is_empty());
     assert_eq!(s3.open_uploads(), 1);
     s3.refuse_multipart_aborts(false);
-    let retry_gc = cairn_core::buckets::gc::pass(&fixture.db, &store, &mut gc, 10_001).await;
+    let retry_gc = cairn_buckets::gc::pass(&fixture.db, &store, &mut gc, 10_001).await;
     assert!(retry_gc.errors.is_empty());
     assert_eq!(s3.open_uploads(), 0);
 

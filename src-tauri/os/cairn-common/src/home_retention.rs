@@ -442,7 +442,7 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "storage",
         Lifecycle {
             keyed_on: "the bucket bindings and unexpired upload leases that name a blob",
-            enforcer: "buckets::gc",
+            enforcer: "cairn-buckets gc",
         },
     ),
     dir(

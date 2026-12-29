@@ -12385,6 +12385,11 @@ pub struct LearnedResourceEstimate {
 /// check store instead of in the runner's engine crate. The runner writes the same
 /// rows and submits the same cell requests, cancellations and acknowledgements, so
 /// an older executor receives every message in the form and order it does today.
+///
+/// The runner's bucket service, with the binding that ties a relayed callback to
+/// its executor and batch, compiles from its own crate below the engine. The
+/// binding is built and checked inside the runner and is never serialized, so an
+/// older executor sends the same relay and gets the same answers.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

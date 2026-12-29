@@ -1080,6 +1080,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-buckets"
+version = "0.14.14"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cairn-checkenv",
+ "cairn-common",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-storage",
+ "cairn-uri",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "log",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-build-id"
 version = "0.14.14"
 dependencies = [
@@ -1297,6 +1323,7 @@ dependencies = [
  "bytes",
  "cairn-analytics",
  "cairn-attention",
+ "cairn-buckets",
  "cairn-cell",
  "cairn-cfg-gates",
  "cairn-channels",
@@ -1722,6 +1749,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "cairn-attention",
+ "cairn-buckets",
  "cairn-channels",
  "cairn-checkenv",
  "cairn-checks",
@@ -1979,6 +2007,7 @@ dependencies = [
  "base64 0.22.1",
  "cairn-analytics",
  "cairn-attention",
+ "cairn-buckets",
  "cairn-channels",
  "cairn-checkenv",
  "cairn-checks",
@@ -2425,6 +2454,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "cairn-attention",
+ "cairn-buckets",
  "cairn-checkenv",
  "cairn-checks",
  "cairn-codec",

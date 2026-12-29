@@ -5,6 +5,7 @@ mod commit;
 mod delete;
 mod events;
 pub mod gc;
+mod host;
 mod list;
 mod projection;
 mod store;
@@ -20,19 +21,17 @@ use cairn_common::buckets::{BucketName, BucketPath, RetentionPolicy};
 use cairn_db::turso::Value;
 use cairn_uri::ThreadHome;
 
-use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 pub use actor::{scope_executor_relay, BucketActor, ExecutorRelayBinding};
 pub use commit::Committed;
 pub use events::GrantHolder;
+pub use host::{BucketHost, BucketPresigner, PinnedBlob, RunAuthority};
 pub use list::{BucketEntry, BucketListing, BucketSummary, HistoryEntry};
-pub use projection::{BucketProjectionSnapshot, BucketProjectionSnapshotFile};
+pub use projection::{BucketProjectionSnapshot, BucketProjectionSnapshotFile, RunBucketProjection};
 pub use store::BucketBlobStore;
 pub use tickets::{MintedTicket, Ticket, TicketTarget};
 pub use transfer::{DownloadGrant, Transfer, UploadGrant};
-
-pub(crate) use store::install as install_store;
 
 pub const PRESIGN_TTL_SECS: u64 = 900;
 pub const PRESIGNED_TICKET_TTL_MS: i64 = 120_000;
@@ -80,34 +79,22 @@ impl From<cairn_storage::backend::StorageError> for BucketError {
 }
 
 pub struct BucketService<'a> {
-    orch: &'a Orchestrator,
+    host: &'a dyn BucketHost,
     store: Arc<BucketBlobStore>,
     holder: Option<GrantHolder>,
 }
 
-impl Orchestrator {
-    pub fn buckets(&self) -> Result<BucketService<'_>, BucketError> {
-        let store = self.bucket_store.clone().ok_or_else(|| {
-            BucketError::Unavailable(
-                "this install has no bucket storage: its storage settings could not be used (see the orchestrator log)"
-                    .into(),
-            )
-        })?;
-        Ok(BucketService::new(self, store))
-    }
-}
-
 impl<'a> BucketService<'a> {
     #[doc(hidden)]
-    pub fn new(orch: &'a Orchestrator, store: Arc<BucketBlobStore>) -> Self {
+    pub fn new(host: &'a dyn BucketHost, store: Arc<BucketBlobStore>) -> Self {
         Self {
-            orch,
+            host,
             store,
             holder: None,
         }
     }
 
-    pub(crate) fn with_holder(mut self, holder: Option<GrantHolder>) -> Self {
+    pub fn with_holder(mut self, holder: Option<GrantHolder>) -> Self {
         self.holder = holder;
         self
     }
@@ -117,7 +104,7 @@ impl<'a> BucketService<'a> {
     }
 
     fn db(&self) -> &Arc<LocalDb> {
-        &self.orch.db.local
+        &self.host.dbs().local
     }
 }
 
@@ -293,4 +280,13 @@ pub(crate) fn opt_int(value: Option<i64>) -> Value {
 
 pub(crate) fn to_i64(value: u64, what: &str) -> Result<i64, BucketError> {
     i64::try_from(value).map_err(|_| BucketError::Invalid(format!("{what} is too large")))
+}
+
+#[cfg(test)]
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn seal_test_process() {
+        cairn_common::test_seal::seal_process();
+        cairn_checkenv::install_test_identity();
+    }
 }

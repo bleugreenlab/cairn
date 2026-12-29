@@ -1254,7 +1254,9 @@ fn production_lines(source: &str, file: &Path) -> (Vec<String>, Vec<PathBuf>) {
                 opened |= opens;
                 depth += delta;
                 end = at;
-                if opened && depth <= 0 {
+                let braceless_end =
+                    !opened && lexer.string.is_none() && line.trim_end().ends_with(';');
+                if braceless_end || (opened && depth <= 0) {
                     break;
                 }
             }
@@ -1265,6 +1267,18 @@ fn production_lines(source: &str, file: &Path) -> (Vec<String>, Vec<PathBuf>) {
         index = end + 1;
     }
     (lines, children)
+}
+
+#[test]
+fn a_gated_item_without_braces_hides_only_itself() {
+    let source = "#[cfg(all(test, not(feature = \"x\")))]\n\
+        compile_error!(\n    \"a; b\"\n);\n\
+        #[cfg(any(test, feature = \"x\"))]\n\
+        pub mod fixtures;\n\
+        fn production() {}\n";
+    let (lines, children) = production_lines(source, Path::new("src/lib.rs"));
+    assert!(children.contains(&PathBuf::from("src/fixtures.rs")));
+    assert_eq!(lines.concat(), "fn production() {}");
 }
 
 #[test]
