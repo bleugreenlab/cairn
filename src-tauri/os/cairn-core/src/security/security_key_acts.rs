@@ -451,6 +451,7 @@ pub async fn claim_operator_act(
 
 pub const REMOTE_CLIENT_ENROLL_COMMAND: &str = "remote_client_enroll";
 pub const REMOTE_CLIENT_GRANT_LIFETIME_SECONDS: i64 = 600;
+pub const CUTOVER_RESERVATION_LIFETIME_SECONDS: i64 = 72 * 60 * 60;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -464,12 +465,20 @@ pub struct RemoteClientEnrollmentIntent {
     pub host_key_fingerprints: Vec<String>,
     #[serde(default)]
     pub host_identifiers: Vec<String>,
+    #[serde(default)]
+    pub cutover: bool,
+    #[serde(skip)]
+    pub minted_on: Option<String>,
 }
 
 const MAX_HOST_IDENTIFIER_BYTES: usize = 1024;
 
 impl RemoteClientEnrollmentIntent {
     pub fn refuse_executor_host(&self, executors: &ExecutorHosts) -> Result<(), String> {
+        // WHY: until the move, the reserving machine still hosts Cairn's own executor.
+        if self.cutover {
+            return Ok(());
+        }
         admit(&self.host_facts()?, None, &Default::default(), executors)
             .map_err(|refusal| format!("{} cannot be enrolled: {refusal}", self.display_name))
     }
@@ -504,6 +513,29 @@ impl RemoteClientEnrollmentIntent {
     }
 }
 
+impl RemoteClientEnrollmentIntent {
+    fn reserved_by(&self) -> Result<Option<&str>, String> {
+        if !self.cutover {
+            return Ok(None);
+        }
+        if self.key_fingerprint.is_none() || self.key_backing != KeyBacking::OsBacked {
+            return Err("A cutover reservation needs the device's own OS-backed key".into());
+        }
+        self.minted_on.as_deref().map(Some).ok_or_else(|| {
+            "This machine's id could not be read, so a cutover reservation cannot be bound to it"
+                .into()
+        })
+    }
+
+    fn grant_lifetime(&self) -> i64 {
+        if self.cutover {
+            CUTOVER_RESERVATION_LIFETIME_SECONDS
+        } else {
+            REMOTE_CLIENT_GRANT_LIFETIME_SECONDS
+        }
+    }
+}
+
 fn listed(values: &std::collections::BTreeSet<String>) -> Option<String> {
     (!values.is_empty()).then(|| values.iter().cloned().collect::<Vec<_>>().join(","))
 }
@@ -525,11 +557,12 @@ impl RemoteClientEnrollmentIntent {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }) || self.grant_expires_at <= issued / 1000
-            || self.grant_expires_at > issued / 1000 + REMOTE_CLIENT_GRANT_LIFETIME_SECONDS
+            || self.grant_expires_at > issued / 1000 + self.grant_lifetime()
         {
             return Err("Invalid remote GUI enrollment intent".into());
         }
         let host = self.host_facts()?;
+        let reserved_by_machine = self.reserved_by()?;
         let (host_keys, host_identifiers) = (
             listed(&host.host_key_fingerprints),
             listed(&host.identifiers),
@@ -553,6 +586,7 @@ impl RemoteClientEnrollmentIntent {
                 key_backing: self.key_backing.as_str(),
                 host_key_fingerprints: host_keys.as_deref(),
                 host_identifiers: host_identifiers.as_deref(),
+                reserved_by_machine,
             },
             Audience {
                 installation_id: scope.installation_id(),
@@ -564,7 +598,12 @@ impl RemoteClientEnrollmentIntent {
                 expires_at_ms: u64::try_from(expires).map_err(|error| error.to_string())?,
             },
             &format!(
-                "Enroll remote GUI device {} (key SHA-256: {key}, {}, host keys: {}, host: {}, expires at Unix time {expiry})",
+                "{} {} (key SHA-256: {key}, {}, host keys: {}, host: {}, expires at Unix time {expiry})",
+                if self.cutover {
+                    "Reserve access for when Cairn moves off this machine: remote GUI device"
+                } else {
+                    "Enroll remote GUI device"
+                },
                 self.display_name,
                 match self.key_backing {
                     KeyBacking::OsBacked => "OS-backed key required",
@@ -610,6 +649,10 @@ pub async fn mint_remote_client_grant(
     let scope = scope.clone();
     let intent = intent.clone();
     let host = intent.host_facts().map_err(Refusal::Refused)?;
+    let reserved_by = intent
+        .reserved_by()
+        .map_err(Refusal::Refused)?
+        .map(str::to_owned);
     let (host_keys, host_identifiers) = host.to_stored();
     let created = db
         .exclusive(move |conn| {
@@ -618,6 +661,7 @@ pub async fn mint_remote_client_grant(
                 hash.clone(), principal.clone(), runner.clone(), intent.clone(), approval.clone(),
             );
             let (host_keys, host_identifiers) = (host_keys.clone(), host_identifiers.clone());
+            let reserved_by = reserved_by.clone();
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
                 if intent.grant_expires_at <= now {
@@ -628,8 +672,9 @@ pub async fn mint_remote_client_grant(
                     "INSERT INTO executor_enrollment_grants
                      (token_hash, device_kind, runner_device_id, expires_at, created_at,
                       enrolling_principal, remote_display_name, remote_key_fingerprint, remote_enrollment_approval,
-                      remote_permitted_key_backing, remote_host_key_fingerprints, remote_host_identifiers)
-                     VALUES (?1, 'remote_client', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                      remote_permitted_key_backing, remote_host_key_fingerprints, remote_host_identifiers,
+                      remote_reserved_by_machine)
+                     VALUES (?1, 'remote_client', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         hash,
                         runner,
@@ -641,7 +686,8 @@ pub async fn mint_remote_client_grant(
                         approval,
                         intent.key_backing.as_str(),
                         host_keys,
-                        host_identifiers
+                        host_identifiers,
+                        reserved_by
                     ],
                 )
                 .await?;
@@ -1130,6 +1176,8 @@ mod remote_client_intent_tests {
             key_backing: KeyBacking::OsBacked,
             host_key_fingerprints: keys.iter().map(|key| (*key).into()).collect(),
             host_identifiers: identifiers.iter().map(|id| (*id).into()).collect(),
+            cutover: false,
+            minted_on: None,
         }
     }
 
@@ -1182,5 +1230,12 @@ mod remote_client_intent_tests {
         intent(&[], &[&"f".repeat(32)])
             .refuse_executor_host(&executors)
             .unwrap();
+        let reservation = RemoteClientEnrollmentIntent {
+            cutover: true,
+            ..intent(&[], &[MACHINE])
+        };
+        reservation
+            .refuse_executor_host(&executors)
+            .expect("the reserving machine is the executor host until the move");
     }
 }

@@ -1,4 +1,6 @@
 mod bootstrap;
+#[cfg(feature = "bridge")]
+pub mod bridge;
 mod bundle;
 mod client;
 mod dial;
@@ -6,6 +8,8 @@ mod error;
 mod fsutil;
 mod host;
 mod key;
+#[cfg(feature = "bridge")]
+mod session;
 mod state;
 
 pub use bootstrap::Bootstrap;
@@ -16,6 +20,9 @@ pub use bundle::{
 pub use client::{DeviceInfo, GuiClient, GuiSocket, InvokeResponse, Rotation};
 pub use dial::{BoxedIo, GuiDialer, GuiIo, RunnerIdentity, TailnetTcp};
 pub use error::{Error, Offline};
+pub use fsutil::write_atomic_private;
 pub use host::host_report;
-pub use key::{create_key, load_key, DeviceKey, KeyBacking, KeyError, KeyMaterial};
+pub use key::{create_key, DeviceKey, HostKeys, KeyBacking, KeyError, KeyLoader, KeyMaterial};
+#[cfg(feature = "bridge")]
+pub use session::{BridgeSession, Endpoint};
 pub use state::{DeviceState, DeviceStore};

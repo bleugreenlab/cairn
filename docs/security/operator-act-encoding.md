@@ -63,7 +63,7 @@ string fields are displayed.
 | `storage.backup.destination.retarget` | `destination`, `from`, `to` |
 | `storage.backup.destination.reduce` | `destination`, `from`, `to` |
 | `storage.backup.destination.remove` | `destination`, `from`, `to` |
-| `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers` |
+| `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers`, optional `reserved_by_machine` |
 
 The runner encodes a `remote_client.enroll` act only when `host_identifiers`
 includes the device's machine id; see

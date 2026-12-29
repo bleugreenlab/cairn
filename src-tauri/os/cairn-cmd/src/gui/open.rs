@@ -1,18 +1,13 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cairn_gui_client::{
-    ActiveBundle, Bootstrap, BundleCache, DeviceStore, Error, GuiClient, TailnetTcp,
-};
+use cairn_gui_client::bridge::{remove_stale_open_files, Bridge};
+use cairn_gui_client::{Bootstrap, BridgeSession, BundleCache, DeviceStore, Endpoint, HostKeys};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::bridge::{
-    remove_stale_open_files, state_for, Bridge, Config, Dead, Device, LinkState, Upstream, CODE_TTL,
-};
 use super::OpenArgs;
 
 const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
@@ -120,7 +115,7 @@ fn on_path(name: &str) -> bool {
     })
 }
 
-pub(super) fn launch_command(
+fn launch_command(
     url: &str,
     root: &Path,
     available: &dyn Fn(&str) -> bool,
@@ -163,31 +158,9 @@ fn launch(root: &Path, url: &str) {
     }
 }
 
-async fn maintain(client: &GuiClient, cache: &BundleCache) -> Result<ActiveBundle, Error> {
-    if let Err(error) = client.rotate().await {
-        if matches!(state_for(&error).0, LinkState::Revoked) {
-            return Err(error);
-        }
-    }
-    cache
-        .sync(client)
-        .await
-        .map(|outcome| outcome.bundle().clone())
-}
-
-async fn refresh(client: &GuiClient, cache: &BundleCache, bridge: &Bridge) {
-    match maintain(client, cache).await {
-        Ok(bundle) => {
-            bridge.set_bundle(bundle);
-            bridge.connected();
-        }
-        Err(error) => bridge.note(&error),
-    }
-}
-
-async fn answer(listener: UnixListener, bridge: Bridge) {
+async fn answer(listener: UnixListener, bridge: Bridge, root: PathBuf) {
     while let Ok((stream, _)) = listener.accept().await {
-        let bridge = bridge.clone();
+        let (bridge, root) = (bridge.clone(), root.clone());
         cairn_common::task::spawn(async move {
             let (read, mut write) = stream.into_split();
             let mut line = String::new();
@@ -198,7 +171,7 @@ async fn answer(listener: UnixListener, bridge: Bridge) {
                 return;
             }
             let reply = bridge
-                .issue_open_file()
+                .issue_open_file(&root)
                 .map_err(|error| error.to_string())
                 .and_then(|path| file_url(&path));
             if let Ok(url) = reply {
@@ -208,77 +181,35 @@ async fn answer(listener: UnixListener, bridge: Bridge) {
     }
 }
 
-async fn current_bundle(
-    cache: &BundleCache,
-    client: Option<&GuiClient>,
-    bootstrap: &Bootstrap,
-) -> (Option<ActiveBundle>, LinkState, Option<String>) {
-    if cache.current().ok().flatten().is_none() {
-        if let Err(error) = cache.adopt(&bootstrap.bundle).await {
-            eprintln!("cairn gui open: the installed bundle is unusable: {error}");
-        }
-    }
-    let outcome = match client {
-        Some(client) => maintain(client, cache).await,
-        None => Err(Error::DeviceKeyChanged),
-    };
-    match outcome {
-        Ok(bundle) => (Some(bundle), LinkState::Connected, None),
-        Err(error) => {
-            let (state, reason) = state_for(&error);
-            (cache.current().ok().flatten(), state, Some(reason))
-        }
-    }
-}
-
 async fn serve(root: PathBuf, _lock: File) -> Result<(), String> {
     remove_stale_open_files(&root);
     let bootstrap = Bootstrap::load(&root.join("bootstrap.json"))
         .map_err(|error| format!("bootstrap.json: {error}"))?;
     let store = DeviceStore::new(root.join("device"));
-    let device_state = store
-        .load()
-        .map_err(|error| format!("device state: {error}"))?
-        .ok_or("this device is not enrolled")?;
-    let cache = BundleCache::new(root.join("bundles"));
-    let client = match GuiClient::open(Arc::new(TailnetTcp), bootstrap.runner(), store).await {
-        Ok(client) => Some(Arc::new(client)),
-        Err(Error::DeviceKeyChanged) => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    let (bundle, state, reason) = current_bundle(&cache, client.as_deref(), &bootstrap).await;
-    if bundle.is_none() {
-        return Err("no GUI bundle is installed and the runner cannot supply one".into());
-    }
-    let upstream: Arc<dyn Upstream> = match &client {
-        Some(client) => client.clone(),
-        None => Arc::new(Dead),
-    };
-    let (bridge, listener) = Bridge::bind(Config {
-        upstream,
-        device: Device {
+    let mut session = BridgeSession::start(
+        Endpoint {
+            runner: bootstrap.runner(),
             display_name: bootstrap.display_name.clone(),
-            enrollment_id: device_state.enrollment_id,
-            key_backing: device_state.key_backing.as_str().to_owned(),
+            staged_bundle: Some(bootstrap.bundle.clone()),
         },
-        bundle,
-        state: (state, reason),
-        root: root.clone(),
-        code_ttl: CODE_TTL,
-    })
+        store,
+        BundleCache::new(root.join("bundles")),
+        &HostKeys,
+        None,
+    )
     .await
-    .map_err(|error| format!("could not bind the loopback bridge: {error}"))?;
+    .map_err(|error| error.to_string())?;
+    let bridge = session.bridge().clone();
 
     let socket = root.join(SOCKET_FILE);
     let _ = std::fs::remove_file(&socket);
     let unix =
         UnixListener::bind(&socket).map_err(|error| format!("{}: {error}", socket.display()))?;
     let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
-    let responder = cairn_common::task::spawn(answer(unix, bridge.clone()));
-    let mut server = cairn_common::task::spawn(bridge.clone().serve(listener));
+    let responder = cairn_common::task::spawn(answer(unix, bridge.clone(), root.clone()));
 
     let first = bridge
-        .issue_open_file()
+        .issue_open_file(&root)
         .map_err(|error| error.to_string())
         .and_then(|path| file_url(&path))?;
     launch(&root, &first);
@@ -288,13 +219,7 @@ async fn serve(root: PathBuf, _lock: File) -> Result<(), String> {
     let outcome = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break Ok(()),
-            served = &mut server => {
-                break match served {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-            }
+            served = session.stopped() => break served,
             _ = tick.tick() => {
                 bridge.sweep();
                 if bridge.idle_for() >= IDLE_EXIT {
@@ -302,15 +227,12 @@ async fn serve(root: PathBuf, _lock: File) -> Result<(), String> {
                 }
                 if maintained.elapsed() >= MAINTENANCE {
                     maintained = Instant::now();
-                    if let Some(client) = &client {
-                        refresh(client, &cache, &bridge).await;
-                    }
+                    session.refresh().await;
                 }
             }
         }
     };
     responder.abort();
-    server.abort();
     let _ = std::fs::remove_file(&socket);
     remove_stale_open_files(&root);
     outcome
@@ -319,6 +241,8 @@ async fn serve(root: PathBuf, _lock: File) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_gui_client::bridge::{Config, Dead, Device, LinkReport, CODE_TTL};
+    use std::sync::Arc;
 
     #[test]
     fn a_chromium_app_window_is_preferred_and_the_launcher_never_carries_the_code() {
@@ -349,6 +273,42 @@ mod tests {
         assert!(launch_command(url, root, &|_| false).is_none());
         for argument in &args {
             assert!(!argument.contains(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_launcher_argv_carries_the_page_and_never_its_code() {
+        let root = tempfile::tempdir().unwrap();
+        let (bridge, _listener) = Bridge::bind(Config {
+            upstream: Arc::new(Dead),
+            device: Device {
+                display_name: "tablet".into(),
+                enrollment_id: "enrollment-1".into(),
+                key_backing: "private_file".into(),
+            },
+            bundle: None,
+            link: LinkReport::connected(),
+            status: None,
+            code_ttl: CODE_TTL,
+            preferred_port: None,
+        })
+        .await
+        .unwrap();
+        let page = bridge.issue_open_file(root.path()).unwrap();
+        let body = std::fs::read_to_string(&page).unwrap();
+        let code = body
+            .split("code=")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        assert!(code.len() >= 43);
+        let (program, args) = launch_command(&file_url(&page).unwrap(), root.path(), &|name| {
+            name == "chromium"
+        })
+        .unwrap();
+        assert!(args[0].starts_with("--app=file://"));
+        for part in std::iter::once(&program).chain(&args) {
+            assert!(!part.contains(code), "{part}");
         }
     }
 }

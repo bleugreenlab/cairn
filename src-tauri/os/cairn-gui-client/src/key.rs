@@ -1,5 +1,8 @@
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use aws_lc_rs::signature::{
+    EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1,
+    ECDSA_P256_SHA256_ASN1_SIGNING,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -36,11 +39,34 @@ pub trait DeviceKey: Send + Sync {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, KeyError>;
 }
 
+pub trait KeyLoader: Send + Sync {
+    fn load(&self, material: &KeyMaterial) -> Result<Box<dyn DeviceKey>, KeyError>;
+}
+
+pub struct HostKeys;
+
+impl KeyLoader for HostKeys {
+    fn load(&self, material: &KeyMaterial) -> Result<Box<dyn DeviceKey>, KeyError> {
+        load_key(material)
+    }
+}
+
+// WHY: a Secure Enclave key copied from another Mac still loads and reports its public key; only
+// signing with it fails.
+pub(crate) fn prove(key: &dyn DeviceKey) -> Result<(), KeyError> {
+    const PROBE: &[u8] = b"cairn-device-key-probe-v1";
+    let signature = key.sign(PROBE)?;
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key.public_key())
+        .verify(PROBE, &signature)
+        .map_err(|_| KeyError::Unusable("it does not sign for its own public key".into()))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyMaterial {
     File { pkcs8: String },
     Tpm { salt: String, auth: String },
+    SecureEnclave { wrapped: String },
 }
 
 impl std::fmt::Debug for KeyMaterial {
@@ -48,6 +74,7 @@ impl std::fmt::Debug for KeyMaterial {
         match self {
             Self::File { .. } => f.write_str("KeyMaterial::File"),
             Self::Tpm { .. } => f.write_str("KeyMaterial::Tpm"),
+            Self::SecureEnclave { .. } => f.write_str("KeyMaterial::SecureEnclave"),
         }
     }
 }
@@ -144,9 +171,10 @@ fn load_tpm_key(_salt: &str, _auth: &str) -> Result<Box<dyn DeviceKey>, KeyError
     Err(KeyError::OsBackedUnavailable)
 }
 
-pub fn load_key(material: &KeyMaterial) -> Result<Box<dyn DeviceKey>, KeyError> {
+fn load_key(material: &KeyMaterial) -> Result<Box<dyn DeviceKey>, KeyError> {
     match material {
         KeyMaterial::Tpm { salt, auth } => load_tpm_key(salt, auth),
+        KeyMaterial::SecureEnclave { .. } => Err(KeyError::OsBackedUnavailable),
         KeyMaterial::File { pkcs8 } => {
             let bytes = URL_SAFE_NO_PAD
                 .decode(pkcs8)
@@ -159,7 +187,6 @@ pub fn load_key(material: &KeyMaterial) -> Result<Box<dyn DeviceKey>, KeyError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 
     #[test]
     fn a_file_key_signs_der_ecdsa_the_runner_verifies_and_reloads_to_the_same_key() {

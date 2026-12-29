@@ -1,7 +1,5 @@
 mod add;
 #[cfg(unix)]
-mod bridge;
-#[cfg(unix)]
 mod enroll;
 #[cfg(unix)]
 mod open;

@@ -7,8 +7,8 @@ use base64::Engine;
 use bytes::Bytes;
 use cairn_common::pinned_tls::{self, Pins};
 use cairn_common::remote_gui::{
-    signed_message, HostReport, Manifest, Refusal, RefusalBody, AUTHORIZATION_SCHEME,
-    EXPORTER_LABEL, NONCE_HEADER, RESUME_HEADER, SIGNATURE_HEADER,
+    signed_message, DeviceStatus, HostReport, Manifest, Refusal, RefusalBody, AUTHORIZATION_SCHEME,
+    DEVICE, DEVICE_RELEASE, EXPORTER_LABEL, NONCE_HEADER, RESUME_HEADER, SIGNATURE_HEADER,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -27,7 +27,7 @@ use tokio_tungstenite::WebSocketStream;
 use crate::bundle::{AssetBody, BundleSource, ManifestReply};
 use crate::dial::{GuiDialer, RunnerIdentity};
 use crate::error::{Error, Offline};
-use crate::key::{load_key, DeviceKey, KeyBacking, KeyMaterial};
+use crate::key::{prove, DeviceKey, KeyBacking, KeyLoader, KeyMaterial};
 use crate::state::{DeviceState, DeviceStore};
 
 const CHALLENGE: &str = "/gui/challenge";
@@ -41,7 +41,7 @@ const ASSET: &str = "/gui/asset/";
 const SERVER_NAME: &str = "cairn-gui-runner";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_IDLE: usize = 2;
+const MAX_IDLE: usize = crate::bundle::PARALLEL_ASSETS;
 const MAX_SMALL_BODY: usize = 64 * 1024;
 const MAX_MANIFEST_BODY: usize = 1024 * 1024;
 const MAX_INVOKE_BODY: usize = 64 * 1024 * 1024;
@@ -68,6 +68,7 @@ pub struct DeviceInfo {
     pub enrollment_id: String,
     pub key_backing: KeyBacking,
     pub public_key: [u8; 65],
+    pub expires_at: Option<i64>,
 }
 
 struct Connection {
@@ -116,7 +117,7 @@ struct Reply {
 fn classify(status: StatusCode) -> Result<(), Error> {
     match status.as_u16() {
         200..=299 => Ok(()),
-        401 | 403 => Err(Error::Revoked),
+        401 => Err(Error::Revoked),
         other => Err(Error::Http(other)),
     }
 }
@@ -129,6 +130,7 @@ fn stated_refusal(body: &[u8]) -> Option<Error> {
         Refusal::MissingHostFacts => Error::MissingHostFacts,
         Refusal::ExecutorHost => Error::ExecutorHost,
         Refusal::WrongMachine => Error::WrongMachine,
+        Refusal::Reserved => Error::Reserved,
     })
 }
 
@@ -369,6 +371,12 @@ impl Link {
     }
 }
 
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
 fn closes(headers: &HeaderMap) -> bool {
     headers
         .get_all(hyper::header::CONNECTION)
@@ -423,19 +431,22 @@ impl GuiClient {
         struct Enrolled {
             enrollment_id: String,
             credential: String,
+            #[serde(default)]
+            expires_at: Option<i64>,
         }
         let enrolled: Enrolled = serde_json::from_slice(&reply.body)
             .map_err(|error| Error::Protocol(format!("malformed enrollment reply: {error}")))?;
         if !is_token(&enrolled.credential) || enrolled.enrollment_id.is_empty() {
             return Err(Error::Protocol("malformed enrollment reply".into()));
         }
-        let state = DeviceState::new(
+        let mut state = DeviceState::new(
             enrolled.enrollment_id,
             enrolled.credential,
             backing,
             public_key,
             material,
         );
+        state.expires_at = enrolled.expires_at;
         store.save(&state)?;
         Ok(Self::assemble(link, store, state))
     }
@@ -444,6 +455,7 @@ impl GuiClient {
         dialer: Arc<dyn GuiDialer>,
         runner: RunnerIdentity,
         store: DeviceStore,
+        keys: &dyn KeyLoader,
     ) -> Result<Self, Error> {
         let state = store.load()?.ok_or_else(|| {
             Error::Io(std::io::Error::new(
@@ -451,10 +463,11 @@ impl GuiClient {
                 "this device is not enrolled",
             ))
         })?;
-        let key = load_key(&state.key)?;
+        let key = keys.load(&state.key)?;
         if URL_SAFE_NO_PAD.encode(key.public_key()) != state.public_key {
             return Err(Error::DeviceKeyChanged);
         }
+        prove(key.as_ref())?;
         Ok(Self::assemble(
             Link::new(dialer, runner, key)?,
             store,
@@ -477,6 +490,7 @@ impl GuiClient {
             enrollment_id: state.enrollment_id.clone(),
             key_backing: state.key_backing,
             public_key: self.link.key.public_key(),
+            expires_at: state.expires_at,
         }
     }
 
@@ -507,7 +521,10 @@ impl GuiClient {
             let Some(credential) = self.untried(&tried).await else {
                 return Err(refused);
             };
-            let (response, connection) = self.link.exchange(&credential, spec).await?;
+            let (response, connection) = match self.link.exchange(&credential, spec).await {
+                Ok(answered) => answered,
+                Err(error) => return Err(self.explain(error).await),
+            };
             if response.status() != StatusCode::UNAUTHORIZED {
                 return Ok((response, connection));
             }
@@ -519,6 +536,48 @@ impl GuiClient {
                 refused = refusal(reply.status, &reply.body);
             }
             tried.push(credential);
+        }
+    }
+
+    // WHY: a runner stops listening once its last enrolled device expires, so expiry can look like
+    // an unreachable runner.
+    async fn explain(&self, error: Error) -> Error {
+        let unreachable =
+            matches!(&error, Error::Offline(offline) if offline.refused_pin.is_none());
+        let expired = self
+            .state
+            .lock()
+            .await
+            .expires_at
+            .is_some_and(|at| at <= now());
+        if unreachable && expired {
+            Error::Expired
+        } else {
+            error
+        }
+    }
+
+    pub async fn status(&self) -> Result<DeviceStatus, Error> {
+        let reply = self.call(&Spec::get(DEVICE), MAX_SMALL_BODY).await?;
+        if reply.status != StatusCode::OK {
+            return Err(refusal(reply.status, &reply.body));
+        }
+        let status: DeviceStatus = serde_json::from_slice(&reply.body)
+            .map_err(|error| Error::Protocol(format!("malformed device status: {error}")))?;
+        self.update(|state| state.expires_at = Some(status.expires_at))
+            .await?;
+        Ok(status)
+    }
+
+    pub async fn release(&self) -> Result<(), Error> {
+        let _guard = self.rotation.lock().await;
+        let reply = self
+            .call(&Spec::post(DEVICE_RELEASE, Vec::new()), MAX_SMALL_BODY)
+            .await?;
+        if reply.status.is_success() {
+            Ok(())
+        } else {
+            Err(refusal(reply.status, &reply.body))
         }
     }
 
@@ -594,7 +653,10 @@ impl GuiClient {
             let Some(credential) = self.untried(&tried).await else {
                 return Err(refused);
             };
-            let mut connection = self.link.connect().await?;
+            let mut connection = match self.link.connect().await {
+                Ok(connection) => connection,
+                Err(error) => return Err(self.explain(error).await),
+            };
             let nonce = self.link.challenge(&mut connection).await?;
             let response = self
                 .link
@@ -641,7 +703,11 @@ impl GuiClient {
         let reply = self
             .link
             .request(&credential, &Spec::post(STAGE, Vec::new()), MAX_SMALL_BODY)
-            .await?;
+            .await;
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return Err(self.explain(error).await),
+        };
         match reply.status.as_u16() {
             200 => {}
             409 => return Ok(Rotation::NotDue),
@@ -719,6 +785,7 @@ impl GuiClient {
         self.update(|state| {
             if let Some(pending) = state.pending_credential.take() {
                 state.credential = pending;
+                state.expires_at = None;
             }
         })
         .await

@@ -9,6 +9,7 @@ use cairn_common::remote_gui::{
     is_digest, verify_manifest_digest, Asset, Manifest, ENTRY, GUI_PROTOCOL, MAX_ASSETS,
     MAX_ASSET_BYTES, MIN_BRIDGE,
 };
+use futures::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -21,6 +22,8 @@ const CURRENT: &str = "current";
 const PREVIOUS: &str = "previous";
 const STAGING_PREFIX: &str = ".staging-";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+// WHY: a bundle has about 2,000 assets, and each request costs its own challenge and signature.
+pub(crate) const PARALLEL_ASSETS: usize = 16;
 
 pub fn etag_for(bundle: &str) -> String {
     format!("\"{bundle}\"")
@@ -249,18 +252,33 @@ impl BundleCache {
             .collect();
         let (mut fetched, mut reused) = (0, 0);
         let mut seen = HashSet::new();
-        for asset in &manifest.assets {
-            if !seen.insert(asset.sha256.clone()) {
-                continue;
+        let mut distinct: Vec<Asset> = manifest.assets.clone();
+        distinct.retain(|asset| seen.insert(asset.sha256.clone()));
+        let mut waiting = distinct.into_iter();
+        let mut running = FuturesUnordered::new();
+        // WHY: the caller deletes the staging directory on failure, so the assets already being
+        // written are waited for; dropping them would leave their file writes running.
+        let mut failure = None;
+        loop {
+            while failure.is_none() && running.len() < PARALLEL_ASSETS {
+                let Some(asset) = waiting.next() else {
+                    break;
+                };
+                let target = assets.join(&asset.sha256);
+                running.push(place(source, asset, donors.clone(), target));
             }
-            let target = assets.join(&asset.sha256);
-            let (donors, asset_copy, target_copy) = (donors.clone(), asset.clone(), target.clone());
-            if blocking(move || reuse(&donors, &asset_copy, &target_copy)).await? {
-                reused += 1;
-                continue;
+            match running.next().await {
+                None => break,
+                Some(Ok(true)) => fetched += 1,
+                Some(Ok(false)) => reused += 1,
+                Some(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
             }
-            download(source, asset, &target).await?;
-            fetched += 1;
+        }
+        drop(running);
+        if let Some(error) = failure {
+            return Err(error);
         }
         let bytes =
             serde_json::to_vec(manifest).map_err(|error| Error::Bundle(error.to_string()))?;
@@ -475,6 +493,20 @@ fn reuse(donors: &[PathBuf], asset: &Asset, target: &Path) -> Result<bool, Error
     Ok(false)
 }
 
+async fn place(
+    source: &dyn BundleSource,
+    asset: Asset,
+    donors: Vec<PathBuf>,
+    target: PathBuf,
+) -> Result<bool, Error> {
+    let (wanted, held) = (asset.clone(), target.clone());
+    if blocking(move || reuse(&donors, &wanted, &held)).await? {
+        return Ok(false);
+    }
+    download(source, &asset, &target).await?;
+    Ok(true)
+}
+
 async fn download(source: &dyn BundleSource, asset: &Asset, target: &Path) -> Result<(), Error> {
     let mut body = source.asset(&asset.sha256).await?;
     let mut file = tokio::fs::File::from_std(fsutil::create_private_file(target)?);
@@ -685,6 +717,34 @@ mod tests {
         assert_eq!(source.asset_requests(), 0);
         let expected = etag_for(&outcome.bundle().manifest.bundle);
         assert_eq!(*source.manifests.lock().unwrap(), vec![Some(expected)]);
+    }
+
+    struct Together(Source, tokio::sync::Barrier);
+
+    #[async_trait]
+    impl BundleSource for Together {
+        async fn manifest(&self, if_none_match: Option<&str>) -> Result<ManifestReply, Error> {
+            self.0.manifest(if_none_match).await
+        }
+
+        async fn asset(&self, sha256: &str) -> Result<Box<dyn AssetBody>, Error> {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.1.wait())
+                .await
+                .map_err(|_| Error::Protocol("this asset was requested alone".into()))?;
+            self.0.asset(sha256).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cold_cache_requests_its_assets_together_from_a_background_task() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = BundleCache::new(root.path().join("bundles"));
+        let source = Together(Source::new(V1), tokio::sync::Barrier::new(V1.len()));
+        let requests = cairn_common::task::spawn(async move {
+            cache.sync(&source).await.unwrap();
+            source.0.asset_requests()
+        });
+        assert_eq!(requests.await.unwrap(), V1.len());
     }
 
     #[tokio::test]

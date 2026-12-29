@@ -21,6 +21,8 @@ pub struct DeviceState {
     pub key_backing: KeyBacking,
     pub public_key: String,
     pub key: KeyMaterial,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl DeviceState {
@@ -39,6 +41,7 @@ impl DeviceState {
             key_backing,
             public_key,
             key,
+            expires_at: None,
         }
     }
 }

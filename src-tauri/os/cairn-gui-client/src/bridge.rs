@@ -1,11 +1,11 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::{ActiveBundle, Error, GuiClient, GuiSocket, InvokeResponse};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -19,7 +19,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use cairn_common::operator_floor::REMOTE_CLIENT_COMMANDS;
 use cairn_common::preview_shell;
-use cairn_gui_client::{ActiveBundle, Error, GuiClient, InvokeResponse};
+use cairn_common::remote_gui::DeviceStatus;
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::Deserialize;
@@ -27,8 +27,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
-pub(super) const SUBPROTOCOL: &str = "cairn-gui.v1";
-pub(super) const CODE_TTL: Duration = Duration::from_secs(60);
+pub const SUBPROTOCOL: &str = "cairn-gui.v1";
+pub const CODE_TTL: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 1024 * 1024;
 const CURSOR_TABLE_CAPACITY: usize = 1024;
 const MAX_SESSIONS: usize = 8;
@@ -39,18 +39,18 @@ const CSRF_HEADER: &str = "x-cairn-csrf";
 const CODE_PREFIX: &str = "open-";
 
 #[async_trait]
-pub(super) trait Upstream: Send + Sync {
+pub trait Upstream: Send + Sync {
     async fn invoke(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error>;
     async fn events(&self, resume: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error>;
 }
 
 #[async_trait]
-pub(super) trait UpstreamEvents: Send {
+pub trait UpstreamEvents: Send {
     async fn next(&mut self) -> Option<String>;
     async fn send(&mut self, text: String) -> bool;
 }
 
-struct SocketEvents(cairn_gui_client::GuiSocket);
+struct SocketEvents(GuiSocket);
 
 #[async_trait]
 impl UpstreamEvents for SocketEvents {
@@ -84,7 +84,7 @@ impl Upstream for GuiClient {
     }
 }
 
-pub(super) struct Dead;
+pub struct Dead;
 
 #[async_trait]
 impl Upstream for Dead {
@@ -98,7 +98,7 @@ impl Upstream for Dead {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LinkState {
+pub enum LinkState {
     Connected,
     Reconnecting,
     Offline,
@@ -106,7 +106,7 @@ pub(super) enum LinkState {
 }
 
 impl LinkState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Connected => "connected",
             Self::Reconnecting => "reconnecting",
@@ -116,39 +116,120 @@ impl LinkState {
     }
 }
 
-pub(super) fn state_for(error: &Error) -> (LinkState, String) {
-    match error {
-        Error::Revoked => (
-            LinkState::Revoked,
-            "its access was revoked on the runner".into(),
-        ),
-        Error::DeviceKeyChanged => (LinkState::Revoked, "its device key changed".into()),
-        Error::Expired | Error::MissingHostFacts | Error::ExecutorHost => {
-            (LinkState::Revoked, error.to_string())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Unreachable,
+    PinChanged,
+    Expired,
+    Revoked,
+    KeyUnusable,
+    ClientTooOld,
+}
+
+impl Cause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::PinChanged => "pinChanged",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::KeyUnusable => "keyUnusable",
+            Self::ClientTooOld => "clientTooOld",
         }
-        other => (LinkState::Offline, other.to_string()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkReport {
+    pub state: LinkState,
+    pub cause: Option<Cause>,
+    pub reason: Option<String>,
+}
+
+impl LinkReport {
+    pub fn connected() -> Self {
+        Self {
+            state: LinkState::Connected,
+            cause: None,
+            reason: None,
+        }
+    }
+}
+
+impl From<&Error> for LinkReport {
+    fn from(error: &Error) -> Self {
+        let (state, cause, reason) = match error {
+            Error::Revoked => (
+                LinkState::Revoked,
+                Some(Cause::Revoked),
+                "its access was revoked on the runner".into(),
+            ),
+            Error::Expired => (LinkState::Revoked, Some(Cause::Expired), error.to_string()),
+            Error::DeviceKeyChanged => (
+                LinkState::Revoked,
+                Some(Cause::KeyUnusable),
+                "its device key changed".into(),
+            ),
+            Error::MissingHostFacts | Error::ExecutorHost => {
+                (LinkState::Revoked, Some(Cause::Revoked), error.to_string())
+            }
+            Error::Key(error) => (
+                LinkState::Offline,
+                Some(Cause::KeyUnusable),
+                error.to_string(),
+            ),
+            Error::Offline(offline) => (
+                LinkState::Offline,
+                Some(if offline.refused_pin.is_some() {
+                    Cause::PinChanged
+                } else {
+                    Cause::Unreachable
+                }),
+                offline.to_string(),
+            ),
+            Error::IncompatibleBundle(_) => (
+                LinkState::Offline,
+                Some(Cause::ClientTooOld),
+                error.to_string(),
+            ),
+            other => (LinkState::Offline, None, other.to_string()),
+        };
+        Self {
+            state,
+            cause,
+            reason: Some(reason),
+        }
     }
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Device {
-    pub(super) display_name: String,
-    pub(super) enrollment_id: String,
-    pub(super) key_backing: String,
+pub struct Device {
+    pub display_name: String,
+    pub enrollment_id: String,
+    pub key_backing: String,
 }
 
-pub(super) struct Config {
-    pub(super) upstream: Arc<dyn Upstream>,
-    pub(super) device: Device,
-    pub(super) bundle: Option<ActiveBundle>,
-    pub(super) state: (LinkState, Option<String>),
-    pub(super) root: PathBuf,
-    pub(super) code_ttl: Duration,
+pub struct Config {
+    pub upstream: Arc<dyn Upstream>,
+    pub device: Device,
+    pub bundle: Option<ActiveBundle>,
+    pub link: LinkReport,
+    pub status: Option<DeviceStatus>,
+    pub code_ttl: Duration,
+    pub preferred_port: Option<u16>,
 }
 
 struct PendingCode {
     expires: Instant,
-    file: PathBuf,
+    file: Option<PathBuf>,
+}
+
+impl PendingCode {
+    fn discard(self) {
+        if let Some(file) = self.file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -184,12 +265,12 @@ struct Inner {
     host: String,
     origin: String,
     cookie_name: String,
-    root: PathBuf,
     code_ttl: Duration,
     upstream: Arc<dyn Upstream>,
     device: Device,
     bundle: RwLock<Option<ActiveBundle>>,
-    state: RwLock<(LinkState, Option<String>)>,
+    link: RwLock<LinkReport>,
+    status: RwLock<Option<DeviceStatus>>,
     codes: Mutex<HashMap<String, PendingCode>>,
     sessions: Mutex<Vec<Session>>,
     epoch: String,
@@ -235,8 +316,8 @@ impl Inner {
         *self.activity.lock().unwrap() = Instant::now();
     }
 
-    fn set_state(&self, state: LinkState, reason: Option<String>) {
-        *self.state.write().unwrap() = (state, reason);
+    fn set_link(&self, link: LinkReport) {
+        *self.link.write().unwrap() = link;
     }
 
     fn session(&self, headers: &HeaderMap) -> Option<Session> {
@@ -271,32 +352,71 @@ impl Inner {
 
     fn redeem(&self, code: &str) -> Option<Session> {
         let pending = self.codes.lock().unwrap().remove(code)?;
-        let _ = std::fs::remove_file(&pending.file);
-        (pending.expires > Instant::now()).then(|| self.mint_session())
+        let live = pending.expires > Instant::now();
+        pending.discard();
+        live.then(|| self.mint_session())
     }
 
     fn sweep(&self) {
         let now = Instant::now();
-        self.codes.lock().unwrap().retain(|_, pending| {
-            let live = pending.expires > now;
-            if !live {
-                let _ = std::fs::remove_file(&pending.file);
+        let mut codes = self.codes.lock().unwrap();
+        let expired: Vec<String> = codes
+            .iter()
+            .filter(|(_, pending)| pending.expires <= now)
+            .map(|(code, _)| code.clone())
+            .collect();
+        for code in expired {
+            if let Some(pending) = codes.remove(&code) {
+                pending.discard();
             }
-            live
-        });
+        }
     }
 
-    fn issue_open_file(&self) -> io::Result<PathBuf> {
+    fn issue_code(&self, file: Option<PathBuf>, code: String) {
         self.touch();
         self.sweep();
+        let mut codes = self.codes.lock().unwrap();
+        if codes.len() >= MAX_CODES {
+            let oldest = codes
+                .iter()
+                .min_by_key(|(_, pending)| pending.expires)
+                .map(|(code, _)| code.clone());
+            if let Some(pending) = oldest.and_then(|code| codes.remove(&code)) {
+                pending.discard();
+            }
+        }
+        codes.insert(
+            code,
+            PendingCode {
+                expires: Instant::now() + self.code_ttl,
+                file,
+            },
+        );
+    }
+
+    fn bootstrap_url(&self, code: &str) -> String {
+        format!("{}/_cairn/bootstrap?code={code}", self.origin)
+    }
+
+    fn issue_url(&self) -> String {
         let code = token();
-        let path = self.root.join(format!(
+        let url = self.bootstrap_url(&code);
+        self.issue_code(None, code);
+        url
+    }
+
+    #[cfg(unix)]
+    fn issue_open_file(&self, root: &Path) -> io::Result<PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let code = token();
+        let path = root.join(format!(
             "{CODE_PREFIX}{}.html",
             token().chars().take(22).collect::<String>()
         ));
         let page = format!(
-            "<!doctype html><meta charset=utf-8><title>Cairn</title><script>location.replace(\"http://{}/_cairn/bootstrap?code={code}\")</script>\n",
-            self.host
+            "<!doctype html><meta charset=utf-8><title>Cairn</title><script>location.replace(\"{}\")</script>\n",
+            self.bootstrap_url(&code)
         );
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -304,39 +424,21 @@ impl Inner {
             .mode(0o600)
             .open(&path)?;
         file.write_all(page.as_bytes())?;
-        let mut codes = self.codes.lock().unwrap();
-        if codes.len() >= MAX_CODES {
-            if let Some(oldest) = codes
-                .iter()
-                .min_by_key(|(_, pending)| pending.expires)
-                .map(|(code, _)| code.clone())
-            {
-                if let Some(pending) = codes.remove(&oldest) {
-                    let _ = std::fs::remove_file(pending.file);
-                }
-            }
-        }
-        codes.insert(
-            code,
-            PendingCode {
-                expires: Instant::now() + self.code_ttl,
-                file: path.clone(),
-            },
-        );
+        self.issue_code(Some(path.clone()), code);
         Ok(path)
     }
 
     fn failure(&self, error: Error) -> Response {
-        let (state, reason) = state_for(&error);
-        self.set_state(state, Some(reason.clone()));
-        let status = match state {
+        let link = LinkReport::from(&error);
+        self.set_link(link.clone());
+        let status = match link.state {
             LinkState::Revoked => StatusCode::FORBIDDEN,
             LinkState::Offline if matches!(error, Error::Offline(_)) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             _ => StatusCode::BAD_GATEWAY,
         };
-        refusal(status, &reason)
+        refusal(status, link.reason.as_deref().unwrap_or_default())
     }
 
     fn resume(&self, query: Option<&str>) -> (Option<String>, bool) {
@@ -399,22 +501,22 @@ impl Inner {
 }
 
 #[derive(Clone)]
-pub(super) struct Bridge(Arc<Inner>);
+pub struct Bridge(Arc<Inner>);
 
 impl Bridge {
-    pub(super) async fn bind(config: Config) -> io::Result<(Self, TcpListener)> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+    pub async fn bind(config: Config) -> io::Result<(Self, TcpListener)> {
+        let listener = bind_loopback(config.preferred_port).await?;
         let port = listener.local_addr()?.port();
         let inner = Inner {
             host: format!("127.0.0.1:{port}"),
             origin: format!("http://127.0.0.1:{port}"),
             cookie_name: format!("cairn_gui_{port}"),
-            root: config.root,
             code_ttl: config.code_ttl,
             upstream: config.upstream,
             device: config.device,
             bundle: RwLock::new(config.bundle),
-            state: RwLock::new(config.state),
+            link: RwLock::new(config.link),
+            status: RwLock::new(config.status),
             codes: Mutex::default(),
             sessions: Mutex::default(),
             epoch: token(),
@@ -428,35 +530,55 @@ impl Bridge {
         Ok((Self(Arc::new(inner)), listener))
     }
 
-    pub(super) fn issue_open_file(&self) -> io::Result<PathBuf> {
-        self.0.issue_open_file()
+    pub fn origin(&self) -> &str {
+        &self.0.origin
     }
 
-    pub(super) fn set_bundle(&self, bundle: ActiveBundle) {
+    pub fn issue_url(&self) -> String {
+        self.0.issue_url()
+    }
+
+    #[cfg(unix)]
+    pub fn issue_open_file(&self, root: &Path) -> io::Result<PathBuf> {
+        self.0.issue_open_file(root)
+    }
+
+    pub fn set_bundle(&self, bundle: ActiveBundle) {
         *self.0.bundle.write().unwrap() = Some(bundle);
     }
 
-    pub(super) fn note(&self, error: &Error) {
-        let (state, reason) = state_for(error);
-        self.0.set_state(state, Some(reason));
+    pub fn note(&self, error: &Error) {
+        self.0.set_link(LinkReport::from(error));
     }
 
-    pub(super) fn connected(&self) {
-        self.0.set_state(LinkState::Connected, None);
+    pub fn connected(&self) {
+        self.0.set_link(LinkReport::connected());
     }
 
-    pub(super) fn idle_for(&self) -> Duration {
+    pub fn set_status(&self, status: DeviceStatus) {
+        *self.0.status.write().unwrap() = Some(status);
+    }
+
+    pub fn link(&self) -> LinkReport {
+        self.0.link.read().unwrap().clone()
+    }
+
+    pub fn status(&self) -> Option<DeviceStatus> {
+        *self.0.status.read().unwrap()
+    }
+
+    pub fn idle_for(&self) -> Duration {
         if self.0.sockets.load(Ordering::SeqCst) > 0 {
             return Duration::ZERO;
         }
         self.0.activity.lock().unwrap().elapsed()
     }
 
-    pub(super) fn sweep(&self) {
+    pub fn sweep(&self) {
         self.0.sweep();
     }
 
-    pub(super) fn router(&self) -> Router {
+    pub fn router(&self) -> Router {
         Router::new()
             .route("/_cairn/bootstrap", get(bootstrap))
             .route("/_cairn/session", get(session))
@@ -468,12 +590,26 @@ impl Bridge {
             .with_state(self.0.clone())
     }
 
-    pub(super) async fn serve(self, listener: TcpListener) -> io::Result<()> {
+    pub async fn serve(self, listener: TcpListener) -> io::Result<()> {
         axum::serve(listener, self.router()).await
     }
 }
 
-pub(super) fn remove_stale_open_files(root: &Path) {
+async fn bind_loopback(preferred: Option<u16>) -> io::Result<TcpListener> {
+    if let Some(port) = preferred.filter(|port| *port != 0) {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) => {}
+            bound => return bound,
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0)).await
+}
+
+pub fn remove_stale_open_files(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -551,7 +687,14 @@ async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response 
     let Some(session) = inner.session(request.headers()) else {
         return refusal(StatusCode::UNAUTHORIZED, "no session");
     };
-    let (state, reason) = inner.state.read().unwrap().clone();
+    let link = inner.link.read().unwrap().clone();
+    let status = *inner.status.read().unwrap();
+    let bundle = inner
+        .bundle
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|bundle| bundle.manifest.bundle.clone());
     let commands: Vec<&str> = REMOTE_CLIENT_COMMANDS
         .iter()
         .map(|(name, ..)| *name)
@@ -565,9 +708,13 @@ async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response 
             "enrollmentId": inner.device.enrollment_id,
             "keyBacking": inner.device.key_backing,
         },
-        "state": state.as_str(),
+        "state": link.state.as_str(),
+        "cause": link.cause.map(Cause::as_str),
+        "expiresAt": status.map(|status| status.expires_at),
+        "lastActive": status.map(|status| status.last_active),
+        "bundle": bundle,
     });
-    if let Some(reason) = reason {
+    if let Some(reason) = link.reason {
         body["reason"] = json!(reason);
     }
     json_response(StatusCode::OK, body)
@@ -617,7 +764,7 @@ async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     };
     match inner.upstream.invoke(&call.command, &args).await {
         Ok(reply) => {
-            inner.set_state(LinkState::Connected, None);
+            inner.set_link(LinkReport::connected());
             let mut response = Response::new(Body::from(reply.body));
             *response.status_mut() =
                 StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -683,7 +830,7 @@ async fn events(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     };
     let upstream = match inner.upstream.events(resume.as_deref()).await {
         Ok(upstream) => {
-            inner.set_state(LinkState::Connected, None);
+            inner.set_link(LinkReport::connected());
             upstream
         }
         Err(error) => return inner.failure(error),
@@ -751,9 +898,9 @@ async fn pump(
         }
     }
     if upstream_closed {
-        let mut state = inner.state.write().unwrap();
-        if state.0 == LinkState::Connected {
-            *state = (LinkState::Reconnecting, None);
+        let mut link = inner.link.write().unwrap();
+        if link.state == LinkState::Connected {
+            link.state = LinkState::Reconnecting;
         }
     }
     let _ = socket.close().await;
@@ -855,11 +1002,11 @@ async fn assets(State(inner): State<Arc<Inner>>, uri: Uri, headers: HeaderMap) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BundleCache;
     use axum::body::Bytes;
     use cairn_common::remote_gui::{
         bundle_digest, Asset, Manifest, Protocol, ENTRY, GUI_PROTOCOL, MANIFEST_VERSION, MIN_BRIDGE,
     };
-    use cairn_gui_client::BundleCache;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -993,9 +1140,10 @@ mod tests {
                 key_backing: "private_file".into(),
             },
             bundle: Some(bundle(root.path()).await),
-            state: (LinkState::Connected, None),
-            root: root.path().to_owned(),
+            link: LinkReport::connected(),
+            status: None,
             code_ttl: ttl,
+            preferred_port: None,
         })
         .await
         .unwrap();
@@ -1079,7 +1227,7 @@ mod tests {
         }
 
         async fn login(&self) -> (String, String) {
-            let page = self.bridge.issue_open_file().unwrap();
+            let page = self.bridge.issue_open_file(self.root.path()).unwrap();
             let code = self.code_of(&page);
             let reply = self
                 .send("GET", &format!("/_cairn/bootstrap?code={code}"), &[], "")
@@ -1255,7 +1403,7 @@ mod tests {
     #[tokio::test]
     async fn a_code_works_once_and_its_page_is_deleted_on_redemption() {
         let rig = rig().await;
-        let page = rig.bridge.issue_open_file().unwrap();
+        let page = rig.bridge.issue_open_file(rig.root.path()).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
@@ -1287,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_code_is_refused_and_its_page_swept() {
         let rig = rig_with(None, Duration::from_millis(1)).await;
-        let page = rig.bridge.issue_open_file().unwrap();
+        let page = rig.bridge.issue_open_file(rig.root.path()).unwrap();
         let code = rig.code_of(&page);
         tokio::time::sleep(Duration::from_millis(20)).await;
         let reply = rig
@@ -1296,26 +1444,38 @@ mod tests {
         assert_eq!(reply.status, 403);
         assert!(reply.header("set-cookie").is_none());
         assert!(!page.exists());
-        let swept = rig.bridge.issue_open_file().unwrap();
+        let swept = rig.bridge.issue_open_file(rig.root.path()).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         rig.bridge.sweep();
         assert!(!swept.exists());
     }
 
     #[tokio::test]
-    async fn the_launcher_argv_never_carries_the_code() {
+    async fn a_direct_url_signs_in_once_without_writing_a_page() {
         let rig = rig().await;
-        let page = rig.bridge.issue_open_file().unwrap();
-        let code = rig.code_of(&page);
-        let url = url::Url::from_file_path(&page).unwrap().to_string();
-        let installed = |name: &str| name == "chromium";
-        let (program, args) =
-            super::super::open::launch_command(&url, rig.root.path(), &installed).unwrap();
-        for part in std::iter::once(&program).chain(&args) {
-            assert!(!part.contains(&code), "{part}");
-        }
-        assert!(args[0].starts_with("--app=file://"));
-        assert!(std::fs::read_to_string(&page).unwrap().contains(&code));
+        let entries = || std::fs::read_dir(rig.root.path()).unwrap().count();
+        let before = entries();
+        let url = rig.bridge.issue_url();
+        assert_eq!(entries(), before);
+        let target = url.strip_prefix(rig.bridge.origin()).unwrap();
+        assert_eq!(rig.bridge.origin(), rig.origin());
+        assert_eq!(rig.send("GET", target, &[], "").await.status, 303);
+        assert_eq!(rig.send("GET", target, &[], "").await.status, 403);
+        let next = rig.bridge.issue_url();
+        assert_ne!(next, url);
+        let next = next.strip_prefix(rig.bridge.origin()).unwrap();
+        assert_eq!(rig.send("GET", next, &[], "").await.status, 303);
+    }
+
+    #[tokio::test]
+    async fn a_preferred_port_is_reused_and_a_taken_one_falls_back() {
+        let first = bind_loopback(None).await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let other = bind_loopback(Some(port)).await.unwrap();
+        assert_ne!(other.local_addr().unwrap().port(), port);
+        drop(first);
+        let again = bind_loopback(Some(port)).await.unwrap();
+        assert_eq!(again.local_addr().unwrap().port(), port);
     }
 
     #[tokio::test]
@@ -1429,6 +1589,7 @@ mod tests {
             .await;
         let session: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(session["state"], "revoked");
+        assert_eq!(session["cause"], "keyUnusable");
         assert!(session["reason"]
             .as_str()
             .unwrap()
@@ -1569,5 +1730,47 @@ mod tests {
             only,
             json!({"revision": 1, "sessionIds": ["s1"], "terminalIds": []})
         );
+    }
+
+    #[test]
+    fn every_failure_a_person_must_answer_differently_has_its_own_cause() {
+        let offline = |refused_pin: Option<&str>| {
+            Error::Offline(crate::Offline {
+                reason: "no route".into(),
+                refused_pin: refused_pin.map(str::to_owned),
+                expected_pin: "expected".into(),
+            })
+        };
+        for (error, state, cause) in [
+            (offline(None), LinkState::Offline, Cause::Unreachable),
+            (
+                offline(Some("other")),
+                LinkState::Offline,
+                Cause::PinChanged,
+            ),
+            (Error::Expired, LinkState::Revoked, Cause::Expired),
+            (Error::Revoked, LinkState::Revoked, Cause::Revoked),
+            (Error::ExecutorHost, LinkState::Revoked, Cause::Revoked),
+            (Error::MissingHostFacts, LinkState::Revoked, Cause::Revoked),
+            (
+                Error::DeviceKeyChanged,
+                LinkState::Revoked,
+                Cause::KeyUnusable,
+            ),
+            (
+                Error::Key(crate::KeyError::Unusable("no".into())),
+                LinkState::Offline,
+                Cause::KeyUnusable,
+            ),
+            (
+                Error::IncompatibleBundle("2".into()),
+                LinkState::Offline,
+                Cause::ClientTooOld,
+            ),
+        ] {
+            let link = LinkReport::from(&error);
+            assert_eq!((link.state, link.cause), (state, Some(cause)), "{error:?}");
+            assert!(link.reason.is_some());
+        }
     }
 }

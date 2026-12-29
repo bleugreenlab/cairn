@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: e2cf046218011b5da03a470c5ef787d3075ccd8c5fbeb97d013543bcbdbf0bd1
+# inputs-fingerprint: 135e6f4f77452418dd7e81549a16c8b33425729147341affb87f36a9065f3af6
 
 [package]
 name = "cairn-workspace-hack"
@@ -37,6 +37,7 @@ ws-cairn-db = ["dep:cairn-db", "cairn-db/test-utils"]
 ws-cairn-domain = ["dep:cairn-domain", "cairn-domain/test-utils"]
 ws-cairn-embeddings = ["dep:cairn-embeddings", "cairn-embeddings/internal-api", "cairn-embeddings/test-utils"]
 ws-cairn-fleet = ["dep:cairn-fleet", "cairn-fleet/internal-api", "cairn-fleet/test-utils"]
+ws-cairn-gui-client = ["dep:cairn-gui-client", "cairn-gui-client/bridge"]
 ws-cairn-inference = ["dep:cairn-inference", "cairn-inference/test-utils"]
 ws-cairn-judgment = ["dep:cairn-judgment", "cairn-judgment/test-utils"]
 ws-cairn-mcp = ["dep:cairn-mcp", "cairn-mcp/test-utils"]
@@ -68,6 +69,7 @@ cairn-db = { path = "../cairn-db", optional = true, default-features = false }
 cairn-domain = { path = "../cairn-domain", optional = true, default-features = false }
 cairn-embeddings = { path = "../cairn-embeddings", optional = true, default-features = false }
 cairn-fleet = { path = "../cairn-fleet", optional = true, default-features = false }
+cairn-gui-client = { path = "../cairn-gui-client", optional = true, default-features = false }
 cairn-inference = { path = "../cairn-inference", optional = true, default-features = false }
 cairn-judgment = { path = "../cairn-judgment", optional = true, default-features = false }
 cairn-mcp = { path = "../cairn-mcp", optional = true, default-features = false }
@@ -179,7 +181,6 @@ sync_wrapper = { version = "=1.0.2", default-features = false, features = ["futu
 time = { version = "=0.3.47", default-features = true, features = ["alloc", "formatting", "macros", "parsing", "serde", "serde-well-known", "std"] }
 tinystr = { version = "=0.8.3", default-features = false, features = ["alloc", "zerovec"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "logging", "ring", "tls12"] }
-tokio-tungstenite = { version = "=0.28.0", default-features = true, features = ["connect", "handshake", "stream"] }
 tokio-util = { version = "=0.7.17", default-features = true, features = ["codec", "io"] }
 toml_datetime_v1_1_1 = { package = "toml_datetime", version = "=1.1.1", default-features = true, features = ["alloc", "serde", "std"] }
 toml_parser = { version = "=1.1.2", default-features = true, features = ["alloc", "std"] }

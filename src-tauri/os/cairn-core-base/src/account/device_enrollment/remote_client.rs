@@ -5,7 +5,7 @@ use crate::account::executor_host::{
 };
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::identity::KeyBacking;
-use cairn_common::remote_gui::{ExecutorIndicators, HostReport, Refusal};
+use cairn_common::remote_gui::{DeviceStatus, ExecutorIndicators, HostReport, Refusal};
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -48,6 +48,7 @@ pub enum Redemption {
     BackingBelowPermitted,
     Host(HostRefusal),
     WrongMachine,
+    Reserved,
 }
 
 pub struct EnrollingDevice<'a> {
@@ -63,6 +64,7 @@ pub async fn redeem_verified_grant(
     grant: &str,
     device: EnrollingDevice<'_>,
     executors: &ExecutorHosts,
+    here: Option<&str>,
 ) -> DbResult<Redemption> {
     let EnrollingDevice {
         public_key,
@@ -71,6 +73,7 @@ pub async fn redeem_verified_grant(
         peer,
     } = device;
     let report = report.clone();
+    let here = here.map(str::to_owned);
     let fingerprint = format!("{:x}", Sha256::digest(public_key));
     let enrollment_id = uuid::Uuid::new_v4().to_string();
     let credential = token();
@@ -84,13 +87,14 @@ pub async fn redeem_verified_grant(
         .exclusive(move |conn| {
             let (grant, runner, fingerprint) = (grant.clone(), runner.clone(), fingerprint.clone());
             let (id, credential_hash, key) = (id.clone(), credential_hash.clone(), key.clone());
-            let (executors, report) = (executors.clone(), report.clone());
+            let (executors, mut report) = (executors.clone(), report.clone());
+            let here = here.clone();
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
                 let mut rows = conn
                     .query(
                         "SELECT remote_permitted_key_backing, remote_host_key_fingerprints,
-                                remote_host_identifiers
+                                remote_host_identifiers, remote_reserved_by_machine
                          FROM executor_enrollment_grants
                          WHERE token_hash=?1 AND device_kind='remote_client' AND runner_device_id=?2
                            AND consumed_at IS NULL AND expires_at>?3
@@ -105,7 +109,18 @@ pub async fn redeem_verified_grant(
                     return Ok(Redemption::NoGrant);
                 };
                 let approved = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
+                let reserved_by = row.opt_text(3)?;
                 drop(rows);
+                if let Some(minted_on) = reserved_by {
+                    if here
+                        .as_deref()
+                        .is_none_or(|here| here.eq_ignore_ascii_case(&minted_on))
+                    {
+                        return Ok(Redemption::Reserved);
+                    }
+                    // WHY: the machine Cairn moved off keeps its executor's state directory.
+                    report.executor.state_dir = None;
+                }
                 if !permits(permitted, asserted) {
                     return Ok(Redemption::BackingBelowPermitted);
                 }
@@ -316,6 +331,78 @@ pub async fn lapsed(
         })
     })
     .await
+}
+
+pub async fn status(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResult<DeviceStatus> {
+    let (runner, id) = (runner.to_owned(), enrollment_id.to_owned());
+    db.read(move |conn| {
+        let (runner, id) = (runner.clone(), id.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT enrolled_endpoint_id, expires_at FROM executor_enrollments
+                     WHERE device_kind='remote_client' AND runner_device_id=?1
+                       AND revoked_at IS NULL AND expires_at>?2",
+                    params![runner, chrono::Utc::now().timestamp()],
+                )
+                .await?;
+            let mut status = DeviceStatus {
+                expires_at: 0,
+                last_active: true,
+            };
+            while let Some(row) = rows.next().await? {
+                if row.text(0)? == id {
+                    status.expires_at = row.i64(1)?;
+                } else {
+                    status.last_active = false;
+                }
+            }
+            Ok(status)
+        })
+    })
+    .await
+}
+
+pub const RELEASED_BY_DEVICE: &str = "released_by_device";
+
+pub async fn release(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResult<bool> {
+    let (runner, id) = (runner.to_owned(), enrollment_id.to_owned());
+    let released = db
+        .write(move |conn| {
+            let (runner, id) = (runner.clone(), id.clone());
+            Box::pin(async move {
+                let now = chrono::Utc::now().timestamp();
+                revoke_with_reason(conn, &runner, &id, RELEASED_BY_DEVICE, now).await
+            })
+        })
+        .await?;
+    if released {
+        db.remote_client_changed();
+    }
+    Ok(released)
+}
+
+pub async fn retire_reservations(db: &LocalDb, runner: &str) -> DbResult<u64> {
+    let runner = runner.to_owned();
+    let retired = db
+        .write(move |conn| {
+            let runner = runner.clone();
+            Box::pin(async move {
+                Ok(conn
+                    .execute(
+                        "DELETE FROM executor_enrollment_grants
+                         WHERE device_kind='remote_client' AND runner_device_id=?1
+                           AND consumed_at IS NULL AND remote_reserved_by_machine IS NOT NULL",
+                        params![runner],
+                    )
+                    .await?)
+            })
+        })
+        .await?;
+    if retired > 0 {
+        db.remote_client_changed();
+    }
+    Ok(retired)
 }
 
 // WHY: the listener closes when nothing demands it, so a device this check revoked would find the

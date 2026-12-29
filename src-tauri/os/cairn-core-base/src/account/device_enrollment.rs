@@ -848,7 +848,7 @@ mod tests {
     use super::*;
     use crate::account::executor_host::{ExecutorHostEvidence, ExecutorHosts, HostRefusal};
     use cairn_common::identity::KeyBacking;
-    use cairn_common::remote_gui::{HostReport, Refusal};
+    use cairn_common::remote_gui::{ExecutorIndicators, HostReport, Refusal};
 
     async fn db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap().keep();
@@ -1101,9 +1101,16 @@ mod tests {
             host: &host,
             peer: peer.map(|address| address.parse().unwrap()),
         };
-        match remote_client::redeem_verified_grant(db, runner, grant, device, executors)
-            .await
-            .unwrap()
+        match remote_client::redeem_verified_grant(
+            db,
+            runner,
+            grant,
+            device,
+            executors,
+            Some("this-machine"),
+        )
+        .await
+        .unwrap()
         {
             remote_client::Redemption::Enrolled {
                 enrollment_id,
@@ -1330,6 +1337,107 @@ mod tests {
             .is_some_and(|reason| reason.contains("gpu-box")));
     }
 
+    async fn reserve(db: &LocalDb, raw: &str, machine: &str) {
+        remote_grant(db, raw, "os_backed", "laptop").await;
+        db.execute(
+            "UPDATE executor_enrollment_grants SET remote_reserved_by_machine=?2 WHERE token_hash=?1",
+            params![hash(raw), machine],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn redeem_reservation(
+        db: &LocalDb,
+        here: Option<&str>,
+        executor: ExecutorIndicators,
+    ) -> remote_client::Redemption {
+        let host = HostReport {
+            machine_id: "laptop".into(),
+            executor,
+            ..Default::default()
+        };
+        let device = remote_client::EnrollingDevice {
+            public_key: b"key",
+            asserted: KeyBacking::OsBacked,
+            host: &host,
+            peer: None,
+        };
+        remote_client::redeem_verified_grant(
+            db,
+            "runner",
+            "reservation",
+            device,
+            &ExecutorHosts::default(),
+            here,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cutover_reservation_is_never_spent_on_the_machine_that_minted_it() {
+        let db = db().await;
+        reserve(&db, "reservation", "LAPTOP-UUID").await;
+        for here in [Some("laptop-uuid"), None] {
+            assert_eq!(
+                redeem_reservation(&db, here, Default::default()).await,
+                remote_client::Redemption::Reserved,
+                "no host fact matches, so only the minting machine can refuse this"
+            );
+            assert!(grant_is_unspent(&db, "reservation").await);
+        }
+        assert!(matches!(
+            redeem_reservation(&db, Some("box-uuid"), Default::default()).await,
+            remote_client::Redemption::Enrolled { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_reservation_excuses_a_leftover_state_directory_but_not_a_working_executor() {
+        let db = db().await;
+        reserve(&db, "reservation", "old-host").await;
+        let leftover = ExecutorIndicators {
+            state_dir: Some("/Users/me/.cairn-exec".into()),
+            ..Default::default()
+        };
+        for working in [
+            ExecutorIndicators {
+                running: true,
+                ..leftover.clone()
+            },
+            ExecutorIndicators {
+                installed: Some("/usr/local/bin/cairn-exec".into()),
+                ..leftover.clone()
+            },
+        ] {
+            assert!(matches!(
+                redeem_reservation(&db, Some("box"), working).await,
+                remote_client::Redemption::Host(HostRefusal::ExecutorHost(_))
+            ));
+            assert!(grant_is_unspent(&db, "reservation").await);
+        }
+        assert!(matches!(
+            redeem_reservation(&db, Some("box"), leftover).await,
+            remote_client::Redemption::Enrolled { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_move_retires_only_its_unspent_reservation() {
+        let db = db().await;
+        reserve(&db, "reservation", "laptop").await;
+        remote_grant(&db, "ordinary", "os_backed", "tablet").await;
+        assert_eq!(
+            remote_client::retire_reservations(&db, "runner")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!grant_is_unspent(&db, "reservation").await);
+        assert!(grant_is_unspent(&db, "ordinary").await);
+    }
+
     async fn revocation_reason(db: &LocalDb, id: &str) -> Option<String> {
         db.query_all(
             "SELECT remote_revocation_reason FROM executor_enrollments WHERE enrolled_endpoint_id=?1",
@@ -1521,6 +1629,7 @@ mod tests {
                     grant,
                     device,
                     &ExecutorHosts::default(),
+                    None,
                 )
                 .await
                 .unwrap()

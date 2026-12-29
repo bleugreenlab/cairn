@@ -87,7 +87,7 @@ pub fn read_machine_id() -> Option<String> {
     if let Some(id) = KNOWN.get() {
         return Some(id.clone());
     }
-    let id = probe_machine_id()?;
+    let id = cairn_common::machine::machine_id()?;
     Some(KNOWN.get_or_init(|| id).clone())
 }
 
@@ -100,37 +100,6 @@ pub fn machine_marker(machine_id: &str) -> String {
     let digest: [u8; 32] = hasher.finalize().into();
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("{MACHINE_MARKER_PREFIX}{hex}")
-}
-
-fn probe_machine_id() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = cairn_common::spawn::command("ioreg")
-            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if line.contains("IOPlatformUUID") {
-                    if let Some(uuid) = line.split('"').nth(3) {
-                        return Some(uuid.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(id) = std::fs::read_to_string("/etc/machine-id") {
-            let id = id.trim();
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
-        }
-    }
-
-    None
 }
 
 #[cfg(test)]

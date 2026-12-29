@@ -12,6 +12,8 @@ pub enum Error {
     ExecutorHost,
     #[error("this enrollment code was approved for a different machine")]
     WrongMachine,
+    #[error("this enrollment is reserved until Cairn has moved to another machine")]
+    Reserved,
     #[error("{0}")]
     Offline(Offline),
     #[error("the runner answered HTTP {0}")]

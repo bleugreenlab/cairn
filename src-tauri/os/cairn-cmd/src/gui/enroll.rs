@@ -2,8 +2,8 @@ use std::io::Read;
 use std::sync::Arc;
 
 use cairn_gui_client::{
-    create_key, host_report, verify_dir, Bootstrap, DeviceStore, GuiClient, ManifestReply,
-    TailnetTcp,
+    create_key, host_report, verify_dir, Bootstrap, DeviceStore, GuiClient, HostKeys,
+    ManifestReply, TailnetTcp,
 };
 use serde_json::json;
 
@@ -93,6 +93,7 @@ async fn manifest(args: ManifestArgs) -> Result<String, String> {
         Arc::new(TailnetTcp),
         bootstrap.runner(),
         DeviceStore::new(&args.state),
+        &HostKeys,
     )
     .await
     .map_err(|error| error.to_string())?;

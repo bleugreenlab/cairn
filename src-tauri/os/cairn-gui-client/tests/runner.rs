@@ -12,8 +12,8 @@ use cairn_common::remote_gui::{
     GUI_PROTOCOL, MANIFEST_VERSION, MIN_BRIDGE,
 };
 use cairn_gui_client::{
-    create_key, BundleCache, DeviceStore, Error, GuiClient, KeyBacking, Rotation, RunnerIdentity,
-    SyncOutcome, TailnetTcp,
+    create_key, BundleCache, DeviceStore, Error, GuiClient, HostKeys, KeyBacking, Rotation,
+    RunnerIdentity, SyncOutcome, TailnetTcp,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -254,6 +254,7 @@ async fn handle(
             }
             Ok(reply(204, ""))
         }
+        "/gui/device" => Ok(reply(200, r#"{"expiresAt":4102444800,"lastActive":true}"#)),
         "/gui/manifest" => {
             let published = runner.published.lock().unwrap();
             let etag = format!("\"{}\"", published.manifest.bundle);
@@ -308,9 +309,14 @@ async fn a_warm_reopen_sends_one_conditional_probe_and_no_asset_requests() {
     assert_eq!(fetched, 3);
     assert_eq!(runner.count("GET /gui/asset/"), 3);
 
-    let reopened = GuiClient::open(Arc::new(TailnetTcp), runner.identity(), store.clone())
-        .await
-        .unwrap();
+    let reopened = GuiClient::open(
+        Arc::new(TailnetTcp),
+        runner.identity(),
+        store.clone(),
+        &HostKeys,
+    )
+    .await
+    .unwrap();
     let before = (
         runner.count("GET /gui/manifest"),
         runner.count("GET /gui/asset/"),
@@ -352,6 +358,35 @@ async fn rotation_promotes_after_a_confirmed_stage() {
 }
 
 #[tokio::test]
+async fn a_renewed_credential_does_not_keep_the_expiry_of_the_one_it_replaced() {
+    let runner = start(V1).await;
+    let home = tempfile::tempdir().unwrap();
+    let store = DeviceStore::new(home.path().join("device"));
+    enroll(&runner, &store).await;
+    let mut state = store.load().unwrap().unwrap();
+    state.expires_at = Some(1);
+    store.save(&state).unwrap();
+    let open = |identity| GuiClient::open(Arc::new(TailnetTcp), identity, store.clone(), &HostKeys);
+    let client = open(runner.identity()).await.unwrap();
+    assert_eq!(client.rotate().await.unwrap(), Rotation::Rotated);
+
+    let vacant = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = RunnerIdentity {
+        address: vacant.local_addr().unwrap().to_string(),
+        pin: runner.pin.clone(),
+    };
+    drop(vacant);
+    let error = open(gone)
+        .await
+        .unwrap()
+        .manifest(None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::Offline(_)), "{error:?}");
+}
+
+#[tokio::test]
 async fn a_lost_confirm_reply_is_recovered_at_startup_from_the_persisted_pending_credential() {
     let runner = start(V1).await;
     let home = tempfile::tempdir().unwrap();
@@ -364,9 +399,14 @@ async fn a_lost_confirm_reply_is_recovered_at_startup_from_the_persisted_pending
     assert_eq!(state.credential, FIRST);
     assert_eq!(state.pending_credential.as_deref(), Some(SECOND));
 
-    let restarted = GuiClient::open(Arc::new(TailnetTcp), runner.identity(), store.clone())
-        .await
-        .unwrap();
+    let restarted = GuiClient::open(
+        Arc::new(TailnetTcp),
+        runner.identity(),
+        store.clone(),
+        &HostKeys,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         restarted.recover_rotation().await.unwrap(),
         Rotation::Recovered
@@ -391,6 +431,36 @@ async fn a_request_made_while_the_promotion_is_unrecorded_uses_the_pending_crede
     assert!(client.rotate().await.is_err());
 
     client.manifest(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unreachable_runner_reads_as_expired_once_the_stored_expiry_has_passed() {
+    let runner = start(V1).await;
+    let home = tempfile::tempdir().unwrap();
+    let store = DeviceStore::new(home.path().join("device"));
+    enroll(&runner, &store).await;
+    let vacant = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = RunnerIdentity {
+        address: vacant.local_addr().unwrap().to_string(),
+        pin: runner.pin.clone(),
+    };
+    drop(vacant);
+    for (expires_at, expired) in [(1, true), (i64::MAX, false)] {
+        let mut state = store.load().unwrap().unwrap();
+        state.expires_at = Some(expires_at);
+        store.save(&state).unwrap();
+        let client = GuiClient::open(Arc::new(TailnetTcp), gone.clone(), store.clone(), &HostKeys)
+            .await
+            .unwrap();
+        for error in [
+            client.manifest(None).await.err().unwrap(),
+            client.events(None).await.err().unwrap(),
+            client.rotate().await.err().unwrap(),
+        ] {
+            assert_eq!(matches!(error, Error::Expired), expired, "{error:?}");
+            assert_eq!(matches!(error, Error::Offline(_)), !expired, "{error:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -431,4 +501,128 @@ async fn a_revoked_credential_is_typed() {
     *runner.credential.lock().unwrap() = "some-other-credential".into();
 
     assert!(matches!(client.manifest(None).await, Err(Error::Revoked)));
+}
+
+#[cfg(feature = "bridge")]
+mod session {
+    use super::*;
+    use cairn_gui_client::bridge::{Cause, LinkState};
+    use cairn_gui_client::{BridgeSession, Endpoint};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start_session(
+        runner: RunnerIdentity,
+        home: &std::path::Path,
+        port: Option<u16>,
+    ) -> Result<BridgeSession, Error> {
+        BridgeSession::start(
+            Endpoint {
+                runner,
+                display_name: "Laptop".into(),
+                staged_bundle: None,
+            },
+            DeviceStore::new(home.join("device")),
+            BundleCache::new(home.join("bundles")),
+            &HostKeys,
+            port,
+        )
+        .await
+    }
+
+    async fn get(session: &BridgeSession, path: &str, cookie: &str) -> String {
+        let host = session.bridge().origin().strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply
+    }
+
+    async fn page_session(session: &BridgeSession) -> serde_json::Value {
+        let url = session.bridge().issue_url();
+        let path = url.strip_prefix(session.bridge().origin()).unwrap();
+        let signed_in = get(session, path, "").await;
+        let cookie = signed_in
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: "))
+            .and_then(|cookie| cookie.split(';').next())
+            .unwrap()
+            .to_owned();
+        let reply = get(session, "/_cairn/session", &cookie).await;
+        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_reports_its_bundle_expiry_and_why_it_ended_and_keeps_its_port() {
+        let runner = super::start(V1).await;
+        let home = tempfile::tempdir().unwrap();
+        enroll(&runner, &DeviceStore::new(home.path().join("device"))).await;
+        let session = start_session(runner.identity(), home.path(), None)
+            .await
+            .unwrap();
+        let page = page_session(&session).await;
+        assert_eq!(page["state"], "connected");
+        assert_eq!(page["cause"], serde_json::Value::Null);
+        assert_eq!(page["expiresAt"], 4_102_444_800_i64);
+        assert_eq!(page["lastActive"], true);
+        let first = page["bundle"].clone();
+
+        runner.publish(&[("index.html", b"<html>2</html>")]);
+        session.refresh().await;
+        assert_ne!(page_session(&session).await["bundle"], first);
+
+        *runner.credential.lock().unwrap() = "x".repeat(43);
+        session.refresh().await;
+        let page = page_session(&session).await;
+        assert_eq!(page["state"], "revoked");
+        assert_eq!(page["cause"], "revoked");
+
+        let port = session
+            .bridge()
+            .origin()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let origin = session.bridge().origin().to_owned();
+        let beside = start_session(runner.identity(), home.path(), Some(port))
+            .await
+            .unwrap();
+        assert_ne!(beside.bridge().origin(), origin);
+        drop(beside);
+        drop(session);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let again = start_session(runner.identity(), home.path(), Some(port))
+            .await
+            .unwrap();
+        assert_eq!(again.bridge().origin(), origin);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_runner_opens_on_the_cached_bundle_and_fails_without_one() {
+        let runner = super::start(V1).await;
+        let home = tempfile::tempdir().unwrap();
+        enroll(&runner, &DeviceStore::new(home.path().join("device"))).await;
+        let gone = RunnerIdentity {
+            address: "127.0.0.1:1".into(),
+            pin: runner.pin.clone(),
+        };
+        assert!(matches!(
+            start_session(gone.clone(), home.path(), None).await.err(),
+            Some(Error::Offline(_))
+        ));
+        drop(
+            start_session(runner.identity(), home.path(), None)
+                .await
+                .unwrap(),
+        );
+        let session = start_session(gone, home.path(), None).await.unwrap();
+        let link = session.bridge().link();
+        assert_eq!(link.state, LinkState::Offline);
+        assert_eq!(link.cause, Some(Cause::Unreachable));
+    }
 }

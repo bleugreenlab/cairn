@@ -9,6 +9,16 @@ pub const NONCE_HEADER: &str = "x-cairn-gui-nonce";
 pub const SIGNATURE_HEADER: &str = "x-cairn-gui-signature";
 pub const RESUME_HEADER: &str = "x-cairn-gui-resume";
 
+pub const DEVICE: &str = "/gui/device";
+pub const DEVICE_RELEASE: &str = "/gui/device/release";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStatus {
+    pub expires_at: i64,
+    pub last_active: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -17,6 +27,7 @@ pub enum Refusal {
     MissingHostFacts,
     ExecutorHost,
     WrongMachine,
+    Reserved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

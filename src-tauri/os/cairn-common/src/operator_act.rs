@@ -117,6 +117,7 @@ pub enum OperatorAct<'a> {
         key_backing: &'a str,
         host_key_fingerprints: Option<&'a str>,
         host_identifiers: Option<&'a str>,
+        reserved_by_machine: Option<&'a str>,
     },
     WorkspaceExport {
         destination: &'a str,
@@ -220,6 +221,7 @@ impl<'a> OperatorAct<'a> {
                 key_backing,
                 host_key_fingerprints,
                 host_identifiers,
+                reserved_by_machine,
             } => (
                 RemoteClientEnroll,
                 vec![
@@ -234,6 +236,10 @@ impl<'a> OperatorAct<'a> {
                         host_key_fingerprints.map_or(Absent, Text),
                     ),
                     ("host_identifiers", host_identifiers.map_or(Absent, Text)),
+                    (
+                        "reserved_by_machine",
+                        reserved_by_machine.map_or(Absent, Text),
+                    ),
                 ],
             ),
             Self::WorkspaceExport {
