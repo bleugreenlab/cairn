@@ -17,8 +17,6 @@ use crate::service_placement::{
     acquire_service_lease, ResidentLaunch, ServiceIdentity, ServiceLease, ServicePlacementError,
 };
 
-const SERVICE_ROLE: &str = "service";
-
 #[derive(Default)]
 pub struct LeaseHost {
     leases: Mutex<HashMap<String, Arc<ServiceLease>>>,
@@ -108,12 +106,15 @@ fn process_for(spec: &LaunchSpec) -> ResidentLaunch {
                 spec.declaration.limits.call_timeout_seconds.to_string(),
             )))
             .collect(),
+        secret_env: Default::default(),
+        cwd: String::new(),
         runtime_assets: Vec::new(),
         runtime_packages: Vec::new(),
         sandbox_mode: ProcessSandboxMode::Confined,
         cwd_root: ResidentProcessCwdRoot::ResidencyScratch,
         relay: None,
         stdout_framing: ResidentStreamFraming::Lines,
+        output_limit: None,
     }
 }
 
@@ -270,7 +271,11 @@ impl ServiceHost for LeaseHost {
             launch.relay = Some(minted);
         }
         let mut subscription = lease
-            .start_resident(&key, SERVICE_ROLE, &launch)
+            .start_resident(
+                &key,
+                cairn_common::executor_protocol::PROJECT_SERVICE_ROLE,
+                &launch,
+            )
             .await
             .map_err(launch_error)?;
         if let (Some(native), ServiceOwner::Pack { pack, machine, .. }) =

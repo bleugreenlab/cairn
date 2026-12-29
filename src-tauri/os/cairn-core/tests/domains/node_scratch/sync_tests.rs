@@ -908,6 +908,7 @@ fn advertisement(scratch_id: &str) -> ExecutorAdvertisement {
             fence_unavailable: None,
             isolated_bucket_projections: false,
             memory_limited_cargo_jobs: false,
+            external_program_residents: false,
             node: None,
         },
         current_load: 0,

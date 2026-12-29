@@ -7,14 +7,15 @@ use cairn_common::executor_protocol::{
     ResidencyHolder, ResidencyOperation, ResidencyResult, ResidentProcessCwdRoot,
     ResidentProcessEvent, ResidentProcessEventKind, ResidentProcessIoMode, ResidentProcessKind,
     ResidentProcessSpec, ResidentProcessStatus, ResidentProcessStream, ResidentStreamFraming,
+    SecretEnv,
 };
 use cairn_common::wire_vocabulary::{CellPriority, ResidentRuntimeAsset};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 const ONE_SHOT_KEY: &str = "service-one-shot";
 pub const ONE_SHOT_ROLE: &str = "command";
@@ -70,6 +71,58 @@ pub enum ServicePlacementHealth {
 pub struct ResidentSubscription {
     process_generation: u64,
     events: mpsc::UnboundedReceiver<ResidentProcessEvent>,
+    backlog: Arc<OutputBacklog>,
+}
+
+const QUEUED_EVENT_OVERHEAD: usize = 512;
+
+// WHY: every process on a machine shares its link, so a subscriber that stops reading can neither
+// block delivery nor slow its own process from here. Output past the limit is dropped instead, and
+// the signal tells the owner to stop the process.
+struct OutputBacklog {
+    limit: Option<usize>,
+    queued: AtomicUsize,
+    exceeded: watch::Sender<bool>,
+}
+
+impl OutputBacklog {
+    fn new(limit: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            queued: AtomicUsize::new(0),
+            exceeded: watch::channel(false).0,
+        })
+    }
+
+    fn size(event: &ResidentProcessEvent) -> Option<usize> {
+        match &event.event {
+            ResidentProcessEventKind::Output { data, .. } => {
+                Some(data.len() + QUEUED_EVENT_OVERHEAD)
+            }
+            _ => None,
+        }
+    }
+
+    fn admit(&self, event: &ResidentProcessEvent) -> bool {
+        let (Some(limit), Some(size)) = (self.limit, Self::size(event)) else {
+            return true;
+        };
+        if *self.exceeded.borrow() {
+            return false;
+        }
+        if self.queued.load(Ordering::Acquire) + size > limit {
+            self.exceeded.send_replace(true);
+            return false;
+        }
+        self.queued.fetch_add(size, Ordering::AcqRel);
+        true
+    }
+
+    fn taken(&self, event: &ResidentProcessEvent) {
+        if let (Some(_), Some(size)) = (self.limit, Self::size(event)) {
+            self.queued.fetch_sub(size, Ordering::AcqRel);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,12 +130,15 @@ pub struct ResidentLaunch {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub secret_env: SecretEnv,
+    pub cwd: String,
     pub runtime_assets: Vec<ResidentRuntimeAsset>,
     pub runtime_packages: Vec<ResidentRuntimeAsset>,
     pub sandbox_mode: ProcessSandboxMode,
     pub cwd_root: ResidentProcessCwdRoot,
     pub relay: Option<cairn_common::executor_protocol::ResidentRelayGrant>,
     pub stdout_framing: ResidentStreamFraming,
+    pub output_limit: Option<usize>,
 }
 
 impl ResidentLaunch {
@@ -99,24 +155,28 @@ impl ResidentLaunch {
             program: program.into(),
             args,
             env: Vec::new(),
+            secret_env: SecretEnv::default(),
+            cwd: String::new(),
             runtime_assets: Vec::new(),
             runtime_packages: Vec::new(),
             sandbox_mode,
             cwd_root: ResidentProcessCwdRoot::ResidencyScratch,
             relay: None,
             stdout_framing: ResidentStreamFraming::Bytes,
+            output_limit: None,
         }
     }
 
     pub fn spec(&self) -> ResidentProcessSpec {
         ResidentProcessSpec {
+            secret_env: self.secret_env.clone(),
             preview: None,
             stdout_framing: self.stdout_framing,
             runtime_packages: self.runtime_packages.clone(),
             program: self.program.clone(),
             args: self.args.clone(),
             launch_command: None,
-            cwd: String::new(),
+            cwd: self.cwd.clone(),
             cwd_root: self.cwd_root,
             env: self.env.clone(),
             sandbox_mode: self.sandbox_mode,
@@ -132,6 +192,7 @@ impl ResidentLaunch {
 struct ProcessRoute {
     generation: u64,
     events: mpsc::UnboundedSender<ResidentProcessEvent>,
+    backlog: Arc<OutputBacklog>,
 }
 
 type ProcessRoutes = Arc<StdMutex<HashMap<String, ProcessRoute>>>;
@@ -139,11 +200,16 @@ type ProcessRoutes = Arc<StdMutex<HashMap<String, ProcessRoute>>>;
 impl ResidentSubscription {
     pub async fn recv(&mut self) -> Option<ResidentProcessEvent> {
         while let Some(event) = self.events.recv().await {
+            self.backlog.taken(&event);
             if event.process_generation == self.process_generation {
                 return Some(event);
             }
         }
         None
+    }
+
+    pub fn output_limit_exceeded(&self) -> watch::Receiver<bool> {
+        self.backlog.exceeded.subscribe()
     }
 }
 
@@ -288,7 +354,9 @@ fn subscribe_lease_events(
         if route.generation != 0 && route.generation != event.process_generation {
             return;
         }
-        let _ = route.events.send(event);
+        if route.backlog.admit(&event) {
+            let _ = route.events.send(event);
+        }
     }))
 }
 
@@ -623,6 +691,7 @@ impl LeaseCore {
         let fence = self.current_fence();
         let process_key = key.to_string();
         let (sender, receiver) = mpsc::unbounded_channel();
+        let backlog = OutputBacklog::new(launch.output_limit);
         // WHY: routed before the start is asked for, so a process that exits
         // before the executor answers keeps its output and exit.
         self.routes.lock().unwrap().insert(
@@ -630,6 +699,7 @@ impl LeaseCore {
             ProcessRoute {
                 generation: 0,
                 events: sender,
+                backlog: backlog.clone(),
             },
         );
 
@@ -675,6 +745,7 @@ impl LeaseCore {
         Ok(ResidentSubscription {
             process_generation: generation,
             events: receiver,
+            backlog,
         })
     }
 
@@ -698,8 +769,7 @@ impl LeaseCore {
         };
         let mut recovering = None;
         for (key, process) in cell.occupancy.live_processes() {
-            if !matches!(&process.kind, cairn_common::executor_protocol::ResidentProcessKind::Service { role, .. } if role == "service")
-            {
+            if !process.kind.speaks_service_protocol() {
                 continue;
             }
             if self.routes.lock().unwrap().contains_key(key) {
@@ -1095,6 +1165,51 @@ mod tests {
         assert!(!event_matches(&foreign, &fence));
     }
     #[tokio::test]
+    async fn output_nobody_reads_is_bounded_and_the_exit_still_arrives() {
+        const CHUNK: usize = 1000;
+        let output = |sequence| ResidentProcessEvent {
+            event: ResidentProcessEventKind::Output {
+                sequence,
+                stream: ResidentProcessStream::Stdout,
+                data: vec![b'x'; CHUNK],
+            },
+            ..event("srv", 1)
+        };
+        let backlog = OutputBacklog::new(Some(10 * (CHUNK + QUEUED_EVENT_OVERHEAD)));
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut subscription = ResidentSubscription {
+            process_generation: 1,
+            events: receiver,
+            backlog: backlog.clone(),
+        };
+        let deliver = |event| {
+            if backlog.admit(&event) {
+                sender.send(event).unwrap();
+            }
+        };
+        let exceeded = subscription.output_limit_exceeded();
+        for sequence in 1..=100 {
+            deliver(output(sequence));
+            subscription.recv().await.unwrap();
+        }
+        assert!(
+            !*exceeded.borrow(),
+            "a reader that keeps up is never cut off"
+        );
+
+        for sequence in 101..=1000 {
+            deliver(output(sequence));
+        }
+        deliver(event("srv", 1));
+        assert!(*exceeded.borrow());
+        let mut queued = 0;
+        while let ResidentProcessEventKind::Output { .. } = subscription.recv().await.unwrap().event
+        {
+            queued += 1;
+        }
+        assert_eq!(queued, 10);
+    }
+    #[tokio::test]
     async fn subscription_drops_stale_process_generations() {
         let (sender, receiver) = mpsc::unbounded_channel();
         sender.send(event("watch", 1)).unwrap();
@@ -1104,6 +1219,7 @@ mod tests {
         let mut subscription = ResidentSubscription {
             process_generation: 2,
             events: receiver,
+            backlog: OutputBacklog::new(None),
         };
         assert_eq!(subscription.recv().await.unwrap().process_generation, 2);
         assert!(subscription.recv().await.is_none());

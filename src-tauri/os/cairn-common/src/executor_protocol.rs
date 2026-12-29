@@ -4512,6 +4512,25 @@ pub enum ResidentProcessCwdRoot {
     #[default]
     Checkout,
     ResidencyScratch,
+    Absolute,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SecretEnv(pub Vec<(String, String)>);
+
+impl SecretEnv {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(name, _)| (name, "[REDACTED]")))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -12233,6 +12252,23 @@ pub struct LearnedResourceEstimate {
 /// reference custody, pre-start recovery bookkeeping, and conditional withdrawal
 /// acknowledged by the executor before command startup.
 ///
+/// A resident can carry `secretEnv`, which the executor gives the process and
+/// never records, and an `absolute` working directory on the executor's host. An
+/// exit can name the signal that caused it. An older executor would ignore the
+/// first, so the program would start without its credentials, and could not decode
+/// the second. The runner therefore sends neither unless the executor advertises
+/// `externalProgramResidents`, and refuses the start instead. An older runner
+/// ignores the advertisement and the signal, and still reads the exit code.
+///
+/// A service lease can also run a line-framed program that does not speak the
+/// project-service protocol, told apart by its existing role. An older executor
+/// would hold that program's input to project-service frames, so the runner
+/// refuses the start there under the same advertisement.
+///
+/// An executor waits for room when a piped resident's output outruns the link,
+/// where it used to stop the resident. The output events keep their form and
+/// order; an older executor only stops a resident that a newer one slows down.
+///
 /// Executors on a dedicated node report its measured host profile in an additive,
 /// defaulted capability field. No placement or admission decision reads it. An
 /// older executor omits it and the runner shows that no profile was reported.
@@ -12339,6 +12375,38 @@ pub struct LearnedResourceEstimate {
 /// advertisement is read and compared in the form it always had, so an older
 /// executor sends and receives exactly what it did before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
+
+#[cfg(test)]
+#[test]
+fn a_secret_env_is_sent_but_never_recorded_or_printed() {
+    let sent: ResidentProcessSpec = serde_json::from_value(serde_json::json!({
+        "program": "srv",
+        "cwdRoot": "absolute",
+        "cwd": "/srv",
+        "secretEnv": [["TOKEN", "hunter2-value"]],
+    }))
+    .unwrap();
+    let service = |role: &str| ResidentProcessKind::Service {
+        name: "srv".into(),
+        role: role.into(),
+    };
+    assert!(sent.needs_external_program_support(&service(PROJECT_SERVICE_ROLE)));
+    assert_eq!(sent.secret_env.0[0].1, "hunter2-value");
+    assert!(serde_json::to_string(&sent)
+        .unwrap()
+        .contains("hunter2-value"));
+    let printed = format!("{sent:?}");
+    assert!(printed.contains("TOKEN") && !printed.contains("hunter2-value"));
+    let recorded = serde_json::to_string(&sent.as_recorded()).unwrap();
+    assert!(!recorded.contains("hunter2-value") && !recorded.contains("secretEnv"));
+
+    let mut ordinary: ResidentProcessSpec =
+        serde_json::from_value(serde_json::json!({"program": "srv"})).unwrap();
+    assert!(!ordinary.needs_external_program_support(&service("MCP server")));
+    ordinary.stdout_framing = ResidentStreamFraming::Lines;
+    assert!(ordinary.needs_external_program_support(&service("MCP server")));
+    assert!(!ordinary.needs_external_program_support(&service(PROJECT_SERVICE_ROLE)));
+}
 
 #[cfg(test)]
 #[test]
@@ -13787,6 +13855,10 @@ pub struct ExecutorCapabilities {
     pub isolated_bucket_projections: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub memory_limited_cargo_jobs: bool,
+    // WHY: An older executor would drop a resident's secret env and start it anyway, so absence
+    // refuses the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_program_residents: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Box<crate::node_profile::NodeStatus>>,
 }
@@ -19065,6 +19137,8 @@ pub struct ResidentProcessSpec {
     pub cwd_root: ResidentProcessCwdRoot,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "SecretEnv::is_empty")]
+    pub secret_env: SecretEnv,
     #[serde(default)]
     pub sandbox_mode: ProcessSandboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19088,8 +19162,18 @@ pub struct ResidentProcessSpec {
 }
 
 impl ResidentProcessSpec {
+    pub fn needs_external_program_support(&self, kind: &ResidentProcessKind) -> bool {
+        let foreign_line_protocol = matches!(kind, ResidentProcessKind::Service { .. })
+            && !kind.speaks_service_protocol()
+            && self.stdout_framing == ResidentStreamFraming::Lines;
+        foreign_line_protocol
+            || !self.secret_env.is_empty()
+            || self.cwd_root == ResidentProcessCwdRoot::Absolute
+    }
+
     // WHY: Drops runtime assets and packages from the persisted record: they are spawn inputs that
-    // nothing reads back, and keeping them made every state-file rewrite large.
+    // nothing reads back, and keeping them made every state-file rewrite large. Secret env is
+    // dropped because the record is written to disk.
     pub fn as_recorded(&self) -> Self {
         let Self {
             program,
@@ -19098,6 +19182,7 @@ impl ResidentProcessSpec {
             cwd,
             cwd_root,
             env,
+            secret_env: _,
             sandbox_mode,
             sandbox_policy,
             preview,
@@ -19115,6 +19200,7 @@ impl ResidentProcessSpec {
             cwd: cwd.clone(),
             cwd_root: *cwd_root,
             env: env.clone(),
+            secret_env: SecretEnv::default(),
             sandbox_mode: *sandbox_mode,
             sandbox_policy: sandbox_policy.clone(),
             preview: preview.clone(),
@@ -19241,6 +19327,8 @@ pub enum ResidentProcessStatus {
         finished_at_unix_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none", alias = "exit_code")]
         exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_signal: Option<i32>,
         restartable: bool,
         #[serde(alias = "executor_lost")]
         executor_lost: bool,
@@ -19285,6 +19373,14 @@ pub enum ResidentProcessKind {
         branch: String,
         role: PreviewProcessRole,
     },
+}
+
+pub const PROJECT_SERVICE_ROLE: &str = "service";
+
+impl ResidentProcessKind {
+    pub fn speaks_service_protocol(&self) -> bool {
+        matches!(self, Self::Service { role, .. } if role == PROJECT_SERVICE_ROLE)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -31354,6 +31450,7 @@ mod tests {
         occupancy.processes.insert(
             "server".into(),
             process(ResidentProcessStatus::Exited {
+                exit_signal: None,
                 finished_at_unix_ms: 2,
                 exit_code: Some(0),
                 restartable: true,
@@ -32115,6 +32212,7 @@ mod tests {
                 fence_unavailable: None,
                 isolated_bucket_projections: false,
                 memory_limited_cargo_jobs: false,
+                external_program_residents: false,
                 node: None,
             },
             current_load: 1,
@@ -32647,6 +32745,7 @@ mod tests {
             generation: 4,
             kind,
             spec: Some(ResidentProcessSpec {
+                secret_env: Default::default(),
                 preview: None,
                 stdout_framing: ResidentStreamFraming::Bytes,
                 runtime_packages: Vec::new(),
@@ -33468,6 +33567,7 @@ mod tests {
             "analysis".to_string(),
             ResidentProcess {
                 status: ResidentProcessStatus::Exited {
+                    exit_signal: None,
                     finished_at_unix_ms: 19,
                     exit_code: Some(1),
                     restartable: true,
@@ -36346,6 +36446,7 @@ mod tests {
     #[test]
     fn lifetime_pipe_runtime_shape_round_trips_with_stream_tags() {
         let process = ResidentProcessSpec {
+            secret_env: Default::default(),
             preview: None,
             stdout_framing: ResidentStreamFraming::Bytes,
             runtime_packages: Vec::new(),
@@ -37130,6 +37231,7 @@ mod storage_stop_wire_tests {
             event
         );
         let status = ResidentProcessStatus::Exited {
+            exit_signal: None,
             finished_at_unix_ms: 9,
             exit_code: Some(137),
             restartable: false,

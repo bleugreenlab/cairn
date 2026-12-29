@@ -440,6 +440,7 @@ fn attach_cells(
             fence_unavailable: None,
             isolated_bucket_projections: false,
             memory_limited_cargo_jobs: false,
+            external_program_residents: false,
             node: None,
         },
         current_load: 0,
@@ -907,6 +908,7 @@ fn stale_process_generations_are_rejected_after_start() {
         process_generation: 4,
         event: ResidentProcessEventKind::State {
             status: ResidentProcessStatus::Exited {
+                exit_signal: None,
                 finished_at_unix_ms: 1,
                 exit_code: Some(0),
                 restartable: true,

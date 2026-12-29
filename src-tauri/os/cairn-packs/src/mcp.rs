@@ -92,6 +92,7 @@ pub fn parse_pack_mcp_file(path: &Path) -> Result<PackMcpFile, String> {
             service: _,
             agent_plugin_runtime: _,
             fleet_launch: _,
+            executor: _,
         } = config;
         if secrets.is_empty() {
             continue;
@@ -230,6 +231,7 @@ mod tests {
             ("headers", "headers: {A: b}"),
             ("oauth", "oauth: {scopes: []}"),
             ("secrets", "secrets: [HOME]"),
+            ("executor", "executor: {name: rig}"),
         ] {
             let error = parse(&format!(
                 "    type: machine-service\n    service: axon\n    {line}\n"

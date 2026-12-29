@@ -308,8 +308,8 @@ pub(crate) fn host_selector_refusal(
         format!(
             "The executor option places tree-bound shell or script batches, and chooses which \
              machine serves a machine-service MCP call such as `cairn://mcp/axon/<tool>`. These \
-             items run on the host and take no machine: {}. Split them into a run call without \
-             executor.",
+             items take no machine from it: {}. Split them into a run call without executor. A \
+             stdio MCP server's machine is set by `executor` in that server's own configuration.",
             offending.join(", ")
         )
     })

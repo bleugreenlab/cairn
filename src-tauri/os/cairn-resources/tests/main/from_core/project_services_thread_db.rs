@@ -1,3 +1,4 @@
+use crate::attached_executor::attached_orchestrator;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::mint_service_run;
@@ -223,8 +224,3 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         "{refused}"
     );
 }
-
-// WHY: this needs cairn_exec, a dev-dependency cairn-core cannot expose through test-utils.
-#[path = "../../../../cairn-core/tests/domains/attached_executor.rs"]
-mod attached;
-use attached::attached_orchestrator;

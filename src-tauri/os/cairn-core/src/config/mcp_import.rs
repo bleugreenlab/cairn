@@ -41,6 +41,7 @@ impl RawImportedServer {
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         }
     }
 }

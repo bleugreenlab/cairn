@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWrite};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{oneshot, watch};
 
 pub(super) const EXIT_GRACE: Duration = Duration::from_secs(3);
@@ -19,8 +19,8 @@ const STDERR_LINE_CHARS: usize = 512;
 const STDERR_LINE_BYTES: usize = 4 * STDERR_LINE_CHARS;
 
 pub(super) struct ServerProcess {
-    pub stdout: ChildStdout,
-    pub stdin: ReleasingStdin,
+    pub stdout: Box<dyn AsyncRead + Send + Unpin>,
+    pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
     pub watch: Arc<ProcessWatch>,
 }
 
@@ -42,11 +42,11 @@ pub(super) fn spawn(server: &str, mut cmd: Command) -> io::Result<ServerProcess>
     let reader = cairn_common::task::spawn(read_stderr(server.to_string(), stderr, watch.clone()));
     cairn_common::task::spawn(supervise(child, watch.clone(), released, reader));
     Ok(ServerProcess {
-        stdout,
-        stdin: ReleasingStdin {
+        stdout: Box::new(stdout),
+        stdin: Box::new(ReleasingStdin {
             inner: stdin,
             _release: release,
-        },
+        }),
         watch,
     })
 }
@@ -94,6 +94,7 @@ pub(super) struct ProcessExit {
 
 pub(super) struct ProcessWatch {
     pid: Option<u32>,
+    machine: Option<String>,
     state: Mutex<ProcessState>,
     exited: watch::Sender<bool>,
 }
@@ -108,9 +109,21 @@ impl ProcessWatch {
     fn new(pid: Option<u32>) -> Self {
         Self {
             pid,
+            machine: None,
             state: Mutex::default(),
             exited: watch::channel(false).0,
         }
+    }
+
+    pub fn placed(machine: String) -> Self {
+        Self {
+            machine: Some(machine),
+            ..Self::new(None)
+        }
+    }
+
+    pub fn machine(&self) -> Option<&str> {
+        self.machine.as_deref()
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -131,7 +144,7 @@ impl ProcessWatch {
         self.exit()
     }
 
-    fn record_exit(&self, status: String) {
+    pub fn record_exit(&self, status: String) {
         self.state.lock().unwrap().exit = Some(ProcessExit {
             status,
             at_ms: now_ms(),
@@ -139,11 +152,11 @@ impl ProcessWatch {
         self.exited.send_replace(true);
     }
 
-    fn push_stderr(&self, bytes: &[u8]) -> Vec<String> {
+    pub fn push_stderr(&self, bytes: &[u8]) -> Vec<String> {
         self.state.lock().unwrap().stderr.push(bytes)
     }
 
-    fn finish_stderr(&self) -> Option<String> {
+    pub fn finish_stderr(&self) -> Option<String> {
         self.state.lock().unwrap().stderr.finish()
     }
 }
@@ -186,19 +199,27 @@ async fn supervise(
 
 fn describe_exit(status: &io::Result<ExitStatus>) -> String {
     match status {
-        Ok(status) => match status.code() {
-            Some(code) => format!("exited with code {code}"),
-            None => describe_signal(status),
-        },
+        Ok(status) => describe_status(status.code(), signal_of(status)),
         Err(error) => format!("ended with an unknown status ({error})"),
     }
 }
 
 #[cfg(unix)]
-fn describe_signal(status: &ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    let Some(signal) = status.signal() else {
-        return status.to_string();
+fn signal_of(status: &ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &ExitStatus) -> Option<i32> {
+    None
+}
+
+pub(super) fn describe_status(code: Option<i32>, signal: Option<i32>) -> String {
+    if let Some(code) = code {
+        return format!("exited with code {code}");
+    }
+    let Some(signal) = signal else {
+        return "ended without an exit code".to_string();
     };
     let name = match signal {
         1 => " (SIGHUP)",
@@ -211,11 +232,6 @@ fn describe_signal(status: &ExitStatus) -> String {
         _ => "",
     };
     format!("killed by signal {signal}{name}")
-}
-
-#[cfg(not(unix))]
-fn describe_signal(status: &ExitStatus) -> String {
-    status.to_string()
 }
 
 async fn read_stderr(server: String, mut stderr: ChildStderr, watch: Arc<ProcessWatch>) {
@@ -235,7 +251,7 @@ async fn read_stderr(server: String, mut stderr: ChildStderr, watch: Arc<Process
     }
 }
 
-fn log_stderr_line(server: &str, line: String) {
+pub(super) fn log_stderr_line(server: &str, line: String) {
     log::debug!(
         "MCP server '{server}' stderr: {}",
         super::scrubbed_for_log(line)

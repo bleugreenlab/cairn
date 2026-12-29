@@ -1214,6 +1214,7 @@ pub fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         fence_unavailable: None,
         isolated_bucket_projections: false,
         memory_limited_cargo_jobs: false,
+        external_program_residents: false,
         node: None,
     }
 }
@@ -1507,6 +1508,7 @@ mod peer_contract_tests {
             fence_unavailable: None,
             isolated_bucket_projections: false,
             memory_limited_cargo_jobs: false,
+            external_program_residents: false,
             node: None,
         }
     }

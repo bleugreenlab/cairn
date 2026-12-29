@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use cairn_common::authorization::CanonicalEncoder;
+use cairn_common::executor_protocol::ExecutorSelector;
 
 use crate::mcp::McpVarRequirement;
 
@@ -37,6 +38,8 @@ pub struct McpServerConfig {
     pub secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<ExecutorSelector>,
     #[serde(skip)]
     pub agent_plugin_runtime: Option<AgentPluginRuntime>,
     #[serde(skip)]
@@ -98,6 +101,7 @@ pub fn fingerprint_mcp_config(
                 oauth,
                 secrets,
                 service,
+                executor,
                 agent_plugin_runtime: _,
                 fleet_launch: _,
             } = config;
@@ -112,6 +116,39 @@ pub fn fingerprint_mcp_config(
             encoder.field("enabled", if *enabled { "true" } else { "false" });
             encoder.sequence("secrets", secrets);
             encoder.field("service", service.as_deref().unwrap_or(""));
+            // WHY: encoded only when set. A version bump would void every secret slot grant bound to
+            // an MCP server, and each configuration without this field already has its one digest.
+            if let Some(ExecutorSelector {
+                name,
+                os,
+                arch,
+                required_toolchains,
+                requires_macos_nested_sandbox_write,
+                containment,
+                page_call_programs,
+            }) = executor
+            {
+                encoder.field("executor.name", name.as_deref().unwrap_or(""));
+                encoder.field("executor.os", os.as_deref().unwrap_or(""));
+                encoder.field("executor.arch", arch.as_deref().unwrap_or(""));
+                encoder.sequence("executor.requiredToolchains", required_toolchains);
+                encoder.field(
+                    "executor.requiresMacosNestedSandboxWrite",
+                    if *requires_macos_nested_sandbox_write {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+                encoder.field(
+                    "executor.containment",
+                    &containment
+                        .as_ref()
+                        .map(|containment| format!("{containment:?}"))
+                        .unwrap_or_default(),
+                );
+                encoder.sequence("executor.pageCallPrograms", page_call_programs);
+            }
             match oauth.as_ref() {
                 None => encoder.field("oauth", "absent"),
                 Some(oauth) => {
@@ -334,6 +371,7 @@ impl McpServerConfig {
             oauth: self.oauth.clone(),
             secrets: self.secrets.clone(),
             service: self.service.clone(),
+            executor: self.executor.clone(),
             agent_plugin_runtime: None,
             fleet_launch: self.fleet_launch.clone(),
         }
@@ -366,11 +404,48 @@ impl McpServerConfig {
         }
         vars
     }
+
+    pub fn listed_field_referencing(&self, vars: &BTreeSet<String>) -> Option<&'static str> {
+        let references = |text: &str| {
+            let mut found = BTreeSet::new();
+            collect_vars(text, &mut found);
+            !found.is_disjoint(vars)
+        };
+        if self.command.as_deref().is_some_and(references) {
+            return Some("command");
+        }
+        if self.args.iter().any(|arg| references(arg)) {
+            return Some("args");
+        }
+        self.cwd.as_deref().is_some_and(references).then_some("cwd")
+    }
 }
 
 pub const MACHINE_SERVICE_TRANSPORT: &str = "machine-service";
 
 impl McpServerConfig {
+    pub fn executor_error(&self) -> Option<String> {
+        let executor = self.executor.as_ref()?;
+        if self.transport != "stdio" {
+            return Some(format!(
+                "`executor` applies only to `type: stdio`, not `type: {}`",
+                self.transport
+            ));
+        }
+        if executor.requires_macos_nested_sandbox_write
+            || executor.containment.is_some()
+            || !executor.page_call_programs.is_empty()
+        {
+            return Some(
+                "`executor` takes `name`, `os`, `arch` and `requiredToolchains` only".to_string(),
+            );
+        }
+        executor
+            .validate()
+            .err()
+            .map(|error| format!("`executor`: {error}"))
+    }
+
     pub fn machine_service_shape_error(&self) -> Option<String> {
         if self.transport != MACHINE_SERVICE_TRANSPORT {
             return self.service.is_some().then(|| {
@@ -383,6 +458,7 @@ impl McpServerConfig {
         let McpServerConfig {
             transport: _,
             service,
+            executor,
             enabled: _,
             agent_plugin_runtime: _,
             fleet_launch: _,
@@ -409,6 +485,7 @@ impl McpServerConfig {
             ("headers", !headers.is_empty()),
             ("oauth", oauth.is_some()),
             ("secrets", !secrets.is_empty()),
+            ("executor", executor.is_some()),
         ]
         .into_iter()
         .find(|(_, set)| *set)
@@ -583,6 +660,7 @@ mod fingerprint_tests {
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         }
     }
 
@@ -672,6 +750,31 @@ mod fingerprint_tests {
         service.service = Some("axon".to_string());
         variants.push(("service", service));
 
+        for (label, executor) in [
+            ("executor name", serde_json::json!({"name": "rig"})),
+            ("another executor name", serde_json::json!({"name": "rig2"})),
+            ("executor os", serde_json::json!({"os": "linux"})),
+            ("executor arch", serde_json::json!({"arch": "x86_64"})),
+            (
+                "executor toolchains",
+                serde_json::json!({"requiredToolchains": ["node"]}),
+            ),
+        ] {
+            let mut placed = base();
+            placed.executor = Some(serde_json::from_value(executor).unwrap());
+            variants.push((label, placed));
+        }
+        let placed_on = |executor: serde_json::Value| {
+            let mut placed = base();
+            placed.executor = Some(serde_json::from_value(executor).unwrap());
+            digest_of(&placed)
+        };
+        assert_ne!(
+            placed_on(serde_json::json!({"os": "linux", "arch": "x86_64"})),
+            placed_on(serde_json::json!({"os": "linux", "arch": "aarch64"})),
+            "a different architecture selects different machines"
+        );
+
         let mut oauth = base();
         oauth.oauth = Some(OAuthServerConfig {
             client_id: Some("client".to_string()),
@@ -716,6 +819,7 @@ mod fingerprint_secret_tests {
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         }
     }
 

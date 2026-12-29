@@ -343,6 +343,14 @@ impl McpGateway for UntrustedGateway {
         Some(status)
     }
 
+    fn last_run(
+        &self,
+        server: &str,
+        config: &crate::config::mcp_servers::McpServerConfig,
+    ) -> Option<super::McpLastRun> {
+        self.inner.last_run(server, config)
+    }
+
     async fn restart_connection(&self, session_key: &str, server: &str) -> Result<bool, String> {
         self.inner.restart_connection(session_key, server).await
     }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use cairn_common::authorization::{AuthorityAction, AuthorityPlace, AuthorityScope, ToolKind};
 use zeroize::Zeroizing;
@@ -236,6 +236,7 @@ impl CredentialSource {
 
 pub struct BrokeredMcpConfig {
     resolved: McpServerConfig,
+    secret_in_listed_field: Option<&'static str>,
 }
 
 impl BrokeredMcpConfig {
@@ -245,6 +246,12 @@ impl BrokeredMcpConfig {
 
     pub fn transport(&self) -> &str {
         &self.resolved.transport
+    }
+
+    // WHY: a short secret is never registered for scrubbing, so only the substitution itself knows
+    // that a field a process listing shows now holds one.
+    pub fn secret_in_listed_field(&self) -> Option<&'static str> {
+        self.secret_in_listed_field
     }
 }
 
@@ -355,6 +362,19 @@ fn resolve_mcp_var(
     var: &str,
     purpose: &str,
 ) -> Result<Option<String>, String> {
+    Ok(
+        resolve_declared_mcp_var(credential_key, authored, overrides, var, purpose)?
+            .map(|(value, _)| value),
+    )
+}
+
+fn resolve_declared_mcp_var(
+    credential_key: &str,
+    authored: &McpServerConfig,
+    overrides: &HashMap<String, String>,
+    var: &str,
+    purpose: &str,
+) -> Result<Option<(String, Declared)>, String> {
     if slot::parse_reference(var).is_some() {
         return Err(format!(
             "`${{{var}}}` is a secret slot and resolves only under its grant"
@@ -372,7 +392,11 @@ fn resolve_mcp_var(
                 let stored = stored_value(credential_key, var, kind, &source, purpose)
                     .map_err(|cause| format!("Cannot resolve MCP variable `{var}`: {cause}"))?;
                 if let Some(stored) = stored {
-                    return Ok(Some(stored.expose().to_string()));
+                    let declared = match kind {
+                        SlotKind::Secret => Declared::Secret,
+                        SlotKind::Configuration => Declared::Configuration,
+                    };
+                    return Ok(Some((stored.expose().to_string(), declared)));
                 }
             }
             let Ok(value) = std::env::var(var) else {
@@ -387,7 +411,7 @@ fn resolve_mcp_var(
         }
     };
     register(&source, declared, purpose, value.clone()).unwrap_or_else(Unregistered::logged);
-    Ok(Some(value))
+    Ok(Some((value, declared)))
 }
 
 pub async fn mcp_server(
@@ -408,17 +432,24 @@ pub async fn mcp_server(
     }
     let slots = slot::resolve_mcp(credential_key, authored, purpose).await?;
     let mut values = HashMap::new();
+    let mut secrets = BTreeSet::new();
     for var in &referenced {
-        if let Some(value) = slots.get(var) {
-            values.insert(var.clone(), value.to_string());
-            continue;
+        let (value, declared) = match slots.get(var) {
+            Some(value) => (value.to_string(), Declared::Secret),
+            None => resolve_declared_mcp_var(credential_key, authored, overrides, var, purpose)
+                .map_err(|cause| format!("Refusing MCP server `{credential_key}`: {cause}"))?
+                .unwrap_or((String::new(), Declared::Configuration)),
+        };
+        if declared == Declared::Secret && !value.is_empty() {
+            secrets.insert(var.clone());
         }
-        let value = resolve_mcp_var(credential_key, authored, overrides, var, purpose)
-            .map_err(|cause| format!("Refusing MCP server `{credential_key}`: {cause}"))?;
-        values.insert(var.clone(), value.unwrap_or_default());
+        values.insert(var.clone(), value);
     }
     let resolved = authored.expand_vars(&|var| values.get(var).cloned().unwrap_or_default());
-    Ok(BrokeredMcpConfig { resolved })
+    Ok(BrokeredMcpConfig {
+        resolved,
+        secret_in_listed_field: authored.listed_field_referencing(&secrets),
+    })
 }
 
 pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String> {
@@ -3013,6 +3044,49 @@ mod tests {
         let echoed = sanitizer.text(&late_echo);
         assert!(!echoed.contains(stored), "stored value leaked: {echoed}");
         assert!(!echoed.contains(typed), "override value leaked: {echoed}");
+    }
+
+    #[tokio::test]
+    async fn a_substituted_secret_is_named_by_its_field_even_when_too_short_to_register() {
+        open_for_test();
+        let server = "broker-listed-field";
+        let short = HashMap::from([("PIN".to_string(), "4821".to_string())]);
+        for (config, field) in [
+            (
+                serde_json::json!({"command": "/srv/${PIN}"}),
+                Some("command"),
+            ),
+            (
+                serde_json::json!({"command": "srv", "args": ["--pin=${PIN}"]}),
+                Some("args"),
+            ),
+            (
+                serde_json::json!({"command": "srv", "cwd": "/srv/${PIN}"}),
+                Some("cwd"),
+            ),
+            (
+                serde_json::json!({"command": "srv", "env": {"PIN": "${PIN}"}}),
+                None,
+            ),
+        ] {
+            let config = serde_json::from_value(config).unwrap();
+            let brokered = mcp_server(server, &config, &short, "test").await.unwrap();
+            assert_eq!(brokered.secret_in_listed_field(), field, "{config:?}");
+        }
+        assert!(!is_registered(&format!("mcp-server:{server}:PIN")));
+
+        crate::config::secrets::set_secret(server, "STORED_PIN", "7315").unwrap();
+        crate::config::secrets::set_config_value(server, "ROOT", "/opt/srv").unwrap();
+        for (command, field) in [
+            ("/srv/${STORED_PIN}", Some("command")),
+            ("${ROOT}/run", None),
+        ] {
+            let config = serde_json::from_value(serde_json::json!({ "command": command })).unwrap();
+            let brokered = mcp_server(server, &config, &HashMap::new(), "test")
+                .await
+                .unwrap();
+            assert_eq!(brokered.secret_in_listed_field(), field, "{command}");
+        }
     }
 
     #[test]

@@ -184,6 +184,7 @@ pub async fn process_spec(
         grant
     });
     Ok(ResidentProcessSpec {
+        secret_env: Default::default(),
         preview: None,
         stdout_framing: ResidentStreamFraming::Lines,
         runtime_packages,
@@ -736,6 +737,7 @@ mod protocol_listener_tests {
     fn exited(exit_code: i32) -> ResidentProcessEventKind {
         ResidentProcessEventKind::State {
             status: ResidentProcessStatus::Exited {
+                exit_signal: None,
                 finished_at_unix_ms: 1,
                 exit_code: Some(exit_code),
                 restartable: false,

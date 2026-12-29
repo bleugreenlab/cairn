@@ -21,6 +21,11 @@ pub async fn attached_orchestrator() -> (Orchestrator, tempfile::TempDir) {
     (orch, config)
 }
 pub async fn attached_orchestrator_with_link() -> (Orchestrator, tempfile::TempDir, u64) {
+    let (orch, config) = unattached_orchestrator().await;
+    let link = attach_executor_runtime(&orch, config.path().join("executor-home")).await;
+    (orch, config, link)
+}
+pub async fn unattached_orchestrator() -> (Orchestrator, tempfile::TempDir) {
     let config = tempfile::tempdir().unwrap();
     let db = LocalDb::open_migrated_for_test(config.path().join("cairn.turso.db"))
         .await
@@ -38,8 +43,7 @@ pub async fn attached_orchestrator_with_link() -> (Orchestrator, tempfile::TempD
     // WHY: an executor that attaches while admission is closed stays drained.
     orch.fleet.enter_test_admission();
     orch.turn_end_tails.set_inline(true);
-    let link = attach_executor_runtime(&orch, config.path().join("executor-home")).await;
-    (orch, config, link)
+    (orch, config)
 }
 pub async fn attach_executor_runtime(orch: &Orchestrator, home: PathBuf) -> u64 {
     const EXECUTOR_ID: &str = cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;

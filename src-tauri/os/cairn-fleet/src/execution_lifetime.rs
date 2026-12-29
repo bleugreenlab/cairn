@@ -1718,7 +1718,19 @@ impl<H> FleetRuntime<H> {
         if let Some(diagnostic) = dispatch_error {
             return residency_core_failure(ResidencyFailureKind::Admission, diagnostic, None);
         }
-        if let ResidencyOperation::StartProcess { process, .. } = &operation {
+        if let ResidencyOperation::StartProcess { process, kind, .. } = &operation {
+            if process.needs_external_program_support(kind)
+                && !selected.capabilities.external_program_residents
+            {
+                return residency_core_failure(
+                    ResidencyFailureKind::InvalidState,
+                    format!(
+                        "nothing was sent to {}: its cairn-exec is too old to run a program from outside Cairn; update that executor",
+                        self.executor_name_for_text(&selected.executor_id)
+                    ),
+                    None,
+                );
+            }
             if let Err(diagnostic) = orch.validate_resident_start(process) {
                 return residency_core_failure(
                     ResidencyFailureKind::InvalidState,

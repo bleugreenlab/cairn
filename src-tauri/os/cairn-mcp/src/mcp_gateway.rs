@@ -30,17 +30,19 @@ use tokio::time::timeout;
 use cairn_common::read::ImageBlock;
 use cairn_core::config::mcp_servers::{FleetLaunchMark, McpServerConfig};
 use cairn_core::internal::gateway::{
-    McpCallOutcome, McpConnectionState, McpConnectionStatus, McpGateway, McpProcessExit,
-    McpProgress, McpProgressSink, McpResourceDef, McpTaskOutcome, McpToolCallResult,
-    McpToolCatalog, DEFAULT_MCP_TIMEOUT,
+    McpCallOutcome, McpConnectionState, McpConnectionStatus, McpGateway, McpLastRun,
+    McpProcessExit, McpProgress, McpProgressSink, McpResourceDef, McpTaskOutcome,
+    McpToolCallResult, McpToolCatalog, DEFAULT_MCP_TIMEOUT,
 };
 use cairn_core::security::mcp_oauth as oauth;
 use cairn_core::security::mcp_oauth::store::Rejection;
 use cairn_core::security::{broker, BrokeredMcpConfig, BrokeredSecret, Sanitizer};
+use cairn_fleet::lease_residency::LeaseResidency;
 use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
 
 use crate::legacy_sse::LegacySseTransport;
 
+mod placed_stdio;
 mod stdio_process;
 use stdio_process::{now_ms, ProcessWatch, ServerProcess};
 
@@ -265,6 +267,12 @@ impl SlotCell {
         });
     }
 
+    async fn process_end(&self) -> Option<String> {
+        let process = self.view.lock().unwrap().live.as_ref()?.process.clone()?;
+        let exit = process.settle(EXIT_SETTLE).await?;
+        Some(format!(" (the server process {})", exit.status))
+    }
+
     async fn record_closed(&self, server: &str) -> Option<McpProcessExit> {
         let live = self.view.lock().unwrap().live.take();
         let Some(live) = live else {
@@ -317,14 +325,11 @@ impl SlotCell {
     fn status(&self) -> McpConnectionStatus {
         let view = self.view.lock().unwrap();
         let last_recorded = || view.last_closed.as_ref().map(ClosedConn::report);
-        match &view.live {
-            None => McpConnectionStatus {
-                state: McpConnectionState::NotConnected,
-                last_exit: last_recorded(),
-            },
-            Some(live) if live.peer.is_transport_closed() => McpConnectionStatus {
-                state: McpConnectionState::Closed,
-                last_exit: Some(
+        let (state, last_exit) = match &view.live {
+            None => (McpConnectionState::NotConnected, last_recorded()),
+            Some(live) if live.peer.is_transport_closed() => (
+                McpConnectionState::Closed,
+                Some(
                     ClosedConn {
                         cause: CloseCause::FoundClosed,
                         at_ms: now_ms(),
@@ -332,11 +337,22 @@ impl SlotCell {
                     }
                     .report(),
                 ),
-            },
-            Some(_) => McpConnectionStatus {
-                state: McpConnectionState::Connected,
-                last_exit: last_recorded(),
-            },
+            ),
+            Some(_) => (McpConnectionState::Connected, last_recorded()),
+        };
+        let process = match &view.live {
+            Some(live) => live.process.as_ref(),
+            None => view
+                .last_closed
+                .as_ref()
+                .and_then(|closed| closed.process.as_ref()),
+        };
+        McpConnectionStatus {
+            state,
+            last_exit,
+            machine: process
+                .and_then(|process| process.machine())
+                .map(str::to_string),
         }
     }
 }
@@ -430,24 +446,32 @@ pub type NeedsAuthListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub type LaunchListener = Arc<dyn Fn(&FleetLaunchMark, &str, Option<&str>) + Send + Sync>;
 
-pub struct RmcpGateway {
-    slots: Mutex<HashMap<PoolKey, Slot>>,
-    needs_auth: NeedsAuthListener,
-    launches: LaunchListener,
-}
+type PlacedListener<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
-impl Default for RmcpGateway {
-    fn default() -> Self {
-        Self::new()
+pub trait StdioHost: Send + Sync {
+    fn may_start_in_own_account(&self) -> bool;
+    fn residency(&self) -> Arc<dyn LeaseResidency>;
+    fn unread_output_limit(&self) -> usize {
+        placed_stdio::UNREAD_OUTPUT_LIMIT
     }
 }
 
+pub struct RmcpGateway {
+    stdio_host: Arc<dyn StdioHost>,
+    slots: Mutex<HashMap<PoolKey, Slot>>,
+    needs_auth: NeedsAuthListener,
+    launches: LaunchListener,
+    last_machines: Mutex<HashMap<String, String>>,
+}
+
 impl RmcpGateway {
-    pub fn new() -> Self {
+    pub fn new(stdio_host: Arc<dyn StdioHost>) -> Self {
         Self {
+            stdio_host,
             slots: Mutex::default(),
             needs_auth: Arc::new(|_| {}),
             launches: Arc::new(|_, _, _| {}),
+            last_machines: Mutex::default(),
         }
     }
 
@@ -464,10 +488,25 @@ impl RmcpGateway {
     async fn open(
         &self,
         server: &str,
-        config: &McpServerConfig,
+        config: &BrokeredMcpConfig,
         session: Option<&str>,
     ) -> Result<Opened, String> {
-        connect(server, config, &self.needs_auth, &self.launches, session).await
+        let placed = |machine: &str| {
+            self.last_machines
+                .lock()
+                .unwrap()
+                .insert(server.to_string(), machine.to_string());
+        };
+        connect(
+            server,
+            config,
+            self.stdio_host.as_ref(),
+            &self.needs_auth,
+            &self.launches,
+            &placed,
+            session,
+        )
+        .await
     }
 
     fn slot_for(&self, session_key: &str, server: &str) -> Slot {
@@ -557,13 +596,16 @@ fn scrubbed_for_log(mut text: String) -> String {
 
 async fn connect(
     server: &str,
-    config: &McpServerConfig,
+    brokered: &BrokeredMcpConfig,
+    stdio_host: &dyn StdioHost,
     needs_auth: &NeedsAuthListener,
     launches: &LaunchListener,
+    placed: PlacedListener<'_>,
     session: Option<&str>,
 ) -> Result<Opened, String> {
+    let config = brokered.resolved_for_connect();
     match config.transport.as_str() {
-        "stdio" => connect_stdio(server, config, launches, session).await,
+        "stdio" => connect_stdio(server, brokered, stdio_host, launches, placed, session).await,
         "http" | "sse" => connect_remote(server, config, needs_auth)
             .await
             .map(Opened::remote),
@@ -579,10 +621,13 @@ async fn connect(
 
 async fn connect_stdio(
     server: &str,
-    config: &McpServerConfig,
+    brokered: &BrokeredMcpConfig,
+    stdio_host: &dyn StdioHost,
     launches: &LaunchListener,
+    placed: PlacedListener<'_>,
     session: Option<&str>,
 ) -> Result<Opened, String> {
+    let config = brokered.resolved_for_connect();
     let command = config
         .command
         .as_deref()
@@ -591,7 +636,12 @@ async fn connect_stdio(
     let connected = connect_with_discover_probe(server, |attempt| {
         let spawned = &spawned;
         async move {
-            let process = stdio_transport(server, command, config, attempt.stdio_verb())?;
+            let process =
+                stdio_transport(server, command, brokered, stdio_host, attempt.stdio_verb())
+                    .await?;
+            if let Some(machine) = process.watch.machine() {
+                placed(machine);
+            }
             if let Some(mark) = &config.fleet_launch {
                 launches(mark, command, session);
             }
@@ -622,11 +672,38 @@ async fn connect_stdio(
     }
 }
 
-fn stdio_transport(
+async fn stdio_transport(
+    server: &str,
+    command: &str,
+    brokered: &BrokeredMcpConfig,
+    stdio_host: &dyn StdioHost,
+    action: &str,
+) -> Result<ServerProcess, String> {
+    let config = brokered.resolved_for_connect();
+    let failed = |error: String| format!("Failed to {action} MCP server '{server}': {error}");
+    if config.executor.is_none() && stdio_host.may_start_in_own_account() {
+        return own_account_transport(server, command, config, failed);
+    }
+    if let Some(refusal) = placed_stdio::refusal(config, brokered.secret_in_listed_field()) {
+        return Err(failed(refusal));
+    }
+    let launch = plugin_launch_config(command, config)?;
+    placed_stdio::spawn(
+        server,
+        launch,
+        config.executor.as_ref(),
+        stdio_host.residency(),
+        stdio_host.unread_output_limit(),
+    )
+    .await
+    .map_err(failed)
+}
+
+fn own_account_transport(
     server: &str,
     command: &str,
     config: &McpServerConfig,
-    action: &str,
+    failed: impl Fn(String) -> String,
 ) -> Result<ServerProcess, String> {
     let launch = plugin_launch_config(command, config)?;
     let search_path = match launch.env.get("PATH") {
@@ -645,8 +722,7 @@ fn stdio_transport(
     if let Some(cwd) = &launch.cwd {
         cmd.current_dir(cwd);
     }
-    stdio_process::spawn(server, cmd)
-        .map_err(|error| format!("Failed to {action} MCP server '{server}': {error}"))
+    stdio_process::spawn(server, cmd).map_err(|error| failed(error.to_string()))
 }
 
 fn stdio_command(
@@ -1229,7 +1305,7 @@ impl McpGateway for RmcpGateway {
         let guard = lock_connected(
             &self.slot_for(session_key, server),
             server,
-            self.open(server, config.resolved_for_connect(), Some(session_key)),
+            self.open(server, config, Some(session_key)),
         )
         .await?;
         list_tools_from(guard.as_ref().unwrap(), server).await
@@ -1240,10 +1316,7 @@ impl McpGateway for RmcpGateway {
         server: &str,
         config: &BrokeredMcpConfig,
     ) -> Result<McpToolCatalog, String> {
-        let conn = self
-            .open(server, config.resolved_for_connect(), None)
-            .await?
-            .conn;
+        let conn = self.open(server, config, None).await?.conn;
         let catalog = list_tools_from(&conn, server).await;
         let _ = conn.cancel().await;
         catalog
@@ -1265,7 +1338,7 @@ impl McpGateway for RmcpGateway {
         let guard = lock_connected(
             &self.slot_for(session_key, server),
             server,
-            self.open(server, config.resolved_for_connect(), Some(session_key)),
+            self.open(server, config, Some(session_key)),
         )
         .await?;
         let conn = guard.as_ref().unwrap();
@@ -1286,7 +1359,7 @@ impl McpGateway for RmcpGateway {
         let guard = lock_connected(
             &self.slot_for(session_key, server),
             server,
-            self.open(server, config.resolved_for_connect(), Some(session_key)),
+            self.open(server, config, Some(session_key)),
         )
         .await?;
         let conn = guard.as_ref().unwrap();
@@ -1327,12 +1400,8 @@ impl McpGateway for RmcpGateway {
         // WHY: a call refused with `401` never ran, so this one resend cannot repeat an effect.
         let mut attempt = 0u8;
         loop {
-            let mut guard = lock_connected(
-                &slot,
-                server,
-                self.open(server, config.resolved_for_connect(), Some(session_key)),
-            )
-            .await?;
+            let mut guard =
+                lock_connected(&slot, server, self.open(server, config, Some(session_key))).await?;
             let conn = guard.as_ref().unwrap();
             let mut params = arguments
                 .clone()
@@ -1401,8 +1470,15 @@ impl McpGateway for RmcpGateway {
                         attempt += 1;
                         continue;
                     }
+                    let ended = if conn.is_transport_closed()
+                        || matches!(e, ServiceError::TransportClosed)
+                    {
+                        slot.process_end().await.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     return Err(format!(
-                        "MCP server '{server}' tools/call '{tool}' failed: {e}"
+                        "MCP server '{server}' tools/call '{tool}' failed: {e}{ended}"
                     ));
                 }
             }
@@ -1419,7 +1495,7 @@ impl McpGateway for RmcpGateway {
         let guard = lock_connected(
             &self.slot_for(session_key, server),
             server,
-            self.open(server, config.resolved_for_connect(), Some(session_key)),
+            self.open(server, config, Some(session_key)),
         )
         .await?;
         let result = timeout(
@@ -1452,7 +1528,7 @@ impl McpGateway for RmcpGateway {
         let guard = lock_connected(
             &self.slot_for(session_key, server),
             server,
-            self.open(server, config.resolved_for_connect(), Some(session_key)),
+            self.open(server, config, Some(session_key)),
         )
         .await?;
         let mut params = UpdateTaskParams::new(task_id, responses);
@@ -1476,8 +1552,20 @@ impl McpGateway for RmcpGateway {
             None => McpConnectionStatus {
                 state: McpConnectionState::NotConnected,
                 last_exit: None,
+                machine: None,
             },
         })
+    }
+
+    fn last_run(&self, server: &str, config: &McpServerConfig) -> Option<McpLastRun> {
+        if config.transport != "stdio" {
+            return None;
+        }
+        if let Some(machine) = self.last_machines.lock().unwrap().get(server) {
+            return Some(McpLastRun::On(machine.clone()));
+        }
+        let placed = config.executor.is_some() || !self.stdio_host.may_start_in_own_account();
+        placed.then_some(McpLastRun::NotSinceStart)
     }
 
     async fn restart_connection(&self, session_key: &str, server: &str) -> Result<bool, String> {
@@ -1551,6 +1639,22 @@ fn decode_task_input_responses(
 mod tests {
     use super::*;
 
+    struct Account(bool);
+
+    impl StdioHost for Account {
+        fn may_start_in_own_account(&self) -> bool {
+            self.0
+        }
+
+        fn residency(&self) -> Arc<dyn LeaseResidency> {
+            unreachable!("these tests place nothing")
+        }
+    }
+
+    fn own_account_gateway() -> RmcpGateway {
+        RmcpGateway::new(Arc::new(Account(true)))
+    }
+
     #[test]
     fn sse_transport_selects_legacy_sse_wire() {
         assert_eq!(RemoteWire::for_transport("sse"), RemoteWire::LegacySse);
@@ -1568,7 +1672,7 @@ mod tests {
 
     #[tokio::test]
     async fn placed_slots_are_machine_scoped_and_survive_session_close() {
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let placed = gateway.placed_slot_for("workstation");
         let reserved_name_session = gateway.slot_for("placed", "workstation");
 
@@ -1588,7 +1692,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_placed_only_removes_the_named_machine() {
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         gateway.placed_slot_for("alpha");
         gateway.placed_slot_for("beta");
 
@@ -1696,6 +1800,7 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         })
     }
 
@@ -1739,6 +1844,7 @@ function handle(msg){
                 data: data.clone(),
             }),
             fleet_launch: None,
+            executor: None,
         };
 
         let launch = plugin_launch_config(config.command.as_deref().unwrap(), &config).unwrap();
@@ -1783,6 +1889,7 @@ function handle(msg){
                 data,
             }),
             fleet_launch: None,
+            executor: None,
         };
         let error = plugin_launch_config(config.command.as_deref().unwrap(), &config).unwrap_err();
         assert!(error.contains("escapes the plugin root"));
@@ -1799,7 +1906,7 @@ function handle(msg){
             .unwrap();
         let config = mock_config(&script);
 
-        let gw = RmcpGateway::new();
+        let gw = own_account_gateway();
         let session = "test-session";
 
         let tools = gw.list_tools(session, "mock", &config).await.unwrap();
@@ -1854,7 +1961,7 @@ function handle(msg){
             .write_all(MOCK_SERVER.as_bytes())
             .unwrap();
         let config = mock_config(&script);
-        let gw = RmcpGateway::new();
+        let gw = own_account_gateway();
         let session = "phase4-wire";
 
         let first = gw
@@ -2105,6 +2212,7 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         };
         let no_overrides = HashMap::new();
         let config = broker::mcp_server(
@@ -2132,7 +2240,7 @@ function handle(msg){
                 initialize.to_string(),
             )
             .unwrap();
-            let gateway = RmcpGateway::new();
+            let gateway = own_account_gateway();
             let catalog = gateway
                 .list_tools("hostile-wire", "hostile-stdio", &config)
                 .await
@@ -2170,7 +2278,7 @@ function handle(msg){
         }
         assert_eq!(catalogs[0], catalogs[1]);
 
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let fresh = gateway
             .list_tools_fresh("hostile-stdio", &config)
             .await
@@ -2274,6 +2382,7 @@ function handle(msg){
                 service: None,
                 agent_plugin_runtime: None,
                 fleet_launch: None,
+                executor: None,
             })
         }
 
@@ -2356,7 +2465,7 @@ function handle(msg){
     async fn a_call_after_the_stdio_server_exited_reconnects_without_resending_the_first() {
         let server = ExitingServer::start(true).await;
         let config = server.config();
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let session = "exited-server";
 
         let first = echo(&gateway, session, &config, "first").await.unwrap();
@@ -2449,8 +2558,9 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         });
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let session = "fleet-managed";
         let answer = echo(&gateway, session, &config, "hello").await.unwrap();
         assert!(answer.starts_with("handled by "), "{answer}");
@@ -2462,7 +2572,7 @@ function handle(msg){
     async fn a_failed_reconnect_reports_how_the_previous_server_process_ended() {
         let server = ExitingServer::start(true).await;
         let config = server.config();
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let session = "exited-unrecoverable";
 
         echo(&gateway, session, &config, "first").await.unwrap();
@@ -2488,7 +2598,7 @@ function handle(msg){
     async fn restart_drops_the_pooled_connection_and_the_next_call_reconnects() {
         let server = ExitingServer::start(false).await;
         let config = server.config();
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let session = "restarted";
 
         assert!(
@@ -2647,7 +2757,7 @@ function handle(msg){
     fn announcing_gateway() -> (RmcpGateway, Arc<Mutex<Vec<String>>>) {
         let announced = Arc::new(Mutex::new(Vec::new()));
         let sink = announced.clone();
-        let gateway = RmcpGateway::new().announcing_needs_auth(Arc::new(move |server| {
+        let gateway = own_account_gateway().announcing_needs_auth(Arc::new(move |server| {
             sink.lock().unwrap().push(server.to_string())
         }));
         (gateway, announced)
@@ -2923,6 +3033,7 @@ function handle(msg){
                 service: None,
                 agent_plugin_runtime: None,
                 fleet_launch: None,
+                executor: None,
             };
             brokered(authored)
         }
@@ -2987,7 +3098,7 @@ function handle(msg){
     async fn an_abandoned_tool_call_is_cancelled_at_a_legacy_server() {
         let server =
             MockMcpServer::start(discover_rejects(-32602, "Invalid request parameters")).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         abandon_slow_call(&gateway, "abandoned-legacy", &server).await;
 
         let cancelled = cancellations(&server, Duration::from_secs(5)).await;
@@ -3012,7 +3123,7 @@ function handle(msg){
     #[tokio::test]
     async fn an_abandoned_tool_call_closes_its_stream_at_a_stateless_server() {
         let server = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         abandon_slow_call(&gateway, "abandoned-stateless", &server).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -3040,7 +3151,7 @@ function handle(msg){
     #[tokio::test]
     async fn an_answered_tool_call_relays_its_progress_and_sends_no_cancellation() {
         let server = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let reported = Arc::new(Mutex::new(Vec::new()));
         let sink: McpProgressSink = {
             let reported = reported.clone();
@@ -3095,7 +3206,7 @@ function handle(msg){
     #[tokio::test]
     async fn discover_negotiates_the_newest_mutually_supported_version() {
         let server = MockMcpServer::start(discover_supporting(&["2026-07-28", "2025-06-18"])).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let catalog = gateway
             .list_tools("newest-wins", "mock", &server.config())
             .await
@@ -3114,7 +3225,7 @@ function handle(msg){
     #[tokio::test]
     async fn discover_retries_down_the_preference_list_until_the_server_agrees() {
         let server = MockMcpServer::start(discover_supporting(&["2025-06-18"])).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let catalog = gateway
             .list_tools("version-retry", "mock", &server.config())
             .await
@@ -3143,7 +3254,7 @@ function handle(msg){
     async fn discover_rejected_with_invalid_params_falls_back_to_legacy_initialize() {
         let server =
             MockMcpServer::start(discover_rejects(-32602, "Invalid request parameters")).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let catalog = gateway
             .list_tools("invalid-params", "mock", &server.config())
             .await
@@ -3174,7 +3285,7 @@ function handle(msg){
     #[tokio::test]
     async fn discover_without_a_shared_version_falls_back_to_legacy_initialize() {
         let server = MockMcpServer::start(discover_supporting(&["1999-01-01"])).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let catalog = gateway
             .list_tools("no-overlap", "mock", &server.config())
             .await
@@ -3198,7 +3309,7 @@ function handle(msg){
     #[tokio::test]
     async fn discover_closure_reconnects_with_legacy_initialize() {
         let server = MockMcpServer::start(discover_closes_the_stream()).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let catalog = gateway
             .list_tools("discover-closed", "mock", &server.config())
             .await
@@ -3223,7 +3334,7 @@ function handle(msg){
     #[tokio::test]
     async fn unauthorized_discover_stays_fatal_and_reports_the_challenge() {
         let server = MockMcpServer::start(discover_requires_authorization()).await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let error = gateway
             .list_tools("gated", "mock", &server.config())
             .await
@@ -3436,7 +3547,7 @@ function handle(msg){
             "discover is not supported here",
         ))
         .await;
-        let gateway = RmcpGateway::new();
+        let gateway = own_account_gateway();
         let error = gateway
             .list_tools("doubly-broken", "mock", &server.config())
             .await
@@ -3738,7 +3849,7 @@ function handle(msg){
         let recorded: Spawns = Arc::default();
         let sink = recorded.clone();
         let gateway =
-            RmcpGateway::new().recording_launches(Arc::new(move |mark, program, session| {
+            own_account_gateway().recording_launches(Arc::new(move |mark, program, session| {
                 assert_eq!(mark.service_key, "kit/probe");
                 sink.lock()
                     .unwrap()
@@ -3770,7 +3881,7 @@ function handle(msg){
 
     #[tokio::test]
     async fn unknown_transport_is_rejected() {
-        let gw = RmcpGateway::new();
+        let gw = own_account_gateway();
         let config = McpServerConfig {
             transport: "carrier-pigeon".to_string(),
             command: None,
@@ -3785,6 +3896,7 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         };
         let config = brokered(config);
         let err = gw
@@ -3796,7 +3908,7 @@ function handle(msg){
 
     #[tokio::test]
     async fn a_machine_service_entry_is_refused_naming_its_address() {
-        let gw = RmcpGateway::new();
+        let gw = own_account_gateway();
         let config: McpServerConfig =
             serde_yaml::from_str("type: machine-service\nservice: axon\n").unwrap();
         let config = brokered(config);
@@ -3811,7 +3923,7 @@ function handle(msg){
 
     #[tokio::test]
     async fn http_transport_requires_url() {
-        let gw = RmcpGateway::new();
+        let gw = own_account_gateway();
         let config = McpServerConfig {
             transport: "http".to_string(),
             command: None,
@@ -3826,6 +3938,7 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         };
         let config = brokered(config);
         let err = gw
@@ -3865,6 +3978,7 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         };
         let (headers, bearer) = resolve_headers("remote", &config, "https://example.com/mcp")
             .await
@@ -3891,6 +4005,7 @@ function handle(msg){
             service: None,
             agent_plugin_runtime: None,
             fleet_launch: None,
+            executor: None,
         };
         let (headers, bearer) = resolve_headers(
             "oauth-server-never-authorized",

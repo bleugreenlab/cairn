@@ -7518,6 +7518,12 @@ mod secret_slot_supply {
         };
         assert_eq!(resolve(local_server(script)).await.unwrap(), token);
         assert!(resolve(local_server(edited)).await.is_err());
+        let mut moved = local_server(script);
+        moved.executor = Some(serde_json::from_value(json!({"name": "another-machine"})).unwrap());
+        assert!(
+            resolve(moved).await.is_err(),
+            "sending the credential to another machine needs its own approval"
+        );
     }
 
     #[tokio::test]

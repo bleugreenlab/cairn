@@ -5341,7 +5341,7 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
         let pending = release_settled_job_environments(&orch, &orch.db.local, &["job".into()], "cairn://").await;
         assert_eq!(pending[0].outcome, SettlementOutcome::CleanupPending);
         assert!(pending[0].diagnostic.as_deref().unwrap().contains("resident processes"));
-        cell.occupancy.processes.get_mut("terminal:watch").unwrap().status = ResidentProcessStatus::Exited {
+        cell.occupancy.processes.get_mut("terminal:watch").unwrap().status = ResidentProcessStatus::Exited { exit_signal: None,
             finished_at_unix_ms: 20, exit_code: Some(0), restartable: false, executor_lost: false,
  evidence: None,
         };

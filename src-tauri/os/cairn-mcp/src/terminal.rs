@@ -3950,6 +3950,7 @@ async fn spawn_terminal_session(
                 },
                 reservation: None,
                 process: Box::new(ResidentProcessSpec {
+                    secret_env: Default::default(),
                     preview: None,
                     stdout_framing: ResidentStreamFraming::Bytes,
                     runtime_packages: Vec::new(),
@@ -5834,6 +5835,7 @@ mod terminal_finalize_tests {
                                 process_generation: 1,
                                 event: ResidentProcessEventKind::State {
                                     status: ResidentProcessStatus::Exited {
+                                        exit_signal: None,
                                         finished_at_unix_ms: 2,
                                         exit_code: Some(0),
                                         restartable: true,
@@ -6235,6 +6237,7 @@ mod terminal_finalize_tests {
                                         process_generation: 1,
                                         event: ResidentProcessEventKind::State {
                                             status: ResidentProcessStatus::Exited {
+                                                exit_signal: None,
                                                 finished_at_unix_ms: 2,
                                                 exit_code: Some(1),
                                                 restartable: true,
@@ -7762,6 +7765,7 @@ mod terminal_finalize_tests {
             process_generation: 1,
             event: ResidentProcessEventKind::State {
                 status: ResidentProcessStatus::Exited {
+                    exit_signal: None,
                     finished_at_unix_ms: 2,
                     exit_code: Some(0),
                     restartable: true,
@@ -8308,6 +8312,7 @@ mod terminal_finalize_tests {
                 .get_mut(&session_id)
                 .unwrap()
                 .status = ResidentProcessStatus::Exited {
+                exit_signal: None,
                 finished_at_unix_ms: 2,
                 exit_code: None,
                 restartable: true,
@@ -8873,6 +8878,7 @@ mod terminal_finalize_tests {
     fn pty_exit(exit_code: i32) -> ResidentProcessEventKind {
         ResidentProcessEventKind::State {
             status: ResidentProcessStatus::Exited {
+                exit_signal: None,
                 finished_at_unix_ms: 2,
                 exit_code: Some(exit_code),
                 restartable: true,
@@ -9450,6 +9456,7 @@ mod terminal_finalize_tests {
                     process_generation: processes[&session_id].generation,
                     event: ResidentProcessEventKind::State {
                         status: ResidentProcessStatus::Exited {
+                            exit_signal: None,
                             finished_at_unix_ms: 2,
                             exit_code: None,
                             restartable: true,
@@ -9832,6 +9839,7 @@ mod terminal_finalize_tests {
             vec![cell_holding(&fence, "sess", epoch, generation, status)]
         };
         let exited = |executor_lost| ResidentProcessStatus::Exited {
+            exit_signal: None,
             finished_at_unix_ms: 1,
             exit_code: Some(101),
             restartable: true,
@@ -10554,6 +10562,7 @@ pub mod terminal_testing {
                                 process_generation: 1,
                                 event: ResidentProcessEventKind::State {
                                     status: ResidentProcessStatus::Exited {
+                                        exit_signal: None,
                                         finished_at_unix_ms: 2,
                                         exit_code: Some(143),
                                         restartable: true,

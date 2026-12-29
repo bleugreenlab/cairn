@@ -6810,6 +6810,7 @@ fn exited(residency: &CellResidency) -> ResidentProcessEvent {
         process_generation: 2,
         event: ResidentProcessEventKind::State {
             status: cairn_common::executor_protocol::ResidentProcessStatus::Exited {
+                exit_signal: None,
                 finished_at_unix_ms: 42,
                 exit_code: Some(0),
                 restartable: false,
@@ -6866,6 +6867,7 @@ fn a_resident_exit_releases_the_withheld_tail_before_the_exit_itself() {
         ExecutorMessage::ResidentProcessEvent {
             event: event(ResidentProcessEventKind::State {
                 status: cairn_common::executor_protocol::ResidentProcessStatus::Exited {
+                    exit_signal: None,
                     finished_at_unix_ms: 42,
                     exit_code: Some(0),
                     restartable: false,

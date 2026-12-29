@@ -20,7 +20,7 @@ pub(crate) enum McpWriteScope {
 }
 
 const CONFIG_FIELDS: &str =
-    "type, command, args, env, url, headers, enabled, oauth (plus name on create, and scope)";
+    "type, command, args, env, executor, url, headers, enabled, oauth (plus name on create, and scope)";
 
 fn parse_mcp_scope(payload: Option<&serde_json::Value>) -> Result<McpWriteScope, String> {
     match payload.and_then(|p| p.get("scope")) {
@@ -176,6 +176,7 @@ fn base_config() -> McpServerConfig {
         service: None,
         agent_plugin_runtime: None,
         fleet_launch: None,
+        executor: None,
     }
 }
 
@@ -232,6 +233,14 @@ fn apply_payload_fields(
             "command" => config.command = as_opt_str("command", value)?,
             "args" => config.args = as_str_array("args", value)?,
             "env" => config.env = as_str_map("env", value)?,
+            "executor" => {
+                config.executor = match value {
+                    serde_json::Value::Null => None,
+                    other => Some(serde_json::from_value(other.clone()).map_err(|e| {
+                        format!("payload.executor must be {{name?, os?, arch?, requiredToolchains?}}: {e}")
+                    })?),
+                }
+            }
             "url" => config.url = as_opt_str("url", value)?,
             "headers" => config.headers = as_str_map("headers", value)?,
             "enabled" => {
@@ -262,6 +271,9 @@ fn validate_config(
     existing: Option<&McpServerConfig>,
 ) -> Result<(), String> {
     if let Some(error) = config.machine_service_shape_error() {
+        return Err(error);
+    }
+    if let Some(error) = config.executor_error() {
         return Err(error);
     }
     match config.transport.as_str() {

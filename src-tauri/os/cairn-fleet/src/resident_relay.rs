@@ -1083,9 +1083,14 @@ impl<H> crate::runtime::FleetRuntime<H> {
                     *stream,
                     data,
                 );
-                // WHY: The terminal counts every PTY chunk even when its bytes are held back by the scrubber.
+                // WHY: The terminal counts every PTY chunk even when its bytes are held back by the scrubber,
+                // and a service lease's reader treats a missing sequence as lost output.
                 if settled.is_empty()
                     && *stream != cairn_common::executor_protocol::ResidentProcessStream::Pty
+                    && !matches!(
+                        event.holder,
+                        cairn_common::executor_protocol::ResidencyHolder::Service { .. }
+                    )
                 {
                     return Vec::new();
                 }

@@ -337,6 +337,7 @@ pub async fn spawn_workflow_process(
                     admission: Default::default(),
                 }),
                 process: Box::new(ResidentProcessSpec {
+                    secret_env: Default::default(),
                     preview: None,
                     stdout_framing: ResidentStreamFraming::Bytes,
                     runtime_packages: Vec::new(),

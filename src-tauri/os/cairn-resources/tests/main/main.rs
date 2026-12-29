@@ -29,6 +29,9 @@ ctor::declarative::ctor! {
 
 mod artifact_confirm_authority;
 mod artifact_revision_delivery;
+// WHY: this needs cairn_exec, a dev-dependency cairn-core cannot expose through test-utils.
+#[path = "../../../cairn-core/tests/domains/attached_executor.rs"]
+mod attached_executor;
 mod authority_protected_document;
 #[cfg(unix)]
 mod batch_relay_reconnect;
@@ -68,6 +71,8 @@ mod node_scratch_acceptance;
 mod node_scratch_acceptance_fixtures;
 mod node_scratch_write;
 mod operator_compact;
+#[cfg(unix)]
+mod placed_mcp_stdio;
 mod pr_actions;
 #[path = "../../../cairn-pr/tests/main/pr_actions_fixtures.rs"]
 mod pr_actions_fixtures;

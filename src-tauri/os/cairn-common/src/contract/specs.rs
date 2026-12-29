@@ -718,6 +718,11 @@ pub(crate) const MCP_ENV: KeySpec = KeySpec::new(
     "stdio: environment variables; values may use ${VAR} references (no plaintext secrets)",
 );
 pub(crate) const MCP_URL: KeySpec = KeySpec::new("url", KeyType::Str, "http/sse: server URL");
+pub(crate) const MCP_EXECUTOR: KeySpec = KeySpec::new(
+    "executor",
+    KeyType::Object,
+    "stdio: the machine that runs the server, as {name} or {os, arch}, optionally with {requiredToolchains}; its secrets are sent there. Without it the server runs beside the orchestrator, or on any suitable enrolled machine when the orchestrator has no executor of its own",
+);
 pub(crate) const MCP_HEADERS: KeySpec = KeySpec::new(
     "headers",
     KeyType::Object,

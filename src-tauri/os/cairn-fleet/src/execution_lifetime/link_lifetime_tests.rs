@@ -1709,6 +1709,7 @@ fn adopted_executor_lost_process_is_reconciled_to_lifetime_subscribers() {
         None,
     );
     let status = cairn_common::executor_protocol::ResidentProcessStatus::Exited {
+        exit_signal: None,
         finished_at_unix_ms: 42,
         exit_code: None,
         restartable: true,

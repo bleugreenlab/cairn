@@ -4,6 +4,7 @@ use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::config::mcp_servers::McpServerConfig;
 use crate::security::BrokeredMcpConfig;
 
 pub(crate) mod untrusted;
@@ -275,6 +276,14 @@ pub fn append_link_affordance(mut body: String, links: &[McpResourceDef], server
 pub struct McpConnectionStatus {
     pub state: McpConnectionState,
     pub last_exit: Option<McpProcessExit>,
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state", content = "machine")]
+pub enum McpLastRun {
+    On(String),
+    NotSinceStart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +454,12 @@ pub trait McpGateway: Send + Sync {
     // WHY: None means this host cannot observe its connections, which differs from having none.
     fn connection_status(&self, session_key: &str, server: &str) -> Option<McpConnectionStatus> {
         let _ = (session_key, server);
+        None
+    }
+
+    // WHY: None means the server is not placed on a machine, or this host cannot say.
+    fn last_run(&self, server: &str, config: &McpServerConfig) -> Option<McpLastRun> {
+        let _ = (server, config);
         None
     }
 

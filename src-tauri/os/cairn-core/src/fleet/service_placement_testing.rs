@@ -88,6 +88,80 @@ pub(crate) mod tests {
         assert_eq!(stdout, b"generation-fenced");
         lease.release().await.unwrap();
     }
+    #[tokio::test]
+    async fn an_unread_process_is_cut_off_at_its_limit_while_its_neighbour_still_answers() {
+        const LIMIT: usize = 1024 * 1024;
+        let (orch, _config) = attached_orchestrator().await;
+        let (lease, _watch) = placed_watch(&orch).await;
+        let mut unread = lease
+            .start_resident(
+                "flood",
+                "flood",
+                &ResidentLaunch {
+                    output_limit: Some(LIMIT),
+                    ..ResidentLaunch::command(
+                        "/bin/sh",
+                        vec!["-c".into(), "exec cat /dev/zero".into()],
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        let mut exceeded = unread.output_limit_exceeded();
+        tokio::time::timeout(Duration::from_secs(60), exceeded.wait_for(|over| *over))
+            .await
+            .expect("the backlog must reach its limit")
+            .unwrap();
+
+        let mut neighbour = lease
+            .start_resident(
+                "neighbour",
+                "neighbour",
+                &ResidentLaunch::command(
+                    "/bin/sh",
+                    vec!["-c".into(), "read line; printf '%s' \"$line\"".into()],
+                ),
+            )
+            .await
+            .unwrap();
+        lease
+            .write_input("neighbour", b"still here\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(event) = neighbour.recv().await {
+                match event.event {
+                    ResidentProcessEventKind::Output { data, .. } => answer.extend(data),
+                    ResidentProcessEventKind::State {
+                        status: ResidentProcessStatus::Exited { .. },
+                    } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("an unread process must not hold up its neighbour");
+        assert_eq!(answer, b"still here");
+
+        lease.stop_resident("flood").await.unwrap();
+        let mut held = 0;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(event) = unread.recv().await {
+                match event.event {
+                    ResidentProcessEventKind::Output { data, .. } => held += data.len(),
+                    ResidentProcessEventKind::State {
+                        status: ResidentProcessStatus::Exited { .. },
+                    } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the exit must arrive after the cut-off output");
+        assert!(held > 0 && held <= LIMIT, "{held} bytes were held");
+        lease.release().await.unwrap();
+    }
     async fn placed_watch(orch: &Orchestrator) -> (ServiceLease, ResidentSubscription) {
         let lease = acquire_service_lease(
             orch.residency_ports().clone(),

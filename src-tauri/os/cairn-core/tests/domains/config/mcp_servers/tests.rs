@@ -24,6 +24,7 @@ fn affordance_block_renders_only_local_identity_and_pointers() {
         service: None,
         agent_plugin_runtime: None,
         fleet_launch: None,
+        executor: None,
     };
     let servers = HashMap::from([
         ("zeta".to_string(), config.clone()),
@@ -1112,6 +1113,7 @@ fn expand_vars_applies_to_all_fields() {
         service: None,
         agent_plugin_runtime: None,
         fleet_launch: None,
+        executor: None,
     };
     let e = cfg.expand_vars(&|var| match var {
         "BIN" => "server".to_string(),
@@ -1148,6 +1150,7 @@ fn referenced_vars_collects_across_fields() {
         service: None,
         agent_plugin_runtime: None,
         fleet_launch: None,
+        executor: None,
     };
     let vars = cfg.referenced_vars();
     assert!(vars.contains("BIN"));

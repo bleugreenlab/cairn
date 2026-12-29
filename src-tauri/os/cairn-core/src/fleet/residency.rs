@@ -785,7 +785,12 @@ pub(crate) fn refuse_runner_secret_in_start(
     let Some(secret) = secret else {
         return Ok(());
     };
-    match process.env.iter().find(|(_, value)| value == secret) {
+    match process
+        .env
+        .iter()
+        .chain(&process.secret_env.0)
+        .find(|(_, value)| value == secret)
+    {
         Some((name, _)) => Err(format!(
             "refusing to start a process with this runner's MCP secret in `{name}`: the machine credential speaks for no run, so a process is given a relay capability of its own"
         )),
@@ -971,6 +976,7 @@ pub mod resident_callback_testing {
                         fence_unavailable: None,
                         isolated_bucket_projections: false,
                         memory_limited_cargo_jobs: false,
+                        external_program_residents: false,
                         node: None,
                     },
                     current_load: 0,
@@ -1006,6 +1012,7 @@ pub mod resident_callback_testing {
 
     pub fn spec(env: Vec<(String, String)>) -> ResidentProcessSpec {
         ResidentProcessSpec {
+            secret_env: Default::default(),
             preview: None,
             stdout_framing: cairn_common::executor_protocol::ResidentStreamFraming::Bytes,
             runtime_packages: Vec::new(),
