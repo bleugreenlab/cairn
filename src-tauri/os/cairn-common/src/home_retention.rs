@@ -582,10 +582,10 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     },
     dir(
         "backups",
-        "scripts/rebuild.ts app backups",
+        "scripts/rebuild.ts app backups and pre-update cairn.db snapshots, and the database files a restore moves aside",
         "devops",
         Replaced {
-            enforcer: "a verified rebuild prunes earlier rebuilds' backups (staleBackups)",
+            enforcer: "a verified rebuild prunes earlier rebuilds' backups (staleBackups, keepOnlyVerifiedSnapshot); cairn-core rebuilds::database_snapshots::expire deletes a verified update's snapshot after 24 hours and any other, or a set moved aside, after 3 days",
         },
     ),
     dir(

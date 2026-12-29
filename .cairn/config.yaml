@@ -1695,8 +1695,10 @@ checks:
     - packages/ui/src/transport/desktopLocalCommands.json
     - src/**/*.ts
     - src/**/*.tsx
-    # rebuilds::tests holds the ledger to the phases this script journals.
+    # rebuilds::tests holds the ledger to the phases rebuild.ts journals, and the
+    # database set to the files rebuild-lib.ts snapshots.
     - scripts/rebuild.ts
+    - scripts/rebuild-lib.ts
     mainCadence:
       platforms:
       - linux

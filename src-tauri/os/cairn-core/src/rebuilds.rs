@@ -294,6 +294,7 @@ pub const REBUILD_PHASES: &[&str] = &[
     "backup",
     "relaunch-wait",
     "stop-runner",
+    "snapshot-database",
     "quit-desktop",
     "resume-previous",
     "install",
@@ -946,3 +947,5 @@ pub async fn ingest_at_boot(db: &LocalDb, root: PathBuf) {
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod consumer;
+#[doc(hidden)]
+pub mod database_snapshots;

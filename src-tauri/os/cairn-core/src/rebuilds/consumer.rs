@@ -47,6 +47,8 @@ const VERIFY_TIMEOUT_SECONDS: u64 = 600;
 // WHY: polling rather than a filesystem watch: a watch would follow an unchecked pathname, and
 // actor death leaves no final filesystem event.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+const SNAPSHOT_EXPIRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const DATABASE_BACKUP_TTL: Duration = Duration::from_secs(5 * 60);
 #[doc(hidden)]
 pub const INCOMING: &str = "incoming";
 #[doc(hidden)]
@@ -423,6 +425,7 @@ pub struct FactsInputs {
     pub checks: Vec<CheckResult>,
     pub build_seconds: Vec<i64>,
     pub signing_identity: Result<String, String>,
+    pub database_backup: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,6 +516,7 @@ pub fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
         "compile": if compile.is_empty() { json!({"unknown": format!("no {COMPILE_CHECK} result on main")}) } else { Value::Array(compile) },
         "expectedDuration": expected,
         "signingIdentity": match &inputs.signing_identity { Ok(identity) => json!(identity), Err(error) => json!({"unknown": error}) },
+        "databaseBackup": inputs.database_backup,
     });
     ActorFacts {
         upstream_contribution: None,
@@ -927,6 +931,14 @@ pub struct RebuildConsumer {
     serial: Arc<tokio::sync::Mutex<()>>,
     adoption: tokio::sync::Mutex<AdoptionAsks>,
     adopt_retry_ms: i64,
+    snapshots_expired_at: std::sync::Mutex<Option<std::time::Instant>>,
+    database_backup: tokio::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            Vec<cairn_config::storage::BackupDestination>,
+            Value,
+        )>,
+    >,
 }
 
 impl RebuildConsumer {
@@ -956,6 +968,8 @@ impl RebuildConsumer {
             serial: Arc::new(tokio::sync::Mutex::new(())),
             adoption: tokio::sync::Mutex::new(AdoptionAsks::default()),
             adopt_retry_ms: ADOPT_RETRY_MS,
+            snapshots_expired_at: std::sync::Mutex::new(None),
+            database_backup: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -999,6 +1013,23 @@ impl RebuildConsumer {
         Self::new(host, Arc::new(GuiDomain), Arc::new(ProjectStores))
     }
 
+    // WHY: confirming a backup asks its destination, and an open card recomputes its facts often.
+    async fn database_backup(&self, orch: &Orchestrator) -> Value {
+        let destinations = match crate::backup::in_force(orch) {
+            Ok(in_force) => in_force.destinations,
+            Err(error) => return json!({"unknown": error}),
+        };
+        let mut held = self.database_backup.lock().await;
+        if let Some((at, asked, value)) = held.as_ref() {
+            if at.elapsed() < DATABASE_BACKUP_TTL && *asked == destinations {
+                return value.clone();
+            }
+        }
+        let value = crate::backup::freshness::database_backup(orch, &destinations).await;
+        *held = Some((std::time::Instant::now(), destinations, value.clone()));
+        value
+    }
+
     async fn gather(&self, orch: &Orchestrator) -> Result<FactsInputs, String> {
         let source = self.source.resolve(orch).await?;
         let boot = crate::orchestrator::wakes::current_boot();
@@ -1027,6 +1058,7 @@ impl RebuildConsumer {
             checks,
             build_seconds,
             signing_identity,
+            database_backup: self.database_backup(orch).await,
         })
     }
 
@@ -1063,6 +1095,7 @@ impl RebuildConsumer {
             &app,
             &bun,
             &script,
+            self.database_backup(orch).await,
         )?;
         context
             .recheck_for(orch, &acceptance)
@@ -1209,6 +1242,7 @@ impl RebuildConsumer {
         app: &Path,
         bun: &Path,
         script: &Path,
+        database_backup: Value,
     ) -> Result<PathBuf, String> {
         let dir = self.stage_dir(id)?;
         let env_file = source.checkout.join(".env");
@@ -1225,6 +1259,7 @@ impl RebuildConsumer {
             "sabotage": false,
             "allowStranding": false,
             "verifyTimeoutSeconds": VERIFY_TIMEOUT_SECONDS,
+            "databaseBackup": database_backup,
             "request": {
                 "requestIds": acceptance.request_ids,
                 "attemptId": acceptance.attempt_id,
@@ -1358,6 +1393,7 @@ impl RebuildConsumer {
             "sabotage": false,
             "allowStranding": false,
             "verifyTimeoutSeconds": VERIFY_TIMEOUT_SECONDS,
+            "databaseBackup": self.database_backup(orch).await,
         });
         let plist = self.stage_actor(id, &dir, &spec, &bun, &script)?;
         self.fence(orch, id).await?;
@@ -1603,7 +1639,33 @@ impl RebuildConsumer {
                 tracing::warn!(%error, "rebuild actor definition left loaded");
             }
         }
+        if actor.actor_gone() {
+            self.expire_database_snapshots().await;
+        }
         Ok(reported)
+    }
+
+    async fn expire_database_snapshots(&self) {
+        {
+            let mut last = self.snapshots_expired_at.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < SNAPSHOT_EXPIRY_INTERVAL) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let backups = self.host.home.join("backups");
+        let expired = tokio::task::spawn_blocking(move || {
+            super::database_snapshots::expire(&backups, std::time::SystemTime::now())
+        })
+        .await;
+        match expired {
+            Ok(Ok(removed)) if removed.is_empty() => {}
+            Ok(Ok(removed)) => tracing::info!(?removed, "expired update database snapshots"),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "update database snapshots left to the next pass")
+            }
+            Err(error) => tracing::warn!(%error, "update database snapshot expiry stopped"),
+        }
     }
 
     async fn sync_relaunch_hold(&self, orch: &Orchestrator, rows: &[RebuildRecord]) {

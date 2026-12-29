@@ -542,6 +542,91 @@ fn unexpected_phases_and_non_regular_files_are_refused() {
     );
 }
 
+#[tokio::test]
+async fn the_files_the_actor_snapshots_restore_a_database_a_later_build_migrated() {
+    let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/rebuild-lib.ts");
+    let source = fs::read_to_string(&library).unwrap();
+    let list = regex::Regex::new(r"export const DATABASE_SET = (\[[^\]]+\]);").unwrap();
+    let set: Vec<String> = serde_json::from_str(&list.captures(&source).unwrap()[1]).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let live = home.path().join("cairn.db");
+    assert_eq!(
+        set.iter()
+            .map(|name| home.path().join(name))
+            .collect::<Vec<_>>(),
+        cairn_db::storage::db_set_paths(&live)
+    );
+    let lineage = cairn_db::storage::TURSO_MIGRATIONS;
+    let note = "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES(?1,'W',1,1)";
+
+    let db = LocalDb::open_migrated_for_test(live.clone()).await.unwrap();
+    db.execute(note, ("before",)).await.unwrap();
+    drop(db);
+    // WHY: a full copy with the space check answered, since a Linux executor's volume may not clone.
+    let script = format!(
+        "import {{ snapshotIo, takeDatabaseSnapshot }} from {};
+         takeDatabaseSnapshot({{ home: {}, rebuild: 'r1', app: '/Applications/Cairn.app', method: 'copy', io: {{ ...snapshotIo, freeBytes: () => Infinity }} }});",
+        json!(library),
+        json!(home.path()),
+    );
+    let taken = std::process::Command::new("bun")
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+    assert!(
+        taken.status.success(),
+        "{}",
+        String::from_utf8_lossy(&taken.stderr)
+    );
+    let instructions = fs::read_to_string(
+        home.path()
+            .join("backups/cairn.db.rebuild-r1.bak/RESTORE.txt"),
+    )
+    .unwrap();
+
+    let db = LocalDb::open_unsynced_for_test(live.clone()).await.unwrap();
+    db.execute(note, ("after",)).await.unwrap();
+    db.execute(
+        "INSERT INTO cairn_schema_migrations(version,name,applied_at) VALUES('9999','later',1)",
+        (),
+    )
+    .await
+    .unwrap();
+    assert!(db.refuse_newer_store(lineage).await.is_err());
+    drop(db);
+
+    let mut ran = 0;
+    for command in instructions
+        .lines()
+        .filter_map(|line| line.strip_prefix("    "))
+        .filter(|command| !command.contains("cairn-orch' ") && !command.starts_with("open "))
+    {
+        let command = if cfg!(target_os = "macos") {
+            command.to_string()
+        } else {
+            command.replace("cp -c ", "cp ")
+        };
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        let optional = command.starts_with("mv ") && command.contains("/cairn.db-");
+        assert!(
+            output.status.success() || optional,
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ran += 1;
+    }
+    assert!(ran >= 6, "RESTORE.txt gave only {ran} file commands");
+    let db = LocalDb::open_unsynced_for_test(live).await.unwrap();
+    db.refuse_newer_store(lineage).await.unwrap();
+    let count =
+        |id: &'static str| db.query_opt_i64("SELECT COUNT(*) FROM workspaces WHERE id = ?1", (id,));
+    assert_eq!(count("before").await.unwrap(), Some(1));
+    assert_eq!(count("after").await.unwrap(), Some(0));
+}
+
 #[test]
 fn the_actor_journals_exactly_the_phases_the_ledger_accepts() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/rebuild.ts");

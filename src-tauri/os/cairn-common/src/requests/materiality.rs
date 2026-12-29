@@ -72,6 +72,7 @@ pub enum FactField {
     CheckRun,
     CommitsSinceRunning,
     ExpectedDuration,
+    DatabaseBackup,
     ObservedAt,
     Readiness,
     SlotSpec,
@@ -105,7 +106,7 @@ pub enum FactField {
 }
 
 impl FactField {
-    pub const ALL: [FactField; 66] = [
+    pub const ALL: [FactField; 67] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -142,6 +143,7 @@ impl FactField {
         FactField::CheckRun,
         FactField::CommitsSinceRunning,
         FactField::ExpectedDuration,
+        FactField::DatabaseBackup,
         FactField::ObservedAt,
         FactField::Readiness,
         FactField::SlotSpec,
@@ -200,7 +202,7 @@ impl FactField {
             | SigningIdentity | CheckWorse => Class::Material,
             SlotSpec | SlotPresence | SlotMcp => Class::Material,
             ExecutorName | ExecutorOs | Consequence | ExecutorUri | DrainOwnerDetail
-            | CheckBetter | CommitsSinceRunning | Readiness => Class::Printed,
+            | CheckBetter | CommitsSinceRunning | DatabaseBackup | Readiness => Class::Printed,
             // WHY: Even unprinted witnesses must still stand at claim under the accepted binding.
             ConnectionGeneration | ExecutorBuild | BootGeneration | FloorFingerprint
             | FloorMeasuredAt | ScratchHead => Class::Immaterial,
@@ -254,6 +256,7 @@ impl FactField {
             CheckRun => "check run times",
             CommitsSinceRunning => "commits since the running build",
             ExpectedDuration => "expected duration",
+            DatabaseBackup => "the last database backup",
             ObservedAt => "observation time",
             Readiness => "readiness",
             SlotSpec => "the slot",
@@ -1312,6 +1315,7 @@ fn rebuild_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
             "candidate" => FactField::CandidateCommit,
             "commitsSinceRunning" => FactField::CommitsSinceRunning,
             "expectedDuration" => FactField::ExpectedDuration,
+            "databaseBackup" => FactField::DatabaseBackup,
             "signingIdentity" => FactField::SigningIdentity,
             "checks" => {
                 checks(w, a, b);
@@ -1855,6 +1859,7 @@ mod tests {
             | CheckRun
             | CommitsSinceRunning
             | ExpectedDuration
+            | DatabaseBackup
             | ObservedAt
             | Readiness
             | SlotSpec
@@ -2204,6 +2209,17 @@ mod tests {
             &rebuild("a", check("passed", 2), 1),
         );
         assert!(!needs_reask(&appeared_passing), "{appeared_passing:?}");
+        let mut backed_up = rebuild("a", json!([]), 1);
+        backed_up.document["databaseBackup"] = json!({"configured": true, "currentAsOf": 9});
+        let changes = run(
+            RequestKind::Rebuild,
+            &rebuild("a", json!([]), 1),
+            &backed_up,
+        );
+        assert!(
+            needs_republish(&changes) && !needs_reask(&changes),
+            "{changes:?}"
+        );
         let advanced = run(
             RequestKind::Rebuild,
             &rebuild("a", check("passed", 1), 1),

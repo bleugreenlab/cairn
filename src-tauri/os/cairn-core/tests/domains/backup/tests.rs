@@ -1878,6 +1878,88 @@ async fn a_retargeted_destination_never_skips_onto_a_target_without_its_snapshot
 }
 
 #[tokio::test]
+async fn a_database_backup_is_current_only_where_its_destination_points_now() {
+    use cairn_core::backup::freshness::database_backup;
+    use serde_json::json;
+
+    let (orch, _root) = booted_orchestrator().await;
+    let folder = || tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let (nas, disk, moved) = (folder(), folder(), folder());
+    let ready = |id: &str, path: &Path| {
+        let destination = folder_destination(id, path);
+        destination::write_marker(path, id).unwrap();
+        destination
+    };
+    let nas_destination = ready("nas", &nas);
+    let disk_destination = ready("disk", &disk);
+    let instance = cairn_db::storage::backups::instance_id(&orch.db.local, 1)
+        .await
+        .unwrap();
+    let commit = |path: PathBuf, snapshot: String| {
+        let key = format!(
+            "backups/db/{instance}/{snapshot}/{}",
+            manifest::MANIFEST_NAME
+        );
+        async move {
+            cairn_storage::file::FileBackend::new(path)
+                .put_bytes(&key, bytes::Bytes::from_static(b"{}"))
+                .await
+                .unwrap();
+        }
+    };
+    let record = |destination: &str, at: i64, outcome: &str, snapshot: Option<String>| {
+        let (destination, outcome) = (destination.to_string(), outcome.to_string());
+        let orch = orch.clone();
+        async move {
+            orch.db
+                .local
+                .execute(
+                    "INSERT INTO backup_runs(destination,stream,subject,trigger,started_at,outcome,snapshot_id) VALUES(?1,'db','cairn.db','schedule',?2,?3,?4)",
+                    (destination, at, outcome, snapshot),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let both = [nas_destination.clone(), disk_destination.clone()];
+    assert_eq!(
+        database_backup(&orch, &[]).await,
+        json!({"configured": false})
+    );
+    let none = json!({"configured": true, "currentAsOf": null});
+    assert_eq!(database_backup(&orch, &both).await, none);
+
+    let on_nas = SnapshotId::mint(chrono::Utc::now()).to_string();
+    let on_disk = SnapshotId::mint(chrono::Utc::now()).to_string();
+    commit(nas.clone(), on_nas.clone()).await;
+    commit(disk.clone(), on_disk.clone()).await;
+    record("disk", 1_000_000, "ok", Some(on_disk)).await;
+    record("nas", 2_000_000, "ok", Some(on_nas)).await;
+    record("nas", 3_000_000, "skipped", None).await;
+    record("disk", 4_000_000, "failed", None).await;
+    let expected =
+        |at: i64, label: &str| json!({"configured": true, "currentAsOf": at, "destination": label});
+    assert_eq!(
+        database_backup(&orch, &both).await,
+        expected(3_000, "Folder nas")
+    );
+
+    let retargeted = ready("nas", &moved);
+    assert_eq!(
+        database_backup(&orch, std::slice::from_ref(&retargeted)).await,
+        none,
+        "history from the old target says nothing about the new one"
+    );
+    assert_eq!(
+        database_backup(&orch, &[retargeted, disk_destination]).await,
+        expected(1_000, "Folder disk")
+    );
+
+    std::fs::remove_dir_all(&nas).unwrap();
+    assert!(database_backup(&orch, &[nas_destination]).await["unknown"].is_string());
+}
+
+#[tokio::test]
 async fn retired_jj_failures_stay_in_history_but_not_active_health() {
     use cairn_db::storage::backups as runs;
 

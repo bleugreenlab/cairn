@@ -982,6 +982,7 @@ fn facts_carry_timestamps_and_report_checks_without_gating() {
             ],
             build_seconds: vec![600, 900, 1200],
             signing_identity: Ok("Developer ID Application: Test".into()),
+            database_backup: json!({"configured": false}),
         },
         observed,
     );
@@ -994,6 +995,7 @@ fn facts_carry_timestamps_and_report_checks_without_gating() {
     assert_eq!(doc["compile"][0]["verdict"], "passed");
     assert_eq!(doc["expectedDuration"]["medianBuildSeconds"], 900);
     assert_eq!(doc["commitsSinceRunning"]["count"], 1);
+    assert_eq!(doc["databaseBackup"]["configured"], false);
     assert_eq!(doc["running"]["sourceCommit"], commit('a'));
     assert_eq!(doc["signingIdentity"], "Developer ID Application: Test");
     assert_eq!(facts.candidate_commit, Some(commit('b')));
@@ -1019,6 +1021,7 @@ fn facts_carry_timestamps_and_report_checks_without_gating() {
                 checks: vec![],
                 build_seconds: vec![],
                 signing_identity: Err("no identity".into()),
+                database_backup: json!({"unknown": "unreadable"}),
             }
         },
         observed,
@@ -1028,6 +1031,77 @@ fn facts_carry_timestamps_and_report_checks_without_gating() {
     assert!(doc["expectedDuration"]["unknown"].is_string());
     assert!(doc["compile"]["unknown"].is_string());
     assert!(doc["signingIdentity"]["unknown"].is_string());
+}
+
+#[tokio::test]
+async fn update_snapshots_expire_by_age_and_never_while_an_actor_runs() {
+    use std::time::{Duration, SystemTime};
+    const HOUR: u64 = 3600;
+    let f = fixture_with(ActorState::Running, true).await;
+    let backups = f.host().home.join("backups");
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("kept"), "x").unwrap();
+    let plant = |name: &str, hours: u64, verified: bool| {
+        let dir = backups.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("snapshot.json"),
+            json!({"verified": verified}).to_string(),
+        )
+        .unwrap();
+        fs::File::open(&dir)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(hours * HOUR))
+            .unwrap();
+    };
+    plant("cairn.db.rebuild-verified-old.bak", 25, true);
+    plant("cairn.db.rebuild-verified-new.bak", 23, true);
+    plant("cairn.db.rebuild-failed-old.bak", 73, false);
+    plant("cairn.db.rebuild-failed-new.bak", 71, false);
+    plant("cairn.db.rebuild-died.bak.partial", 73, false);
+    plant("cairn.db.replaced-old", 73, false);
+    plant("cairn.db.replaced-new", 71, false);
+    plant("Cairn.app.rebuild-old.bak", 900, false);
+    let stuck = backups.join("cairn.db.rebuild-stuck.bak");
+    fs::create_dir_all(stuck.join("held")).unwrap();
+    fs::write(stuck.join("held/file"), "x").unwrap();
+    fs::set_permissions(stuck.join("held"), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::File::open(&stuck)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(73 * HOUR))
+        .unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path(),
+        backups.join("cairn.db.rebuild-linked.bak"),
+    )
+    .unwrap();
+    let names = || {
+        let mut names: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(names().len(), 10, "an actor may be writing here");
+
+    *f.launchd.job.lock().unwrap() = ActorState::Absent.into();
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert_eq!(
+        names(),
+        [
+            "Cairn.app.rebuild-old.bak",
+            "cairn.db.rebuild-failed-new.bak",
+            "cairn.db.rebuild-linked.bak",
+            "cairn.db.rebuild-stuck.bak",
+            "cairn.db.rebuild-verified-new.bak",
+            "cairn.db.replaced-new",
+        ]
+    );
+    assert!(elsewhere.path().join("kept").is_file());
+    fs::set_permissions(stuck.join("held"), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -1252,6 +1326,7 @@ async fn a_stock_install_stages_an_install_mode_actor_and_settles_without_a_requ
     assert_eq!(spec["version"], "0.14.1-dev.7");
     assert_eq!(spec["payload"], json!(dir.join(UPDATE_PAYLOAD)));
     assert_eq!(spec["expectedMigrations"], json!([migration("9001")]));
+    assert!(spec["databaseBackup"].is_object());
     for absent in ["origin", "commit", "envFile", "checkoutTarget", "request"] {
         assert!(spec.get(absent).is_none(), "{absent} is a rebuild's");
     }

@@ -178,16 +178,25 @@ fn compacted_estimate(out: &Path) -> u64 {
 // only a snapshot still committed at the current target makes a skip safe.
 #[doc(hidden)]
 pub async fn last_snapshot_present(ctx: &JobContext, last_ok: Option<&BackupRun>) -> bool {
+    matches!(snapshot_at_target(ctx, last_ok).await, Ok(true))
+}
+
+pub(super) async fn snapshot_at_target(
+    ctx: &JobContext,
+    last_ok: Option<&BackupRun>,
+) -> Result<bool, String> {
     let Some(snapshot) = last_ok
         .and_then(|run| run.snapshot_id.as_deref())
         .and_then(|id| SnapshotId::parse(id).ok())
     else {
-        return false;
+        return Ok(false);
     };
-    let Ok(key) = object_key(ctx, &snapshot, manifest::MANIFEST_NAME) else {
-        return false;
-    };
-    matches!(ctx.backend.head(&key).await, Ok(Some(_)))
+    let key = object_key(ctx, &snapshot, manifest::MANIFEST_NAME)?;
+    ctx.backend
+        .head(&key)
+        .await
+        .map(|found| found.is_some())
+        .map_err(|error| error.to_string())
 }
 
 #[doc(hidden)]

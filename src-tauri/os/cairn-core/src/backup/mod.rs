@@ -1,6 +1,8 @@
 pub mod compact_helper;
 pub mod db_job;
 pub mod destination;
+#[doc(hidden)]
+pub mod freshness;
 pub mod jj_job;
 pub mod migrate;
 mod restore;
