@@ -1,6 +1,8 @@
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
 
+use super::WORKSPACE_ID;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ExpectedRelease {
@@ -53,11 +55,7 @@ impl HoldRegistry {
                 source
                     .holds(project_id)
                     .into_iter()
-                    .filter(|hold| {
-                        hold.project_id
-                            .as_deref()
-                            .is_none_or(|owner| owner == project_id)
-                    })
+                    .filter(|hold| hold.project_id.as_deref().unwrap_or(WORKSPACE_ID) == project_id)
                     .map(move |hold| (name, hold))
             })
             .collect()

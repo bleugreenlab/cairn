@@ -74,19 +74,26 @@ fn malformed_settings_close_admission_and_surface_an_operator_hold_until_repaire
     assert!(fleet.is_drained(super::super::COLOCATED_EXECUTOR_ID));
     let holds = source.holds("project");
     assert_eq!(holds.len(), 1);
+    let next_start = InitializationSource {
+        fleet: Arc::downgrade(&fleet),
+        config_dir: temp.path().into(),
+        emitter: emitter.clone(),
+        opened_at: 2,
+    };
+    assert_ne!(
+        next_start.holds("project")[0].id,
+        holds[0].id,
+        "a dismissed notice does not silence the next start's"
+    );
     assert!(emitter
         .events_named("db-change")
         .iter()
         .any(|event| event["table"] == cairn_core::notifications::HOLDS_TABLE));
     assert!(source.override_hold("unrelated").is_err());
-    assert!(source
-        .override_hold("fleet-settings-initialization")
-        .is_err());
+    assert!(source.override_hold(&holds[0].id).is_err());
     assert!(fleet.is_drained("detached-id"));
     std::fs::write(temp.path().join("settings.yaml"), "buildSlots: {}\n").unwrap();
-    source
-        .override_hold("fleet-settings-initialization")
-        .unwrap();
+    source.override_hold(&holds[0].id).unwrap();
     assert!(source.holds("project").is_empty());
     assert!(fleet.drain_initialization_error().is_none());
     assert!(!fleet.is_drained(super::super::COLOCATED_EXECUTOR_ID));

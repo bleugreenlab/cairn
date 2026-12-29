@@ -2324,6 +2324,12 @@ pub mod store {
         backend()?.list(family, Some(scope))
     }
 
+    pub(crate) fn list_every_scope(
+        family: cairn_secret_store::Family,
+    ) -> Result<Vec<SlotMeta>, Unavailable> {
+        backend()?.list(family, None)
+    }
+
     pub fn lookup(locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
         backend()?.lookup(locator)
     }

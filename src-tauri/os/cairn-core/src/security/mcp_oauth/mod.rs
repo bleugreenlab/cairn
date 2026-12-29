@@ -1,4 +1,7 @@
+pub(crate) mod login_lease;
 pub mod store;
+
+pub use login_lease::drain_renewals;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -401,12 +404,15 @@ pub async fn exchange_code(
 pub enum TokenRequestError {
     Refused(String),
     Failed(String),
+    NotSent(String),
 }
 
 impl std::fmt::Display for TokenRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(message) | Self::Failed(message) => f.write_str(message),
+            Self::Refused(message) | Self::Failed(message) | Self::NotSent(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -420,13 +426,13 @@ pub(crate) async fn refresh_access_token(
     scope: Option<&str>,
 ) -> Result<TokenSet, TokenRequestError> {
     if !is_secure_endpoint(token_endpoint) {
-        return Err(TokenRequestError::Refused(format!(
+        return Err(TokenRequestError::NotSent(format!(
             "Token endpoint must be HTTPS: {token_endpoint}"
         )));
     }
     let client = oauth_http_client()
         .await
-        .map_err(TokenRequestError::Failed)?;
+        .map_err(TokenRequestError::NotSent)?;
     let mut form = vec![
         ("grant_type", "refresh_token".to_string()),
         ("refresh_token", refresh_token.to_string()),
@@ -461,25 +467,67 @@ async fn post_token_request(
         .form(form)
         .send()
         .await
-        .map_err(|e| TokenRequestError::Failed(format!("Token request failed: {e}")))?;
+        .map_err(|e| {
+            let message = format!("Token request failed: {e}");
+            if e.is_connect() || e.is_builder() {
+                TokenRequestError::NotSent(message)
+            } else {
+                TokenRequestError::Failed(message)
+            }
+        })?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        let message = format!("Token endpoint returned {status}: {body}");
+        let code = oauth_error_code(&body);
+        let message = match code {
+            Some(code) => format!("Token endpoint returned {status}: {code}"),
+            None => format!("Token endpoint returned {status}"),
+        };
         return Err(
             if matches!(
                 status,
                 reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED
-            ) {
+            ) && code == Some("invalid_grant")
+            {
                 TokenRequestError::Refused(message)
             } else {
                 TokenRequestError::Failed(message)
             },
         );
     }
-    let parsed: TokenResponseBody = serde_json::from_str(&body)
-        .map_err(|e| TokenRequestError::Failed(format!("Invalid token response: {e}: {body}")))?;
+    // WHY: the body carries the new tokens and serde quotes the value it stumbled on, so neither
+    // may reach this message.
+    let parsed: TokenResponseBody = serde_json::from_str(&body).map_err(|e| {
+        TokenRequestError::Failed(format!(
+            "Token endpoint returned {status} with an unusable token response ({:?} error at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })?;
     Ok(parsed.into_token_set(prior_refresh))
+}
+
+const OAUTH_ERROR_CODES: [&str; 11] = [
+    "access_denied",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "invalid_target",
+    "server_error",
+    "slow_down",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+];
+
+// WHY: only these fixed names are repeated, because a broken server or proxy can put anything,
+// a credential included, in the field.
+fn oauth_error_code(body: &str) -> Option<&'static str> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let code = body.get("error")?.as_str()?;
+    OAUTH_ERROR_CODES.into_iter().find(|known| *known == code)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

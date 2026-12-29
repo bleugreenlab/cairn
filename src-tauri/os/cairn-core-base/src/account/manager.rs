@@ -11,6 +11,7 @@ use super::connection::{canonical_plan, AccountConnection, DbAccount, OrgMembers
 
 const CHECK_INTERVAL_SECS: u64 = 30 * 60;
 const STORE_RETRY_SECS: u64 = 15;
+const MAX_REFUSALS: u32 = 3;
 // WHY: The threshold exceeds the poll interval so a one-hour JWT refreshes before expiry.
 const REFRESH_THRESHOLD_SECS: i64 = 45 * 60;
 
@@ -94,6 +95,7 @@ impl AccountManager {
                 .and_then(|m| serde_json::to_string(m).ok()),
             connected_at: now,
             updated_at: now,
+            sign_in_required_at: None,
         };
 
         upsert_account(&self.db, db_account).await?;
@@ -112,12 +114,10 @@ impl AccountManager {
             plan,
             org_memberships: org_memberships.unwrap_or_default(),
             connected_at: now as i64,
+            sign_in_required_at: None,
         };
 
-        let _ = self.emitter.emit(
-            "db-change",
-            serde_json::json!({"table": "account", "action": "upsert"}),
-        );
+        announce_change(&*self.emitter, "upsert");
 
         self.start_refresh().await;
 
@@ -168,10 +168,7 @@ impl AccountManager {
         self.tokens.forget_except(TokenKind::Account, None)?;
         delete_account(&self.db).await?;
 
-        let _ = self.emitter.emit(
-            "db-change",
-            serde_json::json!({"table": "account", "action": "delete"}),
-        );
+        announce_change(&*self.emitter, "delete");
         let _ = self
             .emitter
             .emit("account-disconnected", serde_json::json!({}));
@@ -237,6 +234,149 @@ impl AccountManager {
     }
 }
 
+fn announce_change(emitter: &dyn EventEmitter, action: &str) {
+    for table in ["account", crate::db::OPERATOR_HOLDS_TABLE] {
+        let _ = emitter.emit(
+            "db-change",
+            serde_json::json!({"table": table, "action": action}),
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Renewal {
+    Renewed,
+    Refused,
+    Failed,
+}
+
+async fn renew(
+    client: &reqwest::Client,
+    api_config: &crate::api::ApiConfig,
+    tokens: &dyn AccountTokens,
+    device_id: &str,
+    jwt: &str,
+) -> Renewal {
+    let failed = |reason: String| {
+        log::warn!("Account JWT refresh failed: {reason}");
+        Renewal::Failed
+    };
+    let resp = match client
+        .post(api_config.device_refresh_url())
+        .bearer_auth(jwt)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => return failed(e.to_string()),
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return if refuses_renewal(status, &body) {
+            log::warn!("Account JWT refresh refused: {status} - {body}");
+            Renewal::Refused
+        } else {
+            failed(format!("{status} - {body}"))
+        };
+    }
+    let body = match resp.json::<serde_json::Value>().await {
+        Ok(body) => body,
+        Err(e) => return failed(format!("unreadable response: {e}")),
+    };
+    let (Some(token), Some(expires_at)) = (body["token"].as_str(), body["expires_at"].as_str())
+    else {
+        return failed("200 response missing token/expires_at".to_string());
+    };
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at)
+        .map(|at| at.timestamp())
+        .unwrap_or_else(|_| chrono::Utc::now().timestamp() + 3600);
+    let renewed = StoredToken {
+        token: token.to_string(),
+        expires_at: Some(expires_at),
+    };
+    match tokens.save(TokenKind::Account, device_id, &renewed) {
+        Ok(()) => {
+            log::info!("Account JWT refreshed successfully");
+            Renewal::Renewed
+        }
+        Err(e) => failed(format!("the new JWT was not saved: {e}")),
+    }
+}
+
+// WHY: a proxy or a half-finished deployment can answer 404 too, so only the API's own words say
+// that this device is gone.
+fn refuses_renewal(status: reqwest::StatusCode, body: &str) -> bool {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => true,
+        reqwest::StatusCode::NOT_FOUND => serde_json::from_str::<serde_json::Value>(body)
+            .is_ok_and(|body| body["error"] == "Device not found"),
+        _ => false,
+    }
+}
+
+async fn settle_renewal(
+    db: &DbState,
+    emitter: &dyn EventEmitter,
+    device_id: &str,
+    refusals: &mut u32,
+    renewal: Renewal,
+) {
+    let required = match renewal {
+        Renewal::Failed => {
+            *refusals = 0;
+            return;
+        }
+        Renewal::Renewed => {
+            *refusals = 0;
+            false
+        }
+        Renewal::Refused => {
+            *refusals += 1;
+            if *refusals < MAX_REFUSALS {
+                return;
+            }
+            true
+        }
+    };
+    match set_sign_in_required(db, device_id, required).await {
+        Ok(true) => {
+            if required {
+                log::error!("The Cairn account's renewal was refused; it needs signing in again");
+            }
+            announce_change(emitter, "upsert");
+            let _ = emitter.emit("account-updated", serde_json::json!({}));
+        }
+        Ok(false) => {}
+        Err(e) => log::warn!("Account refresh: {e}"),
+    }
+}
+
+async fn set_sign_in_required(
+    db: &DbState,
+    device_id: &str,
+    required: bool,
+) -> Result<bool, String> {
+    let device_id = device_id.to_string();
+    let at = required.then(|| chrono::Utc::now().timestamp());
+    db.local
+        .write(move |conn| {
+            let device_id = device_id.clone();
+            Box::pin(async move {
+                let changed = conn
+                    .execute(
+                        "UPDATE account SET sign_in_required_at = ?1
+                         WHERE device_id = ?2 AND (sign_in_required_at IS NULL) = (?1 IS NOT NULL)",
+                        (at, device_id.as_str()),
+                    )
+                    .await?;
+                Ok(changed > 0)
+            })
+        })
+        .await
+        .map_err(|error| account_db_error("Failed to record whether a sign-in is needed", error))
+}
+
 async fn refresh_loop(
     db: Arc<DbState>,
     tokens: Arc<dyn AccountTokens>,
@@ -244,11 +384,9 @@ async fn refresh_loop(
     mut cancel_rx: watch::Receiver<bool>,
     api_config: crate::api::ApiConfig,
 ) {
-    let mut consecutive_failures: u32 = 0;
-    let mut consecutive_401s: u32 = 0;
+    let mut refusals: u32 = 0;
     cairn_tls::ready().await;
     let client = cairn_tls::client().clone();
-    const MAX_FAILURES: u32 = 3;
     // WHY: the API renews a device token for only five minutes past its one-hour life, so waiting a
     // whole interval after a restart can outlive the token and sign the account out.
     let mut wait = tokio::time::Duration::ZERO;
@@ -297,8 +435,7 @@ async fn refresh_loop(
                 "Account JWT still valid for {} minutes, no refresh needed",
                 time_until_expiry / 60
             );
-            consecutive_failures = 0;
-            consecutive_401s = 0;
+            refusals = 0;
             continue;
         }
 
@@ -307,92 +444,8 @@ async fn refresh_loop(
             time_until_expiry / 60
         );
 
-        match client
-            .post(api_config.device_refresh_url())
-            .bearer_auth(&jwt)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<serde_json::Value>().await {
-                    Ok(body) => {
-                        if let (Some(new_token), Some(expires_at_str)) =
-                            (body["token"].as_str(), body["expires_at"].as_str())
-                        {
-                            let new_expires_at =
-                                chrono::DateTime::parse_from_rfc3339(expires_at_str)
-                                    .map(|dt| dt.timestamp())
-                                    .unwrap_or(now + 3600);
-
-                            let renewed = StoredToken {
-                                token: new_token.to_string(),
-                                expires_at: Some(new_expires_at),
-                            };
-                            match tokens.save(TokenKind::Account, &device_id, &renewed) {
-                                Ok(()) => {
-                                    log::info!("Account JWT refreshed successfully");
-                                    consecutive_failures = 0;
-                                    consecutive_401s = 0;
-                                }
-                                Err(e) => {
-                                    log::error!("Account refresh: failed to save JWT: {}", e);
-                                    consecutive_failures += 1;
-                                }
-                            }
-                        } else {
-                            log::warn!("Account refresh: 200 response missing token/expires_at");
-                            consecutive_failures += 1;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("Account refresh: failed to parse response: {}", e);
-                        consecutive_failures += 1;
-                    }
-                }
-            }
-            Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                let body = resp.text().await.unwrap_or_default();
-                log::warn!("Account JWT refresh rejected (401): {}", body);
-                consecutive_401s += 1;
-                if consecutive_401s >= MAX_FAILURES {
-                    log::error!(
-                        "Account refresh: {} consecutive 401s, clearing account and disconnecting",
-                        consecutive_401s
-                    );
-                    if let Err(e) = tokens.forget_except(TokenKind::Account, None) {
-                        log::error!("Account refresh: failed to delete the refused JWT: {}", e);
-                    }
-                    if let Err(e) = delete_account(&db).await {
-                        log::error!("Account refresh: failed to clear account row: {}", e);
-                    }
-                    let _ = emitter.emit(
-                        "db-change",
-                        serde_json::json!({"table": "account", "action": "delete"}),
-                    );
-                    let _ = emitter.emit("account-disconnected", serde_json::json!({}));
-                    return;
-                }
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                log::warn!("Account JWT refresh failed: {} - {}", status, body);
-                consecutive_failures += 1;
-            }
-            Err(e) => {
-                log::warn!("Account JWT refresh request failed: {}", e);
-                consecutive_failures += 1;
-            }
-        }
-
-        if consecutive_failures >= MAX_FAILURES {
-            log::error!(
-                "Account refresh: {} consecutive failures, emitting disconnect",
-                consecutive_failures
-            );
-            let _ = emitter.emit("account-disconnected", serde_json::json!({}));
-            consecutive_failures = 0;
-        }
+        let renewal = renew(&client, &api_config, &*tokens, &device_id, &jwt).await;
+        settle_renewal(&db, &*emitter, &device_id, &mut refusals, renewal).await;
     }
 }
 
@@ -567,7 +620,8 @@ async fn get_account_connection(db: &DbState) -> Result<Option<AccountConnection
                             plan,
                             org_memberships,
                             connected_at,
-                            updated_at
+                            updated_at,
+                            sign_in_required_at
                          FROM account
                          LIMIT 1",
                         (),
@@ -677,6 +731,7 @@ mod tests {
                 org_memberships: None,
                 connected_at: 1,
                 updated_at: 1,
+                sign_in_required_at: None,
             },
         )
         .await
@@ -784,6 +839,158 @@ mod tests {
         .await
         .expect("the token is renewed without waiting for an interval");
         task.abort();
+    }
+
+    async fn answering(status: u16, body: &'static str) -> crate::api::ApiConfig {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        cairn_common::task::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        crate::api::ApiConfig::at(format!("http://{address}"))
+    }
+
+    struct Renewing {
+        db: Arc<DbState>,
+        tokens: MemoryTokens,
+        emitter: crate::services::testing::CapturingEmitter,
+        refusals: u32,
+    }
+
+    impl Renewing {
+        async fn start(name: &str) -> Self {
+            cairn_tls::ready().await;
+            let tokens = MemoryTokens::default();
+            tokens
+                .save(TokenKind::Account, "d", &stored("held", 60))
+                .unwrap();
+            Self {
+                db: account_db(name).await,
+                tokens,
+                emitter: crate::services::testing::CapturingEmitter::new(),
+                refusals: 0,
+            }
+        }
+
+        async fn attempt(&mut self, api: &crate::api::ApiConfig) {
+            let renewal = renew(cairn_tls::client(), api, &self.tokens, "d", "held").await;
+            settle_renewal(&self.db, &self.emitter, "d", &mut self.refusals, renewal).await;
+        }
+
+        async fn asked_at(&self) -> Option<i64> {
+            get_account_connection(&self.db)
+                .await
+                .unwrap()
+                .expect("the account stays")
+                .sign_in_required_at
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.emitter
+                .captured()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn three_refusals_keep_the_account_and_ask_once_until_a_renewal_works() {
+        for (name, status, body) in [
+            (
+                "account-refused-401.db",
+                401,
+                r#"{"error":"Invalid or expired token"}"#,
+            ),
+            (
+                "account-refused-404.db",
+                404,
+                r#"{"error":"Device not found"}"#,
+            ),
+        ] {
+            let mut renewing = Renewing::start(name).await;
+            let refusing = answering(status, body).await;
+            renewing.attempt(&refusing).await;
+            renewing.attempt(&refusing).await;
+            assert_eq!(renewing.asked_at().await, None);
+            renewing.attempt(&refusing).await;
+            let asked = renewing.asked_at().await;
+            assert!(asked.is_some());
+            let announced = renewing.events();
+            assert!(!announced.contains(&"account-disconnected".to_string()));
+
+            renewing.refusals = 0;
+            for _ in 0..4 {
+                renewing.attempt(&refusing).await;
+            }
+            assert_eq!(
+                renewing.asked_at().await,
+                asked,
+                "asked once, across a restart"
+            );
+            assert_eq!(renewing.events(), announced);
+            let held = renewing.tokens.load(TokenKind::Account, "d").unwrap();
+            assert_eq!(held.unwrap().token, "held");
+
+            let working = answering(
+                200,
+                r#"{"token":"renewed","expires_at":"2099-01-01T00:00:00Z"}"#,
+            )
+            .await;
+            renewing.attempt(&working).await;
+            assert_eq!(renewing.asked_at().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_between_refusals_starts_the_count_again_but_keeps_a_standing_request() {
+        let mut renewing = Renewing::start("account-mixed-answers.db").await;
+        let refusing = answering(401, "{}").await;
+        let unavailable = answering(503, "unavailable").await;
+        let forbidden = answering(403, "{}").await;
+        for api in [&refusing, &unavailable, &refusing, &forbidden, &refusing] {
+            renewing.attempt(api).await;
+        }
+        renewing.attempt(&refusing).await;
+        assert_eq!(renewing.asked_at().await, None);
+        renewing.attempt(&refusing).await;
+        let asked = renewing.asked_at().await;
+        assert!(asked.is_some());
+        renewing.attempt(&unavailable).await;
+        assert_eq!(renewing.asked_at().await, asked);
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_is_no_refusal_neither_asks_nor_announces() {
+        let mut renewing = Renewing::start("account-renewal-failed.db").await;
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreachable =
+            crate::api::ApiConfig::at(format!("http://{}", closed.local_addr().unwrap()));
+        drop(closed);
+        for api in [
+            unreachable,
+            answering(503, "unavailable").await,
+            answering(403, r#"{"error":"connect_device is not included"}"#).await,
+            answering(404, "<html>not found</html>").await,
+            answering(404, r#"{"error":"User not found"}"#).await,
+            answering(200, "not json").await,
+        ] {
+            for _ in 0..3 {
+                renewing.attempt(&api).await;
+            }
+        }
+        assert_eq!(renewing.asked_at().await, None);
+        assert!(renewing.events().is_empty());
     }
 
     #[test]

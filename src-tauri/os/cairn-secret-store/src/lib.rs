@@ -4,6 +4,7 @@ pub mod handoff;
 pub mod lease;
 pub mod recovery;
 pub mod restore;
+pub mod unsaved_renewal;
 
 mod backend;
 mod backup;

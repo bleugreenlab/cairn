@@ -9,7 +9,7 @@ __turso_internal_seq___turso_internal_autoincrement_post_comments value:0o is_ca
 __turso_internal_seq___turso_internal_autoincrement_posts value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
 __turso_internal_seq___turso_internal_autoincrement_queue_decisions value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
 __turso_internal_seq___turso_internal_autoincrement_thread_objects value:0o is_called:0o start:0o inc:0o min:0o max:0o cycle:0o
-account user_id:0o email:0o name:0o device_id:0o plan:0o jwt_encrypted:0s jwt_expires_at:0o org_memberships:0o connected_at:0o updated_at:0o
+account user_id:0o email:0o name:0o device_id:0o plan:0o jwt_encrypted:0s jwt_expires_at:0o org_memberships:0o connected_at:0o updated_at:0o sign_in_required_at:0o
 account_credential_events id:0v sign_in_ref:0v provider:0v account_id:0v kind:0v initiator_json:0p appearance_json:0a authorization_event_id:0v failure_kind:0v email:0o plan:0o occurred_at:0v failure_reason:0o
 action_configs id:0o name:0o description:0o command_template:0o input_schema:0o output_schema:0o is_builtin:0o workspace_id:0o project_id:0o created_at:0o updated_at:0o tool_name:0o tool_description:0o
 action_runs id:0o execution_id:0o recipe_node_id:0o action_config_id:0o issue_id:0o project_id:0o status:0o inputs:0o output:0o error_message:0o started_at:0o completed_at:0o created_at:0o parent_job_id:0o uri_segment:0o

@@ -11,6 +11,7 @@ pub struct DbAccount {
     pub org_memberships: Option<String>,
     pub connected_at: i32,
     pub updated_at: i32,
+    pub sign_in_required_at: Option<i64>,
 }
 
 impl DbAccount {
@@ -24,6 +25,7 @@ impl DbAccount {
             org_memberships: row.opt_text(5)?,
             connected_at: row.i64(6)? as i32,
             updated_at: row.i64(7)? as i32,
+            sign_in_required_at: row.opt_i64(8)?,
         })
     }
 }
@@ -51,6 +53,7 @@ impl From<DbAccount> for AccountConnection {
             plan: canonical_plan(&db.plan),
             org_memberships: memberships,
             connected_at: db.connected_at as i64,
+            sign_in_required_at: db.sign_in_required_at,
         }
     }
 }
@@ -70,6 +73,7 @@ mod tests {
             org_memberships: None,
             connected_at: 12345,
             updated_at: 12345,
+            sign_in_required_at: None,
         };
 
         let conn = AccountConnection::from(db);
@@ -88,6 +92,7 @@ mod tests {
                 org_memberships: None,
                 connected_at: 1,
                 updated_at: 1,
+                sign_in_required_at: None,
             };
             assert_eq!(AccountConnection::from(db).plan, "free", "{stale} -> free");
         }
@@ -109,6 +114,7 @@ mod tests {
             org_memberships: Some(orgs.to_string()),
             connected_at: 1000,
             updated_at: 1000,
+            sign_in_required_at: None,
         };
 
         let conn = AccountConnection::from(db);
@@ -129,6 +135,7 @@ mod tests {
             org_memberships: Some("not valid json".to_string()),
             connected_at: 1000,
             updated_at: 1000,
+            sign_in_required_at: None,
         };
 
         let conn = AccountConnection::from(db);

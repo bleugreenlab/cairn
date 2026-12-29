@@ -10,6 +10,8 @@ pub struct AccountConnection {
     pub plan: String,
     pub org_memberships: Vec<OrgMembership>,
     pub connected_at: i64,
+    #[serde(default)]
+    pub sign_in_required_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

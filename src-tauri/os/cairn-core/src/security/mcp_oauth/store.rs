@@ -3,6 +3,9 @@ use cairn_secret_store::{Expected, Provenance, SlotKind, SlotState, SlotValue, S
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use std::time::Duration;
+
+use super::login_lease::{off_the_runtime, LoginLease, NewLogin};
 use super::{
     fetch_auth_server_metadata, refresh_access_token, resource_covers, revoke_token, RevokeError,
     TokenKind, TokenRequestError, TokenSet, EXPIRY_SKEW_SECS,
@@ -311,17 +314,51 @@ pub fn save(server: &str, auth: &StoredAuth) -> Result<(), String> {
         .map_err(|e| format!("Failed to store OAuth tokens: {e}"))
 }
 
-pub fn delete(server: &str) -> Result<(), String> {
-    remove(server).map(drop)
+pub struct SignIn {
+    login: NewLogin,
+    server: String,
 }
 
-enum Removed {
+impl SignIn {
+    pub async fn begin(server: &str) -> Result<Self, String> {
+        let server = server.to_string();
+        off_the_runtime(move || {
+            Ok(Self {
+                login: NewLogin::begin(&server)?,
+                server,
+            })
+        })
+        .await
+    }
+
+    pub async fn save(self, auth: StoredAuth) -> Result<(), String> {
+        off_the_runtime(move || {
+            save(&self.server, &auth)?;
+            self.login.lease.forget_unsaved();
+            Ok(())
+        })
+        .await
+    }
+}
+
+pub fn delete(server: &str) -> Result<(), String> {
+    remove_under_lease(server).map(drop)
+}
+
+fn remove_under_lease(server: &str) -> Result<(LoginLease, Removed), String> {
+    let lease = LoginLease::of(server)?;
+    let removed = remove(server)?;
+    lease.forget_unsaved();
+    Ok((lease, removed))
+}
+
+pub(crate) enum Removed {
     Nothing,
     Unreadable,
     Auth(Box<StoredAuth>),
 }
 
-fn remove(server: &str) -> Result<Removed, String> {
+pub(crate) fn remove(server: &str) -> Result<Removed, String> {
     let place = place(server)?;
     let removed = match read_current(server) {
         Current::Absent => return Ok(Removed::Nothing),
@@ -372,7 +409,9 @@ impl ProviderRevocation {
 const REVOCATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn sign_out(server: &str) -> Result<ProviderRevocation, String> {
-    Ok(match remove(server)? {
+    let key = server.to_string();
+    let (_lease, removed) = off_the_runtime(move || remove_under_lease(&key)).await?;
+    Ok(match removed {
         Removed::Nothing => ProviderRevocation::NothingStored,
         Removed::Unreadable => ProviderRevocation::Failed(
             "the stored record was unreadable, so its tokens could not be revoked".to_string(),
@@ -567,59 +606,142 @@ pub enum Rejection {
     Unavailable(String),
 }
 
-pub async fn reject(server: &str, presented: Option<&str>, may_refresh: bool) -> Rejection {
-    let (mut auth, started_from) = match read_current(server) {
-        Current::Auth(auth, expected) => (*auth, expected),
-        Current::Corrupt(error) | Current::Unavailable(error) => {
-            return Rejection::Unavailable(error)
-        }
-        Current::Absent => return Rejection::Unchanged,
-    };
-    if auth.rejected_at.is_some() {
-        return Rejection::Unchanged;
-    }
-    let superseded = match presented {
-        Some(token) => token != auth.access_token,
-        None => !auth.is_expired(),
-    };
-    if superseded {
-        return Rejection::Retry;
-    }
-    let may_refresh = may_refresh || presented.is_none();
+const RENEWAL_STOPPED: &str = "The renewal stopped before it finished; try again in a moment";
+const SAVE_ATTEMPTS_BEFORE_ANSWERING: u32 = 3;
+const SAVE_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const SAVE_GIVE_UP_AFTER: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const SAVE_GIVE_UP_AFTER: Duration = Duration::from_millis(1500);
 
-    if let Some(refresh_token) = auth.refresh_token.clone().filter(|_| may_refresh) {
-        match refresh_access_token(
-            &auth.token_endpoint,
-            &auth.client_id,
-            auth.client_secret.as_deref(),
-            &refresh_token,
-            &auth.resource,
-            scope_param(&auth.scopes).as_deref(),
-        )
-        .await
-        {
-            Ok(tokens) => {
-                auth.apply_tokens(tokens);
-                return match commit_unless_superseded(server, &started_from, &auth) {
-                    Ok(_) => Rejection::Retry,
-                    Err(e) => {
-                        log::warn!("Failed to persist refreshed OAuth tokens for {server}: {e}");
-                        Rejection::Unavailable(e)
-                    }
-                };
-            }
-            Err(TokenRequestError::Refused(e)) => {
-                log::info!("OAuth refresh for {server} was refused after a 401: {e}");
-            }
-            Err(TokenRequestError::Failed(e)) => {
-                log::warn!("OAuth refresh for {server} failed after a 401: {e}");
-                return Rejection::Unchanged;
-            }
+struct Answer<T>(Option<tokio::sync::oneshot::Sender<T>>);
+
+impl<T> Answer<T> {
+    fn send(&mut self, value: T) {
+        if let Some(waiting) = self.0.take() {
+            let _ = waiting.send(value);
         }
     }
+}
 
+// WHY: a caller may stop waiting at any time, and dropping a request after the provider spent the
+// refresh token would lose its replacement.
+async fn outliving_the_caller<T, F>(
+    work: impl FnOnce(Answer<T>) -> F,
+) -> Result<T, tokio::sync::oneshot::error::RecvError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    cairn_common::task::spawn(work(Answer(Some(sender))));
+    answer.await
+}
+
+enum NotRenewed {
+    Refused(String),
+    Failed(String),
+    Unavailable(String),
+}
+
+async fn renew(
+    server: &str,
+    lease: &LoginLease,
+    auth: &StoredAuth,
+    refresh_token: &str,
+    unsaved: &mut (dyn FnMut(String) + Send),
+) -> Result<Option<StoredAuth>, NotRenewed> {
+    lease
+        .refuse_while_moving()
+        .map_err(NotRenewed::Unavailable)?;
+    let spending = lease.begin_spend().map_err(NotRenewed::Unavailable)?;
+    let requested = refresh_access_token(
+        &auth.token_endpoint,
+        &auth.client_id,
+        auth.client_secret.as_deref(),
+        refresh_token,
+        &auth.resource,
+        scope_param(&auth.scopes).as_deref(),
+    )
+    .await;
+    match requested {
+        Ok(tokens) => {
+            let saved = save_renewed(server, refresh_token, tokens, unsaved)
+                .await
+                .map_err(NotRenewed::Unavailable)?;
+            spending.settled();
+            Ok(saved)
+        }
+        Err(TokenRequestError::Refused(error)) => {
+            spending.settled();
+            Err(NotRenewed::Refused(error))
+        }
+        Err(TokenRequestError::NotSent(error)) => {
+            spending.never_sent();
+            Err(NotRenewed::Failed(error))
+        }
+        Err(TokenRequestError::Failed(error)) => Err(NotRenewed::Failed(error)),
+    }
+}
+
+async fn save_renewed(
+    server: &str,
+    spent: &str,
+    tokens: TokenSet,
+    unsaved: &mut (dyn FnMut(String) + Send),
+) -> Result<Option<StoredAuth>, String> {
+    let started = std::time::Instant::now();
+    let mut delay = SAVE_RETRY_DELAY;
+    let mut attempts = 0;
+    loop {
+        let (key, spent, tokens) = (server.to_string(), spent.to_string(), tokens.clone());
+        let error = match off_the_runtime(move || apply_renewed(&key, &spent, &tokens)).await {
+            Ok(saved) => return Ok(saved),
+            Err(error) => error,
+        };
+        attempts += 1;
+        if started.elapsed() >= SAVE_GIVE_UP_AFTER {
+            log::error!(
+                "The renewed sign-in for {server} could not be saved after {attempts} attempts and is lost; authorize it again if it stops working: {error}"
+            );
+            return Err(error);
+        }
+        log::warn!("Saving the renewed sign-in for {server} failed (attempt {attempts}): {error}");
+        if attempts == SAVE_ATTEMPTS_BEFORE_ANSWERING {
+            unsaved(error);
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_SAVE_RETRY_DELAY);
+    }
+}
+
+// WHY: merged into the record as it is now, because a scope step-up may have rewritten it during
+// the request and the tokens it holds are already spent.
+fn apply_renewed(
+    server: &str,
+    spent: &str,
+    tokens: &TokenSet,
+) -> Result<Option<StoredAuth>, String> {
+    loop {
+        let (mut auth, expected) = match read_current(server) {
+            Current::Auth(auth, expected) => (*auth, expected),
+            Current::Absent => return Ok(None),
+            Current::Corrupt(error) | Current::Unavailable(error) => return Err(error),
+        };
+        if auth.refresh_token.as_deref() != Some(spent) {
+            return Ok(None);
+        }
+        auth.apply_tokens(tokens.clone());
+        if commit_unless_superseded(server, &expected, &auth)? {
+            return Ok(Some(auth));
+        }
+    }
+}
+
+fn demote(server: &str, mut auth: StoredAuth, started_from: &Expected) -> Rejection {
     auth.rejected_at = Some(chrono::Utc::now().timestamp());
-    match commit_unless_superseded(server, &started_from, &auth) {
+    match commit_unless_superseded(server, started_from, &auth) {
         Ok(true) => {
             log::warn!(
                 "MCP server {server} rejected its OAuth credential; it needs authorizing again"
@@ -634,63 +756,169 @@ pub async fn reject(server: &str, presented: Option<&str>, may_refresh: bool) ->
     }
 }
 
-pub async fn get_valid_access_token(
+async fn demote_off_the_runtime(
     server: &str,
-    presented_to: Option<&str>,
-) -> Result<Option<String>, String> {
-    let bound = |auth: &StoredAuth| match presented_to {
-        Some(url) if !resource_covers(&auth.resource, url) => Err(format!(
+    auth: StoredAuth,
+    started_from: Expected,
+) -> Rejection {
+    let key = server.to_string();
+    off_the_runtime(move || Ok(demote(&key, auth, &started_from)))
+        .await
+        .unwrap_or_else(Rejection::Unavailable)
+}
+
+async fn lease_of(server: &str) -> Result<LoginLease, String> {
+    let key = server.to_string();
+    off_the_runtime(move || LoginLease::of(&key)).await
+}
+
+fn rejected_login(
+    server: &str,
+    presented: Option<&str>,
+) -> Result<(StoredAuth, Expected), Rejection> {
+    let (auth, started_from) = match read_current(server) {
+        Current::Auth(auth, expected) => (*auth, expected),
+        Current::Corrupt(error) | Current::Unavailable(error) => {
+            return Err(Rejection::Unavailable(error))
+        }
+        Current::Absent => return Err(Rejection::Unchanged),
+    };
+    if auth.rejected_at.is_some() {
+        return Err(Rejection::Unchanged);
+    }
+    let superseded = match presented {
+        Some(token) => token != auth.access_token,
+        None => !auth.is_expired(),
+    };
+    if superseded {
+        return Err(Rejection::Retry);
+    }
+    Ok((auth, started_from))
+}
+
+pub async fn reject(server: &str, presented: Option<&str>, may_refresh: bool) -> Rejection {
+    if let Err(settled) = rejected_login(server, presented) {
+        return settled;
+    }
+    let (server, presented) = (server.to_string(), presented.map(str::to_string));
+    outliving_the_caller(move |mut answer| async move {
+        let outcome =
+            reject_under_lease(&server, presented.as_deref(), may_refresh, &mut answer).await;
+        answer.send(outcome);
+    })
+    .await
+    .unwrap_or_else(|_| Rejection::Unavailable(RENEWAL_STOPPED.to_string()))
+}
+
+async fn reject_under_lease(
+    server: &str,
+    presented: Option<&str>,
+    may_refresh: bool,
+    answer: &mut Answer<Rejection>,
+) -> Rejection {
+    let lease = lease_of(server).await;
+    let (auth, started_from) = match rejected_login(server, presented) {
+        Ok(login) => login,
+        Err(settled) => return settled,
+    };
+    let lease = match lease {
+        Ok(lease) => lease,
+        Err(error) => return Rejection::Unavailable(error),
+    };
+    if let Err(refusal) = lease.refuse_while_moving() {
+        return Rejection::Unavailable(refusal);
+    }
+    let may_refresh = may_refresh || presented.is_none();
+    if let Some(refresh_token) = auth.refresh_token.clone().filter(|_| may_refresh) {
+        let mut unsaved = |error| answer.send(Rejection::Unavailable(error));
+        match renew(server, &lease, &auth, &refresh_token, &mut unsaved).await {
+            Ok(_) => return Rejection::Retry,
+            Err(NotRenewed::Refused(e)) => {
+                log::info!("OAuth refresh for {server} was refused after a 401: {e}");
+            }
+            Err(NotRenewed::Failed(e)) => {
+                log::warn!("OAuth refresh for {server} failed after a 401: {e}");
+                return Rejection::Unchanged;
+            }
+            Err(NotRenewed::Unavailable(e)) => return Rejection::Unavailable(e),
+        }
+    }
+    demote_off_the_runtime(server, auth, started_from).await
+}
+
+enum Presentable {
+    Token(String),
+    Nothing,
+    Expired(Box<StoredAuth>, String, Expected),
+}
+
+fn presentable(server: &str, presented_to: Option<&str>) -> Result<Presentable, String> {
+    let (auth, started_from) = match read_current(server) {
+        Current::Auth(auth, expected) if auth.rejected_at.is_none() => (auth, expected),
+        Current::Corrupt(error) | Current::Unavailable(error) => return Err(error),
+        Current::Auth(..) | Current::Absent => return Ok(Presentable::Nothing),
+    };
+    if let Some(url) = presented_to.filter(|url| !resource_covers(&auth.resource, url)) {
+        return Err(format!(
             "The OAuth authorization stored for MCP server '{server}' was issued for {}, which \
              does not cover its configured URL {url}, so it was not sent there. Sign out of \
              the server and authorize it again.",
             auth.resource
-        )),
-        _ => Ok(()),
-    };
-    let (mut auth, started_from) = match read_current(server) {
-        Current::Auth(auth, expected) if auth.rejected_at.is_none() => (*auth, expected),
-        Current::Corrupt(error) | Current::Unavailable(error) => return Err(error),
-        Current::Auth(..) | Current::Absent => return Ok(None),
-    };
-    bound(&auth)?;
-    if !auth.is_expired() {
-        return Ok(Some(auth.access_token));
+        ));
     }
-    let Some(refresh_token) = auth.refresh_token.clone() else {
-        return Ok(None);
-    };
-    match refresh_access_token(
-        &auth.token_endpoint,
-        &auth.client_id,
-        auth.client_secret.as_deref(),
-        &refresh_token,
-        &auth.resource,
-        scope_param(&auth.scopes).as_deref(),
-    )
+    if !auth.is_expired() {
+        return Ok(Presentable::Token(auth.access_token));
+    }
+    Ok(match auth.refresh_token.clone() {
+        Some(refresh_token) => Presentable::Expired(auth, refresh_token, started_from),
+        None => Presentable::Nothing,
+    })
+}
+
+pub async fn get_valid_access_token(
+    server: &str,
+    presented_to: Option<&str>,
+) -> Result<Option<String>, String> {
+    match presentable(server, presented_to)? {
+        Presentable::Token(token) => return Ok(Some(token)),
+        Presentable::Nothing => return Ok(None),
+        Presentable::Expired(..) => {}
+    }
+    let (server, presented_to) = (server.to_string(), presented_to.map(str::to_string));
+    outliving_the_caller(move |mut answer| async move {
+        let outcome = renewed_token(&server, presented_to.as_deref(), &mut answer).await;
+        answer.send(outcome);
+    })
     .await
-    {
-        Ok(tokens) => {
-            auth.apply_tokens(tokens);
-            match commit_unless_superseded(server, &started_from, &auth)? {
-                true => Ok(Some(auth.access_token)),
-                false => match load(server)?
-                    .filter(|current| !current.is_expired() && current.rejected_at.is_none())
-                {
-                    Some(current) => {
-                        bound(&current)?;
-                        Ok(Some(current.access_token))
-                    }
-                    None => Ok(None),
-                },
-            }
-        }
-        Err(TokenRequestError::Refused(error)) => {
+    .unwrap_or_else(|_| Err(RENEWAL_STOPPED.to_string()))
+}
+
+async fn renewed_token(
+    server: &str,
+    presented_to: Option<&str>,
+    answer: &mut Answer<Result<Option<String>, String>>,
+) -> Result<Option<String>, String> {
+    let lease = lease_of(server).await;
+    let (auth, refresh_token, started_from) = match presentable(server, presented_to)? {
+        Presentable::Token(token) => return Ok(Some(token)),
+        Presentable::Nothing => return Ok(None),
+        Presentable::Expired(auth, refresh_token, expected) => (*auth, refresh_token, expected),
+    };
+    let lease = lease?;
+    let failed = |error: String| format!("OAuth token refresh for {server} failed: {error}");
+    let mut unsaved = |error| answer.send(Err(failed(error)));
+    match renew(server, &lease, &auth, &refresh_token, &mut unsaved).await {
+        Ok(Some(renewed)) => Ok(Some(renewed.access_token)),
+        Ok(None) => match presentable(server, presented_to)? {
+            Presentable::Token(token) => Ok(Some(token)),
+            Presentable::Nothing | Presentable::Expired(..) => Ok(None),
+        },
+        Err(NotRenewed::Refused(error)) => {
             log::warn!("OAuth token refresh for {server} was refused: {error}");
+            demote_off_the_runtime(server, auth, started_from).await;
             Ok(None)
         }
-        Err(TokenRequestError::Failed(error)) => {
-            Err(format!("OAuth token refresh for {server} failed: {error}"))
-        }
+        Err(NotRenewed::Failed(error) | NotRenewed::Unavailable(error)) => Err(failed(error)),
     }
 }
 
@@ -963,6 +1191,432 @@ mod tests {
         delete(server).unwrap();
         assert!(!commit_unless_superseded(server, &started, &refreshed).unwrap());
         assert!(matches!(witness(server), OAuthWitness::SignedOut(_)));
+    }
+
+    use cairn_common::installation_move::{
+        write_record, MovePhase, MoveRecord, Reservation, RECORD_VERSION,
+    };
+    use cairn_secret_store::unsaved_renewal;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::security::mcp_oauth::drain_renewals;
+    use crate::security::mcp_oauth::login_lease::Relocation;
+    use crate::security::secret_store::{break_for_test, home};
+
+    struct Issuer {
+        endpoint: String,
+        current: std::sync::Mutex<String>,
+        spent: AtomicUsize,
+        reused: AtomicUsize,
+        lose_replies: AtomicBool,
+        entered: tokio::sync::Semaphore,
+        replies: tokio::sync::Semaphore,
+    }
+
+    impl Issuer {
+        async fn start(replies: usize) -> Arc<Self> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let issuer = Arc::new(Self {
+                endpoint: format!("http://{}/token", listener.local_addr().unwrap()),
+                current: std::sync::Mutex::new("refresh-0".into()),
+                spent: AtomicUsize::new(0),
+                reused: AtomicUsize::new(0),
+                lose_replies: AtomicBool::new(false),
+                entered: tokio::sync::Semaphore::new(0),
+                replies: tokio::sync::Semaphore::new(replies),
+            });
+            let serving = issuer.clone();
+            let app = axum::Router::new().route(
+                "/token",
+                axum::routing::post(move |body: String| {
+                    let issuer = serving.clone();
+                    async move { issuer.answer(&body).await }
+                }),
+            );
+            cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            issuer
+        }
+
+        async fn answer(&self, body: &str) -> (axum::http::StatusCode, String) {
+            use axum::http::StatusCode;
+            let presented = url::form_urlencoded::parse(body.as_bytes())
+                .find(|(name, _)| name == "refresh_token")
+                .map(|(_, value)| value.into_owned())
+                .unwrap();
+            let issued = {
+                let mut current = self.current.lock().unwrap();
+                if *current == presented {
+                    let count = self.spent.fetch_add(1, Ordering::SeqCst) + 1;
+                    *current = format!("refresh-{count}");
+                    Some(count)
+                } else {
+                    self.reused.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+            };
+            self.entered.add_permits(1);
+            self.replies.acquire().await.unwrap().forget();
+            if self.lose_replies.load(Ordering::SeqCst) {
+                return (StatusCode::BAD_GATEWAY, String::new());
+            }
+            match issued {
+                Some(count) => (
+                    StatusCode::OK,
+                    format!(
+                        r#"{{"access_token":"access-{count}","refresh_token":"refresh-{count}","expires_in":3600}}"#
+                    ),
+                ),
+                None => (
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"invalid_grant"}"#.to_string(),
+                ),
+            }
+        }
+
+        fn login(&self) -> StoredAuth {
+            StoredAuth {
+                refresh_token: Some(self.current.lock().unwrap().clone()),
+                ..expired(&self.endpoint)
+            }
+        }
+
+        async fn wait_for_request(&self) {
+            self.entered.acquire().await.unwrap().forget();
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            (hits(&self.spent), hits(&self.reused))
+        }
+    }
+
+    fn expired(endpoint: &str) -> StoredAuth {
+        StoredAuth {
+            expires_at: Some(chrono::Utc::now().timestamp() - 10),
+            ..refreshable_at(endpoint, "access-0")
+        }
+    }
+
+    fn record_move(state: MovePhase) {
+        let record = MoveRecord {
+            version: RECORD_VERSION,
+            move_id: "move-1".into(),
+            since_ms: 1,
+            state,
+        };
+        write_record(&home().unwrap(), &record).unwrap();
+    }
+
+    fn go_quiet() {
+        record_move(MovePhase::Quiet {
+            reservation: Reservation::NotOwed,
+        });
+    }
+
+    fn unsaved() -> Vec<String> {
+        unsaved_renewal::outstanding(&home().unwrap())
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    async fn drain(wait: Duration) -> Result<(), String> {
+        off_the_runtime(move || drain_renewals(wait)).await
+    }
+
+    async fn eventually(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn token(result: Result<Option<String>, String>) -> String {
+        result.unwrap().expect("a token")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_callers_at_either_site_spend_a_refresh_token_once() {
+        open_for_test();
+        let issuer = Issuer::start(9).await;
+        save("spend-once", &issuer.login()).unwrap();
+        let (first, second) = tokio::join!(
+            get_valid_access_token("spend-once", None),
+            get_valid_access_token("spend-once", None)
+        );
+        assert_eq!(
+            (token(first), token(second)),
+            ("access-1".into(), "access-1".into())
+        );
+        assert_eq!(issuer.counts(), (1, 0));
+
+        let (first, second) = tokio::join!(
+            reject("spend-once", Some("access-1"), true),
+            reject("spend-once", Some("access-1"), true)
+        );
+        assert_eq!((first, second), (Rejection::Retry, Rejection::Retry));
+        assert_eq!(issuer.counts(), (2, 0));
+        assert_eq!(
+            load("spend-once").unwrap().unwrap().access_token,
+            "access-2"
+        );
+        assert!(unsaved().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_that_stops_waiting_does_not_lose_the_new_token() {
+        open_for_test();
+        let issuer = Issuer::start(0).await;
+        save("cancelled", &issuer.login()).unwrap();
+        let caller =
+            cairn_common::task::spawn(async { get_valid_access_token("cancelled", None).await });
+        issuer.wait_for_request().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        issuer.replies.add_permits(1);
+        eventually("the renewed token is saved", || {
+            load("cancelled").unwrap().unwrap().access_token == "access-1"
+        })
+        .await;
+        eventually("the renewal is settled", || unsaved().is_empty()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_reply_stays_recorded_until_a_later_renewal_settles_it() {
+        open_for_test();
+        let issuer = Issuer::start(9).await;
+        save("lost-reply", &issuer.login()).unwrap();
+        issuer.lose_replies.store(true, Ordering::SeqCst);
+        assert!(get_valid_access_token("lost-reply", None).await.is_err());
+        assert_eq!(status("lost-reply").state, "authorized");
+        go_quiet();
+        let refused = drain(Duration::ZERO).await.unwrap_err();
+        assert!(refused.contains("lost-reply"), "{refused}");
+
+        record_move(MovePhase::Abandoned);
+        assert!(drain(Duration::ZERO).await.is_err(), "renewals still run");
+        issuer.lose_replies.store(false, Ordering::SeqCst);
+        assert_eq!(get_valid_access_token("lost-reply", None).await, Ok(None));
+        assert_eq!(status("lost-reply").state, "needs_auth");
+        go_quiet();
+        drain(Duration::ZERO).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_save_is_temporary_and_is_retried_with_the_token_it_holds() {
+        open_for_test();
+        let issuer = Issuer::start(0).await;
+        save("save-retried", &issuer.login()).unwrap();
+        let caller = cairn_common::task::spawn(async {
+            reject("save-retried", Some("access-0"), true).await
+        });
+        issuer.wait_for_request().await;
+        let broken = break_for_test();
+        issuer.replies.add_permits(1);
+        assert!(matches!(caller.await.unwrap(), Rejection::Unavailable(_)));
+        assert_eq!(unsaved(), ["save-retried"]);
+        drop(broken);
+        eventually("the held token is saved", || unsaved().is_empty()).await;
+        assert_eq!(
+            load("save-retried").unwrap().unwrap().access_token,
+            "access-1"
+        );
+        assert_eq!(issuer.counts(), (1, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_that_never_succeeds_lets_go_and_is_reported_by_the_drain() {
+        open_for_test();
+        let issuer = Issuer::start(0).await;
+        save("save-lost", &issuer.login()).unwrap();
+        let caller =
+            cairn_common::task::spawn(async { get_valid_access_token("save-lost", None).await });
+        issuer.wait_for_request().await;
+        let broken = break_for_test();
+        issuer.replies.add_permits(1);
+        assert!(caller.await.unwrap().is_err());
+        let released = off_the_runtime(|| LoginLease::of("save-lost").map(drop)).await;
+        assert_eq!(released, Ok(()));
+        drop(broken);
+        assert_eq!(status("save-lost").state, "authorized");
+        go_quiet();
+        let refused = drain(Duration::ZERO).await.unwrap_err();
+        assert!(refused.contains("save-lost"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_spent_when_the_renewal_cannot_be_recorded() {
+        open_for_test();
+        let issuer = Issuer::start(9).await;
+        save("unrecordable", &issuer.login()).unwrap();
+        let records = home().unwrap().join(unsaved_renewal::UNSAVED_RENEWALS_DIR);
+        std::fs::write(records, "").unwrap();
+        assert!(get_valid_access_token("unrecordable", None).await.is_err());
+        assert!(matches!(
+            reject("unrecordable", Some("access-0"), true).await,
+            Rejection::Unavailable(_)
+        ));
+        assert_eq!(issuer.counts(), (0, 0));
+        assert_eq!(status("unrecordable").state, "authorized");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_left_clears_only_its_own_record() {
+        open_for_test();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/token", closed.local_addr().unwrap());
+        drop(closed);
+        save("unreachable", &expired(&endpoint)).unwrap();
+        assert!(get_valid_access_token("unreachable", None).await.is_err());
+        assert!(unsaved().is_empty());
+        drop(
+            LoginLease::of("unreachable")
+                .unwrap()
+                .begin_spend()
+                .unwrap(),
+        );
+        assert!(get_valid_access_token("unreachable", None).await.is_err());
+        assert_eq!(unsaved(), ["unreachable"]);
+        delete("unreachable").unwrap();
+        assert!(unsaved().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_waits_for_a_renewal_in_progress_and_nothing_is_spent_after_it() {
+        open_for_test();
+        let issuer = Issuer::start(0).await;
+        save("draining", &issuer.login()).unwrap();
+        let caller =
+            cairn_common::task::spawn(async { get_valid_access_token("draining", None).await });
+        issuer.wait_for_request().await;
+        go_quiet();
+        assert!(drain(Duration::from_millis(100)).await.is_err());
+        let draining = cairn_common::task::spawn(drain(Duration::from_secs(30)));
+        issuer.replies.add_permits(1);
+        assert_eq!(token(caller.await.unwrap()), "access-1");
+        draining.await.unwrap().unwrap();
+
+        issuer.replies.add_permits(9);
+        assert_eq!(
+            get_valid_access_token("draining", None).await,
+            Ok(Some("access-1".into()))
+        );
+        assert!(matches!(
+            reject("draining", Some("access-1"), true).await,
+            Rejection::Unavailable(_)
+        ));
+        save("draining", &issuer.login()).unwrap();
+        assert!(get_valid_access_token("draining", None).await.is_err());
+        assert_eq!(issuer.counts(), (1, 0));
+        assert_eq!(status("draining").state, "authorized");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_waits_for_a_first_sign_in_that_no_slot_names_yet() {
+        open_for_test();
+        let sign_in = SignIn::begin("first-sign-in").await.unwrap();
+        go_quiet();
+        assert!(drain(Duration::from_millis(100)).await.is_err());
+        sign_in.save(sample("first")).await.unwrap();
+        drain(Duration::from_secs(30)).await.unwrap();
+        assert!(SignIn::begin("second-sign-in").await.is_err());
+        assert!(Relocation::begin("first-sign-in", "elsewhere").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scope_step_up_during_a_renewal_keeps_the_new_tokens() {
+        open_for_test();
+        let issuer = Issuer::start(0).await;
+        save("stepped-up", &issuer.login()).unwrap();
+        let caller =
+            cairn_common::task::spawn(async { get_valid_access_token("stepped-up", None).await });
+        issuer.wait_for_request().await;
+        record_scope_step_up("stepped-up", &["admin".to_string()]);
+        issuer.replies.add_permits(1);
+        assert_eq!(token(caller.await.unwrap()), "access-1");
+        let saved = load("stepped-up").unwrap().unwrap();
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-1"));
+        assert_eq!(saved.needs_scopes, ["admin"]);
+    }
+
+    #[tokio::test]
+    async fn only_a_dead_grant_ends_a_login() {
+        open_for_test();
+        for (server, code, body) in [
+            ("bad-client", 401, r#"{"error":"invalid_client"}"#),
+            ("bad-request", 400, r#"{"error":"invalid_request"}"#),
+            ("busy-issuer", 400, r#"{"error":"temporarily_unavailable"}"#),
+            ("proxy-page", 400, "<html>bad gateway</html>"),
+        ] {
+            let (endpoint, _) = token_endpoint(code, body).await;
+            save(server, &expired(&endpoint)).unwrap();
+            assert!(get_valid_access_token(server, None).await.is_err());
+            assert_eq!(
+                reject(server, Some("access-0"), true).await,
+                Rejection::Unchanged
+            );
+            assert_eq!(status(server).state, "authorized", "{server}");
+            assert!(unsaved().contains(&server.to_string()), "{server}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_token_response_never_reaches_the_error() {
+        open_for_test();
+        for body in [
+            r#"{"access_token":"body-secret-1","expires_in":"body-secret-2"}"#,
+            r#"{"access_token":"body-secret-1","refresh_token":"body-sec"#,
+            "body-secret-1",
+        ] {
+            let (endpoint, _) = token_endpoint(200, body).await;
+            save("unusable-response", &expired(&endpoint)).unwrap();
+            let error = get_valid_access_token("unusable-response", None)
+                .await
+                .unwrap_err();
+            assert!(error.contains("unusable token response"), "{error}");
+            assert!(!error.contains("body-sec"), "{error}");
+            assert_eq!(
+                reject("unusable-response", Some("access-0"), true).await,
+                Rejection::Unchanged
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_repeats_only_known_error_names() {
+        open_for_test();
+        for (status, body) in [
+            (400, r#"{"error":"opaque_credential"}"#),
+            (
+                401,
+                r#"{"error":"invalid_client","error_description":"opaque_credential"}"#,
+            ),
+            (503, "opaque_credential"),
+        ] {
+            let (endpoint, _) = token_endpoint(status, body).await;
+            save("echoing-issuer", &expired(&endpoint)).unwrap();
+            let error = get_valid_access_token("echoing-issuer", None)
+                .await
+                .unwrap_err();
+            assert!(error.contains(&status.to_string()), "{error}");
+            assert!(!error.contains("opaque"), "{error}");
+            assert_eq!(error.contains("invalid_client"), status == 401, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_relocated_login_keeps_the_doubt_about_its_last_renewal() {
+        open_for_test();
+        save("moved-from", &sample("a")).unwrap();
+        drop(LoginLease::of("moved-from").unwrap().begin_spend().unwrap());
+        let relocation = Relocation::begin("moved-from", "moved-to").unwrap();
+        relocation.carry_unsaved().unwrap();
+        relocation.source_removed();
+        assert_eq!(unsaved(), ["moved-to"]);
     }
 
     async fn token_endpoint(

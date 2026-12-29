@@ -29,7 +29,7 @@ const SEED: &str = "
       VALUES ('t1', 's', 'r', 'j', 1, 'running', 'initial', 1, 1);
     UPDATE jobs SET current_turn_id = 't1' WHERE id = 'j';";
 
-fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
+pub(super) fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
     test_orchestrator_with_services(db, TestServicesBuilder::new())
 }
 

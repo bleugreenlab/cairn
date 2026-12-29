@@ -282,8 +282,8 @@ fn a_hold_without_an_override_serializes_none_and_refuses_one() {
         override_label: Some("Retry"),
     }));
     let project = ProjectRef {
-        id: "p".into(),
-        key: "prj".into(),
+        id: "workspace".into(),
+        key: "Workspace".into(),
     };
     let actions: HashMap<String, serde_json::Value> = derive::holds(&registry, &project)
         .into_iter()
@@ -300,6 +300,53 @@ fn a_hold_without_an_override_serializes_none_and_refuses_one() {
         .override_hold_for_test("warning", "h1")
         .unwrap_err()
         .contains("offers no override"));
+}
+
+#[tokio::test]
+async fn a_workspace_hold_is_listed_once_with_or_without_a_project() {
+    let db = std::sync::Arc::new(
+        cairn_core_base::storage::migrated_test_db("notif-workspace-hold").await,
+    );
+    let orch = crate::notifications::stored_tests::test_orchestrator(db.clone());
+    orch.register_hold_source(std::sync::Arc::new(OneHold {
+        name: "account",
+        override_label: None,
+    }));
+    let listed = |project: Option<&'static str>| {
+        let orch = &orch;
+        async move {
+            list_operator_notifications(orch, NotificationView::Open, project)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.key == "hold:account:h1")
+                .map(|entry| entry.project_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(listed(None).await, ["workspace"]);
+
+    db.execute_script(cairn_db::storage::TEST_PROJECT_SQL)
+        .await
+        .unwrap();
+    let project = db
+        .query_opt_text(
+            "SELECT id FROM projects WHERE id <> 'workspace' LIMIT 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed(None).await, ["workspace"]);
+
+    let earlier = Dismissal {
+        project_id: project,
+        entry_key: "hold:account:h1".into(),
+    };
+    dismiss_operator_notifications(&orch, &[earlier])
+        .await
+        .unwrap();
+    assert!(listed(None).await.is_empty());
 }
 
 #[tokio::test]

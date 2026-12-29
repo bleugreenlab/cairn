@@ -8,7 +8,18 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub struct CredentialLease {
     file: File,
+    home: PathBuf,
     scope: String,
+}
+
+impl CredentialLease {
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
+    }
 }
 
 impl std::fmt::Debug for CredentialLease {
@@ -113,6 +124,7 @@ pub fn acquire_credential_lease(
         if try_lock_exclusive(&file) {
             return Ok(CredentialLease {
                 file,
+                home: config_dir.to_path_buf(),
                 scope: scope.to_string(),
             });
         }

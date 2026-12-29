@@ -2374,7 +2374,7 @@ async fn secrets_only_destination_uses_shared_schedule_and_manual_refuses_a_reta
 
     let holds = || {
         orch.hold_sources()
-            .holds_for("test-project")
+            .holds_for("workspace")
             .into_iter()
             .filter(|(source, _)| *source == "secret_store_backup")
             .collect::<Vec<_>>()

@@ -1,12 +1,14 @@
 use std::path::Path;
 
 use cairn_packs::server_config::CredentialGeneration;
+use cairn_secret_store::lease::DEFAULT_LEASE_WAIT;
 use cairn_secret_store::{
     Family, GroupGeneration, Locator, Presence, Scope, SlotKind, SlotValue, SlotWrite, Via,
 };
 use zeroize::Zeroizing;
 
 use crate::security::broker::{self, store, CredentialSource};
+use crate::security::mcp_oauth::login_lease::LoginLease;
 
 pub(crate) const VALUE_FIELD: &str = "value";
 pub(crate) const STATIC_GROUPS: &str = "mcp-static/";
@@ -203,7 +205,13 @@ pub fn forget_project(project_id: &str) -> Result<(), String> {
         owned.extend(store::list(family, &scope).map_err(|error| error.to_string())?);
     }
     for slot in owned {
+        let login = (slot.locator.family == Family::McpOAuth)
+            .then(|| LoginLease::at(&slot.locator, DEFAULT_LEASE_WAIT))
+            .transpose()?;
         store::delete(&slot.locator, &[]).map_err(|error| error.to_string())?;
+        if let Some(login) = login {
+            login.forget_unsaved();
+        }
     }
     Ok(())
 }
@@ -353,6 +361,12 @@ mod tests {
             Some("one-value")
         );
         assert!(has_secret(&key("/old"), "KEY").is_err(), "never absent");
+        let login = Place::of(&key("/new")).unwrap().oauth("auth").unwrap();
+        let held = LoginLease::at(&login, std::time::Duration::ZERO).unwrap();
+        repath("/newer").await;
+        let login = Place::of(&key("/newer")).unwrap().oauth("auth").unwrap();
+        assert!(LoginLease::at(&login, std::time::Duration::ZERO).is_err());
+        drop(held);
 
         repath("/two").await;
         assert!(get_secret(&key("/two"), "KEY")

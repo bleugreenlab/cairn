@@ -2,6 +2,7 @@ use std::path::Path;
 
 use cairn_packs::provider::{CredentialDecl, OAuthDecl, OAuthRedirect};
 
+use crate::security::mcp_oauth::login_lease::Relocation;
 use crate::security::mcp_oauth::store::{
     self, OAuthStatus, PendingAuthorization, StoredAuth, PENDING_MAX_AGE_SECS,
 };
@@ -107,6 +108,8 @@ pub async fn complete(
     redirect_uri: &str,
 ) -> Result<OAuthStatus, String> {
     let oauth = declared(config_dir, pack, credential)?;
+    let account = account(pack, credential);
+    let sign_in = store::SignIn::begin(&account).await?;
     let pending = store::take_pending(&pending_account(pack, credential))?.ok_or_else(|| {
         format!("No authorization of `{pack}/{credential}` is pending. Start authorization again.")
     })?;
@@ -126,10 +129,8 @@ pub async fn complete(
         "",
     )
     .await?;
-    let account = account(pack, credential);
-    store::save(
-        &account,
-        &StoredAuth {
+    sign_in
+        .save(StoredAuth {
             issuer: issuer_of(&oauth.authorize),
             resource: String::new(),
             authorization_endpoint: oauth.authorize.clone(),
@@ -144,8 +145,8 @@ pub async fn complete(
             scopes: granted_scopes(tokens.scope.as_deref(), &oauth.scopes),
             needs_scopes: Vec::new(),
             rejected_at: None,
-        },
-    )?;
+        })
+        .await?;
     super::choices::settle_after_connect(config_dir, pack, credential).await;
     Ok(store::status(&account))
 }
@@ -202,17 +203,23 @@ pub(super) fn adopt_legacy_record(
     credential: &CredentialDecl,
     pack: &str,
 ) -> Result<LegacyRecordAdoption, String> {
+    if store::load(legacy)?.is_none() {
+        return Ok(LegacyRecordAdoption::Absent);
+    }
+    let target = account(pack, &credential.name);
+    let relocation = Relocation::begin(legacy, &target)?;
     let Some(auth) = store::load(legacy)? else {
         return Ok(LegacyRecordAdoption::Absent);
     };
-    let target = account(pack, &credential.name);
     let outcome = if store::load(&target)?.is_some() {
         LegacyRecordAdoption::Superseded
     } else {
+        relocation.carry_unsaved()?;
         store::save(&target, &auth)?;
         LegacyRecordAdoption::Moved
     };
-    store::delete(legacy)?;
+    store::remove(legacy)?;
+    relocation.source_removed();
     let _ = store::take_pending(&format!("{legacy}/pending"));
     Ok(outcome)
 }

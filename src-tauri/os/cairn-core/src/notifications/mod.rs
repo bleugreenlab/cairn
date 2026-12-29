@@ -61,11 +61,13 @@ pub const RECENT_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 
 pub const ALL_VIEW_CAP_PER_PROJECT: usize = 200;
 
+pub const WORKSPACE_ID: &str = "workspace";
+
 pub const PROJECTION: &str = "operator_notifications";
 
 pub(crate) const DISMISSALS_TABLE: &str = "operator_notification_dismissals";
 
-pub const HOLDS_TABLE: &str = "operator_holds";
+pub const HOLDS_TABLE: &str = cairn_core_base::db::OPERATOR_HOLDS_TABLE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -310,11 +312,13 @@ async fn load_dismissals(
     local: &LocalDb,
     project_id: &str,
 ) -> Result<HashMap<String, i64>, String> {
+    // WHY: an entry is dismissed once whatever project the dismissal names, and older dismissals of
+    // workspace-wide holds name the project they were listed under.
     local
         .query_all(
             "SELECT entry_key, dismissed_at FROM operator_notification_dismissals
-              WHERE project_id = ?1",
-            params![project_id.to_string()],
+              WHERE project_id = ?1 OR (?1 = ?2 AND entry_key LIKE 'hold:%')",
+            params![project_id.to_string(), WORKSPACE_ID],
             |row| Ok((row.text(0)?, row.i64(1)?)),
         )
         .await
@@ -334,14 +338,15 @@ pub async fn list_operator_notifications(
     let now = chrono::Utc::now().timestamp();
     let since = now - RECENT_WINDOW_SECS;
     let mut entries = Vec::new();
-    if project_id.is_none() || project_id == Some(upgrade::WORKSPACE_ID) {
+    if project_id.is_none() || project_id == Some(WORKSPACE_ID) {
         let project = ProjectRef {
-            id: upgrade::WORKSPACE_ID.to_owned(),
+            id: WORKSPACE_ID.to_owned(),
             key: "Workspace".to_owned(),
         };
         match load_dismissals(&orch.db.local, &project.id).await {
             Ok(dismissals) => {
                 let mut notices = read_upgrade_notices(orch, &project).await;
+                notices.extend(derive::holds(&orch.hold_sources, &project));
                 let running = crate::updates::running_version();
                 match bug_fixes::entries(&orch.db.local, &project, running).await {
                     Ok(fixes) => notices.extend(fixes),
@@ -357,7 +362,7 @@ pub async fn list_operator_notifications(
         }
     }
     for project_id in project_ids {
-        if project_id == upgrade::WORKSPACE_ID {
+        if project_id == WORKSPACE_ID {
             continue;
         }
         let read = async {

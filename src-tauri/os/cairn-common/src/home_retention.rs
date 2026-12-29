@@ -695,6 +695,12 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "models",
         Singleton("one lock file per credential scope"),
     ),
+    dir(
+        "unsaved-renewals",
+        "cairn-secret-store unsaved_renewal",
+        "providers",
+        Singleton("at most one small record per login, removed once its renewal is saved"),
+    ),
     HomeEntry {
         children: INFERENCE_CHILDREN,
         ..dir(

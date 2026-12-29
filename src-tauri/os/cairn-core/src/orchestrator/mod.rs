@@ -6,6 +6,7 @@ use crate::fleet::ResidencyRoutesFleetInternal as _;
 use cairn_common::task::spawn_onto;
 pub mod account_events;
 pub mod account_manager;
+mod account_notice;
 pub mod addons;
 pub mod agent_summary;
 pub mod agents;
@@ -4009,6 +4010,9 @@ impl Orchestrator {
             self.credential_store.clone(),
         ));
         self.register_hold_source(sign_in_notices.clone());
+        self.register_hold_source(Arc::new(account_notice::AccountSignInNotice(
+            self.account_manager.clone(),
+        )));
         let adopting = self.clone();
         self.register_hold_source(crate::security::secret_store::start(
             self.services.emitter.clone(),

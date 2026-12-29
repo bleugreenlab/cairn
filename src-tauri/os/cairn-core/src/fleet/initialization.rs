@@ -92,6 +92,13 @@ pub struct InitializationSource {
     pub opened_at: i64,
 }
 
+impl InitializationSource {
+    #[doc(hidden)]
+    pub fn hold_id(&self) -> String {
+        format!("fleet-settings-initialization:{}", self.opened_at)
+    }
+}
+
 impl HoldSource for InitializationSource {
     fn name(&self) -> &'static str {
         "fleet-settings"
@@ -105,7 +112,7 @@ impl HoldSource for InitializationSource {
             return Vec::new();
         };
         vec![Hold {
-            id: "fleet-settings-initialization".into(),
+            id: self.hold_id(),
             project_id: None,
             reason: format!("Fleet admission is closed because authoritative settings could not be loaded: {error}"),
             expected_release: Some(ExpectedRelease::Text("After fleet settings are readable and valid; automatic retries remain active".into())),
@@ -117,7 +124,7 @@ impl HoldSource for InitializationSource {
     }
 
     fn override_hold(&self, hold_id: &str) -> Result<(), String> {
-        if hold_id != "fleet-settings-initialization" {
+        if hold_id != self.hold_id() {
             return Err("unknown fleet initialization hold".into());
         }
         let fleet = self.fleet.upgrade().ok_or("fleet runner has stopped")?;

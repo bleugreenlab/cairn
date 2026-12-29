@@ -8,13 +8,12 @@ use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-use super::{derive, NotificationKind, OperatorNotification, ProjectRef};
+use super::{derive, NotificationKind, OperatorNotification, ProjectRef, WORKSPACE_ID};
 use crate::config::ConfigResult;
 use crate::orchestrator::Orchestrator;
 
 mod recipe_files;
 
-pub(super) const WORKSPACE_ID: &str = "workspace";
 const NAMESPACE: &str = "retired-core-agents";
 
 pub(crate) fn migrate(orch: &Orchestrator) -> Result<(), String> {

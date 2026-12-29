@@ -199,6 +199,14 @@ pub fn backend() -> Option<Arc<dyn SecretBackend>> {
         .map(|store| store.clone() as Arc<dyn SecretBackend>)
 }
 
+pub(crate) fn home() -> Result<std::path::PathBuf, String> {
+    sealed()?
+        .path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "The secret store has no home folder.".to_string())
+}
+
 pub(crate) fn unavailable() -> Option<String> {
     match STORE.get() {
         None => Some("The secret store has not been opened in this process yet.".to_string()),

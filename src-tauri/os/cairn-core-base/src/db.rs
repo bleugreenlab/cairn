@@ -8,6 +8,8 @@ use tokio::sync::Mutex;
 use crate::services::EventEmitter;
 use crate::storage::{search_backfill, DbResult, LocalDb, SearchIndex};
 
+pub const OPERATOR_HOLDS_TABLE: &str = "operator_holds";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationAvailability {
