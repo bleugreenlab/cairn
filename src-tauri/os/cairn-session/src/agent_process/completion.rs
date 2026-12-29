@@ -33,7 +33,10 @@ pub struct SessionTurnCompletion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeTurnOutcome {
     Completed,
-    Failed { message: String },
+    Failed {
+        message: String,
+        resume_note: Option<&'static str>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

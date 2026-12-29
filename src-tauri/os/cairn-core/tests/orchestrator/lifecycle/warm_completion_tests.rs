@@ -3038,6 +3038,7 @@ mod claude_and_owned_completion {
     fn error() -> ClaudeTurnOutcome {
         ClaudeTurnOutcome::Failed {
             message: "fixture provider failure".into(),
+            resume_note: None,
         }
     }
 
@@ -3124,6 +3125,234 @@ mod claude_and_owned_completion {
         assert_eq!(turn_state(&orch, "child-turn").await, "interrupted");
         assert_eq!(turn_state(&orch, "succ").await, "pending");
         assert_eq!(diagnostic_count(&orch).await, 1);
+    }
+
+    async fn serving_call_child(agent: &str, with_turn: bool) -> Orchestrator {
+        let db = test_db().await;
+        seed_suspended_parent_with_completed_nodeless_child(
+            &db,
+            completed_nodeless_child_snapshot("running"),
+        )
+        .await;
+        db.execute_script(format!(
+            "DELETE FROM artifacts WHERE id='a-child';
+             UPDATE jobs SET agent_config_id='{agent}' WHERE id='j-child';"
+        ))
+        .await
+        .unwrap();
+        if !with_turn {
+            db.execute_script(
+                "UPDATE jobs SET current_turn_id=NULL WHERE id='j-child';
+                 DELETE FROM turns WHERE id='child-turn';",
+            )
+            .await
+            .unwrap();
+        }
+        let orch = test_orchestrator(db);
+        register_warm_process(&orch, "run-child", Some("j-child"));
+        if with_turn {
+            orch.process_state.begin_turn("run-child", "child-turn");
+        } else {
+            orch.process_state.transition_to_active("run-child");
+        }
+        orch
+    }
+
+    async fn assert_caller_received(orch: &Orchestrator, message: &str) {
+        use cairn_core::execution::delegation::runtime::results::{task_result, TaskResult};
+        for (sql, id, expected) in [
+            (
+                "SELECT status FROM runs WHERE id=?1",
+                "run-child",
+                "crashed",
+            ),
+            (
+                "SELECT exit_reason FROM runs WHERE id=?1",
+                "run-child",
+                "turn_failed",
+            ),
+            ("SELECT status FROM jobs WHERE id=?1", "j-child", "failed"),
+        ] {
+            assert_eq!(scalar_text(orch, sql, id).await.as_deref(), Some(expected));
+        }
+        assert_eq!(orch.process_state.has_process("run-child"), Some(false));
+        assert_eq!(turn_state(orch, "succ").await, "complete");
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT COUNT(*) FROM turns WHERE job_id='j-parent'", ())
+                .await
+                .unwrap(),
+            Some(2),
+            "the caller resumes once"
+        );
+        match task_result(&orch.db.local, "j-child", "return")
+            .await
+            .unwrap()
+        {
+            TaskResult::Failed {
+                cause: Some(cause), ..
+            } => assert!(cause.text.contains(message), "{}", cause.text),
+            other => panic!("the caller is told the failure: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_failure_ends_a_one_shot_turn_and_answers_its_caller() {
+        for agent in ["claude-explorer", "workflow"] {
+            let orch = serving_call_child(agent, true).await;
+            claude(&orch, "run-child", error(), normal_context());
+            claude(&orch, "run-child", error(), normal_context());
+            assert_eq!(turn_state(&orch, "child-turn").await, "failed", "{agent}");
+            assert_caller_received(&orch, "fixture provider failure").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_without_a_turn_tells_its_caller_the_providers_error() {
+        for provider in ["claude", "codex", "http"] {
+            let orch = serving_call_child("explorer", false).await;
+            let message = "fixture provider failure";
+            match provider {
+                "claude" => {
+                    use cairn_core::internal::backends::claude::{
+                        claude_runtime, dispatch_claude_result, ClaudeResultContext,
+                    };
+                    let runtime = claude_runtime(
+                        &orch,
+                        &orch.services.emitter,
+                        "run-child",
+                        None,
+                        orch.db.local.clone(),
+                    );
+                    dispatch_claude_result(
+                        runtime.host.as_ref(),
+                        true,
+                        &serde_json::json!({
+                            "type": "result", "subtype": "success", "is_error": true,
+                            "api_error_status": 400, "result": format!("API Error: 400 {message}"),
+                        }),
+                        ClaudeResultContext::default(),
+                        chrono::Utc::now().timestamp(),
+                    );
+                }
+                "codex" => {
+                    use cairn_core::internal::agent_process::completion::{
+                        SessionLifetime, SessionTurnCompletion, SessionTurnOutcome,
+                    };
+                    use cairn_core::internal::orchestrator::lifecycle::{
+                        apply_codex_turn_completion, CodexTurnContext,
+                    };
+                    let process_identity = orch
+                        .process_state
+                        .capture_process_identity("run-child")
+                        .unwrap();
+                    apply_codex_turn_completion(
+                        &orch,
+                        &orch.db.local,
+                        &orch.services.emitter,
+                        "run-child",
+                        None,
+                        SessionTurnCompletion {
+                            outcome: SessionTurnOutcome::Failed {
+                                status: "failed".into(),
+                            },
+                            usage: Default::default(),
+                            session_lifetime: SessionLifetime::OneShot,
+                        },
+                        CodexTurnContext {
+                            fatal_cause: Some(message.into()),
+                            accounting_only: false,
+                            process_identity,
+                            owner: None,
+                            failure_disposition: TurnFailureDisposition::Unhandled,
+                        },
+                    );
+                    // WHY: A real call's admission lease stops its process; this fixture has none.
+                    cairn_core::internal::orchestrator::lifecycle::release_and_stop_process(
+                        &orch,
+                        "run-child",
+                    );
+                }
+                _ => apply_owned_turn_outcome(
+                    &orch,
+                    "run-child",
+                    "session-test",
+                    "Seam",
+                    OwnedTurnOutcome::Failed {
+                        message: message.into(),
+                    },
+                ),
+            }
+            assert_caller_received(&orch, message).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_reader_failure_ends_a_one_shot_and_answers_its_caller() {
+        use cairn_core::internal::backends::{
+            agy::AgyReaderHost, transcript_host::SessionTranscriptHost,
+        };
+        use cairn_session::backends::agy::{AgyHost, AgyTurnEnd};
+        for with_turn in [true, false] {
+            let orch = serving_call_child("agy-builder", with_turn).await;
+            let host = AgyReaderHost {
+                transcripts: SessionTranscriptHost {
+                    orch: orch.clone(),
+                    emitter: orch.services.emitter.clone(),
+                    run_id: "run-child".into(),
+                    session_id: None,
+                    run_db: orch.db.local.clone(),
+                },
+            };
+            host.complete(
+                AgyTurnEnd::Failed {
+                    message: "fixture provider failure".into(),
+                },
+                false,
+            );
+            assert_caller_received(&orch, "fixture provider failure").await;
+            assert_eq!(diagnostic_count(&orch).await, 1, "with_turn={with_turn}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_provider_failure_leaves_an_operator_stop_of_a_call_standing() {
+        use cairn_core::internal::orchestrator::lifecycle::stop::{operator_stop_run, StopOrigin};
+        for process_still_serving in [false, true] {
+            let orch = serving_call_child("claude-explorer", true).await;
+            if process_still_serving {
+                orch.db
+                    .local
+                    .execute_script(
+                        "UPDATE turns SET state='interrupted',end_reason='user_stop' WHERE id='child-turn';
+                         UPDATE runs SET exit_reason='user_stop' WHERE id='run-child';",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                operator_stop_run(&orch, "run-child", StopOrigin::StopButton).unwrap();
+            }
+            let exit_reason = "SELECT exit_reason FROM runs WHERE id=?1";
+            let stopped_as = scalar_text(&orch, exit_reason, "run-child").await;
+            claude(&orch, "run-child", error(), normal_context());
+            assert_eq!(
+                scalar_text(
+                    &orch,
+                    "SELECT end_reason FROM turns WHERE id=?1",
+                    "child-turn"
+                )
+                .await
+                .as_deref(),
+                Some("user_stop"),
+                "process_still_serving={process_still_serving}"
+            );
+            assert_eq!(
+                scalar_text(&orch, exit_reason, "run-child").await,
+                stopped_as,
+                "process_still_serving={process_still_serving}"
+            );
+        }
     }
 
     #[tokio::test]

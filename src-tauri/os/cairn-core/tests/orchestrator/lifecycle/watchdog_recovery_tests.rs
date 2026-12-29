@@ -2126,6 +2126,7 @@ async fn run_claude_post_tool_interrupt(
                         Some("session"),
                         ClaudeTurnOutcome::Failed {
                             message: "aborted_streaming".into(),
+                            resume_note: None,
                         },
                         ClaudeTurnContext {
                             terminal_tool_completed: false,

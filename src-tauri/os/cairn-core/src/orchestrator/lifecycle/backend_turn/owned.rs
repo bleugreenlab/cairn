@@ -1,6 +1,7 @@
 use crate::agent_process::completion::OwnedTurnOutcome;
 use crate::models::RunStatus;
-use crate::orchestrator::lifecycle::{fail_run, finalize_run, set_exit_reason};
+use crate::orchestrator::lifecycle::finalize::fail_run_with_cause;
+use crate::orchestrator::lifecycle::{finalize_run, set_exit_reason};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
 use cairn_models::turn::SuspendKind;
@@ -30,13 +31,13 @@ pub fn apply_owned_turn_outcome(
             let detail = format!("{backend_name} turn failed: {message}");
             log::error!("{detail}");
             insert_error_event(orch, run_id, Some(session_id), &detail);
-            fail_run(orch, run_id, "turn_failed");
+            fail_run_with_cause(orch, run_id, "turn_failed", Some(&detail));
         }
         OwnedTurnOutcome::Panicked { message } => {
             let detail = format!("{backend_name} turn panicked: {message}");
             log::error!("{detail}");
             insert_error_event(orch, run_id, Some(session_id), &detail);
-            fail_run(orch, run_id, "turn_panicked");
+            fail_run_with_cause(orch, run_id, "turn_panicked", Some(&detail));
         }
     }
     crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);

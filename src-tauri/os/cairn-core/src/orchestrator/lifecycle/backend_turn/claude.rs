@@ -1,5 +1,5 @@
 use crate::agent_process::completion::ClaudeTurnOutcome;
-use crate::agent_process::process::ProcessTurnOwner;
+use crate::agent_process::process::{ProcessIdentity, ProcessTurnOwner};
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state, ProcessAfterTurn};
 use crate::orchestrator::session::insert_error_event;
@@ -23,7 +23,10 @@ pub fn apply_claude_turn_completion(
     // WHY: A committed terminal tool outranks its cleanup Result, even when it reports an error.
     if !context.terminal_tool_completed {
         match outcome {
-            ClaudeTurnOutcome::Failed { message } => {
+            ClaudeTurnOutcome::Failed {
+                message,
+                resume_note,
+            } => {
                 if context.terminal_interrupt_ack_pending {
                     log::info!("Swallowed terminal-tool interrupt ack for run {} (work turn already warmed)", &run_id[..run_id.len().min(8)]);
                     return;
@@ -40,8 +43,14 @@ pub fn apply_claude_turn_completion(
                 if was_host_interrupted(orch, run_id) {
                     warm_and_emit(orch, emitter, run_id, None);
                 } else {
-                    insert_error_event(orch, run_id, session_id, &message);
-                    settle_provider_failure(orch, emitter, run_id);
+                    settle_provider_failure(
+                        orch,
+                        emitter,
+                        run_id,
+                        session_id,
+                        &message,
+                        resume_note,
+                    );
                 }
                 return;
             }
@@ -81,21 +90,7 @@ pub fn fail_owned_turn(
         )
     };
     if super::super::finalize::run_is_one_shot(orch, owner.run_id()) {
-        let failed = super::super::common::turn_state(orch, owner.turn_id()).as_deref()
-            == Some("running")
-            && super::super::finalize::finalize_owned_completion(
-                orch,
-                owner.process_identity(),
-                Some(owner),
-                RunStatus::Crashed,
-                None,
-                None,
-                report,
-            );
-        if failed {
-            crate::orchestrator::lifecycle::release_and_stop_process(orch, owner.run_id());
-        }
-        return failed;
+        return fail_one_shot(orch, owner.process_identity(), Some(owner), message, report);
     }
     if !super::super::finalize::release_running_turn(
         orch,
@@ -109,6 +104,36 @@ pub fn fail_owned_turn(
     report();
     follow_provider_failure(orch, emitter, owner.run_id());
     true
+}
+
+fn fail_one_shot(
+    orch: &Orchestrator,
+    identity: &ProcessIdentity,
+    owner: Option<&ProcessTurnOwner>,
+    message: &str,
+    report: impl FnOnce(),
+) -> bool {
+    use super::super::common::{current_turn_id_for_run, turn_state};
+    let run_id = identity.run_id();
+    // WHY: Calls run without a turn row; a turn the process does not own is not this failure's to settle.
+    let settles_its_own_turn = match owner {
+        Some(owner) => turn_state(orch, owner.turn_id()).as_deref() == Some("running"),
+        None => current_turn_id_for_run(orch, run_id).is_none(),
+    };
+    let failed = settles_its_own_turn
+        && super::super::finalize::finalize_owned_completion(
+            orch,
+            identity,
+            owner,
+            RunStatus::Crashed,
+            Some("turn_failed"),
+            Some(message),
+            report,
+        );
+    if failed {
+        crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
+    }
+    failed
 }
 
 fn follow_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
@@ -127,22 +152,37 @@ fn follow_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>,
     }
 }
 
-fn settle_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
-    if !super::super::finalize::run_is_one_shot(orch, run_id) {
-        if let Some(identity) = orch.process_state.capture_process_identity(run_id) {
-            let owner = orch
-                .process_state
-                .capture_turn_owner_for_identity(&identity);
-            if super::super::finalize::release_owned_completion(
-                orch,
-                &identity,
-                owner.as_ref(),
-                Some((TurnState::Interrupted, Some(TurnEndReason::ProviderFailure))),
-                super::super::common::FailureOwner::Operator,
-            ) {
-                follow_provider_failure(orch, emitter, run_id);
+fn settle_provider_failure(
+    orch: &Orchestrator,
+    emitter: &Arc<dyn EventEmitter>,
+    run_id: &str,
+    session_id: Option<&str>,
+    message: &str,
+    resume_note: Option<&str>,
+) {
+    let one_shot = super::super::finalize::run_is_one_shot(orch, run_id);
+    let diagnostic = match resume_note.filter(|_| !one_shot) {
+        Some(note) => format!("{message} {note}"),
+        None => message.to_string(),
+    };
+    insert_error_event(orch, run_id, session_id, &diagnostic);
+    if let Some(identity) = orch.process_state.capture_process_identity(run_id) {
+        let owner = orch
+            .process_state
+            .capture_turn_owner_for_identity(&identity);
+        if one_shot {
+            if fail_one_shot(orch, &identity, owner.as_ref(), message, || {}) {
                 return;
             }
+        } else if super::super::finalize::release_owned_completion(
+            orch,
+            &identity,
+            owner.as_ref(),
+            Some((TurnState::Interrupted, Some(TurnEndReason::ProviderFailure))),
+            super::super::common::FailureOwner::Operator,
+        ) {
+            follow_provider_failure(orch, emitter, run_id);
+            return;
         }
     }
     finalize_run(orch, run_id, RunStatus::Crashed);

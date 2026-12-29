@@ -64,29 +64,43 @@ fn only_connection_and_server_errors_are_outages() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
-    for workflow in [false, true] {
-        let (orch, db, _prompts, _backend) = host(&format!("cut-resume-claude-{workflow}")).await;
+    for shape in ["conversation", "workflow", "call"] {
+        let (orch, db, _prompts, _backend) = host(&format!("cut-resume-claude-{shape}")).await;
         orch.turn_end_tails.set_inline(true);
-        seed_node_job(&db, "j", 1, "active").await;
-        if workflow {
-            db.execute(
-                "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j'",
-                (),
+        if shape == "call" {
+            seed_delegated_task_cut(&db, "caller", 1, "j").await;
+            db.execute_script(
+                "UPDATE executions SET snapshot = replace(snapshot, '\"task_tool\"', '\"call_tool\"');
+                 UPDATE jobs SET recipe_node_id = NULL, output_contract = '{\"schemaType\":\"return\"}'
+                  WHERE id = 'j';
+                 UPDATE turns SET state = 'running', end_reason = NULL, ended_at = NULL
+                  WHERE id = 'turn-j';
+                 UPDATE runs SET status = 'live', exit_reason = NULL WHERE id = 'r-j';",
             )
             .await
             .unwrap();
+        } else {
+            seed_node_job(&db, "j", 1, "active").await;
+            if shape == "workflow" {
+                db.execute(
+                    "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+            seed_turn(
+                &db,
+                "turn-j",
+                "j",
+                Some("r-j"),
+                1,
+                "running",
+                "initial",
+                None,
+            )
+            .await;
         }
-        seed_turn(
-            &db,
-            "turn-j",
-            "j",
-            Some("r-j"),
-            1,
-            "running",
-            "initial",
-            None,
-        )
-        .await;
         orch.process_state
             .register_process(
                 "r-j".into(),
@@ -107,6 +121,7 @@ async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
                 Some("s-j"),
                 cairn_core::internal::agent_process::completion::ClaudeTurnOutcome::Failed {
                     message: "The provider returned a terminal error.".into(),
+                    resume_note: Some("The turn is interrupted and resumable."),
                 },
                 cairn_session::agent_process::completion::ClaudeTurnContext {
                     terminal_tool_completed: false,
@@ -117,16 +132,42 @@ async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
         .await
         .unwrap();
 
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT json_extract(data, '$.content') FROM events
+                  WHERE run_id = 'r-j' AND event_type = 'system:error'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(if shape == "conversation" {
+                "The provider returned a terminal error. The turn is interrupted and resumable."
+            } else {
+                "The provider returned a terminal error."
+            }),
+            "only a conversation is said to be resumable"
+        );
         let run = db
             .query_opt_text("SELECT status FROM runs WHERE id = 'r-j'", ())
             .await
             .unwrap();
-        if workflow {
-            assert_eq!(settlement(&db, "turn-j").await, "interrupted/crash");
-            assert_eq!(run.as_deref(), Some("crashed"));
+        if shape != "conversation" {
             assert!(
                 orch.process_state.find_process_by_session("s-j").is_none(),
                 "a one-shot's process ends with its run"
+            );
+            let settled = settlement(&db, "turn-j").await;
+            let pass = tick(
+                &orch,
+                chrono::Utc::now().timestamp() + queries::CUT_GRACE_SECS + 1,
+            )
+            .await;
+            assert_eq!(
+                (settled.as_str(), run.as_deref(), pass.selected),
+                ("failed/-", Some("crashed"), 0),
+                "{shape}: {pass:?} {:?}",
+                ledger(&db, "turn-j").await
             );
         } else {
             assert_eq!(

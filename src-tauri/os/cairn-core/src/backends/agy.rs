@@ -887,6 +887,7 @@ impl AgyReaderHost {
                 self.session_id.as_deref(),
                 ClaudeTurnOutcome::Failed {
                     message: message.to_string(),
+                    resume_note: None,
                 },
                 ClaudeTurnContext {
                     terminal_tool_completed: false,
@@ -966,7 +967,10 @@ impl AgyHost for AgyReaderHost {
                             &self.emitter,
                             &self.run_id,
                             self.session_id.as_deref(),
-                            ClaudeTurnOutcome::Failed { message },
+                            ClaudeTurnOutcome::Failed {
+                                message,
+                                resume_note: None,
+                            },
                             ClaudeTurnContext {
                                 terminal_tool_completed: false,
                                 terminal_interrupt_ack_pending: false,
@@ -989,7 +993,10 @@ impl AgyHost for AgyReaderHost {
                         &self.emitter,
                         &self.run_id,
                         self.session_id.as_deref(),
-                        ClaudeTurnOutcome::Failed { message },
+                        ClaudeTurnOutcome::Failed {
+                            message,
+                            resume_note: None,
+                        },
                         ClaudeTurnContext {
                             terminal_tool_completed: false,
                             terminal_interrupt_ack_pending: false,

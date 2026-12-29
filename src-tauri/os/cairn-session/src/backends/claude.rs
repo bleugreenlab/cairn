@@ -729,11 +729,30 @@ pub fn claude_call_admission_line(
     }
 }
 
-pub(crate) fn terminal_result_error_message(data: &serde_json::Value) -> &'static str {
-    if result_is_rate_limited(data) {
-        "The provider refused the request because its rate limit was reached (HTTP 429). The turn is interrupted and resumable once provider capacity is available."
+fn terminal_result_failure(
+    data: &serde_json::Value,
+    result_text: Option<&str>,
+) -> ClaudeTurnOutcome {
+    let (summary, resume_note) = if result_is_rate_limited(data) {
+        (
+            "The provider refused the request because its rate limit was reached (HTTP 429)",
+            "The turn is interrupted and resumable once provider capacity is available.",
+        )
     } else {
-        "The provider returned a terminal error. The turn is interrupted and resumable."
+        (
+            "The provider returned a terminal error",
+            "The turn is interrupted and resumable.",
+        )
+    };
+    let diagnosis = result_text
+        .map(|text| text.trim().trim_end_matches('.'))
+        .filter(|text| !text.is_empty());
+    ClaudeTurnOutcome::Failed {
+        message: match diagnosis {
+            Some(diagnosis) => format!("{summary}: {diagnosis}."),
+            None => format!("{summary}."),
+        },
+        resume_note: Some(resume_note),
     }
 }
 
@@ -935,6 +954,7 @@ pub fn dispatch_claude_result(
         host.complete(
             ClaudeTurnOutcome::Failed {
                 message: refusal.message,
+                resume_note: None,
             },
             ClaudeTurnContext {
                 terminal_tool_completed: false,
@@ -944,7 +964,7 @@ pub fn dispatch_claude_result(
         return false;
     }
     host.complete(
-        claude_result_outcome(is_error, data),
+        claude_result_outcome(is_error, data, result_text),
         ClaudeTurnContext {
             terminal_tool_completed: false,
             terminal_interrupt_ack_pending: context.terminal_interrupt_ack_pending,
@@ -953,11 +973,13 @@ pub fn dispatch_claude_result(
     false
 }
 
-pub(crate) fn claude_result_outcome(is_error: bool, data: &serde_json::Value) -> ClaudeTurnOutcome {
+pub(crate) fn claude_result_outcome(
+    is_error: bool,
+    data: &serde_json::Value,
+    result_text: Option<&str>,
+) -> ClaudeTurnOutcome {
     if is_error {
-        ClaudeTurnOutcome::Failed {
-            message: terminal_result_error_message(data).to_string(),
-        }
+        terminal_result_failure(data, result_text)
     } else {
         ClaudeTurnOutcome::Completed
     }
@@ -2049,7 +2071,7 @@ impl ClaudeRuntime {
                             }
 
                             host.host.complete(
-                                claude_result_outcome(*is_error, data),
+                                claude_result_outcome(*is_error, data, None),
                                 ClaudeTurnContext {
                                     terminal_tool_completed: true,
                                     terminal_interrupt_ack_pending: result_ack_pending,
@@ -2471,12 +2493,31 @@ mod tests {
             panic!("fixture must parse as a terminal result");
         };
         assert!(is_error);
-        let super::ClaudeTurnOutcome::Failed { message } =
-            super::claude_result_outcome(is_error, &data)
+        let super::ClaudeTurnOutcome::Failed { message, .. } =
+            super::claude_result_outcome(is_error, &data, None)
         else {
             panic!("is_error must override the success subtype in the host report");
         };
         assert!(message.contains("HTTP 429"));
+    }
+
+    #[test]
+    fn a_failed_result_reports_the_clis_diagnosis_or_a_generic_message() {
+        for (text, expected) in [
+            (
+                Some("API Error: 400 prompt is too long"),
+                "The provider returned a terminal error: API Error: 400 prompt is too long.",
+            ),
+            (Some("  "), "The provider returned a terminal error."),
+            (None, "The provider returned a terminal error."),
+        ] {
+            let super::ClaudeTurnOutcome::Failed { message, .. } =
+                super::claude_result_outcome(true, &serde_json::json!({}), text)
+            else {
+                panic!("a failed result fails the turn");
+            };
+            assert_eq!(message, expected);
+        }
     }
     #[test]
     fn build_claude_context_snapshot_reads_5_5_windows_from_the_resolved_model() {
