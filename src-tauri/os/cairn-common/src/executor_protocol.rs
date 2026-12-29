@@ -12374,6 +12374,12 @@ pub struct LearnedResourceEstimate {
 /// from the formatted capabilities. The revision never leaves the runner, and an
 /// advertisement is read and compared in the form it always had, so an older
 /// executor sends and receives exactly what it did before.
+///
+/// An executor rewrites the paths in a slot's Python environments that name
+/// another slot before the slot's first command, and adds a note to that command's
+/// output when a file or an environment had to be removed. The note travels in the
+/// output text every runner already reads. No message or field changes: an older
+/// executor still runs the environment as it was cloned, as it always has.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]
