@@ -899,12 +899,96 @@ pub async fn thread_status_indicators(
     Ok(rows)
 }
 
-async fn thread_pending_request_counts(
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootThreadStatusIndicator {
+    project_id: String,
+    #[serde(flatten)]
+    status: ThreadStatusIndicator,
+}
+
+fn root_thread_rows_sql() -> String {
+    format!(
+        "SELECT t.id, p.id, p.key, rp.unread_count,
+                MAX(COALESCE(rp.latest_event_rowid, 0), COALESCE(rp.acknowledged_event_rowid, 0)),
+                (SELECT COUNT(*) FROM tenets tn
+                  WHERE tn.project_id = p.id AND tn.status = 'proposed'
+                    AND tn.proposing_thread_id = t.id)
+           FROM projects p
+           JOIN threads t ON t.project_id = p.id AND {root}
+           LEFT JOIN thread_read_positions rp ON rp.thread_id = t.id
+          ORDER BY p.id",
+        root = cairn_db::lineage::root_thread_shape()
+    )
+}
+
+// WHY: without a project the index is walked whole, but it is partial and holds only live jobs, so
+// the cost follows running work rather than the number of projects.
+fn root_live_activity_sql() -> String {
+    use cairn_db::stored_status::jobs::{SIDEBAR_ACTIVITY_RANK_SQL, SIDEBAR_LIVE_SQL};
+    format!(
+        "SELECT thread_id, MAX({SIDEBAR_ACTIVITY_RANK_SQL}),
+                MAX(CASE WHEN open_questions > 0 THEN 1 ELSE 0 END),
+                MAX(CASE WHEN open_permissions > 0 THEN 1 ELSE 0 END)
+           FROM jobs INDEXED BY idx_jobs_sidebar_live
+          WHERE thread_id IS NOT NULL AND {SIDEBAR_LIVE_SQL}
+          GROUP BY thread_id"
+    )
+}
+
+pub async fn root_thread_status(
+    dbs: &crate::db::DbState,
+) -> Result<Vec<RootThreadStatusIndicator>, CairnError> {
+    root_thread_status_indicators(&dbs.local, &dbs.local).await
+}
+
+async fn root_thread_status_indicators(
     db: &LocalDb,
     private_db: &LocalDb,
-    project_id: &str,
+) -> Result<Vec<RootThreadStatusIndicator>, CairnError> {
+    let pending = pending_requests_by_owner(private_db).await?;
+    db.read(|conn| {
+        let pending = pending.clone();
+        Box::pin(async move {
+            let mut live = HashMap::new();
+            let mut rows = conn.query(root_live_activity_sql(), ()).await?;
+            while let Some(row) = rows.next().await? {
+                live.insert(row.text(0)?, ThreadLiveActivity::from_row(&row)?);
+            }
+            drop(rows);
+            let root = cairn_uri::thread_name::ROOT_THREAD_NAME;
+            let mut rows = conn.query(root_thread_rows_sql(), ()).await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                let thread_id = row.text(0)?;
+                let activity = live.get(&thread_id);
+                let uri =
+                    cairn_uri::build_thread_uri(&row.text(2)?, &cairn_uri::ThreadHome::top(root));
+                out.push(RootThreadStatusIndicator {
+                    project_id: row.text(1)?,
+                    status: ThreadStatusIndicator {
+                        activity: activity.map_or(NodeActivity::Idle, |live| live.activity),
+                        awaiting_question: activity
+                            .is_some_and(ThreadLiveActivity::awaiting_question),
+                        unread_count: row.opt_i64(3)?.unwrap_or(0).min(UNREAD_COUNT_CAP),
+                        latest_event_rowid: row.opt_i64(4)?.unwrap_or(0),
+                        pending_tenet_count: row.i64(5)?,
+                        pending_request_count: pending.get(&uri).copied().unwrap_or_default(),
+                        thread_id,
+                    },
+                });
+            }
+            Ok::<_, DbError>(out)
+        })
+    })
+    .await
+    .map_err(CairnError::from)
+}
+
+async fn pending_requests_by_owner(
+    private_db: &LocalDb,
 ) -> Result<HashMap<String, i64>, CairnError> {
-    let pending = private_db
+    private_db
         .read(|conn| {
             Box::pin(async move {
                 let mut rows = conn
@@ -921,10 +1005,19 @@ async fn thread_pending_request_counts(
                 while let Some(row) = rows.next().await? {
                     counts.insert(row.text(0)?, row.i64(1)?);
                 }
-                Ok(counts)
+                Ok::<_, DbError>(counts)
             })
         })
-        .await?;
+        .await
+        .map_err(CairnError::from)
+}
+
+async fn thread_pending_request_counts(
+    db: &LocalDb,
+    private_db: &LocalDb,
+    project_id: &str,
+) -> Result<HashMap<String, i64>, CairnError> {
+    let pending = pending_requests_by_owner(private_db).await?;
     let project_id = project_id.to_string();
     db.read(move |conn| {
         let project_id = project_id.clone();
@@ -990,6 +1083,14 @@ struct ThreadLiveActivity {
 }
 
 impl ThreadLiveActivity {
+    fn from_row(row: &cairn_db::turso::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            activity: activity_of_rank(row.i64(1)?),
+            open_question: row.i64(2)? != 0,
+            open_permission: row.i64(3)? != 0,
+        })
+    }
+
     fn awaiting_question(&self) -> bool {
         self.open_question && !self.open_permission
     }
@@ -1008,14 +1109,7 @@ async fn thread_live_activity(
                 .await?;
             let mut by_thread = HashMap::new();
             while let Some(row) = rows.next().await? {
-                by_thread.insert(
-                    row.text(0)?,
-                    ThreadLiveActivity {
-                        activity: activity_of_rank(row.i64(1)?),
-                        open_question: row.i64(2)? != 0,
-                        open_permission: row.i64(3)? != 0,
-                    },
-                );
+                by_thread.insert(row.text(0)?, ThreadLiveActivity::from_row(&row)?);
             }
             Ok::<_, DbError>(by_thread)
         })
@@ -1930,6 +2024,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.read_statement_count() - before, 5);
+    }
+
+    #[tokio::test]
+    async fn one_read_answers_every_projects_root_thread_as_its_own_rollup_does() {
+        let db = stored_threads_fixture().await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('bare', 'default', 'B', 'bare', '/tmp/b', 1, 1);
+             INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('root-p', 'p', 'root', 'active', 'none', 1, 1),
+                      ('root-q', 'q', 'root', 'active', 'none', 1, 1);
+             INSERT INTO jobs (id, thread_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+               VALUES ('j-root-p', 'root-p', 'p', 'thread', 'running', 1, 1, 'thread');
+             UPDATE jobs SET open_questions = 1 WHERE id = 'j-root-p';
+             INSERT INTO thread_read_positions
+                    (thread_id, acknowledged_event_rowid, updated_at, unread_count, latest_event_rowid)
+               VALUES ('root-q', 10, 1, 3, 90);",
+        )
+        .await
+        .unwrap();
+        let before = db.read_statement_count();
+        let roots = super::root_thread_status_indicators(&db, &db)
+            .await
+            .unwrap();
+        assert_eq!(db.read_statement_count() - before, 3);
+        assert_eq!(
+            roots
+                .iter()
+                .map(|root| (root.project_id.as_str(), root.status.thread_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("p", "root-p"), ("q", "root-q")]
+        );
+        for root in &roots {
+            let project = super::thread_status_indicators(&db, &db, &root.project_id)
+                .await
+                .unwrap();
+            assert!(project.contains(&root.status), "{root:?}");
+        }
+        assert_eq!(roots[0].status.activity, NodeActivity::AwaitingInput);
+        assert_eq!(roots[1].status.unread_count, 3);
+        let wire = serde_json::to_value(&roots[1]).unwrap();
+        assert_eq!(wire["projectId"], "q");
+        assert_eq!(wire["unreadCount"], 3);
     }
 
     #[tokio::test]

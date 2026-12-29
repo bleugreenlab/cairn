@@ -30,7 +30,9 @@ async fn nobody_renames_moves_closes_deletes_or_duplicates_the_root_thread() {
     cairn_core::threads::root::initialize(
         &orch.db.local,
         &tree.project_id,
-        cairn_core::threads::root::RootSource::Fresh,
+        cairn_core::threads::root::RootSource::Fresh {
+            declined: Vec::new(),
+        },
     )
     .await
     .unwrap();

@@ -1277,6 +1277,7 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
         ("get_tenet", ProjectId("projectId"), Read),
         ("list_project_posts", ProjectId("projectId"), Read),
         ("get_thread_status_indicators", ProjectId("projectId"), Read),
+        ("get_root_thread_status_indicators", ProjectCatalog, Read),
         ("get_issue_status_indicators", ProjectId("projectId"), Read),
         ("list_operator_notifications", ProjectId("projectId"), Read),
         ("list_comments", IssueId("issueId"), Read),

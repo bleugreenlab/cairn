@@ -47,9 +47,10 @@ pub async fn start(orch: &Orchestrator, db: &LocalDb) -> Result<Started, CairnEr
     let (thread, created) = match find(db).await? {
         Some(thread) => (thread, false),
         None => {
-            let root =
-                super::root::initialize(db, WORKSPACE_PROJECT_ID, super::root::RootSource::Fresh)
-                    .await?;
+            let fresh = super::root::RootSource::Fresh {
+                declined: Vec::new(),
+            };
+            let root = super::root::initialize(db, WORKSPACE_PROJECT_ID, fresh).await?;
             super::route_initial_provider(orch, &root.thread.id).await;
             (root.thread, root.created)
         }

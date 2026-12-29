@@ -549,7 +549,10 @@ mod tests {
     }
 
     async fn root(db: &LocalDb, project: &str) -> (String, String) {
-        let root = initialize(db, project, RootSource::Fresh).await.unwrap();
+        let fresh = RootSource::Fresh {
+            declined: Vec::new(),
+        };
+        let root = initialize(db, project, fresh).await.unwrap();
         let job = cairn_core::threads::crud::session_job_id(db, &root.thread.id)
             .await
             .unwrap()

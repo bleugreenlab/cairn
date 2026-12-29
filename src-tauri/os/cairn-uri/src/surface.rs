@@ -57,7 +57,7 @@ pub enum Surface {
     ProjectThreads {
         project: String,
     },
-    /// The project's merged home conversation.
+    /// The project's Home tab: its root thread's chat.
     ProjectHome {
         project: String,
     },
@@ -405,11 +405,6 @@ impl CairnResource {
             Self::ProjectThreads { project } => Surface::ProjectThreads {
                 project: project.clone(),
             },
-            Self::ProjectHome { project } | Self::ProjectHeadlines { project } => {
-                Surface::ProjectHome {
-                    project: project.clone(),
-                }
-            }
             Self::ProjectTenets { project } | Self::ProjectTenet { project, .. } => {
                 Surface::ProjectTenets {
                     project: project.clone(),
@@ -440,6 +435,8 @@ impl CairnResource {
             },
             Self::ProjectImage { .. } => Surface::Inline,
             Self::ProjectAll { .. }
+            | Self::ProjectHome { .. }
+            | Self::ProjectHeadlines { .. }
             | Self::ProjectCodemap { .. }
             | Self::ProjectImpact { .. }
             | Self::ProjectMap { .. }
@@ -757,6 +754,11 @@ fn library(kind: LibrarySurfaceKind, name: Option<&String>, project: Option<&Str
 }
 
 fn thread_chat(project: &str, home: ThreadHome) -> Surface {
+    if home.is_root() {
+        return Surface::ProjectHome {
+            project: project.to_string(),
+        };
+    }
     Surface::ThreadChat {
         project: project.to_string(),
         home,

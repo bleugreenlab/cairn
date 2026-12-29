@@ -61,6 +61,15 @@ pub async fn is_dormant_thread_session(db: &crate::storage::LocalDb, job_id: &st
 
 pub const SESSION_JOB_SHAPE: &str = "j.parent_job_id IS NULL AND j.uri_segment = 'thread'";
 
+// WHY: matching by name is safe for the root thread alone. Its name is reserved at both levels and
+// it is never renamed or moved, so it has no former address to resolve.
+pub fn root_thread_shape() -> String {
+    format!(
+        "t.parent_thread_id IS NULL AND t.name = '{}'",
+        cairn_uri::thread_name::ROOT_THREAD_NAME
+    )
+}
+
 pub async fn session_thread_id_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,

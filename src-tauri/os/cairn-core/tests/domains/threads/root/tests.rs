@@ -38,6 +38,12 @@ fn edit(id: &str) -> UpdateThread {
     }
 }
 
+fn fresh(declined: &[&Thread]) -> RootSource {
+    RootSource::Fresh {
+        declined: declined.iter().map(|thread| thread.id.clone()).collect(),
+    }
+}
+
 async fn count(db: &LocalDb, sql: &str) -> i64 {
     db.query_opt_i64(sql.to_string(), ())
         .await
@@ -49,7 +55,7 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
 async fn the_root_thread_keeps_its_name_place_and_life_and_no_other_thread_takes_them() {
     let db = seeded("root-guards.db").await;
     let general = thread(&db, "p", "general").await;
-    let root = root::initialize(&db, "p", RootSource::Fresh)
+    let root = root::initialize(&db, "p", fresh(&[&general]))
         .await
         .unwrap()
         .thread;
@@ -169,7 +175,16 @@ async fn a_project_without_a_root_lists_its_active_general_and_main_threads() {
     }
     assert!(root::find(&db, "p").await.unwrap().is_none());
 
-    root::initialize(&db, "p", RootSource::Fresh).await.unwrap();
+    let error = root::initialize(&db, "p", fresh(&[]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("active general thread"), "{error}");
+    assert!(root::find(&db, "p").await.unwrap().is_none());
+
+    root::initialize(&db, "p", fresh(&[&general]))
+        .await
+        .unwrap();
     let state = root::state(&db, "p").await.unwrap();
     assert!(state.root.is_some_and(|root| root.is_root));
     assert!(state.candidates.is_empty());
@@ -283,7 +298,7 @@ async fn a_digest_carries_the_record_and_leaves_the_source_and_its_chat_alone() 
         );
     }
 
-    let again = root::initialize(&db, "p", RootSource::Fresh).await.unwrap();
+    let again = root::initialize(&db, "p", fresh(&[])).await.unwrap();
     assert!(!again.created);
     assert_eq!(&again.thread.id, root_id);
 }

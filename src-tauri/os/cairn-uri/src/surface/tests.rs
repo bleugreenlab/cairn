@@ -64,12 +64,46 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             Surface::ProjectThreads { project: p() },
         ),
         (
-            "cairn://p/cairn/home",
+            "cairn://p/cairn/root",
             Surface::ProjectHome { project: p() },
         ),
         (
-            "cairn://p/cairn/headlines",
+            "cairn://p/cairn/root/chat",
             Surface::ProjectHome { project: p() },
+        ),
+        (
+            "cairn://p/cairn/root/chat/turn/3",
+            Surface::ProjectHome { project: p() },
+        ),
+        (
+            "cairn://p/cairn/root/task/review/chat",
+            Surface::ProjectHome { project: p() },
+        ),
+        (
+            "cairn://p/ws/root",
+            Surface::ProjectHome {
+                project: "ws".into(),
+            },
+        ),
+        (
+            "cairn://p/cairn/root/tenets",
+            Surface::ThreadTenets {
+                project: p(),
+                home: ThreadHome::top("root"),
+            },
+        ),
+        (
+            "cairn://p/cairn/root/pages/board",
+            Surface::ThreadPage {
+                project: p(),
+                home: ThreadHome::top("root"),
+                page: "board".into(),
+            },
+        ),
+        ("cairn://p/cairn/home", read("cairn://p/cairn/home")),
+        (
+            "cairn://p/cairn/headlines",
+            read("cairn://p/cairn/headlines"),
         ),
         (
             "cairn://p/cairn/tenets",

@@ -377,7 +377,9 @@ pub(super) mod tests {
         let root = cairn_core::threads::root::initialize(
             &db,
             "p",
-            cairn_core::threads::root::RootSource::Fresh,
+            cairn_core::threads::root::RootSource::Fresh {
+                declined: Vec::new(),
+            },
         )
         .await
         .unwrap()

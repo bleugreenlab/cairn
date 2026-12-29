@@ -95,7 +95,9 @@ pub struct RootThreadState {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RootSource {
-    Fresh,
+    Fresh {
+        declined: Vec<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Migrate {
         thread_id: String,
@@ -150,6 +152,26 @@ async fn require_project_conn(conn: &TrackedConnection, project_id: &str) -> DbR
     }
 }
 
+async fn candidates_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+) -> DbResult<Vec<RootCandidate>> {
+    let mut candidates = Vec::new();
+    for name in CANDIDATE_NAMES {
+        if let Some(thread) = named_conn(conn, project_id, name)
+            .await?
+            .filter(|thread| thread.status.is_active())
+        {
+            candidates.push(RootCandidate {
+                id: thread.id,
+                name: thread.name,
+                updated_at: thread.updated_at,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
 pub async fn state(db: &LocalDb, project_id: &str) -> Result<RootThreadState, CairnError> {
     let project_id = project_id.to_string();
     Ok(db
@@ -158,21 +180,10 @@ pub async fn state(db: &LocalDb, project_id: &str) -> Result<RootThreadState, Ca
             Box::pin(async move {
                 require_project_conn(conn, &project_id).await?;
                 let root = find_conn(conn, &project_id).await?;
-                let mut candidates = Vec::new();
-                if root.is_none() {
-                    for name in CANDIDATE_NAMES {
-                        if let Some(thread) = named_conn(conn, &project_id, name)
-                            .await?
-                            .filter(|thread| thread.status.is_active())
-                        {
-                            candidates.push(RootCandidate {
-                                id: thread.id,
-                                name: thread.name,
-                                updated_at: thread.updated_at,
-                            });
-                        }
-                    }
-                }
+                let candidates = match root {
+                    Some(_) => Vec::new(),
+                    None => candidates_conn(conn, &project_id).await?,
+                };
                 Ok(RootThreadState { root, candidates })
             })
         })
@@ -224,7 +235,19 @@ pub async fn initialize(
                     });
                 }
                 let digest = match &source {
-                    RootSource::Fresh => None,
+                    RootSource::Fresh { declined } => {
+                        let unseen = candidates_conn(conn, &project_id)
+                            .await?
+                            .into_iter()
+                            .find(|candidate| !declined.contains(&candidate.id));
+                        if let Some(unseen) = unseen {
+                            return Err(DbError::Row(format!(
+                                "this project now has an active {} thread to start from; start from it, or start fresh to pass it over",
+                                unseen.name
+                            )));
+                        }
+                        None
+                    }
                     RootSource::Migrate { thread_id } => {
                         Some(digest_conn(conn, &project_id, thread_id).await?)
                     }
