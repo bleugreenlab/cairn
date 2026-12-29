@@ -58,7 +58,9 @@ impl ScoreAnswerer for DecideAnswerer {
             .await
             .map_err(|failure| match failure {
                 DecisionFailure::Unanswerable(text) => AnswerError::Unanswerable(text),
-                DecisionFailure::Failed(text) => AnswerError::Failed(text),
+                DecisionFailure::NotReady(text) | DecisionFailure::Failed(text) => {
+                    AnswerError::Failed(text)
+                }
             })?;
         let Some(zdr) = outcome.zero_data_retention.as_ref() else {
             return Err(AnswerError::Unanswerable(

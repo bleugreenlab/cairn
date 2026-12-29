@@ -3279,6 +3279,20 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSupportsImages: true\n    decideSupportsPostContextAdapters: true\n    decideSegmentCodecs: [codec-a]\n    decideSegmentFrames: [frame/1]\n    verbs: [complete, session, decide]\n    modalities: {input: [text, image], output: [text, decisions]}",
     )
     .await;
+    let request = || {
+        serde_json::from_value::<cairn_models::interface::decide::DecideRequest>(json!({
+            "model": INFERENCE_MODEL,
+            "provider": cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY,
+            "input": "Did the layout break?",
+            "questions": [{"name": "broken", "type": "predicate",
+                           "instructions": "Is the layout broken?", "adapter": "layout-v1"}],
+            "requirements": {"zeroDataRetention": true},
+            "segments": [{"content": "<main>hello</main>", "path": "index.html"}],
+            "images": ["data:image/png;base64,QkVGT1JF", "data:image/png;base64,QUZURVI="],
+            "adapter": "triage-v2"
+        }))
+        .unwrap()
+    };
     let warm = orch.clone();
     tokio::task::spawn_blocking(move || {
         cairn_core::internal::orchestrator::inference_route::ready_blocking(
@@ -3294,20 +3308,6 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     .await
     .unwrap()
     .unwrap();
-    let request = || {
-        serde_json::from_value::<cairn_models::interface::decide::DecideRequest>(json!({
-            "model": INFERENCE_MODEL,
-            "provider": cairn_core::internal::backends::inference::INFERENCE_BACKEND_KEY,
-            "input": "Did the layout break?",
-            "questions": [{"name": "broken", "type": "predicate",
-                           "instructions": "Is the layout broken?", "adapter": "layout-v1"}],
-            "requirements": {"zeroDataRetention": true},
-            "segments": [{"content": "<main>hello</main>", "path": "index.html"}],
-            "images": ["data:image/png;base64,QkVGT1JF", "data:image/png;base64,QUZURVI="],
-            "adapter": "triage-v2"
-        }))
-        .unwrap()
-    };
     let first = orch.decide_named(None, request()).await.unwrap();
     orch.segment_ids = Arc::new(
         cairn_core::internal::orchestrator::decide::decision_segment_cache(&orch.config_dir),

@@ -4593,6 +4593,402 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
+    async fn relevant_tenets_open_the_issue_and_leave_the_system_prompt_alone() {
+        use crate::execution::jobs::launch_context::{add_tenet, open_on_the_issue, FakeModels};
+        use cairn_core::execution::jobs::launch_context::{gather, gather_with};
+
+        let Some((_project, orch)) = job_about_to_prepare("prepare-relevant-tenets").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        open_on_the_issue(&db).await;
+        add_tenet(&db, "p", 1, "approved").await;
+        add_tenet(&db, "p", 2, "approved").await;
+        let recorded = |db: Arc<cairn_core_base::storage::LocalDb>| async move {
+            db.query_opt_text(
+                "SELECT outcome || ':' || COALESCE(run_id, '') FROM tenet_launch_lookups",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let system_prompt = |run_id: &str| {
+            cairn_core::internal::orchestrator::session::current_prompt(
+                &orch, run_id, None, None, None,
+            )
+            .unwrap()
+            .segments
+            .into_iter()
+            .map(|segment| segment.text)
+            .collect::<Vec<_>>()
+        };
+        let finish = || async {
+            db.execute_script(
+                "UPDATE runs SET status='exited' WHERE job_id='j';
+                 UPDATE turns SET state='complete' WHERE job_id='j';
+                 DELETE FROM tenet_launch_lookups;",
+            )
+            .await
+            .unwrap();
+        };
+
+        let unconfigured = gather(&orch, &db, "j").await;
+        assert_eq!(recorded(db.clone()).await, "unavailable:");
+        let plain = prepared(super::prepare_job(&orch, "j", &unconfigured).unwrap());
+        assert!(!plain.prompt.contains("## Relevant Tenets"));
+        assert_eq!(
+            recorded(db.clone()).await,
+            format!("unavailable:{}", plain.run_id)
+        );
+        let bare_system = system_prompt(&plain.run_id);
+        drop(plain);
+        finish().await;
+
+        for shown in [1, 2] {
+            let models = FakeModels::scoring(&[(shown, 0.9)]);
+            let context = gather_with(&models, &db, "j", 100).await;
+            let section = context.section().unwrap();
+            let launch = prepared(super::prepare_job(&orch, "j", &context).unwrap());
+            assert!(launch.prompt.contains(&section), "{}", launch.prompt);
+            let stored = db
+                .query_opt_text(
+                    "SELECT data FROM events WHERE run_id = ?1 AND event_type = 'user:launch'",
+                    (launch.run_id.clone(),),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                stored.contains(&format!("cairn://p/p/tenets/{shown}")),
+                "{stored}"
+            );
+            assert_eq!(
+                recorded(db.clone()).await,
+                format!("surfaced:{}", launch.run_id)
+            );
+            assert_eq!(system_prompt(&launch.run_id), bare_system);
+
+            let late = FakeModels::scoring(&[]);
+            db.execute("UPDATE issues SET title = title || '!'", ())
+                .await
+                .unwrap();
+            gather_with(&late, &db, "j", 200).await;
+            assert_eq!(
+                recorded(db.clone()).await,
+                format!("surfaced:{}", launch.run_id),
+                "a duplicate start keeps the record of what the launch showed"
+            );
+            drop(launch);
+            finish().await;
+        }
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn an_issue_edited_after_its_lookup_opens_without_the_old_tenets() {
+        use crate::execution::jobs::launch_context::{add_tenet, open_on_the_issue, FakeModels};
+        use cairn_core::execution::jobs::launch_context::gather_with;
+
+        let Some((_project, orch)) = job_about_to_prepare("prepare-edited-issue").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        open_on_the_issue(&db).await;
+        add_tenet(&db, "p", 1, "approved").await;
+        let context = gather_with(&FakeModels::scoring(&[(1, 0.9)]), &db, "j", 100).await;
+        assert!(context.section().is_some());
+        db.execute("UPDATE issues SET description = 'Another task.'", ())
+            .await
+            .unwrap();
+
+        let launch = prepared(super::prepare_job(&orch, "j", &context).unwrap());
+        assert!(launch.prompt.contains("Another task."), "{}", launch.prompt);
+        assert!(
+            !launch.prompt.contains("## Relevant Tenets"),
+            "{}",
+            launch.prompt
+        );
+        let recorded = db
+            .query_opt_text(
+                "SELECT l.outcome || ':' || l.run_id || ':' || SUM(c.surfaced)
+                   FROM tenet_launch_lookups l JOIN tenet_launch_candidates c ON c.job_id = l.job_id",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded, format!("error:{}:0", launch.run_id));
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn a_stop_before_preparation_withdraws_the_launch_and_a_status_sweep_does_not() {
+        use cairn_core::execution::jobs::launch_context::gather;
+        use cairn_core::execution::jobs::JobPreparation;
+
+        let Some((_project, orch)) = job_about_to_prepare("prepare-withdrawn").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        let status = || {
+            let db = db.clone();
+            async move {
+                db.query_opt_text("SELECT status FROM jobs WHERE id='j'", ())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let opened = |context| {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || super::prepare_job(&orch, "j", &context).unwrap())
+        };
+        let on_a_thread = |work: fn(&Orchestrator)| {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || work(&orch))
+        };
+
+        let context = gather(&orch, &db, "j")
+            .await
+            .for_opening(orch.open_job_launch("j"));
+        on_a_thread(|orch| {
+            cairn_core::internal::execution::advancement::recompute_job(orch, "j").unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status().await, "running", "a sweep leaves an opening alone");
+        on_a_thread(|orch| {
+            cairn_core::internal::orchestrator::lifecycle::stop_job(orch, "j").unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status().await, "pending", "a stop releases it");
+        assert!(matches!(
+            opened(context).await.unwrap(),
+            JobPreparation::Withdrawn { .. }
+        ));
+
+        db.execute("UPDATE jobs SET status = 'running' WHERE id = 'j'", ())
+            .await
+            .unwrap();
+        let resolving = gather(&orch, &db, "j")
+            .await
+            .for_opening(orch.open_job_launch("j"));
+        on_a_thread(|orch| {
+            cairn_core::internal::orchestrator::lifecycle::stop_job_for_resolution(
+                orch,
+                "j",
+                cairn_core::transitions::Resolution::Closed,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status().await, "cancelled");
+        db.execute("UPDATE jobs SET status = 'running' WHERE id = 'j'", ())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                opened(resolving).await.unwrap(),
+                JobPreparation::Withdrawn { .. }
+            ),
+            "the resolution withdrew the opening itself"
+        );
+
+        db.execute("UPDATE jobs SET status = 'cancelled' WHERE id = 'j'", ())
+            .await
+            .unwrap();
+        assert!(matches!(
+            opened(gather(&orch, &db, "j").await).await.unwrap(),
+            JobPreparation::Withdrawn { .. }
+        ));
+        for table in ["runs", "turns"] {
+            assert_eq!(
+                db.query_opt_i64(format!("SELECT COUNT(*) FROM {table} WHERE job_id='j'"), ())
+                    .await
+                    .unwrap(),
+                Some(0),
+                "{table}"
+            );
+        }
+
+        db.execute("UPDATE jobs SET status = 'running' WHERE id = 'j'", ())
+            .await
+            .unwrap();
+        let restarted = gather(&orch, &db, "j")
+            .await
+            .for_opening(orch.open_job_launch("j"));
+        prepared(opened(restarted).await.unwrap());
+    }
+    struct ResolvesMidPreparation {
+        orch: Orchestrator,
+        settled_first: bool,
+        joined: bool,
+        commits: bool,
+        resolving: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+    }
+
+    impl cairn_core_base::services::EventEmitter for ResolvesMidPreparation {
+        fn emit(&self, event: &str, _: serde_json::Value) -> Result<(), String> {
+            if event != "job-activated" {
+                return Ok(());
+            }
+            let (orch, settled_first) = (self.orch.clone(), self.settled_first);
+            let commits = self.commits;
+            let resolving = std::thread::spawn(move || {
+                if settled_first {
+                    let db = orch.db.local.clone();
+                    cairn_core_base::storage::run_db_blocking(move || async move {
+                        db.execute("UPDATE jobs SET status = 'complete' WHERE id = 'j'", ())
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                    .unwrap();
+                }
+                let resolved =
+                    cairn_core::internal::orchestrator::lifecycle::stop_job_for_resolution(
+                        &orch,
+                        "j",
+                        cairn_core::transitions::Resolution::Closed,
+                    );
+                assert_eq!(resolved.is_ok(), commits, "{resolved:?}");
+            });
+            if self.joined {
+                resolving.join().unwrap();
+            } else {
+                *self.resolving.lock().unwrap() = Some(resolving);
+            }
+            Ok(())
+        }
+
+        fn emit_empty(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    async fn prepare_through_a_resolution(
+        orch: &Orchestrator,
+        settled_first: bool,
+        joined: bool,
+        commits: bool,
+    ) -> cairn_core::execution::jobs::JobPreparation {
+        let resolving = Arc::new(std::sync::Mutex::new(None));
+        let mut preparing = orch.clone();
+        let mut services = (*orch.services).clone();
+        services.emitter = Arc::new(ResolvesMidPreparation {
+            orch: orch.clone(),
+            settled_first,
+            joined,
+            commits,
+            resolving: resolving.clone(),
+        });
+        preparing.services = Arc::new(services);
+        let context =
+            cairn_core::execution::jobs::launch_context::gather(&preparing, &orch.db.local, "j")
+                .await
+                .for_opening(preparing.open_job_launch("j"));
+        tokio::task::spawn_blocking(move || {
+            let prepared = super::prepare_job(&preparing, "j", &context).unwrap();
+            if let Some(resolving) = resolving.lock().unwrap().take() {
+                resolving.join().unwrap();
+            }
+            prepared
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn a_resolution_during_preparation_leaves_no_run_it_did_not_see() {
+        use cairn_core::execution::jobs::JobPreparation;
+
+        let Some((_project, orch)) = job_about_to_prepare("prepare-resolved").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        let count = |sql: &'static str| {
+            let db = db.clone();
+            async move { db.query_opt_i64(sql, ()).await.unwrap().unwrap() }
+        };
+        let reset = || async {
+            db.execute_script(
+                "UPDATE runs SET status='exited' WHERE job_id='j';
+                 UPDATE turns SET state='cancelled' WHERE job_id='j';
+                 UPDATE jobs SET status='running', completed_at=NULL WHERE id='j';",
+            )
+            .await
+            .unwrap();
+        };
+
+        for settled_first in [false, true] {
+            assert!(
+                matches!(
+                    prepare_through_a_resolution(&orch, settled_first, true, true).await,
+                    JobPreparation::Withdrawn { .. }
+                ),
+                "settled first: {settled_first}"
+            );
+            assert_eq!(count("SELECT COUNT(*) FROM runs WHERE job_id='j'").await, 0);
+            assert_eq!(
+                count("SELECT COUNT(*) FROM turns WHERE job_id='j'").await,
+                0
+            );
+            reset().await;
+        }
+
+        for round in 0..12 {
+            drop(prepare_through_a_resolution(&orch, round % 2 == 0, false, true).await);
+            assert_eq!(
+                count(
+                    "SELECT COUNT(*) FROM runs
+                      WHERE job_id='j' AND COALESCE(exit_reason, '') <> 'issue_closed'"
+                )
+                .await,
+                0,
+                "round {round}: a run the resolution never marked"
+            );
+            reset().await;
+        }
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn a_resolution_that_rolls_back_leaves_the_launch_alone() {
+        let Some((_project, orch)) = job_about_to_prepare("prepare-rolled-back").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "CREATE TRIGGER refuse_cancellation BEFORE UPDATE OF status ON jobs
+              WHEN NEW.status = 'cancelled'
+              BEGIN SELECT RAISE(ABORT, 'fixture store refuses the cancellation'); END;",
+        )
+        .await
+        .unwrap();
+        for joined in [true, false] {
+            let launch = prepared(prepare_through_a_resolution(&orch, false, joined, false).await);
+            assert_eq!(
+                db.query_opt_text(
+                    "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id = ?1",
+                    (launch.run_id.clone(),),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+                Some("starting:"),
+                "joined: {joined}"
+            );
+            drop(launch);
+            db.execute_script(
+                "UPDATE runs SET status='exited' WHERE job_id='j';
+                 UPDATE turns SET state='complete' WHERE job_id='j';",
+            )
+            .await
+            .unwrap();
+        }
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
     async fn a_duplicate_start_behind_a_prepared_launch_leaves_it_alone() {
         let Some((project, orch)) = job_about_to_prepare("prepare-duplicate-start").await else {
             return;
@@ -4600,8 +4996,8 @@ mod tests {
         let db = orch.db.local.clone();
         let (written, moved) = builder_under_a_plan_the_base_moved_under(&project, &db).await;
 
-        let winner = prepared(super::prepare_job(&orch, "j").unwrap());
-        match super::prepare_job(&orch, "j").unwrap() {
+        let winner = prepared(super::prepare_job(&orch, "j", &Default::default()).unwrap());
+        match super::prepare_job(&orch, "j", &Default::default()).unwrap() {
             cairn_core::execution::jobs::JobPreparation::AlreadyLaunching { run_id } => {
                 assert_eq!(run_id, winner.run_id);
             }
@@ -4613,6 +5009,9 @@ mod tests {
             }
             cairn_core::execution::jobs::JobPreparation::HeldForSeat => {
                 panic!("a duplicate start waits for a seat")
+            }
+            cairn_core::execution::jobs::JobPreparation::Withdrawn { reason } => {
+                panic!("a duplicate start was withdrawn: {reason}")
             }
         }
 
@@ -4714,7 +5113,7 @@ mod tests {
                 )
                 .await
                 .expect("launch inputs compose")
-                .0
+                .prompt
             }
         };
         let set_written = |commit: Option<String>| {
@@ -4745,7 +5144,7 @@ mod tests {
         .await
         .unwrap();
         let relaunch = prepared(
-            super::prepare_job(&orch, "j")
+            super::prepare_job(&orch, "j", &Default::default())
                 .expect("a failed freshness lookup never fails preparation"),
         );
         let prompt = &relaunch.prompt;
@@ -5024,7 +5423,7 @@ mod tests {
             return;
         };
         let db = orch.db.local.clone();
-        let first = prepared(super::prepare_job(&orch, "j").unwrap());
+        let first = prepared(super::prepare_job(&orch, "j", &Default::default()).unwrap());
         let warm_run = first.run_id.clone();
         drop(first);
         db.execute_script(
@@ -5034,7 +5433,7 @@ mod tests {
         .await
         .unwrap();
 
-        let second = prepared(super::prepare_job(&orch, "j").unwrap());
+        let second = prepared(super::prepare_job(&orch, "j", &Default::default()).unwrap());
 
         assert_ne!(second.run_id, warm_run);
         assert_eq!(
@@ -5054,7 +5453,9 @@ mod tests {
             return;
         };
         let db = orch.db.local.clone();
-        drop(prepared(super::prepare_job(&orch, "j").unwrap()));
+        drop(prepared(
+            super::prepare_job(&orch, "j", &Default::default()).unwrap(),
+        ));
         let base = db
             .query_opt_text("SELECT base_commit FROM jobs WHERE id='j'", ())
             .await
@@ -5121,9 +5522,10 @@ mod tests {
             "advancement must not claim the node, which would cold-start it: {claimed:?}"
         );
 
-        drop(prepared(super::prepare_job(&orch, "j").expect(
-            "a restart on the job's own branch ahead of its base prepares",
-        )));
+        drop(prepared(
+            super::prepare_job(&orch, "j", &Default::default())
+                .expect("a restart on the job's own branch ahead of its base prepares"),
+        ));
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, project.path());
         assert_eq!(

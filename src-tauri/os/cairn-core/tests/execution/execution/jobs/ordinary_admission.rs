@@ -565,11 +565,11 @@ pub(super) mod tests {
                          VALUES('a-plan','jp','plan',1,'{"content":"Inspect the generated footer first."}',1,'plan',1,1);"#,
                 ).await.unwrap();
             }
-            let (prompt, _, _, initial_input_is_operator) =
-                compose_launch_inputs(orch.db.local.clone(), "j".into(), None)
-                    .await
-                    .unwrap();
-            snapshot.prompt = prompt;
+            let inputs = compose_launch_inputs(orch.db.local.clone(), "j".into(), None)
+                .await
+                .unwrap();
+            let initial_input_is_operator = inputs.initial_input_is_operator;
+            snapshot.prompt = inputs.prompt;
             snapshot.initial_input_is_operator = initial_input_is_operator;
             snapshot.reason = cairn_core::models::TurnStartReason::Initial;
             snapshot.origin = LaunchOrigin::Operator;
@@ -3740,7 +3740,11 @@ pub(super) mod tests {
                     let orch = orch.clone();
                     tokio::task::spawn_blocking(move || -> Result<Option<EffectResult>, String> {
                         let prepared = super::super::lifecycle::testing::prepared(
-                            cairn_core::execution::jobs::prepare_job(&orch, "j")?,
+                            cairn_core::execution::jobs::prepare_job(
+                                &orch,
+                                "j",
+                                &Default::default(),
+                            )?,
                         );
                         assert_eq!(
                             prepared.start_reason,
@@ -3849,7 +3853,7 @@ pub(super) mod tests {
             );
         let preparing = orch.clone();
         let error = tokio::task::spawn_blocking(move || {
-            cairn_core::execution::jobs::prepare_job(&preparing, "j")
+            cairn_core::execution::jobs::prepare_job(&preparing, "j", &Default::default())
                 .err()
                 .expect("CLI is updating")
         })
@@ -3920,7 +3924,9 @@ pub(super) mod tests {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let orch = orch.clone();
                 tokio::task::spawn_blocking(move || match cairn_core::execution::jobs::prepare_job(
-                    &orch, "j",
+                    &orch,
+                    "j",
+                    &Default::default(),
                 )? {
                     cairn_core::execution::jobs::JobPreparation::HeldForSeat => Ok(None),
                     prepared => cairn_core::execution::jobs::start_prepared_job_session(
@@ -4153,12 +4159,14 @@ pub(super) mod tests {
             );
             let preparing = orch.clone();
             let held = tokio::task::spawn_blocking(move || {
-                cairn_core::execution::jobs::prepare_job(&preparing, "j").map(|prepared| {
-                    matches!(
-                        prepared,
-                        cairn_core::execution::jobs::JobPreparation::HeldForSeat
-                    )
-                })
+                cairn_core::execution::jobs::prepare_job(&preparing, "j", &Default::default()).map(
+                    |prepared| {
+                        matches!(
+                            prepared,
+                            cairn_core::execution::jobs::JobPreparation::HeldForSeat
+                        )
+                    },
+                )
             })
             .await
             .unwrap();

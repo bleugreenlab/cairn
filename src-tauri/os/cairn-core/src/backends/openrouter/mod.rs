@@ -240,7 +240,11 @@ impl AgentBackend for OpenRouterBackend {
         _project_id: Option<&str>,
         offer: &cairn_models::interface::SelectedOffer,
         admitted: &crate::backends::Admitted,
-    ) -> Result<(cairn_models::interface::decide::DecisionRoute, String), String> {
+    ) -> Result<
+        (cairn_models::interface::decide::DecisionRoute, String),
+        crate::models::decision::DecisionFailure,
+    > {
+        use crate::models::decision::DecisionFailure;
         use cairn_models::interface::decide::DecisionRoute;
         use cairn_models::types::catalog::Wire;
         use cairn_models::types::decision::MeasuredBy;
@@ -248,7 +252,9 @@ impl AgentBackend for OpenRouterBackend {
         match offer.served.wire {
             Wire::SystemOne => {
                 let api_key = openrouter_api_key(orch).ok_or_else(|| {
-                    "OpenRouter needs an API key to answer a decision".to_string()
+                    DecisionFailure::Failed(
+                        "OpenRouter needs an API key to answer a decision".to_string(),
+                    )
                 })?;
                 let route = DecisionRoute::SystemOne {
                     packers: Vec::new(),
@@ -272,7 +278,9 @@ impl AgentBackend for OpenRouterBackend {
                 };
                 Ok((route, offer.model.clone()))
             }
-            wire => Err(format!("OpenRouter answers no decision over {wire}")),
+            wire => Err(DecisionFailure::Failed(format!(
+                "OpenRouter answers no decision over {wire}"
+            ))),
         }
     }
 

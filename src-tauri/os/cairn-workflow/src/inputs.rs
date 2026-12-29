@@ -362,6 +362,29 @@ async fn load_artifact_node_input_conn(
     Ok(None)
 }
 
+pub fn opens_on_the_issue(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
+    let owner = snapshot.declarative_owner();
+    if snapshot.is_declarative() && owner != Some(node_id) {
+        return false;
+    }
+    let several_issues = snapshot
+        .trigger_context
+        .event_payload
+        .as_ref()
+        .and_then(|payload| payload.get("accumulated"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    !several_issues
+        && snapshot.recipe.edges.iter().any(|edge| {
+            edge.edge_type == crate::models::RecipeEdgeType::Context
+                && edge.target_node_id == node_id
+                && snapshot.recipe.nodes.iter().any(|node| {
+                    node.id == edge.source_node_id
+                        && node.node_type == crate::models::RecipeNodeType::Trigger
+                })
+        })
+}
+
 async fn build_trigger_context_conn(
     conn: &cairn_db::storage::TrackedConnection,
     snapshot: &ExecutionSnapshot,

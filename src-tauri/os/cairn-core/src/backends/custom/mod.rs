@@ -335,11 +335,12 @@ impl AgentBackend for CustomBackend {
         project_id: Option<&str>,
         offer: &cairn_models::interface::SelectedOffer,
         _admitted: &crate::backends::Admitted,
-    ) -> Result<(DecisionRoute, String), String> {
-        Ok((
-            self.config(orch, project_id)?.decision_route()?,
-            offer.model.clone(),
-        ))
+    ) -> Result<(DecisionRoute, String), crate::models::decision::DecisionFailure> {
+        let route = self
+            .config(orch, project_id)
+            .and_then(|config| config.decision_route())
+            .map_err(crate::models::decision::DecisionFailure::Failed)?;
+        Ok((route, offer.model.clone()))
     }
 
     fn zero_data_retention(

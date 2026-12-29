@@ -242,6 +242,8 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("jobs", project_jobs_where!()),
     owned("remote_lifecycle_actions", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("node_tools", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
+    owned("tenet_launch_lookups", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
+    owned("tenet_launch_candidates", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("feed_cursors", &[owner(OwnerSet::Threads, "(home_kind = 'thread' AND home_id IN {ids})"), owner(OwnerSet::Jobs, "(home_kind = 'job' AND home_id IN {ids})")]),
     spec("turn_end_check_attempts", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     spec("check_compile_holds", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),

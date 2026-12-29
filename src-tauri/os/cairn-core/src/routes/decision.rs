@@ -253,7 +253,7 @@ pub fn outcomes(
             Err(DecisionFailure::Unanswerable(why)) => {
                 QuestionOutcome::empty(&question.name, "unanswerable", Some(why.clone()))
             }
-            Err(DecisionFailure::Failed(why)) => {
+            Err(DecisionFailure::NotReady(why) | DecisionFailure::Failed(why)) => {
                 QuestionOutcome::empty(&question.name, "failed", Some(why.clone()))
             }
             Ok(decision) => match decision.answer(&question.name) {

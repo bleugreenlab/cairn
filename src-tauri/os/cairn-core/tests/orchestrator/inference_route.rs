@@ -131,6 +131,11 @@ fn a_spent_budget_releases_the_caller_and_leaves_the_request_to_load() {
     assert!(error.contains("stays queued"), "{error}");
     assert!(error.contains("request #7"), "{error}");
     assert!(error.contains("loading, given up at 12:40"), "{error}");
+    assert_eq!(
+        heard.into_inner(),
+        ["loading, given up at 12:40"],
+        "a decision reads this report as the model not being ready"
+    );
 }
 
 #[test]

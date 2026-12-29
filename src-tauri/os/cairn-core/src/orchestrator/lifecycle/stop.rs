@@ -1220,8 +1220,11 @@ pub(crate) async fn revoke_for_resolution(
     let registered =
         serde_json::to_string(&orch.process_state.run_ids()).map_err(|error| error.to_string())?;
     let process_state = orch.process_state.clone();
+    let openings = std::sync::Arc::new(orch.job_openings().begin_resolution());
     let (mut revocation, forwards, waiting_jobs) = db
         .write(|conn| {
+            let openings = openings.clone();
+            let mut launchable = roots.to_vec();
             let roots_json = roots_json.clone();
             let registered = registered.clone();
             let process_state = process_state.clone();
@@ -1241,6 +1244,21 @@ pub(crate) async fn revoke_for_resolution(
                     revocation.jobs.push(row.text(0)?);
                 }
                 drop(rows);
+                for job in &revocation.jobs {
+                    if openings.suspend(job) && !launchable.contains(job) {
+                        launchable.push(job.clone());
+                    }
+                }
+                // WHY: a launch inserts its run without the resolution seeing it unless both write one
+                // row. Writing the job row here and in `insert_launch_run` makes the later commit re-run.
+                conn.execute(
+                    "UPDATE jobs SET updated_at = ?2 WHERE id IN (SELECT value FROM json_each(?1))",
+                    (
+                        serde_json::to_string(&launchable).expect("job ids serialize"),
+                        now,
+                    ),
+                )
+                .await?;
                 let jobs = serde_json::to_string(&revocation.jobs).expect("job ids serialize");
                 let jobs = jobs.as_str();
 
@@ -1441,6 +1459,7 @@ pub(crate) async fn revoke_for_resolution(
         })
         .await
         .map_err(|error| error.to_string())?;
+    openings.settle(true);
     for job in &waiting_jobs {
         crate::runs::batches::call_batches::announce(orch, job);
     }
@@ -1766,6 +1785,7 @@ pub fn cancel_open_input_and_live_turns_for_job(
     let _guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    orch.job_openings().withdraw(job_id);
     let claimed_turns = serde_json::to_string(&orch.terminal_completion_turn_ids())
         .map_err(|error| error.to_string())?;
     let orch = orch.clone();

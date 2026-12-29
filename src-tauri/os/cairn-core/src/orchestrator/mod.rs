@@ -918,6 +918,7 @@ impl OrchestratorBuilder {
             call_settlement_locks: Arc::new(Mutex::new(HashMap::new())),
             terminal_completion_claims: Arc::new(Mutex::new(HashMap::new())),
             job_launch_claims: Arc::new(Mutex::new(HashMap::new())),
+            job_openings: Default::default(),
             parent_resumes_in_flight: Default::default(),
             jj_store_locks: Arc::new(Mutex::new(HashMap::new())),
             backups: Arc::new(crate::backup::BackupService::new()),
@@ -1666,6 +1667,7 @@ pub struct Orchestrator {
     // guard cannot cross, so this claim carries admission across that gap; it is
     // in memory and RAII-released so no crash can leave a job unable to resume.
     job_launch_claims: Arc<Mutex<HashMap<String, String>>>,
+    job_openings: JobOpenings,
     pub parent_resumes_in_flight:
         crate::execution::delegation::runtime::resume::ParentResumesInFlight,
 
@@ -1743,6 +1745,162 @@ impl Drop for TerminalCompletionGuard {
             .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner))
         {
             claims.remove(&self.run_id);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningVerdict {
+    Wanted,
+    Undecided,
+    Withdrawn,
+}
+
+#[derive(Default)]
+struct OpeningState {
+    preparing: bool,
+    withdrawn: bool,
+    resolutions: usize,
+}
+
+#[derive(Default)]
+struct Opening(Mutex<OpeningState>);
+
+impl Opening {
+    fn state(&self) -> std::sync::MutexGuard<'_, OpeningState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn verdict(&self) -> OpeningVerdict {
+        let state = self.state();
+        if state.withdrawn {
+            OpeningVerdict::Withdrawn
+        } else if state.resolutions > 0 {
+            OpeningVerdict::Undecided
+        } else {
+            OpeningVerdict::Wanted
+        }
+    }
+}
+
+type HeldOpenings = HashMap<String, Vec<Arc<Opening>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct JobOpenings(Arc<Mutex<HeldOpenings>>);
+
+impl JobOpenings {
+    fn held(&self) -> std::sync::MutexGuard<'_, HeldOpenings> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn withdraw(&self, job_id: &str) {
+        for opening in self.held().get(job_id).into_iter().flatten() {
+            opening.state().withdrawn = true;
+        }
+    }
+
+    pub(crate) fn begin_resolution(&self) -> OpeningResolution {
+        OpeningResolution {
+            openings: self.clone(),
+            suspended: Mutex::default(),
+        }
+    }
+
+    fn waiting(&self) -> Vec<String> {
+        self.held()
+            .iter()
+            .filter(|(_, openings)| {
+                openings.iter().any(|opening| {
+                    let state = opening.state();
+                    !state.preparing && !state.withdrawn
+                })
+            })
+            .map(|(job_id, _)| job_id.clone())
+            .collect()
+    }
+}
+
+// WHY: a resolution's transaction can roll back after it reached an opening. The opening stays
+// undecided, and its run uninserted, until the transaction commits or this is dropped.
+pub(crate) struct OpeningResolution {
+    openings: JobOpenings,
+    suspended: Mutex<Vec<Arc<Opening>>>,
+}
+
+impl OpeningResolution {
+    pub(crate) fn suspend(&self, job_id: &str) -> bool {
+        let held = self.openings.held();
+        let Some(openings) = held.get(job_id) else {
+            return false;
+        };
+        let mut suspended = self
+            .suspended
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for opening in openings {
+            if !suspended.iter().any(|known| Arc::ptr_eq(known, opening)) {
+                opening.state().resolutions += 1;
+                suspended.push(opening.clone());
+            }
+        }
+        true
+    }
+
+    pub(crate) fn settle(&self, committed: bool) {
+        let suspended = std::mem::take(
+            &mut *self
+                .suspended
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for opening in suspended {
+            let mut state = opening.state();
+            state.withdrawn |= committed;
+            state.resolutions -= 1;
+        }
+    }
+}
+
+impl Drop for OpeningResolution {
+    fn drop(&mut self) {
+        self.settle(false);
+    }
+}
+
+// WHY: a start awaits model calls before its run exists. While it waits nothing durable tells it
+// from a job with no work, so this claim keeps a status sweep from resetting it. It carries a stop
+// or a resolution to the start until the run is inserted.
+pub struct JobOpening {
+    openings: JobOpenings,
+    job_id: String,
+    opening: Arc<Opening>,
+}
+
+impl JobOpening {
+    pub(crate) fn prepare(&self) -> bool {
+        let mut state = self.opening.state();
+        state.preparing = true;
+        !state.withdrawn
+    }
+
+    pub(crate) fn verdict(&self) -> impl Fn() -> OpeningVerdict + Send + Sync + 'static {
+        let opening = self.opening.clone();
+        move || opening.verdict()
+    }
+}
+
+impl Drop for JobOpening {
+    fn drop(&mut self) {
+        let mut held = self.openings.held();
+        if let Some(openings) = held.get_mut(&self.job_id) {
+            openings.retain(|opening| !Arc::ptr_eq(opening, &self.opening));
+            if openings.is_empty() {
+                held.remove(&self.job_id);
+            }
         }
     }
 }
@@ -2346,6 +2504,24 @@ impl Orchestrator {
         }
     }
 
+    pub fn open_job_launch(&self, job_id: &str) -> JobOpening {
+        let opening = Arc::new(Opening::default());
+        self.job_openings
+            .held()
+            .entry(job_id.to_string())
+            .or_default()
+            .push(opening.clone());
+        JobOpening {
+            openings: self.job_openings.clone(),
+            job_id: job_id.to_string(),
+            opening,
+        }
+    }
+
+    pub(crate) fn job_openings(&self) -> JobOpenings {
+        self.job_openings.clone()
+    }
+
     pub fn claimed_launch_run(&self, job_id: &str) -> Option<String> {
         self.job_launch_claims
             .lock()
@@ -2366,11 +2542,13 @@ impl Orchestrator {
     }
 
     pub fn claimed_launch_job_ids(&self) -> std::collections::HashSet<String> {
+        let opening = self.job_openings.waiting();
         self.job_launch_claims
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
+            .chain(opening)
             .collect()
     }
 

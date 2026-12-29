@@ -2818,7 +2818,12 @@ async fn a_first_launch_forks_a_present_claude_transcript_and_reseeds_a_missing_
         }
 
         let launch = prepared(
-            cairn_core::internal::execution::jobs::lifecycle::prepare_job(&orch, "j").unwrap(),
+            cairn_core::internal::execution::jobs::lifecycle::prepare_job(
+                &orch,
+                "j",
+                &Default::default(),
+            )
+            .unwrap(),
         );
         let mode = db
             .query_opt_text(

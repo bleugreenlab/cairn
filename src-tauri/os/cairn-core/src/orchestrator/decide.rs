@@ -377,6 +377,7 @@ pub struct DecideOutcome {
 #[derive(Default)]
 struct DecisionOfferBounds<'a> {
     budget: Option<&'a DecisionBudget>,
+    deadline: Option<Instant>,
     resident_only: bool,
 }
 
@@ -479,6 +480,7 @@ impl Orchestrator {
     ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
         let DecisionOfferBounds {
             budget,
+            deadline,
             resident_only,
         } = bounds;
         let scope = ModelScope {
@@ -495,11 +497,7 @@ impl Orchestrator {
             }
             let admitted = admit_route(self, &offer, requirements, project_id, VerbKind::Decide)
                 .map_err(DecisionFailure::Unanswerable)?;
-            if resident_only
-                || self
-                    .confirm_offer(project_id, &offer, budget)
-                    .map_err(DecisionFailure::Failed)?
-            {
+            if resident_only || self.confirm_offer(project_id, &offer, budget, deadline)? {
                 return Ok((offer, admitted));
             }
         }
@@ -573,15 +571,29 @@ impl Orchestrator {
         project_id: Option<&str>,
         offer: &SelectedOffer,
         budget: Option<&DecisionBudget>,
-    ) -> Result<bool, String> {
+        deadline: Option<Instant>,
+    ) -> Result<bool, DecisionFailure> {
         if !read_from_chat(offer.served.wire) {
             return Ok(true);
         }
         if let Some(unable) = self.decision_observations.get(offer) {
             return Ok(unable.is_none());
         }
-        let admitted = admit_probe(self, offer)?;
+        let admitted = admit_probe(self, offer).map_err(DecisionFailure::Failed)?;
         let (route, model) = self.decision_route(project_id, offer, &admitted)?;
+        let within = match deadline {
+            None => PROBE_TIMEOUT,
+            Some(deadline) => deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| {
+                    DecisionFailure::Failed(format!(
+                        "the decision deadline passed before {} on {} was confirmed to answer decisions",
+                        offer.model, offer.provider
+                    ))
+                })?
+                .min(PROBE_TIMEOUT),
+        };
         let complete = self.models_runtime.complete.clone();
         let mut budget = budget.cloned();
         if let Some(budget) = budget.as_mut() {
@@ -597,10 +609,12 @@ impl Orchestrator {
                 .as_ref()
                 .map(|c| c as &dyn cairn_models::interface::complete::Complete)
                 .unwrap_or(complete.as_ref());
-            cairn_models::decide::probe(transport, &route, &model, PROBE_TIMEOUT)
+            cairn_models::decide::probe(transport, &route, &model, within)
         })
         .join()
-        .map_err(|_| "the decision capability probe panicked".to_string())?;
+        .map_err(|_| {
+            DecisionFailure::Failed("the decision capability probe panicked".to_string())
+        })?;
         match outcome {
             Ok(()) => {
                 self.decision_observations.record(offer, None);
@@ -611,10 +625,10 @@ impl Orchestrator {
                     self.decision_observations.record(offer, Some(why));
                     Ok(false)
                 }
-                None => Err(format!(
+                None => Err(DecisionFailure::Failed(format!(
                     "{} on {} could not be confirmed to answer decisions: {error}",
                     offer.model, offer.provider
-                )),
+                ))),
             },
         }
     }
@@ -624,7 +638,7 @@ impl Orchestrator {
         project_id: Option<&str>,
         offer: &SelectedOffer,
         admitted: &Admitted,
-    ) -> Result<(DecisionRoute, String), String> {
+    ) -> Result<(DecisionRoute, String), DecisionFailure> {
         crate::backends::backend_for_name(Some(&offer.provider))
             .decision_route(self, project_id, offer, admitted)
     }
@@ -740,6 +754,32 @@ impl Orchestrator {
         decision: &DecisionNode,
         input: String,
     ) -> Result<Decision, DecisionFailure> {
+        self.decide_node(project_id, decision, input, None).await
+    }
+
+    pub(crate) async fn decide_configured_until(
+        &self,
+        project_id: Option<&str>,
+        decision: &DecisionNode,
+        input: String,
+        deadline: Instant,
+    ) -> Result<Decision, DecisionFailure> {
+        if decision.models.is_none() && self.get_settings().decision_model.is_none() {
+            return Err(DecisionFailure::Unanswerable(
+                "no decision model is configured".into(),
+            ));
+        }
+        self.decide_node(project_id, decision, input, Some(deadline))
+            .await
+    }
+
+    async fn decide_node(
+        &self,
+        project_id: Option<&str>,
+        decision: &DecisionNode,
+        input: String,
+        deadline: Option<Instant>,
+    ) -> Result<Decision, DecisionFailure> {
         let orch = self.clone();
         let project_id = project_id.map(str::to_string);
         let decision = decision.clone();
@@ -765,6 +805,7 @@ impl Orchestrator {
                 DecideAsk {
                     questions: &decision.questions,
                     input: &input,
+                    deadline,
                     ..DecideAsk::default()
                 },
                 &Requirements::default(),
@@ -1039,6 +1080,7 @@ impl Orchestrator {
             requirements,
             DecisionOfferBounds {
                 budget,
+                deadline: ask.deadline,
                 resident_only: ask.resident_only,
             },
         )?;
@@ -1053,8 +1095,7 @@ impl Orchestrator {
             .map_err(DecisionFailure::Failed)?
             .ok_or_else(|| DecisionFailure::Unanswerable("no healthy resident offer".into()))?
         } else {
-            self.decision_route(project_id, &offer, &admitted)
-                .map_err(DecisionFailure::Failed)?
+            self.decision_route(project_id, &offer, &admitted)?
         };
         let mut call_budget = budget.cloned();
         if let Some(budget) = call_budget.as_mut() {

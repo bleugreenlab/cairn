@@ -28,6 +28,7 @@ use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
     CompletionShape, SessionConfig,
 };
+use crate::models::decision::DecisionFailure;
 use crate::orchestrator::inference_route::{self, ready_blocking};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::run_db_blocking;
@@ -498,16 +499,24 @@ impl AgentBackend for InferenceBackend {
         project_id: Option<&str>,
         offer: &SelectedOffer,
         _admitted: &crate::backends::Admitted,
-    ) -> Result<(DecisionRoute, String), String> {
-        let route = ready_blocking(
+    ) -> Result<(DecisionRoute, String), DecisionFailure> {
+        let mut loading = false;
+        let ready = ready_blocking(
             orch,
             &offer.model,
             VerbKind::Decide,
             &decision_requester(project_id),
             Some(Duration::ZERO),
             || false,
-            |_| {},
-        )?;
+            |_| loading = true,
+        );
+        let route = ready.map_err(|error| {
+            if loading {
+                DecisionFailure::NotReady(error)
+            } else {
+                DecisionFailure::Failed(error)
+            }
+        })?;
         Ok((
             adapter::decision_route(&route, offer.served.verb.decide()),
             route.served_name,

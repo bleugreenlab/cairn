@@ -34,6 +34,7 @@ pub mod config_loading;
 pub(crate) use config_loading::load_job_prompt_pins;
 mod goal_intent;
 mod inputs;
+pub mod launch_context;
 pub mod lifecycle;
 pub mod liveness;
 #[doc(hidden)]
@@ -662,6 +663,7 @@ pub enum JobPreparation {
     AlreadyLaunching { run_id: String },
     HeldForReservation { reason: String },
     HeldForSeat,
+    Withdrawn { reason: String },
 }
 
 fn run_start_mode(session_start: &crate::backends::SessionStart) -> &'static str {

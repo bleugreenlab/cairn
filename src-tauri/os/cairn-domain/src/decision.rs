@@ -567,13 +567,16 @@ impl From<DecisionRecord> for Decision {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecisionFailure {
     Unanswerable(String),
+    NotReady(String),
     Failed(String),
 }
 
 impl std::fmt::Display for DecisionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unanswerable(text) | Self::Failed(text) => f.write_str(text),
+            Self::Unanswerable(text) | Self::NotReady(text) | Self::Failed(text) => {
+                f.write_str(text)
+            }
         }
     }
 }

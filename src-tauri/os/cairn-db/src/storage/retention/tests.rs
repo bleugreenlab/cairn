@@ -393,6 +393,18 @@ async fn every_selection_and_delete_seeks() {
         !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
         "{plan:#?}"
     );
+    assert_seeks(
+        &db,
+        TENET_LAUNCH_LOOKUP_WALK,
+        2,
+        "idx_tenet_launch_lookups_looked_up",
+    )
+    .await;
+    let plan = query_plan(&db, TENET_LAUNCH_LOOKUP_WALK, 2).await;
+    assert!(
+        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+        "{plan:#?}"
+    );
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -3540,6 +3552,17 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .unwrap();
         }
+        Eviction::TenetLaunchLookups => {
+            seed_owners(db).await;
+            db.execute(
+                "INSERT INTO tenet_launch_lookups (job_id, project_id, issue_id, execution_id, outcome,
+                     input_hash, candidate_count, vector_count, elapsed_ms, looked_up_at)
+                 VALUES ('j', 'p', 'i', 'e', 'empty', 'h', 0, 0, 1, ?1)",
+                (days(181),),
+            )
+            .await
+            .unwrap();
+        }
         Eviction::OutboundCalls => {
             db.execute(
                 "INSERT INTO outbound_calls (created_at, principal, initiation, slot, provider, credential_ref, outcome, duration_ms)
@@ -4275,6 +4298,11 @@ const BOUNDED_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
         "issue_filing_lookups",
         "issue_filing_candidates",
         "a filing receipt names at most three candidates",
+    ),
+    (
+        "tenet_launch_lookups",
+        "tenet_launch_candidates",
+        "a launch shortlists at most ten tenets, enforced by the rank check",
     ),
     (
         "check_requests",

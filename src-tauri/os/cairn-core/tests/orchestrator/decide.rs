@@ -37,7 +37,9 @@ fn scale() -> Value {
 fn unanswerable(failure: DecisionFailure) -> String {
     match failure {
         DecisionFailure::Unanswerable(text) => text,
-        DecisionFailure::Failed(text) => panic!("expected a refusal, got a failure: {text}"),
+        DecisionFailure::NotReady(text) | DecisionFailure::Failed(text) => {
+            panic!("expected a refusal, got a failure: {text}")
+        }
     }
 }
 
@@ -930,6 +932,84 @@ async fn the_decision_inputs_change_with_the_setting_and_the_catalog_and_only_th
     assert_ne!(listed, named, "the catalog's decide offers are an input");
     assert!(listed.contains("openrouter/"), "{listed}");
     assert_eq!(orch.decision_inputs(None).unwrap(), listed);
+}
+
+struct TimedChat(std::sync::Mutex<Vec<std::time::Duration>>);
+
+impl cairn_models::interface::complete::Complete for TimedChat {
+    fn complete(
+        &self,
+        call: cairn_models::interface::complete::CompletionCall<'_>,
+    ) -> Result<
+        cairn_models::interface::complete::CompletionReply,
+        cairn_models::interface::complete::CompletionError,
+    > {
+        let cairn_models::interface::complete::Delivery::Whole { timeout } = call.delivery else {
+            panic!("a decision is one whole request")
+        };
+        self.0.lock().unwrap().push(timeout);
+        Ok(cairn_models::interface::complete::CompletionReply::Chat(
+            serde_json::from_value(with_logprobs()).unwrap(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_decision_probes_an_unseen_offer_within_its_own_deadline() {
+    use cairn_core::execution::jobs::launch_context::LaunchModels;
+    use std::time::Duration;
+
+    let (mut orch, _, key) = workspace_with_chat_server_keyed().await;
+    let server = std::sync::Arc::new(TimedChat(Default::default()));
+    orch.models_runtime.complete = server.clone();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+    let node: cairn_core::models::decision::DecisionNode = serde_json::from_value(json!({
+        "questions": [{"name": "q", "type": "predicate", "instructions": "Is it?"}]
+    }))
+    .unwrap();
+    let ask = |left: Duration| {
+        LaunchModels::decide(
+            &orch,
+            "p",
+            &node,
+            "text".into(),
+            tokio::time::Instant::now() + left,
+        )
+    };
+
+    let unset = ask(Duration::from_secs(2)).await.unwrap_err();
+    assert!(
+        matches!(&unset, DecisionFailure::Unanswerable(why) if why.contains("no decision model")),
+        "{unset:?}"
+    );
+    orch.update_settings(cairn_core::models::UpdateSettings {
+        decision_model: Some(Some(format!("{key}/qwen3"))),
+        ..Default::default()
+    })
+    .unwrap();
+    ask(Duration::ZERO).await.unwrap_err();
+    assert!(
+        server.0.lock().unwrap().is_empty(),
+        "a spent deadline sends nothing"
+    );
+
+    ask(Duration::from_secs(2)).await.unwrap();
+    let timeouts = server.0.lock().unwrap().clone();
+    assert_eq!(timeouts.len(), 2, "the probe, then the decision");
+    assert!(
+        timeouts
+            .iter()
+            .all(|timeout| *timeout <= Duration::from_secs(2)),
+        "{timeouts:?}"
+    );
 }
 
 mod bounded_tests {

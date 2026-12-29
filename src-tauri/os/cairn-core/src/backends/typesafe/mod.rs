@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use crate::backends::{AgentBackend, SessionConfig};
 use crate::credentials::{ApiProvider, ProviderAuth};
+use crate::models::decision::DecisionFailure;
 use crate::orchestrator::Orchestrator;
 use cairn_models::interface::decide::DecisionRoute;
 use cairn_models::interface::SelectedOffer;
@@ -250,11 +251,14 @@ impl AgentBackend for TypeSafeBackend {
         _project_id: Option<&str>,
         offer: &SelectedOffer,
         _admitted: &crate::backends::Admitted,
-    ) -> Result<(DecisionRoute, String), String> {
+    ) -> Result<(DecisionRoute, String), DecisionFailure> {
         match offer.served.wire {
             Wire::SystemOne => {
-                let api_key = typesafe_api_key(orch)
-                    .ok_or_else(|| "TypeSafe needs an API key to answer a decision".to_string())?;
+                let api_key = typesafe_api_key(orch).ok_or_else(|| {
+                    DecisionFailure::Failed(
+                        "TypeSafe needs an API key to answer a decision".to_string(),
+                    )
+                })?;
                 Ok((
                     DecisionRoute::SystemOne {
                         packers: Vec::new(),
@@ -266,7 +270,9 @@ impl AgentBackend for TypeSafeBackend {
                     offer.model.clone(),
                 ))
             }
-            wire => Err(format!("TypeSafe answers no decision over {wire}")),
+            wire => Err(DecisionFailure::Failed(format!(
+                "TypeSafe answers no decision over {wire}"
+            ))),
         }
     }
 

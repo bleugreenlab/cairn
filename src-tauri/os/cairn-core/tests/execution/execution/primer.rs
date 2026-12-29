@@ -413,7 +413,9 @@ impl Home {
         self.claim(job, chrono::Utc::now().timestamp()).await;
         let (orch, job) = (self.orch.clone(), job.to_string());
         tokio::task::spawn_blocking(move || {
-            let JobPreparation::Prepared(prepared) = prepare_job(&orch, &job).unwrap() else {
+            let JobPreparation::Prepared(prepared) =
+                prepare_job(&orch, &job, &Default::default()).unwrap()
+            else {
                 panic!("the launch was not prepared");
             };
             assert_eq!(prepared.start_reason, TurnStartReason::Initial);

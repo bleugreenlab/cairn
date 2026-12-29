@@ -507,7 +507,9 @@ async fn evaluate(
         Err(DecisionFailure::Unanswerable(refusal)) => {
             return Ok(Evaluation::Unanswerable(refusal))
         }
-        Err(DecisionFailure::Failed(error)) => return Err(Failure::Other(error)),
+        Err(DecisionFailure::NotReady(error) | DecisionFailure::Failed(error)) => {
+            return Err(Failure::Other(error))
+        }
     };
     let verdicts = judge::parse(&decision, &prepared.views())
         .into_iter()

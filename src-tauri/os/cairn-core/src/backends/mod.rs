@@ -72,6 +72,7 @@ pub fn replayed_anthropic_context_for_test(
     .map_err(|error| error.to_string())
 }
 
+use crate::models::decision::DecisionFailure;
 use crate::models::Model;
 use crate::orchestrator::Orchestrator;
 pub use cairn_models::wire::CompletionError;
@@ -240,8 +241,11 @@ pub trait AgentBackend: Send + Sync {
         _project_id: Option<&str>,
         offer: &SelectedOffer,
         _admitted: &Admitted,
-    ) -> Result<(DecisionRoute, String), String> {
-        Err(format!("{} cannot answer a decision", offer.provider))
+    ) -> Result<(DecisionRoute, String), DecisionFailure> {
+        Err(DecisionFailure::Failed(format!(
+            "{} cannot answer a decision",
+            offer.provider
+        )))
     }
 
     fn zero_data_retention(

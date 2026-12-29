@@ -2176,7 +2176,35 @@ fn run_owning_launch(db: &Arc<LocalDb>, job_id: &str) -> Result<Option<String>, 
     Ok(load_active_turn_for_continue(db.clone(), job_id.to_string())?.map(|_| run_id))
 }
 
-pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, String> {
+fn launch_withdrawn(
+    db: &Arc<LocalDb>,
+    job: &DbJob,
+    context: &super::launch_context::LaunchContext,
+) -> Result<Option<String>, String> {
+    if !context.begin_preparing() {
+        return Ok(Some("it was stopped before it launched".into()));
+    }
+    // WHY: a sweep can return a restarted job to its earlier settled status while it opens, so only
+    // a cancellation says the launch is unwanted.
+    if job.status.parse() == Ok(JobStatus::Cancelled) {
+        return Ok(Some("it was cancelled".into()));
+    }
+    let fence = run_db_borrowed(async {
+        crate::execution::canonical::fence_for_job(db, &job.id)
+            .await
+            .map_err(|error| error.to_string())
+    })?;
+    Ok(match fence {
+        crate::execution::canonical::Fence::Superseded(fact) => Some(fact.refusal()),
+        _ => None,
+    })
+}
+
+pub fn prepare_job(
+    orch: &Orchestrator,
+    job_id: &str,
+    context: &super::launch_context::LaunchContext,
+) -> Result<JobPreparation, String> {
     let launch_lock = orch.job_launch_lock(job_id);
     let _launch_guard = launch_lock
         .lock()
@@ -2200,6 +2228,9 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         job_id.to_string(),
         "Job not found",
     ))?;
+    if let Some(reason) = launch_withdrawn(&owning_db, &job, context)? {
+        return Ok(JobPreparation::Withdrawn { reason });
+    }
     if let Some(error) = orch
         .startup_readiness
         .workspace_store_failure(&job.project_id)
@@ -2464,7 +2495,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     }
 
     log::info!("[prepare_job] job {job_id}: inserting run {run_id}");
-    let existing_active_count = run_db(insert_run(
+    let inserted = run_db(insert_launch_run(
         owning_db.clone(),
         RunInsert {
             run_id: run_id.clone(),
@@ -2479,7 +2510,13 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
             start_mode: Some(run_start_mode.clone()),
             warn_existing_active: true,
         },
+        context.verdict(),
     ))?;
+    let Some(existing_active_count) = inserted else {
+        return Ok(JobPreparation::Withdrawn {
+            reason: "its work was resolved while it was being prepared".into(),
+        });
+    };
 
     let launch_claim = orch.claim_job_launch(job_id, &run_id);
 
@@ -2507,21 +2544,32 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     let turn_id = ids::mint_child(job_id);
     create_initial_turn(orch, &turn_id, &session_id, job_id)?;
 
-    let (mut prompt, artifact_schema_info, plan_notice_base, initial_input_is_operator) =
-        run_db_borrowed(compose_launch_inputs(
-            owning_db.clone(),
-            job_id.to_string(),
-            plan_base.map(|start| (store.as_path(), start)),
-        ))?;
+    let LaunchInputs {
+        mut prompt,
+        schema: artifact_schema_info,
+        plan_notice_base,
+        initial_input_is_operator,
+        issue_text,
+    } = run_db_borrowed(compose_launch_inputs(
+        owning_db.clone(),
+        job_id.to_string(),
+        plan_base.map(|start| (store.as_path(), start)),
+    ))?;
+    let tenets = context.tenets_for(issue_text.as_ref());
     if let Some(base) = plan_notice_base {
         let _ = run_db_borrowed(async {
             super::stale_plan::record_pending_notice(&owning_db, &turn_id, &base).await;
             Ok(())
         });
     }
-    for note in [continuation.briefing(), base_note, restart_note]
-        .into_iter()
-        .flatten()
+    for note in [
+        tenets.as_ref().and_then(|tenets| tenets.section()),
+        continuation.briefing(),
+        base_note,
+        restart_note,
+    ]
+    .into_iter()
+    .flatten()
     {
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
@@ -2556,6 +2604,12 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         Some(&turn_id),
         initial_input_is_operator,
     )?;
+    if let Some(tenets) = &tenets {
+        run_db_borrowed(async {
+            tenets.record_opened(&owning_db, &run_id).await;
+            Ok(())
+        })?;
+    }
     let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
     if let Some(commit) = agent_start_commit.as_deref() {
         log::info!("[prepare_job] job {job_id}: agent_start_commit={commit} run_id={run_id}");
@@ -2743,19 +2797,19 @@ impl UnseatedStart<'_> {
     }
 }
 
+pub struct LaunchInputs {
+    pub prompt: String,
+    pub schema: Option<crate::models::OutputSchemaInfo>,
+    pub plan_notice_base: Option<String>,
+    pub initial_input_is_operator: bool,
+    pub issue_text: Option<super::launch_context::IssueText>,
+}
+
 pub async fn compose_launch_inputs(
     db: Arc<LocalDb>,
     job_id: String,
     plan_coordinate: Option<(&Path, Result<String, String>)>,
-) -> Result<
-    (
-        String,
-        Option<crate::models::OutputSchemaInfo>,
-        Option<String>,
-        bool,
-    ),
-    String,
-> {
+) -> Result<LaunchInputs, String> {
     let job = load_job(db.clone(), job_id.clone(), "Job not found").await?;
     let ships_pr = super::stale_plan::ships_pr(&db, &job).await;
     let (inputs, schema, opening_issue_authorship) =
@@ -2791,12 +2845,13 @@ pub async fn compose_launch_inputs(
     if let Some(error) = plan_error {
         prompt.push_str(&format!("\n\nPlan freshness could not be checked: {error}. Re-read the plan's named files before relying on it."));
     }
-    Ok((
+    Ok(LaunchInputs {
         prompt,
         schema,
-        notice_base,
-        initial_input_is_operator && rendered_inputs == 1,
-    ))
+        plan_notice_base: notice_base,
+        initial_input_is_operator: initial_input_is_operator && rendered_inputs == 1,
+        issue_text: super::launch_context::IssueText::of_inputs(&inputs),
+    })
 }
 
 const FORCED_DIGEST_RESUME_TRIGGER: &str = "Continue from the conversation digest above.";
@@ -4639,7 +4694,7 @@ fn continue_job_launch_locked_inner(
                         job_id.to_string(),
                         None,
                     ))?
-                    .0
+                    .prompt
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -8760,6 +8815,9 @@ pub mod testing {
             super::super::JobPreparation::Prepared(prepared) => prepared,
             super::super::JobPreparation::AlreadyLaunching { run_id } => {
                 panic!("expected a prepared launch; run {run_id} already owns it")
+            }
+            super::super::JobPreparation::Withdrawn { reason } => {
+                panic!("expected a prepared launch; it was withdrawn: {reason}")
             }
             super::super::JobPreparation::HeldForReservation { reason } => {
                 panic!("expected a prepared launch; it was held: {reason}")

@@ -229,6 +229,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     evict("search_reads", Eviction::SearchReads).budget(64),
     evict("issue_filing_lookups", Eviction::FilingLookups).budget(64),
     owned("issue_filing_candidates", "issue_filing_lookups").budget(64),
+    evict("tenet_launch_lookups", Eviction::TenetLaunchLookups).budget(64),
+    owned("tenet_launch_candidates", "tenet_launch_lookups").budget(64),
     owned("issue_duplicate_resolutions", "issues").budget(64),
     evict("outbound_calls", Eviction::OutboundCalls).budget(64),
     evict("run_batch_payloads", Eviction::StaleBatchPayloads).budget(256),
@@ -968,6 +970,7 @@ pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
 pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
 pub const JS_CELL_STATE_AGE_S: i64 = 30 * DAY_S;
 pub const FILING_LOOKUP_AGE_S: i64 = 180 * DAY_S;
+pub const TENET_LAUNCH_LOOKUP_AGE_S: i64 = 180 * DAY_S;
 const OUTBOUND_CALL_AGE_S: i64 = 90 * DAY_S;
 pub const BATCH_PAYLOAD_AGE_S: i64 = 14 * DAY_S;
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1051,6 +1054,9 @@ pub(crate) const SEARCH_RESULT_ROWS: &str =
 
 pub(crate) const FILING_LOOKUP_WALK: &str = "SELECT rowid FROM issue_filing_lookups \
      WHERE replied_at < ?1 ORDER BY replied_at LIMIT ?2";
+
+pub(crate) const TENET_LAUNCH_LOOKUP_WALK: &str = "SELECT rowid FROM tenet_launch_lookups \
+     WHERE looked_up_at < ?1 ORDER BY looked_up_at LIMIT ?2";
 
 pub(crate) const AD_HOC_RESOURCE_WALK: &str = "SELECT rowid FROM command_resource_profiles \
      WHERE identity_version = ?1 AND command_identity >= ?2 AND command_identity < ?3 \
@@ -1144,6 +1150,7 @@ pub enum Eviction {
     SearchReads,
     IdleJsCellState,
     FilingLookups,
+    TenetLaunchLookups,
     OutboundCalls,
     FinishedRunQueueEntries,
     GoneResolutionCleanups,
@@ -1159,7 +1166,7 @@ pub enum Eviction {
 }
 
 impl Eviction {
-    pub const ALL: [Eviction; 32] = [
+    pub const ALL: [Eviction; 33] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1177,6 +1184,7 @@ impl Eviction {
         Eviction::SearchReads,
         Eviction::IdleJsCellState,
         Eviction::FilingLookups,
+        Eviction::TenetLaunchLookups,
         Eviction::OutboundCalls,
         Eviction::StaleBatchPayloads,
         Eviction::ExpiredToolCalls,
@@ -1213,6 +1221,7 @@ impl Eviction {
             Eviction::SearchReads => "search_reads",
             Eviction::IdleJsCellState => "idle_js_cell_state",
             Eviction::FilingLookups => "filing_lookups",
+            Eviction::TenetLaunchLookups => "tenet_launch_lookups",
             Eviction::OutboundCalls => "outbound_calls",
             Eviction::StaleBatchPayloads => "stale_batch_payloads",
             Eviction::ExpiredToolCalls => "expired_tool_calls",
@@ -1257,6 +1266,7 @@ impl Eviction {
             Eviction::SearchReads => &["search_reads", "search_results"],
             Eviction::IdleJsCellState => JS_CELL_STATE_TABLES,
             Eviction::FilingLookups => &["issue_filing_lookups"],
+            Eviction::TenetLaunchLookups => &["tenet_launch_lookups"],
             Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::StaleBatchPayloads => &["run_batch_payloads"],
             Eviction::ExpiredToolCalls => &["tool_calls"],
@@ -1405,7 +1415,24 @@ impl Eviction {
             Eviction::ObjectGrantEvents => select_old_object_grant_events(db, now).await?,
             Eviction::SearchReads => select_old_search_reads(db, now).await?,
             Eviction::IdleJsCellState => select_idle_js_cell_state(db, now).await?,
-            Eviction::FilingLookups => select_old_filing_lookups(db, now).await?,
+            Eviction::FilingLookups => {
+                select_old_lookups(
+                    db,
+                    "issue_filing_lookups",
+                    FILING_LOOKUP_WALK,
+                    now - FILING_LOOKUP_AGE_S,
+                )
+                .await?
+            }
+            Eviction::TenetLaunchLookups => {
+                select_old_lookups(
+                    db,
+                    "tenet_launch_lookups",
+                    TENET_LAUNCH_LOOKUP_WALK,
+                    now - TENET_LAUNCH_LOOKUP_AGE_S,
+                )
+                .await?
+            }
             Eviction::OutboundCalls => select_old_millisecond_rows(
                 db,
                 "outbound_calls",
@@ -2444,17 +2471,18 @@ async fn select_old_search_reads(db: &LocalDb, now: i64) -> DbResult<Selection> 
     .await
 }
 
-async fn select_old_filing_lookups(db: &LocalDb, now: i64) -> DbResult<Selection> {
+async fn select_old_lookups(
+    db: &LocalDb,
+    table: &'static str,
+    walk: &'static str,
+    cutoff_s: i64,
+) -> DbResult<Selection> {
     let rowids = db
-        .query_all(
-            FILING_LOOKUP_WALK,
-            (now - FILING_LOOKUP_AGE_S, PAGE_ROWS as i64),
-            |row| row.i64(0),
-        )
+        .query_all(walk, (cutoff_s, PAGE_ROWS as i64), |row| row.i64(0))
         .await?;
     Ok(Selection {
         done: rowids.len() < PAGE_ROWS,
-        deletes: vec![("issue_filing_lookups", rowids)],
+        deletes: vec![(table, rowids)],
         ..Selection::default()
     })
 }

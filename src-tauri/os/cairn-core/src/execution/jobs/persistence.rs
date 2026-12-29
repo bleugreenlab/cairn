@@ -614,6 +614,9 @@ pub async fn live_run_for_job(db: &LocalDb, job_id: &str) -> Result<Option<Strin
 }
 
 #[doc(hidden)]
+use crate::orchestrator::OpeningVerdict;
+
+#[derive(Clone)]
 pub struct RunInsert {
     pub run_id: String,
     pub issue_id: Option<String>,
@@ -629,49 +632,88 @@ pub struct RunInsert {
 }
 
 pub(super) async fn insert_run(db: Arc<LocalDb>, input: RunInsert) -> Result<i64, String> {
-    let existing_active = db
-        .write(|conn| {
-            let input = RunInsert {
-                run_id: input.run_id.clone(),
-                issue_id: input.issue_id.clone(),
-                project_id: input.project_id.clone(),
-                job_id: input.job_id.clone(),
-                status: input.status.clone(),
-                session_id: input.session_id.clone(),
-                started_at: input.started_at,
-                created_at: input.created_at,
-                updated_at: input.updated_at,
-                start_mode: input.start_mode.clone(),
-                warn_existing_active: input.warn_existing_active,
-            };
-            Box::pin(async move {
-                let existing_active = if input.warn_existing_active {
-                    if let Some(job_id) = input.job_id.as_deref() {
-                        let mut rows = conn
-                            .query(
-                                "SELECT COUNT(*) FROM runs
-                             WHERE job_id = ?1 AND status IN ('starting', 'live')",
-                                (job_id,),
-                            )
-                            .await?;
-                        rows.next()
-                            .await?
-                            .map(|row| row.i64(0))
-                            .transpose()?
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
+    db.write(|conn| {
+        let input = input.clone();
+        Box::pin(async move { insert_counted_run_conn(conn, &input).await })
+    })
+    .await
+    .map_err(|e| db_error("Failed to create run", e))
+}
 
-                insert_run_conn(conn, &input).await?;
-                Ok(existing_active)
+const RESOLUTION_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+enum LaunchInsert {
+    Inserted(i64),
+    Refused,
+    Undecided,
+}
+
+pub(super) async fn insert_launch_run(
+    db: Arc<LocalDb>,
+    input: RunInsert,
+    verdict: Arc<dyn Fn() -> OpeningVerdict + Send + Sync>,
+) -> Result<Option<i64>, String> {
+    loop {
+        let attempt = db
+            .write(|conn| {
+                let (input, verdict) = (input.clone(), verdict.clone());
+                Box::pin(async move {
+                    // WHY: an undecided attempt writes nothing, or its retries could keep aborting
+                    // the resolution it waits for.
+                    match verdict() {
+                        OpeningVerdict::Wanted => {}
+                        OpeningVerdict::Undecided => return Ok(LaunchInsert::Undecided),
+                        OpeningVerdict::Withdrawn => return Ok(LaunchInsert::Refused),
+                    }
+                    // WHY: pairs with the job row `revoke_for_resolution` writes; without a shared
+                    // row a resolution and this insert could each commit unaware of the other.
+                    let launchable = conn
+                        .execute(
+                            "UPDATE jobs SET updated_at = ?2
+                              WHERE id = ?1 AND status <> 'cancelled'",
+                            params![input.job_id.as_deref(), input.updated_at],
+                        )
+                        .await?;
+                    if launchable == 0 {
+                        return Ok(LaunchInsert::Refused);
+                    }
+                    insert_counted_run_conn(conn, &input)
+                        .await
+                        .map(LaunchInsert::Inserted)
+                })
             })
-        })
-        .await
-        .map_err(|e| db_error("Failed to create run", e))?;
+            .await
+            .map_err(|e| db_error("Failed to create run", e))?;
+        match attempt {
+            LaunchInsert::Inserted(existing_active) => return Ok(Some(existing_active)),
+            LaunchInsert::Refused => return Ok(None),
+            LaunchInsert::Undecided => tokio::time::sleep(RESOLUTION_POLL).await,
+        }
+    }
+}
+
+async fn insert_counted_run_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    input: &RunInsert,
+) -> DbResult<i64> {
+    let existing_active = match input.job_id.as_deref() {
+        Some(job_id) if input.warn_existing_active => {
+            let mut rows = conn
+                .query(
+                    "SELECT COUNT(*) FROM runs
+                      WHERE job_id = ?1 AND status IN ('starting', 'live')",
+                    (job_id,),
+                )
+                .await?;
+            rows.next()
+                .await?
+                .map(|row| row.i64(0))
+                .transpose()?
+                .unwrap_or(0)
+        }
+        _ => 0,
+    };
+    insert_run_conn(conn, input).await?;
     Ok(existing_active)
 }
 

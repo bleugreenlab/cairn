@@ -166,7 +166,7 @@ async fn launch(db: &Arc<LocalDb>, job_id: &str) -> String {
     compose_launch_inputs(db.clone(), job_id.to_string(), None)
         .await
         .expect("launch inputs compose")
-        .0
+        .prompt
 }
 
 async fn messages_to(db: &LocalDb, run_id: &str) -> Vec<String> {
