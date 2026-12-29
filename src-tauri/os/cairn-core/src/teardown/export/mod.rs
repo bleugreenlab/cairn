@@ -65,7 +65,6 @@ pub async fn export_workspace_data(
     let raw = staging.intermediate().join("raw");
     create_directory(raw.clone()).await?;
     let main = sqlite::capture_main(&orch.db.local, &raw).await?;
-    sqlite::collect_stored_jwts(&main, &mut seed).await?;
     let mut threads = sqlite::capture_threads(&main, orch.config_dir_path()).await?;
     threads.sort_by(|a, b| (&a.project_key, &a.thread_id).cmp(&(&b.project_key, &b.thread_id)));
     progress.captured(threads.len() as u64 + 1);

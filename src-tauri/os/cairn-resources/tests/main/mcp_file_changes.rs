@@ -3307,12 +3307,7 @@ async fn a_write_whose_publication_failed_is_not_replayed_as_committed() {
 
 async fn bind_remote_pr_to_job(repo: &ChangeTestRepo) {
     let db = &repo.orch.db.local;
-    db.execute(
-        "INSERT INTO github_app (id, app_id, private_key, installation_id) VALUES ('default', 123, ?1, 999)",
-        cairn_db::turso::params![TEST_KEY],
-    )
-    .await
-    .unwrap();
+    cairn_core::github::credentials::testing::connect(db, 123, TEST_KEY, 999).await;
     db.execute(
         "INSERT INTO merge_requests
          (id, job_id, project_id, title, source_branch, target_branch, status, is_local, opened_at, updated_at, github_pr_number, github_pr_url)

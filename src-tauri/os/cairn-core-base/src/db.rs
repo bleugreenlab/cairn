@@ -68,9 +68,27 @@ pub struct DbState {
     navigation_health: Arc<Mutex<NavigationHealth>>,
     booted_storage: Box<Result<cairn_config::storage::StorageSettings, String>>,
     archive_drain_spawned: std::sync::atomic::AtomicBool,
+    installation_id: std::sync::OnceLock<String>,
 }
 
 impl DbState {
+    pub fn with_installation_id(self, id: String) -> Self {
+        let _ = self.installation_id.set(id);
+        self
+    }
+
+    pub fn installation_id(&self) -> Option<&str> {
+        self.installation_id.get().map(String::as_str)
+    }
+
+    pub async fn resolve_installation_id(&self) -> Result<String, String> {
+        if let Some(id) = self.installation_id.get() {
+            return Ok(id.clone());
+        }
+        let id = crate::account::device::installation_device_id(&self.local).await?;
+        Ok(self.installation_id.get_or_init(|| id).clone())
+    }
+
     pub fn with_booted_storage(
         mut self,
         storage: Result<cairn_config::storage::StorageSettings, String>,
@@ -106,6 +124,7 @@ impl DbState {
             navigation_health: Arc::new(Mutex::new(NavigationHealth::default())),
             booted_storage: Box::new(Ok(Default::default())),
             archive_drain_spawned: std::sync::atomic::AtomicBool::new(false),
+            installation_id: std::sync::OnceLock::new(),
         }
     }
 

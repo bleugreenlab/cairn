@@ -9,7 +9,7 @@ use super::channel::{self, RelayChannel};
 use super::consume::NoBody;
 use super::seal::{self, OpenError, RelayAad, SealingKeyset};
 use super::ws::Doorbell;
-use crate::{github::crypto, orchestrator::Orchestrator};
+use crate::orchestrator::Orchestrator;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const DOORBELL_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -437,6 +437,7 @@ async fn apply_page(
 #[derive(Debug, PartialEq)]
 pub(crate) enum SyncError {
     Rejected,
+    Unreadable(&'static str),
     Failed(String),
 }
 
@@ -448,14 +449,31 @@ impl From<String> for SyncError {
 
 const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+async fn readable(
+    orch: &Orchestrator,
+    channel: &channel::RelayChannel,
+) -> Result<Option<channel::OpenChannel>, SyncError> {
+    let Some(open) = channel.open()? else {
+        return Ok(None);
+    };
+    if let Some(unreadable) = open.unreadable() {
+        channel::mark_unreadable(&orch.db.local, unreadable).await?;
+        return Err(SyncError::Unreadable(unreadable.message()));
+    }
+    Ok(Some(open))
+}
+
 pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<(), SyncError> {
     let _relay_operation = orch.relay.operation_lock().lock().await;
     let mut channel = channel::get_relay_channel(&orch.db.local).await?;
-    if channel.credentials().is_none()
-        || (channel.private_key_encrypted.is_none() && channel.sealing_seed_encrypted.is_none())
+    if channel.channel_id.is_none()
+        || (channel.public_key.is_none() && channel.sealing_public_key.is_none())
     {
         return Ok(());
     }
+    let Some(mut open) = readable(orch, &channel).await? else {
+        return Ok(());
+    };
     if !channel.is_hybrid() && orch.relay.claim_sealing_registration() {
         match channel::register_sealing_key_locked(&orch.db.local, relay_url).await {
             Ok(true) => log::info!("Registered this install's hybrid relay sealing key"),
@@ -463,16 +481,21 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
             Err(error) => log::warn!("Could not register the relay sealing key: {error}"),
         }
         channel = channel::get_relay_channel(&orch.db.local).await?;
+        let Some(registered) = readable(orch, &channel).await? else {
+            return Ok(());
+        };
+        open = registered;
     }
-    let Some((channel_id, secret)) = channel.credentials() else {
-        return Ok(());
-    };
-    let private_key = channel
-        .private_key_encrypted
-        .as_deref()
-        .map(|encrypted| crypto::decrypt_private_key(encrypted, &crypto::get_machine_id()))
-        .transpose()?;
-    let sealing_keys = channel.sealing_keyset();
+    if matches!(
+        channel.health_reason.as_deref(),
+        Some(channel::SECRET_UNREADABLE | channel::KEY_UNREADABLE)
+    ) {
+        channel::clear_unreadable(&orch.db.local).await?;
+        channel = channel::get_relay_channel(&orch.db.local).await?;
+    }
+    let channel_id = open.channel_id.as_str();
+    let secret = open.secret().unwrap_or_default();
+    let sealing_keys = open.sealing_keyset();
     let downgrade_after = channel
         .is_hybrid()
         .then_some(channel.sealing_boundary.as_deref());
@@ -555,7 +578,7 @@ pub(crate) async fn sync_once(orch: &Orchestrator, relay_url: &str) -> Result<()
         let ctx = PageContext {
             request_cursor: cursor.as_deref(),
             channel_id,
-            private_key: private_key.as_ref().map(|key| key.as_str()),
+            private_key: open.private_key(),
             sealing_keys: &sealing_keys,
             downgrade_after,
             downgrades_passed_through: channel.downgrades_passed_through.as_deref(),
@@ -595,7 +618,7 @@ fn delay_after(
 ) -> Duration {
     match result {
         Ok(()) => poll_interval(doorbell_connected),
-        Err(SyncError::Rejected) => MAX_FAILURE_BACKOFF,
+        Err(SyncError::Rejected | SyncError::Unreadable(_)) => MAX_FAILURE_BACKOFF,
         Err(SyncError::Failed(_)) => failure_backoff(consecutive_failures),
     }
 }
@@ -607,6 +630,7 @@ pub fn spawn(orch: Orchestrator, relay_url: String) {
         let orch = orch.clone();
         async move { super::custody::restore(&orch.db.local).await }
     });
+    cairn_common::task::spawn(super::relay_keys::maintain(orch.db.local.clone()));
     cairn_common::task::spawn(crate::github::webhook::maintain(
         orch.clone(),
         relay_url.clone(),
@@ -633,6 +657,10 @@ pub(crate) async fn run(orch: Orchestrator, relay_url: String, doorbell: Arc<Doo
                     "The relay rejected this install's channel; retrying in {} seconds",
                     MAX_FAILURE_BACKOFF.as_secs()
                 );
+            }
+            Err(SyncError::Unreadable(message)) => {
+                consecutive_failures = 0;
+                log::warn!("{message}");
             }
             Err(SyncError::Failed(error)) => {
                 consecutive_failures += 1;
@@ -957,20 +985,75 @@ mod tests {
         (url, task)
     }
 
-    async fn seed_sync_channel(orch: &Orchestrator, feed: &SealedFeed, cursor: String) {
-        assert!(orch.relay.claim_sealing_registration());
-        let encrypted =
-            crypto::encrypt_private_key(&feed.private_key, &crypto::get_machine_id()).unwrap();
+    async fn seed_channel(orch: &Orchestrator, feed: &SealedFeed, cursor: Option<String>) {
+        use channel::testing::{store_key, store_secret, KeyKind};
+        crate::security::secret_store::open_for_test();
+        store_secret("ch-1", "secret").unwrap();
+        store_key("ch-1", KeyKind::X25519, &feed.public_key, &feed.private_key).unwrap();
         let public_key = feed.public_key.clone();
         channel::update_relay_channel(&orch.db.local, move |channel| {
             channel.channel_id = Some("ch-1".into());
-            channel.secret = Some("secret".into());
             channel.public_key = Some(public_key);
-            channel.private_key_encrypted = Some(encrypted);
-            channel.last_event_sync = Some(cursor);
+            channel.last_event_sync = cursor;
         })
         .await
         .unwrap();
+    }
+
+    async fn seed_sync_channel(orch: &Orchestrator, feed: &SealedFeed, cursor: String) {
+        assert!(orch.relay.claim_sealing_registration());
+        seed_channel(orch, feed, Some(cursor)).await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_key_or_secret_pauses_sync_until_it_reads_again() {
+        use channel::testing::{forget_key, forget_secret, store_key, store_secret, KeyKind};
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
+        let feed = SealedFeed::new(&db).await;
+        let bug = feed.bug_event(3, "src_bugs", 8);
+        seed_sync_channel(&orch, &feed, "2026-10-18T20:00:02.000Z|2".into()).await;
+        let (url, server) = serve_page(vec![bug]).await;
+        let row = channel::get_relay_channel(&db).await.unwrap();
+
+        for (secret_lost, state, reason) in [
+            (false, "key_mismatch", channel::KEY_UNREADABLE),
+            (true, "unauthorized", channel::SECRET_UNREADABLE),
+        ] {
+            if secret_lost {
+                forget_secret("ch-1");
+            } else {
+                forget_key("ch-1", KeyKind::X25519, &feed.public_key);
+            }
+            assert!(matches!(
+                sync_once(&orch, &url).await,
+                Err(SyncError::Unreadable(_))
+            ));
+            channel::ensure(&db, &orch.relay, &url).await.unwrap_err();
+            let paused = channel::get_relay_channel(&db).await.unwrap();
+            assert_eq!(paused.health_state.as_deref(), Some(state));
+            assert_eq!(paused.health_reason.as_deref(), Some(reason));
+            assert_eq!(paused.channel_id, row.channel_id);
+            assert_eq!(paused.public_key, row.public_key);
+            assert_eq!(paused.pending_public_key, None);
+            assert_eq!(paused.last_event_sync, row.last_event_sync);
+            store_secret("ch-1", "secret").unwrap();
+            store_key("ch-1", KeyKind::X25519, &feed.public_key, &feed.private_key).unwrap();
+        }
+
+        sync_once(&orch, &url).await.unwrap();
+        let resumed = channel::get_relay_channel(&db).await.unwrap();
+        assert_eq!(resumed.health_state.as_deref(), Some("healthy"));
+        assert_eq!(resumed.health_reason, None);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM ingress_events WHERE status = 'ok'"
+            )
+            .await,
+            1
+        );
+        server.abort();
     }
 
     #[test]
@@ -1356,17 +1439,7 @@ mod tests {
         let feed = SealedFeed::new(&db).await;
         let classical = feed.bug_event(2, "src_bugs", 41);
         let boundary = event_cursor(&classical);
-        let encrypted =
-            crypto::encrypt_private_key(&feed.private_key, &crypto::get_machine_id()).unwrap();
-        let public_key = feed.public_key.clone();
-        channel::update_relay_channel(&db, move |channel| {
-            channel.channel_id = Some("ch-1".into());
-            channel.secret = Some("secret".into());
-            channel.public_key = Some(public_key);
-            channel.private_key_encrypted = Some(encrypted);
-        })
-        .await
-        .unwrap();
+        seed_channel(&orch, &feed, None).await;
 
         let deleted_through: Arc<Mutex<Vec<String>>> = Arc::default();
         let page = json!({"events": [{
@@ -1421,7 +1494,8 @@ mod tests {
         let channel = channel::get_relay_channel(&db).await.unwrap();
         assert!(channel.is_hybrid());
         assert_eq!(channel.sealing_boundary.as_deref(), Some(boundary.as_str()));
-        assert!(channel.intact_sealing_seed().is_some());
+        let open = channel.open().unwrap().unwrap();
+        assert!(!open.sealing_keyset().is_empty());
         assert_eq!(channel.last_event_sync.as_deref(), Some(boundary.as_str()));
         assert_eq!(
             count(&db, "SELECT COUNT(*) FROM ingress_events WHERE status = 'ok' AND delivery_id = 'bug-report:41'").await,
@@ -1429,12 +1503,12 @@ mod tests {
         );
         assert_eq!(*deleted_through.lock().unwrap(), vec![boundary]);
         assert!(channel.classical_retired_at.is_some());
-        assert_eq!(channel.private_key_encrypted, None);
+        assert_eq!(open.private_key(), None);
         assert_eq!(
             channel.public_key.as_deref(),
             Some(feed.public_key.as_str())
         );
-        assert!(channel.keys_intact());
+        assert_eq!(open.unreadable(), None);
         server.abort();
     }
 

@@ -295,19 +295,7 @@ pub async fn create_job_with_execution(
 }
 
 pub async fn insert_github_app(db: &LocalDb) {
-    db.write(|conn| {
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO github_app (id, app_id, private_key, installation_id)
-                 VALUES ('default', 123, ?1, 999)",
-                params![TEST_KEY],
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .unwrap();
+    cairn_core::github::credentials::testing::connect(db, 123, TEST_KEY, 999).await;
 }
 
 pub async fn create_project(db: &LocalDb, key: &str, repo_path: &str) -> String {

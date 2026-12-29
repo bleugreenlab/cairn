@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use cairn_common::workspace_teardown::export::{ExportError, SecretLocator};
+use cairn_common::workspace_teardown::export::ExportError;
 use cairn_core_base::threads::store;
 use cairn_db::{
     storage::{snapshot::SnapshotError, LocalDb, MaintenanceRead, TrackedConnection},
@@ -100,50 +100,6 @@ pub(super) async fn capture_main(db: &LocalDb, raw_dir: &Path) -> Result<Capture
             Err(ExportError::Capture)
         }
     }
-}
-
-pub(super) async fn collect_stored_jwts(
-    db: &CapturedDb,
-    seed: &mut ExportScrubSeed,
-) -> Result<(), ExportError> {
-    use cairn_core_base::account::jwt::decrypt_jwt_from_storage;
-    use zeroize::Zeroizing;
-
-    let mut rows = db
-        .source
-        .conn()
-        .query(
-            "SELECT CASE WHEN length(jwt_encrypted) <= 131072
-                         THEN jwt_encrypted ELSE '' END
-             FROM account WHERE jwt_encrypted IS NOT NULL
-             UNION ALL
-             SELECT CASE WHEN length(jwt_encrypted) <= 131072
-                         THEN jwt_encrypted ELSE '' END
-             FROM anon_device WHERE jwt_encrypted IS NOT NULL
-             LIMIT 4097",
-            (),
-        )
-        .await
-        .map_err(|_| export_failure("query_stored_credentials", ExportError::scrub()))?;
-    let read_error = |_| export_failure("read_stored_credentials", ExportError::scrub());
-    let mut count = 0;
-    while let Some(row) = rows.next().await.map_err(read_error)? {
-        count += 1;
-        if count > 4096 {
-            return Err(export_failure(
-                "stored_credentials_limit",
-                ExportError::scrub(),
-            ));
-        }
-        let encrypted: String = row.get(0).map_err(read_error)?;
-        let jwt = Zeroizing::new(
-            decrypt_jwt_from_storage(&encrypted)
-                .map_err(|_| export_failure("decrypt_stored_credential", ExportError::scrub()))?,
-        );
-        seed.add_credential(&SecretLocator::StoredAccountToken, jwt.as_bytes())
-            .map_err(|error| export_failure("register_stored_credential_for_scrub", error))?;
-    }
-    Ok(())
 }
 
 pub(super) async fn capture_threads(

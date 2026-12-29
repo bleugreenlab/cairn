@@ -46,21 +46,20 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
     let live_digest = format!("{:x}", Sha256::digest(live_only));
     let anon_jwt = "moonlit fixture stencil q8";
     let account_jwt = "paper fixture note k39";
-    let encrypt = cairn_core_base::account::jwt::encrypt_jwt_for_storage;
+    cairn_core::security::secret_store::open_for_test();
+    orch.anon_device_manager
+        .store_token_for_test(anon_jwt)
+        .await;
     db.execute(
-        "INSERT INTO anon_device (device_id, jwt_encrypted, jwt_expires_at, created_at, updated_at)
-         VALUES ('anon-export', ?1, 1, 1, 1)",
-        (encrypt(anon_jwt).unwrap(),),
+        "INSERT INTO account (user_id, email, name, device_id, connected_at, updated_at)
+         VALUES ('account-export', 'fixture@example.test', 'Fixture', 'account-device', 1, 1)",
+        (),
     )
     .await
     .unwrap();
-    db.execute(
-        "INSERT INTO account (user_id, email, name, device_id, jwt_encrypted, jwt_expires_at, connected_at, updated_at)
-         VALUES ('account-export', 'fixture@example.test', 'Fixture', 'account-device', ?1, 1, 1, 1)",
-        (encrypt(account_jwt).unwrap(),),
-    )
-    .await
-    .unwrap();
+    orch.account_manager
+        .store_token_for_test(account_jwt, 3600)
+        .await;
     let mut credentials = cairn_core::credentials::CredentialStore {
         user_id: "export-fixture".into(),
         accounts: Vec::new(),

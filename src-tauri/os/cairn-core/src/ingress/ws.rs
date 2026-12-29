@@ -167,13 +167,17 @@ pub(crate) async fn maintain(orch: Orchestrator, relay_url: String, doorbell: Ar
     let mut backoff = RECONNECT_MIN;
     let mut short_connections = 0_u32;
     loop {
-        let channel = channel::get_relay_channel(&orch.db.local)
+        let open = channel::get_relay_channel(&orch.db.local)
             .await
+            .and_then(|channel| channel.open())
             .unwrap_or_else(|error| {
                 log::warn!("relay doorbell could not read the channel: {error}");
-                channel::RelayChannel::default()
+                None
             });
-        let Some((channel_id, secret)) = channel.credentials() else {
+        let Some((channel_id, secret)) = open
+            .as_ref()
+            .and_then(|open| Some((open.channel_id.as_str(), open.secret()?)))
+        else {
             tokio::select! {
                 _ = relay.channel_changed() => {}
                 _ = tokio::time::sleep(RECONNECT_MAX) => {}
@@ -239,7 +243,6 @@ pub(crate) async fn maintain(orch: Orchestrator, relay_url: String, doorbell: Ar
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::crypto;
     use axum::{
         extract::{
             ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade},
@@ -400,22 +403,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (public_key, private_key) = crate::ingress::seal::generate_keypair();
-        let encrypted =
-            crypto::encrypt_private_key(&private_key, &crypto::get_machine_id()).unwrap();
+        let (public_key, _) = channel::testing::connect(&db, "ch-1", SECRET).await;
         let cursor = cursor.map(str::to_string);
-        channel::update_relay_channel(&db, {
-            let public_key = public_key.clone();
-            move |channel| {
-                channel.channel_id = Some("ch-1".into());
-                channel.secret = Some(SECRET.into());
-                channel.public_key = Some(public_key);
-                channel.private_key_encrypted = Some(encrypted);
-                channel.last_event_sync = cursor;
-            }
-        })
-        .await
-        .unwrap();
+        channel::update_relay_channel(&db, move |channel| channel.last_event_sync = cursor)
+            .await
+            .unwrap();
         (orch, db, public_key)
     }
 
@@ -630,9 +622,7 @@ mod tests {
             async || doorbell.is_connected(),
         )
         .await;
-        channel::update_relay_channel(&db, |channel| channel.channel_id = Some("ch-new".into()))
-            .await
-            .unwrap();
+        channel::testing::connect(&db, "ch-new", SECRET).await;
         orch.relay.notify_channel_changed();
         eventually(
             "the doorbell moves to ch-new",

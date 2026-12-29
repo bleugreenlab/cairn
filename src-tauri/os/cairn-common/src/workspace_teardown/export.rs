@@ -21,7 +21,6 @@ pub enum SecretLocator {
     ProviderAccount { label: String },
     OperatorSecret,
     SecretStoreSlot { slot: String },
-    StoredAccountToken,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

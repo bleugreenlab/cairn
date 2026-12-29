@@ -408,7 +408,11 @@ impl OrchestratorBuilder {
             fs: services.fs.clone(),
             pty_factory: services.pty_factory.clone(),
         });
-        let account_manager = Arc::new(AccountManager::new(db.clone(), services.emitter.clone()));
+        let account_manager = Arc::new(
+            AccountManager::new(db.clone(), services.emitter.clone()).with_tokens(Arc::new(
+                crate::security::broker::store::BrokerAccountTokens,
+            )),
+        );
         let notifier = Notifier::new(services.emitter.clone());
         let recent_turn_end_check_requests = Arc::new(Mutex::new(HashMap::new()));
 
@@ -720,8 +724,16 @@ impl OrchestratorBuilder {
                     crate::security::broker::store::BrokerInstallationSecrets {
                         issuer: self.api_config.base_url().to_owned(),
                     },
+                ))
+                .with_tokens(Arc::new(
+                    crate::security::broker::store::BrokerAccountTokens,
                 )),
         );
+        // WHY: `device_id` is synchronous and creates a missing row. Once background tasks run, it
+        // could wait for a write lock held by a task of the very thread it blocks.
+        if let Err(error) = anon_device_manager.resolve_device_id_blocking() {
+            log::warn!("this installation's device id is not resolved yet: {error}");
+        }
         let fleet = crate::fleet::Fleet::with_residency_route_path(
             self.config_dir.join("build-slot-residency-routes.json"),
         )
@@ -3083,7 +3095,10 @@ impl Orchestrator {
         let orch = self.clone();
         let anon = self.anon_device_manager.clone();
         cairn_common::task::spawn(async move {
+            const STORE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+            let mut store = crate::security::secret_store::changes();
             loop {
+                store.borrow_and_update();
                 let gateway = cairn_models::types::embedding::CAIRN_GATEWAY_KEY;
                 let gateway_requested = orch.embedding_selection().is_some_and(|selection| {
                     selection
@@ -3092,7 +3107,14 @@ impl Orchestrator {
                 });
                 let needs_activation =
                     gateway_requested && anon.get_anon_jwt().ok().flatten().is_none();
-                anon.ensure_registered().await;
+                if let Err(error) = anon.ensure_registered().await {
+                    log::debug!("this device's registration waits for the secret store: {error}");
+                    tokio::select! {
+                        _ = store.changed() => {}
+                        _ = tokio::time::sleep(STORE_RETRY) => {}
+                    }
+                    continue;
+                }
                 if needs_activation && anon.get_anon_jwt().ok().flatten().is_some() {
                     orch.retry_workspace_embedding_for(
                         cairn_models::types::embedding::CAIRN_GATEWAY_KEY,
@@ -3993,6 +4015,8 @@ impl Orchestrator {
             self.db.local.clone(),
             move || {
                 adopting.adopt_web_provider_credentials();
+                adopting.relay.notify_channel_changed();
+                adopting.relay.notify_repaired();
                 adopting.retry_workspace_embedding_for(
                     cairn_models::types::catalog::INFERENCE_BACKEND_KEY,
                 );

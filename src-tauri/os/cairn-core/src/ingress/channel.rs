@@ -6,9 +6,9 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, Notify};
 use zeroize::Zeroizing;
 
+use super::relay_keys::{self, KeyKind};
 use super::seal::{self, SealingKeyset};
 use super::EndpointRecord;
-use crate::github::crypto;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -80,15 +80,17 @@ impl RelaySignals {
     }
 }
 
+pub const SECRET_UNREADABLE: &str = "relay_secret_unreadable";
+pub const KEY_UNREADABLE: &str = "relay_key_unreadable";
+
+// WHY: the row names its secrets (the channel id names the channel secret, each public key names
+// its private half) and never holds one, so no write of the row can lose a value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayChannel {
     pub channel_id: Option<String>,
-    pub secret: Option<String>,
     pub public_key: Option<String>,
-    pub private_key_encrypted: Option<String>,
     pub key_rotated_at: Option<String>,
     pub pending_public_key: Option<String>,
-    pub pending_private_key_encrypted: Option<String>,
     pub last_event_sync: Option<String>,
     pub drained_at: Option<String>,
     pub health_state: Option<String>,
@@ -101,9 +103,7 @@ pub struct RelayChannel {
     pub last_successful_delivery_at: Option<String>,
     pub undeliverable_since_healthy: i64,
     pub sealing_public_key: Option<String>,
-    pub sealing_seed_encrypted: Option<String>,
     pub pending_sealing_public_key: Option<String>,
-    pub pending_sealing_seed_encrypted: Option<String>,
     pub sealing_registered_at: Option<String>,
     pub sealing_boundary: Option<String>,
     pub classical_retired_at: Option<String>,
@@ -111,67 +111,170 @@ pub struct RelayChannel {
 }
 
 impl RelayChannel {
-    pub fn credentials(&self) -> Option<(&str, &str)> {
-        Some((self.channel_id.as_deref()?, self.secret.as_deref()?))
-    }
-
-    pub fn intact_private_key(&self) -> Option<Zeroizing<String>> {
-        open_keypair(
-            self.public_key.as_deref()?,
-            self.private_key_encrypted.as_deref()?,
-        )
-    }
-
-    pub fn intact_sealing_seed(&self) -> Option<Zeroizing<String>> {
-        open_sealing_key(
-            self.sealing_public_key.as_deref()?,
-            self.sealing_seed_encrypted.as_deref()?,
-        )
-    }
-
-    fn intact_pending_sealing_seed(&self) -> Option<Zeroizing<String>> {
-        open_sealing_key(
-            self.pending_sealing_public_key.as_deref()?,
-            self.pending_sealing_seed_encrypted.as_deref()?,
-        )
-    }
-
-    pub fn sealing_keyset(&self) -> SealingKeyset {
-        let seeds = [
-            self.intact_sealing_seed(),
-            self.intact_pending_sealing_seed(),
-        ];
-        SealingKeyset::from_seeds(seeds.iter().flatten().map(|seed| seed.as_str()))
-    }
-
     pub fn is_hybrid(&self) -> bool {
         self.sealing_registered_at.is_some()
     }
 
-    pub fn keys_intact(&self) -> bool {
-        let classical = self.classical_retired_at.is_some() || self.intact_private_key().is_some();
-        classical && (!self.is_hybrid() || self.intact_sealing_seed().is_some())
+    fn classical_key(&self) -> Option<&str> {
+        match self.classical_retired_at {
+            Some(_) => None,
+            None => self.public_key.as_deref(),
+        }
+    }
+
+    pub(crate) fn named_keys(&self) -> Vec<(KeyKind, &str)> {
+        [
+            (KeyKind::X25519, self.classical_key()),
+            (KeyKind::X25519, self.pending_public_key.as_deref()),
+            (KeyKind::Sealing, self.sealing_public_key.as_deref()),
+            (KeyKind::Sealing, self.pending_sealing_public_key.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, public_key)| Some((kind, public_key?)))
+        .collect()
+    }
+
+    // WHY: `Err` is a store that cannot answer yet, and the caller retries. Nothing may register,
+    // rotate or report a loss from it.
+    pub fn open(&self) -> Result<Option<OpenChannel>, String> {
+        let Some(channel_id) = self.channel_id.clone() else {
+            return Ok(None);
+        };
+        let key = |kind, public_key: Option<&str>| match public_key {
+            Some(public_key) => {
+                Ok::<_, String>(match relay_keys::read_key(&channel_id, kind, public_key)? {
+                    Some(private) => Key::Held(private),
+                    None => Key::Unreadable,
+                })
+            }
+            None => Ok(Key::NotNamed),
+        };
+        Ok(Some(OpenChannel {
+            secret: relay_keys::read_secret(&channel_id)?,
+            x25519: key(KeyKind::X25519, self.classical_key())?,
+            pending_x25519: key(KeyKind::X25519, self.pending_public_key.as_deref())?,
+            sealing: key(KeyKind::Sealing, self.sealing_public_key.as_deref())?,
+            pending_sealing: key(KeyKind::Sealing, self.pending_sealing_public_key.as_deref())?,
+            channel_id,
+        }))
     }
 }
 
-fn open_keypair(public_key: &str, private_key_encrypted: &str) -> Option<Zeroizing<String>> {
-    let private =
-        crypto::decrypt_private_key(private_key_encrypted, &crypto::get_machine_id()).ok()?;
-    (seal::public_key_for_private(&private).ok()? == public_key).then_some(private)
+enum Key {
+    NotNamed,
+    Unreadable,
+    Held(Zeroizing<String>),
 }
 
-fn open_sealing_key(public_key: &str, seed_encrypted: &str) -> Option<Zeroizing<String>> {
-    let seed = crypto::decrypt_private_key(seed_encrypted, &crypto::get_machine_id()).ok()?;
-    (seal::sealing_public_key(&seed).ok()? == public_key).then_some(seed)
+impl Key {
+    fn held(&self) -> Option<&str> {
+        match self {
+            Self::Held(private) => Some(private),
+            Self::NotNamed | Self::Unreadable => None,
+        }
+    }
 }
 
-const COLUMNS: &str = "channel_id, secret, public_key, private_key_encrypted, key_rotated_at,
-     pending_public_key, pending_private_key_encrypted, last_event_sync, health_state,
-     health_reason, first_failure_at, last_failure_at, consecutive_failures,
-     failing_event_id, failing_event_at, last_successful_delivery_at,
-     undeliverable_since_healthy, drained_at, sealing_public_key, sealing_seed_encrypted,
-     pending_sealing_public_key, pending_sealing_seed_encrypted, sealing_registered_at,
-     sealing_boundary, classical_retired_at, downgrades_passed_through";
+// WHY: no Debug: it holds plaintext.
+pub struct OpenChannel {
+    pub channel_id: String,
+    secret: Option<Zeroizing<String>>,
+    x25519: Key,
+    pending_x25519: Key,
+    sealing: Key,
+    pending_sealing: Key,
+}
+
+impl OpenChannel {
+    pub fn secret(&self) -> Option<&str> {
+        self.secret.as_ref().map(|secret| secret.as_str())
+    }
+
+    pub fn private_key(&self) -> Option<&str> {
+        self.x25519.held()
+    }
+
+    pub fn sealing_keyset(&self) -> SealingKeyset {
+        SealingKeyset::from_seeds(
+            [self.sealing.held(), self.pending_sealing.held()]
+                .into_iter()
+                .flatten(),
+        )
+    }
+
+    fn has_no_keys(&self) -> bool {
+        matches!(self.x25519, Key::NotNamed) && matches!(self.sealing, Key::NotNamed)
+    }
+
+    pub(crate) fn unreadable(&self) -> Option<Unreadable> {
+        if self.secret.is_none() {
+            Some(Unreadable::Secret)
+        } else if matches!(self.x25519, Key::Unreadable) || matches!(self.sealing, Key::Unreadable)
+        {
+            Some(Unreadable::Key)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unreadable {
+    Secret,
+    Key,
+}
+
+impl Unreadable {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Secret => "This install's relay channel secret cannot be read, so it needs replacing: re-register the channel in Settings, Event endpoints",
+            Self::Key => "This install's relay key cannot be read, so it needs replacing: repair the key in Settings, Event endpoints",
+        }
+    }
+
+    // WHY: these are the states whose settings controls fix them: a rejected channel offers
+    // re-registering, and a key mismatch offers repair.
+    fn health(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Secret => ("unauthorized", SECRET_UNREADABLE),
+            Self::Key => ("key_mismatch", KEY_UNREADABLE),
+        }
+    }
+}
+
+pub(crate) async fn mark_unreadable(db: &LocalDb, what: Unreadable) -> Result<(), String> {
+    let (state, reason) = what.health();
+    let now = chrono::Utc::now().to_rfc3339();
+    db.execute(
+        "UPDATE relay_channel
+            SET health_state = ?1, health_reason = ?2,
+                first_failure_at = COALESCE(first_failure_at, ?3), last_failure_at = ?3
+          WHERE id = 'default' AND health_reason IS NOT ?2",
+        params![state, reason, now],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn clear_unreadable(db: &LocalDb) -> Result<(), String> {
+    db.execute(
+        "UPDATE relay_channel
+            SET health_state = 'healthy', health_reason = NULL,
+                first_failure_at = NULL, last_failure_at = NULL
+          WHERE id = 'default' AND health_reason IN (?1, ?2)",
+        params![SECRET_UNREADABLE, KEY_UNREADABLE],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+const COLUMNS: &str = "channel_id, public_key, key_rotated_at, pending_public_key,
+     last_event_sync, health_state, health_reason, first_failure_at, last_failure_at,
+     consecutive_failures, failing_event_id, failing_event_at, last_successful_delivery_at,
+     undeliverable_since_healthy, drained_at, sealing_public_key, pending_sealing_public_key,
+     sealing_registered_at, sealing_boundary, classical_retired_at, downgrades_passed_through";
 
 pub async fn get_relay_channel(db: &LocalDb) -> Result<RelayChannel, String> {
     let channel = db
@@ -181,51 +284,32 @@ pub async fn get_relay_channel(db: &LocalDb) -> Result<RelayChannel, String> {
             |row| {
                 Ok(RelayChannel {
                     channel_id: row.opt_text(0)?,
-                    secret: row.opt_text(1)?,
-                    public_key: row.opt_text(2)?,
-                    private_key_encrypted: row.opt_text(3)?,
-                    key_rotated_at: row.opt_text(4)?,
-                    pending_public_key: row.opt_text(5)?,
-                    pending_private_key_encrypted: row.opt_text(6)?,
-                    last_event_sync: row.opt_text(7)?,
-                    health_state: row.opt_text(8)?,
-                    health_reason: row.opt_text(9)?,
-                    first_failure_at: row.opt_text(10)?,
-                    last_failure_at: row.opt_text(11)?,
-                    consecutive_failures: row.opt_i64(12)?,
-                    failing_event_id: row.opt_text(13)?,
-                    failing_event_at: row.opt_text(14)?,
-                    last_successful_delivery_at: row.opt_text(15)?,
-                    undeliverable_since_healthy: row.opt_i64(16)?.unwrap_or(0),
-                    drained_at: row.opt_text(17)?,
-                    sealing_public_key: row.opt_text(18)?,
-                    sealing_seed_encrypted: row.opt_text(19)?,
-                    pending_sealing_public_key: row.opt_text(20)?,
-                    pending_sealing_seed_encrypted: row.opt_text(21)?,
-                    sealing_registered_at: row.opt_text(22)?,
-                    sealing_boundary: row.opt_text(23)?,
-                    classical_retired_at: row.opt_text(24)?,
-                    downgrades_passed_through: row.opt_text(25)?,
+                    public_key: row.opt_text(1)?,
+                    key_rotated_at: row.opt_text(2)?,
+                    pending_public_key: row.opt_text(3)?,
+                    last_event_sync: row.opt_text(4)?,
+                    health_state: row.opt_text(5)?,
+                    health_reason: row.opt_text(6)?,
+                    first_failure_at: row.opt_text(7)?,
+                    last_failure_at: row.opt_text(8)?,
+                    consecutive_failures: row.opt_i64(9)?,
+                    failing_event_id: row.opt_text(10)?,
+                    failing_event_at: row.opt_text(11)?,
+                    last_successful_delivery_at: row.opt_text(12)?,
+                    undeliverable_since_healthy: row.opt_i64(13)?.unwrap_or(0),
+                    drained_at: row.opt_text(14)?,
+                    sealing_public_key: row.opt_text(15)?,
+                    pending_sealing_public_key: row.opt_text(16)?,
+                    sealing_registered_at: row.opt_text(17)?,
+                    sealing_boundary: row.opt_text(18)?,
+                    classical_retired_at: row.opt_text(19)?,
+                    downgrades_passed_through: row.opt_text(20)?,
                 })
             },
         )
         .await
         .map_err(|error| error.to_string())?;
-    let mut channel = channel.unwrap_or_default();
-    channel.secret = channel.secret.take().and_then(|value| {
-        match crypto::decrypt_at_rest(
-            &value,
-            &crypto::get_machine_id(),
-            crypto::RELAY_SECRET_DOMAIN,
-        ) {
-            Ok(plaintext) => Some(plaintext),
-            Err(error) => {
-                log::warn!("Failed to decrypt relay_channel.secret: {error}");
-                None
-            }
-        }
-    });
-    Ok(channel)
+    Ok(channel.unwrap_or_default())
 }
 
 pub async fn update_relay_channel<F>(db: &LocalDb, update_fn: F) -> Result<(), String>
@@ -234,31 +318,17 @@ where
 {
     let mut channel = get_relay_channel(db).await?;
     update_fn(&mut channel);
-    let secret = channel
-        .secret
-        .as_deref()
-        .map(|secret| {
-            crypto::encrypt_at_rest(
-                secret,
-                &crypto::get_machine_id(),
-                crypto::RELAY_SECRET_DOMAIN,
-            )
-        })
-        .transpose()?;
     let now = chrono::Utc::now().timestamp();
     db.execute(
         format!(
             "INSERT INTO relay_channel (id, {COLUMNS}, created_at, updated_at)
              VALUES ('default', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                     ?15, ?16, ?17, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?18, ?18)
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22)
              ON CONFLICT(id) DO UPDATE SET
                 channel_id = excluded.channel_id,
-                secret = excluded.secret,
                 public_key = excluded.public_key,
-                private_key_encrypted = excluded.private_key_encrypted,
                 key_rotated_at = excluded.key_rotated_at,
                 pending_public_key = excluded.pending_public_key,
-                pending_private_key_encrypted = excluded.pending_private_key_encrypted,
                 last_event_sync = excluded.last_event_sync,
                 health_state = excluded.health_state,
                 health_reason = excluded.health_reason,
@@ -271,9 +341,7 @@ where
                 undeliverable_since_healthy = excluded.undeliverable_since_healthy,
                 drained_at = excluded.drained_at,
                 sealing_public_key = excluded.sealing_public_key,
-                sealing_seed_encrypted = excluded.sealing_seed_encrypted,
                 pending_sealing_public_key = excluded.pending_sealing_public_key,
-                pending_sealing_seed_encrypted = excluded.pending_sealing_seed_encrypted,
                 sealing_registered_at = excluded.sealing_registered_at,
                 sealing_boundary = excluded.sealing_boundary,
                 classical_retired_at = excluded.classical_retired_at,
@@ -282,12 +350,9 @@ where
         ),
         params![
             channel.channel_id,
-            secret,
             channel.public_key,
-            channel.private_key_encrypted,
             channel.key_rotated_at,
             channel.pending_public_key,
-            channel.pending_private_key_encrypted,
             channel.last_event_sync,
             channel.health_state,
             channel.health_reason,
@@ -298,16 +363,14 @@ where
             channel.failing_event_at,
             channel.last_successful_delivery_at,
             channel.undeliverable_since_healthy,
-            now,
             channel.drained_at,
             channel.sealing_public_key,
-            channel.sealing_seed_encrypted,
             channel.pending_sealing_public_key,
-            channel.pending_sealing_seed_encrypted,
             channel.sealing_registered_at,
             channel.sealing_boundary,
             channel.classical_retired_at,
             channel.downgrades_passed_through,
+            now,
         ],
     )
     .await
@@ -358,6 +421,9 @@ pub async fn delete_relay_channel(db: &LocalDb, signals: &RelaySignals) -> Resul
         .await
         .map_err(|error| error.to_string())?;
     signals.notify_channel_changed();
+    relay_keys::forget_all().unwrap_or_else(|error| {
+        log::warn!("the removed relay channel's stored keys could not be deleted: {error}")
+    });
     Ok(())
 }
 
@@ -365,9 +431,7 @@ pub fn relay_channel_status(channel: &RelayChannel) -> crate::models::EventDeliv
     let channel = channel.clone();
     crate::models::EventDeliveryStatus {
         configured: channel.channel_id.is_some()
-            && channel.public_key.is_some()
-            && (channel.private_key_encrypted.is_some()
-                || channel.sealing_seed_encrypted.is_some()),
+            && (channel.classical_key().is_some() || channel.sealing_public_key.is_some()),
         last_event_sync: channel.last_event_sync,
         health_state: channel
             .health_state
@@ -383,25 +447,50 @@ pub fn relay_channel_status(channel: &RelayChannel) -> crate::models::EventDeliv
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Usable {
+    Yes,
+    NeverKeyed,
+    NotRegistered,
+}
+
+// WHY: a channel whose secret or key cannot be read is an error, never a reason to register or
+// rotate. Either would orphan endpoints or lose events, so the operator decides.
+async fn usable(db: &LocalDb, channel: &RelayChannel) -> Result<Usable, String> {
+    let Some(open) = channel.open()? else {
+        return Ok(Usable::NotRegistered);
+    };
+    if let Some(unreadable) = open.unreadable() {
+        mark_unreadable(db, unreadable).await?;
+        return Err(unreadable.message().to_string());
+    }
+    Ok(if open.has_no_keys() {
+        Usable::NeverKeyed
+    } else {
+        Usable::Yes
+    })
+}
+
 pub async fn ensure(
     db: &LocalDb,
     signals: &RelaySignals,
     relay_url: &str,
 ) -> Result<RelayChannel, String> {
     let channel = get_relay_channel(db).await?;
-    if channel.credentials().is_some() && channel.keys_intact() {
+    if usable(db, &channel).await? == Usable::Yes {
         return Ok(channel);
     }
     let _relay_operation = signals.operation_lock().lock().await;
     let channel = get_relay_channel(db).await?;
-    if channel.credentials().is_some() {
-        if channel.keys_intact() {
-            return Ok(channel);
+    match usable(db, &channel).await? {
+        Usable::Yes => return Ok(channel),
+        Usable::NeverKeyed => {
+            repair_locked(db, signals, relay_url).await?;
+            return get_relay_channel(db).await;
         }
-        repair_locked(db, signals, relay_url).await?;
-        return get_relay_channel(db).await;
+        Usable::NotRegistered => {}
     }
-    let fresh = register(relay_url).await?.into_channel();
+    let fresh = register(relay_url).await?.into_channel()?;
     update_relay_channel(db, move |channel| *channel = fresh).await?;
     signals.notify_channel_changed();
     get_relay_channel(db).await
@@ -444,7 +533,7 @@ pub async fn reregister(
     }
     let registered = register(relay_url).await?;
     let channel_id = registered.channel_id.clone();
-    let fresh = registered.into_channel();
+    let fresh = registered.into_channel()?;
     update_relay_channel(db, move |channel| *channel = fresh).await?;
     let orphaned = super::retire_endpoints_off_channel(db, &channel_id).await?;
     drop(relay_operation);
@@ -458,63 +547,64 @@ pub async fn reregister(
 
 struct Registration {
     channel_id: String,
-    secret: String,
+    secret: Zeroizing<String>,
     keys: KeyChoice,
+    private_key: Zeroizing<String>,
+    sealing_seed: Zeroizing<String>,
     sealing_confirmed: bool,
 }
 
 impl Registration {
-    fn into_channel(self) -> RelayChannel {
+    // WHY: every value is stored before the row that names it is written.
+    fn into_channel(self) -> Result<RelayChannel, String> {
+        relay_keys::store_secret(&self.channel_id, &self.secret)?;
+        relay_keys::store_key(
+            &self.channel_id,
+            KeyKind::X25519,
+            &self.keys.public_key,
+            &self.private_key,
+        )?;
+        relay_keys::store_key(
+            &self.channel_id,
+            KeyKind::Sealing,
+            &self.keys.sealing_public_key,
+            &self.sealing_seed,
+        )?;
         let now = chrono::Utc::now().to_rfc3339();
         let mut channel = RelayChannel {
             channel_id: Some(self.channel_id),
-            secret: Some(self.secret),
             public_key: Some(self.keys.public_key),
-            private_key_encrypted: self.keys.private_key_encrypted,
             key_rotated_at: Some(now.clone()),
             ..RelayChannel::default()
         };
         place_sealing_key(
             &mut channel,
             self.keys.sealing_public_key,
-            self.keys.sealing_seed_encrypted,
             self.sealing_confirmed,
             None,
             &now,
         );
-        channel
+        Ok(channel)
     }
 }
 
 fn place_sealing_key(
     channel: &mut RelayChannel,
     public_key: String,
-    seed_encrypted: String,
     confirmed: bool,
     boundary: Option<String>,
     now: &str,
 ) {
     if confirmed {
         channel.sealing_public_key = Some(public_key);
-        channel.sealing_seed_encrypted = Some(seed_encrypted);
         channel.pending_sealing_public_key = None;
-        channel.pending_sealing_seed_encrypted = None;
         if channel.sealing_registered_at.is_none() {
             channel.sealing_registered_at = Some(now.to_string());
             channel.sealing_boundary = boundary;
         }
     } else {
         channel.pending_sealing_public_key = Some(public_key);
-        channel.pending_sealing_seed_encrypted = Some(seed_encrypted);
     }
-}
-
-fn new_sealing_key() -> Result<(String, String), String> {
-    let seed = seal::generate_sealing_seed();
-    Ok((
-        seal::sealing_public_key(&seed)?,
-        crypto::encrypt_private_key(&seed, &crypto::get_machine_id())?,
-    ))
 }
 
 fn confirms(echoed: Option<&str>, sealing_public_key: &str) -> bool {
@@ -531,16 +621,13 @@ fn key_body(keys: &KeyChoice) -> serde_json::Value {
 }
 
 async fn register(relay_url: &str) -> Result<Registration, String> {
+    relay_keys::check_ready()?;
     let (public_key, private_key) = seal::generate_keypair();
-    let private_key_encrypted =
-        crypto::encrypt_private_key(&private_key, &crypto::get_machine_id())?;
-    let (sealing_public_key, sealing_seed_encrypted) = new_sealing_key()?;
+    let sealing_seed = seal::generate_sealing_seed();
     let keys = KeyChoice {
         public_key,
-        private_key_encrypted: Some(private_key_encrypted),
         x25519_rotated: false,
-        sealing_public_key,
-        sealing_seed_encrypted,
+        sealing_public_key: seal::sealing_public_key(&sealing_seed)?,
         sealing_rotated: false,
     };
     let response = super::relay_client()
@@ -570,8 +657,10 @@ async fn register(relay_url: &str) -> Result<Registration, String> {
     let sealing_confirmed = confirms(channel.sealing_key_id.as_deref(), &keys.sealing_public_key);
     Ok(Registration {
         channel_id: channel.channel_id,
-        secret: channel.secret,
+        secret: Zeroizing::new(channel.secret),
         keys,
+        private_key,
+        sealing_seed,
         sealing_confirmed,
     })
 }
@@ -591,92 +680,65 @@ struct RotationCursor {
 
 struct KeyChoice {
     public_key: String,
-    private_key_encrypted: Option<String>,
     x25519_rotated: bool,
     sealing_public_key: String,
-    sealing_seed_encrypted: String,
     sealing_rotated: bool,
 }
 
-async fn choose_keys(db: &LocalDb, channel: &RelayChannel) -> Result<KeyChoice, String> {
+async fn choose_keys(
+    db: &LocalDb,
+    channel: &RelayChannel,
+    open: &OpenChannel,
+) -> Result<KeyChoice, String> {
     let mut new_pending_x25519 = None;
-    let (public_key, private_key_encrypted, x25519_rotated) =
-        if channel.classical_retired_at.is_some() {
-            let public_key = match &channel.public_key {
-                Some(public_key) => public_key.clone(),
-                None => seal::generate_keypair().0,
-            };
-            (public_key, None, false)
-        } else if let (Some(_), Some(public_key), Some(encrypted)) = (
-            channel.intact_private_key(),
-            &channel.public_key,
-            &channel.private_key_encrypted,
-        ) {
-            (public_key.clone(), Some(encrypted.clone()), false)
-        } else if let (Some(public_key), Some(encrypted)) = (
-            &channel.pending_public_key,
-            &channel.pending_private_key_encrypted,
-        ) {
-            if open_keypair(public_key, encrypted).is_some() {
-                (public_key.clone(), Some(encrypted.clone()), true)
-            } else {
-                let (public_key, private_key) = seal::generate_keypair();
-                let encrypted =
-                    crypto::encrypt_private_key(&private_key, &crypto::get_machine_id())?;
-                new_pending_x25519 = Some((public_key.clone(), encrypted.clone()));
-                (public_key, Some(encrypted), true)
-            }
-        } else {
+    let (public_key, x25519_rotated) = match (&channel.public_key, &channel.pending_public_key) {
+        (Some(public_key), _) if channel.classical_retired_at.is_some() => {
+            (public_key.clone(), false)
+        }
+        (None, _) if channel.classical_retired_at.is_some() => (seal::generate_keypair().0, false),
+        (Some(public_key), _) if open.x25519.held().is_some() => (public_key.clone(), false),
+        (_, Some(pending)) if open.pending_x25519.held().is_some() => (pending.clone(), true),
+        _ => {
             let (public_key, private_key) = seal::generate_keypair();
-            let encrypted = crypto::encrypt_private_key(&private_key, &crypto::get_machine_id())?;
-            new_pending_x25519 = Some((public_key.clone(), encrypted.clone()));
-            (public_key, Some(encrypted), true)
-        };
+            relay_keys::store_key(&open.channel_id, KeyKind::X25519, &public_key, &private_key)?;
+            new_pending_x25519 = Some(public_key.clone());
+            (public_key, true)
+        }
+    };
 
     let mut new_pending_sealing = None;
-    let (sealing_public_key, sealing_seed_encrypted, sealing_rotated) = match (
-        channel.intact_sealing_seed(),
+    let (sealing_public_key, sealing_rotated) = match (
         &channel.sealing_public_key,
-        &channel.sealing_seed_encrypted,
+        &channel.pending_sealing_public_key,
     ) {
-        (Some(_), Some(public_key), Some(encrypted)) => {
-            (public_key.clone(), encrypted.clone(), false)
+        (Some(public_key), _) if open.sealing.held().is_some() => (public_key.clone(), false),
+        (_, Some(pending)) if open.pending_sealing.held().is_some() => {
+            (pending.clone(), channel.is_hybrid())
         }
-        _ => match (
-            channel.intact_pending_sealing_seed(),
-            &channel.pending_sealing_public_key,
-            &channel.pending_sealing_seed_encrypted,
-        ) {
-            (Some(_), Some(public_key), Some(encrypted)) => {
-                (public_key.clone(), encrypted.clone(), channel.is_hybrid())
-            }
-            _ => {
-                let (public_key, encrypted) = new_sealing_key()?;
-                new_pending_sealing = Some((public_key.clone(), encrypted.clone()));
-                (public_key, encrypted, channel.is_hybrid())
-            }
-        },
+        _ => {
+            let seed = seal::generate_sealing_seed();
+            let public_key = seal::sealing_public_key(&seed)?;
+            relay_keys::store_key(&open.channel_id, KeyKind::Sealing, &public_key, &seed)?;
+            new_pending_sealing = Some(public_key.clone());
+            (public_key, channel.is_hybrid())
+        }
     };
 
     if new_pending_x25519.is_some() || new_pending_sealing.is_some() {
         update_relay_channel(db, move |channel| {
-            if let Some((public_key, encrypted)) = new_pending_x25519 {
+            if let Some(public_key) = new_pending_x25519 {
                 channel.pending_public_key = Some(public_key);
-                channel.pending_private_key_encrypted = Some(encrypted);
             }
-            if let Some((public_key, encrypted)) = new_pending_sealing {
+            if let Some(public_key) = new_pending_sealing {
                 channel.pending_sealing_public_key = Some(public_key);
-                channel.pending_sealing_seed_encrypted = Some(encrypted);
             }
         })
         .await?;
     }
     Ok(KeyChoice {
         public_key,
-        private_key_encrypted,
         x25519_rotated,
         sealing_public_key,
-        sealing_seed_encrypted,
         sealing_rotated,
     })
 }
@@ -723,13 +785,10 @@ fn record_keys(
 ) {
     let now = chrono::Utc::now().to_rfc3339();
     channel.public_key = Some(keys.public_key);
-    channel.private_key_encrypted = keys.private_key_encrypted;
     channel.pending_public_key = None;
-    channel.pending_private_key_encrypted = None;
     place_sealing_key(
         channel,
         keys.sealing_public_key,
-        keys.sealing_seed_encrypted,
         confirmed,
         cursor.clone(),
         &now,
@@ -745,16 +804,15 @@ pub async fn repair(db: &LocalDb, signals: &RelaySignals, relay_url: &str) -> Re
     repair_locked(db, signals, relay_url).await
 }
 
-fn configured_credentials(channel: &RelayChannel) -> Result<(String, String), String> {
-    let channel_id = channel
-        .channel_id
-        .clone()
+fn configured(channel: &RelayChannel) -> Result<(OpenChannel, Zeroizing<String>), String> {
+    let open = channel
+        .open()?
         .ok_or_else(|| "The relay channel is not configured".to_string())?;
-    let secret = channel
+    let secret = open
         .secret
         .clone()
-        .ok_or_else(|| "The relay channel secret is not configured".to_string())?;
-    Ok((channel_id, secret))
+        .ok_or_else(|| Unreadable::Secret.message().to_string())?;
+    Ok((open, secret))
 }
 
 async fn repair_locked(
@@ -763,9 +821,9 @@ async fn repair_locked(
     relay_url: &str,
 ) -> Result<(), String> {
     let channel = get_relay_channel(db).await?;
-    let (channel_id, secret) = configured_credentials(&channel)?;
-    let keys = choose_keys(db, &channel).await?;
-    let (cursor, confirmed) = put_keys(relay_url, &channel_id, &secret, &keys).await?;
+    let (open, secret) = configured(&channel)?;
+    let keys = choose_keys(db, &channel, &open).await?;
+    let (cursor, confirmed) = put_keys(relay_url, &open.channel_id, &secret, &keys).await?;
     update_relay_channel(db, move |channel| {
         if channel.health_reason.as_deref() == Some(super::consume::DOWNGRADED_ENCRYPTION) {
             if let Some(through) = cursor.clone() {
@@ -794,12 +852,14 @@ pub(crate) async fn register_sealing_key_locked(
     if channel.is_hybrid() {
         return Ok(true);
     }
-    if channel.credentials().is_none() || channel.intact_private_key().is_none() {
+    let Some(open) = channel.open()? else {
         return Ok(false);
-    }
-    let (channel_id, secret) = configured_credentials(&channel)?;
-    let keys = choose_keys(db, &channel).await?;
-    let (cursor, confirmed) = put_keys(relay_url, &channel_id, &secret, &keys).await?;
+    };
+    let (Some(secret), Some(_)) = (open.secret(), open.private_key()) else {
+        return Ok(false);
+    };
+    let keys = choose_keys(db, &channel, &open).await?;
+    let (cursor, confirmed) = put_keys(relay_url, &open.channel_id, secret, &keys).await?;
     update_relay_channel(db, move |channel| {
         record_keys(channel, keys, cursor, confirmed)
     })
@@ -812,7 +872,8 @@ pub(crate) async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Re
     if !channel.is_hybrid() || channel.classical_retired_at.is_some() {
         return Ok(());
     }
-    let (channel_id, secret) = configured_credentials(&channel)?;
+    let (open, secret) = configured(&channel)?;
+    let channel_id = &open.channel_id;
     if let Some(boundary) = channel.sealing_boundary.as_deref() {
         let response = super::relay_client()
             .await?
@@ -822,7 +883,7 @@ pub(crate) async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Re
             ))
             .query(&[("through", boundary)])
             .timeout(REQUEST_TIMEOUT)
-            .bearer_auth(secret)
+            .bearer_auth(secret.as_str())
             .send()
             .await
             .map_err(|error| format!("Failed to delete classical relay events: {error}"))?;
@@ -834,12 +895,45 @@ pub(crate) async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Re
     }
     let now = chrono::Utc::now().to_rfc3339();
     update_relay_channel(db, move |channel| {
-        channel.private_key_encrypted = None;
         channel.pending_public_key = None;
-        channel.pending_private_key_encrypted = None;
         channel.classical_retired_at = Some(now);
     })
     .await
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use super::*;
+
+    pub use super::relay_keys::{store_key, store_secret, KeyKind};
+
+    pub async fn connect(
+        db: &LocalDb,
+        channel_id: &str,
+        secret: &str,
+    ) -> (String, Zeroizing<String>) {
+        crate::security::secret_store::open_for_test();
+        let (public_key, private_key) = seal::generate_keypair();
+        store_secret(channel_id, secret).unwrap();
+        store_key(channel_id, KeyKind::X25519, &public_key, &private_key).unwrap();
+        update_relay_channel(db, |channel| {
+            channel.channel_id = Some(channel_id.into());
+            channel.public_key = Some(public_key.clone());
+        })
+        .await
+        .unwrap();
+        (public_key, private_key)
+    }
+
+    pub fn forget_secret(channel_id: &str) {
+        let at = relay_keys::secret_locator(channel_id).unwrap();
+        crate::security::broker::store::delete(&at, &[]).unwrap();
+    }
+
+    pub fn forget_key(channel_id: &str, kind: KeyKind, public_key: &str) {
+        let at = relay_keys::key_locator(channel_id, kind, public_key).unwrap();
+        crate::security::broker::store::delete(&at, &[]).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -860,23 +954,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_secret_is_ciphertext_at_rest_and_plaintext_on_read() {
+    async fn removing_the_channel_forgets_its_secret_and_keys() {
         let db = migrated_test_db("relay-channel-secret.db").await;
-        update_relay_channel(&db, |channel| {
-            channel.channel_id = Some("ch-1".into());
-            channel.secret = Some("relay-shared-secret".into());
-        })
-        .await
-        .unwrap();
-        let stored = db
-            .query_opt_text("SELECT secret FROM relay_channel WHERE id = 'default'", ())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(stored, "relay-shared-secret");
+        let (public_key, private_key) =
+            testing::connect(&db, "ch-removed", "relay-shared-secret").await;
         let channel = get_relay_channel(&db).await.unwrap();
-        assert_eq!(channel.secret.as_deref(), Some("relay-shared-secret"));
-        assert_eq!(channel.credentials(), Some(("ch-1", "relay-shared-secret")));
+        let open = channel.open().unwrap().unwrap();
+        assert_eq!(open.secret(), Some("relay-shared-secret"));
+        assert_eq!(open.private_key(), Some(private_key.as_str()));
+        assert_eq!(channel.public_key, Some(public_key));
 
         delete_relay_channel(&db, &RelaySignals::default())
             .await
@@ -885,9 +971,14 @@ mod tests {
             get_relay_channel(&db).await.unwrap(),
             RelayChannel::default()
         );
+        assert_eq!(
+            channel.open().unwrap().unwrap().unreadable(),
+            Some(Unreadable::Secret)
+        );
     }
 
     async fn relay() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        crate::security::secret_store::open_for_test();
         use axum::{http::Method, http::Uri, Router};
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = seen.clone();
@@ -920,8 +1011,9 @@ mod tests {
         let signals = RelaySignals::default();
         let first = ensure(&db, &signals, &url).await.unwrap();
         assert_eq!(first.channel_id.as_deref(), Some("ch-new"));
-        assert_eq!(first.secret.as_deref(), Some("new-secret"));
-        assert!(first.intact_private_key().is_some());
+        let open = first.open().unwrap().unwrap();
+        assert_eq!(open.secret(), Some("new-secret"));
+        assert!(open.private_key().is_some());
         assert!(first.key_rotated_at.is_some());
         let second = ensure(&db, &signals, &url).await.unwrap();
         assert_eq!(second, first);
@@ -932,6 +1024,7 @@ mod tests {
     }
 
     async fn echoing_relay() -> String {
+        crate::security::secret_store::open_for_test();
         use axum::{routing::post, routing::put, Json, Router};
         let echo = |Json(body): Json<serde_json::Value>| async move {
             let id = seal::sealing_key_id_hex(body["sealingKey"]["publicKey"].as_str().unwrap())
@@ -959,9 +1052,10 @@ mod tests {
             .unwrap();
         assert!(channel.is_hybrid());
         assert_eq!(channel.sealing_boundary, None);
-        assert!(channel.intact_sealing_seed().is_some());
         assert!(channel.pending_sealing_public_key.is_none());
-        assert!(channel.keys_intact());
+        let open = channel.open().unwrap().unwrap();
+        assert!(!open.sealing_keyset().is_empty());
+        assert_eq!(open.unreadable(), None);
     }
 
     #[tokio::test]
@@ -972,7 +1066,7 @@ mod tests {
         assert!(!channel.is_hybrid());
         let pending = channel.pending_sealing_public_key.clone();
         assert!(pending.is_some());
-        assert!(!channel.sealing_keyset().is_empty());
+        assert!(!channel.open().unwrap().unwrap().sealing_keyset().is_empty());
         update_relay_channel(&db, |channel| {
             channel.last_event_sync = Some("2026-11-30T00:00:00.000Z|3".into())
         })
@@ -993,7 +1087,7 @@ mod tests {
             channel.last_event_sync.as_deref(),
             Some("2026-11-30T00:00:00.000Z|3")
         );
-        assert!(channel.intact_private_key().is_some());
+        assert!(channel.open().unwrap().unwrap().private_key().is_some());
     }
 
     #[tokio::test]
@@ -1039,25 +1133,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_repairs_a_broken_keypair_in_place_instead_of_registering() {
+    async fn ensure_keys_a_channel_that_never_had_one_instead_of_registering() {
         let db = migrated_test_db("relay-channel-ensure-repair.db").await;
+        let (url, seen) = relay().await;
+        testing::store_secret("ch-old", "old-secret").unwrap();
         update_relay_channel(&db, |channel| {
             channel.channel_id = Some("ch-old".into());
-            channel.secret = Some("old-secret".into());
-            channel.public_key = Some("stale".into());
             channel.last_event_sync = Some("t|5".into());
         })
         .await
         .unwrap();
-        let (url, seen) = relay().await;
         let channel = ensure(&db, &RelaySignals::default(), &url).await.unwrap();
         assert_eq!(channel.channel_id.as_deref(), Some("ch-old"));
-        assert_eq!(channel.secret.as_deref(), Some("old-secret"));
-        assert!(channel.intact_private_key().is_some());
+        let open = channel.open().unwrap().unwrap();
+        assert_eq!(open.secret(), Some("old-secret"));
+        assert!(open.private_key().is_some());
         assert_eq!(
             *seen.lock().unwrap(),
             vec!["PUT /relay/channels/ch-old/public-key".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn ensure_never_registers_or_rotates_over_a_value_it_cannot_read() {
+        let db = migrated_test_db("relay-channel-unreadable.db").await;
+        let (url, seen) = relay().await;
+        let signals = RelaySignals::default();
+        let (public_key, _) = testing::connect(&db, "ch-kept", "kept-secret").await;
+        testing::forget_key("ch-kept", KeyKind::X25519, &public_key);
+        let error = ensure(&db, &signals, &url).await.unwrap_err();
+        assert!(error.contains("repair the key"), "{error}");
+        testing::forget_secret("ch-kept");
+        let error = ensure(&db, &signals, &url).await.unwrap_err();
+        assert!(error.contains("re-register"), "{error}");
+        update_relay_channel(&db, |channel| channel.last_event_sync = Some("t|9".into()))
+            .await
+            .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        let channel = get_relay_channel(&db).await.unwrap();
+        assert_eq!(channel.channel_id.as_deref(), Some("ch-kept"));
+        assert_eq!(channel.public_key, Some(public_key));
+        assert_eq!(channel.pending_public_key, None);
+
+        let replaced = reregister(&db, &signals, &url).await.unwrap();
+        assert_eq!(replaced.channel_id, "ch-new");
+        ensure(&db, &signals, &url).await.unwrap();
     }
 
     #[tokio::test]
@@ -1073,7 +1193,6 @@ mod tests {
 
         update_relay_channel(&db, |channel| {
             channel.channel_id = Some("ch-old".into());
-            channel.secret = Some("old-secret".into());
         })
         .await
         .unwrap();
@@ -1091,10 +1210,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_reregistration_keeps_the_rejected_channel() {
+        crate::security::secret_store::open_for_test();
         let db = migrated_test_db("relay-channel-reregister-failed.db").await;
         update_relay_channel(&db, |channel| {
             channel.channel_id = Some("ch-old".into());
-            channel.secret = Some("old-secret".into());
         })
         .await
         .unwrap();

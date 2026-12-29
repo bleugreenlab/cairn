@@ -100,9 +100,11 @@ async fn enrolled_device_names(local: &LocalDb) -> Vec<(String, String)> {
 
 async fn local_device_id(local: &LocalDb) -> Option<String> {
     local
-        .query_all("SELECT device_id FROM anon_device LIMIT 1", (), |row| {
-            row.text(0)
-        })
+        .query_all(
+            "SELECT device_id FROM anon_device WHERE singleton = 1",
+            (),
+            |row| row.text(0),
+        )
         .await
         .ok()?
         .into_iter()

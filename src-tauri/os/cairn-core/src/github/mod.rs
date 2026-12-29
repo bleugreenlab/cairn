@@ -2,7 +2,6 @@ pub mod api;
 pub mod cli;
 pub mod coverage;
 pub mod credentials;
-pub mod crypto;
 pub mod manifest;
 pub mod reachability;
 pub mod relay;

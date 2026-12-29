@@ -1,3 +1,5 @@
+#[cfg_attr(feature = "test-utils", allow(dead_code))]
+mod database;
 // WHY: a test build compiles the platform listers but never reaches the real keychain.
 #[cfg_attr(feature = "test-utils", allow(dead_code))]
 mod inference;
@@ -12,6 +14,8 @@ use cairn_secret_store::{LegacySource, SealedFileStore};
 
 use inference::InferenceKeySource;
 use keychain::KeychainSource;
+
+pub(crate) use database::set_database;
 
 struct Keychain {
     credentials: KeychainSource,
@@ -66,19 +70,30 @@ fn keychain() -> &'static Option<Keychain> {
     &None
 }
 
+#[cfg(not(any(test, feature = "test-utils")))]
+fn database_source() -> Option<&'static dyn LegacySource> {
+    static SOURCE: std::sync::OnceLock<database::DatabaseSource> = std::sync::OnceLock::new();
+    Some(SOURCE.get_or_init(database::DatabaseSource::system))
+}
+
+// WHY: a test process opens many databases and one store, so none of them is the store's own.
+#[cfg(any(test, feature = "test-utils"))]
+fn database_source() -> Option<&'static dyn LegacySource> {
+    None
+}
+
+// WHY: the database first, because the keychain can wait on a person and the database never does.
 pub(crate) fn sources() -> &'static [&'static dyn LegacySource] {
     static SOURCES: std::sync::OnceLock<Vec<&'static dyn LegacySource>> =
         std::sync::OnceLock::new();
     SOURCES.get_or_init(|| {
-        keychain()
-            .iter()
-            .flat_map(|keychain| {
-                [
-                    &keychain.credentials as &'static dyn LegacySource,
-                    &keychain.inference,
-                ]
-            })
-            .collect()
+        let keychain = keychain().iter().flat_map(|keychain| {
+            [
+                &keychain.credentials as &'static dyn LegacySource,
+                &keychain.inference,
+            ]
+        });
+        database_source().into_iter().chain(keychain).collect()
     })
 }
 

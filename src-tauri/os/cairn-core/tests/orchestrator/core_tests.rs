@@ -2,7 +2,7 @@ use cairn_core::internal::orchestrator::store_lock::branch_preparation_operation
 use cairn_core::internal::orchestrator::store_lock::JJ_STORE_LOCK_SAMPLE_CAPACITY;
 use cairn_core::internal::orchestrator::*;
 use cairn_core::models::ContextTokenState;
-use cairn_core_base::account::jwt::encrypt_jwt_for_storage;
+use cairn_core_base::account::tokens::MemoryTokens;
 use cairn_core_base::api::ApiConfig;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
@@ -933,73 +933,23 @@ async fn review_request_ids_survive_settlement_until_the_next_wave() {
     assert!(orch.recent_turn_end_check_request_ids("job-1").is_empty());
 }
 
-async fn insert_account_jwt(db: &DbState, jwt: &str) {
-    let enc = encrypt_jwt_for_storage(jwt).unwrap();
+async fn insert_account(db: &DbState) {
     db.local
-        .write(|conn| {
-            let enc = enc.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO account (user_id, email, name, device_id, plan,
-                             jwt_encrypted, jwt_expires_at, org_memberships, connected_at, updated_at)
-                         VALUES ('u1','a@b.com','A','dev','free', ?1, ?2, NULL, 0, 0)",
-                    (enc.as_str(), chrono::Utc::now().timestamp() + 3600),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-}
-
-async fn insert_anon_jwt(db: &DbState, jwt: &str) {
-    let enc = encrypt_jwt_for_storage(jwt).unwrap();
-    db.local
-        .write(|conn| {
-            let enc = enc.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO anon_device (device_id, jwt_encrypted, jwt_expires_at,
-                             created_at, updated_at)
-                         VALUES ('anon-dev', ?1, ?2, 0, 0)",
-                    (enc.as_str(), chrono::Utc::now().timestamp() + 3600),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-}
-
-async fn insert_expired_account_jwt(db: &DbState, jwt: &str) {
-    let enc = encrypt_jwt_for_storage(jwt).unwrap();
-    db.local
-        .write(|conn| {
-            let enc = enc.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO account (user_id, email, name, device_id, plan,
-                             jwt_encrypted, jwt_expires_at, org_memberships, connected_at, updated_at)
-                         VALUES ('u1','a@b.com','A','dev','free', ?1, ?2, NULL, 0, 0)",
-                    (enc.as_str(), chrono::Utc::now().timestamp() - 10),
-                )
-                .await?;
-                Ok(())
-            })
-        })
+        .execute(
+            "INSERT INTO account (user_id, email, name, device_id, plan, connected_at, updated_at)
+             VALUES ('u1', 'a@b.com', 'A', 'dev', 'free', 0, 0)",
+            (),
+        )
         .await
         .unwrap();
 }
 
 fn managers(db: Arc<DbState>) -> (Arc<AccountManager>, Arc<AnonDeviceManager>) {
-    let account = Arc::new(AccountManager::new(
-        db.clone(),
-        Arc::new(CapturingEmitter::new()),
-    ));
-    let anon = Arc::new(AnonDeviceManager::new(db, ApiConfig::default()));
-    (account, anon)
+    let tokens = Arc::new(MemoryTokens::default());
+    let account = AccountManager::new(db.clone(), Arc::new(CapturingEmitter::new()))
+        .with_tokens(tokens.clone());
+    let anon = AnonDeviceManager::new(db, ApiConfig::default()).with_tokens(tokens);
+    (Arc::new(account), Arc::new(anon))
 }
 
 #[derive(Clone, Default)]
@@ -1459,7 +1409,7 @@ async fn openrouter_context_window_sourced_from_catalog_not_hardcoded() {
 #[tokio::test]
 async fn embed_token_prefers_account_jwt() {
     let db = test_db().await;
-    insert_account_jwt(&db, "account-jwt").await;
+    insert_account(&db).await;
     use cairn_core_base::account::anon_device::{InstallationCredential, InstallationSecrets};
 
     struct BoundInstallation;
@@ -1479,6 +1429,7 @@ async fn embed_token_prefers_account_jwt() {
     }
 
     let (account, _) = managers(db.clone());
+    account.store_token_for_test("account-jwt", 3600).await;
     let anon = AnonDeviceManager::new(db, ApiConfig::default())
         .with_installation_secrets(Arc::new(BoundInstallation));
     assert_eq!(anon.get_anon_jwt().unwrap().as_deref(), Some("bound-jwt"));
@@ -1491,7 +1442,11 @@ async fn embed_token_prefers_account_jwt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_in_device_does_not_select_a_workspace_embedding_offer() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
-    insert_account_jwt(&orch.db, "account-jwt").await;
+    cairn_core::security::secret_store::open_for_test();
+    insert_account(&orch.db).await;
+    orch.account_manager
+        .store_token_for_test("account-jwt", 3600)
+        .await;
     assert_eq!(
         resolve_embed_token(&orch.account_manager, &orch.anon_device_manager).as_deref(),
         Some("account-jwt")
@@ -1504,8 +1459,8 @@ async fn signed_in_device_does_not_select_a_workspace_embedding_offer() {
 #[tokio::test]
 async fn embed_token_falls_back_to_anon_when_no_account() {
     let db = test_db().await;
-    insert_anon_jwt(&db, "anon-jwt").await;
     let (account, anon) = managers(db);
+    anon.store_token_for_test("anon-jwt").await;
     assert_eq!(
         resolve_embed_token(&account, &anon),
         Some("anon-jwt".to_string())
@@ -1515,9 +1470,10 @@ async fn embed_token_falls_back_to_anon_when_no_account() {
 #[tokio::test]
 async fn embed_token_skips_expired_account_jwt_for_anon() {
     let db = test_db().await;
-    insert_expired_account_jwt(&db, "stale-account-jwt").await;
-    insert_anon_jwt(&db, "anon-jwt").await;
+    insert_account(&db).await;
     let (account, anon) = managers(db);
+    account.store_token_for_test("stale-account-jwt", -10).await;
+    anon.store_token_for_test("anon-jwt").await;
     assert_eq!(
         resolve_embed_token(&account, &anon),
         Some("anon-jwt".to_string())
@@ -1527,7 +1483,8 @@ async fn embed_token_skips_expired_account_jwt_for_anon() {
 #[tokio::test]
 async fn embed_token_none_when_account_expired_and_no_anon() {
     let db = test_db().await;
-    insert_expired_account_jwt(&db, "stale-account-jwt").await;
+    insert_account(&db).await;
     let (account, anon) = managers(db);
+    account.store_token_for_test("stale-account-jwt", -10).await;
     assert_eq!(resolve_embed_token(&account, &anon), None);
 }

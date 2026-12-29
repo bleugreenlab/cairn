@@ -22,7 +22,6 @@ ctor::declarative::ctor! {
     }
 }
 
-mod account;
 mod action_runs;
 mod artifact_seen;
 mod concurrent_job_launch;

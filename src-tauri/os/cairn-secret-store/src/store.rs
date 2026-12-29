@@ -1225,6 +1225,7 @@ impl SecretBackend for SealedFileStore {
 
     fn delete(&self, locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
         self.write(|tx| {
+            self.shared.gates.check_forgotten(locator)?;
             let mut removed = tx.delete(locator);
             for (source, held) in self.shared.gates.originals_of(&tx.file, locator) {
                 tx.record_deleted(source, locator);

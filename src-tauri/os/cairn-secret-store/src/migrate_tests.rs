@@ -56,6 +56,10 @@ struct Legacy {
     no_store: Mutex<bool>,
     list_waits: Mutex<Option<mpsc::Receiver<()>>>,
     keeps: bool,
+    repeats: bool,
+    read_waits: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    forget_fails: bool,
+    forget_waits: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl Legacy {
@@ -91,6 +95,26 @@ impl LegacySource for Legacy {
 
     fn keeps_originals(&self) -> bool {
         self.keeps
+    }
+
+    fn repeats(&self) -> bool {
+        self.repeats
+    }
+
+    fn forget(&self, locator: &Locator) -> Result<bool, String> {
+        if self.undeletable.lock().unwrap().contains(&locator.owner) {
+            return Err("it could not be removed".into());
+        }
+        let removed =
+            !self.forget_fails && self.values.lock().unwrap().remove(&locator.owner).is_some();
+        if let Some((waiting, resume)) = self.forget_waits.lock().unwrap().take() {
+            waiting.send(()).unwrap();
+            resume.recv().unwrap();
+        }
+        if self.forget_fails {
+            return Err("it could not be removed".into());
+        }
+        Ok(removed)
     }
 
     fn list(&self) -> Result<Listing, Unavailable> {
@@ -132,6 +156,10 @@ impl LegacySource for Legacy {
         let Some(value) = self.values.lock().unwrap().get(&entry.id).cloned() else {
             return LegacyRead::Gone;
         };
+        if let Some((reading, resume)) = self.read_waits.lock().unwrap().take() {
+            reading.send(()).unwrap();
+            resume.recv().unwrap();
+        }
         match (entry.id.as_str(), value.as_str()) {
             ("witness" | "signed-out", _) => LegacyRead::Value {
                 slots: Vec::new(),
@@ -352,6 +380,116 @@ fn a_deleted_value_never_comes_back() {
         assert!(legacy.left().is_empty(), "{stage}");
         assert!(done(&reopened), "{stage}");
     }
+}
+
+#[test]
+fn a_repeating_source_loses_its_original_before_the_slot_and_a_restored_one_moves() {
+    let fixture = Fixture::new();
+    let mut legacy = Legacy::holding(&["linear", "other"]);
+    legacy.repeats = true;
+    legacy.denied.lock().unwrap().insert("other".into());
+    legacy.undeletable.lock().unwrap().insert("linear".into());
+    let store = fixture.open(&legacy);
+    run(&store, &legacy);
+    assert!(value(&store, "linear").unwrap().is_some());
+
+    assert!(store.delete(&at("linear"), &[]).is_err());
+    assert!(store.forget_original(&legacy, &at("linear")).is_err());
+    assert!(value(&store, "linear").unwrap().is_some());
+    legacy.undeletable.lock().unwrap().clear();
+    assert!(store.forget_original(&legacy, &at("linear")).unwrap());
+    assert!(store.delete(&at("linear"), &[]).unwrap());
+    run(&store, &legacy);
+    assert_eq!(value(&store, "linear").unwrap(), None);
+    drop(store);
+
+    legacy
+        .values
+        .lock()
+        .unwrap()
+        .insert("linear".into(), "restored".into());
+    let reopened = fixture.open(&legacy);
+    run(&reopened, &legacy);
+    assert_eq!(
+        value(&reopened, "linear").unwrap().as_deref(),
+        Some("restored")
+    );
+    assert_eq!(legacy.left(), ["other"]);
+}
+
+#[test]
+fn a_value_deleted_while_a_pass_holds_it_is_not_sealed() {
+    let fixture = Fixture::new();
+    let mut legacy = Legacy::holding(&["linear"]);
+    legacy.repeats = true;
+    let (reading, started) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    *legacy.read_waits.lock().unwrap() = Some((reading, resumed));
+    let store = fixture.open(&legacy);
+    std::thread::scope(|threads| {
+        let pass = threads.spawn(|| run(&store, &legacy));
+        started.recv().unwrap();
+        assert!(store.forget_original(&legacy, &at("linear")).unwrap());
+        store.delete(&at("linear"), &[]).unwrap();
+        resume.send(()).unwrap();
+        pass.join().unwrap();
+    });
+    run(&store, &legacy);
+    assert_eq!(value(&store, "linear").unwrap(), None);
+    assert_eq!(store.outstanding().unwrap(), vec![]);
+}
+
+#[test]
+fn a_deletion_that_fails_during_a_pass_loses_nothing() {
+    let fixture = Fixture::new();
+    let mut legacy = Legacy::holding(&["linear"]);
+    legacy.repeats = true;
+    legacy.forget_fails = true;
+    let (forgetting, started) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    *legacy.forget_waits.lock().unwrap() = Some((forgetting, resumed));
+    let store = fixture.open(&legacy);
+    std::thread::scope(|threads| {
+        let forget = threads.spawn(|| store.forget_original(&legacy, &at("linear")));
+        started.recv().unwrap();
+        run(&store, &legacy);
+        resume.send(()).unwrap();
+        assert!(forget.join().unwrap().is_err());
+    });
+    run(&store, &legacy);
+    assert_eq!(
+        value(&store, "linear").unwrap().as_deref(),
+        Some("value-of-linear")
+    );
+    assert!(legacy.left().is_empty());
+}
+
+#[test]
+fn a_value_sealed_while_its_original_is_being_removed_is_still_deleted() {
+    let fixture = Fixture::new();
+    let mut legacy = Legacy::holding(&["linear"]);
+    legacy.repeats = true;
+    let (reading, read) = mpsc::channel();
+    let (resume_pass, pass_resumed) = mpsc::channel();
+    *legacy.read_waits.lock().unwrap() = Some((reading, pass_resumed));
+    let (forgetting, removed) = mpsc::channel();
+    let (resume_forget, forget_resumed) = mpsc::channel();
+    *legacy.forget_waits.lock().unwrap() = Some((forgetting, forget_resumed));
+    let store = fixture.open(&legacy);
+    std::thread::scope(|threads| {
+        let pass = threads.spawn(|| run(&store, &legacy));
+        read.recv().unwrap();
+        let forget = threads.spawn(|| store.forget_original(&legacy, &at("linear")));
+        removed.recv().unwrap();
+        resume_pass.send(()).unwrap();
+        pass.join().unwrap();
+        assert!(value(&store, "linear").unwrap().is_some());
+        resume_forget.send(()).unwrap();
+        assert!(forget.join().unwrap().unwrap());
+    });
+    assert!(store.delete(&at("linear"), &[]).unwrap());
+    run(&store, &legacy);
+    assert_eq!(value(&store, "linear").unwrap(), None);
 }
 
 #[test]

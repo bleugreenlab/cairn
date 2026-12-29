@@ -25,25 +25,29 @@ struct Channel {
 }
 
 impl Channel {
-    fn of(channel: &super::channel::RelayChannel) -> Option<Self> {
-        let (id, secret) = channel.credentials()?;
-        Some(Self {
-            id: id.to_string(),
-            secret: secret.to_string(),
-        })
+    fn of(channel: &super::channel::RelayChannel) -> Result<Option<Self>, String> {
+        let Some(open) = channel.open()? else {
+            return Ok(None);
+        };
+        let secret = open
+            .secret()
+            .ok_or_else(|| super::channel::Unreadable::Secret.message().to_string())?
+            .to_string();
+        Ok(Some(Self {
+            id: open.channel_id,
+            secret,
+        }))
     }
 }
 
 async fn ensured_channel(orch: &Orchestrator, relay_url: &str) -> Result<Channel, String> {
     let channel = super::channel::ensure(&orch.db.local, &orch.relay, relay_url).await?;
-    Channel::of(&channel)
-        .ok_or_else(|| "the relay channel has no secret after registration".to_string())
+    Channel::of(&channel)?
+        .ok_or_else(|| "the relay channel has no id after registration".to_string())
 }
 
 async fn existing_channel(orch: &Orchestrator) -> Result<Option<Channel>, String> {
-    Ok(Channel::of(
-        &super::channel::get_relay_channel(&orch.db.local).await?,
-    ))
+    Channel::of(&super::channel::get_relay_channel(&orch.db.local).await?)
 }
 
 pub const PROVIDERS: &[&str] = &["first-party", "cairn-hmac", "github", "linear", "bearer"];
@@ -411,6 +415,7 @@ pub mod testing {
     pub const ROTATED_SECRET: &str = "Rotated-by-the-api-3Vn8Hd5Jc1Ty";
 
     pub async fn relay() -> (String, Seen) {
+        crate::security::secret_store::open_for_test();
         use axum::{body::Bytes, http::HeaderMap, http::Method, http::Uri, Router};
         let seen: Seen = Arc::default();
         let record = seen.clone();
@@ -476,20 +481,7 @@ pub mod testing {
     }
 
     pub async fn connect_channel(orch: &Orchestrator) {
-        let (public_key, private_key) = crate::ingress::seal::generate_keypair();
-        let private_key_encrypted = crate::github::crypto::encrypt_private_key(
-            &private_key,
-            &crate::github::crypto::get_machine_id(),
-        )
-        .unwrap();
-        crate::ingress::channel::update_relay_channel(&orch.db.local, |channel| {
-            channel.channel_id = Some("ch-1".into());
-            channel.secret = Some("channel-secret".into());
-            channel.public_key = Some(public_key);
-            channel.private_key_encrypted = Some(private_key_encrypted);
-        })
-        .await
-        .unwrap();
+        crate::ingress::channel::testing::connect(&orch.db.local, "ch-1", "channel-secret").await;
     }
 
     pub type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
@@ -529,8 +521,10 @@ pub(crate) mod tests {
         let channel = crate::ingress::channel::get_relay_channel(&db)
             .await
             .unwrap();
-        assert_eq!(channel.credentials(), Some(("ch-new", "new-secret")));
-        assert!(channel.intact_private_key().is_some());
+        let open = channel.open().unwrap().unwrap();
+        assert_eq!(open.channel_id, "ch-new");
+        assert_eq!(open.secret(), Some("new-secret"));
+        assert!(open.private_key().is_some());
         let seen = seen.lock().unwrap().clone();
         let calls: Vec<_> = seen
             .iter()

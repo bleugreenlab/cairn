@@ -36,7 +36,9 @@ pub(super) async fn check_identity(db: &LocalDb, manifest: &MoveManifest) -> Res
             "backup instance",
         ),
         (
-            "SELECT device_id FROM anon_device",
+            // WHY: a restored database may predate the migration that marks the current row, and that
+            // migration picks this one.
+            "SELECT device_id FROM anon_device ORDER BY created_at, device_id LIMIT 1",
             &manifest.device_id,
             "device",
         ),

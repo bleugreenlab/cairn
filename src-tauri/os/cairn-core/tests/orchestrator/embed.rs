@@ -850,6 +850,7 @@ async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection
         complete: scripted.clone(),
         ..orch.models_runtime.clone()
     };
+    cairn_core::security::secret_store::open_for_test();
     orch.anon_device_manager
         .store_token_for_test("header.payload.sig")
         .await;

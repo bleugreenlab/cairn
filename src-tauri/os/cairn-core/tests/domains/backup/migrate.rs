@@ -163,7 +163,7 @@ async fn assert_moved(source: &Source, target: &RestoreTarget, report: &MoveRepo
     let live = &source.orch.db.local;
     for sql in [
         "SELECT instance_id FROM backup_instance",
-        "SELECT device_id FROM anon_device",
+        "SELECT device_id FROM anon_device WHERE singleton = 1",
     ] {
         assert_eq!(one(&db, sql).await, one(live, sql).await);
     }

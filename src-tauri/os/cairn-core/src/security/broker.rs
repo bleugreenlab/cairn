@@ -834,15 +834,6 @@ pub mod github {
 
     pub async fn app_authority(db: &LocalDb) -> Result<AppAuthority, String> {
         let (app_id, private_key) = crate::github::credentials::app_signing_key(db).await?;
-        // WHY: the key never travels, but registering it keeps a provider's echo
-        // of it out of observed output.
-        super::register(
-            &CredentialSource::GitHubApp { app_id },
-            super::Declared::Secret,
-            "github app signing key",
-            private_key.to_string(),
-        )
-        .unwrap_or_else(super::Unregistered::logged);
         app_authority_from_key(app_id, &private_key)
     }
 
@@ -2300,22 +2291,23 @@ pub mod store {
                     let locator = SecretLocator::SecretStoreSlot {
                         slot: format!("{}/{}", meta.locator.owner, meta.locator.field),
                     };
-                    visit(
-                        &locator,
-                        unsealed
-                            .value
-                            .field(field)
-                            .ok_or(ExportError::scrub())?
-                            .as_bytes(),
-                    )?;
+                    let value = unsealed.value.field(field).ok_or(ExportError::scrub())?;
+                    if declared(meta.kind, field, value) == Declared::Secret {
+                        visit(&locator, value.as_bytes())?;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn declared(kind: SlotKind) -> Declared {
+    // WHY: a slot can seal its token's expiry beside it. A timestamp is no secret and is too short to
+    // scrub for, and the workspace export refuses to run over a secret it cannot scrub.
+    fn declared(kind: SlotKind, field: &str, value: &str) -> Declared {
         match kind {
+            SlotKind::Secret if field == "expires_at" && value.parse::<i64>().is_ok() => {
+                Declared::Configuration
+            }
             SlotKind::Secret => Declared::Secret,
             SlotKind::Configuration => Declared::Configuration,
         }
@@ -2422,9 +2414,10 @@ pub mod store {
     }
 
     pub fn delete(locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
+        let forgotten = crate::security::secret_store::forget_original(locator)?;
         let deleted = backend()?.delete(locator, groups);
         crate::security::secret_store::nudge_migration();
-        deleted
+        deleted.map(|deleted| deleted || forgotten)
     }
 
     pub enum SlotFields {
@@ -2460,6 +2453,35 @@ pub mod store {
         }
     }
 
+    pub(crate) fn readable(locator: &Locator) -> Result<bool, Unavailable> {
+        Ok(lookup(locator)?
+            .is_some_and(|meta| meta.state == cairn_secret_store::SlotState::Present))
+    }
+
+    // WHY: for a slot a database row names. `None` means the store is open and holds no readable
+    // value there, so it needs re-entry; a store that cannot answer, or a value still being moved,
+    // is `Err` and never reads as missing.
+    pub(crate) fn read_named(
+        locator: &Locator,
+        fields: &[&str],
+        source_of: &dyn Fn(&str) -> CredentialSource,
+        purpose: &str,
+    ) -> Result<Option<BTreeMap<String, BrokeredSecret>>, Unavailable> {
+        let backend = backend()?;
+        let Some(meta) = backend.lookup(locator)? else {
+            return Ok(None);
+        };
+        if meta.state == cairn_secret_store::SlotState::Unrecoverable {
+            return Ok(None);
+        }
+        Ok(
+            match resolve_with(&*backend, &meta.slot_ref, fields, None, source_of, purpose)? {
+                SlotFields::Resolved { values, .. } => Some(values),
+                SlotFields::Absent | SlotFields::Moved { .. } => None,
+            },
+        )
+    }
+
     pub fn resolve_fields(
         slot: &SecretRef,
         fields: &[&str],
@@ -2485,7 +2507,7 @@ pub mod store {
             if let Some(value) = write.value.field(name) {
                 register(
                     &source_of(name),
-                    declared(write.kind),
+                    declared(write.kind, name, value),
                     "secret store write",
                     value.to_string(),
                 )
@@ -2524,14 +2546,18 @@ pub mod store {
         if generation.is_some_and(|wanted| wanted != held) {
             return Ok(SlotFields::Moved { generation: held });
         }
-        let declared = declared(unsealed.meta.kind);
         let mut values = BTreeMap::new();
         for field in fields {
             let Some(value) = unsealed.value.field(field) else {
                 continue;
             };
-            let id = register(&source_of(field), declared, purpose, value.to_string())
-                .unwrap_or_else(Unregistered::logged);
+            let id = register(
+                &source_of(field),
+                declared(unsealed.meta.kind, field, value),
+                purpose,
+                value.to_string(),
+            )
+            .unwrap_or_else(Unregistered::logged);
             values.insert(
                 field.to_string(),
                 BrokeredSecret::registered(value.to_string(), id),
@@ -2558,6 +2584,101 @@ pub mod store {
     }
 
     pub struct BrokerAccountSecrets;
+
+    pub(crate) struct BrokerAccountTokens;
+
+    pub(crate) fn token_locator(
+        kind: cairn_core_base::account::TokenKind,
+        device_id: &str,
+    ) -> Result<Locator, String> {
+        Locator::new(
+            cairn_secret_store::Family::Account,
+            cairn_secret_store::Scope::Workspace,
+            device_id,
+            kind.field(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn token_slot(
+        kind: cairn_core_base::account::TokenKind,
+        device_id: &str,
+        token: &cairn_core_base::account::StoredToken,
+        provenance: Provenance,
+    ) -> Result<SlotWrite, String> {
+        use zeroize::Zeroizing;
+
+        let mut value = SlotValue::single("token", Zeroizing::new(token.token.clone()));
+        if let Some(at) = token.expires_at {
+            value = value.with("expires_at", Zeroizing::new(at.to_string()));
+        }
+        Ok(SlotWrite {
+            locator: token_locator(kind, device_id)?,
+            kind: SlotKind::Secret,
+            label: match kind {
+                cairn_core_base::account::TokenKind::Account => "Cairn account sign-in",
+                cairn_core_base::account::TokenKind::Anonymous => "Anonymous device token",
+            }
+            .into(),
+            provenance,
+            audience: None,
+            value,
+        })
+    }
+
+    impl cairn_core_base::account::AccountTokens for BrokerAccountTokens {
+        fn load(
+            &self,
+            kind: cairn_core_base::account::TokenKind,
+            device_id: &str,
+        ) -> Result<Option<cairn_core_base::account::StoredToken>, String> {
+            let values = read_named(
+                &token_locator(kind, device_id)?,
+                &["token", "expires_at"],
+                &|_| CredentialSource::AccountDevice,
+                "cairn cloud authentication",
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(values.and_then(|values| {
+                Some(cairn_core_base::account::StoredToken {
+                    token: values.get("token")?.expose().to_owned(),
+                    expires_at: values
+                        .get("expires_at")
+                        .and_then(|at| at.expose().parse().ok()),
+                })
+            }))
+        }
+
+        fn save(
+            &self,
+            kind: cairn_core_base::account::TokenKind,
+            device_id: &str,
+            token: &cairn_core_base::account::StoredToken,
+        ) -> Result<(), String> {
+            let write = token_slot(kind, device_id, token, from_this_machine(Via::Refresh)?)?;
+            put(&CredentialSource::AccountDevice, write, &[])
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+
+        fn forget_except(
+            &self,
+            kind: cairn_core_base::account::TokenKind,
+            keep: Option<&str>,
+        ) -> Result<(), String> {
+            let held = list(
+                cairn_secret_store::Family::Account,
+                &cairn_secret_store::Scope::Workspace,
+            )
+            .map_err(|error| error.to_string())?;
+            for meta in held {
+                if meta.locator.field == kind.field() && Some(meta.locator.owner.as_str()) != keep {
+                    delete(&meta.locator, &[]).map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(())
+        }
+    }
 
     pub(crate) struct BrokerInstallationSecrets {
         pub(crate) issuer: String,

@@ -62,6 +62,19 @@ pub fn outstanding_migrations() -> Result<Vec<Outstanding>, Unavailable> {
         .outstanding()
 }
 
+pub(crate) fn forget_original(
+    locator: &cairn_secret_store::Locator,
+) -> Result<bool, cairn_secret_store::StoreError> {
+    let Some(store) = STORE.get() else {
+        return Ok(false);
+    };
+    let mut forgotten = false;
+    for source in migration::sources() {
+        forgotten |= store.forget_original(*source, locator)?;
+    }
+    Ok(forgotten)
+}
+
 pub(crate) fn nudge_migration() {
     if migration::sources().is_empty() {
         return;
@@ -221,20 +234,33 @@ pub(crate) fn visit_export_secrets(
 ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
     use cairn_common::workspace_teardown::ExportError;
 
-    const MAX_SEALED_BYTES: u64 = 16 * 1024 * 1024;
-    let store = STORE.get();
-    let path = store.map_or_else(
-        || home.join(cairn_secret_store::SECRET_STORE_FILE),
-        |store| store.path(),
-    );
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_SEALED_BYTES => {
-            let store = store.ok_or(ExportError::scrub())?;
-            super::broker::store::visit_export_secrets(store.as_ref(), visit)
-        }
+    if let Some(store) = STORE.get() {
+        return visit_export_secrets_in(store, visit);
+    }
+    // WHY: until the store opens, nobody knows whether an older place still holds credentials.
+    let nothing_to_move = migration::sources().is_empty();
+    match std::fs::symlink_metadata(home.join(cairn_secret_store::SECRET_STORE_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && nothing_to_move => Ok(()),
         _ => Err(ExportError::scrub()),
     }
+}
+
+// WHY: a missing file is not an empty store: the slot listing still refuses while a credential waits
+// to move into it.
+pub(crate) fn visit_export_secrets_in(
+    store: &SealedFileStore,
+    visit: impl FnMut(
+        &cairn_common::workspace_teardown::SecretLocator,
+        &[u8],
+    ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
+) -> Result<(), cairn_common::workspace_teardown::ExportError> {
+    const MAX_SEALED_BYTES: u64 = 16 * 1024 * 1024;
+    match std::fs::symlink_metadata(store.path()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SEALED_BYTES => {}
+        _ => return Err(cairn_common::workspace_teardown::ExportError::scrub()),
+    }
+    super::broker::store::visit_export_secrets(store, visit)
 }
 
 pub(crate) fn announce_change() {
@@ -253,6 +279,7 @@ pub fn start(
 ) -> Arc<dyn HoldSource> {
     let _ = ANNOUNCER.set(emitter.clone());
     let _ = AFTER_MIGRATION.set(Box::new(after_migration));
+    migration::set_database(db.clone());
     let runtime = tokio::runtime::Handle::current();
     let opened = std::thread::Builder::new()
         .name("secret-store-open".into())

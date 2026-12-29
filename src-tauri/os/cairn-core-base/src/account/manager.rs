@@ -1,15 +1,16 @@
 use std::{future::Future, sync::Arc};
 use tokio::sync::{watch, Mutex};
 
-use super::jwt::{decrypt_jwt_from_storage, encrypt_jwt_for_storage};
 use super::org_tokens::OrgTokenCache;
+use super::tokens::{AccountTokens, NoTokens, StoredToken, TokenKind};
 use crate::db::DbState;
 use crate::services::EventEmitter;
-use crate::storage::{DbError, RowExt};
+use crate::storage::DbError;
 
 use super::connection::{canonical_plan, AccountConnection, DbAccount, OrgMembership};
 
 const CHECK_INTERVAL_SECS: u64 = 30 * 60;
+const STORE_RETRY_SECS: u64 = 15;
 // WHY: The threshold exceeds the poll interval so a one-hour JWT refreshes before expiry.
 const REFRESH_THRESHOLD_SECS: i64 = 45 * 60;
 
@@ -19,6 +20,7 @@ pub struct AccountManager {
     refresh_handle: Mutex<Option<RefreshHandle>>,
     org_token_cache: Mutex<OrgTokenCache>,
     api_config: crate::api::ApiConfig,
+    tokens: Arc<dyn AccountTokens>,
 }
 
 struct RefreshHandle {
@@ -39,7 +41,13 @@ impl AccountManager {
             refresh_handle: Mutex::new(None),
             org_token_cache: Mutex::new(OrgTokenCache::new()),
             api_config: crate::api::ApiConfig::default(),
+            tokens: Arc::new(NoTokens),
         }
+    }
+
+    pub fn with_tokens(mut self, tokens: Arc<dyn AccountTokens>) -> Self {
+        self.tokens = tokens;
+        self
     }
 
     pub async fn connect_with_jwt(
@@ -61,7 +69,16 @@ impl AccountManager {
         let org_memberships =
             orgs_json.and_then(|s| serde_json::from_str::<Vec<OrgMembership>>(s).ok());
 
-        let encrypted_jwt = encrypt_jwt_for_storage(jwt)?;
+        // WHY: the token is stored under the device id before the row that names it, so a crash
+        // between the two leaves a token nothing reads, never a row paired with another's token.
+        self.tokens.save(
+            TokenKind::Account,
+            device_id,
+            &StoredToken {
+                token: jwt.to_string(),
+                expires_at: Some(claims.exp),
+            },
+        )?;
         let now = chrono::Utc::now().timestamp() as i32;
 
         let plan = canonical_plan(plan);
@@ -72,8 +89,6 @@ impl AccountManager {
             name: user_name.to_string(),
             device_id: device_id.to_string(),
             plan: plan.clone(),
-            jwt_encrypted: Some(encrypted_jwt),
-            jwt_expires_at: Some(claims.exp as i32),
             org_memberships: org_memberships
                 .as_ref()
                 .and_then(|m| serde_json::to_string(m).ok()),
@@ -82,6 +97,12 @@ impl AccountManager {
         };
 
         upsert_account(&self.db, db_account).await?;
+        if let Err(error) = self
+            .tokens
+            .forget_except(TokenKind::Account, Some(device_id))
+        {
+            log::warn!("an earlier account's token could not be deleted: {error}");
+        }
 
         let connection = AccountConnection {
             user_id: claims.sub,
@@ -104,10 +125,15 @@ impl AccountManager {
     }
 
     pub async fn disconnect(&self) -> Result<(), String> {
+        // WHY: with the store unreadable the token can be neither revoked on the server nor deleted
+        // here, so signing out would only look done.
+        let jwt = current_jwt(&self.db, &*self.tokens)
+            .await
+            .map_err(|error| format!("Cannot sign out now: {error}"))?;
         let mut handle = self.refresh_handle.lock().await;
         *handle = None;
 
-        if let Ok(Some(jwt)) = get_jwt_from_db(&self.db).await {
+        if let Some(jwt) = jwt {
             if let Ok(Some(connection)) = get_account_connection(&self.db).await {
                 let url = self.api_config.device_url(&connection.device_id);
                 match cairn_tls::client()
@@ -139,6 +165,7 @@ impl AccountManager {
 
         self.org_token_cache.lock().await.clear();
 
+        self.tokens.forget_except(TokenKind::Account, None)?;
         delete_account(&self.db).await?;
 
         let _ = self.emitter.emit(
@@ -158,8 +185,20 @@ impl AccountManager {
     }
 
     pub fn get_jwt(&self) -> Result<Option<String>, String> {
-        let db = self.db.clone();
-        block_on_account_db(async move { get_jwt_from_db(&db).await })
+        let (db, tokens) = (self.db.clone(), self.tokens.clone());
+        block_on_account_db(async move { current_jwt(&db, &*tokens).await })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn store_token_for_test(&self, jwt: &str, expires_in: i64) {
+        let connection = get_account_connection(&self.db).await.unwrap().unwrap();
+        let held = StoredToken {
+            token: jwt.to_string(),
+            expires_at: Some(chrono::Utc::now().timestamp() + expires_in),
+        };
+        self.tokens
+            .save(TokenKind::Account, &connection.device_id, &held)
+            .unwrap();
     }
 
     async fn start_refresh(&self) {
@@ -173,7 +212,8 @@ impl AccountManager {
         let db = self.db.clone();
         let emitter = self.emitter.clone();
         let api_config = self.api_config.clone();
-        cairn_common::task::spawn(refresh_loop(db, emitter, cancel_rx, api_config));
+        let tokens = self.tokens.clone();
+        cairn_common::task::spawn(refresh_loop(db, tokens, emitter, cancel_rx, api_config));
     }
 
     pub async fn start_refresh_if_connected(&self) {
@@ -199,6 +239,7 @@ impl AccountManager {
 
 async fn refresh_loop(
     db: Arc<DbState>,
+    tokens: Arc<dyn AccountTokens>,
     emitter: Arc<dyn EventEmitter>,
     mut cancel_rx: watch::Receiver<bool>,
     api_config: crate::api::ApiConfig,
@@ -208,9 +249,15 @@ async fn refresh_loop(
     cairn_tls::ready().await;
     let client = cairn_tls::client().clone();
     const MAX_FAILURES: u32 = 3;
+    // WHY: the API renews a device token for only five minutes past its one-hour life, so waiting a
+    // whole interval after a restart can outlive the token and sign the account out.
+    let mut wait = tokio::time::Duration::ZERO;
 
     loop {
-        let sleep = tokio::time::sleep(tokio::time::Duration::from_secs(CHECK_INTERVAL_SECS));
+        let sleep = tokio::time::sleep(std::mem::replace(
+            &mut wait,
+            tokio::time::Duration::from_secs(CHECK_INTERVAL_SECS),
+        ));
         tokio::select! {
             _ = sleep => {},
             _ = cancel_rx.changed() => {
@@ -221,33 +268,23 @@ async fn refresh_loop(
             }
         }
 
-        let jwt_data = get_jwt_data(&db).await;
-
-        let (encrypted_jwt, expires_at_opt) = match jwt_data {
-            Ok(Some(data)) => data,
+        let (device_id, held) = match account_token(&db, &*tokens).await {
+            Ok(Some(found)) => found,
             Ok(None) => {
-                log::debug!("No account JWT found, skipping refresh");
+                log::debug!("No readable account JWT, skipping refresh");
                 continue;
             }
             Err(e) => {
-                log::warn!("Account refresh: failed to load JWT: {}", e);
-                consecutive_failures += 1;
+                log::warn!("Account refresh: the JWT cannot be read yet: {}", e);
+                wait = tokio::time::Duration::from_secs(STORE_RETRY_SECS);
                 continue;
             }
         };
-
-        let jwt = match decrypt_jwt_from_storage(&encrypted_jwt) {
-            Ok(j) => j,
-            Err(e) => {
-                log::warn!("Account refresh: failed to decrypt JWT: {}", e);
-                consecutive_failures += 1;
-                continue;
-            }
-        };
+        let jwt = held.token;
 
         reconcile_org_memberships(&db, &emitter, &client, &api_config, &jwt).await;
 
-        let expires_at = match expires_at_opt {
+        let expires_at = match held.expires_at {
             Some(exp) => exp,
             None => continue,
         };
@@ -287,22 +324,18 @@ async fn refresh_loop(
                                     .map(|dt| dt.timestamp())
                                     .unwrap_or(now + 3600);
 
-                            match encrypt_jwt_for_storage(new_token) {
-                                Ok(enc) => {
-                                    if let Err(e) = update_jwt(&db, enc, new_expires_at).await {
-                                        log::error!("Account refresh: failed to save JWT: {}", e);
-                                        consecutive_failures += 1;
-                                    } else {
-                                        log::info!("Account JWT refreshed successfully");
-                                        consecutive_failures = 0;
-                                        consecutive_401s = 0;
-                                    }
+                            let renewed = StoredToken {
+                                token: new_token.to_string(),
+                                expires_at: Some(new_expires_at),
+                            };
+                            match tokens.save(TokenKind::Account, &device_id, &renewed) {
+                                Ok(()) => {
+                                    log::info!("Account JWT refreshed successfully");
+                                    consecutive_failures = 0;
+                                    consecutive_401s = 0;
                                 }
                                 Err(e) => {
-                                    log::error!(
-                                        "Account refresh: failed to encrypt new JWT: {}",
-                                        e
-                                    );
+                                    log::error!("Account refresh: failed to save JWT: {}", e);
                                     consecutive_failures += 1;
                                 }
                             }
@@ -326,6 +359,9 @@ async fn refresh_loop(
                         "Account refresh: {} consecutive 401s, clearing account and disconnecting",
                         consecutive_401s
                     );
+                    if let Err(e) = tokens.forget_except(TokenKind::Account, None) {
+                        log::error!("Account refresh: failed to delete the refused JWT: {}", e);
+                    }
                     if let Err(e) = delete_account(&db).await {
                         log::error!("Account refresh: failed to clear account row: {}", e);
                     }
@@ -482,20 +518,16 @@ async fn upsert_account(db: &DbState, account: DbAccount) -> Result<(), String> 
                         name,
                         device_id,
                         plan,
-                        jwt_encrypted,
-                        jwt_expires_at,
                         org_memberships,
                         connected_at,
                         updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     (
                         account.user_id.as_str(),
                         account.email.as_str(),
                         account.name.as_str(),
                         account.device_id.as_str(),
                         account.plan.as_str(),
-                        account.jwt_encrypted.as_deref(),
-                        account.jwt_expires_at.map(i64::from),
                         account.org_memberships.as_deref(),
                         i64::from(account.connected_at),
                         i64::from(account.updated_at),
@@ -533,8 +565,6 @@ async fn get_account_connection(db: &DbState) -> Result<Option<AccountConnection
                             name,
                             device_id,
                             plan,
-                            jwt_encrypted,
-                            jwt_expires_at,
                             org_memberships,
                             connected_at,
                             updated_at
@@ -554,58 +584,23 @@ async fn get_account_connection(db: &DbState) -> Result<Option<AccountConnection
         .map_err(|error| account_db_error("Failed to get account", error))
 }
 
-async fn get_jwt_data(db: &DbState) -> Result<Option<(String, Option<i64>)>, String> {
-    db.local
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT jwt_encrypted, jwt_expires_at
-                         FROM account
-                         LIMIT 1",
-                        (),
-                    )
-                    .await?;
-
-                let Some(row) = rows.next().await? else {
-                    return Ok(None);
-                };
-
-                let Some(jwt) = row.opt_text(0)? else {
-                    return Ok(None);
-                };
-                Ok(Some((jwt, row.opt_i64(1)?)))
-            })
-        })
-        .await
-        .map_err(|error| account_db_error("Failed to get account JWT data", error))
+async fn account_token(
+    db: &DbState,
+    tokens: &dyn AccountTokens,
+) -> Result<Option<(String, StoredToken)>, String> {
+    let Some(connection) = get_account_connection(db).await? else {
+        return Ok(None);
+    };
+    let held = tokens.load(TokenKind::Account, &connection.device_id)?;
+    Ok(held.map(|held| (connection.device_id, held)))
 }
 
-async fn get_jwt_from_db(db: &DbState) -> Result<Option<String>, String> {
-    match get_jwt_data(db).await? {
-        Some((_encrypted, Some(exp))) if exp <= chrono::Utc::now().timestamp() => Ok(None),
-        Some((encrypted, _)) => decrypt_jwt_from_storage(&encrypted).map(Some),
-        None => Ok(None),
-    }
-}
-
-async fn update_jwt(db: &DbState, encrypted_jwt: String, expires_at: i64) -> Result<(), String> {
-    db.local
-        .write(|conn| {
-            let encrypted_jwt = encrypted_jwt.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "UPDATE account
-                     SET jwt_encrypted = ?1,
-                         jwt_expires_at = ?2",
-                    (encrypted_jwt.as_str(), expires_at),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|error| account_db_error("Failed to update account JWT", error))
+async fn current_jwt(db: &DbState, tokens: &dyn AccountTokens) -> Result<Option<String>, String> {
+    let now = chrono::Utc::now().timestamp();
+    Ok(account_token(db, tokens)
+        .await?
+        .filter(|(_, held)| held.expires_at.is_none_or(|at| at > now))
+        .map(|(_, held)| held.token))
 }
 
 fn account_db_error(context: &str, error: DbError) -> String {
@@ -653,6 +648,7 @@ fn decode_device_jwt_claims(jwt: &str) -> Result<super::jwt::JwtClaims, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::tokens::MemoryTokens;
     use base64::Engine as _;
 
     fn make_jwt(payload: &serde_json::Value) -> String {
@@ -662,6 +658,132 @@ mod tests {
             .encode(serde_json::to_vec(payload).unwrap());
         let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("fake-sig");
         format!("{}.{}.{}", header, payload_b64, signature)
+    }
+
+    async fn account_db(name: &str) -> Arc<DbState> {
+        let local = crate::storage::migrated_test_db(name).await;
+        let search =
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap();
+        let db = Arc::new(DbState::new(Arc::new(local), Arc::new(search)));
+        upsert_account(
+            &db,
+            DbAccount {
+                user_id: "u".into(),
+                email: "e".into(),
+                name: "n".into(),
+                device_id: "d".into(),
+                plan: "free".into(),
+                org_memberships: None,
+                connected_at: 1,
+                updated_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    fn stored(token: &str, expires_in: i64) -> StoredToken {
+        StoredToken {
+            token: token.into(),
+            expires_at: Some(chrono::Utc::now().timestamp() + expires_in),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_store_neither_signs_out_nor_reads_as_signed_out() {
+        let db = account_db("account-store-unavailable.db").await;
+        let tokens = Arc::new(MemoryTokens::default());
+        tokens
+            .save(TokenKind::Account, "d", &stored("held", 3600))
+            .unwrap();
+        let manager = AccountManager::new(
+            db.clone(),
+            Arc::new(crate::services::testing::CapturingEmitter::new()),
+        )
+        .with_tokens(tokens.clone());
+        tokens.set_unavailable(true);
+        assert!(manager.get_jwt().unwrap_err().contains("locked"));
+        assert!(manager.disconnect().await.is_err());
+        assert!(manager.get_connection().unwrap().is_some());
+        tokens.set_unavailable(false);
+        assert_eq!(manager.get_jwt().unwrap().as_deref(), Some("held"));
+    }
+
+    #[tokio::test]
+    async fn signing_in_replaces_the_row_and_forgets_the_earlier_token() {
+        let db = account_db("account-replaced.db").await;
+        let tokens = Arc::new(MemoryTokens::default());
+        tokens
+            .save(TokenKind::Account, "d", &stored("earlier", 3600))
+            .unwrap();
+        let manager = AccountManager::new(
+            db.clone(),
+            Arc::new(crate::services::testing::CapturingEmitter::new()),
+        )
+        .with_tokens(tokens.clone());
+        let jwt = make_jwt(&serde_json::json!({"sub": "user-2", "exp": 9999999999_i64}));
+        manager
+            .connect_with_jwt(&jwt, "d2", "team", "N", "n@e", None)
+            .await
+            .unwrap();
+        manager.stop().await;
+        assert_eq!(manager.get_connection().unwrap().unwrap().device_id, "d2");
+        assert_eq!(manager.get_jwt().unwrap(), Some(jwt));
+        assert!(tokens.load(TokenKind::Account, "d").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_near_expiry_is_renewed_when_the_refresh_task_starts() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = crate::api::ApiConfig::at(format!("http://{}", listener.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                }
+                let body = if request.contains("refresh") {
+                    r#"{"token":"renewed","expires_at":"2099-01-01T00:00:00Z"}"#
+                } else {
+                    r#"{"orgs":[]}"#
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+
+        let db = account_db("account-startup-renewal.db").await;
+        let tokens = Arc::new(MemoryTokens::default());
+        tokens
+            .save(TokenKind::Account, "d", &stored("near-expiry", 15 * 60))
+            .unwrap();
+        let (_cancel, cancelled) = watch::channel(false);
+        let emitter = Arc::new(crate::services::testing::CapturingEmitter::new());
+        let task = tokio::spawn(refresh_loop(
+            db.clone(),
+            tokens.clone(),
+            emitter,
+            cancelled,
+            api,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while current_jwt(&db, &*tokens).await.unwrap().as_deref() != Some("renewed") {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the token is renewed without waiting for an interval");
+        task.abort();
     }
 
     #[test]

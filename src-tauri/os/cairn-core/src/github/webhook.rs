@@ -3,7 +3,7 @@ use std::time::Duration;
 use base64::Engine;
 use rand::RngCore;
 
-use crate::github::credentials;
+use crate::github::credentials::{self, AppSecret};
 use crate::ingress::{channel, custody, endpoints, EndpointRecord};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::services::HttpClient;
@@ -102,13 +102,22 @@ pub async fn ensure(
         return Ok(Ensured::ChannelRejected);
     }
 
-    let (secret, secret_replaced) = match creds.webhook_secret.filter(|secret| !secret.is_empty()) {
-        Some(secret) => (secret, false),
-        None => (generate_secret(), true),
+    let (secret, secret_replaced) = match credentials::read_app_secret(app_id, AppSecret::Webhook)?
+    {
+        Some(secret) => (secret.to_string(), false),
+        // WHY: Cairn makes this secret and sets it on both sides, so nobody has anything to
+        // enter. The App's key is read first, because without it only one side could be set.
+        None => {
+            crate::security::broker::github::app_authority(&orch.db.local).await?;
+            log::warn!(
+                "The GitHub App's webhook secret cannot be read from the secret store; replacing it"
+            );
+            (generate_secret(), true)
+        }
     };
 
     let name = endpoint_name(app_id);
-    if relay_channel.credentials().is_some() {
+    if relay_channel.channel_id.is_some() {
         if let Err(error) = endpoints::refresh(orch, relay_url, REFRESH_TIMEOUT).await {
             log::debug!("could not refresh endpoints before ensuring the App's: {error}");
         }
@@ -149,10 +158,7 @@ pub async fn ensure(
     };
     if secret_replaced {
         // WHY: Persist only after rotation, or a retry could give GitHub a secret the endpoint cannot verify.
-        credentials::update_github_credentials(&orch.db.local, |creds| {
-            creds.webhook_secret = Some(secret.clone());
-        })
-        .await?;
+        credentials::store_app_secret(app_id, AppSecret::Webhook, &secret)?;
     }
     custody::hold_provider_secret(&endpoint.id, &secret);
 
@@ -368,11 +374,17 @@ mod tests {
         app_id: i64,
         secret: Option<&str>,
     ) {
+        crate::security::secret_store::open_for_test();
+        credentials::store_app_secret(app_id, AppSecret::PrivateKey, TEST_KEY).unwrap();
+        match secret {
+            Some(secret) => {
+                credentials::store_app_secret(app_id, AppSecret::Webhook, secret).unwrap()
+            }
+            None => credentials::testing::forget(app_id, AppSecret::Webhook),
+        }
         credentials::update_github_credentials(db, |creds| {
             creds.app_id = Some(app_id);
             creds.app_slug = Some("cairn-app".into());
-            creds.private_key = Some(TEST_KEY.into());
-            creds.webhook_secret = secret.map(Into::into);
         })
         .await
         .unwrap();
@@ -555,9 +567,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let world = World::new(temp.path()).await;
         let (id, _) = pointed(&world.ensure(&github("https://old.test")).await.unwrap());
-        credentials::update_github_credentials(&world.db, |creds| creds.webhook_secret = None)
-            .await
-            .unwrap();
+        credentials::testing::forget(1, AppSecret::Webhook);
         let url = format!("https://api.cairn.test/e/{id}");
         let github = github(&url);
 
@@ -566,11 +576,8 @@ mod tests {
             (id.clone(), true)
         );
 
-        let replaced = credentials::get_github_credentials(&world.db)
-            .await
-            .unwrap()
-            .webhook_secret
-            .expect("a new secret is persisted");
+        let replaced =
+            credentials::testing::read(1, AppSecret::Webhook).expect("a new secret is persisted");
         assert_ne!(replaced, SECRET);
         assert_eq!(replaced.len(), 43, "32 random bytes, base64url");
         assert_eq!(
@@ -586,18 +593,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let world = World::new(temp.path()).await;
         let (id, _) = pointed(&world.ensure(&github("https://old.test")).await.unwrap());
-        credentials::update_github_credentials(&world.db, |creds| creds.webhook_secret = None)
-            .await
-            .unwrap();
+        credentials::testing::forget(1, AppSecret::Webhook);
         world.relay.lock().unwrap().failing_rotates = 1;
         let github = github("https://api.cairn.test/relay/hook/ch-1");
 
         assert!(world.ensure(&github).await.is_err());
         assert_eq!(
-            credentials::get_github_credentials(&world.db)
-                .await
-                .unwrap()
-                .webhook_secret,
+            credentials::testing::read(1, AppSecret::Webhook),
             None,
             "a secret the endpoint never got is not persisted"
         );
@@ -608,17 +610,64 @@ mod tests {
 
         let rotations = world.bodies("POST", &format!("{MINTS}/{id}/rotate"));
         let carried = rotations.last().unwrap()["secret"].clone();
-        let persisted = credentials::get_github_credentials(&world.db)
-            .await
-            .unwrap()
-            .webhook_secret
-            .unwrap();
+        let persisted = credentials::testing::read(1, AppSecret::Webhook).unwrap();
         assert_eq!(carried, json!(persisted));
         for (method, body) in hook_calls(&github) {
             if method == HttpMethod::Patch {
                 assert_eq!(body.unwrap()["secret"], carried);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_app_key_leaves_an_unreadable_webhook_secret_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let world = World::new(temp.path()).await;
+        pointed(&world.ensure(&github("https://old.test")).await.unwrap());
+        let calls = world.calls().len();
+        credentials::testing::forget(1, AppSecret::Webhook);
+        credentials::testing::forget(1, AppSecret::PrivateKey);
+        let github = github("https://old.test");
+
+        let error = world.ensure(&github).await.unwrap_err();
+
+        assert!(error.contains("reconnect GitHub"), "{error}");
+        assert_eq!(world.calls().len(), calls, "{:?}", world.calls());
+        assert!(github.requests().is_empty());
+        assert_eq!(credentials::testing::read(1, AppSecret::Webhook), None);
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_answer_changes_nothing_at_the_relay_or_github() {
+        let temp = tempfile::tempdir().unwrap();
+        let world = World::new(temp.path()).await;
+        pointed(&world.ensure(&github("https://old.test")).await.unwrap());
+        let calls = world.calls().len();
+        let row = channel::get_relay_channel(&world.db).await.unwrap();
+        let github = github("https://old.test");
+        let broken = crate::security::secret_store::break_for_test();
+
+        world.ensure(&github).await.unwrap_err();
+        channel::ensure(&world.db, &world.orch.relay, &world.relay_url)
+            .await
+            .unwrap_err();
+        crate::ingress::sync::sync_once(&world.orch, &world.relay_url)
+            .await
+            .unwrap_err();
+        assert!(credentials::get_github_credentials(&world.db)
+            .await
+            .unwrap()
+            .app_authorized());
+        drop(broken);
+
+        assert_eq!(world.calls().len(), calls, "{:?}", world.calls());
+        assert!(github.requests().is_empty());
+        assert_eq!(channel::get_relay_channel(&world.db).await.unwrap(), row);
+        assert!(world.orch.relay.claim_sealing_registration());
+        assert_eq!(
+            credentials::testing::read(1, AppSecret::Webhook).as_deref(),
+            Some(SECRET)
+        );
     }
 
     #[tokio::test]
@@ -719,12 +768,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let world = World::new(temp.path()).await;
         let (old, _) = pointed(&world.ensure(&github("https://old.test")).await.unwrap());
-        channel::update_relay_channel(&world.db, |channel| {
-            channel.channel_id = Some("ch-2".into());
-            channel.secret = Some("channel-secret-2".into());
-        })
-        .await
-        .unwrap();
+        channel::testing::connect(&world.db, "ch-2", "channel-secret-2").await;
         let github = github(&format!("https://api.cairn.test/e/{old}"));
 
         let (new, repointed) = pointed(&world.ensure(&github).await.unwrap());

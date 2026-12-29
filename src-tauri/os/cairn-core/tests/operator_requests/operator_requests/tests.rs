@@ -1760,6 +1760,7 @@ async fn github_reports(orch: &Orchestrator, context: &AcceptedRequestContext) -
 
 #[tokio::test]
 async fn github_connect_stays_acting_until_credentials_then_reports_done_once() {
+    cairn_core::security::secret_store::open_for_test();
     let orch = fixture().await;
     let draft = github_connect_draft(&orch, "run").await;
     let context = github_claim(&orch, &draft).await;

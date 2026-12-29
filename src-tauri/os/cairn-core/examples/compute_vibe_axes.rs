@@ -1,7 +1,5 @@
 use std::sync::{Arc, Mutex};
 
-use cairn_core_base::account::anon_device::stored_anon_jwt;
-
 use cairn_core_base::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 use cairn_embeddings::vibe_axes::{axis_agreement, compute_axes, ClassCounts};
 use cairn_embeddings::vibe_recompute::{
@@ -43,18 +41,9 @@ async fn main() {
         .await
         .expect("apply migrations");
     eprintln!("applied {} migration(s) to the copy", applied.len());
-    let jwt = match std::env::var("CAIRN_DEVICE_JWT").ok() {
-        Some(jwt) => jwt,
-        None => match stored_anon_jwt(&db).await {
-            Ok(Some(jwt)) => jwt,
-            other => {
-                eprintln!(
-                    "error: set CAIRN_DEVICE_JWT; the copy holds no usable device token ({:?})",
-                    other.map(|_| ())
-                );
-                std::process::exit(1);
-            }
-        },
+    let Ok(jwt) = std::env::var("CAIRN_DEVICE_JWT") else {
+        eprintln!("error: set CAIRN_DEVICE_JWT to a device token for the embedding gateway");
+        std::process::exit(1);
     };
     let embedder = gateway_embedder(jwt);
     let space = embedder.space().expect("the gateway resolves");

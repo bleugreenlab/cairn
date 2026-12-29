@@ -12,14 +12,9 @@ use cairn_common::pq::sig::{generate_seed, SigAlg, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[cfg(any(test, feature = "test-utils"))]
-use crate::account::device::insert_anon_device_in;
-use crate::account::device::installation_device_id;
-
-use super::jwt::{decrypt_jwt_from_storage, encrypt_jwt_for_storage};
+use super::tokens::{AccountTokens, NoTokens, StoredToken, TokenKind};
 use crate::api::ApiConfig;
 use crate::db::DbState;
-use crate::storage::RowExt;
 
 const REFRESH_THRESHOLD_SECS: i64 = 2 * 24 * 3600;
 
@@ -47,10 +42,10 @@ pub struct AnonDeviceManager {
     db: Arc<DbState>,
     api_config: ApiConfig,
     secrets: Option<Arc<dyn InstallationSecrets>>,
+    tokens: Arc<dyn AccountTokens>,
     enrollment: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     known_bound: AtomicBool,
     embed_credential: std::sync::Mutex<Option<EmbedCredentialCache>>,
-    device_id_cache: std::sync::Mutex<Option<String>>,
 }
 
 impl AnonDeviceManager {
@@ -59,15 +54,20 @@ impl AnonDeviceManager {
             db,
             api_config,
             secrets: None,
+            tokens: Arc::new(NoTokens),
             enrollment: tokio::sync::Mutex::new(None),
             known_bound: AtomicBool::new(false),
             embed_credential: std::sync::Mutex::new(None),
-            device_id_cache: std::sync::Mutex::new(None),
         }
     }
 
     pub fn with_installation_secrets(mut self, secrets: Arc<dyn InstallationSecrets>) -> Self {
         self.secrets = Some(secrets);
+        self
+    }
+
+    pub fn with_tokens(mut self, tokens: Arc<dyn AccountTokens>) -> Self {
+        self.tokens = tokens;
         self
     }
 
@@ -84,37 +84,49 @@ impl AnonDeviceManager {
             })
     }
 
-    pub fn device_id(&self) -> String {
-        {
-            let guard = self.device_id_cache.lock().unwrap();
-            if let Some(id) = guard.as_ref() {
-                return id.clone();
-            }
-        }
-        let db = self.db.clone();
-        let resolved = block_on_anon_db(async move { installation_device_id(&db.local).await })
-            .unwrap_or_else(|e| {
-                log::warn!("resolving machine device_id failed, using a process-local id: {e}");
-                uuid::Uuid::new_v4().to_string()
-            });
-        self.device_id_cache
-            .lock()
-            .unwrap()
-            .get_or_insert(resolved)
-            .clone()
+    pub async fn resolve_device_id(&self) -> Result<String, String> {
+        self.db.resolve_installation_id().await
     }
 
-    pub async fn ensure_registered(&self) {
+    pub fn resolve_device_id_blocking(&self) -> Result<String, String> {
+        if let Some(id) = self.db.installation_id() {
+            return Ok(id.to_owned());
+        }
+        let db = self.db.clone();
+        block_on_anon_db(async move { db.resolve_installation_id().await })
+    }
+
+    // WHY: every principal, grant and enrollment is keyed by this id, so a made-up one must never
+    // be returned; a host reads the id while it opens the database and refuses to start without it.
+    pub fn device_id(&self) -> String {
+        self.resolve_device_id_blocking().unwrap_or_else(|error| {
+            panic!("this installation's device id was not read at startup and cannot be read now: {error}")
+        })
+    }
+
+    // WHY: `Err` means the secret store cannot answer yet. Nothing is registered then, because what
+    // it holds is unknown, and the caller tries again once the store changes.
+    pub async fn ensure_registered(&self) -> Result<(), String> {
         let mut retry_at = self.enrollment.lock().await;
+        if let Some(secrets) = &self.secrets {
+            secrets.load()?;
+        }
         match self.bound_jwt_locked(&mut retry_at).await {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
-            Err(_) if self.load_bound_jwt().is_some() => return,
+            Err(_) if self.load_bound_jwt().is_some() => return Ok(()),
             Err(error) => log::debug!("installation enrollment unavailable: {error}"),
         }
-        if let Err(e) = self.ensure_registered_inner().await {
+        let device_id = self.resolve_device_id().await?;
+        let held = self.tokens.load(TokenKind::Anonymous, &device_id)?;
+        let fresh_until = chrono::Utc::now().timestamp() + REFRESH_THRESHOLD_SECS;
+        if held.is_some_and(|held| held.expires_at.is_some_and(|at| at > fresh_until)) {
+            return Ok(());
+        }
+        if let Err(e) = self.register_anonymous(&device_id).await {
             log::warn!("anon device registration failed: {e}");
         }
+        Ok(())
     }
 
     pub fn bug_report_url(&self) -> String {
@@ -316,23 +328,8 @@ impl AnonDeviceManager {
             .map_err(|_| format!("Invalid installation {endpoint} response"))
     }
 
-    async fn ensure_registered_inner(&self) -> Result<(), String> {
-        let row = get_anon_device(&self.db).await?;
-
-        let device_id = match row.as_ref() {
-            Some(r) => r.device_id.clone(),
-            None => installation_device_id(&self.db.local).await?,
-        };
-
+    async fn register_anonymous(&self, device_id: &str) -> Result<(), String> {
         let now = chrono::Utc::now().timestamp();
-        if let Some(r) = row.as_ref() {
-            if let (Some(_), Some(exp)) = (r.jwt_encrypted.as_ref(), r.jwt_expires_at) {
-                if exp - now > REFRESH_THRESHOLD_SECS {
-                    return Ok(());
-                }
-            }
-        }
-
         let resp = cairn_tls::client()
             .post(self.api_config.anon_device_url())
             .timeout(std::time::Duration::from_secs(10))
@@ -361,8 +358,14 @@ impl AnonDeviceManager {
             .map(|dt| dt.timestamp())
             .unwrap_or(now + DEFAULT_TTL_SECS);
 
-        let encrypted = encrypt_jwt_for_storage(token)?;
-        update_anon_jwt(&self.db, &device_id, &encrypted, expires_at).await?;
+        self.tokens.save(
+            TokenKind::Anonymous,
+            device_id,
+            &StoredToken {
+                token: token.to_string(),
+                expires_at: Some(expires_at),
+            },
+        )?;
 
         log::info!("anonymous device registered for /embed");
         Ok(())
@@ -399,112 +402,26 @@ impl AnonDeviceManager {
         if let Some(token) = self.bound_embed_jwt() {
             return Ok(Some(token));
         }
-        let db = self.db.clone();
-        block_on_anon_db(async move {
-            let Some(row) = get_anon_device(&db).await? else {
-                return Ok(None);
-            };
-            let (Some(encrypted), Some(exp)) = (row.jwt_encrypted, row.jwt_expires_at) else {
-                return Ok(None);
-            };
-            if exp <= chrono::Utc::now().timestamp() {
-                return Ok(None);
-            }
-            decrypt_jwt_from_storage(&encrypted).map(Some)
-        })
+        let device_id = self.resolve_device_id_blocking()?;
+        let now = chrono::Utc::now().timestamp();
+        Ok(self
+            .tokens
+            .load(TokenKind::Anonymous, &device_id)?
+            .filter(|held| held.expires_at.is_some_and(|at| at > now))
+            .map(|held| held.token))
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn store_token_for_test(&self, jwt: &str) {
-        insert_anon_device(&self.db, "test-device").await.unwrap();
-        let encrypted = crate::account::jwt::encrypt_jwt_for_storage(jwt).unwrap();
-        let expires_at = chrono::Utc::now().timestamp() + 3600;
-        update_anon_jwt(&self.db, "test-device", &encrypted, expires_at)
-            .await
+        let device_id = self.resolve_device_id().await.unwrap();
+        let held = StoredToken {
+            token: jwt.to_string(),
+            expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+        };
+        self.tokens
+            .save(TokenKind::Anonymous, &device_id, &held)
             .unwrap();
     }
-}
-
-struct AnonDeviceRow {
-    device_id: String,
-    jwt_encrypted: Option<String>,
-    jwt_expires_at: Option<i64>,
-}
-
-pub async fn stored_anon_jwt(db: &crate::storage::LocalDb) -> Result<Option<String>, String> {
-    let row = db
-        .query_opt(
-            "SELECT jwt_encrypted, jwt_expires_at FROM anon_device LIMIT 1",
-            (),
-            |row| Ok((row.opt_text(0)?, row.opt_i64(1)?)),
-        )
-        .await
-        .map_err(|e| format!("Failed to get anon device: {e}"))?;
-    match row {
-        Some((Some(encrypted), Some(exp))) if exp > chrono::Utc::now().timestamp() => {
-            decrypt_jwt_from_storage(&encrypted).map(Some)
-        }
-        _ => Ok(None),
-    }
-}
-
-async fn get_anon_device(db: &DbState) -> Result<Option<AnonDeviceRow>, String> {
-    db.local
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT device_id, jwt_encrypted, jwt_expires_at
-                         FROM anon_device
-                         LIMIT 1",
-                        (),
-                    )
-                    .await?;
-                let Some(row) = rows.next().await? else {
-                    return Ok(None);
-                };
-                Ok(Some(AnonDeviceRow {
-                    device_id: row.text(0)?,
-                    jwt_encrypted: row.opt_text(1)?,
-                    jwt_expires_at: row.opt_i64(2)?,
-                }))
-            })
-        })
-        .await
-        .map_err(|e| format!("Failed to get anon device: {e}"))
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-async fn insert_anon_device(db: &DbState, device_id: &str) -> Result<(), String> {
-    insert_anon_device_in(&db.local, device_id).await
-}
-
-async fn update_anon_jwt(
-    db: &DbState,
-    device_id: &str,
-    encrypted_jwt: &str,
-    expires_at: i64,
-) -> Result<(), String> {
-    let device_id = device_id.to_string();
-    let encrypted_jwt = encrypted_jwt.to_string();
-    db.local
-        .write(|conn| {
-            let device_id = device_id.clone();
-            let encrypted_jwt = encrypted_jwt.clone();
-            Box::pin(async move {
-                let now = chrono::Utc::now().timestamp();
-                conn.execute(
-                    "UPDATE anon_device
-                     SET jwt_encrypted = ?1, jwt_expires_at = ?2, updated_at = ?3
-                     WHERE device_id = ?4",
-                    (encrypted_jwt.as_str(), expires_at, now, device_id.as_str()),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| format!("Failed to update anon device JWT: {e}"))
 }
 
 fn block_on_anon_db<T>(
@@ -519,6 +436,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::tokens::MemoryTokens;
     use crate::storage::{LocalDb, SearchIndex};
 
     async fn test_db() -> Arc<DbState> {
@@ -533,6 +451,7 @@ mod tests {
 
     fn manager(db: Arc<DbState>) -> AnonDeviceManager {
         AnonDeviceManager::new(db, ApiConfig::default())
+            .with_tokens(Arc::new(MemoryTokens::default()))
     }
 
     #[derive(Default)]
@@ -689,8 +608,9 @@ mod tests {
             }
         });
         let manager = AnonDeviceManager::new(test_db().await, api)
-            .with_installation_secrets(Arc::new(TestSecrets::default()));
-        manager.ensure_registered().await;
+            .with_installation_secrets(Arc::new(TestSecrets::default()))
+            .with_tokens(Arc::new(MemoryTokens::default()));
+        manager.ensure_registered().await.unwrap();
         assert_eq!(
             manager.get_anon_jwt().unwrap().as_deref(),
             Some("legacy-embed-token")
@@ -737,6 +657,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resolved_device_id_is_read_while_another_task_holds_the_exclusive_writer() {
+        let db = test_db().await;
+        let resolved = db.resolve_installation_id().await.unwrap();
+        let (opened, is_open) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let opened = Arc::new(std::sync::Mutex::new(Some(opened)));
+        let writer = tokio::spawn({
+            let local = db.local.clone();
+            async move {
+                local
+                    .exclusive(|conn| {
+                        let (opened, mut released) = (opened.clone(), released.clone());
+                        Box::pin(async move {
+                            conn.execute(
+                                "UPDATE workspaces SET updated_at = 2 WHERE id = 'default'",
+                                (),
+                            )
+                            .await?;
+                            if let Some(opened) = opened.lock().unwrap().take() {
+                                let _ = opened.send(());
+                            }
+                            let _ = released.wait_for(|released| *released).await;
+                            Ok(())
+                        })
+                    })
+                    .await
+            }
+        });
+        is_open.await.unwrap();
+        let id = manager(db.clone()).device_id();
+        release.send(true).unwrap();
+        writer.await.unwrap().unwrap();
+        assert_eq!(id, resolved);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "was not read at startup")]
+    async fn an_unreadable_device_id_is_never_replaced_by_an_invented_one() {
+        let db = test_db().await;
+        db.local
+            .execute_batch("DROP TABLE anon_device")
+            .await
+            .unwrap();
+        manager(db).device_id();
+    }
+
+    #[tokio::test]
     async fn get_anon_jwt_none_when_no_row() {
         let db = test_db().await;
         let mgr = manager(db);
@@ -744,33 +711,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jwt_roundtrips_through_storage() {
+    async fn a_held_token_is_read_until_it_expires() {
         let db = test_db().await;
-        insert_anon_device(&db, "dev-1").await.unwrap();
-
-        let jwt = "header.payload.sig";
-        let encrypted = encrypt_jwt_for_storage(jwt).unwrap();
-        let future_exp = chrono::Utc::now().timestamp() + 1000;
-        update_anon_jwt(&db, "dev-1", &encrypted, future_exp)
-            .await
-            .unwrap();
-
+        let device_id = db.resolve_installation_id().await.unwrap();
         let mgr = manager(db);
-        assert_eq!(mgr.get_anon_jwt().unwrap(), Some(jwt.to_string()));
+        mgr.store_token_for_test("header.payload.sig").await;
+        assert_eq!(
+            mgr.get_anon_jwt().unwrap().as_deref(),
+            Some("header.payload.sig")
+        );
+        let expired = StoredToken {
+            token: "header.payload.sig".into(),
+            expires_at: Some(chrono::Utc::now().timestamp() - 10),
+        };
+        mgr.tokens
+            .save(TokenKind::Anonymous, &device_id, &expired)
+            .unwrap();
+        assert_eq!(mgr.get_anon_jwt().unwrap(), None);
     }
 
     #[tokio::test]
-    async fn get_anon_jwt_none_when_expired() {
+    async fn an_unavailable_store_registers_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let api = ApiConfig::at(format!("http://{}", listener.local_addr().unwrap()));
         let db = test_db().await;
-        insert_anon_device(&db, "dev-1").await.unwrap();
-
-        let encrypted = encrypt_jwt_for_storage("header.payload.sig").unwrap();
-        let past_exp = chrono::Utc::now().timestamp() - 10;
-        update_anon_jwt(&db, "dev-1", &encrypted, past_exp)
-            .await
-            .unwrap();
-
-        let mgr = manager(db);
-        assert_eq!(mgr.get_anon_jwt().unwrap(), None);
+        let device_id = db.resolve_installation_id().await.unwrap();
+        let tokens = Arc::new(MemoryTokens::default());
+        tokens.set_unavailable(true);
+        let manager = AnonDeviceManager::new(db.clone(), api).with_tokens(tokens);
+        manager.ensure_registered().await.unwrap_err();
+        assert!(listener.accept().is_err(), "the API was called");
+        assert_eq!(db.resolve_installation_id().await.unwrap(), device_id);
     }
 }

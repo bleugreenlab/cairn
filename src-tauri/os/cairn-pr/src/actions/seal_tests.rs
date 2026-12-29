@@ -161,12 +161,7 @@ pub struct Fixture {
 pub async fn fixture(name: &str) -> Fixture {
     let repo = tempfile::tempdir().unwrap();
     let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
-    db.execute(
-        "INSERT INTO github_app (id, app_id, private_key, installation_id) VALUES ('default', 123, ?1, 999)",
-        params![TEST_KEY],
-    )
-    .await
-    .unwrap();
+    cairn_core::github::credentials::testing::connect(&db, 123, TEST_KEY, 999).await;
     db.execute(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
          VALUES ('proj-seal', 'default', 'P', 'seal', ?1, 'main', 1, 1)",

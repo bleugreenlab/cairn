@@ -1813,8 +1813,13 @@ mod tests {
         let base = view.bookmark_commit("main").unwrap();
         let mut http = MockHttpClient::new();
         if provider {
-            db.execute("INSERT INTO github_app(id,app_id,private_key,installation_id) VALUES ('default',123,?1,999)",
-                params![include_str!("../../../cairn-core/tests/fixtures/test_rsa_key.pem")]).await.unwrap();
+            cairn_core::github::credentials::testing::connect(
+                &db,
+                123,
+                include_str!("../../../cairn-core/tests/fixtures/test_rsa_key.pem"),
+                999,
+            )
+            .await;
             let response = |value: serde_json::Value| {
                 HttpResponse::new(200, serde_json::to_vec(&value).unwrap())
             };

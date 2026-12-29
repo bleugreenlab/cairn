@@ -26,6 +26,18 @@ pub trait LegacySource: Send + Sync {
         false
     }
 
+    // WHY: a source that can come back, such as a database restored from an older backup, is never
+    // marked done, so every launch lists it again. No deletion of its values is recorded in the store
+    // either, because nothing there could tell an original not yet removed from a restored one: its
+    // originals are removed through `forget` before the slot is.
+    fn repeats(&self) -> bool {
+        false
+    }
+
+    fn forget(&self, _locator: &Locator) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn lock(&self) -> Result<SourceGuard, Unavailable> {
         Ok(Box::new(()))
     }
@@ -136,13 +148,18 @@ enum Unproven {
 }
 
 impl ReadBack {
-    fn prove(&self, source: &str, held: &[Target]) -> Result<Vec<SlotMeta>, Unproven> {
+    fn prove(
+        &self,
+        gates: &Gates,
+        source: &str,
+        held: &[Target],
+    ) -> Result<Vec<SlotMeta>, Unproven> {
         let mut slots = Vec::new();
         for target in held {
             match target {
                 Target::Slot(at) => match self.open(at) {
                     Ok(Some((meta, _))) => slots.push(meta),
-                    Ok(None) if self.file.is_deleted(source, at) => {}
+                    Ok(None) if gates.is_deleted(&self.file, source, at) => {}
                     Ok(None) => return Err(Unproven::Missing),
                     Err(error) => return Err(Unproven::Unreadable(error.reason().to_string())),
                 },
@@ -164,6 +181,7 @@ struct Gate {
     source: &'static str,
     families: &'static [Family],
     group_prefixes: &'static [&'static str],
+    repeats: bool,
     phase: Phase,
     listing: Option<Instant>,
 }
@@ -172,6 +190,9 @@ struct Gate {
 #[derive(Default)]
 pub(crate) struct Gates {
     gates: Mutex<Vec<Gate>>,
+    // WHY: a pass may already have read an original that `forget` then removes. In memory is enough,
+    // because the original is gone before the deletion is reported.
+    forgotten: Mutex<Vec<(&'static str, Locator)>>,
     running: Mutex<()>,
 }
 
@@ -220,13 +241,53 @@ impl Gate {
 }
 
 impl Gates {
+    fn is_forgotten(&self, source: &str, locator: &Locator) -> bool {
+        lock(&self.forgotten)
+            .iter()
+            .any(|(from, at)| *from == source && at == locator)
+    }
+
+    fn is_deleted(&self, file: &StoreFile, source: &str, locator: &Locator) -> bool {
+        file.is_deleted(source, locator) || self.is_forgotten(source, locator)
+    }
+
+    fn forget(&self, source: &'static str, locator: &Locator) {
+        if !self.is_forgotten(source, locator) {
+            lock(&self.forgotten).push((source, locator.clone()));
+        }
+    }
+
+    fn remember(&self, source: &str, keep: impl Fn(&Locator) -> bool) {
+        lock(&self.forgotten).retain(|(from, at)| *from != source || keep(at));
+    }
+
+    pub fn check_forgotten(&self, locator: &Locator) -> Result<(), Unavailable> {
+        for gate in lock(&self.gates).iter() {
+            let held = gate.repeats
+                && gate.families.contains(&locator.family)
+                && match &gate.phase {
+                    Phase::Unlisted(_) => true,
+                    Phase::NoStore => false,
+                    Phase::Listed(entries) => entries
+                        .values()
+                        .any(|tracked| tracked.entry.targets_slot(locator)),
+                };
+            if held && !self.is_forgotten(gate.source, locator) {
+                return Err(still_moving(gate.source, None));
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_absent_slot(
         &self,
         file: &StoreFile,
         locator: &Locator,
     ) -> Result<(), Unavailable> {
         for gate in lock(&self.gates).iter() {
-            if gate.families.contains(&locator.family) && !file.is_deleted(gate.source, locator) {
+            if gate.families.contains(&locator.family)
+                && !self.is_deleted(file, gate.source, locator)
+            {
                 gate.blocks(file, |entry| entry.targets_slot(locator))?;
             }
         }
@@ -267,7 +328,7 @@ impl Gates {
                             matches!(target, Target::Slot(at) if at.family == family
                                 && scope.is_none_or(|scope| &at.scope == scope)
                                 && !file.has_slot(at)
-                                && !file.is_deleted(gate.source, at))
+                                && !self.is_deleted(file, gate.source, at))
                         })
                 })?;
             }
@@ -278,7 +339,11 @@ impl Gates {
     pub fn originals_of(&self, file: &StoreFile, locator: &Locator) -> Vec<(&'static str, bool)> {
         lock(&self.gates)
             .iter()
-            .filter(|gate| gate.families.contains(&locator.family) && !is_done(file, gate.source))
+            .filter(|gate| {
+                !gate.repeats
+                    && gate.families.contains(&locator.family)
+                    && !is_done(file, gate.source)
+            })
             .map(|gate| match &gate.phase {
                 Phase::Unlisted(_) => (gate.source, !file.is_deleted(gate.source, locator)),
                 Phase::NoStore => (gate.source, false),
@@ -362,11 +427,11 @@ enum Next {
     Read,
 }
 
-fn next_step(file: &StoreFile, source: &str, entry: &LegacyEntry) -> Next {
+fn next_step(gates: &Gates, file: &StoreFile, source: &str, entry: &LegacyEntry) -> Next {
     let mut unmoved = false;
     for target in &entry.targets {
         match target {
-            Target::Slot(at) if file.is_deleted(source, at) => {}
+            Target::Slot(at) if gates.is_deleted(file, source, at) => {}
             Target::Slot(at) => match file.slots.iter().find(|slot| slot.is_at(at)) {
                 Some(slot) if slot.state == SlotState::Unrecoverable => return Next::Keep,
                 Some(_) => {}
@@ -391,11 +456,33 @@ impl SealedFileStore {
                     source: source.name(),
                     families: source.families(),
                     group_prefixes: source.group_prefixes(),
+                    repeats: source.repeats(),
                     phase: Phase::Unlisted(None),
                     listing: None,
                 });
             }
         }
+    }
+
+    pub fn forget_original(
+        &self,
+        source: &dyn LegacySource,
+        locator: &Locator,
+    ) -> Result<bool, StoreError> {
+        if !source.repeats() || !source.families().contains(&locator.family) {
+            return Ok(false);
+        }
+        let name = source.name();
+        let removed = source.forget(locator).map_err(|error| {
+            Unavailable::new(format!(
+                "its original could not be removed from {name}: {error}"
+            ))
+        })?;
+        // WHY: a running pass takes this as proof that the original may go, so it is recorded only
+        // once the original has. A pass that seals the value before then is undone by the slot's
+        // deletion, which follows.
+        self.shared.gates.forget(name, locator);
+        Ok(removed)
     }
 
     pub fn outstanding(&self) -> Result<Vec<Outstanding>, Unavailable> {
@@ -474,6 +561,9 @@ impl SealedFileStore {
                 return Err(error.into());
             }
         };
+        gates.remember(name, |at| {
+            entries.iter().any(|entry| entry.targets_slot(at))
+        });
         gates.with(name, |phase| {
             let mut previous = match std::mem::replace(phase, Phase::NoStore) {
                 Phase::Listed(entries) => entries,
@@ -505,7 +595,7 @@ impl SealedFileStore {
                 continue;
             }
             let file = self.shared.snapshot()?;
-            match next_step(&file, name, &entry) {
+            match next_step(gates, &file, name, &entry) {
                 Next::Retire => settled.push(Settled {
                     held: entry.targets.clone(),
                     entry,
@@ -548,7 +638,7 @@ impl SealedFileStore {
             name,
             |phase| matches!(phase, Phase::Listed(entries) if entries.is_empty()),
         );
-        if finished == Some(true) {
+        if finished == Some(true) && !source.repeats() {
             self.write(|tx| {
                 tx.set_migration(name, MigrationState::Done);
                 Ok(())
@@ -591,7 +681,7 @@ impl SealedFileStore {
                     .cloned()
                     .collect();
                 held.extend(empty.iter().cloned().map(Target::Slot));
-                match self.seal(name, slots, groups, &empty, observer) {
+                match self.seal(source, slots, groups, &empty, observer) {
                     Ok(()) => OutstandingState::OriginalRemains(None),
                     Err(error) => OutstandingState::Failed(error.to_string()),
                 }
@@ -599,7 +689,7 @@ impl SealedFileStore {
             LegacyRead::Discard(_) => {
                 let empty: Vec<Locator> = entry.slots().cloned().collect();
                 held = empty.iter().cloned().map(Target::Slot).collect();
-                match self.seal(name, Vec::new(), Vec::new(), &empty, observer) {
+                match self.seal(source, Vec::new(), Vec::new(), &empty, observer) {
                     Ok(()) => OutstandingState::OriginalRemains(None),
                     Err(error) => OutstandingState::Failed(error.to_string()),
                 }
@@ -613,7 +703,7 @@ impl SealedFileStore {
                 self.write(|tx| {
                     for target in &entry.targets {
                         if let Target::Slot(at) = target {
-                            if !tx.file.has_slot(at) && !tx.file.is_deleted(name, at) {
+                            if !tx.file.has_slot(at) && !gates.is_deleted(&tx.file, name, at) {
                                 tx.put_unrecoverable(
                                     at,
                                     crate::SlotKind::Secret,
@@ -637,17 +727,21 @@ impl SealedFileStore {
 
     fn seal(
         &self,
-        source: &str,
+        source: &dyn LegacySource,
         slots: Vec<SlotWrite>,
         groups: Vec<GroupSeed>,
         empty: &[Locator],
         observer: &dyn MigrationObserver,
     ) -> Result<(), StoreError> {
+        let name = source.name();
+        let gates = &self.shared.gates;
         let mut written = Vec::new();
         let mut seeded: Vec<GroupRecord> = Vec::new();
         self.write(|tx| {
             for write in slots {
-                if tx.file.has_slot(&write.locator) || tx.file.is_deleted(source, &write.locator) {
+                if tx.file.has_slot(&write.locator)
+                    || gates.is_deleted(&tx.file, name, &write.locator)
+                {
                     continue;
                 }
                 observer.sealing(&write);
@@ -661,8 +755,10 @@ impl SealedFileStore {
             // WHY: a signed-out record leaves its slot empty on purpose; without this a restart
             // could not tell that from a slot that never moved, and would read the original again.
             for at in empty {
-                if !tx.file.has_slot(at) {
-                    tx.record_deleted(source, at);
+                if source.repeats() {
+                    gates.forget(name, at);
+                } else if !tx.file.has_slot(at) {
+                    tx.record_deleted(name, at);
                 }
             }
             Ok(())
@@ -687,7 +783,7 @@ impl SealedFileStore {
                         || found.slot_ref != meta.slot_ref
                         || *value.encode() == **plaintext
                 }
-                Ok(None) => back.file.is_deleted(source, &meta.locator),
+                Ok(None) => gates.is_deleted(&back.file, name, &meta.locator),
                 Err(error) => return Err(error.into()),
             };
             if !matches {
@@ -716,7 +812,7 @@ impl SealedFileStore {
         let mut moved = Vec::new();
         for Settled { entry, held } in settled {
             let proof = match &back {
-                Ok(back) => back.prove(name, &held),
+                Ok(back) => back.prove(gates, name, &held),
                 Err(error) => Err(Unproven::Unreadable(error.reason().to_string())),
             };
             let state = match proof {

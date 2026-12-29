@@ -187,13 +187,16 @@ pub(crate) async fn store_manifest_credentials(
     orch: &crate::internal::orchestrator::Orchestrator,
     credentials: ManifestResponse,
 ) -> Result<(), String> {
-    super::credentials::update_github_credentials(&orch.db.local, |stored| {
-        stored.app_id = Some(credentials.id);
-        stored.app_name = Some(credentials.name);
-        stored.app_slug = Some(credentials.slug);
-        stored.private_key = Some(credentials.pem);
-        stored.webhook_secret = Some(credentials.webhook_secret);
-    })
+    super::credentials::connect_app(
+        &orch.db.local,
+        super::credentials::ConnectedApp {
+            app_id: credentials.id,
+            app_name: credentials.name,
+            app_slug: credentials.slug,
+            private_key: credentials.pem.into(),
+            webhook_secret: credentials.webhook_secret.into(),
+        },
+    )
     .await?;
     orch.relay.notify_github_app_changed();
     if let Err(error) =
