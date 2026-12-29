@@ -448,3 +448,289 @@ async fn a_macs_conversation_continues_from_history_on_a_new_machine() {
         assert_eq!(session_pin(&orch).await, Some(account));
     }
 }
+
+const QUEUED: &str = "QUEUED_WHILE_READING_CANARY";
+const QUEUED_IN_HOLD: &str = "QUEUED_BEFORE_HOLD_CANARY";
+
+struct FakeAgy {
+    home: std::path::PathBuf,
+}
+
+impl FakeAgy {
+    // WHY: written before the test starts any process, because a fork that inherits the open
+    // script makes running it fail with ETXTBSY.
+    fn write_cli() -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let cli = tempfile::tempdir().unwrap().keep().join("agy");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\n[ \"$1\" = usage ] || exit 1\n: > \"$HOME/usage-asked\"\nwhile [ ! -f \"$HOME/usage-answer\" ]; do sleep 0.02; done\ncat \"$HOME/usage-answer\"\nrm \"$HOME/usage-answer\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cli.to_string_lossy().into_owned()
+    }
+
+    fn in_home(
+        orch: &Orchestrator,
+        host: &AcpPipeHost,
+        cli: String,
+        home: &str,
+        key: &str,
+    ) -> Self {
+        std::fs::create_dir_all(home).unwrap();
+        *host.cli.lock().unwrap() = Some(cli);
+        orch.provider_usage_captures
+            .lock()
+            .unwrap()
+            .remove(&(AGY_BACKEND_KEY.to_string(), key.to_string()));
+        Self { home: home.into() }
+    }
+
+    async fn until_asked(&self, orch: &Orchestrator) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while std::fs::remove_file(self.home.join("usage-asked")).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "no usage reading was taken: {}",
+                launch_state(orch).await
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn answer(&self, output: &str) {
+        let draft = self.home.join("usage-draft");
+        std::fs::write(&draft, output).unwrap();
+        std::fs::rename(draft, self.home.join("usage-answer")).unwrap();
+    }
+}
+
+fn usage(five_hour_left: f64, five_hour_reset: i64) -> String {
+    let at = |seconds| {
+        chrono::DateTime::from_timestamp(seconds, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let command = serde_json::json!({"event": "command_result", "command": {
+        "name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": five_hour_left, "reset_time": at(five_hour_reset)},
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.4, "reset_time": at(five_hour_reset + 400_000)}
+        ]}]}
+    }});
+    format!("{command}\n")
+}
+
+async fn on_legacy_login(orch: &Orchestrator) -> String {
+    orch.db
+        .local
+        .execute(
+            "UPDATE sessions SET backend_id=?1, host_id=?2 WHERE id='s'",
+            (CONVERSATION, super::this_machine().unwrap()),
+        )
+        .await
+        .unwrap();
+    cairn_common::paths::agy_home()
+        .to_string_lossy()
+        .into_owned()
+}
+
+async fn queue(orch: &Orchestrator, message: &str) {
+    crate::messages::queued::enqueue_async(
+        &orch.db.local,
+        "j",
+        message,
+        crate::messages::queued::Delivery::Queue,
+    )
+    .await
+    .unwrap();
+}
+
+async fn until_failed(orch: &Orchestrator, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = launch_state(orch).await;
+        if state.contains(expected) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {expected:?} in {state}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn holds(orch: &Orchestrator) -> i64 {
+    orch.db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM provider_limit_holds WHERE kind='yield'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn cache_headroom(orch: &Orchestrator, account: Option<&str>, reset: i64) {
+    let windows =
+        cairn_models::usage::agy::parse_agy_usage_stream(&usage(0.9, reset), "", Some(0)).unwrap();
+    let cached = cairn_models::types::usage::ProviderUsageSnapshot {
+        backend: AGY_BACKEND_KEY.into(),
+        source: "agy_usage".into(),
+        captured_at: chrono::Utc::now().timestamp(),
+        windows,
+        ..Default::default()
+    };
+    match account {
+        Some(id) => orch.apply_captured_account_usage(id, cached).unwrap(),
+        None => orch.store_provider_account_usage_snapshot(None, cached),
+    }
+}
+
+async fn exhaustion_moves_the_work(
+    orch: &Orchestrator,
+    host: &AcpPipeHost,
+    fake: &FakeAgy,
+    account: Option<&str>,
+    reset: i64,
+) {
+    let prompted = until_prompted(orch, host, 1).await.len();
+    fake.until_asked(orch).await;
+    queue(orch, QUEUED_IN_HOLD).await;
+    fake.answer(&usage(0.0, reset));
+    assert_eq!(until_held(orch, account).await, reset);
+
+    let (spare, spare_home) = sign_in(orch, "spare@example.test");
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(release_holds_on_supply_change(orch, now).await, 1);
+    let prompts = until_prompted(orch, host, prompted + 1).await;
+    let moved = prompts.last().unwrap().to_string();
+    assert!(moved.contains(QUEUED_IN_HOLD), "{moved}");
+    assert_eq!(host.spawned_homes().last(), Some(&spare_home));
+    assert_eq!(session_pin(orch).await, Some(spare));
+}
+
+// WHY: one test, because every test process of a run shares the legacy login's home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_end_is_settled_by_a_reading_taken_after_it() {
+    let cli = FakeAgy::write_cli();
+    let (orch, host) = agy_job("agy-silent-legacy.db").await;
+    let home = on_legacy_login(&orch).await;
+    host.scripted_turns
+        .lock()
+        .unwrap()
+        .push((home.clone(), vec![]));
+    let fake = FakeAgy::in_home(&orch, &host, cli, &home, AGY_BACKEND_KEY);
+    let reset = chrono::Utc::now().timestamp() + 10_800;
+    cache_headroom(&orch, None, reset);
+
+    send(&orch, "begin").await;
+    fake.until_asked(&orch).await;
+    queue(&orch, QUEUED).await;
+    fake.answer(&usage(0.004, reset));
+    until_failed(&orch, "5-hour: 0.4%, Week: 40.0%").await;
+    let prompts = until_prompted(&orch, &host, 2).await;
+    assert!(prompts[1].to_string().contains(QUEUED), "{}", prompts[1]);
+
+    fake.until_asked(&orch).await;
+    fake.answer("not a reading");
+    until_failed(&orch, "whether its quota ran out is unknown").await;
+    assert_eq!(until_prompted(&orch, &host, 2).await.len(), 2);
+    assert_eq!(
+        host.spawned_homes(),
+        std::slice::from_ref(&home),
+        "the process agy left idle is kept"
+    );
+
+    send(&orch, "third").await;
+    fake.until_asked(&orch).await;
+    let stopper = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::stop_job(&stopper, "j").unwrap()
+    })
+    .await
+    .unwrap();
+    fake.answer(&usage(0.0, reset));
+    send(&orch, "fourth").await;
+    until_prompted(&orch, &host, 4).await;
+
+    for (message, left) in [("fifth", 0.0), ("sixth", 0.9)] {
+        use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
+        fake.until_asked(&orch).await;
+        let (stopper, stopped) = (orch.clone(), Arc::new(std::sync::Mutex::new(false)));
+        let seen = stopped.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let hook = test_hooks::set(
+            &orch.db.local,
+            Seam::BeforeSilentEndSettles,
+            Arc::new(move || {
+                let _runtime = runtime.enter();
+                crate::orchestrator::lifecycle::stop_job(&stopper, "j").unwrap();
+                *seen.lock().unwrap() = true;
+            }),
+        );
+        fake.answer(&usage(left, reset));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !*stopped.lock().unwrap() {
+            assert!(Instant::now() < deadline, "the silent end never settled");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(hook);
+        send(&orch, message).await;
+    }
+    until_prompted(&orch, &host, 6).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fake.home.join("usage-asked").exists() {
+        assert!(Instant::now() < deadline, "the sixth turn never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let failures = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM events WHERE event_type='system:error'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!((holds(&orch).await, failures), (0, Some(2)));
+
+    exhaustion_moves_the_work(&orch, &host, &fake, None, reset).await;
+}
+
+// WHY: reading an isolated account's usage on macOS opens its real keychain.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_end_after_tool_calls_blocks_the_exhausted_account() {
+    let cli = FakeAgy::write_cli();
+    let (orch, host) = agy_job("agy-silent-account.db").await;
+    let (pinned, home) = sign_in(&orch, "owner@example.test");
+    orch.db
+        .local
+        .execute(
+            "UPDATE sessions SET account_id=?1 WHERE id='s'",
+            (pinned.clone(),),
+        )
+        .await
+        .unwrap();
+    host.scripted_turns.lock().unwrap().push((
+        home.clone(),
+        vec![
+            serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Reading."}}),
+            serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "c", "name": "mcp_cairn_read"}),
+            serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed"}),
+        ],
+    ));
+    let fake = FakeAgy::in_home(&orch, &host, cli, &home, &pinned);
+    let reset = chrono::Utc::now().timestamp() + 10_800;
+    cache_headroom(&orch, Some(&pinned), reset);
+    send(&orch, "begin").await;
+    exhaustion_moves_the_work(&orch, &host, &fake, Some(&pinned), reset).await;
+    let blocked_until = orch
+        .get_credential_store()
+        .unwrap()
+        .accounts
+        .into_iter()
+        .find(|account| account.id == pinned)
+        .and_then(|account| account.health?.blocked_until);
+    assert_eq!(blocked_until, Some(reset));
+}

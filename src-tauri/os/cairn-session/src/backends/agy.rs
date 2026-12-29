@@ -32,9 +32,14 @@ const AGY_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 const AGY_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(30);
 const AGY_READ_SLICE: Duration = Duration::from_secs(1);
 
+pub const AGY_SILENT_END: &str = "Antigravity ended the turn without a reply";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyTurnEnd {
     Completed,
+    Silent {
+        tool_in_flight: bool,
+    },
     Interrupted {
         message: String,
         host_requested: bool,
@@ -192,6 +197,7 @@ impl AgyRuntime {
                     turn.streamed_text = true;
                 }
                 SessionEvent::TextDelta { text, .. } => {
+                    turn.replied |= !text.trim().is_empty();
                     self.push_stream_delta(
                         &run_db,
                         run_id,
@@ -203,6 +209,7 @@ impl AgyRuntime {
                     turn.streamed_text = true;
                 }
                 SessionEvent::Text { text, .. } => {
+                    turn.replied |= !text.trim().is_empty();
                     if !turn.streamed_text && streaming.is_none() {
                         self.store(
                             run_id,
@@ -219,6 +226,7 @@ impl AgyRuntime {
                     id, name, input, ..
                 } => {
                     self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
+                    turn.replied = false;
                     turn.outstanding.insert(id.clone());
                     watchdog.pending_tools(turn.outstanding.len());
                     self.store(
@@ -238,6 +246,7 @@ impl AgyRuntime {
                     content,
                     is_error,
                 } => {
+                    turn.replied = false;
                     turn.outstanding.remove(&tool_use_id);
                     watchdog.pending_tools(turn.outstanding.len());
                     self.store(
@@ -288,7 +297,18 @@ impl AgyRuntime {
                         .map(|usage| TokenCounts::from(&cairn_models::usage::metered(usage)))
                         .unwrap_or_default();
                     let settled = std::mem::take(&mut turn);
+                    let terminal_tool_called = terminal_tool.load(Ordering::Acquire);
+                    let silent = status == TurnStatus::Completed
+                        && !settled.replied
+                        && !terminal_tool_called
+                        && !host_interrupted;
+                    let error = if silent {
+                        Some(AGY_SILENT_END.to_string())
+                    } else {
+                        error
+                    };
                     let (event_type, is_error) = match status {
+                        TurnStatus::Completed if silent => ("result:error", true),
                         TurnStatus::Completed => ("result:success", false),
                         TurnStatus::Interrupted => ("result:interrupted", false),
                         TurnStatus::Failed => ("result:error", true),
@@ -318,6 +338,9 @@ impl AgyRuntime {
                         "Antigravity ended the turn without saying why".to_string()
                     });
                     let end = match (status, settled.refusal) {
+                        (TurnStatus::Completed, _) if silent => AgyTurnEnd::Silent {
+                            tool_in_flight: !settled.outstanding.is_empty(),
+                        },
                         (TurnStatus::Completed, _) => AgyTurnEnd::Completed,
                         (TurnStatus::Interrupted, _) => AgyTurnEnd::Interrupted {
                             message,
@@ -331,8 +354,7 @@ impl AgyRuntime {
                         },
                         (TurnStatus::Failed, None) => AgyTurnEnd::Failed { message },
                     };
-                    self.host
-                        .complete(end, terminal_tool.load(Ordering::Acquire));
+                    self.host.complete(end, terminal_tool_called);
                 }
                 other => log::debug!("agy: an event no Antigravity session carries: {other:?}"),
             }
@@ -499,6 +521,7 @@ struct TurnState {
     context_window: Option<u64>,
     refusal: Option<(ProviderRefusal, String)>,
     streamed_text: bool,
+    replied: bool,
 }
 
 fn row(
@@ -1266,6 +1289,102 @@ mod tests {
 
         assert_eq!(*host.ends.lock().unwrap(), vec![AgyTurnEnd::Completed]);
         assert_eq!(*host.eofs.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_completed_turn_without_closing_text_is_silent() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-acp-silent.db").await);
+        db.execute_batch(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w1', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p1', 'w1', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES ('job-1', 'p1', 'running', 1, 1);
+             INSERT INTO runs (id, job_id, status, created_at, updated_at)
+             VALUES ('run-1', 'job-1', 'live', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let text = |text: &str| SessionEvent::TextDelta {
+            text: text.to_string(),
+            parent_tool_use_id: None,
+        };
+        let thinking = || SessionEvent::ThinkingDelta {
+            text: "Hm.".to_string(),
+        };
+        let call = || SessionEvent::ToolCall {
+            id: "call-1".to_string(),
+            name: "mcp__cairn__read".to_string(),
+            input: serde_json::json!({}),
+            parent_tool_use_id: None,
+        };
+        let result = || SessionEvent::ToolResult {
+            tool_use_id: "call-1".to_string(),
+            content: "ok".to_string(),
+            is_error: false,
+        };
+        let silent = |tool_in_flight| AgyTurnEnd::Silent { tool_in_flight };
+        for (mut events, host_interrupted, terminal_tool, expected) in [
+            (vec![], false, false, silent(false)),
+            (vec![thinking(), text("\n")], false, false, silent(false)),
+            (
+                vec![text("Reading."), call(), result()],
+                false,
+                false,
+                silent(false),
+            ),
+            (vec![text("Reading."), call()], false, false, silent(true)),
+            (
+                vec![call(), result(), text("Done.")],
+                false,
+                false,
+                AgyTurnEnd::Completed,
+            ),
+            (vec![call(), result()], true, false, AgyTurnEnd::Completed),
+            (vec![call(), result()], false, true, AgyTurnEnd::Completed),
+        ] {
+            events.push(SessionEvent::TurnComplete {
+                status: TurnStatus::Completed,
+                text: None,
+                structured: None,
+                usage: None,
+                cost_usd: None,
+                error: None,
+                host_interrupted,
+            });
+            let host = Arc::new(RecordingHost::default());
+            let process_state = Arc::new(AgentProcessState::default());
+            let process = crate::agent_process::process::ActiveProcess::new(
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                None,
+                Some("job-1".to_string()),
+            );
+            process
+                .terminal_tool_called
+                .store(terminal_tool, Ordering::Release);
+            process_state
+                .register_process("run-1".to_string(), process)
+                .unwrap();
+            let runtime = AgyRuntime {
+                process_state,
+                boot_id: "boot-1".to_string(),
+                host: host.clone(),
+            };
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || {
+                runtime.reader_thread("run-1", None, false, SessionEvents::agy_replay(events), db);
+            })
+            .await
+            .unwrap();
+
+            let is_silent = matches!(expected, AgyTurnEnd::Silent { .. });
+            assert_eq!(*host.ends.lock().unwrap(), vec![expected]);
+            let rows = host.rows.lock().unwrap();
+            let settled = rows.last().unwrap();
+            assert_eq!(settled.event_type == "result:error", is_silent);
+            assert_eq!(settled.data.contains(AGY_SILENT_END), is_silent);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

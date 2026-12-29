@@ -1,7 +1,7 @@
 use super::pin::ToolPin;
 use super::spec::{Artifact, ToolSpec};
 
-pub const AGY_INTEGRATION: u32 = 4;
+pub const AGY_INTEGRATION: u32 = 5;
 
 const AGY_RELEASES: &str =
     "https://github.com/google-antigravity/antigravity-cli/releases/download";
@@ -113,7 +113,7 @@ mod tests {
         std::env::remove_var("CAIRN_RELEASE_BASE_URL");
         assert_eq!(
             AGY.published_pin_url(),
-            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v4/agy-pin.json"
+            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v5/agy-pin.json"
         );
     }
 

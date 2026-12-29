@@ -243,7 +243,7 @@ impl AgyEventMapper {
                     usage,
                     cost_usd: None,
                     error: tool_failure,
-                    host_interrupted: false,
+                    host_interrupted: interrupt_cause.is_some(),
                 });
             }
             StopReason::Cancelled => {
@@ -511,6 +511,21 @@ mod invariant_tests {
             assert!(!refused, "{updates:?}");
             assert!(text.contains(NOTICE), "{updates:?}");
             assert_eq!(status, TurnStatus::Completed, "{updates:?}");
+        }
+    }
+
+    #[test]
+    fn an_end_turn_answering_a_cancel_is_marked_as_the_hosts() {
+        for (cause, expected) in [(Some(InterruptCause::OperatorStop), true), (None, false)] {
+            let events = AgyEventMapper::new(vec![]).settle_prompt_result(
+                parse_prompt_result(json!({"stopReason": "end_turn"})).unwrap(),
+                cause,
+            );
+            assert!(matches!(
+                events.as_slice(),
+                [SessionEvent::TurnComplete { status: TurnStatus::Completed, host_interrupted, .. }]
+                    if *host_interrupted == expected
+            ));
         }
     }
 

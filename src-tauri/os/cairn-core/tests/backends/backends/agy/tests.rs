@@ -343,10 +343,30 @@ fn a_gemini_model_selected_under_antigravity_never_lands_on_claude() {
 
 #[tokio::test]
 async fn agy_success_settles_from_reader_thread_when_usage_needs_refresh() {
+    assert_eq!(
+        settled_without_a_reading("running", AgyTurnEnd::Completed).await,
+        ("complete".to_string(), 0)
+    );
+}
+
+#[tokio::test]
+async fn a_silent_end_of_a_turn_already_set_aside_settles_like_any_other() {
+    let silent = AgyTurnEnd::Silent {
+        tool_in_flight: false,
+    };
+    let settled = settled_without_a_reading("yielded", silent).await;
+    assert_eq!(settled.1, 0);
+    assert_eq!(
+        settled,
+        settled_without_a_reading("yielded", AgyTurnEnd::Completed).await
+    );
+}
+
+async fn settled_without_a_reading(turn_state: &str, end: AgyTurnEnd) -> (String, i64) {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     orch.turn_end_tails.set_inline(true);
     let db = orch.db.local.clone();
-    db.execute_batch(
+    db.execute_batch(&format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
                VALUES('p','w','P','P','/tmp/agy-success',1,1);
@@ -357,9 +377,9 @@ async fn agy_success_settles_from_reader_thread_when_usage_needs_refresh() {
              INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
                VALUES('r','p','j','s','live',1,1);
              INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-               VALUES('t','s','r','j',1,'running','initial',1,1);
-             UPDATE jobs SET current_turn_id='t',current_session_id='s' WHERE id='j';",
-        ).await.unwrap();
+               VALUES('t','s','r','j',1,'{turn_state}','initial',1,1);
+             UPDATE jobs SET current_turn_id='t',current_session_id='s' WHERE id='j';"
+        )).await.unwrap();
     let process = cairn_core::internal::agent_process::process::ActiveProcess::new(
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(None)),
@@ -382,7 +402,7 @@ async fn agy_success_settles_from_reader_thread_when_usage_needs_refresh() {
     // WHY: Leave the runtime unpolled so the detached usage probe cannot execute a real CLI.
     let state = thread::spawn(move || {
         assert!(tokio::runtime::Handle::try_current().is_err());
-        host.complete(AgyTurnEnd::Completed, false);
+        host.complete(end, false);
         run_backend_db(AGY_BACKEND_NAME, async move {
             db.read(|conn| {
                 Box::pin(async move {
@@ -406,7 +426,17 @@ async fn agy_success_settles_from_reader_thread_when_usage_needs_refresh() {
         .lock()
         .unwrap()
         .contains(&("agy".to_string(), "agy".to_string())));
-    assert_eq!(state, "complete");
+    let errors = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM events WHERE data LIKE '%without a reply%'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    (state, errors)
 }
 
 #[tokio::test(flavor = "multi_thread")]

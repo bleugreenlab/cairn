@@ -58,7 +58,14 @@ pub(crate) fn is_real_prompt(frame: &Value) -> bool {
     frame["method"] == "session/prompt" && frame["params"]["prompt"][0]["text"] != "."
 }
 
-fn serve(stream: UnixStream, frames: Frames, placed: Placed, out_of_quota: bool) {
+fn text_chunk(text: &str) -> Value {
+    json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text}
+    })
+}
+
+fn serve(stream: UnixStream, frames: Frames, placed: Placed, turn: Option<Vec<Value>>) {
     let mut out = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     let mut warmup: Option<Value> = None;
@@ -103,17 +110,16 @@ fn serve(stream: UnixStream, frames: Frames, placed: Placed, out_of_quota: bool)
                     }
                 }
             }
-            "session/prompt" if out_of_quota => {
-                send(
-                    &mut out,
-                    json!({"jsonrpc": "2.0", "method": "session/update", "params": {
-                        "sessionId": "conv-successor",
-                        "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": QUOTA_NOTICE}
-                        }
-                    }}),
-                );
+            "session/prompt" => {
+                let Some(updates) = &turn else { continue };
+                for update in updates {
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": "conv-successor", "update": update
+                        }}),
+                    );
+                }
                 respond(&mut out, &id, json!({"stopReason": "end_turn"}));
             }
             "session/cancel" => {
@@ -132,6 +138,8 @@ pub(crate) struct AcpPipeHost {
     pub spawned: Mutex<Vec<SpawnConfig>>,
     pub placed: Placed,
     pub homes_out_of_quota: Mutex<Vec<String>>,
+    pub scripted_turns: Mutex<Vec<(String, Vec<Value>)>>,
+    pub cli: Mutex<Option<String>>,
     pub unusable_keychains: Mutex<Vec<String>>,
 }
 
@@ -155,7 +163,12 @@ impl SessionHost for AcpPipeHost {
         Err(SessionError::CliNotFound("no other CLI here".to_string()))
     }
     fn resolve_agy(&self) -> Result<String, SessionError> {
-        Ok("/nonexistent/acp-pipe/agy".to_string())
+        Ok(self
+            .cli
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "/nonexistent/acp-pipe/agy".to_string()))
     }
     fn prepare_agy(&self, _home: &str, residence: &str) -> Result<(), SessionError> {
         cairn_models::session::agy::launch::prepare_tools_listed_dir(std::path::Path::new(
@@ -185,11 +198,20 @@ impl SessionHost for AcpPipeHost {
             .lock()
             .unwrap()
             .contains(&config.env["HOME"]);
+        let turn = if out_of_quota {
+            Some(vec![text_chunk(QUOTA_NOTICE)])
+        } else {
+            let scripted = self.scripted_turns.lock().unwrap();
+            scripted
+                .iter()
+                .find(|(home, _)| *home == config.env["HOME"])
+                .map(|(_, updates)| updates.clone())
+        };
         self.spawned.lock().unwrap().push(config);
         let (cairn_end, agy_end) = UnixStream::pair().map_err(|e| e.to_string())?;
         let frames = Arc::clone(&self.frames);
         let placed = Arc::clone(&self.placed);
-        thread::spawn(move || serve(agy_end, frames, placed, out_of_quota));
+        thread::spawn(move || serve(agy_end, frames, placed, turn));
         Ok(Box::new(PipeChild {
             stdin: Some(cairn_end.try_clone().map_err(|e| e.to_string())?),
             stdout: Some(cairn_end),

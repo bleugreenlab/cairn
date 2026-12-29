@@ -2961,6 +2961,16 @@ pub fn insert_error_event(
     error_message: &str,
 ) {
     let turn_id = crate::orchestrator::lifecycle::live_turn_id_for_run(orch, run_id);
+    insert_error_event_on_turn(orch, run_id, session_id, turn_id, error_message);
+}
+
+pub(crate) fn insert_error_event_on_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: Option<&str>,
+    turn_id: Option<String>,
+    error_message: &str,
+) {
     let event = turn_error_event(run_id, session_id, turn_id, error_message);
     let insert_result = run_db_blocking(|| async {
         let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)

@@ -105,6 +105,29 @@ pub fn release_owned_completion(
     release_completion(orch, identity, owner, outcome, failure_owner, OweTail::No).is_some()
 }
 
+pub(super) fn release_running_turn(
+    orch: &Orchestrator,
+    owner: &ProcessTurnOwner,
+    outcome: (TurnState, Option<TurnEndReason>),
+    failure_owner: FailureOwner,
+) -> bool {
+    let launch_lock =
+        job_id_for_run(orch, owner.run_id()).map(|job_id| orch.job_launch_lock(&job_id));
+    let _launch_guard = launch_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    turn_state(orch, owner.turn_id()).as_deref() == Some("running")
+        && release_completion_locked(
+            orch,
+            owner.process_identity(),
+            Some(owner),
+            Some(outcome),
+            failure_owner,
+            None,
+            OweTail::No,
+        )
+}
+
 fn release_completion(
     orch: &Orchestrator,
     identity: &ProcessIdentity,

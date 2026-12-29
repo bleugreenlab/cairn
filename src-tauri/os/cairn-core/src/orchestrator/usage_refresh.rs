@@ -15,6 +15,9 @@ pub const USAGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const USAGE_FRESHNESS_FLOOR_SECS: i64 = 60;
 
+pub(crate) const AGY_USAGE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const AGY_USAGE_CHECK_POLL: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageRefreshTarget<'a> {
     Pool { project_id: Option<&'a str> },
@@ -61,6 +64,11 @@ pub fn unsupported_usage_snapshot(backend: &str) -> ProviderUsageSnapshot {
             format!("Unsupported backend: {other}"),
         ),
     }
+}
+
+fn is_fresh(captured_at: i64, now: i64, newer_than: Option<i64>) -> bool {
+    (0..USAGE_FRESHNESS_FLOOR_SECS).contains(&now.saturating_sub(captured_at))
+        && newer_than.is_none_or(|instant| captured_at > instant)
 }
 
 fn timed_out(backend: &str) -> ProviderUsageSnapshot {
@@ -181,7 +189,7 @@ impl Orchestrator {
         }
 
         if backend == AGY_BACKEND_KEY && target == UsageRefreshTarget::Account(None) {
-            return vec![self.refresh_agy_usage().await];
+            return vec![self.refresh_agy_usage(None).await];
         }
 
         let Some(provider) = RoutedProvider::for_backend(backend) else {
@@ -208,13 +216,59 @@ impl Orchestrator {
         };
 
         let deadline = tokio::time::Instant::now() + USAGE_REFRESH_TIMEOUT;
-        let refreshes = accounts
-            .into_iter()
-            .map(|account_id| self.refresh_subscription_account(provider, account_id, deadline));
+        let refreshes = accounts.into_iter().map(|account_id| {
+            self.refresh_subscription_account(provider, account_id, deadline, None)
+        });
         futures_util::future::join_all(refreshes).await
     }
 
-    async fn refresh_agy_usage(&self) -> UsageRefresh {
+    pub(crate) async fn agy_usage_measured_after(
+        &self,
+        account_id: Option<&str>,
+        instant: i64,
+    ) -> Result<ProviderUsageSnapshot, String> {
+        let measured = async {
+            loop {
+                let refresh = match account_id {
+                    Some(id) => {
+                        self.refresh_subscription_account(
+                            RoutedProvider::Agy,
+                            Some(id.to_string()),
+                            tokio::time::Instant::now() + USAGE_REFRESH_TIMEOUT,
+                            Some(instant),
+                        )
+                        .await
+                    }
+                    None => self.refresh_agy_usage(Some(instant)).await,
+                };
+                if refresh.measurement != UsageMeasurement::AlreadyMeasuring {
+                    return refresh.snapshot;
+                }
+                tokio::time::sleep(AGY_USAGE_CHECK_POLL).await;
+            }
+        };
+        let snapshot = tokio::time::timeout(AGY_USAGE_CHECK_TIMEOUT, measured)
+            .await
+            .map_err(|_| {
+                format!(
+                    "no reading arrived within {} seconds",
+                    AGY_USAGE_CHECK_TIMEOUT.as_secs()
+                )
+            })?;
+        match snapshot
+            .error
+            .clone()
+            .or(snapshot.unsupported_reason.clone())
+        {
+            Some(error) => Err(error),
+            None if snapshot.windows.is_empty() => {
+                Err("the reading held no quota windows".to_string())
+            }
+            None => Ok(snapshot),
+        }
+    }
+
+    async fn refresh_agy_usage(&self, newer_than: Option<i64>) -> UsageRefresh {
         let now = chrono::Utc::now().timestamp();
         let existing = self
             .provider_usage_snapshots
@@ -225,7 +279,7 @@ impl Orchestrator {
             snapshot.error.is_none()
                 && !snapshot.windows.is_empty()
                 && snapshot.captured_at > 0
-                && now.saturating_sub(snapshot.captured_at) < USAGE_FRESHNESS_FLOOR_SECS
+                && is_fresh(snapshot.captured_at, now, newer_than)
         }) {
             return UsageRefresh {
                 account_id: None,
@@ -275,6 +329,7 @@ impl Orchestrator {
         provider: RoutedProvider,
         account_id: Option<String>,
         deadline: tokio::time::Instant,
+        newer_than: Option<i64>,
     ) -> UsageRefresh {
         let backend = provider.backend();
         let account_id = account_id.or_else(|| {
@@ -315,7 +370,9 @@ impl Orchestrator {
             }
         }
         let now = chrono::Utc::now().timestamp();
-        if let Some((age_secs, snapshot)) = self.fresh_measurement(backend, &account_id, now) {
+        if let Some((age_secs, snapshot)) =
+            self.fresh_measurement(backend, &account_id, now, newer_than)
+        {
             return UsageRefresh {
                 account_id: Some(account_id),
                 snapshot,
@@ -353,7 +410,7 @@ impl Orchestrator {
             let probed = tokio::time::timeout_at(deadline, probe).await;
             let unusable = matches!(&probed, Ok(Err(IsolatedFailure::KeychainUnusable)));
             let mut snapshot = match probed {
-                Ok(Ok(output)) => parse_usage_output(output, chrono::Utc::now().timestamp()),
+                Ok(Ok(output)) => parse_usage_output(output, now),
                 Ok(Err(error)) => {
                     ProviderUsageSnapshot::error(backend, "agy_usage", error.to_string(), None)
                 }
@@ -438,6 +495,7 @@ impl Orchestrator {
         backend: &str,
         account_id: &str,
         now: i64,
+        newer_than: Option<i64>,
     ) -> Option<(i64, ProviderUsageSnapshot)> {
         let health = self
             .get_credential_store()?
@@ -445,10 +503,11 @@ impl Orchestrator {
             .into_iter()
             .find(|account| account.id == account_id)?
             .health?;
-        let age_secs = now.saturating_sub(health.windows_captured_at?);
-        if !(0..USAGE_FRESHNESS_FLOOR_SECS).contains(&age_secs) {
+        let captured_at = health.windows_captured_at?;
+        if !is_fresh(captured_at, now, newer_than) {
             return None;
         }
+        let age_secs = now.saturating_sub(captured_at);
         let snapshot = self
             .current_measurement(backend, account_id)
             .filter(|snapshot| !snapshot.windows.is_empty())

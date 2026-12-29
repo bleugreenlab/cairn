@@ -1,4 +1,5 @@
 use crate::agent_process::completion::ClaudeTurnOutcome;
+use crate::agent_process::process::ProcessTurnOwner;
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state};
 use crate::orchestrator::session::insert_error_event;
@@ -62,6 +63,67 @@ pub fn apply_claude_artifact_handoff(
     warm_and_emit(orch, emitter, run_id, Some(TurnEndReason::ArtifactHandoff));
 }
 
+pub fn fail_owned_turn(
+    orch: &Orchestrator,
+    emitter: &Arc<dyn EventEmitter>,
+    owner: &ProcessTurnOwner,
+    session_id: Option<&str>,
+    message: &str,
+) -> bool {
+    let report = || {
+        crate::orchestrator::session::insert_error_event_on_turn(
+            orch,
+            owner.run_id(),
+            session_id,
+            Some(owner.turn_id().to_string()),
+            message,
+        )
+    };
+    if super::super::finalize::run_is_one_shot(orch, owner.run_id()) {
+        let failed = super::super::common::turn_state(orch, owner.turn_id()).as_deref()
+            == Some("running")
+            && super::super::finalize::finalize_owned_completion(
+                orch,
+                owner.process_identity(),
+                Some(owner),
+                RunStatus::Crashed,
+                None,
+                None,
+                report,
+            );
+        if failed {
+            crate::orchestrator::lifecycle::release_and_stop_process(orch, owner.run_id());
+        }
+        return failed;
+    }
+    if !super::super::finalize::release_running_turn(
+        orch,
+        owner,
+        (TurnState::Interrupted, Some(TurnEndReason::ProviderFailure)),
+        super::super::common::FailureOwner::Operator,
+    ) {
+        return false;
+    }
+    report();
+    follow_provider_failure(orch, emitter, owner.run_id());
+    true
+}
+
+fn follow_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
+    if let Some(job_id) = super::super::common::job_id_for_run(orch, run_id) {
+        if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
+            log::error!("Failed to recompute provider-failed job {job_id}: {error}");
+        }
+    }
+    let _ = emitter.emit(
+        "run-turn-completed",
+        serde_json::json!({"run_id":run_id,"is_warm":true}),
+    );
+    if let Err(error) = crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id) {
+        log::warn!("provider-failure queued delivery flush failed: {error}");
+    }
+}
+
 fn settle_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
     if !super::super::finalize::run_is_one_shot(orch, run_id) {
         if let Some(identity) = orch.process_state.capture_process_identity(run_id) {
@@ -75,21 +137,7 @@ fn settle_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>,
                 Some((TurnState::Interrupted, Some(TurnEndReason::ProviderFailure))),
                 super::super::common::FailureOwner::Operator,
             ) {
-                if let Some(job_id) = super::super::common::job_id_for_run(orch, run_id) {
-                    if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id)
-                    {
-                        log::error!("Failed to recompute provider-failed job {job_id}: {error}");
-                    }
-                }
-                let _ = emitter.emit(
-                    "run-turn-completed",
-                    serde_json::json!({"run_id":run_id,"is_warm":true}),
-                );
-                if let Err(error) =
-                    crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id)
-                {
-                    log::warn!("provider-failure queued delivery flush failed: {error}");
-                }
+                follow_provider_failure(orch, emitter, run_id);
                 return;
             }
         }

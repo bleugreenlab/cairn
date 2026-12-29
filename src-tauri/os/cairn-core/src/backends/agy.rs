@@ -3,10 +3,12 @@ use super::run_state::{
 };
 use super::{AgentBackend, SessionConfig};
 use crate::agent_process::completion::ClaudeTurnOutcome;
+use crate::agent_process::process::ProcessTurnOwner;
 use crate::models::RunStatus;
+use crate::orchestrator::lifecycle::common::turn_state;
 use crate::orchestrator::lifecycle::{
-    apply_claude_artifact_handoff, apply_claude_turn_completion, was_host_interrupted,
-    ClaudeTurnContext,
+    apply_claude_artifact_handoff, apply_claude_turn_completion, fail_owned_turn,
+    was_host_interrupted, ClaudeTurnContext,
 };
 use crate::orchestrator::session::{
     assemble_prompt_segments, flatten_prompt_segments, insert_error_event,
@@ -23,9 +25,10 @@ use cairn_models::types::catalog::{
     is_agy_model, DiscoveredModel, DiscoveredReasoningEffort, ServedVerb, Verb, Wire,
     AGY_MODEL_SPECS,
 };
+use cairn_models::types::usage::{ProviderUsageSnapshot, ProviderUsageWindow};
 use cairn_models::wire::agy_acp::{ProviderRefusal, QuotaReset};
 pub use cairn_session::backends::agy::AGY_BACKEND_NAME;
-use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd};
+use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd, AGY_SILENT_END};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -261,9 +264,10 @@ impl AgentBackend for AgyBackend {
                         let lock = orch.job_launch_lock(job_id);
                         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     }
-                    match hold_run_for_refusal(&orch, &run_db, &run_id, &refusal, &evidence, false)
-                    {
-                        Ok(()) => {
+                    match hold_run_for_refusal(
+                        &orch, &run_db, &run_id, &refusal, &evidence, false, None,
+                    ) {
+                        Ok(_) => {
                             crate::orchestrator::lifecycle::finalize_run(
                                 &orch,
                                 &run_id,
@@ -547,6 +551,12 @@ impl std::ops::Deref for AgyReaderHost {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HoldOutcome {
+    Held,
+    TurnGone,
+}
+
 fn hold_run_for_refusal(
     orch: &Orchestrator,
     run_db: &Arc<cairn_core_base::storage::LocalDb>,
@@ -554,7 +564,8 @@ fn hold_run_for_refusal(
     refusal: &ProviderRefusal,
     evidence: &str,
     tool_in_flight: bool,
-) -> Result<(), String> {
+    owner: Option<&ProcessTurnOwner>,
+) -> Result<HoldOutcome, String> {
     use crate::orchestrator::wakes::{
         yield_and_arm_provider_limit_hold, ProviderLimitObservation,
         RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
@@ -596,6 +607,13 @@ fn hold_run_for_refusal(
         .await
         .map_err(|error| error.to_string())
     })?;
+    let launch_lock = owner.map(|_| orch.job_launch_lock(&job_id));
+    let launch_guard = launch_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    if owner.is_some_and(|owner| owner.turn_id() != turn_id || !turn_still_runs(orch, owner)) {
+        return Ok(HoldOutcome::TurnGone);
+    }
     if let (Some(id), Some(reset)) = (account_id.as_deref(), hold.retry_not_before) {
         if let Err(error) = orch.record_agy_quota_block(id, reset, now) {
             log::warn!("Could not record Antigravity account quota block: {error}");
@@ -623,20 +641,199 @@ fn hold_run_for_refusal(
         let _ = emitter.emit("db-change", change);
         Ok::<_, String>(())
     })?;
-    let warmed = crate::orchestrator::lifecycle::warm_provider_held_run(orch, run_id);
+    let warmed = match owner {
+        Some(owner) => {
+            orch.process_state.transition_to_warm_if_owned(owner);
+            drop(launch_guard);
+            false
+        }
+        None => crate::orchestrator::lifecycle::warm_provider_held_run(orch, run_id),
+    };
     if !warmed {
         if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
             log::error!("Failed to recompute held Antigravity job {job_id}: {error}");
         }
     }
-    crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
+    if owner.is_none() || orch.process_state.is_warm(run_id) {
+        crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
+    }
     if recheck_supply {
         orch.supply_changed().notify_one();
     }
-    Ok(())
+    Ok(HoldOutcome::Held)
+}
+
+fn turn_still_runs(orch: &Orchestrator, owner: &ProcessTurnOwner) -> bool {
+    orch.process_state.is_turn_owner_current(owner)
+        && turn_state(orch, owner.turn_id()).as_deref() == Some("running")
+}
+
+fn silent_end_quota_refusal(
+    snapshot: &ProviderUsageSnapshot,
+    model: Option<&str>,
+    now: i64,
+) -> Option<(ProviderRefusal, String)> {
+    let exhausted: Vec<&ProviderUsageWindow> = snapshot
+        .windows
+        .iter()
+        .filter(|window| {
+            window.matches_model(model)
+                && window.is_live_at(snapshot.captured_at, now)
+                && window.remaining_percent <= 0.0
+        })
+        .collect();
+    if exhausted.is_empty() {
+        return None;
+    }
+    let reset = exhausted
+        .iter()
+        .filter_map(|window| window.resets_at)
+        .max()
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .map(|at| QuotaReset::At(at.to_rfc3339()));
+    let labels: Vec<&str> = exhausted
+        .iter()
+        .map(|window| window.label.as_str())
+        .collect();
+    Some((
+        ProviderRefusal::Quota { reset },
+        format!(
+            "{AGY_SILENT_END}. A usage reading taken just after shows no quota left in this account's {} window.",
+            labels.join(" and ")
+        ),
+    ))
+}
+
+fn silent_end_failure(
+    reading: &Result<ProviderUsageSnapshot, String>,
+    model: Option<&str>,
+    now: i64,
+) -> String {
+    let observed = match reading {
+        Ok(snapshot) => {
+            let left: Vec<String> = snapshot
+                .windows
+                .iter()
+                .filter(|window| window.matches_model(model))
+                .map(|window| {
+                    let left = if !window.is_live_at(snapshot.captured_at, now) {
+                        "reset since the reading".to_string()
+                    } else if window.remaining_percent < 0.1 {
+                        "under 0.1%".to_string()
+                    } else {
+                        format!("{:.1}%", window.remaining_percent)
+                    };
+                    format!("{}: {left}", window.label)
+                })
+                .collect();
+            format!(
+                "A usage reading taken just after shows this account's quota left as {}. Why there was no reply is unknown.",
+                left.join(", ")
+            )
+        }
+        Err(error) => format!(
+            "Cairn could not read this account's usage ({}), so whether its quota ran out is unknown.",
+            error.trim_end_matches('.')
+        ),
+    };
+    format!("{AGY_SILENT_END}. {observed} Cairn has not retried it; send a message to continue.")
 }
 
 impl AgyReaderHost {
+    fn settle_completed(&self, terminal_tool_called: bool) {
+        let account_id = self.orch.process_state.get_account_id(&self.run_id);
+        self.orch
+            .capture_agy_usage_after_launch(account_id.as_deref());
+        apply_claude_turn_completion(
+            &self.orch,
+            &self.emitter,
+            &self.run_id,
+            self.session_id.as_deref(),
+            ClaudeTurnOutcome::Completed,
+            ClaudeTurnContext {
+                terminal_tool_completed: terminal_tool_called,
+                terminal_interrupt_ack_pending: false,
+            },
+        )
+    }
+
+    fn settle_silent(&self, tool_in_flight: bool, terminal_tool_called: bool) {
+        let ended_at = chrono::Utc::now().timestamp();
+        self.wait_for_launch_lock();
+        let processes = &self.orch.process_state;
+        let owner = processes
+            .capture_process_identity(&self.run_id)
+            .and_then(|identity| processes.capture_turn_owner_for_identity(&identity))
+            .filter(|owner| turn_still_runs(&self.orch, owner));
+        let Some(owner) = owner else {
+            self.settle_completed(terminal_tool_called);
+            return;
+        };
+        let model = processes.effective_model(&self.run_id);
+        let reading = self.usage_measured_after(ended_at);
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::orchestrator::lifecycle::test_hooks::reach(
+            &self.orch.db.local,
+            crate::orchestrator::lifecycle::test_hooks::Seam::BeforeSilentEndSettles,
+        );
+        let now = chrono::Utc::now().timestamp();
+        let refusal = reading
+            .as_ref()
+            .ok()
+            .and_then(|snapshot| silent_end_quota_refusal(snapshot, model.as_deref(), now));
+        let message = match refusal {
+            Some((refusal, evidence)) => match hold_run_for_refusal(
+                &self.orch,
+                &self.run_db,
+                &self.run_id,
+                &refusal,
+                &evidence,
+                tool_in_flight,
+                Some(&owner),
+            ) {
+                Ok(HoldOutcome::Held | HoldOutcome::TurnGone) => return,
+                Err(error) => {
+                    log::warn!("Could not hold Antigravity run {}: {error}", self.run_id);
+                    format!("{evidence} Cairn could not hold this work ({error}), so it failed instead.")
+                }
+            },
+            None => silent_end_failure(&reading, model.as_deref(), now),
+        };
+        if turn_still_runs(&self.orch, &owner) {
+            crate::orchestrator::lifecycle::set_aside_calls_open_at_turn_end(
+                &self.orch,
+                &self.run_id,
+                owner.turn_id(),
+            );
+        }
+        // WHY: agy answered the prompt, so its process stays; settling delivers messages that
+        // waited for this turn to that process, and stopping it here would lose them.
+        fail_owned_turn(
+            &self.orch,
+            &self.emitter,
+            &owner,
+            self.session_id.as_deref(),
+            &message,
+        );
+    }
+
+    // WHY: the ACP reader is a std thread, and the probe needs the orchestrator's Tokio runtime.
+    fn usage_measured_after(&self, instant: i64) -> Result<ProviderUsageSnapshot, String> {
+        use crate::orchestrator::usage_refresh::AGY_USAGE_CHECK_TIMEOUT;
+        let account_id = self.orch.process_state.get_account_id(&self.run_id);
+        let orch = self.orch.clone();
+        let (answer, answered) = std::sync::mpsc::channel();
+        self.orch.spawn_detached(async move {
+            let _ = answer.send(
+                orch.agy_usage_measured_after(account_id.as_deref(), instant)
+                    .await,
+            );
+        });
+        answered
+            .recv_timeout(AGY_USAGE_CHECK_TIMEOUT + std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| Err("the usage check did not finish".to_string()))
+    }
+
     fn wait_for_launch_lock(&self) {
         let job_id = self
             .orch
@@ -693,7 +890,9 @@ impl AgyReaderHost {
             refusal,
             evidence,
             tool_in_flight,
+            None,
         )
+        .map(drop)
     }
 }
 
@@ -727,21 +926,9 @@ impl AgyHost for AgyReaderHost {
 
     fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool) {
         match end {
-            AgyTurnEnd::Completed => {
-                let account_id = self.orch.process_state.get_account_id(&self.run_id);
-                self.orch
-                    .capture_agy_usage_after_launch(account_id.as_deref());
-                apply_claude_turn_completion(
-                    &self.orch,
-                    &self.emitter,
-                    &self.run_id,
-                    self.session_id.as_deref(),
-                    ClaudeTurnOutcome::Completed,
-                    ClaudeTurnContext {
-                        terminal_tool_completed: terminal_tool_called,
-                        terminal_interrupt_ack_pending: false,
-                    },
-                )
+            AgyTurnEnd::Completed => self.settle_completed(terminal_tool_called),
+            AgyTurnEnd::Silent { tool_in_flight } => {
+                self.settle_silent(tool_in_flight, terminal_tool_called)
             }
             AgyTurnEnd::Interrupted { .. } if terminal_tool_called => {
                 apply_claude_artifact_handoff(&self.orch, &self.emitter, &self.run_id);
@@ -1527,6 +1714,38 @@ fn open_terminal_running(script: &str) -> Result<(), String> {
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_reset_since_its_reading_holds_nothing() {
+        const NOW: i64 = 1_798_000_000;
+        let window = |label: &str, left: f64, resets_at: i64| ProviderUsageWindow {
+            id: label.to_string(),
+            label: label.to_string(),
+            scope: cairn_models::types::usage::ProviderUsageScope::RollingWindow,
+            scope_target: None,
+            used_percent: 100.0 - left,
+            remaining_percent: left,
+            resets_at: Some(resets_at),
+            reset_at_text: None,
+            window_duration_mins: None,
+        };
+        let reading = |five_hour_reset| ProviderUsageSnapshot {
+            captured_at: NOW - 30,
+            windows: vec![
+                window("5-hour", 0.0, five_hour_reset),
+                window("Week", 40.0, NOW + 9_000),
+            ],
+            ..Default::default()
+        };
+        assert!(silent_end_quota_refusal(&reading(NOW + 1), None, NOW).is_some());
+        let reset = reading(NOW);
+        assert!(silent_end_quota_refusal(&reset, None, NOW).is_none());
+        let message = silent_end_failure(&Ok(reset), None, NOW);
+        assert!(
+            message.contains("5-hour: reset since the reading, Week: 40.0%"),
+            "{message}"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovered_replacement_reaches_agy_as_one_prompt_leading_seed_and_correction() {

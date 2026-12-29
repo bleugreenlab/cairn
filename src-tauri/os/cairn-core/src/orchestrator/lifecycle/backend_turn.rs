@@ -601,7 +601,7 @@ mod claude;
 mod owned;
 
 pub use claude::{
-    apply_claude_artifact_handoff, apply_claude_turn_completion, was_host_interrupted,
-    ClaudeTurnContext,
+    apply_claude_artifact_handoff, apply_claude_turn_completion, fail_owned_turn,
+    was_host_interrupted, ClaudeTurnContext,
 };
 pub use owned::apply_owned_turn_outcome;

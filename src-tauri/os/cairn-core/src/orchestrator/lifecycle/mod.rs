@@ -44,7 +44,8 @@ pub use pooled_loss::recover_pooled_sessions;
 
 pub use backend_turn::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, apply_codex_turn_completion,
-    apply_owned_turn_outcome, was_host_interrupted, ClaudeTurnContext, CodexTurnContext,
+    apply_owned_turn_outcome, fail_owned_turn, was_host_interrupted, ClaudeTurnContext,
+    CodexTurnContext,
 };
 
 pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
