@@ -68,18 +68,11 @@ async fn store_images(dbs: &DbState, request: &CallbackRequest, body: &mut Ancho
     if has_promotable_images(body.images()) {
         match crate::run_context::lookup_run_routed(dbs, request).await {
             Ok((run, db)) => {
-                promote_with(
-                    &ProjectStore {
-                        db,
-                        scope: crate::attachments::AttachmentScope::new(
-                            run.project_id,
-                            run.project_key,
-                        )
-                        .in_issue(run.issue_number),
-                    },
-                    body,
-                )
-                .await;
+                let scope =
+                    crate::attachments::AttachmentScope::new(run.project_id, run.project_key)
+                        .for_job(&db, &run.job_id)
+                        .await;
+                promote_with(&ProjectStore { db, scope }, body).await;
             }
             Err(error) => {
                 log::debug!("images were not promoted (no routed run): {error}");

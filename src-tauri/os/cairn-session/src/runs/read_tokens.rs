@@ -113,7 +113,7 @@ fn is_batch_truncated(line: &str) -> bool {
 fn image_reference_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?m)^!\[[^\]]*\]\(([^)\s]+)\)$").expect("image reference regex compiles")
+        Regex::new(r"(?m)^!\[.*\]\(([^)\s]+)\)$").expect("image reference regex compiles")
     })
 }
 
@@ -300,6 +300,31 @@ mod tests {
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].image_uri, None);
         assert_eq!(segs[1].image_uri.as_deref(), Some(STORED));
+    }
+
+    #[test]
+    fn each_image_in_a_batch_keeps_its_own_reference() {
+        let stored = [
+            "cairn://p/cairn/7/images/1",
+            "cairn://p/cairn/ui/images/2",
+            "cairn://p/cairn/images/3",
+        ];
+        let paths = ["cairn:~/scratch/a.png", "file:shot[1].png", "file:c.png"].map(String::from);
+        let body = paths
+            .iter()
+            .zip(stored)
+            .map(|(path, uri)| {
+                let label = path.rsplit(['/', ':']).next().unwrap();
+                format!("=== {path} ===\n![{label}]({uri})")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let segs = read_segment_tokens(&body, &paths, &crate::token_meters::O200K_TOKEN_METER);
+        let lifted: Vec<_> = segs
+            .iter()
+            .map(|seg| seg.image_uri.as_deref().unwrap())
+            .collect();
+        assert_eq!(lifted, stored);
     }
 
     #[test]

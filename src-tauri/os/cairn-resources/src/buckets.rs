@@ -7,7 +7,10 @@ use cairn_core::buckets::{
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::attachments;
 use cairn_uri::ThreadHome;
+
+use super::scratch::Body;
 
 pub(crate) const INLINE_READ_MAX: u64 = 4 << 20;
 pub(crate) const INLINE_WRITE_MAX: usize = 8 << 20;
@@ -89,7 +92,7 @@ pub(crate) async fn read_thread_bucket(
     name: &str,
     path: &[String],
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> Result<Body, String> {
     let refuse = |error: BucketError| error_text(error, project, home);
     for param in params {
         if !matches!(
@@ -127,7 +130,9 @@ pub(crate) async fn read_thread_bucket(
             .map_err(refuse)?;
         let descriptor =
             download_descriptor(&service, &actor, &bucket_id, &object, &address, grant).await?;
-        return serde_json::to_string_pretty(&descriptor).map_err(|error| error.to_string());
+        return serde_json::to_string_pretty(&descriptor)
+            .map(Body::Text)
+            .map_err(|error| error.to_string());
     }
     if params.iter().any(|param| param.key == "history") {
         let object = object.ok_or("history is a path's; name a path in the bucket")?;
@@ -135,7 +140,7 @@ pub(crate) async fn read_thread_bucket(
             .history(&actor, &bucket_id, &object)
             .await
             .map_err(refuse)?;
-        return Ok(render_history(&address, &rows));
+        return Ok(Body::Text(render_history(&address, &rows)));
     }
     if let Some(object) = &object {
         if let Some(entry) = service
@@ -172,6 +177,7 @@ pub(crate) async fn read_thread_bucket(
             "entries": entries,
             "next": listing.next_after,
         }))
+        .map(Body::Text)
         .map_err(|error| error.to_string());
     }
     let mut out = format!("# {address}\n\n");
@@ -181,7 +187,7 @@ pub(crate) async fn read_thread_bucket(
         } else {
             "Nothing is bound at or beneath this path.\n"
         });
-        return Ok(out);
+        return Ok(Body::Text(out));
     }
     out.push_str("| path | size | sha256 | bound by | created |\n|---|---|---|---|---|\n");
     for entry in &listing.entries {
@@ -200,7 +206,15 @@ pub(crate) async fn read_thread_bucket(
             cairn_uri::percent::encode_component(&next)
         ));
     }
-    Ok(out)
+    Ok(Body::Text(out))
+}
+
+// WHY: an upload's content type is optional and unchecked, so an image is known only by its bytes.
+fn may_be_image(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        let value = value.to_ascii_lowercase();
+        value.starts_with("image/") || value.starts_with("application/octet-stream")
+    })
 }
 
 fn is_text_type(content_type: Option<&str>) -> bool {
@@ -225,20 +239,28 @@ async fn render_object(
     object: &BucketPath,
     address: &str,
     entry: BucketEntry,
-) -> Result<String, String> {
+) -> Result<Body, String> {
     let size = u64::try_from(entry.size_bytes).unwrap_or(u64::MAX);
-    if size <= INLINE_READ_MAX && is_text_type(entry.content_type.as_deref()) {
+    let content_type = entry.content_type.as_deref();
+    let is_text = is_text_type(content_type);
+    if size <= INLINE_READ_MAX && (is_text || may_be_image(content_type)) {
         let (_, bytes) = service
             .read_bytes(actor, bucket_id, object, INLINE_READ_MAX)
             .await
             .map_err(|error| error.to_string())?;
-        if let Ok(text) = String::from_utf8(bytes) {
-            if !text.contains('\0') {
-                return Ok(text);
+        let media_type = attachments::measure_media_type(&bytes, object.as_str());
+        if media_type.starts_with("image/") {
+            return Ok(Body::Image { bytes, media_type });
+        }
+        if is_text {
+            if let Ok(text) = String::from_utf8(bytes) {
+                if !text.contains('\0') {
+                    return Ok(Body::Text(text));
+                }
             }
         }
     }
-    Ok(format!(
+    Ok(Body::Text(format!(
         "# {address}\n\n\
          An object of {size} bytes that does not read as text here{}.\n\n\
          - sha256: `{}`\n\
@@ -257,7 +279,7 @@ async fn render_object(
         entry.run_id.as_deref().unwrap_or("-"),
         entry.job_id.as_deref().unwrap_or("-"),
         when(entry.created_at),
-    ))
+    )))
 }
 
 fn render_history(address: &str, rows: &[cairn_core::buckets::HistoryEntry]) -> String {

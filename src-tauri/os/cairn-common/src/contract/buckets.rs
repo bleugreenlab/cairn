@@ -82,7 +82,7 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadBucket,
     uri_template: "cairn://p/{project}/{thread}/buckets/{name}/{path}",
     name: "Bucket path",
-    description: "A bucket, a folder in it, or one object. A folder (the bucket root, or any path with nothing bound at it) lists the live objects beneath it with size, sha and the issue that bound each. An object of UTF-8 text up to 4 MiB reads inline, so grep, offset and limit work on it; any other object reads as a card naming `cairn bucket get`. Writes are authorized at the path: the owning thread writes directly, and a run holding no grant there raises the operator's card",
+    description: "A bucket, a folder in it, or one object. A folder (the bucket root, or any path with nothing bound at it) lists the live objects beneath it with size, sha and the issue that bound each. An object of UTF-8 text up to 4 MiB reads inline, so grep, offset and limit work on it; a PNG, JPEG, GIF or WebP up to 4 MiB reads as an image; any other object reads as a card naming `cairn bucket get`. Writes are authorized at the path: the owning thread writes directly, and a run holding no grant there raises the operator's card",
     read_projections: &[
         ProjectionSpec { key: "after", values: "a path: list the objects after it (the `next:` cursor of the page before); a page holds 200 objects" },
         ProjectionSpec { key: "format", values: "json: a folder listing as {entries, next}" },

@@ -1750,25 +1750,50 @@ pub async fn produce_cairn_resource(
         None => None,
     };
 
-    let materialized_body = if matches!(
-        resource,
-        CairnResource::NodeScratch { .. } | CairnResource::ThreadScratch { .. }
-    ) {
-        match off_frame(|| super::scratch::read(orch, request, &resource)).await {
-            Ok(super::scratch::Body::Text(text)) => Some(text),
-            Ok(super::scratch::Body::Image { bytes, media_type }) => {
-                if let Some(error) = reject_query_params("scratch image", &split.params) {
-                    return RenderedResource::failed(error, affordance);
+    let materialized_body = match &resource {
+        CairnResource::NodeScratch { .. } | CairnResource::ThreadScratch { .. } => {
+            match off_frame(|| super::scratch::read(orch, request, &resource)).await {
+                Ok(super::scratch::Body::Text(text)) => Some(text),
+                Ok(super::scratch::Body::Image { bytes, media_type }) => {
+                    if let Some(error) = reject_query_params("scratch image", &split.params) {
+                        return RenderedResource::failed(error, affordance);
+                    }
+                    return rendered_image(inline_image(bytes, media_type), affordance);
                 }
-                return rendered_image(
-                    bytes, media_type, resource.to_uri(), affordance,
-                    "Scratch is ephemeral. Use a thread bucket or project image for a durable reference.",
-                );
+                Err(error) => return RenderedResource::failed(error, affordance),
             }
-            Err(error) => return RenderedResource::failed(error, affordance),
         }
-    } else {
-        materialized_body
+        CairnResource::ThreadBucket {
+            project,
+            home,
+            bucket,
+            path,
+        } => {
+            let mut view_keys = grep_family_keys();
+            view_keys.push("char_offset");
+            let (view_params, params): (Vec<_>, Vec<_>) = split
+                .params
+                .iter()
+                .cloned()
+                .partition(|param| view_keys.contains(&param.key.as_str()));
+            match off_frame(|| {
+                super::buckets::read_thread_bucket(
+                    orch, request, project, home, bucket, path, &params,
+                )
+            })
+            .await
+            {
+                Ok(super::scratch::Body::Text(text)) => Some(text),
+                Ok(super::scratch::Body::Image { bytes, media_type }) => {
+                    if let Some(error) = reject_query_params("bucket image", &view_params) {
+                        return RenderedResource::failed(error, affordance);
+                    }
+                    return rendered_image(inline_image(bytes, media_type), affordance);
+                }
+                Err(error) => return RenderedResource::failed(error, affordance),
+            }
+        }
+        _ => materialized_body,
     };
 
     if let CairnResource::ProjectImage { project, reference } = &resource {
@@ -1782,7 +1807,7 @@ pub async fn produce_cairn_resource(
         return match cairn_core_base::attachments::fetch_image(&db, &project_id, project, reference)
             .await
         {
-            Ok(fetched) => image_resource(fetched, resource.to_uri(), affordance),
+            Ok(fetched) => stored_image_resource(fetched, project, reference, affordance),
             Err(error) => RenderedResource::failed(error.to_string(), affordance),
         };
     }
@@ -1805,7 +1830,7 @@ pub async fn produce_cairn_resource(
                 )
                 .await
                 {
-                    Ok(fetched) => image_resource(fetched, resource.to_uri(), affordance),
+                    Ok(fetched) => stored_image_resource(fetched, project, reference, affordance),
                     Err(error) => RenderedResource::failed(error.to_string(), affordance),
                 };
             }
@@ -1819,7 +1844,7 @@ pub async fn produce_cairn_resource(
                 .await
                 {
                     Ok(fetched) if fetched.media_type.starts_with("image/") => {
-                        return image_resource(fetched, resource.to_uri(), affordance);
+                        return stored_image_resource(fetched, project, reference, affordance);
                     }
                     Ok(_) => {}
                     Err(error) => return RenderedResource::failed(error.to_string(), affordance),
@@ -2551,28 +2576,35 @@ async fn authorized_attachment_db(
     Ok((db, project_id))
 }
 
-fn image_resource(
+// WHY: `attachments/N` and `images/N` address one stored row, and transcripts render only the
+// `images/N` form.
+fn stored_image_resource(
     fetched: cairn_core_base::attachments::FetchedAttachment,
-    uri: String,
+    project: &str,
+    reference: &cairn_uri::AttachmentRef,
     affordance: Option<Affordance>,
 ) -> RenderedResource {
-    rendered_image(fetched.bytes, fetched.media_type, uri, affordance, "")
+    rendered_image(
+        ImageBlock::stored(
+            fetched.media_type,
+            base64::engine::general_purpose::STANDARD.encode(fetched.bytes),
+            cairn_uri::build_project_image_uri(project, reference),
+        ),
+        affordance,
+    )
 }
 
-fn rendered_image(
-    bytes: Vec<u8>,
-    media_type: String,
-    uri: String,
-    affordance: Option<Affordance>,
-    note: &str,
-) -> RenderedResource {
-    let mut rendered =
-        RenderedResource::line(BodyFormat::Image, note.to_owned(), affordance, None, None);
-    rendered.images.push(ImageBlock::stored(
+fn inline_image(bytes: Vec<u8>, media_type: String) -> ImageBlock {
+    ImageBlock::inline(
         media_type,
         base64::engine::general_purpose::STANDARD.encode(bytes),
-        uri,
-    ));
+    )
+}
+
+fn rendered_image(image: ImageBlock, affordance: Option<Affordance>) -> RenderedResource {
+    let mut rendered =
+        RenderedResource::line(BodyFormat::Image, String::new(), affordance, None, None);
+    rendered.images.push(image);
     rendered
 }
 
@@ -4652,19 +4684,10 @@ async fn render_resource_body(
                 super::buckets::read_thread_buckets(orch, request, &project, &home).await
             }
         }).await?,
-        CairnResource::ThreadBucket {
-            project,
-            home,
-            bucket,
-            path,
-        } => off_frame(|| async move {
-            super::buckets::read_thread_bucket(
-                orch, request, &project, &home, &bucket, &path, &params,
-            )
-            .await
-        }).await?,
-        CairnResource::NodeScratch { .. } | CairnResource::ThreadScratch { .. } => {
-            unreachable!("scratch is materialized before text rendering")
+        CairnResource::NodeScratch { .. }
+        | CairnResource::ThreadScratch { .. }
+        | CairnResource::ThreadBucket { .. } => {
+            unreachable!("scratch and bucket objects are materialized before text rendering")
         }
         resource @ (CairnResource::ThreadTools { .. } | CairnResource::ThreadTool { .. }
         | CairnResource::NodeTools { .. } | CairnResource::NodeTool { .. }) => {

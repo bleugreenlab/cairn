@@ -6068,6 +6068,8 @@ async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
     let image = read_as(format!("{root}/image.png"), peer_run.clone()).await;
     assert_eq!(image.body_format, BodyFormat::Image);
     assert_eq!(image.images.len(), 1);
+    assert_eq!(image.images[0].uri, None);
+    assert_eq!(image.content, "");
     let window = read_as(
         format!("{root}/dir/log.txt?offset=1&limit=1"),
         peer_run.clone(),

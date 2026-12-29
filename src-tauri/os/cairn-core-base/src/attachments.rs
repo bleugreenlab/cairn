@@ -268,16 +268,22 @@ pub fn measure_media_type(bytes: &[u8], file_name: &str) -> String {
     "application/octet-stream".to_string()
 }
 
+// WHY: GIF and RIFF signatures are printable, so prose about a format can open with one. A real
+// file also holds a zero byte: GIF ends every data block with one, and RIFF sizes are 32-bit.
+fn is_riff(bytes: &[u8], form: &[u8; 4]) -> bool {
+    bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == form && bytes.contains(&0)
+}
+
 fn sniff_binary_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {
         Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+    } else if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && bytes.contains(&0) {
         Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    } else if is_riff(bytes, b"WEBP") {
         Some("image/webp")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    } else if is_riff(bytes, b"WAVE") {
         Some("audio/wav")
     } else if bytes.starts_with(b"OggS\0") {
         Some("audio/ogg")
@@ -1934,6 +1940,9 @@ mod tests {
             "application/json"
         );
         assert_eq!(measure_media_type(b"hello", "x.unknown"), "text/plain");
+        for prose in ["GIF89a opens a GIF", "RIFF....WEBP opens a WebP"] {
+            assert_eq!(measure_media_type(prose.as_bytes(), "notes"), "text/plain");
+        }
         assert_eq!(
             measure_media_type(&[0u8, 1, 2, 3, 200], "x.txt"),
             "application/octet-stream"

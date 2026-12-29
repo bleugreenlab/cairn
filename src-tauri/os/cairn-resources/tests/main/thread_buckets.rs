@@ -442,6 +442,180 @@ async fn scratch_promotion_binds_authorized_bytes_without_backend_transfer() {
     assert_eq!(bindings(&fixture, "runs/result.txt").await, 2);
 }
 
+async fn read_batch(
+    fixture: &Fixture,
+    run: &str,
+    paths: &[String],
+) -> (cairn_common::read::ReadBatchEnvelope, Vec<Option<String>>) {
+    let envelope = cairn_mcp::handlers::read::batch::testing::read_batch_envelope_for_run(
+        &fixture.orch,
+        json!(paths),
+        Some(run),
+    )
+    .await;
+    let lifted = cairn_session::runs::read_tokens::read_segment_tokens(
+        &envelope.text,
+        paths,
+        &cairn_session::token_meters::CLAUDE_TOKEN_METER,
+    )
+    .into_iter()
+    .map(|segment| segment.image_uri)
+    .collect();
+    (envelope, lifted)
+}
+
+fn base64_payload(bytes: &[u8]) -> Value {
+    use base64::Engine as _;
+    json!({
+        "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "encoding": "base64",
+    })
+}
+
+async fn stored_attachments(fixture: &Fixture) -> i64 {
+    fixture
+        .db
+        .query_opt_i64("SELECT count(*) FROM attachments", ())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn image_reads_become_durable_references_in_the_readers_scope() {
+    let fixture = fixture().await;
+    let formats: [(&str, &[u8]); 4] = [
+        ("a.png", b"\x89PNG\r\n\x1a\nfixture"),
+        ("b.jpg", b"\xff\xd8\xfffixture"),
+        (
+            "c.gif",
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;",
+        ),
+        ("d.webp", b"RIFF\x00\x00\x00\x00WEBPfixture"),
+    ];
+    let in_bucket = bucket("data/plot");
+    applied(
+        &write(
+            &fixture,
+            OWNER,
+            &in_bucket,
+            "create",
+            base64_payload(formats[0].1),
+        )
+        .await,
+    );
+    applied(
+        &write(
+            &fixture,
+            OWNER,
+            &format!("cairn://p/{PROJECT}/1"),
+            "patch",
+            json!({ "buckets": [{ "uri": bucket("data"), "mode": "ro" }] }),
+        )
+        .await,
+    );
+
+    for (run, scope) in [(CHILD, "1"), (OWNER, "devops")] {
+        let mut paths = Vec::new();
+        for (name, bytes) in formats {
+            let path = format!("cairn:~/scratch/{name}");
+            applied(&write(&fixture, run, &path, "create", base64_payload(bytes)).await);
+            paths.push(path);
+        }
+        paths.push(in_bucket.clone());
+
+        let prefix = format!("cairn://p/{PROJECT}/{scope}/images/");
+        let (_, single) = read_batch(&fixture, run, &paths[..1]).await;
+        assert_eq!(single, [Some(format!("{prefix}1"))]);
+
+        let (envelope, lifted) = read_batch(&fixture, run, &paths).await;
+        let expected: Vec<_> = (2..=6).map(|n| Some(format!("{prefix}{n}"))).collect();
+        assert_eq!(lifted, expected, "{}", envelope.text);
+        let blocks: Vec<_> = envelope
+            .images
+            .iter()
+            .map(|image| image.uri.clone())
+            .collect();
+        assert_eq!(blocks, expected);
+        assert!(envelope.images.iter().all(|image| !image.data.is_empty()));
+
+        let stored = stored_attachments(&fixture).await;
+        let image = format!("{prefix}1");
+        let attachment = format!("cairn://p/{PROJECT}/{scope}/attachments/1");
+        let (_, again) = read_batch(&fixture, run, &[attachment, image.clone()]).await;
+        assert_eq!(again, [Some(image.clone()), Some(image)]);
+        assert_eq!(stored_attachments(&fixture).await, stored);
+    }
+}
+
+#[tokio::test]
+async fn a_bucket_object_is_an_image_only_when_its_bytes_are() {
+    let fixture = fixture().await;
+    fixture
+        .db
+        .execute("UPDATE buckets SET max_bytes = 100000000", ())
+        .await
+        .unwrap();
+    let png = b"\x89PNG\r\n\x1a\nfixture";
+    let mut oversized = png.to_vec();
+    oversized.resize((4 << 20) + 1, 0);
+    let objects: [(&str, &[u8], Option<&str>); 7] = [
+        ("unlabelled", png, None),
+        ("labelled", png, Some("image/png")),
+        ("octets", png, Some("application/octet-stream")),
+        ("mislabelled", b"\0\xff", Some("image/png")),
+        ("oversized", &oversized, Some("image/png")),
+        ("notes", b"zebra\nneedle\nyak\n", None),
+        ("signature", b"GIF89a zebra\nneedle\n", None),
+    ];
+    for (name, bytes, content_type) in objects {
+        let mut payload = base64_payload(bytes);
+        if let Some(content_type) = content_type {
+            payload["contentType"] = json!(content_type);
+        }
+        let target = bucket(&format!("data/{name}"));
+        applied(&write(&fixture, OWNER, &target, "create", payload).await);
+    }
+    let read = |path: &str| {
+        let paths = [bucket(&format!("data/{path}"))];
+        let fixture = &fixture;
+        async move { read_batch(fixture, OWNER, &paths).await }
+    };
+
+    for name in ["unlabelled", "labelled", "octets"] {
+        let (envelope, lifted) = read(name).await;
+        assert_eq!(envelope.images.len(), 1, "{name}: {}", envelope.text);
+        assert!(lifted[0].is_some(), "{name}: {}", envelope.text);
+    }
+    for name in ["mislabelled", "oversized"] {
+        let (envelope, _) = read(name).await;
+        assert!(envelope.images.is_empty(), "{name}");
+        assert!(
+            envelope.text.contains("cairn bucket get"),
+            "{name}: {}",
+            envelope.text
+        );
+    }
+    let (history, _) = read("unlabelled?history").await;
+    assert!(history.images.is_empty() && history.text.contains("History of"));
+    let (refused, _) = read("unlabelled?grep=x").await;
+    assert!(refused.images.is_empty() && refused.text.contains("bucket image"));
+    let (signature, _) = read("signature").await;
+    assert!(signature.images.is_empty() && signature.text.contains("GIF89a zebra"));
+    for query in [
+        "notes?grep=needle",
+        "notes?offset=1&limit=1",
+        "signature?grep=needle",
+    ] {
+        let (notes, _) = read(query).await;
+        assert!(
+            notes.text.contains("needle") && !notes.text.contains("zebra"),
+            "{query}: {}",
+            notes.text
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_thread_hands_its_child_issue_exactly_what_it_attached() {
     let fixture = fixture().await;
