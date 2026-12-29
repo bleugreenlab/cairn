@@ -223,6 +223,7 @@ fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
         .git_exclude(true)
         .build();
 
+    let guard = std::cell::OnceCell::new();
     let deadline = std::time::Instant::now() + SUGGEST_WALK_TIMEOUT;
     let mut candidates: Vec<String> = Vec::new();
     for entry in walker {
@@ -240,6 +241,13 @@ fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
             continue;
         }
         let path = entry.path();
+        if guard
+            .get_or_init(cairn_sandbox::read_guard::ReadGuard::for_this_machine)
+            .refusal(path)
+            .is_some()
+        {
+            continue;
+        }
         let relative = path.strip_prefix(root_path).unwrap_or(path);
         candidates.push(relative.to_string_lossy().replace('\\', "/"));
         if candidates.len() >= MAX_PATH_CANDIDATES {

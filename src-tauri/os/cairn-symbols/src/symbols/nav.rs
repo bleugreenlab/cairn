@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use super::engine::{lang_for_path, parse, SymbolNode};
 use super::grammar::{self, LangSpec};
 use super::render::{render_locations, render_locations_with_context, LocationHit, Rendered};
-use super::walk::{build_globset, relative, source_files};
+use super::walk::{build_globset, relative, source_files, SourceAccess};
 
 fn cap_locations(hits: &mut Vec<LocationHit>, limit: Option<usize>) -> Option<(usize, usize)> {
     let total = hits.len();
@@ -193,6 +193,7 @@ pub fn query(
     name: &str,
     glob: Option<&str>,
     proj: &NavProjection,
+    access: &dyn SourceAccess,
 ) -> Rendered {
     if name.trim().is_empty() {
         return Rendered::message(
@@ -207,14 +208,14 @@ pub fn query(
         },
         None => None,
     };
-    let files = source_files(root, dir, globset.as_ref());
+    let files = source_files(root, dir, globset.as_ref(), access);
     let op = op.unwrap_or(SymbolOp::Card);
     let needles = required_needles(op, name);
     if op == SymbolOp::Card {
         let scanned: Vec<_> = files
             .par_iter()
             .filter_map(|(path, lang)| {
-                let bytes = std::fs::read(path).ok()?;
+                let bytes = access.read(path).ok()?;
                 let (source, hits) = scan_candidate(bytes, *lang, op, name, &needles, |bytes| {
                     String::from_utf8(bytes).ok()
                 })?;
@@ -227,7 +228,7 @@ pub fn query(
     let mut hits: Vec<_> = files
         .par_iter()
         .filter_map(|(path, lang)| {
-            let bytes = std::fs::read(path).ok()?;
+            let bytes = access.read(path).ok()?;
             let (source, hits) = scan_bytes(&bytes, *lang, op, name, &needles)?;
             Some(hits.locations(&relative(root, path).to_string_lossy(), source, op))
         })
@@ -239,7 +240,7 @@ pub fn query(
     let rendered = if proj.before == 0 && proj.after == 0 {
         render_locations(&hits)
     } else {
-        render_locations_with_context(root, &hits, proj.before, proj.after)
+        render_locations_with_context(root, &hits, proj.before, proj.after, access)
     };
     with_window_notice(rendered, window)
 }
@@ -916,6 +917,25 @@ fn line_text(src: &str, line0: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query(
+        root: &Path,
+        dir: &Path,
+        op: Option<SymbolOp>,
+        name: &str,
+        glob: Option<&str>,
+        proj: &NavProjection,
+    ) -> Rendered {
+        super::query(
+            root,
+            dir,
+            op,
+            name,
+            glob,
+            proj,
+            &super::super::walk::Unguarded,
+        )
+    }
 
     fn unfiltered(
         files: &[(String, String)],

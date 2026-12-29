@@ -12,6 +12,7 @@ use cairn_core_base::git::file_targets::{
     did_you_mean_block, normalize_change_target, resolve_change_target, resolve_logical_file_target,
 };
 use cairn_core_base::storage::RowExt;
+use cairn_sandbox::read_guard::ReadGuard;
 use cairn_vcs::PublicationIdentity;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -580,7 +581,8 @@ pub(super) fn hash_file_target_uri(
     let full_path = resolve_change_target(worktree, &normalized_target, true)
         .map_err(|e| format!("Invalid file target: {e}"))?;
     if full_path.exists() {
-        let bytes = std::fs::read(&full_path)
+        let bytes = ReadGuard::for_this_machine()
+            .read(&full_path)
             .map_err(|e| format!("Failed to read '{normalized_target}' for preview hash: {e}"))?;
         Ok(TargetHash {
             target: normalized_target,
@@ -642,13 +644,15 @@ fn read_in_flight_or_disk(
         ));
     }
 
-    std::fs::read_to_string(full_path).map_err(|e| {
-        build_failure(
-            change.index,
-            item,
-            format!("Failed to read '{normalized_target}': {e}"),
-        )
-    })
+    ReadGuard::for_this_machine()
+        .read_to_string(full_path)
+        .map_err(|e| {
+            build_failure(
+                change.index,
+                item,
+                format!("Failed to read '{normalized_target}': {e}"),
+            )
+        })
 }
 
 fn envelope_path_to_target(path: &str) -> String {

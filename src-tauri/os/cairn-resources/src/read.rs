@@ -5724,8 +5724,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let render_params = materialized_grep_params(&resource, &params, false);
-        let body =
-            super::super::symbols::dispatch(dir.path(), Some("target"), &render_params).unwrap();
+        let body = super::super::symbols::dispatch(
+            dir.path(),
+            Some("target"),
+            &render_params,
+            &cairn_core::symbols::walk::Unguarded,
+        )
+        .unwrap();
         let result = cairn_mcp::handlers::search::grep_materialized_body(&body, &payload).unwrap();
         assert_eq!(result.total_units, 1);
         assert!(result.body.contains("needle_11"));

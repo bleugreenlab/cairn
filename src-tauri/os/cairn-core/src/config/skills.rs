@@ -7,6 +7,7 @@ use cairn_config::library::{
     self, LibraryItem, LibraryKind, LibraryRef, LibraryRoots, Listed, Origin, ResolveError,
     Resolved,
 };
+use cairn_sandbox::read_guard::ReadGuard;
 
 use crate::skills::{parse_skill_markdown, skill_to_markdown_spec, SkillExportDataSpec};
 
@@ -850,8 +851,8 @@ fn load_skill_file(
             has_assets: dir_path.join("assets").is_dir(),
         }),
         Err(e) => ConfigResult::Err {
+            error: ReadGuard::for_this_machine().error_about(&skill_md_path, e),
             path: skill_md_path,
-            error: e,
         },
     }
 }

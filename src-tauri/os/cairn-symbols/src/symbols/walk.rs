@@ -6,6 +6,32 @@ use ignore::WalkBuilder;
 
 use super::engine::lang_for_path;
 
+pub trait SourceAccess: Sync {
+    fn admits(&self, path: &Path) -> bool;
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+}
+
+pub struct Unguarded;
+
+impl SourceAccess for Unguarded {
+    fn admits(&self, _path: &Path) -> bool {
+        true
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+}
+
+pub(crate) fn read_text(access: &dyn SourceAccess, path: &Path) -> std::io::Result<String> {
+    String::from_utf8(access.read(path)?).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
 pub fn build_globset(glob: &str) -> Result<GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
     builder.add(Glob::new(glob).map_err(|err| format!("invalid glob '{glob}': {err}"))?);
@@ -40,6 +66,7 @@ pub(crate) fn source_files(
     root: &Path,
     dir: &Path,
     globset: Option<&GlobSet>,
+    access: &dyn SourceAccess,
 ) -> Vec<(PathBuf, SupportLang)> {
     let mut out = Vec::new();
     for entry in WalkBuilder::new(dir).hidden(false).build().flatten() {
@@ -47,7 +74,7 @@ pub(crate) fn source_files(
             continue;
         }
         let path = entry.path();
-        if !matches_glob(globset, relative(root, path)) {
+        if !access.admits(path) || !matches_glob(globset, relative(root, path)) {
             continue;
         }
         if let Some(lang) = lang_for_path(path) {

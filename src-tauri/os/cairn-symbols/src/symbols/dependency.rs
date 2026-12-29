@@ -715,7 +715,7 @@ pub struct ImportGraph {
 }
 
 pub fn import_graph(root: &Path) -> ImportGraph {
-    let walked = super::walk::source_files(root, root, None);
+    let walked = super::walk::source_files(root, root, None, &super::walk::Unguarded);
     let (files, edges) = collect(root, &walked);
     ImportGraph { files, edges }
 }
@@ -784,7 +784,10 @@ mod tests {
     }
 
     fn graph(root: &Path) -> Vec<(String, String)> {
-        edges(root, &source_files(root, root, None))
+        edges(
+            root,
+            &source_files(root, root, None, &crate::symbols::walk::Unguarded),
+        )
     }
 
     fn targets<'a>(graph: &'a [(String, String)], from: &str) -> Vec<&'a str> {

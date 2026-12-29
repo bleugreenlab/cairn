@@ -1,4 +1,4 @@
-use cairn_core::internal::authorization::protected::project_read_refused;
+use cairn_core::internal::authorization::protected::ProjectReads;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -141,7 +141,11 @@ fn read_documents(
             .map(|bytes| Arc::from(bytes.into_boxed_slice()))
     })
     .map_err(store_error)?;
-    let deny = cairn_core::internal::orchestrator::sandbox_deny_read_paths(config_dir);
+    let reads = ProjectReads::new(
+        config_dir,
+        cairn_core::internal::orchestrator::sandbox_deny_read_paths(config_dir),
+        repo,
+    );
     let ignored = visible
         .iter()
         .find(|entry| entry.path == SEARCHIGNORE_REL_PATH)
@@ -152,7 +156,7 @@ fn read_documents(
         if keys.is_some_and(|keys| !keys.contains(&entry.path)) {
             continue;
         }
-        if project_read_refused(config_dir, &deny, repo, &entry.path) {
+        if reads.refuses(&entry.path) {
             continue;
         }
         if ignored.as_ref().is_some_and(|ignored| {

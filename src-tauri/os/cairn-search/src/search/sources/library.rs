@@ -146,11 +146,12 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
 
 #[doc(hidden)]
 pub fn read_documents(roots: &LibraryRoots, keys: Option<&[String]>) -> Vec<ExternalDoc> {
+    let guard = cairn_core::internal::authorization::protected::read_guard(&roots.workspace);
     definitions(roots)
         .into_iter()
         .filter(|definition| keys.is_none_or(|keys| keys.contains(&definition.id)))
         .filter_map(|definition| {
-            let bytes = std::fs::read(&definition.path).ok()?;
+            let bytes = guard.read(&definition.path).ok()?;
             let (body, _) = super::files::indexed_text(&bytes)?;
             Some(ExternalDoc {
                 content_type: content_type(definition.kind),

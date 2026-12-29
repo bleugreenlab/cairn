@@ -1,9 +1,10 @@
 use cairn_common::query::QueryParam;
+use cairn_core::internal::authorization::protected::{read_guard, HostWalk};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::GrepWindow;
 use cairn_symbols::search_util::{
-    build_glob_matcher, order_grep_lines, render_grep_lines, render_grep_rows, GrepLine,
+    build_glob_matcher, order_grep_lines, render_grep_rows, GrepLine,
 };
 use grep_searcher::SinkError;
 use serde::{Deserialize, Serialize};
@@ -183,12 +184,8 @@ pub(crate) fn grep_glob_no_files_body(glob: &str, pattern: &str) -> String {
     body
 }
 
-fn should_walk_entry(entry_path: &Path, walk_root: &Path, deny_read: &[PathBuf]) -> bool {
-    if entry_path == walk_root {
-        return true;
-    }
-
-    !cairn_common::paths::path_within_any(entry_path, deny_read)
+fn begin_walk(orch: &Orchestrator, root: &Path) -> Result<HostWalk, String> {
+    HostWalk::begin(read_guard(&orch.config_dir), orch.sandbox_deny_read(), root)
 }
 
 const WALK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -286,6 +283,7 @@ pub(crate) struct GlobMatches {
     pub pattern: String,
     pub paths: Vec<PathBuf>,
     pub timed_out: bool,
+    pub walk: HostWalk,
 }
 
 pub(crate) async fn glob_matched_paths(
@@ -304,14 +302,15 @@ pub(crate) async fn glob_matched_paths(
 
     build_glob_matcher(&payload.pattern)?;
 
-    let deny_read = orch.sandbox_deny_read();
+    let walk = begin_walk(orch, &search_dir)?;
 
     let pattern = payload.pattern.clone();
     let search_dir_for_walk = search_dir.clone();
+    let filter = walk.clone();
     let result = tokio::time::timeout(
         WALK_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            glob_matched_paths_walk(search_dir_for_walk, pattern, deny_read)
+            glob_matched_paths_walk(search_dir_for_walk, pattern, filter)
         }),
     )
     .await;
@@ -331,22 +330,22 @@ pub(crate) async fn glob_matched_paths(
         pattern: payload.pattern,
         paths,
         timed_out,
+        walk,
     })
 }
 
 pub(crate) fn glob_matched_paths_walk(
     search_dir: PathBuf,
     pattern: String,
-    deny_read: Vec<PathBuf>,
+    walk: HostWalk,
 ) -> Result<(Vec<PathBuf>, bool), String> {
     let matcher = build_glob_matcher(&pattern)?;
-    let filter_root = search_dir.clone();
     let walker = ignore::WalkBuilder::new(&search_dir)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(move |entry| should_walk_entry(entry.path(), &filter_root, &deny_read))
+        .filter_entry(move |entry| walk.admits(entry.path()))
         .build();
 
     let deadline = std::time::Instant::now() + WALK_TIMEOUT;
@@ -444,7 +443,7 @@ pub(crate) async fn handle_grep(
     cwd: &str,
     payload: GrepPayload,
     label: Option<&PathLabel>,
-) -> Result<GrepWindow, String> {
+) -> Result<(GrepWindow, Option<&'static str>), String> {
     let search_path = resolve_search_dir(cwd, payload.path.as_deref());
     log::info!(
         "grep called: pattern={}, path={}",
@@ -470,15 +469,16 @@ pub(crate) async fn handle_grep(
 
     let output_mode = output_mode.to_string();
     let shape = LineShape::for_payload(&payload)?;
-    let deny_read = orch.sandbox_deny_read();
+    let walk = begin_walk(orch, &search_path)?;
 
+    let filter = walk.clone();
     let walk_mode = output_mode.clone();
     let walk_payload = payload.clone();
     let result = tokio::time::timeout(
         GREP_TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let limits = GrepWalkLimits::for_payload(&walk_payload);
-            grep_collect_tree(walk_payload, &search_path, &walk_mode, deny_read, limits)
+            grep_collect_tree(walk_payload, &search_path, &walk_mode, filter, limits)
         }),
     )
     .await;
@@ -490,7 +490,10 @@ pub(crate) async fn handle_grep(
                     line.path = label.join(&line.path);
                 }
             }
-            Ok(finish_tree_grep(tree, &payload, &output_mode, &shape))
+            Ok((
+                finish_tree_grep(tree, &payload, &output_mode, &shape),
+                walk.notice(),
+            ))
         }
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(e)) => Err(format!("grep task failed: {}", e)),
@@ -527,7 +530,7 @@ impl Read for ControlledReader {
 }
 
 enum GrepSource<'a> {
-    Path(&'a Path, SearchControl),
+    Path(&'a Path, &'a HostWalk, SearchControl),
     Bytes(&'a [u8]),
     Reader(Box<dyn Read + 'a>),
 }
@@ -541,8 +544,8 @@ fn run_search<S: grep_searcher::Sink>(
     sink: S,
 ) -> Result<(), S::Error> {
     match source {
-        GrepSource::Path(path, control) => {
-            let file = std::fs::File::open(path).map_err(S::Error::error_io)?;
+        GrepSource::Path(path, walk, control) => {
+            let file = walk.open(path).map_err(S::Error::error_io)?;
             searcher.search_reader(matcher, ControlledReader { file, control }, sink)
         }
         GrepSource::Bytes(bytes) => searcher.search_slice(matcher, bytes, sink),
@@ -1509,7 +1512,15 @@ impl GrepWalkLimits {
     }
 }
 
-pub fn grep_search(
+#[cfg(test)]
+fn floorless_walk(root: &Path, deny_read: Vec<PathBuf>) -> HostWalk {
+    let floor = cairn_sandbox::OperatorCredentialFloor::new(None, []);
+    let guard = cairn_sandbox::read_guard::ReadGuard::new(floor);
+    HostWalk::begin(Arc::new(guard), deny_read, root).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn grep_search(
     payload: GrepPayload,
     search_path: &Path,
     output_mode: &str,
@@ -1559,6 +1570,7 @@ fn build_walk_types(file_type: Option<&str>) -> Result<Option<ignore::types::Typ
         .map_err(|error| format!("Invalid file type '{}': {}", file_type, error))
 }
 
+#[cfg(test)]
 fn grep_search_with_limits(
     payload: GrepPayload,
     search_path: &Path,
@@ -1568,8 +1580,9 @@ fn grep_search_with_limits(
     limits: GrepWalkLimits,
 ) -> Result<String, String> {
     let (before, after) = grep_context_window(&payload);
-    let tree = grep_collect_tree(payload, search_path, output_mode, deny_read, limits)?;
-    Ok(render_grep_lines(
+    let walk = floorless_walk(search_path, deny_read);
+    let tree = grep_collect_tree(payload, search_path, output_mode, walk, limits)?;
+    Ok(cairn_symbols::search_util::render_grep_lines(
         tree.lines,
         output_mode,
         show_line_numbers,
@@ -1582,7 +1595,7 @@ fn grep_collect_tree(
     payload: GrepPayload,
     search_path: &Path,
     output_mode: &str,
-    deny_read: Vec<PathBuf>,
+    walk: HostWalk,
     limits: GrepWalkLimits,
 ) -> Result<CollectedTree, String> {
     use ignore::WalkBuilder;
@@ -1597,13 +1610,13 @@ fn grep_collect_tree(
     };
 
     let mut walker_builder = WalkBuilder::new(if is_file { search_path } else { walk_root });
-    let filter_root = search_path.to_path_buf();
+    let filter = walk.clone();
     walker_builder
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(move |entry| should_walk_entry(entry.path(), &filter_root, &deny_read));
+        .filter_entry(move |entry| filter.admits(entry.path()));
 
     if let Some(types) = build_walk_types(payload.file_type.as_deref())? {
         walker_builder.types(types);
@@ -1660,7 +1673,7 @@ fn grep_collect_tree(
             &mut searcher,
             &matcher,
             &relative,
-            GrepSource::Path(&path, control),
+            GrepSource::Path(&path, &walk, control),
             output_mode,
             cap,
             &mut tree.lines,
@@ -2259,7 +2272,8 @@ mod tests {
         let show = payload.line_numbers.unwrap_or(true);
         let offset = payload.offset.unwrap_or(0) as usize;
         let limits = GrepWalkLimits::for_payload(payload);
-        let collected = grep_collect_tree(payload.clone(), &file, &mode, Vec::new(), limits)?.lines;
+        let walk = floorless_walk(&file, Vec::new());
+        let collected = grep_collect_tree(payload.clone(), &file, &mode, walk, limits)?.lines;
         Ok(window_grep_lines(
             collected,
             payload.no_matches_body(),
@@ -2419,6 +2433,49 @@ mod tests {
     }
 
     #[test]
+    fn every_walk_skips_the_store_key_and_other_homes_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let key = root.join("user/.config/cairn/secret-store-prod.ts");
+        let relocated = root.join("data/home");
+        let credentials = [
+            key.clone(),
+            relocated.join("clients/laptop.ts"),
+            relocated.join("secrets.sealed"),
+            root.join("user/.cairn/mcp_auth_secret"),
+            root.join("user/.cairn-dev-branch/clients/laptop.ts"),
+            root.join("user/.cairn-dev-branch/operator_auth_secret"),
+        ];
+        let ordinary = root.join("user/.cairn/notes.ts");
+        for path in credentials.iter().chain([&ordinary]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "const needle = 1;\n").unwrap();
+        }
+        let floor = cairn_sandbox::OperatorCredentialFloor::new(
+            Some(root.join("user")),
+            [relocated.clone()],
+        )
+        .with_secret_store_keys([key]);
+        let guard = Arc::new(cairn_sandbox::read_guard::ReadGuard::new(floor));
+        let walk = HostWalk::begin(guard, Vec::new(), &root).unwrap();
+
+        let payload = grep_payload("needle");
+        let limits = GrepWalkLimits::for_payload(&payload);
+        let tree = grep_collect_tree(payload, &root, "content", walk.clone(), limits).unwrap();
+        let grepped: Vec<_> = tree.lines.iter().map(|line| line.path.as_str()).collect();
+        assert_eq!(grepped, ["user/.cairn/notes.ts"]);
+
+        let (globbed, _) =
+            glob_matched_paths_walk(root.clone(), "**/*".into(), walk.clone()).unwrap();
+        assert_eq!(globbed, [PathBuf::from("user/.cairn/notes.ts")]);
+
+        let ast =
+            cairn_core::symbols::search::search(&root, &root, "const needle = $V", None, &walk);
+        assert_eq!((ast.files, ast.matches), (1, 1), "{}", ast.body);
+        assert!(walk.notice().is_some());
+    }
+
+    #[test]
     fn a_glob_selecting_no_files_is_not_reported_as_no_matches() {
         let files = vec![("src/a.rs".to_string(), b"alpha\n".to_vec())];
         let dir = tempfile::tempdir().unwrap();
@@ -2433,7 +2490,7 @@ mod tests {
                 payload.clone(),
                 dir.path(),
                 mode,
-                Vec::new(),
+                floorless_walk(dir.path(), Vec::new()),
                 GrepWalkLimits::for_payload(payload),
             )
             .unwrap();

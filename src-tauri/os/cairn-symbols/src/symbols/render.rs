@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::walk::{read_text, SourceAccess};
 use crate::search_util::{order_grep_lines, render_grep_lines, GrepLine};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -104,9 +105,10 @@ pub(crate) fn render_locations_with_context(
     hits: &[LocationHit],
     before: usize,
     after: usize,
+    access: &dyn SourceAccess,
 ) -> Rendered {
     render_locations_with_source(hits, before, after, |path| {
-        std::fs::read_to_string(root.join(path)).ok()
+        read_text(access, &root.join(path)).ok()
     })
 }
 
@@ -218,7 +220,13 @@ mod tests {
         )
         .unwrap();
         let hits = vec![hit("a.rs", 3, "MATCH here")];
-        let r = render_locations_with_context(dir.path(), &hits, 1, 1);
+        let r = render_locations_with_context(
+            dir.path(),
+            &hits,
+            1,
+            1,
+            &crate::symbols::walk::Unguarded,
+        );
         assert_eq!(r.body, "a.rs\n2-line two\n3:MATCH here\n4-line four");
         assert_eq!(r.suffix.as_deref(), Some("1 matches"));
     }
@@ -228,7 +236,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "a\nb\nM1\nd\ne\nf\ng\nM2\ni\n").unwrap();
         let hits = vec![hit("a.rs", 3, "M1"), hit("a.rs", 8, "M2")];
-        let r = render_locations_with_context(dir.path(), &hits, 1, 1);
+        let r = render_locations_with_context(
+            dir.path(),
+            &hits,
+            1,
+            1,
+            &crate::symbols::walk::Unguarded,
+        );
         assert!(r.body.contains("\n--\n"), "body: {}", r.body);
         assert_eq!(r.body.matches("a.rs").count(), 1, "body: {}", r.body);
         assert!(r.body.contains("\n3:M1"));
@@ -240,7 +254,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "a\nM1\nc\nM2\ne\n").unwrap();
         let hits = vec![hit("a.rs", 2, "M1"), hit("a.rs", 4, "M2")];
-        let r = render_locations_with_context(dir.path(), &hits, 1, 1);
+        let r = render_locations_with_context(
+            dir.path(),
+            &hits,
+            1,
+            1,
+            &crate::symbols::walk::Unguarded,
+        );
         assert!(!r.body.contains("--"), "body: {}", r.body);
         assert_eq!(r.body.matches("3-c").count(), 1);
     }
@@ -248,7 +268,8 @@ mod tests {
     #[test]
     fn context_empty_hits_render_no_results() {
         let dir = tempfile::tempdir().unwrap();
-        let r = render_locations_with_context(dir.path(), &[], 1, 1);
+        let r =
+            render_locations_with_context(dir.path(), &[], 1, 1, &crate::symbols::walk::Unguarded);
         assert_eq!(r.body, "no results");
         assert_eq!(r.suffix.as_deref(), Some("0 matches"));
     }
@@ -257,7 +278,13 @@ mod tests {
     fn missing_file_falls_back_to_snippet_rows() {
         let dir = tempfile::tempdir().unwrap();
         let hits = vec![hit("gone.rs", 5, "snippet text")];
-        let r = render_locations_with_context(dir.path(), &hits, 2, 2);
+        let r = render_locations_with_context(
+            dir.path(),
+            &hits,
+            2,
+            2,
+            &crate::symbols::walk::Unguarded,
+        );
         assert_eq!(r.body, "gone.rs\n5:snippet text");
         assert_eq!(r.suffix.as_deref(), Some("1 matches"));
     }

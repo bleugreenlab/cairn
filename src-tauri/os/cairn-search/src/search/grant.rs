@@ -1,4 +1,4 @@
-use cairn_core::internal::authorization::protected::project_read_refused;
+use cairn_core::internal::authorization::protected::ProjectReads;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 
 pub(crate) const THREAD_ROW_KIND: &str = "thread_row";
@@ -53,19 +53,9 @@ pub(crate) fn refused_host_paths(
     deny: Vec<std::path::PathBuf>,
     floor: cairn_sandbox::OperatorCredentialFloor,
 ) -> Vec<std::path::PathBuf> {
-    let floor = floor.with_home(config_dir);
-    let homes = floor
-        .known_homes()
-        .unwrap_or_else(|_| vec![config_dir.to_path_buf()]);
-    let credentials = homes
-        .iter()
-        .flat_map(|home| {
-            cairn_common::auth::CREDENTIAL_FILES
-                .iter()
-                .map(move |file| home.join(file))
-        })
-        .filter(|path| floor.names_credential(path));
-    deny.into_iter().chain(credentials).collect()
+    deny.into_iter()
+        .chain(floor.with_home(config_dir).credential_locations())
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -200,10 +190,14 @@ impl SearchGrant {
             return keys;
         };
         let prefix = format!("{FILE_KIND}:{}:", files.project_id);
+        if !keys.iter().any(|key| key.starts_with(&prefix)) {
+            return keys;
+        }
+        let reads = ProjectReads::new(config_dir, deny.to_vec(), &files.checkout);
         let refused: Vec<String> = keys
             .iter()
             .filter_map(|key| key.strip_prefix(&prefix))
-            .filter(|path| project_read_refused(config_dir, deny, &files.checkout, path))
+            .filter(|path| reads.refuses(path))
             .map(str::to_string)
             .collect();
         if refused.is_empty() {

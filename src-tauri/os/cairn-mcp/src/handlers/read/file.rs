@@ -2,6 +2,7 @@ use crate::handlers::read::{error_segment, Produced};
 use cairn_common::query::file_read_accepted_keys;
 use cairn_common::query::{split_target_query, QueryParam};
 use cairn_common::read::{ImageBlock, NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
+use cairn_core::internal::authorization::protected::{read_guard, HostWalk};
 use cairn_core::internal::callback::target::invalid_target_error;
 use cairn_core::internal::callback::types::{
     IssueHistoryMode, McpCallbackRequest, ReadFilePayload,
@@ -331,6 +332,7 @@ struct GlobProjection {
     files: usize,
     paths: Vec<String>,
     timed_out: bool,
+    notice: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -417,6 +419,7 @@ fn run_overlay_glob_projection(
             files: 0,
             paths: Vec::new(),
             timed_out: false,
+            notice: None,
         });
     }
     let paths = files.iter().map(|entry| entry.path.clone()).collect();
@@ -454,6 +457,7 @@ fn run_overlay_glob_projection(
         files: matched,
         paths,
         timed_out: false,
+        notice: None,
     })
 }
 
@@ -1369,6 +1373,7 @@ async fn run_glob_projection(
             files: 0,
             paths: Vec::new(),
             timed_out: matches.timed_out,
+            notice: matches.walk.notice(),
         });
     }
 
@@ -1394,7 +1399,11 @@ async fn run_glob_projection(
         "content" => window
             .iter()
             .map(|rel| {
-                let body = read_glob_content_file(&matches.search_dir.join(rel), elide_over);
+                let body = read_glob_content_file(
+                    &matches.walk,
+                    &matches.search_dir.join(rel),
+                    elide_over,
+                );
                 format!("=== {} ===\n{}", rel.display(), body)
             })
             .collect::<Vec<_>>()
@@ -1409,6 +1418,7 @@ async fn run_glob_projection(
         body,
         files: window.len(),
         timed_out: matches.timed_out,
+        notice: matches.walk.notice(),
         paths: matches
             .paths
             .iter()
@@ -1417,12 +1427,16 @@ async fn run_glob_projection(
     })
 }
 
-fn read_glob_content_file(path: &std::path::Path, elide_over: Option<u64>) -> String {
+fn read_glob_content_file(
+    walk: &HostWalk,
+    path: &std::path::Path,
+    elide_over: Option<u64>,
+) -> String {
     match std::fs::metadata(path) {
         Ok(meta) if elide_over.is_some_and(|limit| meta.len() > limit) => {
             large_file_note(meta.len())
         }
-        Ok(_) => match std::fs::read_to_string(path) {
+        Ok(_) => match walk.open(path).and_then(std::io::read_to_string) {
             Ok(content) => content,
             Err(error) => format!("(failed to read: {})", error),
         },
@@ -1634,6 +1648,8 @@ async fn produce_file_query_capturing(
     let label = search.as_ref().map(|search| &search.label);
     use crate::benchmark_containment as policy;
     let worktree = std::path::Path::new(&request.cwd);
+    let guard = read_guard(&orch.config_dir);
+    let mut skipped: Option<&'static str> = None;
 
     if let Ok(full) =
         cairn_core_base::git::file_targets::resolve_file_path_lenient(worktree, &identity)
@@ -1642,9 +1658,7 @@ async fn produce_file_query_capturing(
         // of the read denylist: a denied read raises a crossing an agent may
         // approve through its own `permissions` resource, so a prompt would be
         // one self-approval from disclosing the credential.
-        if let Some(refusal) =
-            cairn_core::internal::authorization::protected::read_refusal(&orch.config_dir, &full)
-        {
+        if let Some(refusal) = guard.refusal(&full) {
             return Produced::Segment(error_segment(uri, refusal.to_string()));
         }
         if cairn_core_base::git::file_targets::target_crosses_logical_root(&identity)
@@ -1888,6 +1902,7 @@ async fn produce_file_query_capturing(
             if output_mode.as_deref().unwrap_or("files_with_matches") == "files_with_matches" {
                 meta.file_count = Some(projection.files);
             }
+            meta.notes.extend(projection.notice.map(str::to_string));
             Produced::Segment(ReadSegment::text(projection.body, meta))
         }
         ReadProjection::Grep(grep_payload) => {
@@ -1976,7 +1991,8 @@ async fn produce_file_query_capturing(
                     })
                 }
             } else if single_file {
-                let text = std::fs::read(full_path)
+                let text = guard
+                    .read(full_path)
                     .map_err(|error| format!("Failed to read file: {error}"))
                     .and_then(|bytes| {
                         crate::handlers::pdf::file_text_bytes(full_path, &bytes)
@@ -2000,7 +2016,12 @@ async fn produce_file_query_capturing(
                 }
             } else {
                 grep_payload.path = Some(full_path.display().to_string());
-                crate::handlers::search::handle_grep(orch, &request.cwd, grep_payload, label).await
+                crate::handlers::search::handle_grep(orch, &request.cwd, grep_payload, label)
+                    .await
+                    .map(|(window, notice)| {
+                        skipped = notice;
+                        window
+                    })
             };
             let window = match rendered {
                 Ok(window) => window,
@@ -2016,6 +2037,7 @@ async fn produce_file_query_capturing(
             meta.revision = revision_label.clone();
             meta.adjustments
                 .extend(window_note.map(|note| note.to_string()));
+            meta.notes.extend(skipped.map(str::to_string));
             Produced::Segment(ReadSegment::text(window.body, meta))
         }
         ReadProjection::Ast { pattern, glob } => {
@@ -2023,7 +2045,9 @@ async fn produce_file_query_capturing(
             let root = worktree.to_path_buf();
             let target = resolved_target.full_path.clone();
             let project_search = search.is_some();
+            let deny_read = orch.sandbox_deny_read();
             let result = tokio::task::spawn_blocking(move || {
+                let mut notice = None;
                 let result = if let Some(context) = branch_context.as_ref() {
                     run_object_ast(&context.service, &context.repo_path, &pattern, || {
                         cairn_core::symbols::search::search_loaded_entries(
@@ -2041,22 +2065,27 @@ async fn produce_file_query_capturing(
                     } else {
                         &root
                     };
-                    Ok((
-                        cairn_core::symbols::search::search(
+                    HostWalk::begin(guard, deny_read, &target).map(|walk| {
+                        let rendered = cairn_core::symbols::search::search(
                             root,
                             &target,
                             &pattern,
                             glob.as_deref(),
-                        ),
-                        is_directory,
-                    ))
+                            &walk,
+                        );
+                        notice = walk.notice();
+                        (rendered, is_directory)
+                    })
                 };
-                (result, branch_context)
+                (result, branch_context, notice)
             })
             .await;
             let ((rendered, is_directory), branch_context) = match result {
-                Ok((Ok(value), context)) => (value, context),
-                Ok((Err(error), _)) => return Produced::Segment(error_segment(uri, error)),
+                Ok((Ok(value), context, notice)) => {
+                    skipped = notice;
+                    (value, context)
+                }
+                Ok((Err(error), _, _)) => return Produced::Segment(error_segment(uri, error)),
                 Err(error) => {
                     return Produced::Segment(error_segment(
                         uri,
@@ -2092,6 +2121,7 @@ async fn produce_file_query_capturing(
                 ));
                 let mut meta = window.segment_meta(uri, true);
                 meta.revision = revision_label.clone();
+                meta.notes.extend(skipped.map(str::to_string));
                 return Produced::Segment(ReadSegment::text(window.body, meta));
             }
             let mut meta = segment_meta(
@@ -2104,6 +2134,7 @@ async fn produce_file_query_capturing(
             if is_directory {
                 meta.file_count = Some(rendered.files);
             }
+            meta.notes.extend(skipped.map(str::to_string));
             Produced::Segment(ReadSegment::text(rendered.body, meta))
         }
         ReadProjection::Outline { glob } => {
@@ -2132,10 +2163,14 @@ async fn produce_file_query_capturing(
                 }
             } else {
                 let target = &resolved_target.full_path;
-                (
-                    cairn_core::symbols::outline::outline(worktree, target, glob.as_deref()),
-                    target.is_dir(),
-                )
+                let walk = match HostWalk::begin(guard, orch.sandbox_deny_read(), target) {
+                    Ok(walk) => walk,
+                    Err(error) => return Produced::Segment(error_segment(uri, error)),
+                };
+                let rendered =
+                    cairn_core::symbols::outline::outline(worktree, target, glob.as_deref(), &walk);
+                skipped = walk.notice();
+                (rendered, target.is_dir())
             };
             let mut meta = segment_meta(
                 uri,
@@ -2147,6 +2182,7 @@ async fn produce_file_query_capturing(
             if is_directory {
                 meta.file_count = Some(rendered.files);
             }
+            meta.notes.extend(skipped.map(str::to_string));
             Produced::Segment(ReadSegment::text(rendered.body, meta))
         }
         projection @ (ReadProjection::None | ReadProjection::Symbol(_)) => {
@@ -2220,7 +2256,7 @@ async fn produce_file_query_capturing(
                         Err(error) => return Produced::Segment(error_segment(uri, error)),
                     }
                 } else {
-                    match std::fs::read(full_path) {
+                    match guard.read(full_path) {
                         Ok(bytes) => bytes,
                         Err(error) => {
                             return Produced::Segment(error_segment(
@@ -2257,7 +2293,7 @@ async fn produce_file_query_capturing(
                     Err(error) => return Produced::Segment(error_segment(uri, error)),
                 }
             } else {
-                match std::fs::read(full_path) {
+                match guard.read(full_path) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         return Produced::Segment(error_segment(
@@ -2486,6 +2522,7 @@ mod tests {
     use super::*;
     use cairn_codec::testutil::{commit_all, git, init_repo, write_file};
     use cairn_common::query::parse_query_params;
+    use cairn_core::symbols::walk::Unguarded;
 
     #[test]
     fn level5_mat_file_summary_lists_numeric_variables_and_values() {
@@ -2886,11 +2923,17 @@ mod tests {
                 "fn $NAME() { $$$ }",
                 None
             ),
-            cairn_core::symbols::search::search(&root, &root, "fn $NAME() { $$$ }", Some("*.rs"))
+            cairn_core::symbols::search::search(
+                &root,
+                &root,
+                "fn $NAME() { $$$ }",
+                Some("*.rs"),
+                &Unguarded,
+            )
         );
         assert_eq!(
             cairn_core::symbols::outline::outline_texts(&structural_texts, None),
-            cairn_core::symbols::outline::outline(&root, &root, Some("*.rs"))
+            cairn_core::symbols::outline::outline(&root, &root, Some("*.rs"), &Unguarded)
         );
         assert_eq!(
             cairn_core::symbols::nav::query_texts(
@@ -2907,6 +2950,7 @@ mod tests {
                 "visible",
                 Some("*.rs"),
                 &cairn_core::symbols::nav::NavProjection::default(),
+                &Unguarded,
             )
         );
         assert!(load(
@@ -2949,8 +2993,13 @@ mod tests {
         })
         .unwrap()
         .0;
-        let filesystem_ast =
-            cairn_core::symbols::search::search(&root, &root, "fn $NAME() { $$$ }", Some("*.rs"));
+        let filesystem_ast = cairn_core::symbols::search::search(
+            &root,
+            &root,
+            "fn $NAME() { $$$ }",
+            Some("*.rs"),
+            &Unguarded,
+        );
         assert_eq!(object_ast, filesystem_ast);
         let overlay_texts = overlay_files
             .iter()
@@ -2972,7 +3021,8 @@ mod tests {
         let object_outline = run_object_outline(&service, "fixture", Some("*.rs"))
             .unwrap()
             .0;
-        let filesystem_outline = cairn_core::symbols::outline::outline(&root, &root, Some("*.rs"));
+        let filesystem_outline =
+            cairn_core::symbols::outline::outline(&root, &root, Some("*.rs"), &Unguarded);
         assert_eq!(object_outline, filesystem_outline);
         assert_eq!(
             cairn_core::symbols::outline::outline_texts(&overlay_texts, Some("*.rs")),

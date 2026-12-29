@@ -217,12 +217,12 @@ pub async fn current(
 }
 
 pub fn readable(orch: &Orchestrator, repo: &Path) -> impl Fn(&str) -> bool + Send + Sync + 'static {
-    let config_dir = orch.config_dir.clone();
-    let deny = crate::orchestrator::settings::sandbox_deny_read_paths(&config_dir);
-    let repo = repo.to_path_buf();
-    move |path| {
-        !crate::authorization::protected::project_read_refused(&config_dir, &deny, &repo, path)
-    }
+    let reads = crate::authorization::protected::ProjectReads::new(
+        &orch.config_dir,
+        orch.sandbox_deny_read(),
+        repo,
+    );
+    move |path| !reads.refuses(path)
 }
 
 pub async fn remember_exploration<'a>(

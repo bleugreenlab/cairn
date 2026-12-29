@@ -1069,14 +1069,15 @@ pub fn pack_item_diff(
         .ok_or_else(|| format!("{} `{item_id}` has no file to compare", kind.as_str()))?;
     let shipped_root = pack::item_destination(config_dir, pack_id, kind, &path);
     let yours_root = config_dir.join(&path);
+    let guard = cairn_core::internal::authorization::protected::read_guard(config_dir);
 
     let mut files = Vec::new();
     if matches!(
         kind,
         PackItemKind::Service | PackItemKind::Skill | PackItemKind::Workflow
     ) {
-        let shipped = tree_texts(&shipped_root)?;
-        let yours = tree_texts(&yours_root)?;
+        let shipped = tree_texts(&shipped_root, &guard)?;
+        let yours = tree_texts(&yours_root, &guard)?;
         let names: std::collections::BTreeSet<&String> =
             shipped.keys().chain(yours.keys()).collect();
         for name in names {
@@ -1086,7 +1087,7 @@ pub fn pack_item_diff(
             }
         }
     } else {
-        let read = |path: &Path| path.is_file().then(|| std::fs::read(path).ok()).flatten();
+        let read = |path: &Path| path.is_file().then(|| guard.read(path).ok()).flatten();
         let (a, b) = (read(&shipped_root), read(&yours_root));
         if a != b {
             files.push(file_diff(path.clone(), a, b));
@@ -1100,7 +1101,10 @@ pub fn pack_item_diff(
     })
 }
 
-fn tree_texts(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+fn tree_texts(
+    root: &Path,
+    guard: &cairn_core::internal::authorization::protected::ReadGuard,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut out = BTreeMap::new();
     if !root.is_dir() {
         return Ok(out);
@@ -1115,7 +1119,8 @@ fn tree_texts(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
             .map(|part| part.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        let bytes = std::fs::read(&file.resolved_path)
+        let bytes = guard
+            .read(&file.resolved_path)
             .map_err(|e| format!("Failed to read {:?}: {e}", file.resolved_path))?;
         out.insert(name, bytes);
     }

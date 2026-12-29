@@ -4,6 +4,7 @@ use cairn_config::library::{
     self, LibraryItem, LibraryKind, LibraryRef, LibraryRoots, Listed, Origin, ResolveError,
     Resolved,
 };
+use cairn_sandbox::read_guard::ReadGuard;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -228,7 +229,7 @@ fn load(
             origin,
             file_path: path.to_owned(),
         }),
-        Err(error) => fail(error),
+        Err(error) => fail(ReadGuard::for_this_machine().error_about(path, error)),
     }
 }
 

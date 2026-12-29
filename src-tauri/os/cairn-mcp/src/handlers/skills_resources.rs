@@ -7,8 +7,10 @@ use cairn_core::config::library_roots;
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::config::skills::FileSkill;
 use cairn_core::config::{skills as config_skills, ConfigResult};
+use cairn_core::internal::authorization::protected::read_guard;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_sandbox::read_guard::ReadGuard;
 use cairn_uri::{build_project_skill_uri, build_skill_uri, CairnResource};
 
 #[derive(Debug, Clone)]
@@ -219,12 +221,14 @@ pub(crate) async fn resolve_skill_script(
         .and_then(|name| name.to_str())
         .ok_or("No script name")?
         .to_owned();
-    let content = std::fs::read_to_string(&script).map_err(|error| {
-        format!(
-            "Failed to read skill script '{}': {error}",
-            script.display()
-        )
-    })?;
+    let content = read_guard(&orch.config_dir)
+        .read_to_string(&script)
+        .map_err(|error| {
+            format!(
+                "Failed to read skill script '{}': {error}",
+                script.display()
+            )
+        })?;
     Ok((name, content))
 }
 
@@ -396,7 +400,7 @@ pub async fn read_skill(
         ));
     }
 
-    read_skill_subpath(&skill, path, &scope)
+    read_skill_subpath(&skill, path, &scope, &read_guard(&orch.config_dir))
 }
 
 fn read_pinned_skill(
@@ -530,13 +534,17 @@ fn read_skill_subpath(
     skill: &FileSkill,
     path: &[String],
     scope: &SkillScopeUri,
+    guard: &ReadGuard,
 ) -> Result<String, String> {
     let resolved = resolve_safe_path(&skill.dir_path, path)?;
+    if let Some(refusal) = guard.refusal(&resolved) {
+        return Err(refusal.to_string());
+    }
 
     if resolved.is_dir() {
         render_directory(skill, path, &resolved, scope)
     } else {
-        match std::fs::read_to_string(&resolved) {
+        match guard.read_to_string(&resolved) {
             Ok(content) => Ok(content),
             Err(e) => Err(format!("Failed to read {}: {e}", path.join("/"))),
         }
@@ -723,9 +731,39 @@ mod tests {
         assert!(rendered.contains("Body for ui."));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_folder_linked_to_a_home_does_not_serve_its_credentials() {
+        let temp = tempdir().unwrap();
+        let home = temp.path().join("home");
+        let skills = home.join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(home.join("clients")).unwrap();
+        std::fs::write(home.join("mcp_auth_secret"), "planted").unwrap();
+        std::fs::write(home.join("notes.md"), "ordinary").unwrap();
+        let mut skill = write_skill(&skills, "ui", "UI work");
+        skill.dir_path = temp.path().join("linked");
+        std::os::unix::fs::symlink(&home, &skill.dir_path).unwrap();
+        let guard = read_guard(&home);
+        let read = |name: &str| {
+            read_skill_subpath(
+                &skill,
+                &[name.to_string()],
+                &SkillScopeUri::Contextual,
+                &guard,
+            )
+        };
+        assert_eq!(read("notes.md").unwrap(), "ordinary");
+        for name in ["mcp_auth_secret", "clients"] {
+            let error = read(name).unwrap_err();
+            assert!(error.contains("operator credential boundary"), "{error}");
+        }
+    }
+
     #[test]
     fn read_subpath_returns_file_and_lists_dir() {
         let temp = tempdir().unwrap();
+        let guard = read_guard(temp.path());
         let skills = temp.path().join("skills");
         std::fs::create_dir_all(skills.join("ui/references")).unwrap();
         std::fs::write(skills.join("ui/references/a.md"), "alpha").unwrap();
@@ -735,6 +773,7 @@ mod tests {
             &skill,
             &["references".to_string()],
             &SkillScopeUri::Contextual,
+            &guard,
         );
         assert!(listing.unwrap().contains("a.md"));
 
@@ -742,16 +781,22 @@ mod tests {
             &skill,
             &["references".to_string(), "a.md".to_string()],
             &SkillScopeUri::Contextual,
+            &guard,
         );
         assert_eq!(content.unwrap(), "alpha");
         let missing = read_skill_subpath(
             &skill,
             &["references".to_string(), "missing.md".to_string()],
             &SkillScopeUri::Contextual,
+            &guard,
         );
         assert!(missing.unwrap_err().contains("Path not found"));
-        assert!(
-            read_skill_subpath(&skill, &["..".to_string()], &SkillScopeUri::Contextual,).is_err()
-        );
+        assert!(read_skill_subpath(
+            &skill,
+            &["..".to_string()],
+            &SkillScopeUri::Contextual,
+            &guard
+        )
+        .is_err());
     }
 }

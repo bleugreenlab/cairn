@@ -200,6 +200,87 @@ async fn the_tree_is_indexed_less_everything_read_refuses() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_indexed_before_it_became_a_credential_link_takes_no_place_or_count() {
+    let fixture = fixture("search-files-stale-link.db").await;
+    let old = head(&fixture.repo);
+    write(&fixture.repo, "b.txt", b"zebraword neighbour");
+    git(&fixture.repo, &["add", "-A"]);
+    git(&fixture.repo, &["commit", "-q", "-m", "neighbour"]);
+    let new = head(&fixture.repo);
+    assert_ne!(old, new);
+    advance_to(&fixture.db, "p", &fixture.repo, &new)
+        .await
+        .unwrap();
+    fixture.index.apply_pending(&fixture.db).await.unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let credential = home.path().join("mcp_auth_secret");
+    std::fs::write(&credential, "planted").unwrap();
+    let names = Names::load(&fixture.db).await.unwrap();
+    let grant = SearchGrant {
+        files: Some(cairn_search::grant::FileScope {
+            project_id: "p".to_string(),
+            checkout: fixture.repo.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (index, names) = (&fixture.index, &names);
+    let readable = &cairn_search::resource::Readable {
+        grant: &grant,
+        config_dir: home.path(),
+        deny: &[],
+        outbox: &fixture.db,
+    };
+    let search = |limit: usize| async move {
+        let mut filters = SearchFilters {
+            content_types: Some(vec!["file".to_string()]),
+            file_project: Some("p".to_string()),
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let found = readable
+            .lexical(index, names, "zebraword", &mut filters, &["p".to_string()])
+            .await
+            .unwrap();
+        found.uris().map(str::to_string).collect::<Vec<_>>()
+    };
+    let filters = SearchFilters {
+        content_types: Some(vec!["file".to_string()]),
+        file_project: Some("p".to_string()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let filters = &filters;
+    let count = |most: usize| async move {
+        readable
+            .count(index, "zebraword", filters, &["p".to_string()], most)
+            .await
+            .unwrap()
+    };
+    use cairn_search::resource::Counted;
+    assert_eq!(count(10).await, Counted::Exactly(2));
+    assert_eq!(count(1).await, Counted::AtLeast(1));
+    assert_eq!(Counted::AtLeast(1).to_string(), "at least 1");
+    for (linked, left) in [("a.txt", "b.txt"), ("b.txt", "a.txt")] {
+        let path = fixture.repo.join(linked);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&credential, &path).unwrap();
+        let left = vec![format!("file:{left}?branch=main")];
+        assert_eq!(
+            count(10).await,
+            Counted::Exactly(1),
+            "a refused row past a page of one is not counted"
+        );
+        assert_eq!(search(10).await, left);
+        assert_eq!(search(1).await, left, "the readable file takes the place");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "zebraword restored").unwrap();
+    }
+}
+
 #[tokio::test]
 async fn another_projects_files_are_not_found() {
     let fixture = fixture("search-files-projects.db").await;

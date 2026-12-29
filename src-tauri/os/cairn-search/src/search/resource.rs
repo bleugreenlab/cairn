@@ -747,7 +747,6 @@ fn stretches<'m, 'a>(members: &'m [Member<'a>]) -> Vec<Vec<&'m Member<'a>>> {
 pub struct Lexical {
     places: Vec<Place>,
     terms: QueryTerms,
-    matched: usize,
     complete: bool,
 }
 
@@ -839,6 +838,119 @@ pub async fn lexical(
     Ok(found)
 }
 
+const REFUSAL_PASSES: usize = 8;
+
+// WHY: every counted file is checked on disk, so a total is exact only up to here.
+const COUNTED_MATCHES: usize = 500;
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    Exactly(usize),
+    AtLeast(usize),
+}
+
+impl std::fmt::Display for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exactly(count) => write!(f, "{count}"),
+            Self::AtLeast(count) => write!(f, "at least {count}"),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct Readable<'a> {
+    pub grant: &'a SearchGrant,
+    pub config_dir: &'a std::path::Path,
+    pub deny: &'a [std::path::PathBuf],
+    pub outbox: &'a LocalDb,
+}
+
+impl Readable<'_> {
+    // WHY: the index can hold a path from before it became a link to a credential, and only the
+    // checkout says so. Excluding it and asking again keeps it out of the ranking and the page,
+    // not just out of the hits shown.
+    #[doc(hidden)]
+    pub async fn lexical(
+        &self,
+        index: &SearchIndex,
+        names: &Names,
+        query: &str,
+        filters: &mut SearchFilters,
+        project_ids: &[String],
+    ) -> Result<Lexical, String> {
+        let mut found = lexical(index, names, query, filters.clone(), project_ids).await?;
+        for _ in 0..REFUSAL_PASSES {
+            let refused = self.refused_keys(&found.places).await;
+            if refused.is_empty() {
+                return Ok(found);
+            }
+            filters.exclude_keys.extend(refused);
+            found = lexical(index, names, query, filters.clone(), project_ids).await?;
+        }
+        let refused = self.refused_keys(&found.places).await;
+        if !refused.is_empty() {
+            let files = self.grant.files.as_ref();
+            found.places.retain(|place| {
+                files
+                    .and_then(|files| file_place_key(place, files))
+                    .is_none_or(|key| !refused.contains(&key))
+            });
+            found.complete = false;
+        }
+        Ok(found)
+    }
+
+    #[doc(hidden)]
+    pub async fn count(
+        &self,
+        index: &SearchIndex,
+        query: &str,
+        filters: &SearchFilters,
+        project_ids: &[String],
+        most: usize,
+    ) -> Result<Counted, String> {
+        let found = index
+            .search_keys(query, filters, Some(project_ids), Some(most))
+            .map_err(|error| format!("Search failed: {error}"))?;
+        let every = found.matched <= most;
+        let keys = found.hits.into_iter().map(|(key, _)| key).collect();
+        let readable = self
+            .grant
+            .drop_refused_files_with(self.config_dir, self.deny, self.outbox, keys)
+            .await
+            .len();
+        Ok(if every {
+            Counted::Exactly(readable)
+        } else {
+            Counted::AtLeast(readable)
+        })
+    }
+
+    async fn refused_keys(&self, places: &[Place]) -> std::collections::HashSet<String> {
+        let Some(files) = &self.grant.files else {
+            return Default::default();
+        };
+        let held: std::collections::HashSet<String> = places
+            .iter()
+            .filter_map(|place| file_place_key(place, files))
+            .collect();
+        let allowed = self
+            .grant
+            .drop_refused_files_with(self.config_dir, self.deny, self.outbox, held.clone())
+            .await;
+        held.difference(&allowed).cloned().collect()
+    }
+}
+
+fn file_place_key(place: &Place, files: &grant::FileScope) -> Option<String> {
+    (place.kind == grant::FILE_KIND)
+        .then(|| file_hit_path(&place.uri))
+        .flatten()
+        .map(|path| format!("{}:{}:{path}", grant::FILE_KIND, files.project_id))
+}
+
 pub(super) async fn lexical_as_scored(
     index: &SearchIndex,
     names: &Names,
@@ -851,27 +963,23 @@ pub(super) async fn lexical_as_scored(
         .map_err(|error| format!("Search failed: {error}"))?;
     let authored = filters.authored;
     let depth = filters.limit;
-    let matched = match depth {
-        Some(_) => {
+    let complete = match depth {
+        Some(depth) => {
             index
                 .search_keys(query, &filters, Some(project_ids), Some(1))
                 .map_err(|error| format!("Search failed: {error}"))?
                 .matched
+                <= depth
         }
-        None => 0,
+        None => true,
     };
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
-    let (matched, complete) = match depth {
-        Some(depth) => (matched, matched <= depth),
-        None => (hits.len(), true),
-    };
     let places = lexical_places(index, names, hits, &terms, authored).await?;
     Ok(Lexical {
         places,
         terms,
-        matched,
         complete,
     })
 }
@@ -1258,7 +1366,7 @@ async fn filters_for_section(
 
 struct OutsideSection {
     places: Vec<Place>,
-    total: usize,
+    total: Counted,
 }
 
 impl OutsideSection {
@@ -1295,8 +1403,20 @@ async fn outside_section(
 ) -> Result<Option<OutsideSection>, String> {
     let index = &orch.db.search_index();
     let names = Names::load(&orch.db.local).await?;
-    let found = lexical(index, &names, query, filters.clone(), project_ids).await?;
-    let total = found.matched;
+    let deny = orch.sandbox_deny_read();
+    let readable = Readable {
+        grant,
+        config_dir: &orch.config_dir,
+        deny: &deny,
+        outbox: &orch.db.local,
+    };
+    let mut filters = filters.clone();
+    let found = readable
+        .lexical(index, &names, query, &mut filters, project_ids)
+        .await?;
+    let total = readable
+        .count(index, query, &filters, project_ids, COUNTED_MATCHES)
+        .await?;
     let mut places = found.places;
     check_file_places(orch, grant, &mut places).await;
     places.truncate(SECTION_LENGTH);
@@ -1594,7 +1714,16 @@ async fn ranked(
     };
     let lexical_started = Instant::now();
     let names = Names::load(db).await?;
-    let lexical = lexical(index, &names, query, filters.clone(), &scope.project_ids).await?;
+    let deny = orch.sandbox_deny_read();
+    let readable = Readable {
+        grant,
+        config_dir: &orch.config_dir,
+        deny: &deny,
+        outbox: db,
+    };
+    let lexical = readable
+        .lexical(index, &names, query, &mut filters, &scope.project_ids)
+        .await?;
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
     let rule = matching_rule(&lexical.terms, &lexical.places);
     let complete = lexical.complete;

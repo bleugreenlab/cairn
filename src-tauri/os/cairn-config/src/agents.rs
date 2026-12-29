@@ -827,7 +827,7 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
         }),
         Err(e) => ConfigResult::Err {
             path: path.to_path_buf(),
-            error: e,
+            error: cairn_sandbox::read_guard::ReadGuard::for_this_machine().error_about(path, e),
         },
     }
 }

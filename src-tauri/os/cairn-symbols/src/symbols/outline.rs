@@ -10,12 +10,17 @@ use ast_grep_outline::model::{
 use super::engine::{first_line, lang_for_path, parse, SymbolNode};
 use super::nav::{declaration_name, root_declarations};
 use super::render::Rendered;
-use super::walk::{build_globset, relative, source_files};
+use super::walk::{build_globset, read_text, relative, source_files, SourceAccess};
 
-pub fn outline(root: &Path, target: &Path, glob: Option<&str>) -> Rendered {
+pub fn outline(
+    root: &Path,
+    target: &Path,
+    glob: Option<&str>,
+    access: &dyn SourceAccess,
+) -> Rendered {
     if target.is_file() {
         let display = relative(root, target).to_string_lossy().into_owned();
-        return match outline_file(target) {
+        return match outline_file(target, access) {
             Some(rows) => single_file_outline(rows),
             None => Rendered::message(format!(
                 "no bundled grammar for {display} — outline needs a known file type"
@@ -30,9 +35,9 @@ pub fn outline(root: &Path, target: &Path, glob: Option<&str>) -> Rendered {
         None => None,
     };
     let mut blocks = Vec::new();
-    for (path, _lang) in source_files(root, target, globset.as_ref()) {
+    for (path, _lang) in source_files(root, target, globset.as_ref(), access) {
         let display = relative(root, &path).to_string_lossy().into_owned();
-        if let Some(rendered) = outline_file(&path) {
+        if let Some(rendered) = outline_file(&path, access) {
             if !rendered.is_empty() {
                 blocks.push((display, rendered));
             }
@@ -85,9 +90,9 @@ pub fn outline_texts(files: &[(String, String)], glob: Option<&str>) -> Rendered
     multi_file_outline(blocks)
 }
 
-fn outline_file(path: &Path) -> Option<String> {
+fn outline_file(path: &Path, access: &dyn SourceAccess) -> Option<String> {
     let lang = lang_for_path(path)?;
-    let src = std::fs::read_to_string(path).ok()?;
+    let src = read_text(access, path).ok()?;
     Some(outline_text(&src, Some(lang)))
 }
 
@@ -364,6 +369,7 @@ fn symbol_type_label(symbol_type: SymbolType) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::walk::Unguarded;
     use super::*;
 
     #[test]
@@ -483,7 +489,7 @@ mod tests {
     fn renders_greppable_rows() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
-        let r = outline(dir.path(), &dir.path().join("a.rs"), None);
+        let r = outline(dir.path(), &dir.path().join("a.rs"), None, &Unguarded);
         assert_eq!(r.body, "1:pub fn alpha() {}  [function exported]");
         assert!(!r.body.contains("a.rs"));
     }
@@ -493,7 +499,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
         std::fs::write(dir.path().join("b.rs"), "pub fn beta() {}\n").unwrap();
-        let r = outline(dir.path(), dir.path(), Some("**/*.rs"));
+        let r = outline(dir.path(), dir.path(), Some("**/*.rs"), &Unguarded);
         assert!(r
             .body
             .contains("a.rs\n1:pub fn alpha() {}  [function exported]"));
@@ -525,7 +531,7 @@ mod tests {
             "pub fn alpha() {}\npub fn beta() {}\n",
         )
         .unwrap();
-        let r = outline(dir.path(), &dir.path().join("a.rs"), None);
+        let r = outline(dir.path(), &dir.path().join("a.rs"), None, &Unguarded);
         assert_eq!((r.matches, r.files), (2, 0));
     }
 }

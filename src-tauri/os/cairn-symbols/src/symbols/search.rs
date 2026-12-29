@@ -9,13 +9,19 @@ use rayon::prelude::*;
 
 use super::engine::{compile_pattern, lang_for_path, parse, run_pattern};
 use super::render::{render_locations, LocationHit, Rendered};
-use super::walk::{build_globset, matches_glob, relative, source_files};
+use super::walk::{build_globset, matches_glob, read_text, relative, source_files, SourceAccess};
 
-pub fn search(root: &Path, target: &Path, pattern: &str, glob: Option<&str>) -> Rendered {
+pub fn search(
+    root: &Path,
+    target: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    access: &dyn SourceAccess,
+) -> Rendered {
     if target.is_file() {
-        return search_file(root, target, pattern);
+        return search_file(root, target, pattern, access);
     }
-    search_dir(root, target, pattern, glob)
+    search_dir(root, target, pattern, glob, access)
 }
 
 struct CompiledPattern {
@@ -253,22 +259,28 @@ pub fn search_text(
     render_locations(&hits)
 }
 
-fn search_file(root: &Path, path: &Path, pattern: &str) -> Rendered {
+fn search_file(root: &Path, path: &Path, pattern: &str, access: &dyn SourceAccess) -> Rendered {
     let display = relative(root, path).to_string_lossy().into_owned();
-    let src = match std::fs::read_to_string(path) {
+    let src = match read_text(access, path) {
         Ok(src) => src,
         Err(err) => return Rendered::message(format!("failed to read {display}: {err}")),
     };
     search_text(&display, &src, lang_for_path(path), pattern)
 }
 
-fn search_dir(root: &Path, dir: &Path, pattern: &str, glob: Option<&str>) -> Rendered {
+fn search_dir(
+    root: &Path,
+    dir: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    access: &dyn SourceAccess,
+) -> Rendered {
     let mut query = match SearchQuery::new(pattern, glob) {
         Ok(query) => query,
         Err(error) => return Rendered::message(error),
     };
     let mut first_failed = None;
-    let candidates = source_files(root, dir, query.glob.as_ref())
+    let candidates = source_files(root, dir, query.glob.as_ref(), access)
         .into_iter()
         .filter(|(_, lang)| {
             if query.prepare(*lang) {
@@ -283,7 +295,7 @@ fn search_dir(root: &Path, dir: &Path, pattern: &str, glob: Option<&str>) -> Ren
         return query.error(lang);
     }
     render_parallel(candidates, |(path, lang)| {
-        let Ok(src) = std::fs::read_to_string(&path) else {
+        let Ok(src) = read_text(access, &path) else {
             return Vec::new();
         };
         query.hits(&relative(root, &path).to_string_lossy(), &src, lang)
@@ -292,8 +304,13 @@ fn search_dir(root: &Path, dir: &Path, pattern: &str, glob: Option<&str>) -> Ren
 
 #[cfg(test)]
 mod tests {
+    use super::super::walk::Unguarded;
     use super::*;
     use std::fs;
+
+    fn search(root: &Path, target: &Path, pattern: &str, glob: Option<&str>) -> Rendered {
+        super::search(root, target, pattern, glob, &Unguarded)
+    }
 
     fn write(dir: &Path, rel: &str, content: &str) {
         let path = dir.join(rel);
@@ -484,7 +501,7 @@ mod tests {
         let root = std::env::var_os("CAIRN_AST_BENCH_ROOT").unwrap();
         let root = Path::new(&root);
         assert!(root.join("src-tauri/os/cairn-symbols").is_dir());
-        let files = source_files(root, root, None)
+        let files = source_files(root, root, None, &Unguarded)
             .into_iter()
             .filter_map(|(path, _)| {
                 let src = fs::read_to_string(&path).ok()?;

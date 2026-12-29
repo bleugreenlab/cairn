@@ -856,13 +856,13 @@ mod tests {
         let names: Vec<&str> = cairn_common::auth::CREDENTIAL_FILES
             .iter()
             .copied()
-            .chain(["notes.txt"])
+            .chain(["clients/laptop.json", "notes.txt"])
             .collect();
         let os_home = tempfile::tempdir().unwrap();
         let root = os_home.path().canonicalize().unwrap();
         let homes = [".cairn", ".cairn-peer", ".cairn-dev-x"];
         for home in homes {
-            std::fs::create_dir_all(root.join(home)).unwrap();
+            std::fs::create_dir_all(root.join(home).join("clients")).unwrap();
             for file in &names {
                 std::fs::write(root.join(home).join(file), "x").unwrap();
             }
@@ -896,6 +896,7 @@ mod tests {
         for file in cairn_common::auth::CREDENTIAL_FILES {
             assert!(refused.contains(&format!(".cairn-peer/{file}")), "{file}");
         }
+        assert!(refused.contains(&".cairn-peer/clients/laptop.json".to_string()));
         assert!(!refused.iter().any(|path| path.ends_with("notes.txt")));
     }
 

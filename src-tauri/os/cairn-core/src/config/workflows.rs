@@ -9,6 +9,7 @@ use cairn_config::library::{
     Resolved,
 };
 use cairn_db::models::OutputSchema;
+use cairn_sandbox::read_guard::ReadGuard;
 
 use super::ConfigResult;
 
@@ -432,8 +433,8 @@ fn load_workflow_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileWorkfl
         Ok(m) => m,
         Err(error) => {
             return ConfigResult::Err {
+                error: ReadGuard::for_this_machine().error_about(&manifest_path, error),
                 path: manifest_path,
-                error,
             }
         }
     };

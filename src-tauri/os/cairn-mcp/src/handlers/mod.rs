@@ -1,5 +1,7 @@
 pub(crate) mod bucket_transfer;
 pub mod comments_artifacts;
+#[cfg(test)]
+mod credential_floor_tests;
 pub mod fetch_web;
 pub mod issue_resources;
 pub mod mcp_resources;

@@ -1656,6 +1656,35 @@ async fn handle_write_attempt(
         return result;
     }
 
+    // WHY: a preview reads and hashes its targets, so it meets the refusals a write would even
+    // though it returns before the batch is prepared. It cannot ask for a denied read, so it
+    // refuses one.
+    let previews = payload.preview.unwrap_or(false)
+        || payload
+            .changes
+            .iter()
+            .any(|item| item.mode == ChangeMode::Rename);
+    let deny_read = orch.sandbox_deny_read();
+    let residence = std::path::Path::new(&request.cwd);
+    if let Some((index, refusal)) = payload
+        .changes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !scratch.items.contains_key(index))
+        .find_map(|(index, item)| {
+            use cairn_core::internal::authorization::protected;
+            protected::structured_change_refusal(&orch.config_dir, residence, item)
+                .or_else(|| {
+                    previews
+                        .then(|| protected::preview_read_refusal(&deny_read, residence, item))
+                        .flatten()
+                })
+                .map(|refusal| (index, refusal))
+        })
+    {
+        return deny_change(&payload.changes, index, refusal);
+    }
+
     if payload.preview.is_none()
         && payload
             .changes

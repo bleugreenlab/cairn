@@ -243,7 +243,7 @@ impl OperatorCredentialFloor {
         homes.into_iter().fold(floor, Self::with_home)
     }
 
-    fn with_secret_store_keys(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub fn with_secret_store_keys(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         self.secret_store_keys = paths.into_iter().map(|path| resolve(&path)).collect();
         self
     }
@@ -260,10 +260,39 @@ impl OperatorCredentialFloor {
     }
 
     pub fn names_credential(&self, path: &Path) -> bool {
+        let relocated_clients = self.relocated_client_dirs();
         [resolve(path), lexically_normalize(path)]
             .iter()
-            .any(|candidate| self.names_resolved_credential(candidate))
-            || self.names_home_subtree(path, ENROLLED_CLIENT_DIR)
+            .any(|candidate| self.names_candidate(candidate, &relocated_clients))
+    }
+
+    pub(crate) fn relocated_client_dirs(&self) -> Vec<PathBuf> {
+        self.relocated_subtree_roots(ENROLLED_CLIENT_DIR)
+    }
+
+    pub(crate) fn names_candidate(&self, candidate: &Path, relocated_clients: &[PathBuf]) -> bool {
+        self.names_resolved_credential(candidate)
+            || self.in_home_subtree(candidate, ENROLLED_CLIENT_DIR, relocated_clients)
+    }
+
+    pub fn credential_locations(&self) -> Vec<PathBuf> {
+        let relocated_clients = self.relocated_client_dirs();
+        let mut locations = self.secret_store_keys.clone();
+        for home in self.every_home() {
+            let resolved = resolve(&home);
+            for name in CREDENTIAL_FILES.into_iter().chain([ENROLLED_CLIENT_DIR]) {
+                let location = resolved.join(name);
+                if [&location, &home.join(name)]
+                    .iter()
+                    .any(|path| self.names_candidate(path, &relocated_clients))
+                {
+                    locations.push(location);
+                }
+            }
+        }
+        locations.sort();
+        locations.dedup();
+        locations
     }
 
     fn names_resolved_credential(&self, path: &Path) -> bool {
@@ -312,28 +341,38 @@ impl OperatorCredentialFloor {
     }
 
     fn names_home_subtree(&self, path: &Path, subtree: &str) -> bool {
+        let relocated = self.relocated_subtree_roots(subtree);
         [resolve(path), lexically_normalize(path)]
             .iter()
-            .any(|candidate| {
-                candidate.ancestors().any(|ancestor| {
-                    ancestor
-                        .file_name()
-                        .is_some_and(|name| same_name(name, subtree))
-                        && ancestor.parent().is_some_and(|home| {
-                            self.in_home_family(home)
-                                || self
-                                    .homes
-                                    .iter()
-                                    .chain(self.named.iter())
-                                    .any(|known| same_path(known, home))
-                        })
-                }) || self.every_home().iter().any(|home| {
-                    let root = resolve(&home.join(subtree));
-                    candidate
-                        .ancestors()
-                        .any(|ancestor| same_path(ancestor, &root))
-                })
+            .any(|candidate| self.in_home_subtree(candidate, subtree, &relocated))
+    }
+
+    fn in_home_subtree(&self, candidate: &Path, subtree: &str, relocated: &[PathBuf]) -> bool {
+        candidate.ancestors().any(|ancestor| {
+            self.is_home_subtree_root(ancestor, subtree)
+                || relocated.iter().any(|root| same_path(ancestor, root))
+        })
+    }
+
+    fn is_home_subtree_root(&self, path: &Path, subtree: &str) -> bool {
+        path.file_name()
+            .is_some_and(|name| same_name(name, subtree))
+            && path.parent().is_some_and(|home| {
+                self.in_home_family(home)
+                    || self
+                        .homes
+                        .iter()
+                        .chain(self.named.iter())
+                        .any(|known| same_path(known, home))
             })
+    }
+
+    fn relocated_subtree_roots(&self, subtree: &str) -> Vec<PathBuf> {
+        self.every_home()
+            .iter()
+            .map(|home| resolve(&home.join(subtree)))
+            .filter(|root| !self.is_home_subtree_root(root, subtree))
+            .collect()
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -1133,7 +1172,7 @@ fn name_has_prefix(name: &OsStr, prefix: &str) -> bool {
     }
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }

@@ -2201,6 +2201,122 @@ async fn change_default_non_atomic_failures_are_reported_with_blocking_appends()
 }
 
 #[tokio::test]
+async fn a_preview_neither_reads_nor_hashes_a_credential() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let home = repo.config.path();
+    std::fs::create_dir_all(home.join("clients")).unwrap();
+    let credentials = [
+        "operator_auth_secret",
+        "mcp_auth_secret",
+        "secrets.sealed",
+        "clients/laptop.json",
+    ];
+    for name in credentials.iter().chain(&["notes.txt"]) {
+        std::fs::write(home.join(name), "planted text\n").unwrap();
+    }
+    let preview = |name: &str, old: &str| {
+        json!({"preview": true, "changes": [{
+            "target": format!("file:{}", home.join(name).display()),
+            "mode": "patch",
+            "payload": {"old_string": old, "new_string": "x"},
+        }]})
+    };
+    let ordinary = repo.change_raw(preview("notes.txt", "planted")).await;
+    assert_successful_change(&parse_report(&ordinary), 1);
+    assert!(ordinary.contains("\"hash\""), "{ordinary}");
+    for name in credentials {
+        let hit = repo.change_raw(preview(name, "planted")).await;
+        assert!(
+            hit.contains("operator credential boundary"),
+            "{name}: {hit}"
+        );
+        assert!(!hit.contains("\"hash\""), "{name}: {hit}");
+        assert_eq!(hit, repo.change_raw(preview(name, "absent")).await);
+    }
+}
+
+#[tokio::test]
+async fn one_protected_target_refuses_the_whole_write() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let credential = repo.config.path().join("mcp_auth_secret");
+    std::fs::write(&credential, "planted text\n").unwrap();
+    let head = repo.branch_head();
+    for atomic in [false, true] {
+        let report = repo
+            .change_report(json!({
+                "atomic": atomic,
+                "commit_msg": "mixed targets",
+                "changes": [
+                    {"target": "file:ordinary.txt", "mode": "create",
+                     "payload": {"content": "ordinary\n"}},
+                    {"target": format!("file:{}", credential.display()), "mode": "replace",
+                     "payload": {"content": "forged\n"}},
+                ],
+            }))
+            .await;
+        assert!(
+            report["applied"].as_array().is_none_or(Vec::is_empty),
+            "{report}"
+        );
+        assert_eq!(failure_count(&report), 2, "{report}");
+        assert!(
+            report.to_string().contains("operator credential boundary"),
+            "{report}"
+        );
+        assert!(!repo.logical_exists("ordinary.txt"));
+        assert_eq!(repo.branch_head(), head);
+        assert_eq!(
+            std::fs::read_to_string(&credential).unwrap(),
+            "planted text\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_preview_refuses_a_path_on_the_read_denylist() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let outside = tempfile::tempdir().unwrap();
+    let denied = outside.path().join("denied");
+    std::fs::create_dir_all(&denied).unwrap();
+    std::fs::write(denied.join("key.txt"), "planted text\n").unwrap();
+    std::fs::write(outside.path().join("notes.txt"), "planted text\n").unwrap();
+    std::fs::write(
+        repo.config.path().join("settings.yaml"),
+        format!("sandboxDenyRead:\n  - {}\n", denied.display()),
+    )
+    .unwrap();
+    let preview = |path: std::path::PathBuf, old: &str| {
+        json!({"preview": true, "changes": [{
+            "target": format!("file:{}", path.display()),
+            "mode": "patch",
+            "payload": {"old_string": old, "new_string": "x"},
+        }]})
+    };
+    let ordinary = repo
+        .change_raw(preview(outside.path().join("notes.txt"), "planted"))
+        .await;
+    assert_successful_change(&parse_report(&ordinary), 1);
+    let hit = repo
+        .change_raw(preview(denied.join("key.txt"), "planted"))
+        .await;
+    assert!(hit.contains("read denylist"), "{hit}");
+    assert!(!hit.contains("\"hash\""), "{hit}");
+    let miss = repo
+        .change_raw(preview(denied.join("key.txt"), "absent"))
+        .await;
+    assert_eq!(hit, miss);
+}
+
+#[tokio::test]
 async fn a_legacy_preview_address_still_applies_and_derives_a_commit_message() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");

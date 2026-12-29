@@ -118,7 +118,7 @@ pub fn compute_plan(
     let mut file_edits = Vec::new();
     match scope {
         Scope::Worktree => {
-            for (path, lang) in source_files(worktree, worktree, None) {
+            for (path, lang) in source_files(worktree, worktree, None, &super::walk::Unguarded) {
                 if let Some(edit) = rename_in_file(&path, lang, &name, new_name, None) {
                     file_edits.push(edit);
                 }

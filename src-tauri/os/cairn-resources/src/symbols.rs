@@ -2,9 +2,11 @@ use std::path::{Path, PathBuf};
 
 use cairn_common::query::QueryParam;
 
+use cairn_core::internal::authorization::protected::{read_guard, HostWalk};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::symbols::engine::lang_for_path;
 use cairn_core::symbols::nav::{query as symbol_query, query_bytes};
+use cairn_core::symbols::walk::SourceAccess;
 use cairn_core_base::storage::RowExt;
 use cairn_symbols::symbols::address::parse_query;
 
@@ -136,9 +138,18 @@ pub(crate) async fn read_project_symbols(
     };
     let symbol = symbol.map(str::to_owned);
     let params = params.to_vec();
-    tokio::task::spawn_blocking(move || dispatch(&worktree, symbol.as_deref(), &params))
-        .await
-        .map_err(|error| error.to_string())?
+    let guard = read_guard(&orch.config_dir);
+    let deny_read = orch.sandbox_deny_read();
+    tokio::task::spawn_blocking(move || {
+        let walk = HostWalk::begin(guard, deny_read, &worktree)?;
+        let body = dispatch(&worktree, symbol.as_deref(), &params, &walk)?;
+        Ok(match walk.notice() {
+            Some(notice) => format!("{body}\n\n{notice}"),
+            None => body,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 async fn latest_run_id_for_job(
@@ -193,12 +204,22 @@ pub(super) fn dispatch(
     worktree: &Path,
     symbol: Option<&str>,
     params: &[QueryParam],
+    access: &dyn SourceAccess,
 ) -> Result<String, String> {
     let (op, glob, projection) = parse_query(params)?;
     let Some(symbol) = symbol else {
         return Ok(usage());
     };
-    Ok(symbol_query(worktree, worktree, op, symbol, glob.as_deref(), &projection).body)
+    Ok(symbol_query(
+        worktree,
+        worktree,
+        op,
+        symbol,
+        glob.as_deref(),
+        &projection,
+        access,
+    )
+    .body)
 }
 
 fn usage() -> String {
@@ -215,6 +236,19 @@ fn usage() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dispatch(
+        worktree: &Path,
+        symbol: Option<&str>,
+        params: &[QueryParam],
+    ) -> Result<String, String> {
+        super::dispatch(
+            worktree,
+            symbol,
+            params,
+            &cairn_core::symbols::walk::Unguarded,
+        )
+    }
 
     fn qp(key: &str, value: &str) -> QueryParam {
         QueryParam {
@@ -265,6 +299,23 @@ mod tests {
             focused,
             "a.rs\n1:fn target() {}\n2:fn first() { target(); }\n3:fn second() { target(); }"
         );
+    }
+
+    #[test]
+    fn a_project_rooted_at_a_home_shows_no_enrolled_client() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("clients")).unwrap();
+        for name in ["notes.rs", "clients/laptop.rs"] {
+            std::fs::write(home.path().join(name), "fn target() {}\n").unwrap();
+        }
+        let walk = HostWalk::begin(read_guard(home.path()), Vec::new(), home.path()).unwrap();
+        for op in ["card", "definition", "references"] {
+            let params = [qp("op", op), qp("-C", "1")];
+            let body = super::dispatch(home.path(), Some("target"), &params, &walk).unwrap();
+            assert!(body.contains("notes.rs"), "{op}: {body}");
+            assert!(!body.contains("laptop"), "{op}: {body}");
+        }
+        assert!(walk.notice().is_some());
     }
 
     #[test]

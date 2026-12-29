@@ -1,5 +1,8 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use cairn_sandbox::read_guard::GuardedWalk;
+pub use cairn_sandbox::read_guard::ReadGuard;
 use cairn_sandbox::OPERATOR_CREDENTIAL_REFUSAL;
 
 pub const REBUILD_STATE_REFUSAL: &str = concat!(
@@ -139,9 +142,56 @@ pub fn is_workspace_settings_path(candidate: &Path, config_dir: &Path) -> bool {
 }
 
 pub fn is_operator_credential_path(candidate: &Path, config_dir: &Path) -> bool {
-    cairn_sandbox::OperatorCredentialFloor::for_this_machine()
-        .with_home(config_dir)
-        .names_credential(candidate)
+    read_refusal(config_dir, candidate).is_some()
+}
+
+pub fn read_guard(config_dir: &Path) -> Arc<ReadGuard> {
+    Arc::new(ReadGuard::new(
+        cairn_sandbox::OperatorCredentialFloor::for_this_machine().with_home(config_dir),
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct HostWalk {
+    root: PathBuf,
+    guarded: GuardedWalk,
+    deny: Arc<Vec<PathBuf>>,
+}
+
+impl HostWalk {
+    pub fn begin(guard: Arc<ReadGuard>, deny: Vec<PathBuf>, root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            guarded: GuardedWalk::begin(guard, root)?,
+            deny: Arc::new(deny),
+        })
+    }
+
+    pub fn admits(&self, entry: &Path) -> bool {
+        entry == self.root
+            || (self.guarded.admits(entry)
+                && !cairn_common::paths::path_within_any(entry, &self.deny))
+    }
+
+    pub fn open(&self, admitted: &Path) -> std::io::Result<std::fs::File> {
+        self.guarded.open(admitted)
+    }
+
+    pub fn notice(&self) -> Option<&'static str> {
+        self.guarded.notice()
+    }
+}
+
+impl cairn_symbols::symbols::walk::SourceAccess for HostWalk {
+    fn admits(&self, path: &Path) -> bool {
+        HostWalk::admits(self, path)
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut self.open(path)?, &mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 fn resolves_to(candidate: &Path, protected: &Path) -> bool {
@@ -174,16 +224,43 @@ pub fn denied_path_refusal(config_dir: &Path, path: &Path) -> Option<&'static st
 }
 
 pub fn read_refusal(config_dir: &Path, path: &Path) -> Option<&'static str> {
-    is_operator_credential_path(path, config_dir).then_some(OPERATOR_CREDENTIAL_REFUSAL)
+    read_guard(config_dir).refusal(path)
 }
 
-pub fn project_read_refused(config_dir: &Path, deny: &[PathBuf], repo: &Path, path: &str) -> bool {
-    let full = repo.join(path);
-    read_refusal(config_dir, &full).is_some() || cairn_common::paths::path_within_any(&full, deny)
+pub struct ProjectReads {
+    guard: Arc<ReadGuard>,
+    deny: Vec<PathBuf>,
+    repo: PathBuf,
 }
 
-fn change_item_paths(item: &crate::callback::types::ChangeItem, residence: &Path) -> Vec<PathBuf> {
-    use cairn_core_base::git::file_targets::normalize_change_target;
+impl ProjectReads {
+    pub fn new(config_dir: &Path, deny: Vec<PathBuf>, repo: &Path) -> Self {
+        Self {
+            guard: read_guard(config_dir),
+            deny,
+            repo: repo.to_path_buf(),
+        }
+    }
+
+    pub fn refuses(&self, path: &str) -> bool {
+        let full = self.repo.join(path);
+        self.guard.refusal(&full).is_some()
+            || cairn_common::paths::path_within_any(&full, &self.deny)
+    }
+}
+
+struct ChangePath {
+    path: PathBuf,
+    crosses_root: bool,
+}
+
+fn change_item_paths(
+    item: &crate::callback::types::ChangeItem,
+    residence: &Path,
+) -> Vec<ChangePath> {
+    use cairn_core_base::git::file_targets::{
+        normalize_change_target, target_crosses_logical_root,
+    };
 
     let mut targets: Vec<String> = vec![item.target.clone()];
     if item.mode == crate::callback::types::ChangeMode::UnifiedPatch {
@@ -219,10 +296,13 @@ fn change_item_paths(item: &crate::callback::types::ChangeItem, residence: &Path
             }
             // WHY: joined, not resolved: the resolver fails when it cannot canonicalize
             // the residence, and that failure here would fail open.
-            Some(if rest.starts_with('/') {
-                PathBuf::from(rest)
-            } else {
-                residence.join(rest)
+            Some(ChangePath {
+                crosses_root: target_crosses_logical_root(&normalized).unwrap_or(true),
+                path: if rest.starts_with('/') {
+                    PathBuf::from(rest)
+                } else {
+                    residence.join(rest)
+                },
             })
         })
         .collect()
@@ -235,8 +315,28 @@ pub fn structured_change_refusal(
 ) -> Option<String> {
     change_item_paths(item, residence)
         .iter()
-        .find_map(|path| denied_path_refusal(config_dir, path))
+        .find_map(|target| denied_path_refusal(config_dir, &target.path))
         .map(ToString::to_string)
+}
+
+pub fn preview_read_refusal(
+    deny: &[PathBuf],
+    residence: &Path,
+    item: &crate::callback::types::ChangeItem,
+) -> Option<String> {
+    change_item_paths(item, residence)
+        .iter()
+        .find(|target| {
+            target.crosses_root && cairn_common::paths::path_within_any(&target.path, deny)
+        })
+        .map(|target| {
+            format!(
+                "Refused: {} is on the operator's read denylist, and a preview would show what it \
+                 holds. `read` the file first, which asks for permission, then send the write \
+                 without `preview`.",
+                target.path.display()
+            )
+        })
 }
 
 #[cfg(test)]

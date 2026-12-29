@@ -781,6 +781,7 @@ fn skill_package_files(
     fn visit(
         source: &std::path::Path,
         destination: &str,
+        guard: &cairn_core::internal::authorization::protected::ReadGuard,
         out: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<(), String> {
         for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
@@ -792,16 +793,19 @@ fn skill_package_files(
             let target = format!("{destination}/{name}");
             let kind = entry.file_type().map_err(|error| error.to_string())?;
             if kind.is_dir() {
-                visit(&entry.path(), &target, out)?;
+                visit(&entry.path(), &target, guard, out)?;
             } else if kind.is_file() || kind.is_symlink() {
                 out.insert(
                     target,
-                    std::fs::read(entry.path()).map_err(|error| error.to_string())?,
+                    guard
+                        .read(&entry.path())
+                        .map_err(|error| error.to_string())?,
                 );
             }
         }
         Ok(())
     }
+    let guard = cairn_core::internal::authorization::protected::ReadGuard::for_this_machine();
     let mut out = BTreeMap::new();
     for directory in ["scripts", "references", "assets"] {
         let path = source.join(directory);
@@ -809,6 +813,7 @@ fn skill_package_files(
             visit(
                 &path,
                 &cairn_config::project_source::tree_rel(&format!("skills/{id}/{directory}")),
+                &guard,
                 &mut out,
             )?;
         }
