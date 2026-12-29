@@ -1328,7 +1328,7 @@ checks:
   # dev-dependency features, and selecting cairn-core alongside it can unify
   # tokio/macros into the app and hide a dependency the rebuild cannot compile.
   macos-app-compile:
-    command: bun run scripts/ensure-sidecar.ts --without-workspace-sidecars && CAIRN_CHECK_WITHOUT_WORKSPACE_SIDECARS=1 cargo check --manifest-path src-tauri/Cargo.toml --locked -p cairn --lib --bins
+    command: bun run scripts/ensure-sidecar.ts --without-workspace-sidecars && CAIRN_CHECK_WITHOUT_WORKSPACE_SIDECARS=1 MACOSX_DEPLOYMENT_TARGET=10.13 cargo check --manifest-path src-tauri/Cargo.toml --locked -p cairn --lib --bins
     executor:
       os: macos
       requiredToolchains:
