@@ -3159,6 +3159,10 @@ mod claude_and_owned_completion {
     }
 
     async fn assert_caller_received(orch: &Orchestrator, message: &str) {
+        assert_caller_told_once(orch, "turn_failed", message).await;
+    }
+
+    async fn assert_caller_told_once(orch: &Orchestrator, exit_reason: &str, message: &str) {
         use cairn_core::execution::delegation::runtime::results::{task_result, TaskResult};
         for (sql, id, expected) in [
             (
@@ -3169,7 +3173,7 @@ mod claude_and_owned_completion {
             (
                 "SELECT exit_reason FROM runs WHERE id=?1",
                 "run-child",
-                "turn_failed",
+                exit_reason,
             ),
             ("SELECT status FROM jobs WHERE id=?1", "j-child", "failed"),
         ] {
@@ -3352,6 +3356,490 @@ mod claude_and_owned_completion {
                 stopped_as,
                 "process_still_serving={process_still_serving}"
             );
+        }
+    }
+
+    mod process_death {
+        use super::*;
+        use cairn_common::security::StderrTail;
+        use cairn_core::internal::backends::claude::ClaudeBackend;
+        use cairn_core::internal::backends::workflow::{finalize_workflow_run, ScriptExit};
+        use cairn_core::internal::fleet::ColocatedFleetExt as _;
+        use cairn_core::internal::orchestrator::lifecycle::runner_stop::RUNNER_STOP_WAIT;
+        use cairn_session::backends::claude::StderrWatch;
+        use std::time::{Duration, Instant};
+
+        const KILLED: ScriptExit = ScriptExit {
+            code: None,
+            signal: Some(9),
+            executor_lost: false,
+        };
+
+        async fn serving_workflow() -> Orchestrator {
+            let orch = serving_call_child("workflow", true).await;
+            orch.process_state
+                .processes
+                .lock()
+                .unwrap()
+                .remove("run-child");
+            orch
+        }
+
+        fn end_script(orch: &Orchestrator, exit: ScriptExit) {
+            let mut stderr = StderrTail::default();
+            stderr.push(b"loading the manifest\nfatal: manifest is missing\n");
+            finalize_workflow_run(orch, "run-child", None, "return", exit, Some(stderr));
+        }
+
+        #[cfg(unix)]
+        struct Dead(i32);
+
+        #[cfg(unix)]
+        impl cairn_core_base::services::ChildProcess for Dead {
+            fn id(&self) -> u32 {
+                i32::MAX as u32
+            }
+            fn take_stdout(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+                None
+            }
+            fn take_stderr(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+                None
+            }
+            fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+                None
+            }
+            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                use std::os::unix::process::ExitStatusExt;
+                Ok(Some(std::process::ExitStatus::from_raw(self.0)))
+            }
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[cfg(unix)]
+        fn exited_as(orch: &Orchestrator, raw_status: i32) {
+            let child = orch
+                .process_state
+                .processes
+                .lock()
+                .unwrap()
+                .get("run-child")
+                .unwrap()
+                .child
+                .clone();
+            *child.lock().unwrap() = Some(Box::new(Dead(raw_status)));
+        }
+
+        fn close_claude_output(orch: &Orchestrator, stdout: &str, stderr: &str) {
+            let stderr = StderrWatch::spawn(Box::new(std::io::Cursor::new(stderr.to_string())));
+            read_claude_to_its_end(orch, stdout, stderr).join().unwrap();
+        }
+
+        fn read_claude_to_its_end(
+            orch: &Orchestrator,
+            stdout: &str,
+            stderr: StderrWatch,
+        ) -> std::thread::JoinHandle<()> {
+            let (orch, stdout) = (orch.clone(), stdout.to_string());
+            std::thread::spawn(move || {
+                ClaudeBackend::reader_thread(
+                    &orch,
+                    &orch.services.emitter,
+                    "run-child",
+                    None,
+                    None,
+                    false,
+                    false,
+                    Box::new(std::io::Cursor::new(stdout.into_bytes())),
+                    Some(stderr),
+                    orch.db.local.clone(),
+                );
+            })
+        }
+
+        async fn assert_left_unfailed(orch: &Orchestrator, case: &str) {
+            assert_eq!(
+                turn_state(orch, "child-turn").await,
+                "interrupted",
+                "{case}"
+            );
+            assert_eq!(turn_state(orch, "succ").await, "pending", "{case}");
+        }
+
+        fn stop_runner_soon(orch: &Orchestrator) -> std::thread::JoinHandle<()> {
+            let orch = orch.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                orch.fleet.begin_runner_shutdown();
+            })
+        }
+
+        #[tokio::test]
+        async fn a_killed_workflow_script_answers_its_caller_at_once() {
+            let orch = serving_workflow().await;
+            assert!(!KILLED.a_stop_explains_it(), "it is not waited on");
+            end_script(&orch, KILLED);
+            assert_eq!(turn_state(&orch, "child-turn").await, "failed");
+            let reason = "Workflow script was killed by signal 9 (SIGKILL).";
+            assert_caller_told_once(&orch, reason, reason).await;
+            assert_caller_told_once(&orch, reason, "fatal: manifest is missing").await;
+            end_script(&orch, KILLED);
+            assert_caller_told_once(&orch, reason, reason).await;
+        }
+
+        #[tokio::test]
+        async fn a_workflow_death_a_stop_explains_fails_once_after_a_short_wait() {
+            for (exit, reason) in [
+                (
+                    ScriptExit {
+                        signal: Some(15),
+                        ..ScriptExit::default()
+                    },
+                    "Workflow script was killed by signal 15 (SIGTERM).",
+                ),
+                (
+                    ScriptExit {
+                        code: Some(143),
+                        ..ScriptExit::default()
+                    },
+                    "Workflow script exited with code 143.",
+                ),
+                (
+                    ScriptExit {
+                        executor_lost: true,
+                        ..ScriptExit::default()
+                    },
+                    "Workflow script ended because the executor running it stopped.",
+                ),
+            ] {
+                let orch = serving_workflow().await;
+                let died = Instant::now();
+                end_script(&orch, exit);
+                assert!(died.elapsed() >= RUNNER_STOP_WAIT, "{exit:?}");
+                assert_caller_told_once(&orch, reason, reason).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_workflow_that_dies_with_the_runner_is_left_for_startup() {
+            for exit in [
+                ScriptExit {
+                    signal: Some(15),
+                    ..ScriptExit::default()
+                },
+                ScriptExit {
+                    executor_lost: true,
+                    ..ScriptExit::default()
+                },
+            ] {
+                let orch = serving_workflow().await;
+                let stopping = stop_runner_soon(&orch);
+                end_script(&orch, exit);
+                stopping.join().unwrap();
+                assert_left_unfailed(&orch, &format!("{exit:?}")).await;
+            }
+            for exit in [
+                KILLED,
+                ScriptExit {
+                    code: Some(1),
+                    ..ScriptExit::default()
+                },
+            ] {
+                let orch = serving_workflow().await;
+                orch.fleet.begin_runner_shutdown();
+                end_script(&orch, exit);
+                assert_left_unfailed(&orch, &format!("{exit:?}")).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn an_operators_stop_of_a_workflow_stands() {
+            let orch = serving_workflow().await;
+            orch.process_state.mark_workflow_stop_requested("run-child");
+            end_script(
+                &orch,
+                ScriptExit {
+                    signal: Some(15),
+                    ..ScriptExit::default()
+                },
+            );
+            assert_eq!(
+                scalar_text(
+                    &orch,
+                    "SELECT status || '/' || exit_reason FROM runs WHERE id=?1",
+                    "run-child"
+                )
+                .await
+                .as_deref(),
+                Some("exited/user_stop")
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_dead_claude_process_answers_a_calls_caller_at_once() {
+            for with_turn in [true, false] {
+                let orch = serving_call_child("claude-explorer", with_turn).await;
+                exited_as(&orch, 9);
+                close_claude_output(&orch, "", "warning: low memory\nfatal: out of memory\n");
+                assert_caller_told_once(
+                    &orch,
+                    "crash",
+                    "The Claude process was killed by signal 9 (SIGKILL) before finishing. \
+                     Last stderr: warning: low memory / fatal: out of memory",
+                )
+                .await;
+                if with_turn {
+                    assert_eq!(turn_state(&orch, "child-turn").await, "failed");
+                }
+                assert_eq!(
+                    orch.db
+                        .local
+                        .query_opt_i64(
+                            "SELECT COUNT(*) FROM events WHERE run_id='run-child' AND event_type='system:error'",
+                            ()
+                        )
+                        .await
+                        .unwrap(),
+                    Some(1),
+                    "with_turn={with_turn}"
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_subprocess_holding_stderr_open_does_not_hold_up_the_caller() {
+            use std::io::Write as _;
+            for (line, settles_as) in [
+                ("fatal: out of memory", "crash"),
+                (
+                    "Error: Session ID 30fb0390-c508-4345-b87a-fd0f2f10f1b5 is already in use.",
+                    "session_id_in_use",
+                ),
+            ] {
+                let orch = serving_call_child("claude-explorer", true).await;
+                exited_as(&orch, 9);
+                let (mut held_open, stderr) = std::os::unix::net::UnixStream::pair().unwrap();
+                writeln!(held_open, "{line}").unwrap();
+                let stderr = StderrWatch::spawn(Box::new(std::io::BufReader::new(stderr)));
+                let reader = read_claude_to_its_end(&orch, "", stderr);
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !reader.is_finished() {
+                    assert!(Instant::now() < deadline, "still waiting on stderr: {line}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                reader.join().unwrap();
+                if settles_as == "crash" {
+                    assert_caller_told_once(&orch, settles_as, line).await;
+                } else {
+                    assert_eq!(
+                        scalar_text(
+                            &orch,
+                            "SELECT exit_reason FROM runs WHERE id=?1",
+                            "run-child"
+                        )
+                        .await
+                        .as_deref(),
+                        Some(settles_as)
+                    );
+                    assert_left_unfailed(&orch, settles_as).await;
+                }
+                drop(held_open);
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_claude_call_ended_by_sigterm_waits_to_see_whether_the_runner_stops() {
+            for raw_status in [15, 143 << 8] {
+                let orch = serving_call_child("claude-explorer", true).await;
+                exited_as(&orch, raw_status);
+                let stopping = stop_runner_soon(&orch);
+                close_claude_output(&orch, "", "");
+                stopping.join().unwrap();
+                assert_left_unfailed(&orch, &format!("{raw_status}")).await;
+
+                let orch = serving_call_child("claude-explorer", true).await;
+                exited_as(&orch, raw_status);
+                let died = Instant::now();
+                close_claude_output(&orch, "", "");
+                assert!(died.elapsed() >= RUNNER_STOP_WAIT);
+                assert_caller_told_once(&orch, "crash", "The Claude process").await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stop_in_progress_keeps_its_outcome_when_the_process_dies() {
+            let orch = serving_call_child("claude-explorer", true).await;
+            orch.db
+                .local
+                .execute_script("UPDATE runs SET exit_reason='user_stop' WHERE id='run-child';")
+                .await
+                .unwrap();
+            close_claude_output(&orch, "", "");
+            assert_eq!(
+                scalar_text(
+                    &orch,
+                    "SELECT exit_reason FROM runs WHERE id=?1",
+                    "run-child"
+                )
+                .await
+                .as_deref(),
+                Some("user_stop")
+            );
+            assert_ne!(turn_state(&orch, "child-turn").await, "failed");
+        }
+
+        #[tokio::test]
+        async fn a_refused_claude_start_keeps_the_diagnosis_its_recovery_reads() {
+            for (stderr, reason) in [
+                (
+                    "Error: Session ID 30fb0390-c508-4345-b87a-fd0f2f10f1b5 is already in use.",
+                    "session_id_in_use",
+                ),
+                (
+                    "No conversation found with session ID: 5c7fe52a-b0bd-4f3b-8bde-d7af9a2b2b93",
+                    "session_unresolvable",
+                ),
+            ] {
+                let orch = serving_call_child("claude-explorer", true).await;
+                close_claude_output(&orch, "", stderr);
+                assert_eq!(
+                    scalar_text(
+                        &orch,
+                        "SELECT exit_reason FROM runs WHERE id=?1",
+                        "run-child"
+                    )
+                    .await
+                    .as_deref(),
+                    Some(reason)
+                );
+                assert_left_unfailed(&orch, reason).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_rate_limited_call_whose_hold_fails_names_the_limit() {
+            let orch = serving_call_child("claude-explorer", false).await;
+            close_claude_output(
+                &orch,
+                "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":4102444800}}\n",
+                "",
+            );
+            assert_caller_told_once(&orch, "crash", "the account reached its rate limit").await;
+        }
+
+        #[tokio::test]
+        async fn a_lost_codex_server_tells_a_calls_caller_what_happened() {
+            use cairn_core::internal::backends::codex::pool::{
+                pool_host, AttachmentIdentity, AttachmentKind, LostAttachment, ServerLoss,
+                ServerLossCause,
+            };
+            for (cause, message) in [
+                (
+                    ServerLossCause::Exited,
+                    "The Codex server running this call closed before the call finished.",
+                ),
+                (
+                    ServerLossCause::Unresponsive,
+                    "The Codex server running this call stopped responding before the call finished.",
+                ),
+            ] {
+                let orch = serving_call_child("explorer", false).await;
+                pool_host(&orch, None).server_lost(ServerLoss {
+                    server_id: "server-1".into(),
+                    key: "identity".into(),
+                    cause,
+                    attachments: vec![LostAttachment {
+                        identity: AttachmentIdentity {
+                            server_id: "server-1".into(),
+                            thread_id: "thread-1".into(),
+                            generation: 1,
+                            kind: AttachmentKind::OneShot,
+                            run_id: Some("run-child".into()),
+                            session_id: None,
+                        },
+                        live_turn: None,
+                        recovery: None,
+                    }],
+                });
+                // WHY: A real call's admission lease stops its process; this fixture has none.
+                cairn_core::internal::orchestrator::lifecycle::release_and_stop_process(
+                    &orch,
+                    "run-child",
+                );
+                assert_caller_told_once(&orch, "codex pooled app-server closed", message).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_dead_process_leaves_a_task_child_resumable() {
+            let db = test_db().await;
+            seed_suspended_parent_with_running_child(&db, running_child_snapshot()).await;
+            let orch = test_orchestrator(db);
+            register_warm_process(&orch, "run-child", Some("j-child"));
+            orch.process_state.begin_turn("run-child", "child-turn");
+            close_claude_output(&orch, "", "");
+            assert_left_unfailed(&orch, "task").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn startup_tells_a_half_settled_failure_once_and_reruns_an_unsettled_one() {
+            for turn in ["failed", "running"] {
+                let orch = serving_workflow().await;
+                orch.db
+                    .local
+                    .execute_script(format!(
+                        "UPDATE jobs SET current_turn_id='anchor' WHERE id='j-parent';
+                         DELETE FROM turns WHERE id='succ';
+                         UPDATE turns SET state='{turn}' WHERE id='child-turn';
+                         UPDATE runs SET error_message='Workflow script exited with code 1.' WHERE id='run-child';
+                         INSERT INTO workflow_run (run_id, job_id, session_id, workflow_id, project_id, execution_id,
+                                                   anchor_branch, branch_mode, package_path, script_path, args_json,
+                                                   output_name, node_path, created_at)
+                           VALUES ('run-child','j-child','s-child','fan-out','p-wf','e-wf','main','none','/wf',
+                                   '/wf/main.ts','{{}}','return',NULL,1);"
+                    ))
+                    .await
+                    .unwrap();
+                let resumes = || async {
+                    orch.db
+                        .local
+                        .query_opt_i64(
+                            "SELECT COUNT(*) FROM turns WHERE predecessor_id='anchor' AND start_reason='dependency_unblock'",
+                            (),
+                        )
+                        .await
+                        .unwrap()
+                };
+                let boot = orch.clone();
+                tokio::task::spawn_blocking(move || {
+                    cairn_core::runs::queries::reconcile_stale_runs(
+                        &boot,
+                        boot.services.emitter.as_ref(),
+                        chrono::Utc::now().timestamp(),
+                        &cairn_core::internal::agent_process::orphan::RecordingProcessTable::default(),
+                    )
+                })
+                .await
+                .unwrap();
+                orch.redispatch_crashed_workflows().await;
+                orch.heal_stuck_delegated_children().await;
+                let run =
+                    scalar_text(&orch, "SELECT status FROM runs WHERE id=?1", "run-child").await;
+                if turn == "running" {
+                    assert_eq!(run.as_deref(), Some("starting"));
+                    assert_eq!(resumes().await, Some(0), "its caller still waits");
+                    continue;
+                }
+                assert_eq!(run.as_deref(), Some("crashed"));
+                assert_eq!(resumes().await, Some(1), "its caller is told");
+                orch.redispatch_crashed_workflows().await;
+                orch.heal_stuck_delegated_children().await;
+                assert_eq!(resumes().await, Some(1), "and only once");
+            }
         }
     }
 

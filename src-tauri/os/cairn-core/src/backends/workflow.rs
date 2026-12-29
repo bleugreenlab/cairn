@@ -7,92 +7,52 @@ use super::run_state::{resolve_run_db, transition_run_to_live};
 use crate::models::RunStatus;
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
+use cairn_common::process_exit::{describe_exit, ended_by_sigterm};
+use cairn_common::security::StderrTail;
 use cairn_common::wire_vocabulary::ResidentRuntimeAsset;
 
 const WORKFLOW_BACKEND_NAME: &str = "Workflow";
+#[derive(Debug, Clone, Copy, Default)]
 #[doc(hidden)]
-pub const STDERR_BYTES: usize = 8 * 1024;
-const STDERR_LINES: usize = 100;
-
-#[derive(Default)]
-#[doc(hidden)]
-pub struct StderrTail {
-    scrubber: crate::security::StreamingScrubber,
-    bytes: Vec<u8>,
-    cut: bool,
+pub struct ScriptExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub executor_lost: bool,
 }
 
-impl StderrTail {
-    #[doc(hidden)]
-    pub fn push(&mut self, bytes: &[u8]) {
-        // WHY: Scrub before trimming the tail so a secret cannot straddle its retained edge.
-        let safe = self.scrubber.push(bytes);
-        self.retain(&safe);
+impl ScriptExit {
+    fn succeeded(&self) -> bool {
+        self.code == Some(0) && !self.executor_lost
     }
 
-    fn retain(&mut self, bytes: &[u8]) {
-        let skip = bytes.len().saturating_sub(STDERR_BYTES);
-        let bytes = &bytes[skip..];
-        let evict = (self.bytes.len() + bytes.len()).saturating_sub(STDERR_BYTES);
-        self.cut |= skip > 0 || evict > 0;
-        self.bytes.drain(..evict);
-        self.bytes.extend_from_slice(bytes);
+    pub fn a_stop_explains_it(&self) -> bool {
+        self.executor_lost || ended_by_sigterm(self.code, self.signal)
     }
 
-    #[doc(hidden)]
-    pub fn reason(mut self, summary: &str) -> String {
-        let rest = self.scrubber.flush();
-        self.retain(&rest);
-        let decoded = String::from_utf8_lossy(&self.bytes);
-        let safe = sanitize_workflow_diagnostic(&decoded);
-        let mut start = safe.len().saturating_sub(STDERR_BYTES);
-        while !safe.is_char_boundary(start) {
-            start += 1;
+    fn summary(&self) -> String {
+        if self.executor_lost {
+            return "Workflow script ended because the executor running it stopped.".to_string();
         }
-        let extra_lines = safe
-            .split_inclusive('\n')
-            .count()
-            .saturating_sub(STDERR_LINES);
-        let line_start = safe
-            .split_inclusive('\n')
-            .take(extra_lines)
-            .map(str::len)
-            .sum();
-        start = start.max(line_start);
-        let tail = safe[start..].trim_end();
-        if tail.is_empty() {
-            return summary.to_owned();
+        if self.succeeded() {
+            return "Workflow script exited 0 without writing its output artifact.".to_string();
         }
-        let label = if self.cut || start > 0 {
-            format!("last {} lines of stderr (truncated)", tail.lines().count())
+        let was = if self.code.is_none() && self.signal.is_some() {
+            "was "
         } else {
-            "stderr".to_string()
+            ""
         };
-        format!("{summary}\n\n{label}:\n{tail}")
+        format!(
+            "Workflow script {was}{}.",
+            describe_exit(self.code, self.signal)
+        )
     }
-}
-
-pub(crate) fn sanitize_workflow_diagnostic(text: &str) -> String {
-    use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
-    let policy = RedactionPolicy::default();
-    let mut scrubber = Sanitizer::structural(&policy);
-    let safe = scrubber.text(text);
-    let mut escaped = String::with_capacity(safe.len());
-    for ch in safe.chars() {
-        if ch.is_control() && ch != '\n' && ch != '\t' {
-            escaped.extend(ch.escape_debug());
-        } else {
-            escaped.push(ch);
-        }
-    }
-    escaped
 }
 
 #[derive(Default)]
 struct WorkflowProcessEvents {
     confirmed_generation: Option<u64>,
     observed_generation: u64,
-    early_exit: Option<(Option<i32>, bool)>,
+    early_exit: Option<ScriptExit>,
     stderr: Option<StderrTail>,
 }
 
@@ -252,12 +212,18 @@ pub async fn spawn_workflow_process(
                 status:
                     ResidentProcessStatus::Exited {
                         exit_code,
+                        exit_signal,
                         executor_lost,
                         ..
                     },
             } => {
+                let exit = ScriptExit {
+                    code: exit_code,
+                    signal: exit_signal,
+                    executor_lost,
+                };
                 if pending.confirmed_generation.is_none() {
-                    pending.early_exit = Some((exit_code, executor_lost));
+                    pending.early_exit = Some(exit);
                     return;
                 }
                 event_finished.store(true, Ordering::Release);
@@ -273,14 +239,7 @@ pub async fn spawn_workflow_process(
                 let subscription = event_subscription.clone();
                 cairn_common::task::spawn(async move {
                     drop(subscription.lock().unwrap().take());
-                    finalize_workflow_run(
-                        &orch,
-                        &run_id,
-                        session_id.as_deref(),
-                        &output_name,
-                        if executor_lost { None } else { exit_code },
-                        stderr,
-                    );
+                    settle_script_exit(&orch, &run_id, session_id, output_name, exit, stderr).await;
                     // WHY: Clearing the lease before finalization lets the stale-run reaper win.
                     orch.process_state.clear_workflow_lease(&run_id);
                     let _ = crate::fleet::residency::release(&orch, &fence).await;
@@ -389,20 +348,21 @@ pub async fn spawn_workflow_process(
         let mut pending = process_events.lock().unwrap();
         pending.confirmed_generation = Some(process_generation);
         pending.accepts(process_generation);
-        pending.early_exit.take().map(|(code, lost)| {
+        pending.early_exit.take().map(|exit| {
             finished.store(true, Ordering::Release);
-            (code, lost, pending.stderr.take())
+            (exit, pending.stderr.take())
         })
     };
-    if let Some((exit_code, executor_lost, stderr)) = early_exit {
-        finalize_workflow_run(
+    if let Some((exit, stderr)) = early_exit {
+        settle_script_exit(
             orch,
             &params.run_id,
-            params.session_id.as_deref(),
-            &output_name,
-            if executor_lost { None } else { exit_code },
+            params.session_id.clone(),
+            output_name,
+            exit,
             stderr,
-        );
+        )
+        .await;
         orch.process_state.clear_workflow_lease(&params.run_id);
         let _ = crate::fleet::residency::release(orch, &fence).await;
         return Ok(());
@@ -528,49 +488,66 @@ fn workflow_output_written(orch: &Orchestrator, run_id: &str, output_name: &str)
     })
 }
 
+async fn settle_script_exit(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: Option<String>,
+    output_name: String,
+    exit: ScriptExit,
+    stderr: Option<StderrTail>,
+) {
+    let (settling, run) = (orch.clone(), run_id.to_string());
+    let settled = tokio::task::spawn_blocking(move || {
+        finalize_workflow_run(
+            &settling,
+            &run,
+            session_id.as_deref(),
+            &output_name,
+            exit,
+            stderr,
+        )
+    })
+    .await;
+    if let Err(error) = settled {
+        log::error!("Settling the exit of workflow run {run_id} failed: {error}");
+    }
+}
+
 #[doc(hidden)]
 pub fn finalize_workflow_run(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
     output_name: &str,
-    exit_code: Option<i32>,
+    exit: ScriptExit,
     stderr: Option<StderrTail>,
 ) {
-    // WHY: A deliberate stop can have no exit code, just like a crash that startup re-dispatches.
-    let deliberate_stop = orch.process_state.take_workflow_stop_requested(run_id);
-    let artifact_written = workflow_output_written(orch, run_id, output_name);
+    let stop_requested = || orch.process_state.take_workflow_stop_requested(run_id);
+    let completed = exit.succeeded() && workflow_output_written(orch, run_id, output_name);
+    // WHY: A deliberate stop can look like a crash, and one can be requested during the wait below.
+    let mut deliberate_stop = stop_requested();
+    let mut left_for_startup = false;
+    if !deliberate_stop && !completed {
+        left_for_startup =
+            crate::orchestrator::lifecycle::runner_is_stopping(orch, exit.a_stop_explains_it());
+        deliberate_stop = stop_requested();
+    }
 
     if deliberate_stop {
         // WHY: Either stop finalizer can win, so the exit observer also records the stop reason.
         let _ = crate::orchestrator::lifecycle::set_exit_reason(orch, run_id, "user_stop");
         crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Exited);
+    } else if completed {
+        clear_workflow_run_record(orch, run_id);
+        crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Exited);
     } else {
-        match exit_code {
-            Some(0) if artifact_written => {
-                clear_workflow_run_record(orch, run_id);
-                crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Exited);
-            }
-            Some(0) => {
-                let summary = "Workflow script exited 0 without writing its output artifact.";
-                record_workflow_failure(orch, run_id, session_id, summary, stderr);
-                crate::orchestrator::lifecycle::fail_run(orch, run_id, summary);
-            }
-            Some(code) => {
-                let summary = format!("Workflow script exited with code {code}.");
-                record_workflow_failure(orch, run_id, session_id, &summary, stderr);
-                crate::orchestrator::lifecycle::fail_run(orch, run_id, &summary);
-            }
-            None => {
-                record_workflow_failure(
-                    orch,
-                    run_id,
-                    session_id,
-                    "Workflow script exited without an exit code.",
-                    stderr,
-                );
-                crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Crashed);
-            }
+        let summary = exit.summary();
+        record_workflow_failure(orch, run_id, session_id, &summary, stderr);
+        if left_for_startup {
+            // WHY: Startup re-runs an interrupted workflow. A failed turn would answer the caller first.
+            crate::orchestrator::lifecycle::finalize_run(orch, run_id, RunStatus::Crashed);
+        } else {
+            crate::orchestrator::lifecycle::fail_run(orch, run_id, &summary);
         }
     }
 

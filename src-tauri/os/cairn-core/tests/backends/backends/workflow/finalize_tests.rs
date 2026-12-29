@@ -1,3 +1,4 @@
+use cairn_common::security::stderr_tail::{StderrTail, STDERR_BYTES};
 use cairn_core::internal::backends::workflow::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
@@ -53,6 +54,13 @@ async fn seed_live_workflow(db: &LocalDb) {
         .unwrap();
 }
 
+fn exited(code: i32) -> ScriptExit {
+    ScriptExit {
+        code: Some(code),
+        ..ScriptExit::default()
+    }
+}
+
 async fn text(db: &LocalDb, sql: &str) -> Option<String> {
     db.query_opt_text(sql, ()).await.unwrap()
 }
@@ -92,7 +100,7 @@ async fn a_clean_exit_with_its_artifact_stored_completes_the_run() {
         .await
         .unwrap();
 
-    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", Some(0), None);
+    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", exited(0), None);
 
     assert_eq!(
         text(&db, "SELECT status FROM runs WHERE id = 'wf-run'")
@@ -118,7 +126,7 @@ async fn a_clean_exit_without_its_artifact_fails_the_run() {
         .await
         .unwrap();
 
-    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", Some(0), None);
+    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", exited(0), None);
 
     assert_eq!(
         text(&db, "SELECT state FROM turns WHERE id = 't-run'")
@@ -133,4 +141,43 @@ async fn a_clean_exit_without_its_artifact_fails_the_run() {
         Some("crashed")
     );
     assert_eq!(record_count(&db).await, Some(1), "Restart can retry it");
+}
+
+async fn run_state(db: &LocalDb) -> Option<String> {
+    text(db, "SELECT status FROM runs WHERE id = 'wf-run'").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_leaves_a_failed_workflow_to_restart() {
+    let (orch, db) = orchestrator().await;
+    seed_live_workflow(&db).await;
+    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", exited(1), None);
+
+    orch.redispatch_crashed_workflows().await;
+    assert_eq!(run_state(&db).await.as_deref(), Some("crashed"));
+    assert_eq!(record_count(&db).await, Some(1));
+
+    let _ = cairn_core::execution::jobs::restart_workflow(&orch, "j-wf").await;
+    assert_eq!(
+        run_state(&db).await.as_deref(),
+        Some("starting"),
+        "Restart still accepts it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_reruns_a_workflow_the_runner_took_down_with_it() {
+    use cairn_core::internal::fleet::ColocatedFleetExt as _;
+    let (orch, db) = orchestrator().await;
+    seed_live_workflow(&db).await;
+    orch.fleet.begin_runner_shutdown();
+    let exit = ScriptExit {
+        executor_lost: true,
+        ..ScriptExit::default()
+    };
+    finalize_workflow_run(&orch, "wf-run", Some("sess"), "return", exit, None);
+    assert_eq!(run_state(&db).await.as_deref(), Some("crashed"));
+
+    orch.redispatch_crashed_workflows().await;
+    assert_eq!(run_state(&db).await.as_deref(), Some("starting"));
 }

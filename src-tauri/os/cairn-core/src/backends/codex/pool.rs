@@ -100,12 +100,19 @@ impl PoolHost for CorePoolHost {
             .attachments
             .into_iter()
             .partition(|lost| lost.identity.kind == AttachmentKind::Session);
+        let ended = match loss.cause {
+            ServerLossCause::Exited => "closed",
+            ServerLossCause::Unresponsive => "stopped responding",
+        };
         for call in calls {
             if let Some(run_id) = call.identity.run_id.as_deref() {
-                crate::orchestrator::lifecycle::fail_run(
+                crate::orchestrator::lifecycle::finalize::fail_run_with_cause(
                     &self.orch,
                     run_id,
                     "codex pooled app-server closed",
+                    Some(&format!(
+                        "The Codex server running this call {ended} before the call finished."
+                    )),
                 );
             }
         }

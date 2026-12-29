@@ -12,6 +12,7 @@ use crate::transcripts::stream_store::{
     StreamAccumulator, StreamingToolWrite,
 };
 use cairn_common::ids;
+use cairn_common::security::StderrTail;
 use cairn_db::storage::LocalDb;
 use cairn_domain::ContextTokenState;
 use cairn_models::session::events::SessionEvent;
@@ -106,6 +107,7 @@ pub struct ClaudeEof {
     pub tool_in_flight: bool,
     pub terminal_tool_called: bool,
     pub backend_failure: Option<BackendFailure>,
+    pub stderr: Option<StderrTail>,
 }
 
 #[derive(Clone)]
@@ -1092,10 +1094,18 @@ fn backend_failure(failure: StderrFailure) -> BackendFailure {
     }
 }
 
+// WHY: The failure cause a caller reads is capped at 2048 characters, summary included.
+const CLAUDE_STDERR_BYTES: usize = 1024;
+const CLAUDE_STDERR_LINES: usize = 10;
+// WHY: A subprocess can inherit stderr and hold it open long after Claude is gone, while what Claude
+// itself wrote is already in the pipe.
+const STDERR_DRAIN_BOUND: Duration = Duration::from_secs(2);
+
 pub struct StderrWatch {
     join: thread::JoinHandle<()>,
     failure: Arc<Mutex<Option<BackendFailure>>>,
     mcp_diagnostics: Arc<Mutex<Vec<String>>>,
+    tail: Arc<Mutex<Option<StderrTail>>>,
 }
 
 impl StderrWatch {
@@ -1104,10 +1114,19 @@ impl StderrWatch {
         let thread_failure = failure.clone();
         let mcp_diagnostics = Arc::new(Mutex::new(Vec::new()));
         let thread_mcp_diagnostics = mcp_diagnostics.clone();
+        let tail = Arc::new(Mutex::new(None));
+        let thread_tail = tail.clone();
         let join = thread::spawn(move || {
             log::debug!("stderr_thread: started");
             for line in stderr.lines().map_while(Result::ok) {
                 log::error!("claude stderr: {}", line);
+                if let Ok(mut tail) = thread_tail.lock() {
+                    let tail = tail.get_or_insert_with(|| {
+                        StderrTail::bounded(CLAUDE_STDERR_BYTES, CLAUDE_STDERR_LINES)
+                    });
+                    tail.push(line.as_bytes());
+                    tail.push(b"\n");
+                }
                 if let Some(classified) = stderr_failure(&line).map(backend_failure) {
                     if let Ok(mut slot) = thread_failure.lock() {
                         slot.get_or_insert(classified);
@@ -1128,7 +1147,12 @@ impl StderrWatch {
             join,
             failure,
             mcp_diagnostics,
+            tail,
         }
+    }
+
+    fn tail(&self) -> Arc<Mutex<Option<StderrTail>>> {
+        self.tail.clone()
     }
 
     pub fn settle(self) -> Option<BackendFailure> {
@@ -1136,7 +1160,13 @@ impl StderrWatch {
     }
 
     pub fn settle_with_diagnostics(self) -> (Option<BackendFailure>, Vec<String>) {
-        if self.join.join().is_err() {
+        let deadline = Instant::now() + STDERR_DRAIN_BOUND;
+        while !self.join.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !self.join.is_finished() {
+            log::warn!("claude stderr is still open after the process ended; settling on what it wrote so far");
+        } else if self.join.join().is_err() {
             log::warn!("stderr_thread panicked; treating its diagnosis as absent");
         }
         let failure = self.failure.lock().ok().and_then(|slot| *slot);
@@ -2397,6 +2427,7 @@ impl ClaudeRuntime {
 
         log::debug!("reader_thread: loop ended after {} lines", lines_read);
 
+        let stderr_tail = stderr_watch.as_ref().map(StderrWatch::tail);
         host.host.eof(ClaudeEof {
             evidence,
             persisted_rate_limit_quarantine,
@@ -2407,6 +2438,7 @@ impl ClaudeRuntime {
             tool_in_flight: !pending_tool_ids.is_empty(),
             terminal_tool_called: terminal_tool_flag.load(Ordering::Acquire),
             backend_failure: stderr_watch.and_then(StderrWatch::settle),
+            stderr: stderr_tail.and_then(|tail| tail.lock().ok()?.take()),
         });
 
         host.host.stop_process();

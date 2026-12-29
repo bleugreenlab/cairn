@@ -18,6 +18,8 @@ pub mod pooled_loss;
 pub mod process_lifetime;
 pub mod review_push;
 #[doc(hidden)]
+pub mod runner_stop;
+#[doc(hidden)]
 pub mod stop;
 #[doc(hidden)]
 pub mod turn_end_tail;
@@ -42,6 +44,7 @@ pub mod watchdog_recovery;
 
 pub use pooled_loss::recover_pooled_sessions;
 
+pub(crate) use backend_turn::fail_dead_one_shot;
 pub use backend_turn::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, apply_codex_turn_completion,
     apply_owned_turn_outcome, fail_owned_turn, was_host_interrupted, ClaudeTurnContext,
@@ -88,6 +91,7 @@ pub use review_push::{
     create_review_push_for_pr_open, evaluate_review_readiness, rearm_one_bounded_failed_review,
     rearm_review_checks_on_startup,
 };
+pub(crate) use runner_stop::runner_is_stopping;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use stop::cancel_open_input_and_live_turns_for_job;

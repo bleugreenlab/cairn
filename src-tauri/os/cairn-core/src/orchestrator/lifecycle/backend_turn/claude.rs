@@ -90,7 +90,14 @@ pub fn fail_owned_turn(
         )
     };
     if super::super::finalize::run_is_one_shot(orch, owner.run_id()) {
-        return fail_one_shot(orch, owner.process_identity(), Some(owner), message, report);
+        return fail_one_shot(
+            orch,
+            owner.process_identity(),
+            Some(owner),
+            "turn_failed",
+            message,
+            report,
+        );
     }
     if !super::super::finalize::release_running_turn(
         orch,
@@ -110,6 +117,7 @@ fn fail_one_shot(
     orch: &Orchestrator,
     identity: &ProcessIdentity,
     owner: Option<&ProcessTurnOwner>,
+    exit_reason: &str,
     message: &str,
     report: impl FnOnce(),
 ) -> bool {
@@ -126,7 +134,7 @@ fn fail_one_shot(
             identity,
             owner,
             RunStatus::Crashed,
-            Some("turn_failed"),
+            Some(exit_reason),
             Some(message),
             report,
         );
@@ -134,6 +142,94 @@ fn fail_one_shot(
         crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
     }
     failed
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProcessExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+const EXIT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+// WHY: A dying process closes its output a moment before it can be reaped.
+fn process_exit(orch: &Orchestrator, run_id: &str) -> Option<ProcessExit> {
+    let child = orch
+        .process_state
+        .processes
+        .lock()
+        .ok()?
+        .get(run_id)?
+        .child
+        .clone();
+    let deadline = std::time::Instant::now() + EXIT_STATUS_WAIT;
+    loop {
+        match child.lock().ok()?.as_mut()?.try_wait() {
+            Ok(Some(status)) => {
+                return Some(ProcessExit {
+                    code: status.code(),
+                    #[cfg(unix)]
+                    signal: std::os::unix::process::ExitStatusExt::signal(&status),
+                    #[cfg(not(unix))]
+                    signal: None,
+                })
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {}
+            _ => return None,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+pub(crate) fn fail_dead_one_shot(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: Option<&str>,
+    message: impl FnOnce(Option<ProcessExit>) -> String,
+) -> bool {
+    use super::super::common::{job_id_for_run, run_exit_reason};
+    if job_id_for_run(orch, run_id).is_none()
+        || !super::super::finalize::run_is_one_shot(orch, run_id)
+    {
+        return false;
+    }
+    // WHY: A kill records its reason before it touches the process, and settles the run itself.
+    let stop_owns_the_end = || run_exit_reason(orch, run_id).is_some();
+    if stop_owns_the_end() {
+        return true;
+    }
+    let exit = process_exit(orch, run_id);
+    let sigterm = exit
+        .is_some_and(|exit| cairn_common::process_exit::ended_by_sigterm(exit.code, exit.signal));
+    if super::super::runner_is_stopping(orch, sigterm) {
+        return false;
+    }
+    if stop_owns_the_end() {
+        return true;
+    }
+    let Some(identity) = orch.process_state.capture_process_identity(run_id) else {
+        return false;
+    };
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity);
+    let message = message(exit);
+    fail_one_shot(
+        orch,
+        &identity,
+        owner.as_ref(),
+        &TurnEndReason::Crash.to_string(),
+        &message,
+        || {
+            crate::orchestrator::session::insert_error_event_on_turn(
+                orch,
+                run_id,
+                session_id,
+                owner.as_ref().map(|owner| owner.turn_id().to_string()),
+                &message,
+            )
+        },
+    )
 }
 
 fn follow_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
@@ -171,7 +267,14 @@ fn settle_provider_failure(
             .process_state
             .capture_turn_owner_for_identity(&identity);
         if one_shot {
-            if fail_one_shot(orch, &identity, owner.as_ref(), message, || {}) {
+            if fail_one_shot(
+                orch,
+                &identity,
+                owner.as_ref(),
+                "turn_failed",
+                message,
+                || {},
+            ) {
                 return;
             }
         } else if super::super::finalize::release_owned_completion(

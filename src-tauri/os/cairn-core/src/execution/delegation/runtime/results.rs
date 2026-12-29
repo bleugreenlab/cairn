@@ -120,7 +120,7 @@ async fn recorded_failure_cause(
         .is_some_and(crate::orchestrator::lifecycle::is_codex_retry_terminal_reason);
     let message = message?;
     let text = if workflow && !launch && !retry_terminal {
-        crate::backends::workflow::sanitize_workflow_diagnostic(&message)
+        cairn_common::security::stderr_tail::sanitize_diagnostic(&message)
     } else {
         cairn_core_base::security::sanitize::failure_cause(&message)?
     };

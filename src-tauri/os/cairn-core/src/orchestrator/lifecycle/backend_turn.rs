@@ -600,6 +600,7 @@ mod tests {
 mod claude;
 mod owned;
 
+pub(crate) use claude::fail_dead_one_shot;
 pub use claude::{
     apply_claude_artifact_handoff, apply_claude_turn_completion, fail_owned_turn,
     was_host_interrupted, ClaudeTurnContext,

@@ -2018,6 +2018,10 @@ const KILL_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
 // sees a child that ignored SIGTERM as gone, not pending.
 #[cfg(unix)]
 pub fn graceful_stop(child: &mut dyn ChildProcess) {
+    // WHY: a reaped child's pid may already belong to another process.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     let pid = Pid::from_raw(child.id() as i32);
 
     if kill(pid, Signal::SIGTERM).is_ok() {
@@ -2051,6 +2055,42 @@ mod tests {
             owner: "runner-1".into(),
             generation,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_childs_pid_is_never_signalled() {
+        struct Reaped(std::process::Child);
+        impl ChildProcess for Reaped {
+            fn id(&self) -> u32 {
+                self.0.id()
+            }
+            fn take_stdout(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+                None
+            }
+            fn take_stderr(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+                None
+            }
+            fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+                None
+            }
+            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok(Some(std::process::ExitStatus::default()))
+            }
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.0.kill()
+            }
+        }
+        let stranger = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut reaped = Reaped(stranger);
+        graceful_stop(&mut reaped);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(reaped.0.try_wait().unwrap(), None, "it was left running");
+        let _ = reaped.0.kill();
+        let _ = reaped.0.wait();
     }
 
     #[test]

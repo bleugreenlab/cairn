@@ -1787,6 +1787,7 @@ impl ClaudeHost for ClaudeReaderHost {
             tool_in_flight,
             terminal_tool_called,
             backend_failure,
+            stderr,
         } = report;
         let StreamEvidence {
             saw_terminal_result,
@@ -1866,6 +1867,27 @@ impl ClaudeHost for ClaudeReaderHost {
                     }
                 }
 
+                // WHY: Claude refused to start on this session, so no work ran, and recovery reads the diagnosis.
+                if backend_failure.is_none()
+                    && crate::orchestrator::lifecycle::fail_dead_one_shot(
+                        orch,
+                        run_id,
+                        session_id.as_deref(),
+                        |exit| {
+                            let summary = one_shot_death_summary(
+                                saw_blocking_rate_limit.then_some(persisted_rate_limit_quarantine),
+                                exit.map(|exit| (exit.code, exit.signal)),
+                            );
+                            match stderr {
+                                Some(tail) => tail.reason_on_one_line(&summary),
+                                None => summary,
+                            }
+                        },
+                    )
+                {
+                    return;
+                }
+
                 let error_message = if saw_blocking_rate_limit && persisted_rate_limit_quarantine {
                     "Process exited after the account rate limit was reached, before completing the turn. The exhausted profile was quarantined; continue once provider capacity is available to resume safely."
                 } else if saw_blocking_rate_limit {
@@ -1891,6 +1913,30 @@ impl ClaudeHost for ClaudeReaderHost {
             EofVerdict::AlreadyTerminal => {}
         }
     }
+}
+
+#[doc(hidden)]
+pub fn one_shot_death_summary(
+    rate_limit_quarantined: Option<bool>,
+    exit: Option<(Option<i32>, Option<i32>)>,
+) -> String {
+    match rate_limit_quarantined {
+        Some(true) => return "Claude stopped because the account reached its rate limit. The account is set aside until its limit resets.".to_string(),
+        Some(false) => return "Claude stopped because the account reached its rate limit. Cairn could not record the limit on the account.".to_string(),
+        None => {}
+    }
+    let Some((code, signal)) = exit else {
+        return "The Claude process closed its output before finishing.".to_string();
+    };
+    let was = if code.is_none() && signal.is_some() {
+        "was "
+    } else {
+        ""
+    };
+    format!(
+        "The Claude process {was}{} before finishing.",
+        cairn_common::process_exit::describe_exit(code, signal)
+    )
 }
 
 fn settle_active_run_as_crashed(

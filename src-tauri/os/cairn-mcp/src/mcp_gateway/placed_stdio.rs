@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::stdio_process::{describe_status, log_stderr_line, ProcessWatch, ServerProcess};
+use super::stdio_process::{log_stderr_line, ProcessWatch, ServerProcess};
 use super::StdioLaunch;
 
 const PROCESS_KEY: &str = "mcp-server";
@@ -307,7 +307,7 @@ async fn supervise(
                 }) => break if executor_lost {
                     "was lost with its machine's executor".to_string()
                 } else {
-                    describe_status(exit_code, exit_signal)
+                    cairn_common::process_exit::describe_exit(exit_code, exit_signal)
                 },
                 Some(ResidentProcessEventKind::StorageStopped { evidence }) => {
                     for line in watch.push_stderr(format!("{}\n", evidence.describe()).as_bytes()) {

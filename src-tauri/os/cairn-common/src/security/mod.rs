@@ -5,6 +5,7 @@
 pub mod registry;
 pub mod secret;
 pub mod shown;
+pub mod stderr_tail;
 pub mod stream;
 
 pub use registry::{
@@ -12,6 +13,7 @@ pub use registry::{
     SecretMetadata, SecretRegistry,
 };
 pub use secret::{BrokeredSecret, MatchRule, SecretCategory, SecretId, SecretMaterial};
+pub use stderr_tail::StderrTail;
 pub use stream::StreamingScrubber;
 
 // WHY: One marker for every rule: it must not encode which secret matched, because it appears in

@@ -487,7 +487,23 @@ async fn redispatch_one_workflow(
         return Ok(false);
     }
 
+    if latest_turn_failed(&owning, &row.job_id).await? {
+        return Ok(false);
+    }
+
     respawn_workflow_run(orch, owning, row).await
+}
+
+// WHY: A crashed run covers both a workflow the host cut off and one that failed on its own. Only
+// the turn tells them apart, and a failed one has already been reported to its caller.
+async fn latest_turn_failed(db: &LocalDb, job_id: &str) -> Result<bool, String> {
+    db.query_opt_text(
+        "SELECT state FROM turns WHERE job_id = ?1 ORDER BY sequence DESC LIMIT 1",
+        (job_id.to_string(),),
+    )
+    .await
+    .map(|state| state.as_deref() == Some("failed"))
+    .map_err(|error| error.to_string())
 }
 
 async fn respawn_workflow_run(

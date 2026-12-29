@@ -195,3 +195,43 @@ async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_workflow_script_leaves_the_sweep_nothing_to_resume() {
+    use cairn_core::internal::backends::workflow::{finalize_workflow_run, ScriptExit};
+    let (orch, db, _prompts, _backend) = host("cut-resume-dead-workflow").await;
+    orch.turn_end_tails.set_inline(true);
+    seed_node_job(&db, "j", 1, "active").await;
+    seed_turn(
+        &db,
+        "turn-j",
+        "j",
+        Some("r-j"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute(
+        "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j'",
+        (),
+    )
+    .await
+    .unwrap();
+    let dying = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        let killed = ScriptExit {
+            signal: Some(9),
+            ..ScriptExit::default()
+        };
+        finalize_workflow_run(&dying, "r-j", Some("s-j"), "return", killed, None);
+    })
+    .await
+    .unwrap();
+    assert_eq!(settlement(&db, "turn-j").await, "failed/-");
+    let after_grace = chrono::Utc::now().timestamp() + queries::CUT_GRACE_SECS + 1;
+    let pass = tick(&orch, after_grace).await;
+    assert_eq!(pass.selected, 0, "{pass:?}");
+    assert!(ledger(&db, "turn-j").await.is_empty());
+}

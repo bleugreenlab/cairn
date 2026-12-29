@@ -199,7 +199,7 @@ async fn supervise(
 
 fn describe_exit(status: &io::Result<ExitStatus>) -> String {
     match status {
-        Ok(status) => describe_status(status.code(), signal_of(status)),
+        Ok(status) => cairn_common::process_exit::describe_exit(status.code(), signal_of(status)),
         Err(error) => format!("ended with an unknown status ({error})"),
     }
 }
@@ -212,26 +212,6 @@ fn signal_of(status: &ExitStatus) -> Option<i32> {
 #[cfg(not(unix))]
 fn signal_of(_status: &ExitStatus) -> Option<i32> {
     None
-}
-
-pub(super) fn describe_status(code: Option<i32>, signal: Option<i32>) -> String {
-    if let Some(code) = code {
-        return format!("exited with code {code}");
-    }
-    let Some(signal) = signal else {
-        return "ended without an exit code".to_string();
-    };
-    let name = match signal {
-        1 => " (SIGHUP)",
-        2 => " (SIGINT)",
-        6 => " (SIGABRT)",
-        9 => " (SIGKILL)",
-        11 => " (SIGSEGV)",
-        13 => " (SIGPIPE)",
-        15 => " (SIGTERM)",
-        _ => "",
-    };
-    format!("killed by signal {signal}{name}")
 }
 
 async fn read_stderr(server: String, mut stderr: ChildStderr, watch: Arc<ProcessWatch>) {
