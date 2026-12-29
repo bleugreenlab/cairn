@@ -2155,12 +2155,11 @@ extraInputs:
   # The remote GUI refusal test holds its handoff list to the operator floor.
   - src-tauri/os/cairn-common/src/operator_floor.rs
   # Contract tests import the page and preview shells and import map the backend
-  # serves, the bundle config, and the marketing site's hero fixture.
+  # serves, and the bundle config.
   - src-tauri/cairn-transport/src/routes/pages_shell.js
   - src-tauri/os/cairn-common/src/preview_shell/shell.js
   - src-tauri/os/cairn-core/src/pages/page_imports.js
   - src-tauri/tauri.conf.json
-  - web/src/components/scenes/heroFixture.ts
   # The formatter's split vocabulary is generated from the backend registry.
   - packages/ui/src/generated/query-keys.json
   # realPele.test.ts renders every docs page's mermaid blocks.
