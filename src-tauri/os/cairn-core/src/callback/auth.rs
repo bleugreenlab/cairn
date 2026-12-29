@@ -363,6 +363,7 @@ mod tests {
             "src-tauri/src/commands/db_browser.rs",
             "src-tauri/src/commands/grants.rs",
             "src-tauri/src/commands/requests.rs",
+            "src-tauri/src/commands/roadmaps.rs",
             "src-tauri/src/commands/local_auth.rs",
             "src-tauri/src/commands/security_keys/api.rs",
             "src-tauri/src/commands/security_keys/approval.rs",
