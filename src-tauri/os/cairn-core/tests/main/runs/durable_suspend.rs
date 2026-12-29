@@ -1182,24 +1182,169 @@ mod adoption {
         assert!(resolution.contains("request-1") && resolution.contains("`local`"));
     }
 }
-#[tokio::test]
-async fn a_pending_host_run_batch_resolves_to_a_typed_host_restart() {
-    let (orch, base, _) = durable_env().await;
-    register_warm(&orch);
-    let mut record = run_batch_record(&base, false);
+fn host_batch_record(base: &Record, commits: bool) -> Record {
+    let mut record = run_batch_record(base, commits);
     if let Condition::RunBatch { host, .. } = &mut record.condition {
         *host = true;
     }
-    insert(&orch.db.local, &record).await.unwrap();
+    record
+}
+async fn recovering_env() -> (Orchestrator, Record) {
+    let (mut orch, base, _) = durable_env().await;
+    orch.startup_readiness = cairn_core::internal::orchestrator::StartupReadiness::pending();
+    register_warm(&orch);
+    (orch, base)
+}
+async fn assert_host_restart_answered_once(orch: &Orchestrator) {
+    let (state, resolution, _) = wait_row(orch, "wait-1").await;
+    assert_eq!(state, "resolved");
+    assert_eq!(
+        resolution,
+        Some(adopted::host_restart_text(
+            &detached::handle_for(orch, "request-1").await
+        ))
+    );
+    assert!(stored_is_error(&orch.db.local, "wait-1").await.unwrap());
+    assert_eq!(tool_result_errors(orch).await, vec![true]);
+    assert_eq!(wait_resolved_turns(orch).await.len(), 1);
+}
+#[tokio::test]
+async fn a_sweep_during_startup_recovery_leaves_a_host_batch_with_a_dead_claim_to_be_answered_once()
+{
+    let (orch, base) = recovering_env().await;
+    insert(&orch.db.local, &host_batch_record(&base, false))
+        .await
+        .unwrap();
+    assert!(claim_result_delivery(&orch.db.local, "wait-1")
+        .await
+        .unwrap());
+
+    adopted::judge_unheard(&orch).await;
+    assert_eq!(wait_state(&orch).await, "pending");
+    assert!(tool_results(&orch).await.is_empty());
 
     reconcile(&orch).await;
-    for _ in 0..200 {
-        if wait_state(&orch).await == "resolved" {
+    orch.startup_readiness.mark_ready();
+    adopted::judge_unheard(&orch).await;
+    assert_host_restart_answered_once(&orch).await;
+}
+#[tokio::test]
+async fn a_sweep_during_startup_recovery_leaves_a_held_host_batch_to_park_first() {
+    let (orch, base) = recovering_env().await;
+    insert_as(
+        &orch.db.local,
+        &host_batch_record(&base, false),
+        Establish::Hold,
+    )
+    .await
+    .unwrap();
+    let before = turn_state_of(&orch, "pred-turn").await;
+
+    adopted::judge_unheard(&orch).await;
+    assert_eq!(wait_state(&orch).await, "pending");
+    assert_eq!(turn_state_of(&orch, "pred-turn").await, before);
+
+    reconcile(&orch).await;
+    assert_eq!(turn_state_of(&orch, "pred-turn").await, "yielded");
+    orch.startup_readiness.mark_ready();
+    adopted::judge_unheard(&orch).await;
+    assert_host_restart_answered_once(&orch).await;
+}
+#[tokio::test]
+async fn a_host_batch_whose_end_was_recorded_answers_with_that_record_after_a_restart() {
+    for lost in [false, true] {
+        let (orch, base) = recovering_env().await;
+        insert(&orch.db.local, &host_batch_record(&base, false))
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO run_batch_detached(request_id,job_id,run_id,commits,holds_branch,state,verdict,output,reason,lost_evidence,created_ms,settled_ms)
+                 VALUES('request-1','job-1','run-1',0,0,?1,?2,?3,'its turn ended',?4,1,2)",
+                if lost {
+                    params!["lost", None::<&str>, None::<&str>, Some("the recorded evidence")]
+                } else {
+                    params!["settled", Some("succeeded"), Some("the recorded result"), None::<&str>]
+                },
+            )
+            .await
+            .unwrap();
+        let expected = if lost {
+            let batch = detached::load(&orch.db.local, "request-1")
+                .await
+                .unwrap()
+                .unwrap();
+            detached::lost_wait_text(&batch)
+        } else {
+            "the recorded result".to_string()
+        };
+
+        reconcile(&orch).await;
+        orch.startup_readiness.mark_ready();
+        adopted::judge_unheard(&orch).await;
+
+        let (state, resolution, _) = wait_row(&orch, "wait-1").await;
+        assert_eq!(state, "resolved", "lost: {lost}");
+        assert_eq!(resolution, Some(expected));
+        assert_eq!(tool_result_errors(&orch).await, vec![lost]);
+    }
+}
+#[tokio::test]
+async fn the_scheduler_answers_a_host_batch_as_soon_as_startup_recovery_finishes() {
+    let (orch, base) = recovering_env().await;
+    insert(&orch.db.local, &host_batch_record(&base, false))
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO run_batch_adopted_outcomes(request_id,attempt_id,job_id,executor_id,machine,outcome_json,state,received_ms,report,verdict)
+             VALUES('first-pass','attempt-1','job-1','exec-a','exec-a','{}','published',1,'done','succeeded')",
+            (),
+        )
+        .await
+        .unwrap();
+    reconcile(&orch).await;
+
+    orch.spawn_durable_wait_scheduler();
+    let mut first_pass_ran = false;
+    for _ in 0..400 {
+        first_pass_ran = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT 1 FROM run_batch_adopted_outcomes WHERE request_id='first-pass' AND state='delivered'",
+                (),
+            )
+            .await
+            .unwrap()
+            .is_some();
+        if first_pass_ran {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(wait_state(&orch).await, "resolved");
+    assert!(first_pass_ran, "the first pass drives the adopted result");
+    assert_eq!(wait_state(&orch).await, "pending");
+
+    orch.startup_readiness.mark_ready();
+    // WHY: the next periodic pass is 30 seconds away, past this wait's 10-second bound.
+    await_wait_state(&orch, "wait-1", "resolved").await;
+    assert_host_restart_answered_once(&orch).await;
+}
+#[tokio::test]
+async fn a_pending_host_run_batch_resolves_to_a_typed_host_restart() {
+    let (orch, base, _) = durable_env().await;
+    register_warm(&orch);
+    insert(&orch.db.local, &host_batch_record(&base, false))
+        .await
+        .unwrap();
+
+    reconcile(&orch).await;
+    assert_eq!(wait_state(&orch).await, "pending");
+    adopted::judge_unheard(&orch).await;
+    assert_host_restart_answered_once(&orch).await;
 
     let resolution = orch
         .db
@@ -1211,10 +1356,6 @@ async fn a_pending_host_run_batch_resolves_to_a_typed_host_restart() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        resolution,
-        adopted::host_restart_text(&detached::handle_for(&orch, "request-1").await)
-    );
     assert!(
         resolution.contains("/requests/request-1"),
         "a run with no recorded call is named by its request: {resolution}"
@@ -1226,8 +1367,6 @@ async fn a_pending_host_run_batch_resolves_to_a_typed_host_restart() {
         .await
         .unwrap();
     assert_eq!(detached, 0);
-    assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
-    assert_eq!(tool_result_count(&orch).await, 1);
 }
 #[tokio::test]
 async fn conversion_keeps_a_batchs_identity_and_verdict_only_scope() {
@@ -6190,30 +6329,17 @@ async fn a_resolver_cannot_answer_a_call_supersession_already_answered() {
 async fn a_claim_interrupted_by_a_restart_still_answers_its_call() {
     let (orch, base, _) = durable_env().await;
     register_warm(&orch);
-    let mut record = run_batch_record(&base, true);
-    if let Condition::RunBatch { host, .. } = &mut record.condition {
-        *host = true;
-    }
-    insert(&orch.db.local, &record).await.unwrap();
+    insert(&orch.db.local, &host_batch_record(&base, true))
+        .await
+        .unwrap();
     assert!(claim_result_delivery(&orch.db.local, "wait-1")
         .await
         .unwrap());
 
     reconcile(&orch).await;
+    adopted::judge_unheard(&orch).await;
 
-    for _ in 0..200 {
-        if wait_state(&orch).await == "resolved" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(wait_state(&orch).await, "resolved");
-    let results = tool_results(&orch).await;
-    assert_eq!(
-        results.len(),
-        1,
-        "the interrupted claim must not swallow the answer"
-    );
+    assert_host_restart_answered_once(&orch).await;
 }
 #[tokio::test]
 async fn a_parked_remote_batch_answered_after_a_restart_is_not_swallowed_by_a_dead_claim() {

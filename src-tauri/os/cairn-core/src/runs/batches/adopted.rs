@@ -1281,6 +1281,9 @@ fn heard_here(orch: &Orchestrator, request_id: &str) -> bool {
 
 #[doc(hidden)]
 pub async fn judge_unheard(orch: &Orchestrator) {
+    // WHY: Startup recovery turns a dead process's inline holds into parks and releases its
+    // delivery claims, so a wait answered before it finishes can lose its result.
+    let judges_waits = orch.startup_readiness.is_ready();
     let undecided = std::mem::take(&mut *orch.adoption.undecided.lock().unwrap());
     for result in undecided {
         adopt(orch, result).await;
@@ -1326,6 +1329,10 @@ pub async fn judge_unheard(orch: &Orchestrator) {
                 continue;
             };
             if live.contains(&record.id) || heard_here(orch, request_id) {
+                continue;
+            }
+            if !judges_waits {
+                claimed.insert(request_id.clone());
                 continue;
             }
             match detached::load(&db, request_id).await {

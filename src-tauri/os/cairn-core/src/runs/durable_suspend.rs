@@ -4863,9 +4863,7 @@ pub async fn reconcile(orch: &Orchestrator) {
                     continue;
                 }
             }
-            if row_state == "pending"
-                && matches!(record.condition, Condition::RunBatch { host: false, .. })
-            {
+            if row_state == "pending" && matches!(record.condition, Condition::RunBatch { .. }) {
                 reclaim_interrupted_delivery(&db, &SuspendedCall::of(&record), None).await;
                 continue;
             }
@@ -4888,7 +4886,7 @@ pub async fn reconcile(orch: &Orchestrator) {
                 }
                 let early = match &record.condition {
                     Condition::OperatorRequest { .. } => {
-                        Some(resolution_after_restart(&owned_orch, &owned_db, &record).await)
+                        resolution_after_restart(&owned_orch, &owned_db, &record).await
                     }
                     _ => None,
                 };
@@ -4897,14 +4895,13 @@ pub async fn reconcile(orch: &Orchestrator) {
                 };
                 reclaim_interrupted_delivery(&owned_db, &SuspendedCall::of(&record), None).await;
                 let result = match early {
-                    Some(result) => result,
+                    Some(result) => Some(result),
                     None => resolution_after_restart(&owned_orch, &owned_db, &record).await,
                 };
-                let verdict = detached::verdict_from_text(&result);
-                let answer = match &record.condition {
-                    Condition::RunBatch { .. } => Answer::settled_batch(&result, false, &verdict),
-                    _ => Answer::from(&result),
+                let Some(result) = result else {
+                    return;
                 };
+                let answer = Answer::from(&result);
                 drive_claimed(&owned_orch, &owned_db, &record, answer, true, &guard).await;
             });
         }
@@ -5195,7 +5192,10 @@ pub async fn sweep_orphaned_waits(orch: &Orchestrator) -> usize {
             let (owned_orch, owned_db) = (orch.clone(), db.clone());
             cairn_common::task::spawn(async move {
                 let _trigger = trigger;
-                let result = resolution_after_restart(&owned_orch, &owned_db, &record).await;
+                let Some(result) = resolution_after_restart(&owned_orch, &owned_db, &record).await
+                else {
+                    return;
+                };
                 drive_resolution(&owned_orch, &owned_db, &record, &result, false).await;
             });
             rearmed += 1;
@@ -5211,8 +5211,13 @@ pub(crate) fn spawn_scheduler(orch: Orchestrator) {
         let mut mcp = tokio::time::interval(mcp_continuation::SCHEDULER_INTERVAL);
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut judges_waits = orch.startup_readiness.is_ready();
         loop {
             tokio::select! {
+                () = orch.startup_readiness.wait_ready(), if !judges_waits => {
+                    judges_waits = true;
+                    adopted::judge_unheard(&orch).await;
+                }
                 _ = mcp.tick() => mcp_continuation::scheduler_tick(&orch).await,
                 _ = sweep.tick() => {
                     let outcome = sweep_stuck_resolutions(&orch).await;
@@ -5267,8 +5272,11 @@ async fn resolution_after_restart(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     record: &Record,
-) -> String {
-    match &record.condition {
+) -> Option<String> {
+    let result = match &record.condition {
+        // WHY: `adopted::judge_unheard` alone answers a run batch, because it reads the result or
+        // loss already recorded for the batch before it calls the batch ended.
+        Condition::RunBatch { .. } => return None,
         Condition::McpContinuation { .. } => {
             match mcp_continuation::drive(orch.clone(), db.clone(), record.clone()).await {
                 mcp_continuation::DriveOutcome::Terminal(result) => result,
@@ -5276,9 +5284,6 @@ async fn resolution_after_restart(
                     serde_json::json!({"outcome":"pending"}).to_string()
                 }
             }
-        }
-        Condition::RunBatch { request_id, .. } => {
-            adopted::host_restart_text(&detached::handle_for(orch, request_id).await)
         }
         Condition::Duration
         | Condition::Terminal { .. }
@@ -5296,7 +5301,8 @@ async fn resolution_after_restart(
         Condition::ArtifactGate { .. } => crate::execution::gates::resume_gate::trigger(db, record)
             .await
             .unwrap_or_else(|settled| settled),
-    }
+    };
+    Some(result)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
