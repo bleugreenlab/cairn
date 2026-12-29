@@ -19,6 +19,7 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_pr::actions::{MrContext, PrResolutionAttribution};
 use cairn_pr::armed_merge::{arm, cancel, read_status, reconcile_affected, ArmMerge};
+use cairn_vcs::jj::testing::{VcsLayout, VcsTemplate};
 use tempfile::TempDir;
 
 use super::common;
@@ -56,24 +57,19 @@ impl Scenario {
     async fn with_check(check: Option<serde_json::Value>, conflicting_edit: bool) -> Option<Self> {
         let bin = common::jj_bin()?;
         let (disk, db) = common::migrated_db().await;
-        let repo = temp_jj_project();
+        let repo = tempfile::tempdir().unwrap();
         let repo_path = repo.path().to_str().unwrap();
-        if let Some(check) = check {
-            std::fs::create_dir(repo.path().join(".cairn")).unwrap();
-            std::fs::write(
-                repo.path().join(".cairn/config.yaml"),
-                serde_json::json!({"checks": {"test-lane": check}}).to_string(),
-            )
-            .unwrap();
-            for args in [&["add", "-A"][..], &["commit", "-qm", "checks"][..]] {
-                assert!(Command::new("git")
-                    .args(args)
-                    .current_dir(repo.path())
-                    .status()
-                    .unwrap()
-                    .success());
-            }
-        }
+        let config = tempfile::tempdir().unwrap();
+        let config_dir = config.path().join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+        let feature_ws = config_dir.join("feature-ws");
+        feature_template(check).materialize(&VcsLayout {
+            repo: repo.path().to_path_buf(),
+            store: jj::project_store_dir(&config_dir, repo.path()),
+            origin: None,
+            workspaces: vec![feature_ws.clone()],
+        });
+        common::verify_provisioned_jj_workspace(&config_dir, repo.path(), &feature_ws);
         let project = create_project(&db, "armed", repo_path).await;
         cairn_core::projects::library_trust::trust_for_test(&db, &project).await;
         let issue = create_issue(&db, &project, 1).await;
@@ -100,10 +96,12 @@ impl Scenario {
             .unwrap()
             .unwrap();
         let mr = create_local_merge_request(&db, &job, &project, &issue).await;
-        let (config, orch) =
-            orchestrator_with_http_and_git(db, MockHttpClient::new(), MockGitClient::new()).await;
-        let config_dir = config.path().join("config");
-        provision_jj_merge(&config_dir, repo.path());
+        let orch = orchestrator_with_http_and_git_at(
+            db,
+            MockHttpClient::new(),
+            MockGitClient::new(),
+            &config,
+        );
         if conflicting_edit {
             seal_feature(&bin, &config_dir, "base.txt", "feature edit");
         }
@@ -544,6 +542,35 @@ impl Scenario {
             .expect("the unsubscribed armer receives the settlement");
         assert!(message.contains(outcome), "{message}");
     }
+}
+
+fn feature_template(check: Option<serde_json::Value>) -> VcsTemplate {
+    let config = check.map(|check| serde_json::json!({"checks": {"test-lane": check}}).to_string());
+    VcsTemplate::get(
+        &common::pinned_jj_bin().to_string_lossy(),
+        &format!("cairn_pr::armed_merge::feature {config:?}"),
+        false,
+        1,
+        |jj, layout| {
+            init_jj_project(&layout.repo);
+            if let Some(config) = &config {
+                std::fs::create_dir(layout.repo.join(".cairn")).unwrap();
+                std::fs::write(layout.repo.join(".cairn/config.yaml"), config).unwrap();
+                for args in [&["add", "-A"][..], &["commit", "-qm", "checks"][..]] {
+                    assert!(Command::new("git")
+                        .args(args)
+                        .current_dir(&layout.repo)
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+            }
+            let ws = &layout.workspaces[0];
+            common::provision_jj_workspace_in(jj, &layout.store, &layout.repo, ws, "feature");
+            std::fs::write(ws.join("change.txt"), "feature change\n").unwrap();
+            jj::seal(jj, ws, "feature work", None).unwrap();
+        },
+    )
 }
 
 fn seal_feature(bin: &str, config: &Path, path: &str, text: &str) {

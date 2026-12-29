@@ -84,10 +84,15 @@ pub async fn create_local_merge_request(
 
 pub fn temp_jj_project() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
+    init_jj_project(dir.path());
+    dir
+}
+
+pub fn init_jj_project(repo: &Path) {
     let run = |args: &[&str]| {
         let status = Command::new("git")
             .args(args)
-            .current_dir(dir.path())
+            .current_dir(repo)
             .status()
             .unwrap();
         assert!(status.success(), "git {:?} failed", args);
@@ -95,10 +100,9 @@ pub fn temp_jj_project() -> TempDir {
     run(&["init", "-q", "-b", "main"]);
     run(&["config", "user.email", "t@e.com"]);
     run(&["config", "user.name", "T"]);
-    std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
     run(&["add", "-A"]);
     run(&["commit", "-q", "-m", "base"]);
-    dir
 }
 
 pub fn provision_jj_merge(config_dir: &Path, repo: &Path) {

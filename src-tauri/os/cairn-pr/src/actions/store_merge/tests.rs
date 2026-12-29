@@ -8,6 +8,7 @@ use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext, MrCont
 use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
+use cairn_vcs::jj::testing::{VcsLayout, VcsTemplate};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -127,6 +128,40 @@ async fn setup_clean_merge_with_git(
     setup_clean_merge_seeded(bin, git_client, &[]).await
 }
 
+fn clean_merge_template(bin: &str, files: &[(&str, &str)], int: &str, source: &str) -> VcsTemplate {
+    VcsTemplate::get(
+        bin,
+        &format!("cairn_pr::store_merge::clean_merge {int} {source} {files:?}"),
+        true,
+        2,
+        |jj, layout| {
+            let origin = layout.origin.as_deref().unwrap();
+            git(origin, &["init", "-q", "--bare", "-b", "main"]);
+            init_git_project(&layout.repo, files);
+            git(
+                &layout.repo,
+                &["remote", "add", "origin", &origin.to_string_lossy()],
+            );
+            git(&layout.repo, &["push", "-q", "origin", "main"]);
+
+            let store = &layout.store;
+            let (coord, child) = (&layout.workspaces[0], &layout.workspaces[1]);
+            cairn_core_base::jj::ensure_project_store_with_default(
+                jj,
+                store,
+                &layout.repo,
+                Some("main"),
+            )
+            .unwrap();
+            cairn_core_base::jj::add_workspace(jj, store, coord, int, "main", None).unwrap();
+            cairn_core_base::jj::tests::push_bookmark_to_origin(jj, store, int);
+            cairn_core_base::jj::add_workspace(jj, store, child, source, "main", None).unwrap();
+            std::fs::write(child.join("shared.rs"), "child-edit\n").unwrap();
+            cairn_core_base::jj::seal(jj, child, "child edits shared", None).unwrap();
+        },
+    )
+}
+
 async fn setup_clean_merge_seeded(
     bin: &str,
     git_client: impl cairn_core_base::services::GitClient + 'static,
@@ -136,15 +171,8 @@ async fn setup_clean_merge_seeded(
     let proj = tempfile::tempdir().unwrap();
     let wts = tempfile::tempdir().unwrap();
     let origin = tempfile::tempdir().unwrap();
-    git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
-    init_git_project(proj.path(), files);
-    git(
-        proj.path(),
-        &["remote", "add", "origin", &origin.path().to_string_lossy()],
-    );
-    git(proj.path(), &["push", "-q", "origin", "main"]);
 
-    // WHY: `store_merge_child` derives the store path from the orchestrator's config_dir.
+    // WHY: a landing derives the store path from the orchestrator's config_dir.
     let config_dir = home_root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let db = migrated_db().await;
@@ -166,19 +194,16 @@ async fn setup_clean_merge_seeded(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let repo_path = proj.path().to_string_lossy().into_owned();
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
-    cairn_core_base::jj::ensure_project_store_with_default(&jj, &store, proj.path(), Some("main"))
-        .unwrap();
-
     let int = "agent/PROJ-1-coordinator-0";
-    let ws_coord = wts.path().join("coord");
-    cairn_core_base::jj::add_workspace(&jj, &store, &ws_coord, int, "main", None).unwrap();
-    cairn_core_base::jj::tests::push_bookmark_to_origin(&jj, &store, int);
-
     let source = "agent/PROJ-2-builder-0";
+    let ws_coord = wts.path().join("coord");
     let ws_child = wts.path().join("child");
-    cairn_core_base::jj::add_workspace(&jj, &store, &ws_child, source, "main", None).unwrap();
-    std::fs::write(ws_child.join("shared.rs"), "child-edit\n").unwrap();
-    cairn_core_base::jj::seal(&jj, &ws_child, "child edits shared", None).unwrap();
+    clean_merge_template(bin, files, int, source).materialize(&VcsLayout {
+        repo: proj.path().to_path_buf(),
+        store: store.clone(),
+        origin: Some(origin.path().to_path_buf()),
+        workspaces: vec![ws_coord.clone(), ws_child.clone()],
+    });
 
     seed_branch_jobs(
         &orch.db.local,
@@ -883,6 +908,15 @@ async fn a_landing_whose_origin_target_moved_outside_cairn_fetches_once_and_land
     let recorded = record_origin_main(&fx);
     let moved = push_main_outside_cairn(&fx, "outside.rs");
     assert_ne!(moved, recorded);
+    let fetches = fx._home.path().join("fetches");
+    git(
+        fx._proj.path(),
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            &format!("echo fetch >> '{}'; git-upload-pack", fetches.display()),
+        ],
+    );
 
     let (attempt, landed) = measured_landing(&fx, &ctx).await;
     let landed = landed.expect("the second attempt lands on origin's copy");
@@ -901,6 +935,11 @@ async fn a_landing_whose_origin_target_moved_outside_cairn_fetches_once_and_land
     assert!(
         attempt.phase_total(Phase::Fetch).is_some(),
         "the retry fetched origin"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fetches).unwrap(),
+        "fetch\n",
+        "origin was read exactly once"
     );
     let events = journal_events(&fx).await;
     assert!(
@@ -1055,8 +1094,8 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
     .expect_err("a target owing an unsettled acceptance takes no landing");
 
     assert!(
-        refused.contains(&owed) || refused.contains("unknown"),
-        "the refusal names the debt: {refused}"
+        refused.contains(&owed),
+        "the refusal names the debt {owed}: {refused}"
     );
     assert_eq!(
         cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
@@ -1233,6 +1272,78 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             break;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_flagged_history_lands_only_as_a_squash() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge(&bin).await;
+    let ctx = remote_default_context(&fx).await;
+    let source_branch = &ctx.source_branch;
+    let target = advance_main(&fx, "shared.rs", "main-edit\n");
+    cairn_core_base::jj::testing::rebase_recording_conflict(
+        &fx.jj,
+        &fx.store,
+        source_branch,
+        "main",
+    );
+    let source = seal_in(&fx, "child", source_branch, "shared.rs", "resolved\n");
+    assert!(
+        !cairn_core_base::jj::branch_has_conflict(&fx.jj, &fx.store, source_branch).unwrap(),
+        "only the history under the tip is conflicted"
+    );
+
+    let subject = LandingSubject::from(&ctx);
+    let reservation = fx
+        .orch
+        .reserve_branches(
+            &fx.store,
+            &[source_branch, "main"],
+            "test landing",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let guard = fx
+        .orch
+        .acquire_jj_store_lock(
+            &fx.store,
+            cairn_core::internal::orchestrator::StoreLockClass::Foreground,
+            "conflicted history test",
+        )
+        .await;
+    let before = cairn_vcs::read_local_bookmark_view(&fx.store).unwrap();
+    let land = |method: &'static str| {
+        prospective_default_landing(
+            &fx.orch,
+            &subject,
+            method,
+            &target,
+            &source,
+            &guard,
+            &reservation,
+            &[],
+            "landing",
+            None,
+        )
+    };
+
+    let refused = land("merge")
+        .await
+        .expect_err("a merge would keep the conflicted commit");
+    assert!(
+        refused.contains("Refusing to preserve conflict-flagged history on `main`"),
+        "{refused}"
+    );
+    land("squash")
+        .await
+        .expect("a squash keeps only the resolved tree");
+    assert_eq!(
+        cairn_vcs::read_local_bookmark_view(&fx.store).unwrap(),
+        before,
+        "neither moved a branch"
+    );
 }
 
 #[derive(Debug, Clone, Copy)]
