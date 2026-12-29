@@ -1608,10 +1608,9 @@ fn render_held_executions(
 }
 
 fn render_main_attestation(orch: &Orchestrator, project_id: &str) -> String {
-    let in_flight = cairn_core::internal::execution::checks_main::in_flight(orch, project_id);
-    let outcomes = cairn_core::internal::execution::checks_main::last_outcomes(orch, project_id);
-    let streaks =
-        cairn_core::internal::execution::checks_main::restart_streak_lines(orch, project_id);
+    let in_flight = cairn_checks::main_cadence::in_flight(&orch.checks_host(), project_id);
+    let outcomes = cairn_checks::main_cadence::last_outcomes(&orch.checks_host(), project_id);
+    let streaks = cairn_checks::main_cadence::restart_streak_lines(&orch.checks_host(), project_id);
     if in_flight.is_none() && outcomes.is_empty() && streaks.is_empty() {
         return String::new();
     }
@@ -1632,9 +1631,9 @@ fn render_main_attestation(orch: &Orchestrator, project_id: &str) -> String {
     if !outcomes.is_empty() {
         out.push_str("Each lane's last report since this runner started:\n\n");
         for outcome in &outcomes {
-            out.push_str(
-                &cairn_core::internal::execution::checks_main::render_outcome_line(outcome, now),
-            );
+            out.push_str(&cairn_checks::main_cadence::render_outcome_line(
+                outcome, now,
+            ));
         }
         out.push('\n');
     }
@@ -1643,7 +1642,7 @@ fn render_main_attestation(orch: &Orchestrator, project_id: &str) -> String {
 
 fn render_main_in_flight(
     out: &mut String,
-    in_flight: &cairn_core::internal::execution::checks_main::InFlight,
+    in_flight: &cairn_checks::main_cadence::InFlight,
     now: i64,
 ) {
     let ago = |armed_at_unix_ms: i64| {
@@ -1660,8 +1659,7 @@ fn render_main_in_flight(
         ));
     }
     for lane in &in_flight.lanes {
-        if let Some(line) = cairn_core::internal::execution::checks_main::render_adopted_lane(lane)
-        {
+        if let Some(line) = cairn_checks::main_cadence::render_adopted_lane(lane) {
             out.push_str(&line);
             continue;
         }

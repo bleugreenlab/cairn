@@ -13,6 +13,7 @@ cairn-tenets = { path = "../cairn-tenets" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-core-base = { path = "../cairn-core-base" }
 # The engine, reached through its unstable host-facing facade.
+cairn-checks = { path = "../cairn-checks" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 cairn-attention = { path = "../cairn-attention" }
 cairn-workflow = { path = "../cairn-workflow" }

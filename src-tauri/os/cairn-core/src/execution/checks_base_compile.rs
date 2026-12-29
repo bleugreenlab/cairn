@@ -14,10 +14,9 @@ pub(crate) use review::{
     ReviewCompileGate,
 };
 
-use crate::execution::checks::{
-    load_checks_contract_at_commit_detailed, CommitChecksContractError,
-};
+use crate::execution::checks::load_checks_contract_at_commit_detailed;
 pub(crate) use cairn_checks::compile_hold::evidence_lanes;
+use cairn_checks::contract::CommitChecksContractError;
 use cairn_core_base::storage::LocalDb;
 use std::collections::BTreeSet;
 use std::path::Path;

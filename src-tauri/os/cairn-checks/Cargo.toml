@@ -24,6 +24,7 @@ log = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 toml = "0.8"
@@ -33,7 +34,6 @@ uuid = { version = "1", features = ["v4"] }
 cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 ctor = { version = "1", default-features = false }
 cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
-serde_yaml = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

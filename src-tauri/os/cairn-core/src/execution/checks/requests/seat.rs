@@ -3,7 +3,7 @@ use crate::config::project_settings::CheckWhen;
 use crate::execution::checks_status::{self, NodeCheckState, NodeCheckStatus};
 use crate::merge_requests::lane_snapshot::{classify_lane, NoVerdict, LANE_SNAPSHOT_BOUND};
 use crate::orchestrator::Orchestrator;
-use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
+use cairn_checks::contract::{ExactRevisionKind, RevisionAuthority};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::seat::CheckSeat;
 

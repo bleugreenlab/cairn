@@ -5,9 +5,9 @@ mod tests;
 
 use cairn_checks::board::LaneProgress;
 use cairn_checks::check_identity::{check_input_hashes_under_semantics, ChangeBasis};
+use cairn_checks::contract::CommitChecksContract;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::execution::cache::OwnedHeadVerdictKeys;
-use cairn_core::execution::checks::CommitChecksContract;
 use cairn_core::execution::checks_status::{
     assemble_statuses, check_wake_body, current_verdict_rows, earlier_semantics_keys,
     lane_existence, node_check_statuses, node_check_statuses_at_head, project_compile_holds,

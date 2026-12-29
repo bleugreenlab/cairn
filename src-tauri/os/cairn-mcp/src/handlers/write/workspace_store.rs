@@ -120,8 +120,8 @@ async fn publish(
     .map_err(|error| format!("workspace config store task failed: {error}"))??;
     let sha = snapshot.sha().to_string();
     if sha != plan.sha {
-        cairn_core::internal::execution::checks_main::config_publication::published(
-            orch,
+        cairn_checks::main_cadence::config_publication::published(
+            &orch.checks_host(),
             &plan.project_id,
             &plan.sha,
             &sha,

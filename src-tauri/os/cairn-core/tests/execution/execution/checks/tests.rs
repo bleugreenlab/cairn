@@ -10,7 +10,9 @@ use cairn_checks::check_identity::{
     check_input_hash, check_result_key, check_result_key_for_executed_command,
     check_toolchain_identity, ChangeBasis, CheckChange,
 };
+use cairn_checks::check_placement::unknown_executor_name_warning;
 use cairn_checks::check_placement::ObservedOn;
+use cairn_checks::contract::{CommitChecksContract, CommitChecksContractError};
 use cairn_checks::failure::{
     attach_executor_provenance, classified_output_excerpt, classify_check_failure,
     failure_cause_and_evidence, stopped_command_failure, CheckExecutionFailure, ImpliedRequirement,
@@ -48,8 +50,7 @@ use cairn_core::execution::checks::planning::{
     merge_batch_executor, needs_execution, record_cancelled_check, refuse_unplaceable_items,
     reserve_batch_items, review_tree_gate_result,
     run_planned_checks_at_commit_with_env_and_coordinates, run_planned_checks_with_board,
-    sealed_coordinates, unknown_executor_name_warning, CheckRunCommit, GroupWait,
-    ReviewTreeGateResult,
+    sealed_coordinates, CheckRunCommit, GroupWait, ReviewTreeGateResult,
 };
 use cairn_core::execution::checks::render::{format_check_summary, narrate_dispatch};
 use cairn_core::execution::checks::write_wave::{
@@ -67,9 +68,8 @@ use cairn_core::execution::checks::{
     queue_check_ref_retirement, retire_check_ref, retiring_check_refs, unix_time_ms_for_checks,
     CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckGroupCompletion,
     CheckGroupResults, CheckGroupUnrecorded, CheckOutcome, CheckProducer, CheckRefRetirement,
-    CommitChecksContract, CommitChecksContractError, PlannedCheckBatchItem,
-    PlannedCheckBatchOutcome, PlannedCheckBatchRequest, PlannedCheckRequest, TemporaryCheckRef,
-    CHECK_REF_RETIRE_DEBOUNCE, CHECK_REF_RETIRE_TRANSACTIONS,
+    PlannedCheckBatchItem, PlannedCheckBatchOutcome, PlannedCheckBatchRequest, PlannedCheckRequest,
+    TemporaryCheckRef, CHECK_REF_RETIRE_DEBOUNCE, CHECK_REF_RETIRE_TRANSACTIONS,
 };
 use cairn_core::execution::inputs::{InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot};
 use cairn_core::execution::lane_claims::{ClaimedElsewhere, LaneKey};

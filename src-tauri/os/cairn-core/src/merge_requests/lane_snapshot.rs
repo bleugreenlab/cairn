@@ -564,7 +564,7 @@ fn main_red(
         base: attribution.base.clone(),
         observation: Some(row.observation.clone()),
         platform: Some(row.platform.clone()),
-        commit: (row.matched == crate::execution::checks_main::BaseMatch::Tree)
+        commit: (row.matched == cairn_checks::cadence_rows::BaseMatch::Tree)
             .then(|| row.commit.clone()),
     })
 }
@@ -1079,8 +1079,8 @@ mod tests {
     #[test]
     fn a_lane_without_a_verdict_says_why_and_mains_own_is_set_apart() {
         use crate::execution::checks_base::{partition, tests::main_row};
-        use crate::execution::checks_main::BaseMatch;
         use crate::execution::checks_status::{test_status, NodeCheckState};
+        use cairn_checks::cadence_rows::BaseMatch;
         let classify = |status: &crate::execution::checks_status::NodeCheckStatus, planned| {
             classify_lane(status, planned, &OpenTestIncidents::new())
         };

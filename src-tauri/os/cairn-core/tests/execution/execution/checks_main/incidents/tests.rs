@@ -1,7 +1,12 @@
+use cairn_checks::cadence_rows::*;
+use cairn_checks::corroboration;
+use cairn_checks::incident_attribution::*;
+use cairn_checks::incident_signatures::*;
+use cairn_checks::main_bouts::Bracket;
+use cairn_checks::main_cadence::incidents::*;
+use cairn_checks::main_cadence::*;
+use cairn_checks::main_report::*;
 use cairn_config::project_source::ConfigRevision;
-use cairn_core::execution::checks_main::corroboration;
-use cairn_core::execution::checks_main::incidents::*;
-use cairn_core::execution::checks_main::*;
 use cairn_core::execution::main_incidents_store;
 use cairn_core_base::storage::DbResult;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -104,6 +109,7 @@ async fn record_at(
         rearmed: None,
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         db,
         "p",
         "proj",
@@ -147,6 +153,7 @@ async fn record_verdict_in_home(
         rearmed: None,
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         db,
         "p",
         "proj",
@@ -366,6 +373,7 @@ async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
         ..report
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         &db,
         "p",
         "proj",
@@ -1506,6 +1514,7 @@ async fn generic_lane_prose_does_not_capture_execution_owned_death() {
         rearmed: None,
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         &db,
         "p",
         "proj",
@@ -1610,6 +1619,7 @@ async fn record_placement_death(
         rearmed: None,
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         db,
         "p",
         "proj",
@@ -1786,6 +1796,7 @@ async fn unchanged_placement_cause_with_moved_inventory_attaches_one_incident_ac
         rearmed: None,
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         &db,
         "p",
         "proj",
@@ -1908,6 +1919,7 @@ async fn rowless_macos_death(db: &LocalDb, cause: &str, attempt: &str) -> DbResu
         rearmed: None,
     };
     record(
+        &cairn_core::checks_host::IssueFiling,
         db,
         "p",
         "proj",
@@ -2275,16 +2287,13 @@ fn run_nonces_and_harness_lines_leave_the_signature_wherever_they_appear() {
             assert!(huge.chars().count() <= 607, "{huge}");
             assert!(huge.ends_with('…'));
             assert_eq!(
-                cairn_core::execution::checks_main::failure_signature(&excerpt(
-                    7,
-                    &"界".repeat(500)
-                )),
+                cairn_checks::main_report::failure_signature(&excerpt(7, &"界".repeat(500))),
                 huge
             );
         }
     }
     assert_eq!(
-        cairn_core::execution::checks_main::failure_signature(
+        cairn_checks::main_report::failure_signature(
             "thread 't' (7) panicked at src/a.rs:1:2:\nexpected 3 rows, got 2\nleft: ignored"
         ),
         "expected 3 rows, got 2"

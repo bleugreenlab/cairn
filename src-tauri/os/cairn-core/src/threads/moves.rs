@@ -732,7 +732,7 @@ pub async fn deliver_move_notices(orch: &Orchestrator, db: &LocalDb, move_id: &s
     use crate::messages::delivery::{append_thread_message, ThreadSender};
     use crate::messages::reporters::THREAD_MOVES;
     for (recipient, content) in notices {
-        if !super::thread_is_active(db, &recipient)
+        if !cairn_core_base::threads::address::thread_is_active(db, &recipient)
             .await
             .unwrap_or(false)
         {

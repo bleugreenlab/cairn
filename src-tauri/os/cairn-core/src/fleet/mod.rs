@@ -242,8 +242,6 @@ pub enum DrainApplication {
     HeldWithoutMachine { reason: String },
 }
 
-pub(crate) use cairn_fleet::purpose::PURPOSE_OWES_DEATH;
-
 pub use cairn_fleet::runtime::ExecutorEnrollmentGate;
 
 pub type Fleet = cairn_fleet::Fleet<()>;

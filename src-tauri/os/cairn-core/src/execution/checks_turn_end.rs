@@ -63,7 +63,7 @@ pub struct WavePlan {
     pub unsupported:
         std::collections::BTreeMap<String, crate::config::project_settings::UnsupportedCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<crate::execution::checks::CheckCapture>,
+    pub capture: Option<cairn_checks::contract::CheckCapture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2346,9 +2346,9 @@ async fn run_turn_end_checks_inner(
             )
         }
         Err(
-            crate::execution::checks::CommitChecksContractError::Missing
-            | crate::execution::checks::CommitChecksContractError::NoChecks
-            | crate::execution::checks::CommitChecksContractError::Untrusted(_),
+            cairn_checks::contract::CommitChecksContractError::Missing
+            | cairn_checks::contract::CommitChecksContractError::NoChecks
+            | cairn_checks::contract::CommitChecksContractError::Untrusted(_),
         ) => {
             log::debug!(
                 "turn-end checks for job {}: commit {} declares no checks; nothing to run",
@@ -2666,7 +2666,7 @@ async fn run_turn_end_checks_inner(
         whole_suite_hashes,
         expected_toolchain,
         unsupported,
-        capture: Some(crate::execution::checks::CheckCapture::of(&capture)),
+        capture: Some(crate::execution::checks::manual::capture_of(&capture)),
         changed_paths: Some(changed.iter().map(|change| change.path.clone()).collect()),
         base_lint: base_findings
             .as_ref()
@@ -3496,7 +3496,7 @@ fn review_executor_pin_warning(
     orch: &Orchestrator,
     check: Option<&crate::config::project_settings::CheckCommand>,
 ) -> Option<String> {
-    crate::execution::checks::unknown_executor_name_warning(
+    cairn_checks::check_placement::unknown_executor_name_warning(
         &orch.fleet,
         check.and_then(|check| check.executor.as_ref()),
     )

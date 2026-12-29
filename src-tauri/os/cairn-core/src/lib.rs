@@ -46,10 +46,12 @@ pub mod scratch;
 pub mod sessions;
 pub mod standing_grants;
 pub use cairn_symbols::symbols;
+#[doc(hidden)]
+#[doc(hidden)]
+pub mod checks_host;
 #[cfg(test)]
 mod execution_output_tests;
 pub mod teardown;
-#[doc(hidden)]
 pub mod tenet_host;
 pub mod threads;
 pub mod todos;

@@ -10,7 +10,7 @@ pub use cairn_checks::incident_evidence::{
     OPEN_INCIDENT_ISSUE_SQL, OPEN_REPAIR_SQL,
 };
 use cairn_checks::incident_evidence::{
-    enqueued_incident_uri, pending_incident_keys, persist_incident_intents,
+    enqueued_incident_uri, pending_incident_keys, persist_incident_intents, IncidentLink,
 };
 use cairn_checks::incident_evidence::{
     issue_accepts_evidence, linked_target_conn, open_identity_incident_conn, OpenIdentityIncident,
@@ -23,13 +23,6 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnec
 use cairn_db::turso::params;
 
 const NEW_ISSUES_PER_PASS: usize = 10;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct IncidentLink {
-    pub issue_uri: String,
-    pub created: bool,
-}
 
 #[doc(hidden)]
 pub async fn ingest(

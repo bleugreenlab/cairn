@@ -362,7 +362,10 @@ note: function defined here
     #[tokio::test]
     async fn main_compile_evidence_withdraws_unstarted_review_lanes_and_rearms_them_after_repair() {
         use cairn_checks::board::CheckStatusBoard;
+        use cairn_checks::cadence_rows::CadenceLane;
         use cairn_checks::failure::CheckExecutionFailure;
+        use cairn_checks::main_cadence::{try_report_lane, Attempted};
+        use cairn_checks::main_report::{CadenceRow, CadenceVerdict, LaneVerdict};
         use cairn_config::project_source::ConfigRevision;
         use cairn_core::config::project_settings::CheckResourceClass;
         use cairn_core::execution::cache::{InfraScopes, SealedCheckCoordinate};
@@ -375,9 +378,6 @@ note: function defined here
         use cairn_core::execution::checks::{
             CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckFailureKind,
             CheckGroupCompletion, CheckProducer, PlannedCheckBatchItem, PlannedCheckRequest,
-        };
-        use cairn_core::execution::checks_main::{
-            try_report_lane, Attempted, CadenceLane, CadenceRow, CadenceVerdict, LaneVerdict,
         };
         use cairn_core::execution::selection::{CheckPlan, CheckScope};
         use cairn_core::internal::fleet::{CoreFleetExt, DispatchFleetExt, TestingFleetExt};
@@ -712,7 +712,7 @@ note: function defined here
             plan_audit: None,
         };
         try_report_lane(
-            &orch,
+            &orch.checks_host(),
             &db,
             "p",
             "cairn",

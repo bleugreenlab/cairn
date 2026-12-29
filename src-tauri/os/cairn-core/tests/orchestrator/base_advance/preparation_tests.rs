@@ -78,10 +78,9 @@ async fn a_check_waits_for_a_sibling_preparation_holding_the_branch() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn requested_capture_reads_original_head_when_retirement_wins_before_install() {
+    use cairn_checks::contract::RevisionAuthority;
     use cairn_core::issues::status::revocation_store_lock_with;
-    use cairn_core::runs::branch::{
-        capture_revision, CapturePurpose, RevisionAuthority, TypedRevision,
-    };
+    use cairn_core::runs::branch::{capture_revision, CapturePurpose, TypedRevision};
 
     let h = harness_or_skip!("prep_retirement_race");
     h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
@@ -1793,7 +1792,8 @@ async fn an_arrival_after_settlement_prepares_again() {
 
 #[tokio::test]
 async fn preparation_futures_stay_small() {
-    use cairn_core::runs::branch::{CapturePurpose, RevisionAuthority, TypedRevision};
+    use cairn_checks::contract::RevisionAuthority;
+    use cairn_core::runs::branch::{CapturePurpose, TypedRevision};
     use cairn_core::stack_headroom::assert_state;
 
     // WHY: Debug future layouts differ by platform; these ceilings guard stack usage, not exact sizes.

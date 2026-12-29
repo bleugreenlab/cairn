@@ -16,7 +16,11 @@ pub(super) fn record_check_interruptions<'a>(
     claim: &'a cairn_core_base::storage::check_lane_adoptions::Claim,
     checks: &'a [String],
 ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
-    Box::pin(crate::execution::checks_main::record_adoption_interruptions(db, claim, checks))
+    Box::pin(async move {
+        let boot = crate::checks_host::restart_stamp();
+        cairn_checks::main_cadence::record_adoption_interruptions(db, claim, checks, boot.as_ref())
+            .await
+    })
 }
 
 #[doc(hidden)]

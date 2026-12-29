@@ -2477,7 +2477,8 @@ fn checks_at(
     store: &Path,
     commit: &str,
 ) -> Result<HashMap<String, CheckCommand>, String> {
-    use crate::execution::checks::{parse_commit_checks_contract, CommitChecksContractError};
+    use crate::execution::checks::parse_commit_checks_contract;
+    use cairn_checks::contract::CommitChecksContractError;
     let resolved = crate::config::project_source::resolve(
         source,
         crate::config::project_source::Revision::At {

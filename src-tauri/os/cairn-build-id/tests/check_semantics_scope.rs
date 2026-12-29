@@ -14,10 +14,6 @@ const NOT_CHECK_SEMANTICS: &[(&str, &str)] = &[
         "projection and display of recorded verdicts",
     ),
     (
-        "os/cairn-core/src/execution/checks_main.rs",
-        "main-health scheduling and incidents, not verdict production",
-    ),
-    (
         "os/cairn-core/src/execution/checks_base.rs",
         "base attribution of failures already recorded",
     ),

@@ -215,8 +215,8 @@ pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
                     .fleet
                     .is_check_adoption_reloaded(&(request_id.clone(), attempt_id.clone()))
             {
-                if let Err(error) = crate::execution::checks_main::try_lose_adoption(
-                    orch,
+                if let Err(error) = cairn_checks::main_cadence::try_lose_adoption(
+                    &orch.checks_host(),
                     &claim,
                     &checks,
                     "boot preload failed; the fleet cancelled it",

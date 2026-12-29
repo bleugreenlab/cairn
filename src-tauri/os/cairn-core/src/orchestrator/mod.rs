@@ -1566,7 +1566,7 @@ pub struct Orchestrator {
     review_log_generations: Arc<Mutex<HashMap<String, ReviewLogGeneration>>>,
     recent_turn_end_check_requests: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     #[doc(hidden)]
-    pub main_cadence: Arc<Mutex<crate::execution::checks_main::CadenceSlots>>,
+    pub main_cadence: Arc<Mutex<cairn_checks::main_cadence::CadenceSlots>>,
     pub(crate) artifact_revisions: Arc<crate::execution::artifact_revisions::RevisionDeliveries>,
     write_checks_in_flight: Arc<Mutex<HashMap<String, usize>>>,
     pub lane_claims: Arc<crate::execution::lane_claims::LaneClaims>,
@@ -3756,7 +3756,7 @@ impl Orchestrator {
     pub fn spawn_main_cadence_boot(&self) {
         let orch = self.clone();
         cairn_common::task::spawn(async move {
-            crate::execution::checks_main::arm_at_boot(&orch).await;
+            cairn_checks::main_cadence::arm_at_boot(&orch.checks_host()).await;
         });
         let orch = self.clone();
         cairn_common::task::spawn(async move {
@@ -3765,7 +3765,7 @@ impl Orchestrator {
     }
 
     pub fn main_cadence_backstop_wired(&self) -> bool {
-        crate::execution::checks_main::backstop::wired(self)
+        cairn_checks::main_cadence::backstop::wired(&self.checks_host())
     }
 
     pub fn spawn_publications_boot(&self) {
@@ -3795,7 +3795,7 @@ impl Orchestrator {
             // WHY: what follows waits for the catch-up so it reads the base tip the
             // runner just brought current.
             orch.search().start(&orch).await;
-            crate::execution::checks_main::origin_observed(&orch).await;
+            cairn_checks::main_cadence::origin_observed(&orch.checks_host()).await;
             cairn_fleet::project_services::sources::start_project_launch_services(&orch).await;
             crate::orchestrator::base_branch_sync::spawn_base_branch_poll(&orch);
             crate::orchestrator::wakes::evaluate_pending_rebuild_wakes(&orch).await;

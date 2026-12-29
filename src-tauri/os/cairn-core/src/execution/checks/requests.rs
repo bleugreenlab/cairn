@@ -767,7 +767,7 @@ pub async fn file_authenticated_check_request(
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RequestCacheProvenance {
     pub(super) caller: crate::runs::branch::RequestedCacheCaller,
-    pub(super) filing_capture: Option<super::manual::CheckCapture>,
+    pub(super) filing_capture: Option<cairn_checks::contract::CheckCapture>,
 }
 
 async fn file_requested_with_caller(
@@ -828,7 +828,7 @@ async fn file_requested(
             caller: *caller,
             filing_capture: match &revision {
                 ManualCheckRevision::Captured(captured) => {
-                    Some(super::manual::CheckCapture::of(captured))
+                    Some(crate::execution::checks::manual::capture_of(captured))
                 }
                 _ => None,
             },
@@ -885,7 +885,7 @@ async fn validate_filing_placement(
     suite: &str,
     revision: &ManualCheckRevision,
 ) -> Result<(), String> {
-    use crate::runs::branch::RevisionAuthority;
+    use cairn_checks::contract::RevisionAuthority;
     if let Some(refusal) = spec.placement.as_ref().and_then(|pin| {
         crate::execution::check_placement::unknown_request_pin(pin, |name| {
             orch.fleet.unknown_executor_name_diagnostic(name)
@@ -966,8 +966,8 @@ async fn validate_filing_placement(
             match contract {
                 Ok(contract) => Ok(Some(contract.contract.checks)),
                 Err(
-                    super::CommitChecksContractError::Missing
-                    | super::CommitChecksContractError::NoChecks,
+                    cairn_checks::contract::CommitChecksContractError::Missing
+                    | cairn_checks::contract::CommitChecksContractError::NoChecks,
                 ) => Ok(None),
                 Err(error) => Err(error.manual_diagnostic(&commit)),
             }
@@ -1040,7 +1040,7 @@ async fn managed_owner(
     subject_job_id: &str,
     revision: &ManualCheckRevision,
 ) -> Option<String> {
-    use crate::runs::branch::RevisionAuthority;
+    use cairn_checks::contract::RevisionAuthority;
     Some(match revision {
         ManualCheckRevision::OwnHead => subject_job_id.to_string(),
         ManualCheckRevision::Managed(typed) => match &typed.authority {
@@ -3707,7 +3707,7 @@ pub mod testing {
         suite: &str,
         coordinate: &Coordinate,
         device_id: &str,
-        filing_capture: Option<super::super::CheckCapture>,
+        filing_capture: Option<cairn_checks::contract::CheckCapture>,
     ) -> Result<Accepted, String> {
         let provenance = RequestCacheProvenance {
             caller: crate::runs::branch::RequestedCacheCaller::Operator {

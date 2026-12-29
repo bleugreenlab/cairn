@@ -5373,9 +5373,9 @@ async fn executor_page(
                     {
                         rendered.push_str(&parked);
                     }
-                    rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_adoptions(orch, &executor.name));
-                    rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_restart_streaks(
-                        orch,
+                    rendered.push_str(&cairn_checks::main_cadence::render_machine_adoptions(&orch.checks_host(), &executor.name));
+                    rendered.push_str(&cairn_checks::main_cadence::render_machine_restart_streaks(
+                        &orch.checks_host(),
                         &executor.health.identity.executor_id,
                     ));
                     rendered.push_str(&crate::executors::render_blocked_questions(
@@ -5538,7 +5538,7 @@ async fn executor_page(
                     if let Err(error) = incidents {
                         rendered.push_str(&format!("\nAbsence incident history unavailable: {error}\n"));
                     }
-                    rendered.push_str(&cairn_core::internal::execution::checks_main::render_machine_adoptions(orch, &name));
+                    rendered.push_str(&cairn_checks::main_cadence::render_machine_adoptions(&orch.checks_host(), &name));
                     rendered.push_str(&crate::executors::render_blocked_questions(
                         &orch.fleet.blocked_questions(Some(&remote.executor_id), captured_at),
                         None,

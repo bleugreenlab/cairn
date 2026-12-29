@@ -138,7 +138,7 @@ fn pure_branch_read_resolution_never_repairs_names() {
         ),
         (
             "async fn resolve_default_for_read(",
-            "enum RevisionAuthority {",
+            "struct TypedRevision {",
         ),
         (
             "async fn resolve_read_in_project(",

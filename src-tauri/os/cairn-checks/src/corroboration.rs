@@ -1,4 +1,5 @@
 use crate::main_bouts::short_commit;
+use crate::main_report::{host, BoundEnding, CadenceRow, Failure};
 use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use std::collections::{HashMap, HashSet};
@@ -116,6 +117,47 @@ pub struct ReportSubject<'a> {
     pub host: &'a str,
     pub commit: &'a str,
     pub reference: &'a str,
+}
+
+impl<'a> From<&'a CadenceRow> for Subject<'a> {
+    fn from(row: &'a CadenceRow) -> Self {
+        Self {
+            executor_id: row.executor_id.as_deref(),
+            commit: &row.commit,
+            ran_at_ms: row.ran_at_ms,
+        }
+    }
+}
+
+impl<'a> From<&'a CadenceRow> for SightingSubject<'a> {
+    fn from(row: &'a CadenceRow) -> Self {
+        Self {
+            id: &row.id,
+            commit: &row.commit,
+            ran_at_ms: row.ran_at_ms,
+            governing_revision: row.governing_revision.as_ref(),
+        }
+    }
+}
+
+impl<'a> From<&'a CadenceRow> for ReportSubject<'a> {
+    fn from(row: &'a CadenceRow) -> Self {
+        Self {
+            host: host(row),
+            commit: &row.commit,
+            reference: &row.reference,
+        }
+    }
+}
+
+pub fn hold_reason(failure: Option<&Failure>, on_host: bool) -> Option<HoldReason> {
+    if on_host {
+        Some(HoldReason::HostCondition)
+    } else if failure.is_some_and(|failure| failure.ending == Some(BoundEnding::Timeout)) {
+        Some(HoldReason::Duration)
+    } else {
+        None
+    }
 }
 
 const SIGHTED: &str = "(o.commit_sha = ?5
@@ -572,5 +614,26 @@ mod tests {
             ),
             Decision::Released(Release::Superseded(newer_red))
         );
+    }
+
+    #[test]
+    fn only_a_duration_or_a_host_condition_waits() {
+        let vitest = Failure::from_excerpt(
+            "TIMEOUT: vitest terminated this test at its timeout bound (testTimeout/hookTimeout in vitest.config.ts, or the test's own)\nran 14991 ms before termination",
+        );
+        let liveness = Failure::from_excerpt(
+            "admission: no progress within 30s on 2 runtime worker(s): the admission gate never answered",
+        );
+        let refused = Failure::from_excerpt(
+            "no colocated executor is configured, enrolled, or being supervised",
+        );
+        for failure in [&vitest, &liveness] {
+            assert_eq!(
+                hold_reason(Some(failure), false),
+                Some(HoldReason::Duration),
+                "{failure:?}"
+            );
+        }
+        assert_eq!(hold_reason(Some(&refused), false), None);
     }
 }

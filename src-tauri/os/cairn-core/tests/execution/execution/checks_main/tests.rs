@@ -1,3 +1,13 @@
+use super::{cadence_db, count_rows, notifying_orchestrator};
+use cairn_checks::cadence_rows::*;
+use cairn_checks::contract::CommitChecksContract;
+use cairn_checks::contract::CommitChecksContractError;
+use cairn_checks::contract::NO_VERDICT_SUPPRESSED;
+use cairn_checks::corroboration;
+use cairn_checks::main_ancestry::*;
+use cairn_checks::main_bouts::{self as bouts, short_commit, Bracket, BracketMerge};
+use cairn_checks::main_cadence::*;
+use cairn_checks::main_report::*;
 use cairn_config::project_source::ConfigRevision;
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::check_parsers::PLAN_AUDIT_EXIT_CODE;
@@ -6,10 +16,6 @@ use cairn_core::execution::checks::host_ended_compile_specimens::{
     COMPILE_ERROR_TAIL, DISK_FULL_TAIL, KILLED_RMCP_TAIL, MIRROR_WRITE_DENIED_TAIL,
 };
 use cairn_core::execution::checks::CheckFailureKind;
-use cairn_core::execution::checks::CommitChecksContract;
-use cairn_core::execution::checks::CommitChecksContractError;
-use cairn_core::execution::checks::NO_VERDICT_SUPPRESSED;
-use cairn_core::execution::checks_main::*;
 use cairn_core::internal::fleet::{CheckAdoptionsFleetInternal as _, HealthFleetExt as _};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
@@ -753,9 +759,9 @@ fn cadence_adoption_reserves_running_awaiting_and_joined_claims_before_startup()
     for state in ["running", "awaiting_adoption", "joined"] {
         let claim = adoption_claim(state);
         let mut slots = CadenceSlots::default();
-        assert!(slots.adopt(&claim, 0, 3 * HOUR));
+        assert!(slots.adopt(&claim, 0, None, 3 * HOUR));
         assert!(
-            slots.adopt(&claim, 0, 3 * HOUR),
+            slots.adopt(&claim, 0, None, 3 * HOUR),
             "reserving the same identity is idempotent"
         );
         assert!(!slots.offer(&lane, &tip("p", "startup-tip"), Trigger::Startup, 4 * HOUR));
@@ -797,7 +803,7 @@ async fn cadence_adoption_failed_thread_write_remains_retryable_not_quiet() {
     };
     let attempted = Attempted::default();
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -820,7 +826,7 @@ async fn cadence_adoption_failed_thread_write_remains_retryable_not_quiet() {
         ).await.unwrap();
     for _ in 0..2 {
         let error = try_report_lane(
-            &orch,
+            &orch.checks_host(),
             &db,
             "p",
             "cairn",
@@ -848,7 +854,7 @@ async fn cadence_adoption_failed_thread_write_remains_retryable_not_quiet() {
     .await
     .unwrap();
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -878,7 +884,7 @@ async fn cadence_adoption_failed_thread_write_remains_retryable_not_quiet() {
     .await
     .unwrap();
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -985,7 +991,7 @@ fn cadence_adoption_joined_waiter_selects_its_item_not_the_grants_initiator() {
     assert_eq!(indices, vec![1]);
     assert!(verify_adoption_inputs(&claim, indices[0], "original-inputs").is_ok());
     let mut slots = CadenceSlots::default();
-    assert!(slots.adopt(&claim, indices[0], 3 * HOUR));
+    assert!(slots.adopt(&claim, indices[0], None, 3 * HOUR));
     assert_eq!(slots.in_flight("p").unwrap().lanes[0].check, "rust-tests");
     waiter.item_index = 0;
     assert!(cadence_waiter_indices(&claim, &[waiter]).is_err());
@@ -1024,7 +1030,7 @@ fn cadence_adoption_validates_each_multicheck_item_and_rejects_changed_hashes() 
     assert_eq!(cadence_claim_check(&claim, 1).unwrap(), "lint");
     assert!(verify_adoption_inputs(&claim, 1, "lint-inputs").is_ok());
     let mut slots = CadenceSlots::default();
-    assert!(slots.adopt(&claim, 1, 3 * HOUR));
+    assert!(slots.adopt(&claim, 1, None, 3 * HOUR));
     assert_eq!(slots.in_flight("p").unwrap().lanes[0].check, "lint");
     assert!(verify_adoption_inputs(&claim, 2, "absent").is_err());
     claim.check_names.clear();
@@ -1152,7 +1158,7 @@ async fn failed_preload_recovery(result_first: bool, reject_loss: bool) {
     } else {
         let mut boot = cairn_common::task::spawn({
             let orch = orch.clone();
-            async move { adopt_at_boot(&orch).await }
+            async move { adopt_at_boot(&orch.checks_host()).await }
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut boot)
@@ -1193,7 +1199,7 @@ async fn failed_preload_recovery(result_first: bool, reject_loss: bool) {
             .unwrap();
     } else {
         assert_eq!(adopt(&orch, result).await, Adoption::Unclaimed);
-        adopt_at_boot(&orch).await;
+        adopt_at_boot(&orch.checks_host()).await;
     }
     let lost = check_lane_adoptions::lookup(&db, &claim.request_id, &claim.attempt_id)
         .await
@@ -1346,7 +1352,11 @@ async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan
         .attach_unreported_machine_for_test(&claim.executor_id);
     let lane = linux_lane();
     if !before_boot_scan {
-        assert!(orch.main_cadence.lock().unwrap().adopt(&claim, 0, 3 * HOUR));
+        assert!(orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .adopt(&claim, 0, None, 3 * HOUR));
         assert!(
             take_interruptions(&db).await.unwrap().is_empty(),
             "startup has already drained interruptions before this late loss"
@@ -1433,7 +1443,7 @@ async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan
     }
     assert_eq!(cancels, 1);
     if before_boot_scan {
-        adopt_at_boot(&orch).await;
+        adopt_at_boot(&orch.checks_host()).await;
         assert!(orch.main_cadence.lock().unwrap().in_flight("p").is_none());
         let repairs = take_interruptions(&db).await.unwrap();
         assert_eq!(
@@ -1454,9 +1464,14 @@ async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan
         )
         .await
         .unwrap();
-        try_lose_adoption(&orch, &claim, std::slice::from_ref(&lane.check), &error)
-            .await
-            .unwrap();
+        try_lose_adoption(
+            &orch.checks_host(),
+            &claim,
+            std::slice::from_ref(&lane.check),
+            &error,
+        )
+        .await
+        .unwrap();
         assert!(
             frames.try_recv().is_err(),
             "already-lost recovery does not release twice"
@@ -1501,12 +1516,12 @@ async fn fleet_loss_recovery(pending_bind: bool, removed: bool, before_boot_scan
         citation
     };
     assert_eq!(citation.commit, claim.commit_sha);
-    acknowledge_interruption(&db, "p", &citation, true).await;
+    acknowledge_interruption(&db, "p", &citation, true, None).await;
     assert!(
         take_interruptions(&db).await.unwrap().is_empty(),
         "a subsequent boot must not discover a stale repair and phantom rearm"
     );
-    adopt_at_boot(&orch).await;
+    adopt_at_boot(&orch.checks_host()).await;
     assert!(take_interruptions(&db).await.unwrap().is_empty());
 }
 
@@ -1553,7 +1568,11 @@ async fn cadence_adoption_loss_is_durable_and_cited_only_once() {
     check_lane_adoptions::insert_waiter(&db, &unresolved)
         .await
         .unwrap();
-    assert!(orch.main_cadence.lock().unwrap().adopt(&claim, 0, 3 * HOUR));
+    assert!(orch
+        .main_cadence
+        .lock()
+        .unwrap()
+        .adopt(&claim, 0, None, 3 * HOUR));
     let lane = linux_lane();
     assert!(!orch.main_cadence.lock().unwrap().offer(
         &lane,
@@ -1562,7 +1581,13 @@ async fn cadence_adoption_loss_is_durable_and_cited_only_once() {
         4 * HOUR
     ));
     let cause = "fedora's first report generation 9 omitted remote-request and resent no result";
-    lose_adoption(&orch, &claim, std::slice::from_ref(&lane.check), cause).await;
+    lose_adoption(
+        &orch.checks_host(),
+        &claim,
+        std::slice::from_ref(&lane.check),
+        cause,
+    )
+    .await;
     let lost = check_lane_adoptions::lookup(&db, &claim.request_id, &claim.attempt_id)
         .await
         .unwrap()
@@ -1608,7 +1633,7 @@ async fn cadence_adoption_loss_is_durable_and_cited_only_once() {
         .unwrap()
         .take_interruption("p", &lane)
         .is_none());
-    acknowledge_interruption(&db, "p", &interrupted, true).await;
+    acknowledge_interruption(&db, "p", &interrupted, true, None).await;
     assert!(take_interruptions(&db).await.unwrap().is_empty());
 }
 
@@ -1647,7 +1672,7 @@ fn a_lane_ended_by_the_restart_reads_as_cancelled_never_as_a_death() {
 
 #[test]
 fn an_intentional_cancel_is_withdrawn_never_a_death_or_a_restart() {
-    use cairn_core::execution::checks::ManualCheckNoVerdict;
+    use cairn_checks::contract::ManualCheckNoVerdict;
     use cairn_fleet::execution_lifetime::CancelCause;
     let no_verdict = |kind: &str| ManualCheckNoVerdict {
         kind: kind.into(),
@@ -1767,7 +1792,7 @@ async fn a_withdrawn_rearm_keeps_its_restart_citation_and_tells_no_one() {
         slots.bouts.armed("p", "testing", lane.key(), "commit");
     }
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -1815,7 +1840,7 @@ async fn restart_cancels_and_genuine_deaths_still_report_as_before() {
         let (orch, db, lane) = (orch.clone(), db.clone(), lane.clone());
         async move {
             try_report_lane(
-                &orch,
+                &orch.checks_host(),
                 &db,
                 "p",
                 "cairn",
@@ -1917,7 +1942,7 @@ async fn an_operator_cancel_files_nothing_and_wakes_no_one() {
         orch.fleet.runner_stopping_since(),
     );
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -2573,7 +2598,7 @@ async fn every_reader_answers_the_same_once_plain_passes_leave_the_rows() {
             "rust-tests",
             "linux",
             &[],
-            &first,
+            (&first).into(),
             &held,
             &names,
         )
@@ -4079,7 +4104,7 @@ async fn sightings_leave_out_other_architectures_in_rows_and_in_pass_sets() {
                 "rust-tests",
                 "linux",
                 &counts,
-                subject,
+                subject.into(),
                 &["a"],
                 names,
             )
@@ -4288,12 +4313,25 @@ async fn main_cadence_steers_as_a_mutable_reporter_not_the_operator() {
     cairn_attention::wakes::mute(&db, "thread-job", "peer", None, None, None, None, "agent")
         .await
         .unwrap();
-    cairn_attention::wakes::subscribe(&db, "thread-job", "peer", Some(REPORTER_URI), None, "agent")
-        .await
-        .unwrap();
-    try_deliver(&orch, &db, "p", "testing", "main rust-tests is red")
-        .await
-        .unwrap();
+    cairn_attention::wakes::subscribe(
+        &db,
+        "thread-job",
+        "peer",
+        Some("cairn://reporters/main-cadence"),
+        None,
+        "agent",
+    )
+    .await
+    .unwrap();
+    try_deliver(
+        &orch.checks_host(),
+        &db,
+        "p",
+        "testing",
+        "main rust-tests is red",
+    )
+    .await
+    .unwrap();
     let directs = db.query_all(
             "SELECT urgency FROM messages WHERE channel_type='direct' AND sender_name='main cadence'",
             (), |row| row.opt_text(0),
@@ -4327,7 +4365,7 @@ async fn main_cadence_steers_as_a_mutable_reporter_not_the_operator() {
         &db,
         "thread-job",
         "peer",
-        Some(REPORTER_URI),
+        Some("cairn://reporters/main-cadence"),
         None,
         None,
         None,
@@ -4335,9 +4373,15 @@ async fn main_cadence_steers_as_a_mutable_reporter_not_the_operator() {
     )
     .await
     .unwrap();
-    try_deliver(&orch, &db, "p", "testing", "main is still red")
-        .await
-        .unwrap();
+    try_deliver(
+        &orch.checks_host(),
+        &db,
+        "p",
+        "testing",
+        "main is still red",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         cadence_messages(&db).await.len(),
         2,
@@ -4390,7 +4434,7 @@ async fn an_armed_lane_is_told_in_its_bout_passive_unless_something_changed() {
         async move {
             let commit = row.commit.clone();
             try_report_lane(
-                orch,
+                &orch.checks_host(),
                 db,
                 "p",
                 "cairn",
@@ -4438,7 +4482,7 @@ async fn an_armed_lane_is_told_in_its_bout_passive_unless_something_changed() {
                 .lock()
                 .unwrap()
                 .lane_finished("p", lane, 0);
-            deliver_bouts(orch, "p").await;
+            deliver_bouts(&orch.checks_host(), "p").await;
         }
     };
 
@@ -4593,8 +4637,8 @@ async fn restart_cancels_across_boots_are_one_streak_until_a_complete_row() {
         slots.set_restart_streak(streak.clone());
         slots.interrupted("p", second.clone());
     }
-    restart_streaks::announce_rise(&orch, &db, "p", &lane).await;
-    restart_streaks::announce_rise(&orch, &db, "p", &lane).await;
+    restart_streaks::announce_rise(&orch.checks_host(), &db, "p", &lane).await;
+    restart_streaks::announce_rise(&orch.checks_host(), &db, "p", &lane).await;
     let posted = cadence_messages(&db).await;
     assert_eq!(posted.len(), 1, "{posted:#?}");
     assert_eq!(
@@ -4604,7 +4648,7 @@ async fn restart_cancels_across_boots_are_one_streak_until_a_complete_row() {
     );
 
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -4633,7 +4677,7 @@ async fn restart_cancels_across_boots_are_one_streak_until_a_complete_row() {
         .unwrap()
         .interrupted("p", second.clone());
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -4658,7 +4702,7 @@ async fn restart_cancels_across_boots_are_one_streak_until_a_complete_row() {
     );
     answered.platform = "macos".into();
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -4709,7 +4753,7 @@ async fn a_cancel_the_boot_could_not_count_is_counted_by_the_next_boot() {
         .unwrap()
         .interrupted("p", cancel.clone());
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -4791,7 +4835,7 @@ async fn a_covering_row_retires_a_cancel_it_could_not_count() {
     );
     covering.platform = "macos".into();
     answer_by_covering_row(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         &lane,
@@ -4820,7 +4864,7 @@ async fn an_adoption_lost_after_the_boot_scan_is_counted_in_its_streak() {
         .await
         .unwrap();
     try_lose_adoption(
-        &orch,
+        &orch.checks_host(),
         &claim,
         std::slice::from_ref(&lane.check),
         "machine omitted the request",
@@ -4841,7 +4885,7 @@ async fn an_adoption_lost_after_the_boot_scan_is_counted_in_its_streak() {
         .is_some());
 
     try_report_lane(
-        &orch,
+        &orch.checks_host(),
         &db,
         "p",
         "cairn",
@@ -4861,13 +4905,16 @@ async fn an_adoption_lost_after_the_boot_scan_is_counted_in_its_streak() {
         "the report consumed the citation"
     );
     counted(restart_streaks::load_all(&db).await.unwrap());
-    let line = &restart_streak_lines(&orch, "p")[0];
+    let line = &restart_streak_lines(&orch.checks_host(), "p")[0];
     assert!(
-        render_machine_restart_streaks(&orch, "remote").contains(line.as_str()),
+        render_machine_restart_streaks(&orch.checks_host(), "remote").contains(line.as_str()),
         "the loss shows on the page of the machine that lost the pass"
     );
     assert_eq!(
-        render_machine_restart_streaks(&orch, cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
+        render_machine_restart_streaks(
+            &orch.checks_host(),
+            cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID
+        ),
         ""
     );
 }
@@ -4888,9 +4935,9 @@ async fn a_restart_streak_renders_on_main_cadence_and_on_its_machines_page() {
     .unwrap();
     orch.main_cadence.lock().unwrap().set_restart_streak(streak);
 
-    let lines = restart_streak_lines(&orch, "p");
+    let lines = restart_streak_lines(&orch.checks_host(), "p");
     assert_eq!(lines.len(), 1);
-    assert!(restart_streak_lines(&orch, "q").is_empty());
+    assert!(restart_streak_lines(&orch.checks_host(), "q").is_empty());
 }
 
 #[test]

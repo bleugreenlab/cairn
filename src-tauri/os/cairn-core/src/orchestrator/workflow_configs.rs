@@ -88,8 +88,8 @@ impl Orchestrator {
         })?;
         let publication = ProjectConfigStore::open(&self.config_dir, project_id)?
             .publish_file_effects(snapshot, principal, message, effects.to_vec())?;
-        crate::execution::checks_main::config_publication::published(
-            self,
+        cairn_checks::main_cadence::config_publication::published(
+            &self.checks_host(),
             project_id,
             &publication.before,
             publication.after.sha(),

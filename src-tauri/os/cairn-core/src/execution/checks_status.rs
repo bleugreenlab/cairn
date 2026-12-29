@@ -12,7 +12,6 @@ use crate::execution::check_parsers::{
 use crate::execution::checks::{
     check_input_hashes_under_semantics, head_verdicts, head_verdicts_conn,
     load_checks_contract_at_revision, whole_suite_input_hashes, ChangeBasis, CheckFailureKind,
-    CommitChecksContract, CommitChecksContractError,
 };
 use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
 use crate::execution::checks_turn_end::{
@@ -26,6 +25,7 @@ use crate::execution::selection::plan_checks;
 use crate::merge_requests::lane_snapshot::{classify_lane, incidents_for_reds};
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
+use cairn_checks::contract::{CommitChecksContract, CommitChecksContractError};
 use cairn_checks::render::{failed_annotation, format_check_duration, join_capped};
 pub use cairn_checks::verdict::*;
 use cairn_config::project_source::ConfigRevision;
@@ -3810,7 +3810,7 @@ pub mod projection_testing;
 #[cfg(test)]
 mod capture_provenance_tests {
     use super::*;
-    use crate::execution::checks::CheckCapture;
+    use cairn_checks::contract::CheckCapture;
 
     fn plan() -> WavePlan {
         WavePlan {
@@ -4008,7 +4008,7 @@ mod armed_merge_check_tests {
             partition,
             tests::{failures, main_row},
         };
-        use crate::execution::checks_main::BaseMatch;
+        use cairn_checks::cadence_rows::BaseMatch;
 
         let none = OpenTestIncidents::new();
         let open = OpenTestIncidents::from([(
@@ -4058,7 +4058,7 @@ mod armed_merge_check_tests {
             )
             .with_main_rates(Ok(HashMap::from([(
                 "a::test".to_string(),
-                crate::execution::checks_main::TestRate { red: 3, ran: 10 },
+                cairn_checks::cadence_rows::TestRate { red: 3, ran: 10 },
             )]))),
         );
         assert!(

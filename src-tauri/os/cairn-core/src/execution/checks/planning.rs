@@ -2747,7 +2747,10 @@ where
                                         observation.id
                                     );
                                     #[cfg(any(test, feature = "test-utils"))]
-                                    notify_adoption_retry(&observation.id, error);
+                                    cairn_checks::retry_probe::notify_adoption_retry(
+                                        &observation.id,
+                                        error,
+                                    );
                                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                                     continue;
                                 }
@@ -2855,7 +2858,9 @@ where
                                     source.id
                                 );
                                 #[cfg(any(test, feature = "test-utils"))]
-                                notify_adoption_retry(&source.id, &error);
+                                cairn_checks::retry_probe::notify_adoption_retry(
+                                    &source.id, &error,
+                                );
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                             }
                             Err(error) => {
@@ -2933,7 +2938,10 @@ where
                                     recorded.id
                                 );
                                 #[cfg(any(test, feature = "test-utils"))]
-                                notify_adoption_retry(&recorded.id, &error);
+                                cairn_checks::retry_probe::notify_adoption_retry(
+                                    &recorded.id,
+                                    &error,
+                                );
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                             }
                             Err(crate::execution::cache::ObservationWriteError::Refused(error)) => {
@@ -3210,21 +3218,6 @@ pub(super) fn record_unreadable_config_check(
             refusal.trim_end_matches('.')
         ),
     )
-}
-
-#[doc(hidden)]
-pub fn unknown_executor_name_warning(
-    fleet: &crate::fleet::Fleet,
-    selector: Option<&ExecutorSelector>,
-) -> Option<String> {
-    let name = selector?.name.as_deref().filter(|name| !name.is_empty())?;
-    fleet
-        .unknown_executor_name_diagnostic(name)
-        .map(configuration_error)
-}
-
-fn configuration_error(reason: impl std::fmt::Display) -> String {
-    format!("Configuration error: {reason}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3929,11 +3922,6 @@ pub fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTreeGateRes
 }
 
 impl CheckContractSnapshot {
-    #[cfg(test)]
-    pub(crate) fn whole_suite_for_test(&self) -> bool {
-        self.related.is_none()
-    }
-
     pub(crate) fn cadence_min_interval_ms(&self) -> Option<i64> {
         Some(
             self.configured_check
@@ -3942,24 +3930,6 @@ impl CheckContractSnapshot {
                 .min_interval
                 .as_ref()?
                 .as_millis(),
-        )
-    }
-
-    pub(crate) fn cadence_inputs_reusable(&self) -> bool {
-        self.context.cacheable
-    }
-
-    pub(crate) fn cadence_placement(
-        &self,
-    ) -> crate::execution::check_placement::EffectiveCheckPlacement {
-        self.placement.clone()
-    }
-
-    pub(crate) fn cadence_deferred(&self, fleet: &crate::fleet::Fleet) -> bool {
-        fleet.check_candidates_intentionally_held(
-            self.placement.selector.as_ref(),
-            &self.placement.verdict_platforms,
-            &[],
         )
     }
 }

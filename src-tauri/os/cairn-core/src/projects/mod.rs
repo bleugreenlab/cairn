@@ -55,7 +55,7 @@ async fn declared_checks_at_commit(
     branch: &str,
     commit: String,
 ) -> Result<DeclaredProjectChecks, String> {
-    use crate::execution::checks::CommitChecksContractError;
+    use cairn_checks::contract::CommitChecksContractError;
 
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await

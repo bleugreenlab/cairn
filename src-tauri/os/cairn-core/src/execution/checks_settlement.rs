@@ -1136,7 +1136,7 @@ mod tests {
     fn an_attributed_lane_names_the_row_it_was_compared_against() {
         use crate::execution::checks_base::partition;
         use crate::execution::checks_base::tests::{failures, main_row};
-        use crate::execution::checks_main::BaseMatch;
+        use cairn_checks::cadence_rows::BaseMatch;
         let base = "887889f3c6440000";
         let row = main_row(base, &[("a", "failed")]);
         let mut linux = lane("rust-tests", NodeCheckState::Failed);

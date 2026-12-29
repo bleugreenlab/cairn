@@ -1,17 +1,18 @@
-use super::corroboration::{self, Decision, HoldReason};
 use super::*;
-use crate::execution::main_incidents_store::{self, IncidentDraft};
-pub use cairn_checks::incident_attribution::*;
-pub use cairn_checks::incident_signatures::{
-    assertion_signature, digest, infrastructure_signature, names_identity,
+use crate::corroboration::{self, Decision, HoldReason};
+use crate::host::IncidentFiling;
+use crate::incident_attribution::*;
+use crate::incident_evidence::{pending_status, IncidentDraft};
+use crate::incident_signatures::{
+    assertion_signature, digest, disk_full, infrastructure_signature, lane_signature,
 };
-use cairn_checks::incident_signatures::{disk_full, lane_signature};
 use cairn_core_base::issues::authorship::IssueAuthorship;
 use cairn_core_base::storage::{DbError, DbResult};
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn record(
+    filing: &dyn IncidentFiling,
     db: &LocalDb,
     project: &str,
     key: &str,
@@ -40,7 +41,7 @@ pub async fn record(
             report.commit.unwrap_or("unresolved"), report.platform), String::new()),
     };
     let fallback = format!("cairn://p/{key}/{notify}");
-    let execution = crate::threads::active_thread_in_project(
+    let execution = cairn_core_base::threads::address::active_thread_in_project(
         db,
         project,
         &cairn_uri::ThreadHome::top("execution"),
@@ -102,7 +103,7 @@ pub async fn record(
                 report.check,
                 report.platform,
                 report.counts,
-                row,
+                row.into(),
                 &tests,
                 names,
             )
@@ -121,7 +122,7 @@ pub async fn record(
             (Some(row), Some(&reason)) => {
                 let decision = corroboration::decide(
                     reason,
-                    row,
+                    row.into(),
                     sightings
                         .get(test.as_str())
                         .map(Vec::as_slice)
@@ -134,17 +135,13 @@ pub async fn record(
                         continue;
                     }
                     Decision::Released(release) => {
-                        ledger.release(test, release, corroboration::report_subject(row));
+                        ledger.release(test, release, row.into());
                         continue;
                     }
                     Decision::Corroborated(_) | Decision::Uncorroborated(_) => {
-                        ledger.filed(test, &decision, corroboration::report_subject(row));
+                        ledger.filed(test, &decision, row.into());
                         Some((
-                            corroboration::filing_line(
-                                reason,
-                                &decision,
-                                corroboration::report_subject(row),
-                            ),
+                            corroboration::filing_line(reason, &decision, row.into()),
                             matches!(decision, Decision::Uncorroborated(_)),
                         ))
                     }
@@ -385,9 +382,10 @@ pub async fn record(
             draft.fingerprint
         ));
     }
-    let links =
-        main_incidents_store::ingest(db, project, drafts, authorship, report.now_ms / 1000).await?;
-    let pending = main_incidents_store::pending_status(db, project).await?;
+    let links = filing
+        .ingest(db, project, drafts, authorship, report.now_ms / 1000)
+        .await?;
+    let pending = pending_status(db, project).await?;
     let created: Vec<_> = links.iter().filter(|link| link.created).collect();
     let mut note = String::new();
     if !created.is_empty() {
@@ -397,7 +395,7 @@ pub async fn record(
         }
     }
     if let Some(row) = row {
-        note.push_str(&ledger.render(corroboration::report_subject(row)));
+        note.push_str(&ledger.render(row.into()));
     }
     if pending.count > 0 {
         note.push_str(&format!("\nIncident filing pending: {} retained evidence intents; the existing cadence retries them. Last filing error: {}.\n",

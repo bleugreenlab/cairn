@@ -1,5 +1,5 @@
-use cairn_core::internal::execution::checks_main::backstop::*;
-use cairn_core::internal::execution::checks_main::{arm_all_current, now_ms, Trigger};
+use cairn_checks::main_cadence::backstop::*;
+use cairn_checks::main_cadence::{arm_all_current, now_ms, Trigger};
 use cairn_core::internal::fleet::ColocatedFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -159,7 +159,7 @@ async fn the_getter_follows_the_live_loop() {
     let orch = orchestrator(&root).await;
     assert!(!orch.main_cadence_backstop_wired());
     let before = now_ms();
-    start(&orch).await;
+    start(&orch.checks_host()).await;
     assert!(orch.main_cadence_backstop_wired());
     let due = stored(&orch.db.local)
         .await
@@ -175,7 +175,7 @@ async fn the_getter_follows_the_live_loop() {
             .id()
     };
     let first = id(&orch);
-    start(&orch).await;
+    start(&orch.checks_host()).await;
     assert_eq!(id(&orch), first, "a live loop is never replaced");
     assert_eq!(stored(&orch.db.local).await, Some(due));
 
@@ -188,7 +188,7 @@ async fn the_getter_follows_the_live_loop() {
         .abort();
     until_finished(&orch).await;
     assert!(!orch.main_cadence_backstop_wired(), "an exited loop");
-    start(&orch).await;
+    start(&orch.checks_host()).await;
     assert_ne!(id(&orch), first, "an exited loop is restarted");
     assert!(orch.main_cadence_backstop_wired());
 
@@ -344,12 +344,13 @@ async fn an_overdue_runner_arms_every_project_through_the_production_scan() {
         );
         stop.send(()).unwrap();
     };
+    let host = &orch.checks_host();
     tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             schedule(
                 db,
                 || T0 + 2 * HOUR,
-                || arm_all_current(orch, Trigger::ScheduledBackstop.into()),
+                || arm_all_current(host, Trigger::ScheduledBackstop.into()),
                 |next| set_deadline(db, next),
                 QUICK,
                 async {

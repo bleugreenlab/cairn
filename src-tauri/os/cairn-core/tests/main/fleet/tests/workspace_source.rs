@@ -1,4 +1,5 @@
 use super::test_orchestrator;
+use cairn_checks::contract::CommitChecksContractError;
 use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, ExecutorConfig, MutationPolicy, RepositoryLocator,
 };
@@ -8,7 +9,7 @@ use cairn_config::library::{ListedStatus, Origin};
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::execution::checks::{
     checks_contract_at_commit, load_checks_contract_at_commit,
-    load_checks_contract_at_commit_detailed, CommitChecksContractError,
+    load_checks_contract_at_commit_detailed,
 };
 use cairn_core::internal::fleet::{DispatchFleetInternal, Fleet};
 use cairn_core::internal::orchestrator::Orchestrator;

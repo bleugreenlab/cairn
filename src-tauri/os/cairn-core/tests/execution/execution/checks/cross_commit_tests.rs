@@ -1,11 +1,11 @@
 use super::adoption_tests::{assert_no_release, batch_item, boot, claim, result, HeldConflict};
+use cairn_checks::retry_probe::observe_retry;
 use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, RepositoryLocator};
 use cairn_core::execution::cache::InfraScopes;
 use cairn_core::execution::checks::failure::check_result_from_delivery;
 use cairn_core::execution::checks::manual::{
     execute_check_contract, resolve_check_contract_at_commit, CheckRunProducer, CheckRunTarget,
 };
-use cairn_core::execution::checks::observe_retry;
 use cairn_core::execution::checks::planning::{run_planned_checks_with_board, CheckRunCommit};
 use cairn_core::execution::checks::{
     CheckAdoptionRecordingPlan, CheckConsumer, CheckExecMode, CheckProducer,
@@ -589,7 +589,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     assert_eq!(waiters.len(), 3);
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        cairn_core::execution::checks_main::adopt_check_batch(&restarted, &physical, waiters),
+        cairn_checks::main_cadence::adopt_check_batch(&restarted.checks_host(), &physical, waiters),
     )
     .await
     .expect("fresh replay must finish observation and cadence delivery");

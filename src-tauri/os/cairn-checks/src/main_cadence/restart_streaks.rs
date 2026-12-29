@@ -11,24 +11,15 @@ pub struct RestartStamp {
     pub source_commit: Option<String>,
 }
 
-impl RestartStamp {
-    pub(crate) fn current() -> Option<Self> {
-        crate::orchestrator::wakes::current_boot().map(|boot| Self {
-            build_id: boot.build_id.clone(),
-            source_commit: boot.source_commit.clone(),
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[doc(hidden)]
 pub struct RestartCancel {
-    pub(crate) stopped_at_ms: i64,
-    pub(crate) cancelled_commit: String,
+    pub stopped_at_ms: i64,
+    pub cancelled_commit: String,
     #[doc(hidden)]
     pub build_id: Option<String>,
-    pub(crate) source_commit: Option<String>,
+    pub source_commit: Option<String>,
     #[doc(hidden)]
     pub executor_id: Option<String>,
 }
@@ -36,9 +27,9 @@ pub struct RestartCancel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RestartStreak {
-    pub(crate) project_id: String,
-    pub(crate) check: String,
-    pub(crate) platform: String,
+    pub project_id: String,
+    pub check: String,
+    pub platform: String,
     #[doc(hidden)]
     pub cancels: Vec<RestartCancel>,
     #[doc(hidden)]
@@ -48,14 +39,14 @@ pub struct RestartStreak {
 }
 
 impl RestartStreak {
-    pub(super) fn key(&self) -> (String, LaneKey) {
+    pub fn key(&self) -> (String, LaneKey) {
         (
             self.project_id.clone(),
             (self.check.clone(), self.platform.clone()),
         )
     }
 
-    pub(crate) fn ran_on(&self, executor_id: &str) -> bool {
+    pub fn ran_on(&self, executor_id: &str) -> bool {
         self.cancels
             .iter()
             .any(|cancel| cancel.executor_id.as_deref() == Some(executor_id))
@@ -71,7 +62,7 @@ fn platform_label(platform: &str) -> &str {
     }
 }
 
-pub(crate) fn render(streak: &RestartStreak, now_ms: i64, names: ExecutorNames<'_>) -> String {
+pub fn render(streak: &RestartStreak, now_ms: i64, names: ExecutorNames<'_>) -> String {
     let unobserved = match &streak.last_complete {
         Some((commit, ran_at_ms)) => format!(
             "unobserved {} since `{}` (last complete row {})",
@@ -119,7 +110,7 @@ fn describe_cancel(cancel: &RestartCancel, names: ExecutorNames<'_>) -> String {
     )
 }
 
-pub(crate) fn escalation(streak: &RestartStreak, now_ms: i64, names: ExecutorNames<'_>) -> String {
+pub fn escalation(streak: &RestartStreak, now_ms: i64, names: ExecutorNames<'_>) -> String {
     let mut text = format!(
         "**MAIN CADENCE RESTART STREAK** — {}",
         render(streak, now_ms, names)
@@ -134,7 +125,7 @@ pub(crate) fn escalation(streak: &RestartStreak, now_ms: i64, names: ExecutorNam
     text
 }
 
-pub(crate) fn render_cleared(streak: &RestartStreak, row: &CadenceRow) -> String {
+pub fn render_cleared(streak: &RestartStreak, row: &CadenceRow) -> String {
     let count = streak.cancels.len();
     format!(
         "{} {} streak cleared: complete row {} on `{}` after {count} restart cancel{}.",
@@ -227,7 +218,7 @@ async fn store(db: &LocalDb, streak: &RestartStreak, now_ms: i64) -> Result<(), 
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn clear(
+pub async fn clear(
     db: &LocalDb,
     project_id: &str,
     check: &str,
@@ -250,14 +241,14 @@ pub(crate) async fn clear(
     Ok(Some(streak))
 }
 
-pub(super) async fn clear_lane(
-    orch: &Orchestrator,
+pub async fn clear_lane(
+    host: &Host,
     project_id: &str,
     lane: &CadenceLane,
 ) -> Option<RestartStreak> {
-    match clear(&orch.db.local, project_id, &lane.check, &lane.platform).await {
+    match clear(&host.dbs().local, project_id, &lane.check, &lane.platform).await {
         Ok(cleared) => {
-            orch.main_cadence
+            host.slots()
                 .lock()
                 .unwrap()
                 .restart_streaks
@@ -275,8 +266,8 @@ pub(super) async fn clear_lane(
     }
 }
 
-pub(super) async fn restore(orch: &Orchestrator, streak: RestartStreak) {
-    if let Err(error) = store(&orch.db.local, &streak, now_ms()).await {
+pub async fn restore(host: &Host, streak: RestartStreak) {
+    if let Err(error) = store(&host.dbs().local, &streak, now_ms()).await {
         log::warn!(
             "main cadence {} on {}: the restart streak whose clearing was not delivered could not be restored: {error}",
             streak.check,
@@ -284,7 +275,7 @@ pub(super) async fn restore(orch: &Orchestrator, streak: RestartStreak) {
         );
         return;
     }
-    orch.main_cadence.lock().unwrap().set_restart_streak(streak);
+    host.slots().lock().unwrap().set_restart_streak(streak);
 }
 
 async fn last_complete(
@@ -416,15 +407,15 @@ pub async fn transfer(
     .map_err(|error| error.to_string())
 }
 
-pub(super) async fn at_boot(
-    orch: &Orchestrator,
-    interrupted: &[(String, Interruption)],
-) -> Vec<RestartStreak> {
-    let boot = RestartStamp::current();
+pub async fn at_boot(host: &Host, interrupted: &[(String, Interruption)]) -> Vec<RestartStreak> {
+    let boot = host.boot();
     let now = now_ms();
     for (project_id, interruption) in interrupted {
-        let project_db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
-            .await
+        let project_db = match cairn_core_base::routing::owning_db_for_project(
+            host.dbs(),
+            project_id,
+        )
+        .await
         {
             Ok(db) => Some(db),
             Err(error) => {
@@ -437,7 +428,7 @@ pub(super) async fn at_boot(
             }
         };
         if let Err(error) = transfer(
-            &orch.db.local,
+            &host.dbs().local,
             project_db.as_deref(),
             project_id,
             interruption,
@@ -452,7 +443,7 @@ pub(super) async fn at_boot(
             );
         }
     }
-    match load_all(&orch.db.local).await {
+    match load_all(&host.dbs().local).await {
         Ok(streaks) => streaks,
         Err(error) => {
             log::warn!("main cadence: restart streaks could not be read, so none renders until the next boot: {error}");
@@ -461,8 +452,8 @@ pub(super) async fn at_boot(
     }
 }
 
-pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, platform: &str) {
-    let streak = match load(&orch.db.local, project_id, check, platform).await {
+pub async fn refresh(host: &Host, project_id: &str, check: &str, platform: &str) {
+    let streak = match load(&host.dbs().local, project_id, check, platform).await {
         Ok(Some(streak)) => streak,
         Ok(None) => return,
         Err(error) => {
@@ -473,11 +464,11 @@ pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, 
     let mut streak = streak;
     if streak.last_complete.is_none() {
         if let Ok(project_db) =
-            cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await
+            cairn_core_base::routing::owning_db_for_project(host.dbs(), project_id).await
         {
             if let Ok(Some(found)) = last_complete(&project_db, project_id, check, platform).await {
                 streak.last_complete = Some(found);
-                if let Err(error) = store(&orch.db.local, &streak, now_ms()).await {
+                if let Err(error) = store(&host.dbs().local, &streak, now_ms()).await {
                     log::warn!(
                         "main cadence {check} on {platform}: restart streak not updated: {error}"
                     );
@@ -485,18 +476,13 @@ pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, 
             }
         }
     }
-    orch.main_cadence.lock().unwrap().set_restart_streak(streak);
+    host.slots().lock().unwrap().set_restart_streak(streak);
 }
 
 #[doc(hidden)]
-pub async fn announce_rise(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    project_id: &str,
-    lane: &CadenceLane,
-) {
-    let Some(mut streak) = orch
-        .main_cadence
+pub async fn announce_rise(host: &Host, db: &LocalDb, project_id: &str, lane: &CadenceLane) {
+    let Some(mut streak) = host
+        .slots()
         .lock()
         .unwrap()
         .restart_streak(project_id, lane)
@@ -505,30 +491,26 @@ pub async fn announce_rise(
     else {
         return;
     };
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
     let text = escalation(&streak, now_ms(), &names);
-    if let Err(error) = try_deliver(orch, db, project_id, &lane.notify, &text).await {
+    if let Err(error) = try_deliver(host, db, project_id, &lane.notify, &text).await {
         log::warn!("main cadence: {text} Not posted, retried on the lane's next run: {error}");
         return;
     }
     streak.announced = streak.cancels.len();
-    if let Err(error) = store(&orch.db.local, &streak, now_ms()).await {
+    if let Err(error) = store(&host.dbs().local, &streak, now_ms()).await {
         log::warn!(
             "main cadence {} on {}: the escalation was posted but not marked, so it may post again: {error}",
             lane.check,
             lane.platform
         );
     }
-    orch.main_cadence.lock().unwrap().set_restart_streak(streak);
+    host.slots().lock().unwrap().set_restart_streak(streak);
 }
 
-pub(super) async fn forget_undeclared(
-    orch: &Orchestrator,
-    project_id: &str,
-    declared: &[CadenceLane],
-) {
-    let undeclared: Vec<RestartStreak> = orch
-        .main_cadence
+pub async fn forget_undeclared(host: &Host, project_id: &str, declared: &[CadenceLane]) {
+    let undeclared: Vec<RestartStreak> = host
+        .slots()
         .lock()
         .unwrap()
         .restart_streaks(project_id)
@@ -540,9 +522,9 @@ pub(super) async fn forget_undeclared(
         })
         .collect();
     for streak in undeclared {
-        match clear(&orch.db.local, project_id, &streak.check, &streak.platform).await {
+        match clear(&host.dbs().local, project_id, &streak.check, &streak.platform).await {
             Ok(_) => {
-                orch.main_cadence
+                host.slots()
                     .lock()
                     .unwrap()
                     .restart_streaks

@@ -1,3 +1,4 @@
+use cairn_checks::contract::{ExactRevisionKind, RevisionAuthority};
 use std::path::{Path, PathBuf};
 
 use cairn_db::turso::params;
@@ -146,7 +147,7 @@ pub(crate) async fn resolve_requested_check_project_caches(
     repository: &Path,
     commit: &str,
     request_id: &str,
-    capture: Option<&crate::execution::checks::CheckCapture>,
+    capture: Option<&cairn_checks::contract::CheckCapture>,
     caller: Option<&RequestedCacheCaller>,
 ) -> Result<Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>, String> {
     let capture = capture.filter(|capture| capture.head_after == commit);
@@ -782,36 +783,6 @@ async fn resolve_default_for_read(
                  from {commit_id} alone"
             );
             commit_id.to_string()
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[doc(hidden)]
-pub enum RevisionAuthority {
-    Managed {
-        branch: String,
-        owner_job_id: Option<String>,
-    },
-    Exact {
-        rev: String,
-        kind: ExactRevisionKind,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[doc(hidden)]
-pub enum ExactRevisionKind {
-    IntegrationBaseline,
-    Commit,
-    UnmanagedRef,
-}
-
-impl RevisionAuthority {
-    pub fn rev(&self) -> &str {
-        match self {
-            Self::Managed { branch, .. } => branch,
-            Self::Exact { rev, .. } => rev,
         }
     }
 }

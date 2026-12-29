@@ -1,11 +1,11 @@
+use cairn_checks::incident_evidence::IncidentLink;
 use cairn_checks::incident_sources::*;
 use cairn_core::execution::main_incidents_store::{
     compile_incident_owners_sql, drain_pending, filed_compile_observations,
     filed_observation_binds, ingest, open_filed_evidence_sql, open_identity_incident_sql,
-    open_test_incidents, pending_status, source_health, IncidentDraft, IncidentLink,
-    COVERING_GENERATION_SQL, FILED_COMPILE_OBSERVATION_SQL, ISSUE_RESOLUTION_SQL,
-    LEGACY_INFRASTRUCTURE_OWNER_SQL, LINKED_ISSUE_KEY_SQL, OPEN_REPAIR_SQL, SOURCE_GRACE_S,
-    SOURCE_STUCK_ATTEMPTS,
+    open_test_incidents, pending_status, source_health, IncidentDraft, COVERING_GENERATION_SQL,
+    FILED_COMPILE_OBSERVATION_SQL, ISSUE_RESOLUTION_SQL, LEGACY_INFRASTRUCTURE_OWNER_SQL,
+    LINKED_ISSUE_KEY_SQL, OPEN_REPAIR_SQL, SOURCE_GRACE_S, SOURCE_STUCK_ATTEMPTS,
 };
 use cairn_core_base::issues::authorship::IssueAuthorship;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt as _};

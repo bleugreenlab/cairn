@@ -19,7 +19,6 @@ use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::{
     check_platform_identity, check_toolchain_identity, is_base_relative,
     load_checks_contract_at_commit, replan_one_check, ChangeBasis, CheckChange,
-    CommitChecksContract,
 };
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
 use crate::execution::selection::{related_check_command, whole_suite_command};
@@ -27,6 +26,7 @@ use crate::issues::relations::{canonicalize_issue_uri, resolve_issue_uri};
 use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
 use crate::routes::{value_matches, FieldKind, TriggerClause};
+use cairn_checks::contract::CommitChecksContract;
 use cairn_core_base::jj::JjEnv;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 

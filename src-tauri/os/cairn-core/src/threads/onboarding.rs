@@ -20,7 +20,13 @@ pub async fn find(db: &LocalDb) -> Result<Option<Thread>, CairnError> {
         }
     }
     let home = cairn_uri::ThreadHome::top(THREAD_NAME.to_string());
-    let id = match super::active_thread_in_project(db, WORKSPACE_PROJECT_ID, &home).await? {
+    let id = match cairn_core_base::threads::address::active_thread_in_project(
+        db,
+        WORKSPACE_PROJECT_ID,
+        &home,
+    )
+    .await?
+    {
         Some(resolved) => Some(resolved.thread_id),
         None => super::oldest_open_thread(db, WORKSPACE_PROJECT_ID)
             .await?

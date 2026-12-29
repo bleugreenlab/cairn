@@ -186,7 +186,7 @@ async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
 }
 #[tokio::test]
 async fn only_a_managed_name_or_node_authorizes_preparation() {
-    use cairn_core::runs::branch::{ExactRevisionKind, RevisionAuthority};
+    use cairn_checks::contract::{ExactRevisionKind, RevisionAuthority};
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
         return;
     };
@@ -4122,9 +4122,7 @@ async fn requested_cache_provenance_survives_exact_commit_redrive() {
         "unit",
         &coordinate,
         "filing-device",
-        Some(cairn_core::execution::checks::manual::CheckCapture::of(
-            &captured,
-        )),
+        Some(cairn_core::execution::checks::manual::capture_of(&captured)),
     )
     .await
     .unwrap();

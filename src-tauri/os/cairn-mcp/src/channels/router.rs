@@ -444,9 +444,10 @@ impl ChannelRouter {
         else {
             return Ok(false);
         };
-        let Some(thread) = cairn_core::threads::active_thread_in_project(db, &project_id, &home)
-            .await
-            .map_err(|error| error.to_string())?
+        let Some(thread) =
+            cairn_core_base::threads::address::active_thread_in_project(db, &project_id, &home)
+                .await
+                .map_err(|error| error.to_string())?
         else {
             return Ok(false);
         };

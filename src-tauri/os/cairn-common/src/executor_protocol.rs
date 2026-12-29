@@ -12380,6 +12380,11 @@ pub struct LearnedResourceEstimate {
 /// output when a file or an environment had to be removed. The note travels in the
 /// output text every runner already reads. No message or field changes: an older
 /// executor still runs the environment as it was cloned, as it always has.
+///
+/// The main cadence and the restart interruptions it records now live beside the
+/// check store instead of in the runner's engine crate. The runner writes the same
+/// rows and submits the same cell requests, cancellations and acknowledgements, so
+/// an older executor receives every message in the form and order it does today.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

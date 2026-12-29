@@ -1,40 +1,14 @@
-use cairn_checks::corroboration::{plural, stamp};
-pub(crate) use cairn_checks::corroboration::{ExecutorNames, PER_TEST_WHOLE_SUITE};
-use cairn_checks::main_report::{
-    age, headline_clause, host, outcome_summary, render_still_held, MAX_CAUSE_CHARS,
-};
-pub use cairn_checks::main_report::{
-    bound_ending, classify_row, failure_signature, render_basis, render_report, row_diff,
-    row_moved, row_movement, same_configuration_for_host_inference, test_file, AuditFinding,
-    BoundEnding, CadenceReport, CadenceRow, CadenceVerdict, Comparison, Failure, HostCondition,
-    LaneVerdict, RowAudit, RowDiff, Span, TestOutcome, Unread, SILENCE_BOUND_MS,
-};
-
-use cairn_checks::main_ancestry::BRACKET_SCAN;
-pub use cairn_checks::main_ancestry::{first_parent_ancestry, MainChain};
-
-#[doc(hidden)]
-pub use cairn_checks::cadence_rows::*;
-
 #[doc(hidden)]
 pub mod backstop;
-pub use bouts::{short_commit, Bracket, BracketMerge};
-use bouts::{truncate, LaneKey};
-#[doc(hidden)]
-pub use cairn_checks::main_bouts as bouts;
 pub mod config_publication;
 #[doc(hidden)]
-pub mod corroboration;
-#[cfg(test)]
-mod dispatch_tests;
-mod incident_sources;
+pub mod incident_sources;
 #[doc(hidden)]
 pub mod incidents;
-mod pass_failure;
+#[doc(hidden)]
+pub mod pass_failure;
 #[doc(hidden)]
 pub mod restart_streaks;
-
-use crate::fleet::SelectionFleetInternal as _;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,35 +16,40 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
+use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 use cairn_config::project_source::ConfigRevision;
-use regex::Regex;
-
-use crate::execution::check_placement::CheckPlacementOverride;
-use crate::execution::checks::{
-    execute_adopted_check_item, execute_check_contract, CheckContractSnapshot, CheckFailureKind,
-    CheckRunProducer, CheckRunTarget, CommitChecksContract, CommitChecksContractError,
-    MAIN_CADENCE_STREAM_PREFIX, NO_VERDICT_SUPPRESSED,
-};
-use crate::fleet::PURPOSE_OWES_DEATH;
-use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{
     check_lane_adoptions::{self, Claim, Waiter},
     LocalDb, RowExt,
 };
+use cairn_fleet::check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
+use cairn_fleet::purpose::PURPOSE_OWES_DEATH;
+use regex::Regex;
 
+use crate::cadence_rows::*;
+use crate::check_placement::{unknown_executor_name_warning, CheckPlacementOverride};
+use crate::contract::{
+    CheckCapture, CommitChecksContract, CommitChecksContractError, ManualCheckNoVerdict,
+    NO_VERDICT_SUPPRESSED,
+};
+use crate::corroboration::{plural, stamp, ExecutorNames, PER_TEST_WHOLE_SUITE};
+use crate::failure::CheckFailureKind;
+use crate::host::{CadenceSource, Host, LaneDispatch, LaneFacts, LaneRequest, SealedLane};
+use crate::main_ancestry::{first_parent_ancestry, MainChain, BRACKET_SCAN};
+use crate::main_bouts::{self as bouts, short_commit, truncate, Bracket, BracketMerge, LaneKey};
+use crate::main_report::*;
+
+pub const MAIN_CADENCE_STREAM_PREFIX: &str = "main-cadence:";
 const SETTLE_WINDOW: Duration = Duration::from_secs(10);
 const BOOT_SETTLE_WINDOW: Duration = Duration::from_secs(60);
 #[doc(hidden)]
 pub const HEARTBEAT: Duration = Duration::from_secs(6 * 60 * 60);
 #[doc(hidden)]
 pub const OVERDUE_MS: i64 = 60 * 60 * 1000;
-const SENDER: &str = crate::messages::reporters::MAIN_CADENCE.name;
-#[doc(hidden)]
-pub const REPORTER_URI: &str = crate::messages::reporters::MAIN_CADENCE.uri;
 const MAIN_CADENCE_YIELD_MS: u64 = 5 * 60_000;
 const MAIN_CADENCE_ROW_FLOOR_MS: u64 = 30 * 60_000;
 
-pub(crate) fn cadence_owner(project_id: &str) -> String {
+pub fn cadence_owner(project_id: &str) -> String {
     format!("main:{project_id}")
 }
 
@@ -168,7 +147,7 @@ pub struct Tip {
     #[doc(hidden)]
     pub governing_revision: ConfigRevision,
     #[doc(hidden)]
-    pub cache_capture: Option<crate::execution::checks::CheckCapture>,
+    pub cache_capture: Option<CheckCapture>,
 }
 
 impl Tip {
@@ -213,10 +192,10 @@ pub struct LaneRun {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct AdoptedLane {
-    pub(crate) request_id: String,
-    pub(crate) machine: String,
-    pub(crate) adopted_at_unix_ms: i64,
-    pub(crate) awaiting_report: bool,
+    pub request_id: String,
+    pub machine: String,
+    pub adopted_at_unix_ms: i64,
+    pub awaiting_report: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,7 +266,8 @@ pub struct Standing {
     identity: String,
     reminds: bool,
     since_ms: i64,
-    woke_ms: i64,
+    #[doc(hidden)]
+    pub woke_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -300,7 +280,7 @@ pub struct Attempted {
     #[doc(hidden)]
     pub event_id: String,
     #[doc(hidden)]
-    pub consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
+    pub consumer_guard: Option<Arc<CheckConsumerGuard<()>>>,
 }
 
 impl Default for Attempted {
@@ -380,7 +360,13 @@ pub struct CadenceSlots {
 
 impl CadenceSlots {
     #[doc(hidden)]
-    pub fn adopt(&mut self, claim: &Claim, item_index: usize, boot_at: i64) -> bool {
+    pub fn adopt(
+        &mut self,
+        claim: &Claim,
+        item_index: usize,
+        governing_revision: Option<ConfigRevision>,
+        boot_at: i64,
+    ) -> bool {
         if cadence_claim_check(claim, item_index).is_err() {
             return false;
         }
@@ -406,16 +392,7 @@ impl CadenceSlots {
                     adopted_at_unix_ms: boot_at,
                     awaiting_report: true,
                 }),
-                governing_revision: claim
-                    .recording_plans
-                    .get(item_index)
-                    .and_then(|plan| {
-                        serde_json::from_value::<
-                                crate::execution::checks::CheckAdoptionRecordingPlan,
-                            >(plan.clone())
-                            .ok()
-                    })
-                    .map(|plan| plan.governing_revision),
+                governing_revision,
                 commit: claim.commit_sha.clone(),
                 independent: false,
                 armed_at_unix_ms: claim.granted_at_ms,
@@ -778,12 +755,12 @@ impl CadenceSlots {
     }
 }
 
-pub fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFlight> {
-    let mut flight = orch.main_cadence.lock().unwrap().in_flight(project_id)?;
+pub fn in_flight(host: &Host, project_id: &str) -> Option<InFlight> {
+    let mut flight = host.slots().lock().unwrap().in_flight(project_id)?;
     for lane in &mut flight.lanes {
         if let Some(adopted) = &mut lane.adopted {
             adopted.awaiting_report =
-                orch.fleet
+                host.fleet()
                     .purpose_owes(&cairn_fleet::purpose::PurposeKey::main_cadence(
                         project_id,
                         &lane.check,
@@ -824,13 +801,9 @@ pub fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
     ))
 }
 
-pub fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec<String> {
-    let streaks = orch
-        .main_cadence
-        .lock()
-        .unwrap()
-        .restart_streaks(project_id);
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+pub fn restart_streak_lines(host: &Host, project_id: &str) -> Vec<String> {
+    let streaks = host.slots().lock().unwrap().restart_streaks(project_id);
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
     let now = now_ms();
     streaks
         .iter()
@@ -838,9 +811,9 @@ pub fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec<String
         .collect()
 }
 
-pub fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &str) -> String {
-    let mut streaks: Vec<_> = orch
-        .main_cadence
+pub fn render_machine_restart_streaks(host: &Host, executor_id: &str) -> String {
+    let mut streaks: Vec<_> = host
+        .slots()
         .lock()
         .unwrap()
         .restart_streaks
@@ -852,7 +825,7 @@ pub fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &str) ->
         return String::new();
     }
     streaks.sort_by_key(restart_streaks::RestartStreak::key);
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
     let now = now_ms();
     let mut out = String::from(
         "## Main cadence restart-cancel streaks\n\nLanes whose passes on this machine runner restarts keep cancelling; each clears with the lane's next complete row.\n\n",
@@ -867,9 +840,9 @@ pub fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &str) ->
     out
 }
 
-pub fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> String {
-    let projects: BTreeSet<_> = orch
-        .main_cadence
+pub fn render_machine_adoptions(host: &Host, machine: &str) -> String {
+    let projects: BTreeSet<_> = host
+        .slots()
         .lock()
         .unwrap()
         .lanes
@@ -878,7 +851,7 @@ pub fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> String {
         .collect();
     let mut lines = String::new();
     for project in projects {
-        if let Some(flight) = in_flight(orch, &project) {
+        if let Some(flight) = in_flight(host, &project) {
             for lane in flight.lanes {
                 if lane
                     .adopted
@@ -899,19 +872,19 @@ pub fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> String {
     }
 }
 
-pub fn last_outcomes(orch: &Orchestrator, project_id: &str) -> Vec<LaneOutcome> {
-    orch.main_cadence.lock().unwrap().outcomes(project_id)
+pub fn last_outcomes(host: &Host, project_id: &str) -> Vec<LaneOutcome> {
+    host.slots().lock().unwrap().outcomes(project_id)
 }
 
-pub(crate) fn spawn(
-    orch: &Orchestrator,
+pub fn spawn(
+    host: &Host,
     project_id: String,
     repo_path: String,
     default_branch: String,
     trigger: Trigger,
 ) {
     arm(
-        orch,
+        host,
         project_id,
         repo_path,
         default_branch,
@@ -921,14 +894,14 @@ pub(crate) fn spawn(
 }
 
 fn arm(
-    orch: &Orchestrator,
+    host: &Host,
     project_id: String,
     repo_path: String,
     default_branch: String,
     reason: Reason,
     scope: LaneScope,
 ) {
-    let start = orch.main_cadence.lock().unwrap().request(
+    let start = host.slots().lock().unwrap().request(
         &project_id,
         &default_branch,
         reason,
@@ -938,7 +911,7 @@ fn arm(
     if !start {
         return;
     }
-    let orch = orch.clone();
+    let host = host.clone();
     cairn_common::task::spawn(async move {
         let (mut reason, mut scope) = (reason, scope);
         loop {
@@ -949,7 +922,7 @@ fn arm(
             };
             tokio::time::sleep(settle).await;
             attempt_pass(
-                &orch,
+                &host,
                 &project_id,
                 &repo_path,
                 &default_branch,
@@ -957,22 +930,19 @@ fn arm(
                 &scope,
             )
             .await;
-            let next = orch
-                .main_cadence
-                .lock()
-                .unwrap()
-                .finish(&project_id, now_ms());
+            let next = host.slots().lock().unwrap().finish(&project_id, now_ms());
             match next {
                 Some((next, next_scope)) => (reason, scope) = (next, next_scope),
                 None => break,
             }
         }
-        deliver_bouts(&orch, &project_id).await;
+        deliver_bouts(&host, &project_id).await;
     });
 }
 
-async fn attempt_pass(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn attempt_pass(
+    host: &Host,
     project_id: &str,
     repo_path: &str,
     default_branch: &str,
@@ -980,14 +950,14 @@ async fn attempt_pass(
     scope: &LaneScope,
 ) {
     let pass = cairn_common::task::spawn({
-        let orch = orch.clone();
+        let host = host.clone();
         let project_id = project_id.to_string();
         let repo_path = repo_path.to_string();
         let default_branch = default_branch.to_string();
         let scope = scope.clone();
         async move {
             run_pass(
-                &orch,
+                &host,
                 &project_id,
                 &repo_path,
                 &default_branch,
@@ -999,7 +969,7 @@ async fn attempt_pass(
     })
     .await;
     let PassFailure { cause, level } = match pass {
-        Ok(Ok(PassReach::Lanes)) => return pass_failure::recovered(orch, project_id).await,
+        Ok(Ok(PassReach::Lanes)) => return pass_failure::recovered(host, project_id).await,
         Ok(Ok(PassReach::NoLanes)) => return,
         Ok(Err(failure)) => failure,
         Err(join) => PassFailure::from(format!("the cadence pass panicked: {join}")),
@@ -1008,19 +978,19 @@ async fn attempt_pass(
         level,
         "main cadence pass for project {project_id} failed: {cause}"
     );
-    pass_failure::announce(orch, project_id, scope, &cause).await;
+    pass_failure::announce(host, project_id, scope, &cause).await;
 }
 
-fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, reason: Reason) {
-    let orch = orch.clone();
+fn start_lane(host: &Host, tip: Tip, lane: CadenceLane, reason: Reason) {
+    let host = host.clone();
     cairn_common::task::spawn(async move {
         let (mut tip, mut reason) = (tip, reason);
         loop {
             let run = cairn_common::task::spawn({
-                let orch = orch.clone();
+                let host = host.clone();
                 let tip = tip.clone();
                 let lane = lane.clone();
-                async move { run_lane(&orch, &tip, &lane, reason).await }
+                async move { run_lane(&host, &tip, &lane, reason).await }
             })
             .await;
             if let Err(join) = run {
@@ -1031,37 +1001,37 @@ fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, reason: Reason) 
                     lane.platform,
                     tip.project_id
                 );
-                announce_lane_death(&orch, &tip, &lane, cause).await;
+                announce_lane_death(&host, &tip, &lane, cause).await;
             }
-            if orch.fleet.runner_stopping_since().is_some() {
+            if host.fleet().runner_stopping_since().is_some() {
                 break;
             }
-            let next =
-                orch.main_cadence
-                    .lock()
-                    .unwrap()
-                    .lane_finished(&tip.project_id, &lane, now_ms());
+            let next = host
+                .slots()
+                .lock()
+                .unwrap()
+                .lane_finished(&tip.project_id, &lane, now_ms());
             match next {
                 Some((next, next_tip)) => (reason, tip) = (next, next_tip),
                 None => break,
             }
         }
-        deliver_bouts(&orch, &tip.project_id).await;
+        deliver_bouts(&host, &tip.project_id).await;
     });
 }
 
-pub(crate) async fn spawn_all_current(orch: &Orchestrator, reason: impl Into<Reason>) {
-    if let Err(error) = arm_all_current(orch, reason.into()).await {
+pub async fn spawn_all_current(host: &Host, reason: impl Into<Reason>) {
+    if let Err(error) = arm_all_current(host, reason.into()).await {
         log::warn!("main cadence project scan failed: {error}");
     }
 }
 
 #[doc(hidden)]
-pub async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), String> {
+pub async fn arm_all_current(host: &Host, reason: Reason) -> Result<(), String> {
     let mut failures = Vec::new();
-    for db in orch.db.all_dbs().await {
-        incident_sources::retry(orch, &db).await;
-        retry_incident_intents(orch, &db).await;
+    for db in host.dbs().all_dbs().await {
+        incident_sources::retry(host, &db).await;
+        retry_incident_intents(host, &db).await;
         let projects = db
             .query_all(
                 "SELECT id, repo_path, default_branch FROM projects WHERE repo_path != ''",
@@ -1072,61 +1042,57 @@ pub async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), 
         match projects {
             Ok(projects) => {
                 for (project_id, repo_path, stored_branch) in projects {
-                    let (default_branch, selected) =
-                        match crate::config::project_source_context::ProjectSourceContext::load_in(
-                            &db,
-                            &orch.config_dir,
-                            &project_id,
-                        )
+                    let (default_branch, selected) = match host
+                        .project_source(&db, &project_id)
                         .await
-                        {
-                            Ok(context) if context.is_workspace() => {
-                                let Some(branch) = stored_branch else {
-                                    continue;
-                                };
-                                let selected = match config_publication::reconcile(
-                                    orch,
-                                    &db,
-                                    &project_id,
-                                )
-                                .await
-                                {
-                                    Ok(Some(_)) => reason.join(Trigger::ConfigChanged.into()),
-                                    Ok(None) => reason,
-                                    Err(error) => {
-                                        log::error!(
+                    {
+                        Ok(context) if context.is_workspace() => {
+                            let Some(branch) = stored_branch else {
+                                continue;
+                            };
+                            let selected = match config_publication::reconcile(
+                                host,
+                                &db,
+                                &project_id,
+                            )
+                            .await
+                            {
+                                Ok(Some(_)) => reason.join(Trigger::ConfigChanged.into()),
+                                Ok(None) => reason,
+                                Err(error) => {
+                                    log::error!(
                                             "Workspace cadence reconciliation failed for {project_id}: {error}"
                                         );
-                                        reason
-                                    }
-                                };
-                                (branch, selected)
-                            }
-                            Ok(context) => {
-                                let branch = context.effective_live_default_branch(&orch.config_dir)
+                                    reason
+                                }
+                            };
+                            (branch, selected)
+                        }
+                        Ok(context) => {
+                            let branch = context.effective_live_default_branch()
                                     .unwrap_or_else(|error| {
                                         log::error!(
                                             "Cadence default branch unavailable for {project_id}: {error}"
                                         );
                                         context.stored_default_branch()
                                     });
-                                (branch, reason)
-                            }
-                            Err(error) => {
-                                log::error!(
-                                    "Cadence config source unavailable for {project_id}: {error}"
-                                );
-                                (
-                                    crate::config::project_settings::effective_default_branch(
-                                        None,
-                                        stored_branch.as_deref(),
-                                    ),
-                                    reason,
-                                )
-                            }
-                        };
+                            (branch, reason)
+                        }
+                        Err(error) => {
+                            log::error!(
+                                "Cadence config source unavailable for {project_id}: {error}"
+                            );
+                            (
+                                cairn_config::project_settings::effective_default_branch(
+                                    None,
+                                    stored_branch.as_deref(),
+                                ),
+                                reason,
+                            )
+                        }
+                    };
                     arm(
-                        orch,
+                        host,
                         project_id,
                         repo_path,
                         default_branch,
@@ -1171,22 +1137,26 @@ pub fn verify_adoption_inputs(claim: &Claim, index: usize, rebuilt: &str) -> Res
 }
 
 #[doc(hidden)]
-pub async fn lose_adoption(orch: &Orchestrator, claim: &Claim, checks: &[String], cause: &str) {
+pub async fn lose_adoption(host: &Host, claim: &Claim, checks: &[String], cause: &str) {
     loop {
-        match try_lose_adoption(orch, claim, checks, cause).await {
+        match try_lose_adoption(host, claim, checks, cause).await {
             Ok(()) => return,
             Err(error) => {
                 log::error!(
                     "main cadence adoption {} cannot durably record loss: {error}; retaining the debt and retrying",
                     claim.request_id
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(RETAINED_RESULT_RETRY).await;
             }
         }
     }
 }
 
-fn adoption_interruptions(claim: &Claim, checks: &[String]) -> Vec<Interruption> {
+fn adoption_interruptions(
+    claim: &Claim,
+    checks: &[String],
+    boot: Option<&restart_streaks::RestartStamp>,
+) -> Vec<Interruption> {
     checks
         .iter()
         .map(|check| Interruption {
@@ -1195,17 +1165,18 @@ fn adoption_interruptions(claim: &Claim, checks: &[String]) -> Vec<Interruption>
             commit: claim.commit_sha.clone(),
             stopped_at_unix_ms: claim.stopped_at_ms.unwrap_or(claim.updated_ms),
             executor_id: Some(claim.executor_id.clone()),
-            cancelled_by: restart_streaks::RestartStamp::current(),
+            cancelled_by: boot.cloned(),
         })
         .collect()
 }
 
-pub(crate) async fn record_adoption_interruptions(
+pub async fn record_adoption_interruptions(
     db: &LocalDb,
     claim: &Claim,
     checks: &[String],
+    boot: Option<&restart_streaks::RestartStamp>,
 ) -> Result<(), String> {
-    for interruption in adoption_interruptions(claim, checks) {
+    for interruption in adoption_interruptions(claim, checks, boot) {
         record_interruption(db, &claim.project_id, &interruption).await?;
         restart_streaks::record(db, None, &claim.project_id, &interruption, None, now_ms()).await?;
     }
@@ -1214,13 +1185,13 @@ pub(crate) async fn record_adoption_interruptions(
 
 #[doc(hidden)]
 pub async fn try_lose_adoption(
-    orch: &Orchestrator,
+    host: &Host,
     claim: &Claim,
     checks: &[String],
     cause: &str,
 ) -> Result<(), String> {
     let current =
-        check_lane_adoptions::lookup(&orch.db.local, &claim.request_id, &claim.attempt_id)
+        check_lane_adoptions::lookup(&host.dbs().local, &claim.request_id, &claim.attempt_id)
             .await
             .map_err(|error| error.to_string())?;
     if current
@@ -1232,10 +1203,11 @@ pub async fn try_lose_adoption(
     let already_lost = current
         .as_ref()
         .is_some_and(|current| current.state == "lost");
-    record_adoption_interruptions(&orch.db.local, claim, checks).await?;
+    let boot = host.boot();
+    record_adoption_interruptions(&host.dbs().local, claim, checks, boot.as_ref()).await?;
     if !already_lost {
         check_lane_adoptions::settle_failure(
-            &orch.db.local,
+            &host.dbs().local,
             &claim.request_id,
             &claim.attempt_id,
             "lost",
@@ -1244,21 +1216,21 @@ pub async fn try_lose_adoption(
         .await
         .map_err(|error| error.to_string())?;
     }
-    for interruption in adoption_interruptions(claim, checks) {
+    for interruption in adoption_interruptions(claim, checks, boot.as_ref()) {
         restart_streaks::refresh(
-            orch,
+            host,
             &claim.project_id,
             &interruption.check,
             &interruption.platform,
         )
         .await;
-        orch.main_cadence
+        host.slots()
             .lock()
             .unwrap()
             .interrupted(&claim.project_id, interruption);
     }
     if !already_lost {
-        orch.fleet
+        host.fleet()
             .cancel_adopted(&claim.request_id, &claim.attempt_id, &claim.executor_id);
     }
     let cause = current
@@ -1275,12 +1247,12 @@ pub async fn try_lose_adoption(
 }
 
 async fn adoption_tip(
-    orch: &Orchestrator,
+    host: &Host,
     claim: &Claim,
     index: usize,
 ) -> Result<(Tip, CadenceLane), String> {
     let check = cadence_claim_check(claim, index)?;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &claim.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(host.dbs(), &claim.project_id)
         .await
         .map_err(|e| e.to_string())?;
     let (repo_path, default_branch) = db
@@ -1294,22 +1266,14 @@ async fn adoption_tip(
         .into_iter()
         .next()
         .ok_or_else(|| format!("adoption project {} no longer exists", claim.project_id))?;
-    let recording = claim
-        .recording_plans
-        .get(index)
-        .ok_or("cadence adoption has no recording plan")?;
-    let recording: crate::execution::checks::CheckAdoptionRecordingPlan =
-        serde_json::from_value(recording.clone())
-            .map_err(|e| format!("invalid cadence recording plan: {e}"))?;
-    let governing_revision = recording.governing_revision;
+    let governing_revision = host.recorded_revision(claim, index)?;
     let question = match &governing_revision {
         ConfigRevision::WorkspaceCommit { sha, .. } => format!("{}:{sha}", claim.commit_sha),
         _ => claim.commit_sha.clone(),
     };
-    let declared = tip_lanes(&orch.main_cadence, &claim.project_id, &question, || {
-        crate::execution::checks::load_checks_contract_at_revision(
+    let declared = tip_lanes(host.slots(), &claim.project_id, &question, || {
+        host.checks_contract(
             &db,
-            &orch.config_dir,
             &claim.project_id,
             Path::new(&repo_path),
             &claim.commit_sha,
@@ -1326,10 +1290,10 @@ async fn adoption_tip(
                 check, claim.platform, claim.commit_sha
             )
         })?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(host.jj_binary_path(), host.config_dir());
     let repository = cairn_core_base::jj::coordinate_repository_with_default(
         &jj,
-        &orch.config_dir,
+        host.config_dir(),
         Path::new(&repo_path),
         Some(&default_branch),
     )?;
@@ -1367,14 +1331,15 @@ pub fn cadence_waiter_indices(claim: &Claim, waiters: &[Waiter]) -> Result<Vec<u
     Ok(indices.into_iter().collect())
 }
 
-fn reserve_adoption_slots(
-    orch: &Orchestrator,
-    claim: &Claim,
-    indices: &[usize],
-) -> Result<(), String> {
-    let mut slots = orch.main_cadence.lock().unwrap();
+fn reserve_adoption_slots(host: &Host, claim: &Claim, indices: &[usize]) -> Result<(), String> {
+    let mut slots = host.slots().lock().unwrap();
     for index in indices {
-        if !slots.adopt(claim, *index, now_ms()) {
+        if !slots.adopt(
+            claim,
+            *index,
+            host.recorded_revision(claim, *index).ok(),
+            now_ms(),
+        ) {
             return Err(format!(
                 "another physical request owns {} on {}",
                 claim.check_names[*index], claim.platform
@@ -1384,8 +1349,8 @@ fn reserve_adoption_slots(
     Ok(())
 }
 
-fn finish_adoption_slots(orch: &Orchestrator, claim: &Claim, indices: &[usize]) {
-    if orch.fleet.runner_stopping_since().is_some() {
+fn finish_adoption_slots(host: &Host, claim: &Claim, indices: &[usize]) {
+    if host.fleet().runner_stopping_since().is_some() {
         return;
     }
     for index in indices {
@@ -1394,7 +1359,7 @@ fn finish_adoption_slots(orch: &Orchestrator, claim: &Claim, indices: &[usize]) 
             (claim.check_names[*index].clone(), claim.platform.clone()),
         );
         let queued = {
-            let mut slots = orch.main_cadence.lock().unwrap();
+            let mut slots = host.slots().lock().unwrap();
             if !slots
                 .lanes
                 .get(&key)
@@ -1407,7 +1372,7 @@ fn finish_adoption_slots(orch: &Orchestrator, claim: &Claim, indices: &[usize]) 
         };
         if let Some((trigger, tip)) = queued {
             arm(
-                orch,
+                host,
                 tip.project_id,
                 tip.repo_path,
                 tip.default_branch,
@@ -1419,7 +1384,7 @@ fn finish_adoption_slots(orch: &Orchestrator, claim: &Claim, indices: &[usize]) 
 }
 
 #[doc(hidden)]
-pub async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<Waiter>) {
+pub async fn adopt_check_batch(host: &Host, claim: &Claim, waiters: Vec<Waiter>) {
     let indices = match cadence_waiter_indices(claim, &waiters) {
         Ok(indices) => indices,
         Err(error) => {
@@ -1428,7 +1393,7 @@ pub async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<
                 .filter(|w| w.consumer == "main_cadence")
                 .map(|w| w.check_name.clone())
                 .collect();
-            lose_adoption(orch, claim, &checks, &error).await;
+            lose_adoption(host, claim, &checks, &error).await;
             return;
         }
     };
@@ -1439,16 +1404,16 @@ pub async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<
         .iter()
         .map(|i| claim.check_names[*i].clone())
         .collect();
-    if let Err(error) = reserve_adoption_slots(orch, claim, &indices) {
-        lose_adoption(orch, claim, &checks, &error).await;
-        finish_adoption_slots(orch, claim, &indices);
+    if let Err(error) = reserve_adoption_slots(host, claim, &indices) {
+        lose_adoption(host, claim, &checks, &error).await;
+        finish_adoption_slots(host, claim, &indices);
         return;
     }
     let work = cairn_common::task::spawn({
-        let orch = orch.clone();
+        let host = host.clone();
         let claim = claim.clone();
         let indices = indices.clone();
-        async move { record_adopted_batch(&orch, &claim, &indices).await }
+        async move { record_adopted_batch(&host, &claim, &indices).await }
     })
     .await;
     let error = match work {
@@ -1457,18 +1422,14 @@ pub async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<
         Err(error) => Some(format!("cadence batch adopter panicked: {error}")),
     };
     if let Some(error) = error {
-        lose_adoption(orch, claim, &checks, &error).await;
+        lose_adoption(host, claim, &checks, &error).await;
     }
-    finish_adoption_slots(orch, claim, &indices);
+    finish_adoption_slots(host, claim, &indices);
 }
 
-async fn current_cadence_item_waiters(
-    orch: &Orchestrator,
-    claim: &Claim,
-    index: usize,
-) -> Vec<Waiter> {
+async fn current_cadence_item_waiters(host: &Host, claim: &Claim, index: usize) -> Vec<Waiter> {
     loop {
-        match check_lane_adoptions::waiters(&orch.db.local, &claim.request_id, &claim.attempt_id)
+        match check_lane_adoptions::waiters(&host.dbs().local, &claim.request_id, &claim.attempt_id)
             .await
         {
             Ok(waiters) => {
@@ -1482,26 +1443,22 @@ async fn current_cadence_item_waiters(
                     "cannot read current cadence consumers for {}: {error}; retaining the result and retrying",
                     claim.request_id
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(RETAINED_RESULT_RETRY).await;
             }
         }
     }
 }
 
-async fn record_adopted_batch(
-    orch: &Orchestrator,
-    claim: &Claim,
-    indices: &[usize],
-) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &claim.project_id)
+async fn record_adopted_batch(host: &Host, claim: &Claim, indices: &[usize]) -> Result<(), String> {
+    let db = cairn_core_base::routing::owning_db_for_project(host.dbs(), &claim.project_id)
         .await
         .map_err(|e| e.to_string())?;
     let mut cadence = Vec::new();
     for index in indices {
-        let (tip, lane) = adoption_tip(orch, claim, *index).await?;
+        let (tip, lane) = adoption_tip(host, claim, *index).await?;
         let contract =
-            resolve_lane_contract(orch, db.clone(), &tip.context(Trigger::Startup), &lane).await?;
-        verify_adoption_inputs(claim, *index, &contract.context.input_hash)?;
+            resolve_lane_contract(host, db.clone(), &tip.context(Trigger::Startup), &lane).await?;
+        verify_adoption_inputs(claim, *index, &contract.facts().input_hash)?;
         cadence.push((*index, tip, lane));
     }
     log::info!(
@@ -1514,11 +1471,11 @@ async fn record_adopted_batch(
     );
     let mut observations = Vec::new();
     for index in 0..claim.check_names.len() {
-        let result = execute_adopted_check_item(orch, db.clone(), claim, index).await?;
+        let result = host.record_adopted(db.clone(), claim, index).await?;
         if let Some(left) = result.left_running {
             for (_, tip, lane) in &cadence {
                 report_lane(
-                    orch,
+                    host,
                     &db,
                     &tip.project_id,
                     &tip.project_key,
@@ -1544,10 +1501,10 @@ async fn record_adopted_batch(
         })?;
         observations.push(id);
     }
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
     'cadence: for (index, tip, lane) in cadence {
         let row = loop {
-            if current_cadence_item_waiters(orch, claim, index)
+            if current_cadence_item_waiters(host, claim, index)
                 .await
                 .is_empty()
             {
@@ -1560,7 +1517,7 @@ async fn record_adopted_batch(
                         "adopted observation {} could not be read: {error}; retaining the debt and retrying before delivery",
                         observations[index]
                     );
-                    tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                    tokio::time::sleep(RETAINED_RESULT_RETRY).await;
                 }
             }
         };
@@ -1570,14 +1527,14 @@ async fn record_adopted_batch(
             ..Default::default()
         };
         loop {
-            if current_cadence_item_waiters(orch, claim, index)
+            if current_cadence_item_waiters(host, claim, index)
                 .await
                 .is_empty()
             {
                 continue 'cadence;
             }
             match try_report_lane(
-                orch,
+                host,
                 &db,
                 &tip.project_id,
                 &tip.project_key,
@@ -1594,19 +1551,19 @@ async fn record_adopted_batch(
                     log::error!(
                         "adopted cadence report failed: {error}; retaining the waiter and retrying before acknowledgement"
                     );
-                    tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                    tokio::time::sleep(RETAINED_RESULT_RETRY).await;
                 }
             }
         }
         let mut confirmed = HashSet::new();
         loop {
-            let pending = current_cadence_item_waiters(orch, claim, index)
+            let pending = current_cadence_item_waiters(host, claim, index)
                 .await
                 .into_iter()
                 .find(|waiter| !confirmed.contains(&waiter.consumer_ref));
             let Some(waiter) = pending else { break };
-            match orch
-                .fleet
+            match host
+                .fleet()
                 .deliver_check_waiter(&waiter, &observations[index])
                 .await
             {
@@ -1618,15 +1575,15 @@ async fn record_adopted_batch(
                         "could not durably deliver adopted cadence waiter {}: {error}; retaining the debt and retrying",
                         waiter.consumer_ref
                     );
-                    if let crate::execution::cache::ObservationWriteError::Refused(_) = &error {
+                    if let crate::cache::ObservationWriteError::Refused(_) = &error {
                         return Err(error.to_string());
                     }
                     #[cfg(any(test, feature = "test-utils"))]
-                    crate::execution::checks::notify_adoption_retry(
+                    crate::retry_probe::notify_adoption_retry(
                         &observations[index],
                         &error.to_string(),
                     );
-                    tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                    tokio::time::sleep(RETAINED_RESULT_RETRY).await;
                 }
             }
         }
@@ -1635,9 +1592,9 @@ async fn record_adopted_batch(
 }
 
 #[doc(hidden)]
-pub async fn adopt_at_boot(orch: &Orchestrator) {
-    orch.fleet.await_restart_adoptions_loaded().await;
-    let claims = match check_lane_adoptions::open(&orch.db.local).await {
+pub async fn adopt_at_boot(host: &Host) {
+    host.fleet().await_restart_adoptions_loaded().await;
+    let claims = match check_lane_adoptions::open(&host.dbs().local).await {
         Ok(claims) => claims,
         Err(error) => {
             log::error!(
@@ -1650,7 +1607,7 @@ pub async fn adopt_at_boot(orch: &Orchestrator) {
     for claim in claims {
         let waiters = loop {
             match check_lane_adoptions::waiters(
-                &orch.db.local,
+                &host.dbs().local,
                 &claim.request_id,
                 &claim.attempt_id,
             )
@@ -1662,20 +1619,20 @@ pub async fn adopt_at_boot(orch: &Orchestrator) {
                         "main cadence cannot read check adoption waiters for {}: {error}; retaining the debt and retrying",
                         claim.request_id
                     );
-                    tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                    tokio::time::sleep(RETAINED_RESULT_RETRY).await;
                 }
             }
         };
         match cadence_waiter_indices(&claim, &waiters) {
             Ok(indices) if !indices.is_empty() => {
                 let identity = (claim.request_id.clone(), claim.attempt_id.clone());
-                if !orch.fleet.is_check_adoption_reloaded(&identity) {
+                if !host.fleet().is_check_adoption_reloaded(&identity) {
                     let checks: Vec<_> = indices
                         .iter()
                         .map(|index| claim.check_names[*index].clone())
                         .collect();
                     lose_adoption(
-                        orch,
+                        host,
                         &claim,
                         &checks,
                         "boot preload failed; the fleet cancelled it",
@@ -1683,7 +1640,7 @@ pub async fn adopt_at_boot(orch: &Orchestrator) {
                     .await;
                     continue;
                 }
-                if let Err(error) = reserve_adoption_slots(orch, &claim, &indices) {
+                if let Err(error) = reserve_adoption_slots(host, &claim, &indices) {
                     log::error!("main cadence cannot reserve adopted lane: {error}");
                 }
                 batches.push((claim, waiters));
@@ -1695,17 +1652,17 @@ pub async fn adopt_at_boot(orch: &Orchestrator) {
                     .filter(|w| w.consumer == "main_cadence")
                     .map(|w| w.check_name.clone())
                     .collect();
-                lose_adoption(orch, &claim, &checks, &error).await;
+                lose_adoption(host, &claim, &checks, &error).await;
             }
         }
     }
     for (claim, waiters) in batches {
-        let orch = orch.clone();
+        let host = host.clone();
         cairn_common::task::spawn(async move {
-            adopt_check_batch(&orch, &claim, waiters).await;
+            adopt_check_batch(&host, &claim, waiters).await;
         });
     }
-    let db = orch.db.local.clone();
+    let db = host.dbs().local.clone();
     cairn_common::task::spawn(async move {
         if let Err(error) = check_lane_adoptions::prune(&db).await {
             log::warn!("check_lane_adoptions terminal-row pruning failed: {error}");
@@ -1713,9 +1670,9 @@ pub async fn adopt_at_boot(orch: &Orchestrator) {
     });
 }
 
-pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
-    adopt_at_boot(orch).await;
-    let interrupted = match read_interruptions(&orch.db.local).await {
+pub async fn arm_at_boot(host: &Host) {
+    adopt_at_boot(host).await;
+    let interrupted = match read_interruptions(&host.dbs().local).await {
         Ok(interrupted) => interrupted,
         Err(error) => {
             log::warn!(
@@ -1724,9 +1681,9 @@ pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
             Vec::new()
         }
     };
-    let streaks = restart_streaks::at_boot(orch, &interrupted).await;
+    let streaks = restart_streaks::at_boot(host, &interrupted).await;
     {
-        let mut slots = orch.main_cadence.lock().unwrap();
+        let mut slots = host.slots().lock().unwrap();
         for streak in streaks {
             slots.set_restart_streak(streak);
         }
@@ -1738,25 +1695,25 @@ pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
             slots.interrupted(&project_id, interruption);
         }
     }
-    spawn_all_current(orch, Trigger::Startup).await;
-    spawn_heartbeat(orch);
-    backstop::start(orch).await;
+    spawn_all_current(host, Trigger::Startup).await;
+    spawn_heartbeat(host);
+    backstop::start(host).await;
 }
 
-pub(crate) async fn origin_observed(orch: &Orchestrator) {
-    orch.main_cadence.lock().unwrap().origin_observed = true;
-    spawn_all_current(orch, Trigger::Startup).await;
+pub async fn origin_observed(host: &Host) {
+    host.slots().lock().unwrap().origin_observed = true;
+    spawn_all_current(host, Trigger::Startup).await;
 }
 
-pub(crate) fn spawn_heartbeat(orch: &Orchestrator) {
-    let orch = orch.clone();
+pub fn spawn_heartbeat(host: &Host) {
+    let host = host.clone();
     cairn_common::task::spawn(async move {
         let mut ticks =
             tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            spawn_all_current(&orch, Trigger::Heartbeat).await;
+            spawn_all_current(&host, Trigger::Heartbeat).await;
         }
     });
 }
@@ -1764,22 +1721,31 @@ pub(crate) fn spawn_heartbeat(orch: &Orchestrator) {
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct PassContext<'a> {
-    project_id: &'a str,
-    project_key: &'a str,
-    repo_path: &'a str,
-    default_branch: &'a str,
-    repository: &'a Path,
-    commit: &'a str,
+    #[doc(hidden)]
+    pub project_id: &'a str,
+    #[doc(hidden)]
+    pub project_key: &'a str,
+    #[doc(hidden)]
+    pub repo_path: &'a str,
+    #[doc(hidden)]
+    pub default_branch: &'a str,
+    #[doc(hidden)]
+    pub repository: &'a Path,
+    #[doc(hidden)]
+    pub commit: &'a str,
     #[doc(hidden)]
     pub governing_revision: &'a ConfigRevision,
-    cache_capture: Option<&'a crate::execution::checks::CheckCapture>,
+    #[doc(hidden)]
+    pub cache_capture: Option<&'a CheckCapture>,
     #[doc(hidden)]
     pub trigger: Trigger,
-    independent: bool,
+    #[doc(hidden)]
+    pub independent: bool,
 }
 
 #[derive(Debug, PartialEq)]
-enum PassReach {
+#[doc(hidden)]
+pub enum PassReach {
     Lanes,
     NoLanes,
 }
@@ -1787,7 +1753,8 @@ enum PassReach {
 #[derive(Debug, PartialEq)]
 #[doc(hidden)]
 pub struct PassFailure {
-    cause: String,
+    #[doc(hidden)]
+    pub cause: String,
     level: log::Level,
 }
 
@@ -1800,12 +1767,8 @@ impl From<String> for PassFailure {
     }
 }
 
-fn live_lanes(
-    context: &crate::config::project_source_context::ProjectSourceContext,
-    home: &Path,
-    scope: &LaneScope,
-) -> Result<Vec<CadenceLane>, String> {
-    let settings = context.live_config(home)?.settings_in_force()?;
+fn live_lanes(context: &dyn CadenceSource, scope: &LaneScope) -> Result<Vec<CadenceLane>, String> {
+    let settings = context.settings_in_force()?;
     Ok(settings
         .checks
         .as_ref()
@@ -1858,48 +1821,42 @@ where
     }
 }
 
-async fn run_pass(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn run_pass(
+    host: &Host,
     project_id: &str,
     repo_path: &str,
     default_branch: &str,
     reason: Reason,
     scope: &LaneScope,
 ) -> Result<PassReach, PassFailure> {
-    let source_db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let source_db = cairn_core_base::routing::owning_db_for_project(host.dbs(), project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let mut context = crate::config::project_source_context::ProjectSourceContext::load_in(
-        &source_db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await?;
-    let workspace_revision =
-        context
-            .workspace
-            .as_ref()
-            .map(|snapshot| ConfigRevision::WorkspaceCommit {
-                project_id: project_id.to_string(),
-                sha: snapshot.sha().to_string(),
-            });
+    let mut context = host.project_source(&source_db, project_id).await?;
+    let workspace_revision = context
+        .workspace_sha()
+        .map(|sha| ConfigRevision::WorkspaceCommit {
+            project_id: project_id.to_string(),
+            sha: sha.to_string(),
+        });
     let repo_root = PathBuf::from(repo_path);
-    let repository = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo_root);
+    let repository = cairn_core_base::jj::project_store_dir(host.config_dir(), &repo_root);
     let mut default_branch = if context.is_workspace() {
         default_branch.to_owned()
     } else {
-        context.effective_live_default_branch(&orch.config_dir)?
+        context.effective_live_default_branch()?
     };
-    let discovery = (!repository.exists()).then(|| live_lanes(&context, &orch.config_dir, scope));
+    let discovery = (!repository.exists()).then(|| live_lanes(context.as_ref(), scope));
     if matches!(&discovery, Some(Ok(lanes)) if lanes.is_empty()) {
         if let Some(ConfigRevision::WorkspaceCommit { sha, .. }) = &workspace_revision {
             if matches!(scope, LaneScope::All) {
-                let reader = orch.clone();
+                let reader = host.clone();
                 let root = repo_root.clone();
                 let coordinate = format!("refs/heads/{default_branch}^{{commit}}");
                 match tokio::task::spawn_blocking(move || {
                     reader
-                        .services
+                        .services()
                         .git
                         .rev_parse(&root, vec!["--verify".into(), coordinate])
                 })
@@ -1918,67 +1875,54 @@ async fn run_pass(
         }
         return Ok(PassReach::NoLanes);
     }
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(host.dbs(), project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let may_fetch = orch.main_cadence.lock().unwrap().origin_observed;
+    let may_fetch = host.slots().lock().unwrap().origin_observed;
     if !may_fetch {
         log::info!(
             "main cadence for project {project_id}: the startup catch-up has not observed origin yet; attesting the store's current {default_branch} without fetching"
         );
     } else {
-        if let Err(error) =
-            refresh_default_branch(orch, project_id, &repo_root, &default_branch).await
+        if let Err(error) = host
+            .refresh_default_branch(project_id, &repo_root, &default_branch)
+            .await
         {
             log::warn!(
                 "main cadence for project {project_id}: {error}; attesting the store's current {default_branch}"
             );
         }
         if !context.is_workspace() {
-            let current = crate::config::project_source_context::ProjectSourceContext::load_in(
-                &source_db,
-                &orch.config_dir,
-                project_id,
-            )
-            .await?;
-            if current.is_workspace() || current.checkout != context.checkout {
+            let current = host.project_source(&source_db, project_id).await?;
+            if current.is_workspace() || current.checkout() != context.checkout() {
                 return Err(
                     "project configuration source changed during cadence refresh"
                         .to_string()
                         .into(),
                 );
             }
-            default_branch = current.effective_live_default_branch(&orch.config_dir)?;
+            default_branch = current.effective_live_default_branch()?;
             context = current;
         }
     }
     let live_declares = !match discovery {
         Some(lanes) if !may_fetch => lanes,
-        _ => live_lanes(&context, &orch.config_dir, scope),
+        _ => live_lanes(context.as_ref(), scope),
     }
     .map_err(|error| format!("project configuration unavailable: {error}"))?
     .is_empty();
     let Some(captured) = pass_head(
-        &orch.main_cadence,
+        host.slots(),
         project_id,
         &default_branch,
         live_declares,
-        || {
-            crate::runs::branch::capture_default_check_revision(
-                orch,
-                project_id,
-                &repo_root,
-                &repository,
-                &default_branch,
-            )
-        },
+        || host.capture_default(project_id, &repo_root, &repository, &default_branch),
     )
     .await?
     else {
         return Ok(PassReach::NoLanes);
     };
-    let cache_capture =
-        (!context.is_workspace()).then(|| crate::execution::checks::CheckCapture::of(&captured));
+    let cache_capture = (!context.is_workspace()).then_some(captured.capture);
     let commit = captured.commit_id;
     let governing_revision =
         workspace_revision.unwrap_or_else(|| ConfigRevision::InTreeCommit(commit.clone()));
@@ -1986,15 +1930,8 @@ async fn run_pass(
         ConfigRevision::WorkspaceCommit { sha, .. } => format!("{commit}:{sha}"),
         _ => commit.clone(),
     };
-    let declared = tip_lanes(&orch.main_cadence, project_id, &question, || {
-        crate::execution::checks::load_checks_contract_at_revision(
-            &db,
-            &orch.config_dir,
-            project_id,
-            &repo_root,
-            &commit,
-            &governing_revision,
-        )
+    let declared = tip_lanes(host.slots(), project_id, &question, || {
+        host.checks_contract(&db, project_id, &repo_root, &commit, &governing_revision)
     })
     .await?;
     if let ConfigRevision::WorkspaceCommit { sha, .. } = &governing_revision {
@@ -2011,11 +1948,11 @@ async fn run_pass(
         return Ok(PassReach::NoLanes);
     }
     {
-        let mut slots = orch.main_cadence.lock().unwrap();
+        let mut slots = host.slots().lock().unwrap();
         slots.forget_undeclared_interruptions(project_id, &declared);
         slots.forget_undeclared_outcomes(project_id, &declared);
     }
-    restart_streaks::forget_undeclared(orch, project_id, &declared).await;
+    restart_streaks::forget_undeclared(host, project_id, &declared).await;
     let lanes: Vec<CadenceLane> = declared
         .into_iter()
         .filter(|lane| scope.includes(lane))
@@ -2027,7 +1964,7 @@ async fn run_pass(
         if matches!(scope, LaneScope::All) {
             let expected: Vec<_> = lanes.iter().map(|lane| lane.key()).collect();
             config_publication::prepare_lanes(&db, project_id, sha, &commit, &expected).await?;
-            if config_publication::settle(orch, &db, project_id).await? && !reason.independent {
+            if config_publication::settle(host, &db, project_id).await? && !reason.independent {
                 return Ok(PassReach::Lanes);
             }
         }
@@ -2044,13 +1981,9 @@ async fn run_pass(
     };
     let now = now_ms();
     for lane in lanes {
-        let start = orch
-            .main_cadence
-            .lock()
-            .unwrap()
-            .offer(&lane, &tip, reason, now);
+        let start = host.slots().lock().unwrap().offer(&lane, &tip, reason, now);
         if start {
-            start_lane(orch, tip.clone(), lane, reason);
+            start_lane(host, tip.clone(), lane, reason);
         }
     }
     Ok(PassReach::Lanes)
@@ -2100,109 +2033,7 @@ where
     }
 }
 
-async fn refresh_default_branch(
-    orch: &Orchestrator,
-    project_id: &str,
-    repo_root: &Path,
-    default_branch: &str,
-) -> Result<(), String> {
-    if orch.services.git.remote_get_url(repo_root).is_err() {
-        return Ok(());
-    }
-    crate::orchestrator::base_branch_sync::fetch_origin_serialized(
-        orch,
-        repo_root,
-        default_branch,
-        Some(crate::orchestrator::base_branch_sync::FetchRecord {
-            project_id,
-            source: crate::orchestrator::base_branch_sync::Source::Fetch,
-        }),
-    )
-    .await
-    .map_err(|error| format!("fetch failed: {error}"))?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_root);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let reservation = orch
-        .reserve_branches(
-            &store,
-            &[default_branch],
-            "main cadence canonical refresh",
-            crate::orchestrator::STORE_LOCK_TIMEOUT,
-        )
-        .await?;
-    let guard = orch
-        .acquire_jj_store_lock(
-            &store,
-            crate::orchestrator::StoreLockClass::Background,
-            "main cadence canonical refresh",
-        )
-        .await;
-    let _phase = guard.phase("main cadence canonical refresh");
-    orch.refuse_foreign_reservations(&guard, Some(&reservation))?;
-    let preserved = crate::orchestrator::branch_recovery::preserved_import_bookmarks(
-        orch,
-        &store,
-        &[default_branch],
-        &format!("Refreshing `{default_branch}` from origin for the main cadence"),
-    )
-    .await?;
-    let jj = jj.preserving_import_bookmarks(preserved);
-    cairn_core_base::jj::ensure_store_initialized_with_default(
-        &jj,
-        &store,
-        repo_root,
-        Some(default_branch),
-    )
-    .map_err(|error| format!("store init failed: {error}"))?;
-    guard
-        .branch_write_permit(
-            &db,
-            &reservation,
-            project_id,
-            default_branch,
-            crate::orchestrator::BatchAdmission::None,
-        )
-        .await?;
-    let (reconcile_store, reconcile_branch) = (store.clone(), default_branch.to_string());
-    let (guard, outcome) = orch
-        .bracket_store_mutation(
-            guard,
-            Some(&reservation),
-            db.clone(),
-            project_id,
-            move || {
-                cairn_core_base::jj::reconcile_tracked_bookmark(
-                    &jj,
-                    &reconcile_store,
-                    &reconcile_branch,
-                )
-                .map_err(|error| format!("bookmark reconcile failed: {error}"))
-            },
-        )
-        .await?;
-    crate::projects::crud::reconcile_recorded_default_branch(
-        orch,
-        &db,
-        project_id,
-        default_branch,
-        &guard,
-    )
-    .await;
-    drop(guard);
-    crate::orchestrator::stranded_checkout::observe_default(
-        orch,
-        project_id,
-        default_branch,
-        &outcome,
-    )
-    .await;
-    Ok(())
-}
-
-pub(crate) async fn project_key(db: &LocalDb, project_id: &str) -> Result<String, String> {
+pub async fn project_key(db: &LocalDb, project_id: &str) -> Result<String, String> {
     Ok(db
         .query_opt_text(
             "SELECT key FROM projects WHERE id = ?1",
@@ -2213,15 +2044,18 @@ pub(crate) async fn project_key(db: &LocalDb, project_id: &str) -> Result<String
         .unwrap_or_else(|| project_id.to_string()))
 }
 
-enum LaneAttempt {
+#[doc(hidden)]
+pub enum LaneAttempt {
     Deferred,
     CoolingDown,
     Covered(CadenceRow),
     Verdict(CadenceVerdict, Attempted),
 }
 
-async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, reason: Reason) {
-    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, &tip.project_id).await
+#[doc(hidden)]
+pub async fn run_lane(host: &Host, tip: &Tip, lane: &CadenceLane, reason: Reason) {
+    let db = match cairn_core_base::routing::owning_db_for_project(host.dbs(), &tip.project_id)
+        .await
     {
         Ok(db) => db,
         Err(error) => {
@@ -2235,18 +2069,19 @@ async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, reason: Re
         }
     };
     let context = &tip.context(reason);
-    let contract = resolve_lane_contract(orch, db.clone(), context, lane).await;
-    run_resolved_lane(orch, db, context, lane, contract).await;
+    let contract = resolve_lane_contract(host, db.clone(), context, lane).await;
+    run_resolved_lane(host, db, context, lane, contract).await;
 }
 
-async fn run_resolved_lane(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn run_resolved_lane(
+    host: &Host,
     db: Arc<LocalDb>,
     context: &PassContext<'_>,
     lane: &CadenceLane,
-    contract: Result<CheckContractSnapshot, String>,
+    contract: Result<Box<dyn SealedLane>, String>,
 ) {
-    let attempt = attempt_lane(orch, db.clone(), context, lane, contract).await;
+    let attempt = attempt_lane(host, db.clone(), context, lane, contract).await;
     if matches!(
         context.governing_revision,
         ConfigRevision::WorkspaceCommit { .. }
@@ -2254,13 +2089,13 @@ async fn run_resolved_lane(
         &attempt,
         LaneAttempt::Covered(_) | LaneAttempt::Verdict(CadenceVerdict::Complete(_), _)
     ) {
-        if let Err(error) = config_publication::settle(orch, &db, context.project_id).await {
+        if let Err(error) = config_publication::settle(host, &db, context.project_id).await {
             log::error!("Workspace main result recorded but scheduling intent retained: {error}");
         }
     }
     if matches!(attempt, LaneAttempt::Deferred) {
         if context.trigger == Trigger::Heartbeat {
-            tell_overdue_lane(orch, &db, context, lane).await;
+            tell_overdue_lane(host, &db, context, lane).await;
         }
         return;
     }
@@ -2268,10 +2103,10 @@ async fn run_resolved_lane(
         LaneAttempt::CoolingDown => {}
         LaneAttempt::Deferred => unreachable!("deferred lanes do not report"),
         LaneAttempt::Covered(row) => {
-            restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
-            replay_covered_incidents(orch, &db, context, lane, &row).await;
+            restart_streaks::announce_rise(host, &db, context.project_id, lane).await;
+            replay_covered_incidents(host, &db, context, lane, &row).await;
             let rearmed = {
-                let mut slots = orch.main_cadence.lock().unwrap();
+                let mut slots = host.slots().lock().unwrap();
                 slots.settled(
                     context.project_id,
                     LaneOutcome {
@@ -2287,7 +2122,7 @@ async fn run_resolved_lane(
                 slots.take_interruption(context.project_id, lane)
             };
             answer_by_covering_row(
-                orch,
+                host,
                 &db,
                 context.project_id,
                 lane,
@@ -2297,16 +2132,16 @@ async fn run_resolved_lane(
             )
             .await;
             if context.trigger == Trigger::Heartbeat {
-                tell_quiet_lane(orch, &db, context, lane, &row).await;
+                tell_quiet_lane(host, &db, context, lane, &row).await;
             }
         }
         LaneAttempt::Verdict(verdict, attempted) => {
-            restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
-            let verdict = cancelled_by_restart(verdict, orch.fleet.runner_stopping_since());
+            restart_streaks::announce_rise(host, &db, context.project_id, lane).await;
+            let verdict = cancelled_by_restart(verdict, host.fleet().runner_stopping_since());
             if matches!(verdict, CadenceVerdict::Death { .. }) {
-                rearm_on_debt_settlement(orch, context, lane);
+                rearm_on_debt_settlement(host, context, lane);
             }
-            report_live_lane(orch, &db, context, lane, verdict, &attempted).await;
+            report_live_lane(host, &db, context, lane, verdict, &attempted).await;
             drop(attempted.consumer_guard);
         }
     }
@@ -2314,7 +2149,7 @@ async fn run_resolved_lane(
 
 #[doc(hidden)]
 pub async fn answer_by_covering_row(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     lane: &CadenceLane,
@@ -2323,10 +2158,25 @@ pub async fn answer_by_covering_row(
     tip: &str,
 ) {
     if let Some(interruption) = rearmed {
-        if acknowledge_interruption(&orch.db.local, project_id, &interruption, true).await {
-            restart_streaks::refresh(orch, project_id, &lane.check, &lane.platform).await;
+        if acknowledge_interruption(
+            &host.dbs().local,
+            project_id,
+            &interruption,
+            true,
+            host.boot().as_ref(),
+        )
+        .await
+        {
+            restart_streaks::refresh(host, project_id, &lane.check, &lane.platform).await;
         } else {
-            acknowledge_interruption(&orch.db.local, project_id, &interruption, false).await;
+            acknowledge_interruption(
+                &host.dbs().local,
+                project_id,
+                &interruption,
+                false,
+                host.boot().as_ref(),
+            )
+            .await;
         }
         log::info!(
             "main cadence: {} is answered by {}, which already covers `{}`",
@@ -2335,9 +2185,9 @@ pub async fn answer_by_covering_row(
             short_commit(tip)
         );
     }
-    if let Some(cleared) = restart_streaks::clear_lane(orch, project_id, lane).await {
+    if let Some(cleared) = restart_streaks::clear_lane(host, project_id, lane).await {
         let line = restart_streaks::render_cleared(&cleared, row);
-        if let Err(error) = try_deliver(orch, db, project_id, &lane.notify, &line).await {
+        if let Err(error) = try_deliver(host, db, project_id, &lane.notify, &line).await {
             log::warn!("main cadence: {line} Not posted: {error}");
         }
     }
@@ -2349,7 +2199,7 @@ pub async fn main_cadence_delivery_requests(
     project: &str,
     lane: &CadenceLane,
     observation: &str,
-) -> Result<Vec<(String, String)>, crate::execution::cache::ObservationWriteError> {
+) -> Result<Vec<(String, String)>, crate::cache::ObservationWriteError> {
     let purpose =
         cairn_fleet::purpose::PurposeKey::main_cadence(project, &lane.check, &lane.platform)
             .to_string();
@@ -2369,11 +2219,11 @@ pub async fn main_cadence_delivery_requests(
         |row| Ok((row.text(0)?, row.text(1)?)),
     )
     .await
-    .map_err(crate::execution::cache::ObservationWriteError::from)
+    .map_err(crate::cache::ObservationWriteError::from)
 }
 
 async fn report_live_lane(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     context: &PassContext<'_>,
     lane: &CadenceLane,
@@ -2383,7 +2233,7 @@ async fn report_live_lane(
     let observation = verdict.row().map(|row| row.id.clone());
     let Some(observation) = observation else {
         report_lane(
-            orch,
+            host,
             db,
             context.project_id,
             context.project_key,
@@ -2398,7 +2248,7 @@ async fn report_live_lane(
     };
     loop {
         match try_report_lane(
-            orch,
+            host,
             db,
             context.project_id,
             context.project_key,
@@ -2415,7 +2265,7 @@ async fn report_live_lane(
                 log::error!(
                     "live cadence report failed: {error}; retaining its consumer until delivery"
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(RETAINED_RESULT_RETRY).await;
             }
         }
     }
@@ -2431,14 +2281,14 @@ async fn report_live_lane(
                 return guard.deliver(&observation).await;
             }
             for identity in main_cadence_delivery_requests(
-                &orch.db.local,
+                &host.dbs().local,
                 context.project_id,
                 lane,
                 &observation,
             )
             .await?
             {
-                orch.fleet
+                host.fleet()
                     .deliver_check_consumer(
                         &identity,
                         &lane.check,
@@ -2448,12 +2298,12 @@ async fn report_live_lane(
                     )
                     .await?;
             }
-            Ok::<_, crate::execution::cache::ObservationWriteError>(())
+            Ok::<_, crate::cache::ObservationWriteError>(())
         }
         .await;
         match delivered {
             Ok(()) => break,
-            Err(crate::execution::cache::ObservationWriteError::Refused(error)) => {
+            Err(crate::cache::ObservationWriteError::Refused(error)) => {
                 log::error!(
                     "live cadence delivery was refused: {error}; not retrying an immutable refusal"
                 );
@@ -2463,34 +2313,34 @@ async fn report_live_lane(
                 log::error!(
                     "could not confirm live cadence delivery: {error}; retaining its consumer and retrying"
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(RETAINED_RESULT_RETRY).await;
             }
         }
     }
 }
 
-fn rearm_on_debt_settlement(orch: &Orchestrator, context: &PassContext<'_>, lane: &CadenceLane) {
+fn rearm_on_debt_settlement(host: &Host, context: &PassContext<'_>, lane: &CadenceLane) {
     let key = cairn_fleet::purpose::PurposeKey::main_cadence(
         context.project_id,
         &lane.check,
         &lane.platform,
     );
-    if !orch.fleet.purpose_owes(&key) || !orch.main_cadence.lock().unwrap().watch_debt(&key) {
+    if !host.fleet().purpose_owes(&key) || !host.slots().lock().unwrap().watch_debt(&key) {
         return;
     }
-    let orch = orch.clone();
+    let host = host.clone();
     let project_id = context.project_id.to_string();
     let repo_path = context.repo_path.to_string();
     let default_branch = context.default_branch.to_string();
     let scope = LaneScope::lane(lane);
     cairn_common::task::spawn(async move {
-        orch.fleet.purpose_debt_cleared(&key).await;
-        orch.main_cadence.lock().unwrap().debt_settled(&key);
+        host.fleet().purpose_debt_cleared(&key).await;
+        host.slots().lock().unwrap().debt_settled(&key);
         log::info!(
             "purpose {key} owes nothing now; re-arming its main cadence lane for project {project_id}"
         );
         arm(
-            &orch,
+            &host,
             project_id,
             repo_path,
             default_branch,
@@ -2500,12 +2350,13 @@ fn rearm_on_debt_settlement(orch: &Orchestrator, context: &PassContext<'_>, lane
     });
 }
 
-async fn resolve_lane_contract(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn resolve_lane_contract(
+    host: &Host,
     db: Arc<LocalDb>,
     context: &PassContext<'_>,
     lane: &CadenceLane,
-) -> Result<CheckContractSnapshot, String> {
+) -> Result<Box<dyn SealedLane>, String> {
     let placement = CheckPlacementOverride::new(
         ExecutorSelector {
             os: Some(lane.platform.clone()),
@@ -2519,37 +2370,20 @@ async fn resolve_lane_contract(
             lane.platform
         )
     })?;
-    let mut contract = crate::execution::checks::resolve_check_contract_at_revision(
-        orch,
-        db.clone(),
-        CheckRunTarget {
-            job_id: cadence_owner(context.project_id),
-            project_id: context.project_id.to_string(),
-            project_key: context.project_key.to_string(),
-            repository_path: context.repo_path.to_string(),
-            attribution_target: context.default_branch.to_string(),
-            attribution_commit: None,
-        },
-        context.commit.to_string(),
-        Some(context.governing_revision),
-        &lane.check,
-        Some(&placement),
-        cairn_fleet::check_declaration::RequestedSelection::Full,
-    )
-    .await?;
     let cache_scope = format!(
         "cadence:{}:{}:{}",
         context.project_id, lane.check, lane.platform
     );
-    crate::execution::checks::attach_integration_cache_capture(
-        orch,
-        &db,
-        &mut contract,
-        &cache_scope,
-        context.cache_capture.cloned(),
+    host.resolve_lane(
+        db,
+        LaneRequest {
+            context,
+            lane,
+            placement,
+            cache_scope,
+        },
     )
-    .await?;
-    Ok(contract)
+    .await
 }
 
 #[doc(hidden)]
@@ -2569,7 +2403,7 @@ pub fn standing_from(
 
 #[allow(clippy::too_many_arguments)]
 async fn lane_standing_from(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     context: &PassContext<'_>,
     lane: &CadenceLane,
@@ -2603,7 +2437,7 @@ async fn lane_standing_from(
             return now_unix_ms;
         }
     };
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(host.jj_binary_path(), host.config_dir());
     let uncovered_since = landings_since(&jj, context.repository, &newest.commit, context.commit)
         .map(|landings| landings.into_iter().min())
         .unwrap_or_else(|error| {
@@ -2655,11 +2489,11 @@ pub fn landing_times(output: &str) -> impl Iterator<Item = u64> + '_ {
 }
 
 async fn accepted_cadence_observations(
-    orch: &Orchestrator,
+    host: &Host,
     project: &str,
     lane: &CadenceLane,
 ) -> Result<Vec<String>, String> {
-    orch.db
+    host.dbs()
         .local
         .query_all(
             "SELECT DISTINCT w.observation_id FROM check_lane_adoption_waiters w
@@ -2680,13 +2514,15 @@ async fn accepted_cadence_observations(
 }
 
 #[derive(Clone, Copy)]
-enum WorkspaceEvidence {
+#[doc(hidden)]
+pub enum WorkspaceEvidence {
     Reuse,
     Completion,
 }
 
-async fn workspace_complete_row(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn workspace_complete_row(
+    host: &Host,
     db: &LocalDb,
     context: &PassContext<'_>,
     lane: &CadenceLane,
@@ -2703,12 +2539,12 @@ async fn workspace_complete_row(
             None
         }
     };
-    let chain = match main_chain(orch, context.repository, context.commit) {
+    let chain = match main_chain(host, context.repository, context.commit) {
         Ok(chain) => chain,
         Err(error) if matches!(evidence, WorkspaceEvidence::Completion) => return Err(error),
         Err(_) => MainChain::from_log(context.commit),
     };
-    let adopted = accepted_cadence_observations(orch, context.project_id, lane).await?;
+    let adopted = accepted_cadence_observations(host, context.project_id, lane).await?;
     latest_complete_row(
         db,
         context.project_id,
@@ -2726,7 +2562,7 @@ async fn workspace_complete_row(
                 ..Default::default()
             },
         ),
-        &|executor| orch.fleet.executor_name_for_text(executor),
+        &|executor| host.fleet().executor_name_for_text(executor),
     )
     .await
 }
@@ -2747,7 +2583,7 @@ async fn record_workspace_coverage(
     db: &Arc<LocalDb>,
     context: &PassContext<'_>,
     lane: &CadenceLane,
-    inputs: &crate::execution::checks::ManualCheckCacheContext,
+    inputs: &LaneFacts,
     row: &CadenceRow,
 ) -> Result<bool, String> {
     let source = db
@@ -2756,7 +2592,7 @@ async fn record_workspace_coverage(
          WHERE id=?1 AND reusable=1 AND result_schema_version=?2",
             (
                 row.id.clone(),
-                crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
+                crate::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
             ),
             |row| Ok((row.text(0)?, row.i64(1)?)),
         )
@@ -2765,9 +2601,9 @@ async fn record_workspace_coverage(
     let Some((environment_fingerprint, result_schema_version)) = source else {
         return Ok(false);
     };
-    crate::execution::cache::record_cached_check_observation(
+    crate::cache::record_cached_check_observation(
         db.clone(),
-        crate::execution::cache::CachedCheckObservationWrite {
+        crate::cache::CachedCheckObservationWrite {
             manual_handle: None,
             project_id: context.project_id.to_string(),
             commit_sha: context.commit.to_string(),
@@ -2798,7 +2634,7 @@ pub async fn lane_cooling_down(
         LaneVerdict::PerTest => (PER_TEST_WHOLE_SUITE, 2i64),
         LaneVerdict::Exit => (EXIT_WHOLE_SUITE, 1),
     };
-    let open = crate::execution::main_incidents_store::OPEN_INCIDENT_ISSUE_SQL;
+    let open = crate::incident_evidence::OPEN_INCIDENT_ISSUE_SQL;
     let arch = cairn_db::sql::verdict_arch_clause("", &lane.platform, &lane.counts);
     let pass = db
         .query_opt_text(
@@ -2866,12 +2702,13 @@ pub async fn lane_cooling_down(
         .is_some_and(|depth| depth > 0))
 }
 
-async fn attempt_lane(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn attempt_lane(
+    host: &Host,
     db: Arc<LocalDb>,
     context: &PassContext<'_>,
     lane: &CadenceLane,
-    contract: Result<CheckContractSnapshot, String>,
+    contract: Result<Box<dyn SealedLane>, String>,
 ) -> LaneAttempt {
     let death = |cause: String| {
         LaneAttempt::Verdict(
@@ -2883,31 +2720,29 @@ async fn attempt_lane(
         Ok(contract) => contract,
         Err(error) => return death(error),
     };
+    let facts = contract.facts().clone();
     let attempted = Attempted {
-        inputs: Some(contract.context.input_hash.clone()),
+        inputs: Some(facts.input_hash.clone()),
         suppressed: false,
         ..Default::default()
     };
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    let adopted = accepted_cadence_observations(orch, context.project_id, lane).await.unwrap_or_else(|error| {
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
+    let adopted = accepted_cadence_observations(host, context.project_id, lane).await.unwrap_or_else(|error| {
         log::warn!("could not read cadence waiter coverage: {error}; using ordinary whole-suite rows only");
         Vec::new()
     });
-    let chain = main_chain(orch, context.repository, context.commit).unwrap_or_else(|error| {
+    let chain = main_chain(host, context.repository, context.commit).unwrap_or_else(|error| {
         log::warn!(
             "cadence coverage ancestry unavailable: {error}; checking the resolved tip only"
         );
         MainChain::from_log(context.commit)
     });
-    let placement = contract.cadence_placement();
-    let unknown_pin = crate::execution::checks::unknown_executor_name_warning(
-        &orch.fleet,
-        placement.selector.as_ref(),
-    )
-    .is_some();
-    if let Some(interval) = contract.cadence_min_interval_ms().filter(|_| !unknown_pin) {
-        let rearming = orch
-            .main_cadence
+    let placement = &facts.placement;
+    let unknown_pin =
+        unknown_executor_name_warning(host.fleet(), placement.selector.as_ref()).is_some();
+    if let Some(interval) = facts.min_interval_ms.filter(|_| !unknown_pin) {
+        let rearming = host
+            .slots()
             .lock()
             .unwrap()
             .interrupted
@@ -2936,11 +2771,11 @@ async fn attempt_lane(
         ConfigRevision::WorkspaceCommit { .. }
     ) {
         workspace_complete_row(
-            orch,
+            host,
             &db,
             context,
             lane,
-            Some(&contract.context.input_hash),
+            Some(&facts.input_hash),
             None,
             WorkspaceEvidence::Reuse,
         )
@@ -2954,8 +2789,8 @@ async fn attempt_lane(
             coverage_filter(
                 context,
                 RowFilter {
-                    input_hash: Some(&contract.context.input_hash),
-                    commit: (!contract.cadence_inputs_reusable()).then_some(context.commit),
+                    input_hash: Some(&facts.input_hash),
+                    commit: (!facts.inputs_reusable).then_some(context.commit),
                     main_chain: Some(&chain),
                     adopted_observations: Some(&adopted),
                     ..Default::default()
@@ -2972,8 +2807,8 @@ async fn attempt_lane(
                     context.governing_revision,
                     ConfigRevision::WorkspaceCommit { .. }
                 ) {
-                    if contract.cadence_inputs_reusable() {
-                        match record_workspace_coverage(&db, context, lane, &contract.context, &row)
+                    if facts.inputs_reusable {
+                        match record_workspace_coverage(&db, context, lane, &facts, &row)
                             .await
                         {
                             Ok(true) => return LaneAttempt::Covered(row),
@@ -3001,13 +2836,15 @@ async fn attempt_lane(
             }
         }
     };
-    if !unknown_pin && contract.cadence_deferred(&orch.fleet) {
+    if !unknown_pin
+        && host.candidates_held(placement.selector.as_ref(), &placement.verdict_platforms)
+    {
         return LaneAttempt::Deferred;
     }
-    restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
+    restart_streaks::announce_rise(host, &db, context.project_id, lane).await;
     let standing_from_unix_ms = if coverage_read {
         lane_standing_from(
-            orch,
+            host,
             &db,
             context,
             lane,
@@ -3022,54 +2859,26 @@ async fn attempt_lane(
     };
     let short = short_commit(context.commit);
     let retry = context.independent
-        || !contract.cadence_inputs_reusable()
-        || !config_publication::config_only_reuse(
-            orch,
-            &db,
-            context,
-            lane,
-            &contract.context.input_hash,
-        )
-        .await
-        .unwrap_or(false);
-    let producer = CheckRunProducer {
-        identity: crate::execution::checks::CheckProducer::new(
-            crate::execution::checks::CheckConsumer::MainCadence,
-            cairn_fleet::purpose::PurposeKey::main_cadence(
-                context.project_id,
-                &lane.check,
-                &lane.platform,
-            )
-            .to_string(),
-        ),
-        tool_use_id: format!(
+        || !facts.inputs_reusable
+        || !config_publication::config_only_reuse(host, &db, context, lane, &facts.input_hash)
+            .await
+            .unwrap_or(false);
+    let purpose = cairn_fleet::purpose::PurposeKey::main_cadence(
+        context.project_id,
+        &lane.check,
+        &lane.platform,
+    );
+    let dispatch = LaneDispatch {
+        purpose,
+        stream: format!(
             "{MAIN_CADENCE_STREAM_PREFIX}{}:{}:{}",
             context.project_id, lane.check, lane.platform
         ),
         node_kind: format!("main-cadence {} @ {short}", lane.platform),
-        owner_job_id: None,
-        adopt: None,
-        seat: cairn_fleet::seat::CheckSeat::Cadence {
-            purpose: cairn_fleet::purpose::PurposeKey::main_cadence(
-                context.project_id,
-                &lane.check,
-                &lane.platform,
-            ),
-            standing_from_unix_ms,
-        },
-    };
-    #[cfg(test)]
-    dispatch_tests::record(orch, &contract, &producer, retry);
-    let result = match execute_check_contract(
-        orch,
-        db.clone(),
-        contract,
-        producer,
+        standing_from_unix_ms,
         retry,
-        Arc::new(|_| {}),
-    )
-    .await
-    {
+    };
+    let result = match contract.execute(dispatch).await {
         Ok(result) => result,
         Err(error) => {
             return LaneAttempt::Verdict(
@@ -3085,11 +2894,7 @@ async fn attempt_lane(
         .no_verdict
         .as_ref()
         .is_some_and(|no_verdict| no_verdict.kind == CheckFailureKind::NotPlaceable.as_str())
-        && orch.fleet.check_candidates_intentionally_held(
-            placement.selector.as_ref(),
-            &placement.verdict_platforms,
-            &[],
-        )
+        && host.candidates_held(placement.selector.as_ref(), &placement.verdict_platforms)
     {
         return LaneAttempt::Deferred;
     }
@@ -3168,7 +2973,7 @@ async fn attempt_lane(
                 log::error!(
                     "live cadence observation {observation_id} could not be read: {error}; retaining the consumer and retrying before reporting"
                 );
-                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                tokio::time::sleep(RETAINED_RESULT_RETRY).await;
             }
             Err(error) => {
                 if let Some(death) = death {
@@ -3189,8 +2994,9 @@ async fn attempt_lane(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn report_lane(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn report_lane(
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
@@ -3201,7 +3007,7 @@ async fn report_lane(
     attempted: &Attempted,
 ) {
     if let Err(error) = try_report_lane(
-        orch,
+        host,
         db,
         project_id,
         project_key,
@@ -3220,7 +3026,7 @@ async fn report_lane(
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn try_report_lane(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
@@ -3245,9 +3051,7 @@ pub async fn try_report_lane(
     if compile_observation {
         // WHY: Adopted rows become main evidence at source capture; direct main rows
         // are already evidence even if capture fails.
-        orch.parked_review_lanes
-            .reconcile(orch, project_id, None)
-            .await;
+        host.reconcile_parked_lanes(project_id).await;
     }
     if let Err(error) = &source {
         return Err(format!(
@@ -3255,20 +3059,15 @@ pub async fn try_report_lane(
         ));
     }
     if compile_observation {
-        let orch = orch.clone();
+        let host = host.clone();
         let project = project_id.to_string();
         cairn_common::task::spawn(async move {
-            let _ = crate::execution::checks_base_compile::recheck_compile_holds(
-                &orch,
-                Some(&project),
-                None,
-            )
-            .await;
+            host.recheck_compile_holds(&project).await;
         });
     }
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
     let chain = match (repository, commit) {
-        (Some(repository), Some(commit)) => main_chain(orch, repository, commit)
+        (Some(repository), Some(commit)) => main_chain(host, repository, commit)
             .map_err(|error| {
                 log::warn!(
                     "main cadence first-parent walk failed; comparing cadence rows only: {error}"
@@ -3290,7 +3089,7 @@ pub async fn try_report_lane(
     let bracket = match (bracket_base(&verdict, &comparison), repository, commit) {
         (Some(previous), Some(repository), Some(commit)) => {
             merge_bracket(
-                orch,
+                host,
                 db,
                 project_id,
                 project_key,
@@ -3304,8 +3103,8 @@ pub async fn try_report_lane(
     };
     let rearmed = match verdict {
         CadenceVerdict::Withdrawn { .. } => None,
-        _ => orch
-            .main_cadence
+        _ => host
+            .slots()
             .lock()
             .unwrap()
             .take_interruption(project_id, lane),
@@ -3322,10 +3121,11 @@ pub async fn try_report_lane(
             platform: lane.platform.clone(),
             commit: commit.to_string(),
             stopped_at_unix_ms: *stopped_at_unix_ms,
-            executor_id: Some(crate::fleet::COLOCATED_EXECUTOR_ID.to_string()),
+            executor_id: Some(COLOCATED_EXECUTOR_ID.to_string()),
             cancelled_by: None,
         };
-        if let Err(error) = record_interruption(&orch.db.local, project_id, &interruption).await {
+        if let Err(error) = record_interruption(&host.dbs().local, project_id, &interruption).await
+        {
             log::warn!(
                 "main cadence {} on {}: could not record that the restart cancelled this lane, so the boot pass will not cite it: {error}",
                 lane.check,
@@ -3334,11 +3134,11 @@ pub async fn try_report_lane(
         }
     }
     let cleared = match &verdict {
-        CadenceVerdict::Complete(_) => restart_streaks::clear_lane(orch, project_id, lane).await,
+        CadenceVerdict::Complete(_) => restart_streaks::clear_lane(host, project_id, lane).await,
         _ => None,
     };
     let streak = rearmed.as_ref().and_then(|_| {
-        orch.main_cadence
+        host.slots()
             .lock()
             .unwrap()
             .restart_streak(project_id, lane)
@@ -3360,7 +3160,7 @@ pub async fn try_report_lane(
     };
     let event_key = source.as_ref().ok().and_then(|s| s.as_deref());
     let (mut filing_note, _) = incident_note(
-        orch,
+        host,
         db,
         project_id,
         project_key,
@@ -3370,7 +3170,7 @@ pub async fn try_report_lane(
     )
     .await;
     filing_note
-        .push_str(&incident_sources::revisit_held(orch, db, project_id, lane, event_key).await);
+        .push_str(&incident_sources::revisit_held(host, db, project_id, lane, event_key).await);
     let mut content = format!("{}{filing_note}", render_report(&report));
     let escalated = streak
         .as_ref()
@@ -3388,7 +3188,7 @@ pub async fn try_report_lane(
     if let Some(line) = &cleared_line {
         content.push_str(&format!("\n\n{line}"));
     }
-    orch.main_cadence.lock().unwrap().settled(
+    host.slots().lock().unwrap().settled(
         project_id,
         LaneOutcome {
             check: lane.check.clone(),
@@ -3425,20 +3225,20 @@ pub async fn try_report_lane(
     let observed = observe(lane.verdict, &verdict, &comparison, commit, attempted);
     let lane_key = (project_id.to_string(), lane.key());
     let (previous_standing, previous_filing_notice) = {
-        let slots = orch.main_cadence.lock().unwrap();
+        let slots = host.slots().lock().unwrap();
         (
             slots.standing.get(&lane_key).cloned(),
             slots.filing_notices.get(project_id).copied(),
         )
     };
-    let wake = orch
-        .main_cadence
+    let wake = host
+        .slots()
         .lock()
         .unwrap()
         .wake(project_id, lane, observed, now);
-    let filing_news = filing_notice_due(orch, project_id, &filing_note, now);
+    let filing_news = filing_notice_due(host, project_id, &filing_note, now);
     let batched =
-        orch.main_cadence
+        host.slots()
             .lock()
             .unwrap()
             .bouts
@@ -3461,7 +3261,7 @@ pub async fn try_report_lane(
         },
     };
     let delivered = match &message {
-        Some(message) => try_deliver(orch, db, project_id, &lane.notify, message).await,
+        Some(message) => try_deliver(host, db, project_id, &lane.notify, message).await,
         None if batched => Ok(()),
         None => {
             match &verdict {
@@ -3481,7 +3281,7 @@ pub async fn try_report_lane(
     };
     if let Err(error) = delivered {
         {
-            let mut slots = orch.main_cadence.lock().unwrap();
+            let mut slots = host.slots().lock().unwrap();
             match previous_standing {
                 Some(standing) => {
                     slots.standing.insert(lane_key, standing);
@@ -3503,7 +3303,7 @@ pub async fn try_report_lane(
             }
         }
         if let Some(cleared) = cleared {
-            restart_streaks::restore(orch, cleared).await;
+            restart_streaks::restore(host, cleared).await;
         }
         return Err(error);
     }
@@ -3521,22 +3321,30 @@ pub async fn try_report_lane(
         }
         notes.extend(cleared_line);
         let row = bout_row(lane, &report, movement, wake, notes, filing_news);
-        record_into_bout(orch, project_id, lane, row, now);
+        record_into_bout(host, project_id, lane, row, now);
     }
     if let Some(interruption) = &rearmed {
         let count = !verdict.is_complete();
-        if acknowledge_interruption(&orch.db.local, project_id, interruption, count).await {
-            restart_streaks::refresh(orch, project_id, &lane.check, &lane.platform).await;
+        if acknowledge_interruption(
+            &host.dbs().local,
+            project_id,
+            interruption,
+            count,
+            host.boot().as_ref(),
+        )
+        .await
+        {
+            restart_streaks::refresh(host, project_id, &lane.check, &lane.platform).await;
         }
     }
     Ok(())
 }
 
-fn filing_notice_due(orch: &Orchestrator, project_id: &str, note: &str, now: i64) -> bool {
+fn filing_notice_due(host: &Host, project_id: &str, note: &str, now: i64) -> bool {
     if note.is_empty() {
         return false;
     }
-    let mut slots = orch.main_cadence.lock().unwrap();
+    let mut slots = host.slots().lock().unwrap();
     if slots
         .filing_notices
         .get(project_id)
@@ -3548,8 +3356,8 @@ fn filing_notice_due(orch: &Orchestrator, project_id: &str, note: &str, now: i64
     true
 }
 
-async fn retry_incident_intents(orch: &Orchestrator, db: &LocalDb) {
-    match crate::execution::main_incidents_store::drain_pending(db, now_ms() / 1000).await {
+async fn retry_incident_intents(host: &Host, db: &LocalDb) {
+    match host.filing().drain_pending(db, now_ms() / 1000).await {
         Ok(links) => {
             let mut notices: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
             for link in links.into_iter().filter(|link| link.created) {
@@ -3587,8 +3395,8 @@ async fn retry_incident_intents(orch: &Orchestrator, db: &LocalDb) {
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
-                if filing_notice_due(orch, &project, &content, now_ms()) {
-                    deliver(orch, db, &project, &thread, &content).await;
+                if filing_notice_due(host, &project, &content, now_ms()) {
+                    deliver(host, db, &project, &thread, &content).await;
                 }
             }
         }
@@ -3598,8 +3406,9 @@ async fn retry_incident_intents(orch: &Orchestrator, db: &LocalDb) {
     }
 }
 
-async fn incident_note(
-    orch: &Orchestrator,
+#[doc(hidden)]
+pub async fn incident_note(
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
@@ -3607,15 +3416,13 @@ async fn incident_note(
     report: &CadenceReport<'_>,
     delivery: Option<(&str, i64)>,
 ) -> (String, bool) {
-    use crate::execution::main_incidents_store as store;
+    use crate::incident_sources as store;
 
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    let result = match cairn_core_base::issues::authorship::installation_machine_authorship(
-        orch.anon_device_manager.device_id(),
-        orch.services.clock.now(),
-    ) {
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
+    let result = match host.installation_authorship() {
         Ok(authorship) => {
             incidents::record(
+                host.filing(),
                 db,
                 project_id,
                 project_key,
@@ -3624,7 +3431,7 @@ async fn incident_note(
                 authorship,
                 delivery,
                 &names,
-                Some(&orch.config_dir),
+                Some(host.config_dir()),
             )
             .await
         }
@@ -3668,7 +3475,7 @@ async fn incident_note(
             )
         }
     };
-    match crate::execution::main_incidents_store::source_health(
+    match store::source_health(
         db,
         Some(project_id),
         delivery.map(|(event_key, _)| event_key),
@@ -3688,14 +3495,14 @@ async fn incident_note(
 }
 
 async fn replay_covered_incidents(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     context: &PassContext<'_>,
     lane: &CadenceLane,
     row: &CadenceRow,
 ) {
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    let chain = main_chain(orch, context.repository, &row.commit).ok();
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
+    let chain = main_chain(host, context.repository, &row.commit).ok();
     let comparison = comparison_for(
         db,
         context.project_id,
@@ -3709,7 +3516,7 @@ async fn replay_covered_incidents(
     let bracket = match comparison.previous() {
         Some(previous) => {
             merge_bracket(
-                orch,
+                host,
                 db,
                 context.project_id,
                 context.project_key,
@@ -3735,7 +3542,7 @@ async fn replay_covered_incidents(
         rearmed: None,
     };
     let (note, _) = incident_note(
-        orch,
+        host,
         db,
         context.project_id,
         context.project_key,
@@ -3744,8 +3551,8 @@ async fn replay_covered_incidents(
         Some((&format!("observation:{}", row.id), row.ran_at_ms)),
     )
     .await;
-    if filing_notice_due(orch, context.project_id, &note, report.now_ms) {
-        deliver(orch, db, context.project_id, &lane.notify, &note).await;
+    if filing_notice_due(host, context.project_id, &note, report.now_ms) {
+        deliver(host, db, context.project_id, &lane.notify, &note).await;
     }
 }
 
@@ -3832,7 +3639,7 @@ fn hold_debts(cause: &str) -> Option<(&str, String)> {
 }
 
 async fn tell_quiet_lane(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     context: &PassContext<'_>,
     lane: &CadenceLane,
@@ -3859,7 +3666,7 @@ async fn tell_quiet_lane(
         .unwrap_or(covered.ran_at_ms);
     let now = now_ms();
     if let Some(row) = quiet_lane_row(lane, covered, latest, now) {
-        record_heartbeat_row(orch, context.project_id, lane, row, now);
+        record_heartbeat_row(host, context.project_id, lane, row, now);
     }
 }
 
@@ -3886,13 +3693,13 @@ pub fn quiet_lane_row(
 }
 
 async fn tell_overdue_lane(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     context: &PassContext<'_>,
     lane: &CadenceLane,
 ) {
-    let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    let adopted = accepted_cadence_observations(orch, context.project_id, lane)
+    let names = |executor: &str| host.fleet().executor_name_for_text(executor);
+    let adopted = accepted_cadence_observations(host, context.project_id, lane)
         .await
         .unwrap_or_default();
     let unreadable = |what: &str, error: String| {
@@ -3902,7 +3709,7 @@ async fn tell_overdue_lane(
             lane.platform
         );
     };
-    let chain = match main_chain(orch, context.repository, context.commit) {
+    let chain = match main_chain(host, context.repository, context.commit) {
         Ok(chain) => chain,
         Err(error) => return unreadable("first-parent chain", error),
     };
@@ -3925,7 +3732,7 @@ async fn tell_overdue_lane(
     };
     let landings = match &newest {
         Some(row) => {
-            let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            let jj = cairn_core_base::jj::environment(host.jj_binary_path(), host.config_dir());
             match landings_since(&jj, context.repository, &row.commit, context.commit) {
                 Ok(landings) => landings,
                 Err(error) => return unreadable("landings since its newest row", error),
@@ -3933,8 +3740,8 @@ async fn tell_overdue_lane(
         }
         None => Vec::new(),
     };
-    let last = orch
-        .main_cadence
+    let last = host
+        .slots()
         .lock()
         .unwrap()
         .outcomes
@@ -3954,7 +3761,7 @@ async fn tell_overdue_lane(
         notes: Vec::new(),
         announced: false,
     };
-    record_heartbeat_row(orch, context.project_id, lane, row, now);
+    record_heartbeat_row(host, context.project_id, lane, row, now);
 }
 
 #[doc(hidden)]
@@ -3998,18 +3805,18 @@ pub fn overdue_line(
 }
 
 fn record_heartbeat_row(
-    orch: &Orchestrator,
+    host: &Host,
     project_id: &str,
     lane: &CadenceLane,
     row: bouts::BoutRow,
     now: i64,
 ) {
-    let armed =
-        orch.main_cadence
-            .lock()
-            .unwrap()
-            .bouts
-            .is_armed(project_id, &lane.notify, &lane.key());
+    let armed = host
+        .slots()
+        .lock()
+        .unwrap()
+        .bouts
+        .is_armed(project_id, &lane.notify, &lane.key());
     if !armed {
         log::warn!(
             "main cadence {} on {}: a heartbeat row for a lane no bout armed is not told",
@@ -4018,34 +3825,34 @@ fn record_heartbeat_row(
         );
         return;
     }
-    record_into_bout(orch, project_id, lane, row, now);
+    record_into_bout(host, project_id, lane, row, now);
 }
 
 fn record_into_bout(
-    orch: &Orchestrator,
+    host: &Host,
     project_id: &str,
     lane: &CadenceLane,
     row: bouts::BoutRow,
     now: i64,
 ) {
-    let opened = orch
-        .main_cadence
+    let opened = host
+        .slots()
         .lock()
         .unwrap()
         .bouts
         .record(project_id, &lane.notify, row, now);
     if opened {
-        watch_bout_cap(orch, project_id);
+        watch_bout_cap(host, project_id);
     }
 }
 
-async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, cause: String) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &tip.project_id).await
+async fn announce_lane_death(host: &Host, tip: &Tip, lane: &CadenceLane, cause: String) {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_project(host.dbs(), &tip.project_id).await
     else {
         return;
     };
     report_lane(
-        orch,
+        host,
         &db,
         &tip.project_id,
         &tip.project_key,
@@ -4054,30 +3861,27 @@ async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane,
         Some(&tip.commit),
         cancelled_by_restart(
             CadenceVerdict::Death { row: None, cause },
-            orch.fleet.runner_stopping_since(),
+            host.fleet().runner_stopping_since(),
         ),
         &Attempted::default(),
     )
     .await;
 }
 
-async fn deliver(orch: &Orchestrator, db: &LocalDb, project_id: &str, thread: &str, content: &str) {
-    if let Err(error) = try_deliver(orch, db, project_id, thread, content).await {
+#[doc(hidden)]
+pub async fn deliver(host: &Host, db: &LocalDb, project_id: &str, thread: &str, content: &str) {
+    if let Err(error) = try_deliver(host, db, project_id, thread, content).await {
         log::error!("{error}; undelivered:\n{content}");
     }
 }
 
 #[doc(hidden)]
-pub async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
-    let tellings = orch
-        .main_cadence
-        .lock()
-        .unwrap()
-        .due_bouts(project_id, now_ms());
+pub async fn deliver_bouts(host: &Host, project_id: &str) {
+    let tellings = host.slots().lock().unwrap().due_bouts(project_id, now_ms());
     if tellings.is_empty() {
         return;
     }
-    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_project(host.dbs(), project_id).await {
         Ok(db) => db,
         Err(error) => {
             for telling in tellings {
@@ -4091,11 +3895,11 @@ pub async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
     };
     for telling in tellings {
         let sent = if telling.wakes {
-            try_deliver(orch, &db, project_id, &telling.thread, &telling.content).await
+            try_deliver(host, &db, project_id, &telling.thread, &telling.content).await
         } else {
             let key = format!("{}{project_id}:{}", bouts::BOUT_KEY, telling.thread);
             try_deliver_passive(
-                orch,
+                host,
                 &db,
                 project_id,
                 &telling.thread,
@@ -4110,12 +3914,12 @@ pub async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
     }
 }
 
-fn watch_bout_cap(orch: &Orchestrator, project_id: &str) {
-    let orch = orch.clone();
+fn watch_bout_cap(host: &Host, project_id: &str) {
+    let host = host.clone();
     let project_id = project_id.to_string();
     cairn_common::task::spawn(async move {
         tokio::time::sleep(Duration::from_millis(bouts::BOUT_CAP_MS as u64)).await;
-        deliver_bouts(&orch, &project_id).await;
+        deliver_bouts(&host, &project_id).await;
     });
 }
 
@@ -4193,31 +3997,20 @@ async fn notify_thread_id(db: &LocalDb, project_id: &str, thread: &str) -> Resul
 
 #[doc(hidden)]
 pub async fn try_deliver(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     thread: &str,
     content: &str,
 ) -> Result<(), String> {
     let thread_id = notify_thread_id(db, project_id, thread).await?;
-    crate::messages::delivery::append_thread_message(
-        orch,
-        db,
-        &thread_id,
-        crate::messages::delivery::ThreadSender::System {
-            name: SENDER,
-            uri: REPORTER_URI,
-        },
-        content,
-        crate::messages::reporters::MAIN_CADENCE.urgency,
-    )
-    .await
-    .map(|_| ())
-    .map_err(|error| format!("main cadence delivery to thread {thread:?} failed: {error}"))
+    host.append_notice(db, &thread_id, content)
+        .await
+        .map_err(|error| format!("main cadence delivery to thread {thread:?} failed: {error}"))
 }
 
 async fn try_deliver_passive(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     thread: &str,
@@ -4225,51 +4018,16 @@ async fn try_deliver_passive(
     content: &str,
 ) -> Result<(), String> {
     let thread_id = notify_thread_id(db, project_id, thread).await?;
-    if !crate::threads::thread_is_active(db, &thread_id).await? {
+    if !cairn_core_base::threads::address::thread_is_active(db, &thread_id).await? {
         return Err(format!("main cadence notify thread {thread:?} is closed"));
     }
-    let key = key.to_string();
-    let line = content.to_string();
-    let written = db
-        .write(move |conn| {
-            let (thread_id, key, line) = (thread_id.clone(), key.clone(), line.clone());
-            Box::pin(async move {
-                let job = crate::threads::ensure_thread_session_conn(conn, &thread_id, None).await?;
-                let mut rows = conn
-                    .query(
-                        "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
-                        cairn_db::turso::params![job.as_str()],
-                    )
-                    .await?;
-                let run = rows.next().await?.map(|row| row.text(0)).transpose()?;
-                drop(rows);
-                let Some(run) = run else {
-                    return Ok(false);
-                };
-                cairn_attention::direct::insert_reporter_direct_push_conn(
-                    conn,
-                    &job,
-                    &run,
-                    SENDER,
-                    &line,
-                    crate::models::DeliveryUrgency::Passive,
-                    Some(&key),
-                )
-                .await?;
-                Ok(true)
-            })
-        })
+    let written = host
+        .append_passive_notice(db, &thread_id, key, content)
         .await
         .map_err(|error| {
             format!("main cadence passive delivery to thread {thread:?} failed: {error}")
         })?;
-    if written {
-        let _ = orch.services.emitter.emit(
-            "db-change",
-            serde_json::json!({"table": "messages", "action": "insert"}),
-        );
-        orch.notifier.emit_change("attention_pushes");
-    } else {
+    if !written {
         log::info!(
             "main cadence: thread {thread:?} has never run, so a passive notice has no turn to ride along with"
         );
@@ -4278,7 +4036,7 @@ async fn try_deliver_passive(
 }
 
 fn cadence_configuration_warning(
-    no_verdict: Option<&crate::execution::checks::ManualCheckNoVerdict>,
+    no_verdict: Option<&ManualCheckNoVerdict>,
 ) -> Option<CadenceVerdict> {
     let no_verdict = no_verdict?;
     (no_verdict.kind == CheckFailureKind::UnknownExecutorName.as_str()).then(|| {
@@ -4290,7 +4048,7 @@ fn cadence_configuration_warning(
 
 #[doc(hidden)]
 pub fn cadence_withdrawal(
-    no_verdict: Option<&crate::execution::checks::ManualCheckNoVerdict>,
+    no_verdict: Option<&ManualCheckNoVerdict>,
     cancelled: Option<&cairn_fleet::execution_lifetime::CancelCause>,
     recorded: bool,
 ) -> Option<CadenceVerdict> {
@@ -4353,6 +4111,7 @@ pub async fn acknowledge_interruption(
     project_id: &str,
     interruption: &Interruption,
     count: bool,
+    boot: Option<&restart_streaks::RestartStamp>,
 ) -> bool {
     let queued = match read_interruptions(db).await {
         Ok(queued) => queued.into_iter().find(|(project, held)| {
@@ -4373,16 +4132,7 @@ pub async fn acknowledge_interruption(
         return false;
     };
     if count {
-        let boot = restart_streaks::RestartStamp::current();
-        return match restart_streaks::transfer(
-            db,
-            None,
-            project_id,
-            &queued,
-            boot.as_ref(),
-            now_ms(),
-        )
-        .await
+        return match restart_streaks::transfer(db, None, project_id, &queued, boot, now_ms()).await
         {
             Ok(()) => true,
             Err(error) => {
@@ -4433,9 +4183,10 @@ pub async fn read_interruptions(db: &LocalDb) -> Result<Vec<(String, Interruptio
     .map_err(|error| error.to_string())
 }
 
-fn main_chain(orch: &Orchestrator, repository: &Path, tip: &str) -> Result<MainChain, String> {
+#[doc(hidden)]
+pub fn main_chain(host: &Host, repository: &Path, tip: &str) -> Result<MainChain, String> {
     first_parent_ancestry(
-        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        &cairn_core_base::jj::environment(host.jj_binary_path(), host.config_dir()),
         repository,
         tip,
     )
@@ -4731,7 +4482,7 @@ pub fn subject_issue(subject: &str, project_key: &str) -> Option<String> {
 }
 
 async fn merge_bracket(
-    orch: &Orchestrator,
+    host: &Host,
     db: &LocalDb,
     project_id: &str,
     project_key: &str,
@@ -4739,7 +4490,7 @@ async fn merge_bracket(
     base: &str,
     tip: &str,
 ) -> Bracket {
-    let jj = match cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+    let jj = match cairn_core_base::jj::environment(host.jj_binary_path(), host.config_dir())
         .pin_immutable_read(repository, &[base, tip])
     {
         Ok(jj) => jj,
@@ -4819,57 +4570,6 @@ pub async fn bracket_from_log(
         truncated: !reached,
         unavailable: None,
     }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub async fn cadence_db(temp: &tempfile::TempDir) -> LocalDb {
-    let db = LocalDb::open_migrated_for_test(temp.path().join("cadence.db"))
-        .await
-        .unwrap();
-    db.execute_script(
-        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-               VALUES('p','w','Project','cairn','/tmp/repo',1,1);",
-    )
-    .await
-    .unwrap();
-    db
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub async fn count_rows(db: &LocalDb, sql: &str) -> i64 {
-    db.query_all(sql, (), |row| row.i64(0)).await.unwrap()[0]
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub async fn notifying_orchestrator(root: &tempfile::TempDir) -> (Orchestrator, Arc<LocalDb>) {
-    let db = Arc::new(cadence_db(root).await);
-    db.execute_script(
-            "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
-               VALUES('testing','p','testing','active','none',1,1);
-             INSERT INTO jobs(id,thread_id,project_id,node_name,uri_segment,status,created_at,updated_at)
-               VALUES('thread-job','testing','p','thread','thread','idle',1,1);",
-        )
-        .await
-        .unwrap();
-    let search = Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
-    );
-    let orch = Orchestrator::builder(
-        Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-        Arc::new(
-            cairn_core_base::services::testing::TestServicesBuilder::new()
-                .with_process(cairn_core_base::services::testing::RecordingProcessSpawner::new())
-                .build(),
-        ),
-        root.path().to_path_buf(),
-        crate::surface_testing::surface_ports(),
-    )
-    .build();
-    (orch, db)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -4955,7 +4655,7 @@ pub fn compile_row(id: &str, tail: &str) -> CadenceRow {
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub async fn keyed_row(db: &LocalDb, id: &str, commit: &str, cadence: &str, selection: &str) {
-    let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION;
+    let schema = crate::check_identity::CHECK_RESULT_SCHEMA_VERSION;
     db.execute_script(format!(
         "INSERT INTO check_result_observations
            (id, project_id, commit_sha, tree_hash, check_name, input_hash,
@@ -4977,12 +4677,10 @@ pub async fn keyed_row(db: &LocalDb, id: &str, commit: &str, cadence: &str, sele
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::DrainProjectionFleetExt as _;
-    use cairn_core_base::storage::check_lane_adoptions::RETIRED_CANDIDATE_CADENCE;
+    use crate::failure::git_credential_fetch_specimens::{wrapped, TM_230_TAIL};
 
     #[test]
     fn a_dependency_fetch_without_a_credential_is_a_death_that_names_the_repository() {
-        use crate::execution::checks::git_credential_fetch_specimens::{wrapped, TM_230_TAIL};
         let verdict = classify_row(compile_row("fetch", TM_230_TAIL));
         let CadenceVerdict::Death {
             row: Some(_),
@@ -5001,395 +4699,5 @@ mod tests {
             classify_row(compile_row("pin", &wrapped(""))),
             CadenceVerdict::Death { .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn a_deferred_lane_is_silent_releases_its_slot_and_keeps_covered_filing() {
-        let root = tempfile::tempdir().unwrap();
-        let (orch, db) = notifying_orchestrator(&root).await;
-        orch.fleet
-            .declare_enrolled_remote("win", "win", "windows", "x86_64");
-        let mut config = cairn_config::fleet::FleetConfig::default();
-        let principal = cairn_common::identity::PrincipalRef::Human {
-            issuer: "test".into(),
-            subject: "operator".into(),
-            organization: None,
-        };
-        config
-            .drains
-            .impose_operator("win", &principal, "maintenance", &[], 1)
-            .unwrap();
-        orch.fleet.publish_drain_projection(&config);
-        let lane = CadenceLane {
-            platform: "windows".into(),
-            ..linux_lane()
-        };
-        let mut tip = tip("p", "tip");
-        tip.repository = root.path().join("absent-repo");
-        let context = tip.context(Trigger::Startup);
-        assert!(orch
-            .main_cadence
-            .lock()
-            .unwrap()
-            .offer(&lane, &tip, Trigger::Startup, 1));
-        run_resolved_lane(
-            &orch,
-            db.clone(),
-            &context,
-            &lane,
-            Ok(CheckContractSnapshot::for_cadence_test(&orch, "windows")),
-        )
-        .await;
-        assert!(
-            last_outcomes(&orch, "p").is_empty(),
-            "deferral produced no report"
-        );
-        for table in [
-            "check_result_observations",
-            "check_result_cache",
-            "main_incident_sources",
-            "main_incidents",
-            "messages",
-            "attention_pushes",
-        ] {
-            assert_eq!(
-                db.query_one(format!("SELECT COUNT(*) FROM {table}"), (), |r| r.i64(0))
-                    .await
-                    .unwrap(),
-                0,
-                "deferral wrote {table}"
-            );
-        }
-        assert!(orch
-            .main_cadence
-            .lock()
-            .unwrap()
-            .lane_finished("p", &lane, 2)
-            .is_none());
-        assert!(orch.main_cadence.lock().unwrap().in_flight("p").is_none());
-        orch.fleet
-            .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
-        assert!(orch
-            .main_cadence
-            .lock()
-            .unwrap()
-            .offer(&lane, &tip, Trigger::Heartbeat, 3));
-        orch.main_cadence
-            .lock()
-            .unwrap()
-            .lane_finished("p", &lane, 4);
-
-        orch.fleet.publish_drain_projection(&config);
-        db.execute_script(
-            "INSERT INTO check_result_observations
-             (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
-              exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
-              duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,public_handle,selection)
-             VALUES('covered','p','tip','t','rust-tests','inputs','env',
-                    100,'failed',1,0,1,1,1000,5,'main:p','main','','win','windows','h-covered','full');
-             INSERT INTO check_test_results(observation_id,test_id,status,failure_excerpt)
-             VALUES('covered','test','failed','boom');",
-        )
-        .await
-        .unwrap();
-        run_resolved_lane(
-            &orch,
-            db.clone(),
-            &context,
-            &lane,
-            Ok(CheckContractSnapshot::for_cadence_test(&orch, "windows")),
-        )
-        .await;
-        assert_eq!(
-            db.query_one("SELECT COUNT(*) FROM issues", (), |r| r.i64(0))
-                .await
-                .unwrap(),
-            1,
-            "coverage must retry incident filing before checking current capacity"
-        );
-        assert_eq!(
-            db.query_one("SELECT COUNT(*) FROM check_result_observations", (), |r| r
-                .i64(0))
-                .await
-                .unwrap(),
-            1,
-            "coverage never submits another run"
-        );
-
-        let missing_root = tempfile::tempdir().unwrap();
-        let (missing_orch, missing_db) = notifying_orchestrator(&missing_root).await;
-        run_resolved_lane(
-            &missing_orch,
-            missing_db.clone(),
-            &context,
-            &lane,
-            Ok(CheckContractSnapshot::for_cadence_test(
-                &missing_orch,
-                "windows",
-            )),
-        )
-        .await;
-        let outcomes = last_outcomes(&missing_orch, "p");
-        assert_eq!(outcomes.len(), 1, "missing capacity must report");
-        assert_eq!(outcomes[0].summary, "did not complete (death)");
-        assert_eq!(
-            missing_db
-                .query_one("SELECT COUNT(*) FROM main_incidents", (), |r| r.i64(0))
-                .await
-                .unwrap(),
-            1,
-            "missing capacity must file its lane incident"
-        );
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Landing {
-        HistoricalQueue,
-        MainRun,
-        Review,
-        Manual,
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum Decision {
-        Covered(String),
-        Deferred,
-        Ran,
-    }
-
-    async fn seed(db: &LocalDb, landing: Landing) {
-        match landing {
-            Landing::HistoricalQueue => {
-                keyed_row(db, "mq", "tip", RETIRED_CANDIDATE_CADENCE, "full").await
-            }
-            Landing::MainRun => keyed_row(db, "main-run", "tip", "main", "full").await,
-            Landing::Review => keyed_row(db, "review-run", "tip", "review", "full").await,
-            Landing::Manual => keyed_row(db, "manual-run", "tip", "manual", "full").await,
-        }
-    }
-
-    async fn decide(
-        orch: &Orchestrator,
-        db: &Arc<LocalDb>,
-        root: &Path,
-        reason: Reason,
-    ) -> Decision {
-        let lane = CadenceLane {
-            platform: "windows".into(),
-            ..linux_lane()
-        };
-        let mut tip = tip("p", "tip");
-        tip.repository = root.join("absent-repo");
-        let context = tip.context(reason);
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(60),
-            attempt_lane(
-                orch,
-                db.clone(),
-                &context,
-                &lane,
-                Ok(CheckContractSnapshot::for_cadence_test(orch, "windows")),
-            ),
-        )
-        .await
-        .expect("a miss settles without capacity");
-        let dispatched = dispatch_tests::take(orch);
-        match attempt {
-            LaneAttempt::Covered(row) => {
-                assert_eq!(row.commit, "tip", "{reason:?}");
-                assert_eq!(dispatched, Vec::new(), "{reason:?}: covered");
-                Decision::Covered(row.id)
-            }
-            LaneAttempt::CoolingDown => panic!("fixture has no cooldown"),
-            LaneAttempt::Deferred => {
-                assert_eq!(dispatched, Vec::new(), "{reason:?}: deferred");
-                Decision::Deferred
-            }
-            LaneAttempt::Verdict(verdict, attempted) => {
-                assert_eq!(attempted.inputs.as_deref(), Some("inputs"), "{reason:?}");
-                assert!(!verdict.is_complete() && verdict.row().is_none());
-                assert_eq!(
-                    dispatched,
-                    vec![dispatch_tests::Dispatched {
-                        consumer: "main_cadence",
-                        purpose: cairn_fleet::purpose::PurposeKey::main_cadence(
-                            "p",
-                            &lane.check,
-                            &lane.platform
-                        )
-                        .to_string(),
-                        whole_suite: true,
-                        retry: true,
-                        inputs: "inputs".into(),
-                    }],
-                    "{reason:?}"
-                );
-                Decision::Ran
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn cadence_ignores_historical_queue_rows_and_independent_pass_requires_main() {
-        use Decision::{Covered, Ran};
-        let merge = Reason::from(Trigger::Merge);
-        let backstop = Reason::from(Trigger::ScheduledBackstop);
-        let absorbed = Reason {
-            trigger: Trigger::Merge,
-            independent: true,
-        };
-        let covered = |id: &str| Covered(id.to_string());
-        for (landing, ordinary) in [
-            (Landing::HistoricalQueue, Ran),
-            (Landing::MainRun, covered("main-run")),
-            (Landing::Review, covered("review-run")),
-            (Landing::Manual, covered("manual-run")),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let (orch, db) = notifying_orchestrator(&root).await;
-            seed(&db, landing).await;
-            let independent = match landing {
-                Landing::MainRun => covered("main-run"),
-                _ => Ran,
-            };
-            assert_eq!(
-                decide(&orch, &db, root.path(), merge).await,
-                ordinary,
-                "{landing:?}: merge"
-            );
-            for reason in [backstop, absorbed] {
-                assert_eq!(
-                    decide(&orch, &db, root.path(), reason).await,
-                    independent,
-                    "{landing:?}: {reason:?}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn main_cadence_reports_unknown_executor_name_without_an_incident_or_verdict() {
-        let root = tempfile::tempdir().unwrap();
-        let (orch, db) = notifying_orchestrator(&root).await;
-        orch.fleet
-            .declare_enrolled_remote("win", "win", "windows", "x86_64");
-        let lane = CadenceLane {
-            platform: "windows".into(),
-            ..linux_lane()
-        };
-        let tip = tip("p", "tip");
-        let context = tip.context(Trigger::Startup);
-        run_resolved_lane(
-            &orch,
-            db.clone(),
-            &context,
-            &lane,
-            Ok(CheckContractSnapshot::for_cadence_test_with_pin(
-                &orch,
-                "windows",
-                Some("old-win"),
-            )),
-        )
-        .await;
-        let outcomes = last_outcomes(&orch, "p");
-        assert_eq!(outcomes.len(), 1);
-        assert!(outcomes[0]
-            .summary
-            .starts_with("Configuration error: Unknown executor.name 'old-win'"));
-        assert!(outcomes[0].summary.contains("win"));
-        assert!(outcomes[0].row.is_none());
-        for table in [
-            "check_result_observations",
-            "main_incident_sources",
-            "main_incidents",
-        ] {
-            assert_eq!(
-                db.query_one(format!("SELECT COUNT(*) FROM {table}"), (), |r| r.i64(0))
-                    .await
-                    .unwrap(),
-                0,
-                "{table}",
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_lane_death_files_at_once_and_its_bout_still_names_it() {
-        let root = tempfile::tempdir().unwrap();
-        let (orch, db) = notifying_orchestrator(&root).await;
-        db.execute_script(
-            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
-               VALUES('thread-run','p','thread-job','live',1,1);",
-        )
-        .await
-        .unwrap();
-        let lane = CadenceLane {
-            platform: "windows".into(),
-            ..linux_lane()
-        };
-        let mut tip = tip("p", "tip");
-        tip.repository = root.path().join("absent-repo");
-        let context = tip.context(Trigger::Merge);
-        assert!(orch
-            .main_cadence
-            .lock()
-            .unwrap()
-            .offer(&lane, &tip, Trigger::Merge, 1));
-        run_resolved_lane(
-            &orch,
-            db.clone(),
-            &context,
-            &lane,
-            Ok(CheckContractSnapshot::for_cadence_test(&orch, "windows")),
-        )
-        .await;
-        assert_eq!(
-            db.query_one("SELECT COUNT(*) FROM main_incidents", (), |r| r.i64(0))
-                .await
-                .unwrap(),
-            1,
-            "the death's incident is filed before its bout settles"
-        );
-        let directs = || {
-            let db = &db;
-            async move {
-                db.query_all(
-                    "SELECT content, urgency FROM messages WHERE channel_type='direct'
-                       AND sender_name='main cadence' ORDER BY rowid",
-                    (),
-                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
-                )
-                .await
-                .unwrap()
-            }
-        };
-        let before = directs().await;
-        assert!(before
-            .iter()
-            .all(|(content, _)| !content.starts_with("**Main cadence · bout")));
-        orch.main_cadence
-            .lock()
-            .unwrap()
-            .lane_finished("p", &lane, 2);
-        deliver_bouts(&orch, "p").await;
-        let after = directs().await;
-        let bouts: Vec<_> = after
-            .iter()
-            .filter(|(content, _)| content.starts_with("**Main cadence · bout at `tip`**"))
-            .collect();
-        assert_eq!(bouts.len(), 1, "{after:#?}");
-        let (content, urgency) = bouts[0];
-        assert!(
-            content.contains("- rust-tests · windows · `tip`: death — "),
-            "{content}"
-        );
-        let posted_in_full = before
-            .iter()
-            .any(|(content, _)| content.contains("MAIN CADENCE DID NOT COMPLETE"));
-        assert_eq!(
-            urgency.as_deref() == Some("passive"),
-            posted_in_full,
-            "{content}"
-        );
     }
 }

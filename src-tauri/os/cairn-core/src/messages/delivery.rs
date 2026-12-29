@@ -92,7 +92,7 @@ pub async fn append_thread_message(
     if content.is_empty() {
         return Err("Message content cannot be empty".into());
     }
-    if !crate::threads::thread_is_active(db, thread_id).await? {
+    if !cairn_core_base::threads::address::thread_is_active(db, thread_id).await? {
         return Err(format!(
             "Thread is closed and cannot receive messages: {thread_id}. Reopen it to resume the conversation."
         ));

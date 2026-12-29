@@ -2889,12 +2889,12 @@ pub(crate) async fn follow_base_advance(
                 ),
             }
         }
-        crate::execution::checks_main::spawn(
-            orch,
+        cairn_checks::main_cadence::spawn(
+            &orch.checks_host(),
             project_id.to_string(),
             repo_path.to_string(),
             base_branch.to_string(),
-            crate::execution::checks_main::Trigger::Merge,
+            cairn_checks::main_cadence::Trigger::Merge,
         );
         crate::publications::note_base_advance(orch, project_id);
         crate::project_services::supervisor::note_base_advance(orch, project_id);
@@ -3211,12 +3211,12 @@ pub async fn reconcile_default_advance_with_budget(
         let effective_branch = load_project_default_branch(&db, &orch.config_dir, project_id)
             .await?
             .ok_or_else(|| format!("project {project_id} is gone"))?;
-        crate::execution::checks_main::spawn(
-            orch,
+        cairn_checks::main_cadence::spawn(
+            &orch.checks_host(),
             project_id.to_string(),
             repo_path.clone(),
             effective_branch.clone(),
-            crate::execution::checks_main::Trigger::Merge,
+            cairn_checks::main_cadence::Trigger::Merge,
         );
         crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(

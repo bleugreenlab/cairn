@@ -137,11 +137,11 @@ pub async fn schedule<C, S, Fut, R, Written>(
 }
 
 #[doc(hidden)]
-pub async fn start(orch: &Orchestrator) {
-    let db = &orch.db.local;
+pub async fn start(host: &Host) {
+    let db = &host.dbs().local;
     loop {
         let stored = tokio::select! {
-            () = orch.fleet.runner_stopped() => return,
+            () = host.fleet().runner_stopped() => return,
             stored = deadline(db, now_ms().saturating_add(interval_ms())) => stored,
         };
         match stored {
@@ -152,13 +152,13 @@ pub async fn start(orch: &Orchestrator) {
             Err(error) => {
                 log::error!("main cadence backstop cannot start: {error}; retrying in {RETRY:?}");
                 tokio::select! {
-                    () = orch.fleet.runner_stopped() => return,
+                    () = host.fleet().runner_stopped() => return,
                     () = tokio::time::sleep(RETRY) => {}
                 }
             }
         }
     }
-    let mut slots = orch.main_cadence.lock().unwrap();
+    let mut slots = host.slots().lock().unwrap();
     if slots
         .backstop
         .as_ref()
@@ -166,25 +166,25 @@ pub async fn start(orch: &Orchestrator) {
     {
         return;
     }
-    slots.backstop = Some(cairn_common::task::spawn(run(orch.clone())));
+    slots.backstop = Some(cairn_common::task::spawn(run(host.clone())));
 }
 
-async fn run(orch: Orchestrator) {
+async fn run(host: Host) {
     schedule(
-        &orch.db.local,
+        &host.dbs().local,
         now_ms,
-        || arm_all_current(&orch, Trigger::ScheduledBackstop.into()),
-        |next| set_deadline(&orch.db.local, next),
+        || arm_all_current(&host, Trigger::ScheduledBackstop.into()),
+        |next| set_deadline(&host.dbs().local, next),
         RETRY,
-        orch.fleet.runner_stopped(),
+        host.fleet().runner_stopped(),
     )
     .await;
 }
 
-pub(crate) fn wired(orch: &Orchestrator) -> bool {
-    orch.fleet.runner_stopping_since().is_none()
-        && orch
-            .main_cadence
+pub fn wired(host: &Host) -> bool {
+    host.fleet().runner_stopping_since().is_none()
+        && host
+            .slots()
             .lock()
             .unwrap()
             .backstop

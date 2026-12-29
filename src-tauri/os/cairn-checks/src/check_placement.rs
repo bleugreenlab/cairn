@@ -327,6 +327,21 @@ fn narrow(
     })
 }
 
+#[doc(hidden)]
+pub fn unknown_executor_name_warning(
+    fleet: &cairn_fleet::Fleet<()>,
+    selector: Option<&ExecutorSelector>,
+) -> Option<String> {
+    let name = selector?.name.as_deref().filter(|name| !name.is_empty())?;
+    fleet
+        .unknown_executor_name_diagnostic(name)
+        .map(configuration_error)
+}
+
+pub fn configuration_error(reason: impl std::fmt::Display) -> String {
+    format!("Configuration error: {reason}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

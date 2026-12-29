@@ -992,7 +992,7 @@ pub(super) async fn bounded_candidate_is_due(
         == crate::execution::checks::CheckFailureKind::UnknownExecutorName.as_str()
     {
         return Ok(check.is_some_and(|check| {
-            crate::execution::checks::unknown_executor_name_warning(
+            cairn_checks::check_placement::unknown_executor_name_warning(
                 &orch.fleet,
                 check.executor.as_ref(),
             )

@@ -59,55 +59,32 @@ pub struct CheckContractSnapshot {
     pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CheckCapture {
-    pub authority: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) authenticated_authority: Option<crate::runs::branch::RevisionAuthority>,
-    pub revision: String,
-    pub head_before: Option<String>,
-    pub head_after: String,
-    pub git_tree: Option<String>,
-    pub base_branch: Option<String>,
-    pub base_commit: Option<String>,
-    pub advanced: bool,
-    pub attempts: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declined_onto: Option<String>,
-    pub provenance: String,
-}
-
-impl CheckCapture {
-    #[doc(hidden)]
-    pub fn of(captured: &CapturedRevision) -> Self {
-        let prepared = captured.prepared.as_ref();
-        Self {
-            authority: if prepared.is_some() {
-                "managed"
-            } else {
-                "exact"
-            }
-            .to_string(),
-            authenticated_authority: Some(captured.revision.authority.clone()),
-            revision: captured.rev().to_string(),
-            head_before: prepared.map(|prepared| prepared.head_before.clone()),
-            head_after: captured.commit_id.clone(),
-            git_tree: prepared.map(|prepared| prepared.git_tree.clone()),
-            base_branch: prepared.map(|prepared| prepared.base_branch.clone()),
-            base_commit: prepared.map(|prepared| prepared.base_commit.clone()),
-            advanced: prepared.is_some_and(|prepared| prepared.advanced),
-            attempts: prepared.map(|prepared| prepared.attempts),
-            warnings: prepared
-                .map(|prepared| prepared.warnings.clone())
-                .unwrap_or_default(),
-            declined_onto: prepared
-                .and_then(|prepared| prepared.declined_carry.as_ref())
-                .map(|declined| declined.onto_base.clone()),
-            provenance: captured.provenance(),
+#[doc(hidden)]
+pub fn capture_of(captured: &CapturedRevision) -> CheckCapture {
+    let prepared = captured.prepared.as_ref();
+    CheckCapture {
+        authority: if prepared.is_some() {
+            "managed"
+        } else {
+            "exact"
         }
+        .to_string(),
+        authenticated_authority: Some(captured.revision.authority.clone()),
+        revision: captured.rev().to_string(),
+        head_before: prepared.map(|prepared| prepared.head_before.clone()),
+        head_after: captured.commit_id.clone(),
+        git_tree: prepared.map(|prepared| prepared.git_tree.clone()),
+        base_branch: prepared.map(|prepared| prepared.base_branch.clone()),
+        base_commit: prepared.map(|prepared| prepared.base_commit.clone()),
+        advanced: prepared.is_some_and(|prepared| prepared.advanced),
+        attempts: prepared.map(|prepared| prepared.attempts),
+        warnings: prepared
+            .map(|prepared| prepared.warnings.clone())
+            .unwrap_or_default(),
+        declined_onto: prepared
+            .and_then(|prepared| prepared.declined_carry.as_ref())
+            .map(|declined| declined.onto_base.clone()),
+        provenance: captured.provenance(),
     }
 }
 
@@ -314,7 +291,7 @@ pub async fn capture_manual_check_coordinate(
         commit: captured.commit_id.clone(),
         attribution_label,
         attribution_commit,
-        capture: Some(CheckCapture::of(&captured)),
+        capture: Some(capture_of(&captured)),
     })
 }
 
@@ -326,7 +303,7 @@ async fn names_a_commit(
     captured: &CapturedRevision,
     request_spec: Option<&str>,
 ) -> bool {
-    use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
+    use cairn_checks::contract::{ExactRevisionKind, RevisionAuthority};
     let exact_commit = |capture: &CapturedRevision| {
         matches!(
             capture.revision.authority,
@@ -627,9 +604,10 @@ pub async fn classify_manual_check_revision(
     branch: &str,
 ) -> Result<ManualCheckRevision, String> {
     use crate::runs::branch::{
-        capture_revision, resolve_typed_revision, CapturePurpose, RevisionAuthority,
-        RevisionCaptureError, RevisionScope,
+        capture_revision, resolve_typed_revision, CapturePurpose, RevisionCaptureError,
+        RevisionScope,
     };
+    use cairn_checks::contract::RevisionAuthority;
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -1280,17 +1258,6 @@ pub struct ManualConfiguredCheckResult {
 
 pub use cairn_checks::check_placement::CheckMachine;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManualCheckNoVerdict {
-    pub kind: String,
-    pub after_failures: Option<i64>,
-    pub cause: String,
-}
-
-#[doc(hidden)]
-pub const NO_VERDICT_SUPPRESSED: &str = "suppressed";
-
 #[doc(hidden)]
 pub const NO_VERDICT_LEFT_RUNNING: &str = "awaiting_adoption";
 
@@ -1706,7 +1673,7 @@ pub(super) async fn drive_manual_configured_check(
         if let Some(refusal) = request_pin_refusal {
             return Ok(request_pin_refused_result(check_name, *contract, refusal));
         }
-        let unknown_pin = super::planning::unknown_executor_name_warning(
+        let unknown_pin = cairn_checks::check_placement::unknown_executor_name_warning(
             &orch.fleet,
             contract.placement.selector.as_ref(),
         )
@@ -2260,9 +2227,10 @@ async fn execute_prepared_check_contract(
     let placement = contract.placement;
     let context = contract.context;
     let mut plan = contract.plan;
-    if let Some(warning) =
-        super::planning::unknown_executor_name_warning(&orch.fleet, placement.selector.as_ref())
-    {
+    if let Some(warning) = cairn_checks::check_placement::unknown_executor_name_warning(
+        &orch.fleet,
+        placement.selector.as_ref(),
+    ) {
         plan.reuse_refusal = Some(warning);
     }
     let keyed = vec![(plan.clone(), context.input_hash.clone())];
@@ -2575,13 +2543,14 @@ pub(crate) async fn recover_manual_check_result(
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
 impl CheckContractSnapshot {
-    pub(crate) fn for_cadence_test(orch: &Orchestrator, platform: &str) -> Self {
+    pub fn for_cadence_test(orch: &Orchestrator, platform: &str) -> Self {
         Self::for_cadence_test_with_pin(orch, platform, None)
     }
 
-    pub(crate) fn for_cadence_test_with_pin(
+    pub fn for_cadence_test_with_pin(
         orch: &Orchestrator,
         platform: &str,
         pin: Option<&str>,

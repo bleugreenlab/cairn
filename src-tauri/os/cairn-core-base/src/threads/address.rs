@@ -97,3 +97,43 @@ pub async fn task_job_id_by_home_conn(
         .transpose()
         .map_err(Into::into)
 }
+
+pub async fn thread_is_active(
+    db: &crate::storage::LocalDb,
+    thread_id: &str,
+) -> Result<bool, String> {
+    let thread_id = thread_id.to_string();
+    db.read(move |conn| {
+        let thread_id = thread_id.clone();
+        Box::pin(async move { cairn_db::lineage::thread_status_conn(conn, &thread_id).await })
+    })
+    .await
+    .map(|status| status.is_some_and(|status| status.is_active()))
+    .map_err(|error| error.to_string())
+}
+
+pub async fn active_thread_in_project(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+    home: &cairn_uri::ThreadHome,
+) -> crate::storage::DbResult<Option<cairn_db::lineage::ResolvedThread>> {
+    let project_id = project_id.to_string();
+    let home = home.clone();
+    let resolved = db
+        .read(move |conn| {
+            let project_id = project_id.clone();
+            let home = home.clone();
+            Box::pin(async move {
+                cairn_db::lineage::resolve_thread_home_in_project_conn(conn, &project_id, &home)
+                    .await
+            })
+        })
+        .await?;
+    let Some(resolved) = resolved else {
+        return Ok(None);
+    };
+    let active = thread_is_active(db, &resolved.thread_id)
+        .await
+        .map_err(crate::storage::DbError::Internal)?;
+    Ok(active.then_some(resolved))
+}

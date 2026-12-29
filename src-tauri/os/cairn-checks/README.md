@@ -20,11 +20,15 @@ verdict evidence without depending on the orchestrator.
   already had at a branch's base, reading rows through
   [`cadence_rows`](src/cadence_rows.rs). The caller supplies the checks
   contract at that base.
+- [`main_cadence`](src/main_cadence.rs) runs the declared checks on the default
+  branch and reports what they find. It reaches the application through
+  [`ChecksHost`](src/host.rs), always as a trait object, so the cadence compiles
+  once, in this crate.
 
 ## Dependency boundaries
 
-`cairn-core` is the principal caller. It prepares and schedules check waves
-and owns publication policy. This crate decides check-specific placement
+`cairn-core` is the principal caller. It prepares and schedules check waves,
+implements `ChecksHost`, and owns publication policy. This crate decides check-specific placement
 requirements; `cairn-fleet` handles executor admission and placement.
 
 Normal direct workspace dependencies in [`Cargo.toml`](Cargo.toml):

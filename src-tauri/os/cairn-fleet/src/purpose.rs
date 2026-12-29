@@ -2083,7 +2083,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         )
     }
 
-    // WHY: `checks_main::hold_debts` keys an unchanged hold on the opening `request {id}
+    // WHY: `main_cadence::hold_debts` keys an unchanged hold on the opening `request {id}
     // attempt {id},`.
     pub fn describe_purpose_debt(&self, debt: &PurposeDebtView, now_unix_ms: u64) -> String {
         format!(

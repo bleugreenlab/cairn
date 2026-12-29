@@ -303,8 +303,8 @@ fn publish_settings<T>(
             },
         )?;
     if publication.changed() {
-        crate::execution::checks_main::config_publication::published(
-            orch,
+        cairn_checks::main_cadence::config_publication::published(
+            &orch.checks_host(),
             &context.project_id,
             &publication.before,
             publication.after.sha(),

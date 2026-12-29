@@ -151,8 +151,8 @@ impl StoreStaging {
             .publish_file_effects(&self.snapshot, &self.principal, message, effects)?;
         let changed = publication.changed();
         if changed {
-            crate::execution::checks_main::config_publication::published(
-                orch,
+            cairn_checks::main_cadence::config_publication::published(
+                &orch.checks_host(),
                 project_id,
                 &publication.before,
                 publication.after.sha(),

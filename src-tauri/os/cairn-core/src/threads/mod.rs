@@ -70,17 +70,6 @@ pub(crate) fn closed_thread_refusal(thread_id: &str) -> String {
     format!("thread is closed: {thread_id}")
 }
 
-pub(crate) async fn thread_is_active(db: &LocalDb, thread_id: &str) -> Result<bool, String> {
-    let thread_id = thread_id.to_string();
-    db.read(move |conn| {
-        let thread_id = thread_id.clone();
-        Box::pin(async move { thread_status_conn(conn, &thread_id).await })
-    })
-    .await
-    .map(|status| status.is_some_and(|status| status.is_active()))
-    .map_err(|error| error.to_string())
-}
-
 pub(crate) fn is_dormant_thread_session_sync(db: &LocalDb, job_id: &str) -> bool {
     let job_id = job_id.to_string();
     cairn_core_base::storage::run_db_blocking(move || async move {
@@ -113,33 +102,7 @@ pub async fn active_thread_by_home(
     let Some(resolved) = resolve_thread_home(db, project_key, home).await? else {
         return Ok(None);
     };
-    let active = thread_is_active(db, &resolved.thread_id)
-        .await
-        .map_err(cairn_core_base::storage::DbError::Internal)?;
-    Ok(active.then_some(resolved))
-}
-
-pub async fn active_thread_in_project(
-    db: &cairn_core_base::storage::LocalDb,
-    project_id: &str,
-    home: &cairn_uri::ThreadHome,
-) -> cairn_core_base::storage::DbResult<Option<cairn_db::lineage::ResolvedThread>> {
-    let project_id = project_id.to_string();
-    let home = home.clone();
-    let resolved = db
-        .read(move |conn| {
-            let project_id = project_id.clone();
-            let home = home.clone();
-            Box::pin(async move {
-                cairn_db::lineage::resolve_thread_home_in_project_conn(conn, &project_id, &home)
-                    .await
-            })
-        })
-        .await?;
-    let Some(resolved) = resolved else {
-        return Ok(None);
-    };
-    let active = thread_is_active(db, &resolved.thread_id)
+    let active = cairn_core_base::threads::address::thread_is_active(db, &resolved.thread_id)
         .await
         .map_err(cairn_core_base::storage::DbError::Internal)?;
     Ok(active.then_some(resolved))

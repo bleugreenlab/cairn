@@ -2613,7 +2613,7 @@ pub fn infrastructure_failure_log_line(
 }
 
 #[cfg(test)]
-mod git_credential_fetch_specimens;
+pub(crate) mod git_credential_fetch_specimens;
 #[cfg(test)]
 mod host_ended_compile_specimens;
 

@@ -1,6 +1,7 @@
 use super::tests::run_planned_checks;
 use cairn_checks::check_identity::check_toolchain_identity;
 use cairn_checks::failure::CheckExecutionFailure;
+use cairn_checks::retry_probe::observe_retry;
 use cairn_common::executor_protocol::{
     CellOutcome, CellOwnerRef, ExecutorMessage, MutationPolicy, ProcessBatchItemOutcome,
     RepositoryLocator,
@@ -16,7 +17,6 @@ use cairn_core::execution::checks::manual::{
     AdoptedAttempt, BaseRelativeChange, CheckContractSnapshot, CheckRunProducer, CheckRunTarget,
     ManualCheckCacheContext,
 };
-use cairn_core::execution::checks::observe_retry;
 use cairn_core::execution::checks::planning::{
     pause_next_observation_insert, run_planned_checks_with_board, CheckRunCommit,
 };
@@ -1995,7 +1995,11 @@ async fn shared_manual_grant(
         let waiters = claims::waiters(&local, REQUEST, ATTEMPT).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            cairn_core::execution::checks_main::adopt_check_batch(&restarted, &physical, waiters),
+            cairn_checks::main_cadence::adopt_check_batch(
+                &restarted.checks_host(),
+                &physical,
+                waiters,
+            ),
         )
         .await
         .expect("hash mismatch must durably settle and release the retained result");
@@ -2079,8 +2083,12 @@ async fn shared_manual_grant(
     let driver_orch = restarted.clone();
     let driver_claim = physical.clone();
     let driver = cairn_common::task::spawn(async move {
-        cairn_core::execution::checks_main::adopt_check_batch(&driver_orch, &driver_claim, waiters)
-            .await;
+        cairn_checks::main_cadence::adopt_check_batch(
+            &driver_orch.checks_host(),
+            &driver_claim,
+            waiters,
+        )
+        .await;
     });
     let request_drivers = cairn_common::task::spawn(deliver_recorded_request_waiters(
         restarted.clone(),
@@ -2192,7 +2200,7 @@ async fn shared_manual_grant(
             "the withdrawn sibling's receipt stays terminal across the second boot"
         );
         assert_eq!(withdrawn.observation_id, sibling_observation);
-        let outcomes = cairn_core::execution::checks_main::last_outcomes(&restarted, "p");
+        let outcomes = cairn_checks::main_cadence::last_outcomes(&restarted.checks_host(), "p");
         assert_eq!(
             outcomes
                 .iter()

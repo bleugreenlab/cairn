@@ -338,12 +338,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned_by(
         "workspace_config_cadence_passes",
-        "cairn-core execution::checks_main::config_publication",
+        "cairn-checks main_cadence::config_publication",
         "retained config transition evidence for incident replay; removed with project",
     ),
     owned_by(
         "workspace_config_cadence",
-        "cairn-core execution::checks_main::config_publication",
+        "cairn-checks main_cadence::config_publication",
         "one cursor per project, removed with its project",
     ),
     owned_by(
@@ -353,12 +353,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned_by(
         "main_cadence_interruptions",
-        "cairn-core execution::checks_main",
+        "cairn-checks main_cadence",
         "cleared when the cadence resumes",
     ),
     owned_by(
         "main_cadence_restart_streaks",
-        "cairn-core execution::checks_main::restart_streaks",
+        "cairn-checks main_cadence::restart_streaks",
         "cleared by the lane's next complete row",
     ),
     owned_by(

@@ -52,7 +52,13 @@ pub mod write_wave;
 
 use board::{wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
-use cairn_checks::check_placement::unmet_placement;
+use cairn_checks::check_placement::{
+    configuration_error, unknown_executor_name_warning, unmet_placement,
+};
+use cairn_checks::contract::{
+    workspace_check_config, CheckCapture, CommitChecksContract, CommitChecksContractError,
+    ManualCheckNoVerdict, NO_VERDICT_SUPPRESSED,
+};
 pub use cairn_checks::outcome::CheckOutcome;
 pub use failure::CheckFailureKind;
 use failure::{
@@ -77,10 +83,10 @@ pub(crate) use manual::{
     ManualCheckRevision, ManualSeat,
 };
 #[doc(hidden)]
-pub use manual::{execute_adopted_check_item, CheckContractSnapshot, NO_VERDICT_SUPPRESSED};
+pub use manual::{execute_adopted_check_item, CheckContractSnapshot};
 pub use manual::{
-    manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,
-    ManualCheckNoVerdict, ManualCheckProgressUpdate, ManualConfiguredCheckResult,
+    manual_check_cache_context, CheckMachine, ManualCheckCacheContext, ManualCheckProgressUpdate,
+    ManualConfiguredCheckResult,
 };
 use manual::{uncached_retry_command, UNCACHED_RETRY_PREFIX};
 pub use planning::cancel_stale_review_on_branch_advance;
@@ -98,7 +104,6 @@ pub(crate) use planning::run_planned_checks_with_board;
 pub(crate) use planning::submit_planned_check;
 pub(crate) use planning::submit_regeneration_lease;
 pub(crate) use planning::submit_turn_end_check_with_compile_gate;
-pub(crate) use planning::unknown_executor_name_warning;
 pub use planning::BranchAdvance;
 pub(crate) use planning::CheckPlacementQuestion;
 pub(crate) use planning::CheckRunCommit;
@@ -152,45 +157,6 @@ fn write_check_planning_infrastructure_failure(error: &str) -> String {
     format!(
         "Write-check planning infrastructure failure: could not build authoritative executor base-content bundle: {error}"
     )
-}
-
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum CommitChecksContractError {
-    Missing,
-    NoChecks,
-    Untrusted(std::path::PathBuf),
-    Read(String),
-    InvalidUtf8(String),
-    Parse(String),
-    BlockingTask(String),
-}
-
-impl CommitChecksContractError {
-    #[doc(hidden)]
-    pub fn manual_diagnostic(&self, commit: &str) -> String {
-        match self {
-            Self::Missing | Self::NoChecks => {
-                format!("commit {commit} declares no configured checks")
-            }
-            Self::Untrusted(checkout) => crate::config::library::untrusted_config_reason(
-                checkout,
-                &format!("The checks commit {commit} declares"),
-            ),
-            Self::Read(error) => {
-                format!("failed to read {CONFIG_REL_PATH} at commit {commit}: {error}")
-            }
-            Self::InvalidUtf8(error) => {
-                format!("{CONFIG_REL_PATH} at commit {commit} is not valid UTF-8: {error}")
-            }
-            Self::Parse(error) => {
-                format!("{CONFIG_REL_PATH} at commit {commit} failed to parse: {error}")
-            }
-            Self::BlockingTask(error) => {
-                format!("failed to load {CONFIG_REL_PATH} at commit {commit}: {error}")
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1121,57 +1087,8 @@ pub mod host_ended_compile_specimens;
 #[path = "../../../cairn-checks/src/failure/git_credential_fetch_specimens.rs"]
 pub(crate) mod git_credential_fetch_specimens;
 
-use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
+use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
 use crate::config::tree_readers::ObjectRepoTree;
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct CommitChecksContract {
-    #[doc(hidden)]
-    pub contract: ChecksContract,
-    #[doc(hidden)]
-    pub governing_revision: cairn_config::project_source::ConfigRevision,
-    #[doc(hidden)]
-    pub workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
-}
-
-impl CommitChecksContract {
-    #[doc(hidden)]
-    pub fn workspace_check_config(
-        &self,
-    ) -> Option<cairn_common::executor_protocol::WorkspaceCheckConfig> {
-        use cairn_config::project_source::ConfigRevision;
-        let ConfigRevision::WorkspaceCommit { project_id, sha } = &self.governing_revision else {
-            return None;
-        };
-        let policy = self
-            .workspace_policy
-            .as_ref()
-            .expect("Workspace contract seals preparation");
-        Some(workspace_check_config(
-            project_id,
-            sha,
-            policy,
-            &self.contract.extra_inputs,
-        ))
-    }
-}
-
-fn workspace_check_config(
-    project_id: &str,
-    sha: &str,
-    policy: &crate::config::project_settings::ExecutionProjectPolicy,
-    extra_inputs: &HashMap<String, Vec<String>>,
-) -> cairn_common::executor_protocol::WorkspaceCheckConfig {
-    cairn_common::executor_protocol::WorkspaceCheckConfig {
-        project_id: project_id.to_string(),
-        sha: sha.to_string(),
-        setup_commands: policy.setup_commands.clone(),
-        populate: policy.populate.clone(),
-        requires: policy.requires.clone(),
-        runner_inputs: crate::execution::check_identity::runner_inputs_json(extra_inputs),
-    }
-}
 
 pub(crate) async fn seal_workspace_command(
     orch: &Orchestrator,
@@ -1711,8 +1628,6 @@ pub fn fresh_observation_write(
 
 pub(crate) use cairn_checks::selection::observed_verdict_environment_hash;
 
-pub(crate) const MAIN_CADENCE_STREAM_PREFIX: &str = "main-cadence:";
-
 pub(crate) fn key_base_entries(
     checks: &HashMap<String, CheckCommand>,
     jj: &JjEnv,
@@ -1743,42 +1658,6 @@ pub use cairn_checks::cache::reusable_verdict_for_plan;
 #[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]
 pub(crate) mod write_check_stack_headroom;
-
-#[cfg(any(test, feature = "test-utils"))]
-type RetryListeners = HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>;
-#[cfg(any(test, feature = "test-utils"))]
-static RECORDING_RETRIES: std::sync::LazyLock<std::sync::Mutex<RetryListeners>> =
-    std::sync::LazyLock::new(Default::default);
-
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) fn notify_adoption_retry(id: &str, error: &str) {
-    if let Some(listener) = RECORDING_RETRIES.lock().unwrap().get(id) {
-        let _ = listener.send(error.to_string());
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub struct RetryListener(String);
-
-#[cfg(any(test, feature = "test-utils"))]
-impl Drop for RetryListener {
-    fn drop(&mut self) {
-        RECORDING_RETRIES.lock().unwrap().remove(&self.0);
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub fn observe_retry(id: String) -> (RetryListener, tokio::sync::mpsc::UnboundedReceiver<String>) {
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    assert!(RECORDING_RETRIES
-        .lock()
-        .unwrap()
-        .insert(id.clone(), sender)
-        .is_none());
-    (RetryListener(id), receiver)
-}
 
 #[cfg(test)]
 mod queued_capture_tests;

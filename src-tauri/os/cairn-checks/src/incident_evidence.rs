@@ -454,6 +454,13 @@ pub async fn pending_status(db: &LocalDb, project_id: &str) -> DbResult<PendingS
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct IncidentLink {
+    pub issue_uri: String,
+    pub created: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[doc(hidden)]
 pub struct IncidentDraft {

@@ -1,3 +1,6 @@
+use cairn_checks::cadence_rows::{BaseMatch, TestRate};
+use cairn_checks::main_ancestry::MainChain;
+use cairn_checks::main_report::{failure_signature, CadenceRow, TestOutcome};
 use cairn_core::execution::cache::CheckResultCacheEntry;
 use cairn_core::execution::check_parsers::ParsedCheckResult;
 use cairn_core::execution::checks_base::{
@@ -5,16 +8,13 @@ use cairn_core::execution::checks_base::{
     BaseAttribution, BaseRow, BranchFailure, FailingDifferently, Ledger, OtherJobFailure,
     RateOnMain,
 };
-use cairn_core::execution::checks_main::{
-    failure_signature, BaseMatch, CadenceRow, MainChain, TestOutcome, TestRate,
-};
 use cairn_core_base::storage::LocalDb;
 use std::collections::HashMap;
 
 mod tests {
     use super::*;
+    use cairn_checks::main_report::Failure;
     use cairn_core::execution::checks_base::tests::{failures, main_row};
-    use cairn_core::execution::checks_main::Failure;
 
     fn names(tests: &[&str]) -> Vec<String> {
         tests.iter().map(|test| test.to_string()).collect()
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_plan_audit_failure_is_read_against_the_bases_audit() {
-        use cairn_core::execution::checks_main::{AuditFinding, RowAudit};
+        use cairn_checks::main_report::{AuditFinding, RowAudit};
         let audited = |evaluated: bool| {
             let mut row = main_row(BASE, &[("t", "passed")]);
             row.plan_audit = Some(RowAudit {
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_tree_read_without_a_verdict_is_inconclusive_not_absent() {
-        use cairn_core::execution::checks_main::TREE_CANDIDATE_SCAN;
+        use cairn_checks::cadence_rows::TREE_CANDIDATE_SCAN;
         let temp = tempfile::tempdir().unwrap();
         let db = ledger_db(&temp).await;
         let empty_ids: Vec<String> = (0..TREE_CANDIDATE_SCAN)
@@ -1169,7 +1169,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_commit_seek_moves_on_to_the_next_trusted_platform() {
-        use cairn_core::execution::checks_main::BASE_CANDIDATE_SCAN;
+        use cairn_checks::cadence_rows::BASE_CANDIDATE_SCAN;
         let temp = tempfile::tempdir().unwrap();
         let db = ledger_db(&temp).await;
         let mut script = String::new();

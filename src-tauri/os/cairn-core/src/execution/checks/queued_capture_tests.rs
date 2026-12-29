@@ -259,9 +259,9 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
         assert_eq!(capture.base_commit.as_deref(), Some(base.as_str()));
         assert!(matches!(
             capture.authenticated_authority.as_ref(),
-            Some(crate::runs::branch::RevisionAuthority::Managed { .. })
+            Some(cairn_checks::contract::RevisionAuthority::Managed { .. })
         ));
-        let restored: crate::execution::checks::CheckCapture =
+        let restored: cairn_checks::contract::CheckCapture =
             serde_json::from_value(serde_json::to_value(&capture).unwrap()).unwrap();
         assert_eq!(restored, capture);
         assert!(result.observation_ref.is_some(), "the verdict was recorded");

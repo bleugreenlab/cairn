@@ -11,6 +11,7 @@ pub const CHECK_SEMANTICS_ROOTS: &[&str] = &[
     "os/cairn-checks/src/board.rs",
     "os/cairn-checks/src/cache.rs",
     "os/cairn-checks/src/check_placement.rs",
+    "os/cairn-checks/src/contract.rs",
     "os/cairn-checks/src/verdict.rs",
     "os/cairn-checks/src/check_identity.rs",
     "os/cairn-checks/src/check_parsers.rs",

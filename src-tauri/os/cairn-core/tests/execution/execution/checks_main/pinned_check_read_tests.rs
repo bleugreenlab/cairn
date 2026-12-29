@@ -1,4 +1,5 @@
-use cairn_core::execution::checks_main::*;
+use cairn_checks::main_ancestry::*;
+use cairn_checks::main_cadence::*;
 
 #[test]
 #[serial_test::serial(jj)]
