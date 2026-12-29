@@ -3248,6 +3248,7 @@ pub fn cleanup_prompt_file(residence: &Path, run_id: &str) {
 struct LaunchLibrary {
     project_settings: Option<crate::config::project_settings::ProjectSettingsFile>,
     config_diagnostic: Option<String>,
+    external_mcp_refused: bool,
     roots: cairn_config::library::LibraryRoots,
     contextual_policy: Option<crate::config::contextual_packages::ContextualPackagesConfig>,
     available_agents: Vec<(String, String)>,
@@ -3270,14 +3271,29 @@ fn load_launch_library(
         .transpose()?;
     let session_library =
         crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
-    let (project_settings, mut config_diagnostic) = match project_source.as_ref()
+    let mut external_mcp_refused = false;
+    let (project_settings, mut config_diagnostic) = match project_source
+        .as_ref()
         .map(|source| source.live_config(&orch.config_dir)?.settings_in_force())
         .transpose()
     {
         Ok(settings) => (settings, None),
-        Err(error) => (None, Some(format!(
-            "Cairn could not load the project config. Project MCP servers, contextual packages and model defaults are unavailable: {error}"
-        ))),
+        Err(error) => {
+            external_mcp_refused = crate::config::mcp_servers::project_mcp_servers_in_force(
+                &orch.config_dir,
+                project_source.as_ref(),
+            )
+            .is_err();
+            let servers = if external_mcp_refused {
+                "External MCP servers"
+            } else {
+                "Project MCP servers"
+            };
+            let diagnostic = format!(
+                "Cairn could not load the project config. {servers}, contextual packages and model defaults are unavailable until it can be read: {error}"
+            );
+            (None, Some(diagnostic))
+        }
     };
     let mut contextual_policy = config_diagnostic
         .is_none()
@@ -3325,6 +3341,7 @@ fn load_launch_library(
     Ok(LaunchLibrary {
         project_settings,
         config_diagnostic,
+        external_mcp_refused,
         roots: session_library,
         contextual_policy,
         available_agents,
@@ -3472,14 +3489,18 @@ fn role_prompt_head(
     // WHY: only locally configured server identity belongs in the trusted
     // prompt; remote tool metadata is discovered through MCP resource
     // reads, never through the catalog store during prompt assembly.
-    let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
-        &orch.config_dir,
-        library
-            .project_settings
-            .as_ref()
-            .and_then(|settings| settings.mcp_servers.as_ref()),
-        &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
-    );
+    let mcp_servers = if library.external_mcp_refused {
+        Default::default()
+    } else {
+        crate::config::mcp_servers::prompt_mcp_servers(
+            &orch.config_dir,
+            library
+                .project_settings
+                .as_ref()
+                .and_then(|settings| settings.mcp_servers.as_ref()),
+            &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
+        )
+    };
     if let Some(section) = crate::config::mcp_servers::render_mcp_affordance_block(&mcp_servers) {
         if !content.is_empty() {
             content.push_str("\n\n");

@@ -557,8 +557,8 @@ pub(super) async fn apply_mcp_action(
             "action:\"restart\" takes no other fields (got '{extra}'); edit the server with a separate patch"
         ));
     }
-    let caller = cairn_mcp::handlers::mcp_resources::McpCaller::resolve(orch, request).await;
-    let (session_key, connection) = caller.connection_key(&orch.config_dir, server)?;
+    let caller = cairn_mcp::handlers::mcp_resources::McpCaller::resolve(orch, request).await?;
+    let (session_key, connection) = caller.connection_key(orch, server)?;
     if dry_run {
         return Ok(format!(
             "Would restart this run's connection to MCP server '{server}'"

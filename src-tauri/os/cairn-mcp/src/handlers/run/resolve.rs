@@ -413,20 +413,11 @@ async fn resolve_mcp_route(
     run_context: Option<&RunContext>,
     server: &str,
 ) -> Result<McpRoute, String> {
-    let project = match run_context {
-        Some(ctx) => {
-            crate::handlers::mcp_resources::run_project_source(orch, &ctx.project_id).await
-        }
-        None => None,
-    };
-    let project_servers = cairn_core::config::mcp_servers::project_mcp_servers_in_force(
-        &orch.config_dir,
-        project.as_ref(),
+    let (project, project_servers) = crate::handlers::mcp_resources::run_project_servers(
+        orch,
+        run_context.map(|ctx| ctx.project_id.as_str()),
     )
-    .unwrap_or_else(|error| {
-        log::warn!("Ignoring unavailable project MCP servers: {error}");
-        Default::default()
-    });
+    .await?;
 
     match cairn_core::config::mcp_servers::machine_service_entry_named(
         &orch.config_dir,

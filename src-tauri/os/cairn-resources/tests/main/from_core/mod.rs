@@ -19,6 +19,7 @@ mod lifecycle_handoff_followup;
 mod lifecycle_reseed_fallback;
 mod lifecycle_warm_completion;
 mod mcp_authority;
+mod mcp_project_config;
 mod messages_replacement_lifecycle;
 mod orchestrator_complete;
 mod orchestrator_decide;

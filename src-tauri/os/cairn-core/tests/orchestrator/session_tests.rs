@@ -2171,8 +2171,20 @@ models:
     git(&["push", "-q", "origin", "main"]);
     observe();
     std::fs::write(&config, dirty).unwrap();
+    cairn_core::config::mcp_servers::upsert_workspace_mcp_server(
+        &orch.config_dir,
+        "workspace-mcp",
+        &serde_json::from_value(serde_json::json!({"command": "workspace-command"})).unwrap(),
+    )
+    .unwrap();
+    let untrusted = prompt_for("r-builder", "s-builder", "build", None);
+    assert!(untrusted.contains("Cairn could not load the project config"));
+    assert!(untrusted.contains("cairn://mcp/workspace-mcp"));
+
+    cairn_core::config::trust_for_test(project.path(), "project");
     let launched = prompt_for("r-builder", "s-builder", "build", None);
-    assert!(launched.contains("Cairn could not load the project config"));
+    assert!(launched.contains("Cairn could not load the project config. External MCP servers"));
+    assert!(!launched.contains("cairn://mcp/workspace-mcp"));
     assert!(launched.contains("main@origin"));
     assert!(!launched.contains("cairn://mcp/checkout-mcp"));
     assert!(!launched.contains("Available Agents"));

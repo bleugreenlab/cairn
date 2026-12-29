@@ -2,7 +2,8 @@ use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::mcp_servers::McpServerConfigExt;
 use cairn_core::config::mcp_servers::{
-    project_mcp_servers_in_force, resolve_mcp_server_entries, McpServerConfig, ResolvedMcpServer,
+    project_mcp_servers_in_force, resolve_mcp_server_entries, unreadable_project_config_refusal,
+    McpServerConfig, ResolvedMcpServer,
 };
 use cairn_core::config::mcp_tools::{
     self, CatalogCapture, CatalogContext, CatalogOrigin, CatalogRecord, CatalogVerdict, ToolScope,
@@ -12,6 +13,7 @@ use cairn_core::internal::gateway::{
     McpConnectionState, McpConnectionStatus, McpGateway, McpToolCatalog,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::storage::LocalDb;
 use cairn_fleet::project_services::machine::MachineServiceInstance;
 use cairn_fleet::project_services::machine::McpToolDef;
 use std::collections::HashMap;
@@ -26,39 +28,44 @@ pub struct McpCaller {
 }
 
 impl McpCaller {
-    pub async fn resolve(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
-        let run_context = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
-            .await
-            .ok();
+    pub async fn resolve(
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+    ) -> Result<Self, String> {
+        let run_context = match cairn_core_base::run_context::required_run_id(request) {
+            Ok(_) => Some(
+                cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+                    .await?
+                    .0,
+            ),
+            Err(_) => None,
+        };
         let session_key = run_context
             .as_ref()
             .map(|c| c.job_id.clone())
             .unwrap_or_else(|| request.cwd.clone());
-        let project = match run_context.as_ref() {
-            Some(ctx) => run_project_source(orch, &ctx.project_id).await,
-            None => None,
-        };
-        let project_servers = project_mcp_servers_in_force(&orch.config_dir, project.as_ref())
-            .unwrap_or_else(|error| {
-                log::warn!("Ignoring unavailable project MCP servers: {error}");
-                HashMap::new()
-            });
+        let (project, project_servers) = run_project_servers(
+            orch,
+            run_context.as_ref().map(|ctx| ctx.project_id.as_str()),
+        )
+        .await?;
         let machines = MachineServiceSnapshot::capture(orch);
         let servers =
             resolve_mcp_server_entries(&orch.config_dir, Some(&project_servers), &machines);
-        Self {
+        Ok(Self {
             session_key,
             project,
             project_id: run_context.map(|ctx| ctx.project_id),
             project_servers,
             servers,
             machines,
-        }
+        })
     }
 
-    fn read_context<'a>(&'a self, config_dir: &'a std::path::Path) -> ReadContext<'a> {
+    fn read_context<'a>(&'a self, orch: &'a Orchestrator) -> ReadContext<'a> {
         ReadContext {
-            config_dir,
+            db: &orch.db.local,
+            config_dir: &orch.config_dir,
             session_key: &self.session_key,
             project: self.project.as_ref(),
             project_id: self.project_id.as_deref(),
@@ -69,32 +76,46 @@ impl McpCaller {
 
     pub fn connection_key(
         &self,
-        config_dir: &std::path::Path,
+        orch: &Orchestrator,
         server: &str,
     ) -> Result<(String, String), String> {
         let entry = self
             .servers
             .get(server)
-            .ok_or_else(|| unknown_server(config_dir, server, &self.servers))?;
-        let target = self.read_context(config_dir).target(server, entry);
+            .ok_or_else(|| unknown_server(&orch.config_dir, server, &self.servers))?;
+        let target = self.read_context(orch).target(server, entry);
         Ok((self.session_key.clone(), target.credential_key))
     }
 }
 
-pub(crate) async fn run_project_source(
+type RunProjectServers = (
+    Option<cairn_core::config::project_source_context::ProjectSourceContext>,
+    HashMap<String, McpServerConfig>,
+);
+
+pub(crate) async fn run_project_servers(
     orch: &Orchestrator,
-    project_id: &str,
-) -> Option<cairn_core::config::project_source_context::ProjectSourceContext> {
-    cairn_core::config::project_source_context::ProjectSourceContext::load_in(
-        &orch.db.local,
-        &orch.config_dir,
-        project_id,
+    project_id: Option<&str>,
+) -> Result<RunProjectServers, String> {
+    load_project_servers(&orch.db.local, &orch.config_dir, project_id)
+        .await
+        .map_err(|error| unreadable_project_config_refusal(&error))
+}
+
+async fn load_project_servers(
+    db: &LocalDb,
+    config_dir: &std::path::Path,
+    project_id: Option<&str>,
+) -> Result<RunProjectServers, String> {
+    let Some(project_id) = project_id else {
+        return Ok((None, HashMap::new()));
+    };
+    let project = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+        db, config_dir, project_id,
     )
-    .await
-    .inspect_err(|error| {
-        log::warn!("MCP servers of project {project_id} are unavailable to this run: {error}")
-    })
-    .ok()
+    .await?;
+    let servers = project_mcp_servers_in_force(config_dir, Some(&project))?;
+    Ok((Some(project), servers))
 }
 
 pub async fn handle_mcp_read(
@@ -103,7 +124,7 @@ pub async fn handle_mcp_read(
     server: Option<String>,
     resource: Option<String>,
 ) -> Result<String, String> {
-    let caller = McpCaller::resolve(orch, request).await;
+    let caller = McpCaller::resolve(orch, request).await?;
 
     if let Some(server) = server.as_deref() {
         if let Some(entry) = cairn_core::config::mcp_servers::machine_service_entry_named(
@@ -141,7 +162,7 @@ pub async fn handle_mcp_read(
     };
     let session_key = &caller.session_key;
     let servers = &caller.servers;
-    let read = caller.read_context(&orch.config_dir);
+    let read = caller.read_context(orch);
 
     match (server, resource) {
         (None, _) => {
@@ -186,7 +207,9 @@ pub async fn handle_mcp_read(
     }
 }
 
+#[derive(Clone, Copy)]
 struct ReadContext<'a> {
+    db: &'a LocalDb,
     config_dir: &'a std::path::Path,
     session_key: &'a str,
     project: Option<&'a cairn_core::config::project_source_context::ProjectSourceContext>,
@@ -478,7 +501,7 @@ fn public_endpoint(authored: &McpServerConfig) -> String {
     }
 }
 
-fn publish(
+async fn publish(
     read: &ReadContext<'_>,
     target: &DiscoveryTarget<'_>,
     before: &CatalogContext,
@@ -490,12 +513,20 @@ fn publish(
         .protocol_version
         .as_deref()
         .ok_or("the connection reported no negotiated protocol version")?;
+    let (project, project_servers) =
+        load_project_servers(read.db, read.config_dir, read.project_id)
+            .await
+            .map_err(|error| {
+                format!(
+                    "this project's config could not be read once its catalog was fetched: {error}"
+                )
+            })?;
+    let read = ReadContext {
+        project: project.as_ref(),
+        project_servers: &project_servers,
+        ..*read
+    };
     let guard = cairn_core::config::catalog_lock::acquire()?;
-    let project_servers = project_mcp_servers_in_force(read.config_dir, read.project)
-        .unwrap_or_else(|error| {
-            log::warn!("Ignoring unavailable project MCP servers: {error}");
-            HashMap::new()
-        });
     let registry =
         resolve_mcp_server_entries(read.config_dir, Some(&project_servers), read.machines);
     let current = registry
@@ -603,7 +634,9 @@ async fn discover_tools(
         withdrawal_epoch,
         &catalog,
         fetched_at_ms,
-    ) {
+    )
+    .await
+    {
         Ok(record) => CatalogSource::Captured(record),
         Err(reason) => CatalogSource::Live { reason },
     };
@@ -1139,13 +1172,15 @@ mod tests {
         // WHY: the test keychain is process-wide, so each fixture needs a unique name.
         struct Fixture {
             dir: tempfile::TempDir,
+            db: LocalDb,
             name: String,
             entry: ResolvedMcpServer,
             projects: HashMap<String, McpServerConfig>,
+            project: Option<cairn_core::config::project_source_context::ProjectSourceContext>,
         }
 
         impl Fixture {
-            fn new(name: &str) -> Self {
+            async fn new(name: &str) -> Self {
                 Self::with_config(
                     name,
                     serde_json::json!({
@@ -1153,9 +1188,10 @@ mod tests {
                         "env": {"TOKEN": "${DISCOVERY_TOKEN}"}
                     }),
                 )
+                .await
             }
 
-            fn with_config(name: &str, config: serde_json::Value) -> Self {
+            async fn with_config(name: &str, config: serde_json::Value) -> Self {
                 cairn_core::security::secret_store::open_for_test();
                 let config: McpServerConfig = serde_json::from_value(config).unwrap();
                 let dir = tempfile::tempdir().unwrap();
@@ -1172,12 +1208,38 @@ mod tests {
                 )
                 .remove(name)
                 .unwrap();
+                let db = LocalDb::open_migrated_for_test(dir.path().join("test.db"))
+                    .await
+                    .unwrap();
                 Self {
                     dir,
+                    db,
                     name: name.into(),
                     entry,
                     projects: HashMap::new(),
+                    project: None,
                 }
+            }
+
+            async fn in_project(&mut self, checkout: &std::path::Path, source: &str) {
+                self.db
+                    .execute(
+                        "INSERT INTO projects(id, workspace_id, name, key, repo_path,
+                            repository_id, context, docs_enabled, default_branch,
+                            next_issue_number, created_at, updated_at, is_workspace,
+                            config_source)
+                         VALUES ('project', 'default', 'project', 'project', ?1, 'project', '',
+                            1, 'main', 1, 0, 0, 0, ?2)",
+                        (checkout.to_string_lossy().into_owned(), source.to_string()),
+                    )
+                    .await
+                    .unwrap();
+                let (project, servers) =
+                    load_project_servers(&self.db, self.dir.path(), Some("project"))
+                        .await
+                        .unwrap();
+                self.project = project;
+                self.projects = servers;
             }
 
             fn remove(dir: &std::path::Path, name: &str) {
@@ -1191,10 +1253,11 @@ mod tests {
                     machines: Vec::new(),
                 };
                 ReadContext {
+                    db: &self.db,
                     config_dir: self.dir.path(),
                     session_key: "session",
-                    project: None,
-                    project_id: Some("project"),
+                    project: self.project.as_ref(),
+                    project_id: self.project.as_ref().map(|p| p.project_id.as_str()),
                     project_servers: &self.projects,
                     machines: &NO_MACHINES,
                 }
@@ -1232,7 +1295,7 @@ mod tests {
 
         #[tokio::test]
         async fn unavailable_credentials_refuse_discovery_before_connecting() {
-            let f = Fixture::new("discovery-unavailable");
+            let f = Fixture::new("discovery-unavailable").await;
             let mut gateway = ScriptedGateway::new();
             gateway.protocols.clear();
             let _broken = cairn_core::security::secret_store::break_for_test();
@@ -1250,7 +1313,7 @@ mod tests {
 
         #[tokio::test]
         async fn capture_then_hit_then_a_credential_change_misses() {
-            let fixture = Fixture::new("discovery-capture");
+            let fixture = Fixture::new("discovery-capture").await;
             secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
             let gateway = ScriptedGateway::new();
 
@@ -1270,7 +1333,7 @@ mod tests {
         #[tokio::test]
         async fn a_credential_change_during_the_fetch_is_never_recorded() {
             for (suffix, change) in [("secret", 0_u8), ("oauth-sign-in", 1)] {
-                let fixture = Fixture::new(&format!("discovery-mid-fetch-{suffix}"));
+                let fixture = Fixture::new(&format!("discovery-mid-fetch-{suffix}")).await;
                 secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
                 let gateway = ScriptedGateway::new();
                 let key = fixture.name.clone();
@@ -1294,8 +1357,97 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_in_tree_config_broken_during_the_fetch_is_named_and_nothing_is_recorded() {
+            let mut fixture = Fixture::with_config(
+                "discovery-in-tree-broken",
+                serde_json::json!({"command": "plain-tool"}),
+            )
+            .await;
+            let checkout = tempfile::tempdir().unwrap();
+            let config = checkout.path().join(".cairn/config.yaml");
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, "mcpServers: {}\n").unwrap();
+            cairn_core::config::trust_for_test(checkout.path(), "project");
+            fixture.in_project(checkout.path(), "in_tree").await;
+            let gateway = ScriptedGateway::new();
+            *gateway.during_fresh_fetch.lock().unwrap() = Some(Box::new(move || {
+                std::fs::write(&config, "mcpServers: [\n").unwrap()
+            }));
+
+            let discovered = fixture.discover(&gateway).await;
+            let reason = live_reason(&discovered);
+            assert!(reason.contains("config.yaml"), "{reason}");
+            assert_eq!(discovered.tools.len(), 1);
+            assert!(!fixture.recorded());
+        }
+
+        #[tokio::test]
+        async fn a_workspace_config_is_reread_from_its_store_after_the_fetch() {
+            use cairn_common::identity::PrincipalRef;
+            use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
+
+            for (case, refusal) in [
+                ("unchanged", None),
+                ("unavailable", Some("workspace config store unavailable")),
+                (
+                    "disabled",
+                    Some("removed while its catalog was being fetched"),
+                ),
+            ] {
+                let mut fixture = Fixture::with_config(
+                    &format!("discovery-workspace-{case}"),
+                    serde_json::json!({"command": "plain-tool"}),
+                )
+                .await;
+                let checkout = tempfile::tempdir().unwrap();
+                let principal = PrincipalRef::Machine {
+                    device_id: "catalog-fixture".into(),
+                };
+                let store =
+                    ProjectConfigStore::initialize(fixture.dir.path(), "project", &principal)
+                        .unwrap();
+                fixture.in_project(checkout.path(), "workspace").await;
+                let gateway = ScriptedGateway::new();
+                let name = fixture.name.clone();
+                *gateway.during_fresh_fetch.lock().unwrap() = Some(Box::new(move || {
+                    let head = store.snapshot().unwrap();
+                    match case {
+                        "unavailable" => {
+                            std::fs::remove_dir_all(head.repo_path().join(".git")).unwrap()
+                        }
+                        "disabled" => {
+                            let yaml = format!(
+                                "mcpServers:\n  {name}: {{command: plain-tool, enabled: false}}\n"
+                            );
+                            store
+                                .transaction(
+                                    head.sha(),
+                                    &principal,
+                                    "disable",
+                                    &[StoreEffect::Write {
+                                        path: "config.yaml".into(),
+                                        bytes: yaml.into_bytes(),
+                                    }],
+                                )
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                }));
+
+                let discovered = fixture.discover(&gateway).await;
+                assert_eq!(discovered.tools.len(), 1, "{case}");
+                assert_eq!(fixture.recorded(), refusal.is_none(), "{case}");
+                if let Some(refusal) = refusal {
+                    let reason = live_reason(&discovered);
+                    assert!(reason.contains(refusal), "{case}: {reason}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn a_refused_publication_leaves_the_prior_record_untouched() {
-            let fixture = Fixture::new("discovery-preserve-prior");
+            let fixture = Fixture::new("discovery-preserve-prior").await;
             secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
             let gateway = ScriptedGateway::new();
             assert!(matches!(
@@ -1320,7 +1472,7 @@ mod tests {
             for readd in [false, true] {
                 let raw = serde_json::json!({"command": "plain-tool"});
                 let fixture =
-                    Fixture::with_config(&format!("discovery-removed-{readd}"), raw.clone());
+                    Fixture::with_config(&format!("discovery-removed-{readd}"), raw.clone()).await;
                 let gateway = ScriptedGateway::new();
                 let (dir, name) = (fixture.dir.path().to_path_buf(), fixture.name.clone());
                 *gateway.during_fresh_fetch.lock().unwrap() = Some(Box::new(move || {
@@ -1350,7 +1502,8 @@ mod tests {
                 let fixture = Fixture::with_config(
                     &format!("discovery-oauth-roundtrip-{already_signed_out}"),
                     serde_json::json!({"type": "http", "url": "https://mcp.test/mcp"}),
-                );
+                )
+                .await;
                 if already_signed_out {
                     store::save(&fixture.name, &oauth_record()).unwrap();
                     store::delete(&fixture.name).unwrap();
@@ -1372,7 +1525,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_uncached_listing_never_dispatches_to_the_pooled_api() {
-            let fixture = Fixture::new("discovery-no-pool");
+            let fixture = Fixture::new("discovery-no-pool").await;
             let gateway = ScriptedGateway::new();
             fixture.discover(&gateway).await;
             fixture.discover(&gateway).await;
@@ -1393,7 +1546,7 @@ mod tests {
 
         #[tokio::test]
         async fn values_from_the_process_environment_are_never_cached() {
-            let fixture = Fixture::new("discovery-environment");
+            let fixture = Fixture::new("discovery-environment").await;
             let gateway = ScriptedGateway::new();
             let discovered = fixture.discover(&gateway).await;
             live_reason(&discovered);
@@ -1402,7 +1555,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_host_without_capture_protocols_never_caches() {
-            let fixture = Fixture::new("discovery-no-protocols");
+            let fixture = Fixture::new("discovery-no-protocols").await;
             secrets::set_secret(&fixture.name, "DISCOVERY_TOKEN", "account-a").unwrap();
             let mut gateway = ScriptedGateway::new();
             gateway.protocols.clear();

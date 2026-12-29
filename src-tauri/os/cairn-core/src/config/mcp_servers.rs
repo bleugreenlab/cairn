@@ -483,14 +483,24 @@ pub fn project_mcp_servers_in_force(
     config_dir: &Path,
     project: Option<&ProjectSourceContext>,
 ) -> Result<HashMap<String, McpServerConfig>, String> {
-    Ok(match project {
-        Some(project) => project
-            .live_config(config_dir)?
-            .settings_in_force()?
-            .mcp_servers
-            .unwrap_or_default(),
-        None => HashMap::new(),
-    })
+    let Some(project) = project else {
+        return Ok(HashMap::new());
+    };
+    if super::project_settings::untrusted_checkout(&project.source()).is_some() {
+        return Ok(HashMap::new());
+    }
+    Ok(project
+        .live_config(config_dir)?
+        .settings_in_force()?
+        .mcp_servers
+        .unwrap_or_default())
+}
+
+pub fn unreadable_project_config_refusal(error: &str) -> String {
+    format!(
+        "External MCP servers are unavailable because this project's config could not be read, \
+         so Cairn cannot tell which server a name means: {error}"
+    )
 }
 
 pub fn upsert_workspace_mcp_server(
