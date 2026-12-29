@@ -140,6 +140,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/test-diagnostics.ts
     - scripts/lib/nextest-rerun.ts
     - scripts/lib/source-tree-writes.ts
     - scripts/lib/os-gated-tests.ts
@@ -1660,6 +1661,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/test-diagnostics.ts
     - scripts/lib/nextest-rerun.ts
     - scripts/lib/source-tree-writes.ts
     - scripts/lib/os-gated-tests.ts

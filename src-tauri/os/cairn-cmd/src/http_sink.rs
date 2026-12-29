@@ -414,6 +414,7 @@ pub(crate) mod tests {
             assert_eq!(seen.tool, request.tool);
             assert_eq!(seen.payload, request.payload);
             assert_eq!(seen.answer_bound_ms, Some(720_000));
+            // WHY: the reply must outlast a 30 s client timeout over a real socket, whose reads a paused clock would outrun.
             tokio::time::sleep(Duration::from_secs(32)).await;
             let body = r#"{"result":"{\"applied\":[{\"data\":{\"size\":8}}]}"}"#;
             stream
@@ -640,7 +641,7 @@ pub(crate) mod tests {
     async fn a_peer_that_never_answers_is_timeout() {
         let url = serving(|stream| {
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                std::future::pending::<()>().await;
                 drop(stream);
             })
         })
@@ -693,7 +694,7 @@ pub(crate) mod tests {
         let silent = outcome(
             serving(|stream| {
                 Box::pin(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    std::future::pending::<()>().await;
                     drop(stream);
                 })
             })

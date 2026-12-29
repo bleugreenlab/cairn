@@ -1937,6 +1937,7 @@ mod tests {
     #[test]
     fn launch_fixture_body() {
         if std::env::var_os("CAIRN_TEST_JOB_FIXTURE").is_some() {
+            // WHY: only the child process a job test starts sleeps here, so that the job has something to end.
             std::thread::sleep(Duration::from_secs(15));
         }
     }

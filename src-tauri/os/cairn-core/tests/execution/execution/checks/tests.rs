@@ -7086,7 +7086,7 @@ async fn abandoning_a_running_miss_stores_nothing() {
                     let started = started.clone();
                     async move {
                         started.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        std::future::pending::<()>().await;
                         exec_ok(Some(0), "never completes")
                     }
                 },

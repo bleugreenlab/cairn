@@ -489,6 +489,7 @@ async fn pr_probe_does_not_retry_preparation_during_cooldown() {
     })
     .await
     .expect("background preparation reached the cooldown after taking its reservation");
+    // WHY: the cooldown ends at a stored wall-clock time, and Tokio cannot pause a multi-thread runtime's clock.
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(sequence().await, prepared);
     assert_eq!(episode_count(&h).await, 0);

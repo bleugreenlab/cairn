@@ -1582,7 +1582,7 @@ mod tests {
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\nfour")
                 .await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            std::future::pending::<()>().await;
             drop(socket);
         });
         let directory = tempfile::tempdir().unwrap();
