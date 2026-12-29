@@ -4,6 +4,7 @@ use crate::callback::port::CallbackPort;
 use crate::merge_requests::port::PrPort;
 use crate::resource_support::port::ResourcePort;
 use crate::search_port::SearchPort;
+use crate::upstream::UpstreamPort;
 
 #[derive(Clone)]
 pub struct SurfacePorts {
@@ -11,4 +12,5 @@ pub struct SurfacePorts {
     pub callbacks: Arc<dyn CallbackPort>,
     pub pr: Arc<dyn PrPort>,
     pub search: Arc<dyn SearchPort>,
+    pub upstream: Arc<dyn UpstreamPort>,
 }

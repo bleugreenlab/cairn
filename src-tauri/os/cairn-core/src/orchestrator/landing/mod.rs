@@ -227,7 +227,7 @@ pub fn landing_settings_at(
     }
 }
 
-pub(crate) fn contribution_settings_at(
+pub fn contribution_settings_at(
     config: &ProjectConfigSource<'_>,
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,

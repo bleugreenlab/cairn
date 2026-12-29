@@ -104,10 +104,10 @@ pub async fn start_execution_and_advance(
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
-    upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
+    upstream: Option<crate::upstream::UpstreamLaunch>,
     placement: LaunchPlacement,
 ) -> Result<Launched, String> {
-    use crate::upstream_contributions::{UpstreamLaunch, UpstreamWork};
+    use crate::upstream::{UpstreamLaunch, UpstreamWork};
     let mut gates = after.to_vec();
     let (minted_id, upstream) = match upstream {
         Some(UpstreamLaunch::Steward(launch)) => {
@@ -184,7 +184,7 @@ async fn start_and_advance(
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
-    upstream: Option<crate::upstream_contributions::UpstreamWork>,
+    upstream: Option<crate::upstream::UpstreamWork>,
     placement: LaunchPlacement,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
@@ -299,7 +299,7 @@ async fn launch_execution(
     intent: LaunchIntent,
     gates: &[String],
     principal: Option<crate::execution::gates::cancellation::Actor>,
-    upstream: Option<crate::upstream_contributions::UpstreamWork>,
+    upstream: Option<crate::upstream::UpstreamWork>,
 ) -> Result<Launched, String> {
     let now = chrono::Utc::now().timestamp() as i32;
     let this_device = orch.anon_device_manager.device_id();
@@ -308,14 +308,14 @@ async fn launch_execution(
     let db = resolve_owning_db_for_project(orch, project_id).await?;
     crate::execution::gates::authoring::validate_query_gates(orch, gates, "after").await?;
     let reservation = match &upstream {
-        Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
+        Some(crate::upstream::UpstreamWork::Steward(target)) => {
             Some(target.contribution_id.clone())
         }
         _ => None,
     };
 
     if reservation.is_none() {
-        crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await?;
+        crate::upstream::admit_plain_launch(&db, issue_id).await?;
     }
     let (recipe, mut snapshot) = match input {
         LaunchInput::Prepared(prepared) => {
@@ -333,19 +333,17 @@ async fn launch_execution(
                 branch_target,
                 continuity,
                 trigger_type.clone(),
-                upstream
-                    .as_ref()
-                    .map(crate::upstream_contributions::UpstreamWork::kind),
+                upstream.as_ref().map(crate::upstream::UpstreamWork::kind),
                 None,
             )
             .await?
         }
     };
     match upstream {
-        Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
+        Some(crate::upstream::UpstreamWork::Steward(target)) => {
             snapshot.contribution = Some(target);
         }
-        Some(crate::upstream_contributions::UpstreamWork::Cut(cut)) => snapshot.cut = Some(cut),
+        Some(crate::upstream::UpstreamWork::Cut(cut)) => snapshot.cut = Some(cut),
         None => {}
     }
     cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
@@ -658,7 +656,7 @@ async fn compose_launch_snapshot(
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
-    upstream: Option<crate::upstream_contributions::UpstreamKind>,
+    upstream: Option<crate::upstream::UpstreamKind>,
     worker: Option<cairn_domain::SystemWorker>,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     let source =
@@ -707,12 +705,12 @@ async fn compose_launch_snapshot(
     snapshot.continuity = continuity.unwrap_or_default();
 
     match upstream {
-        Some(crate::upstream_contributions::UpstreamKind::Steward) => {
+        Some(crate::upstream::UpstreamKind::Steward) => {
             crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
             let db = resolve_owning_db_for_project(orch, project_id).await?;
             crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await?;
         }
-        Some(crate::upstream_contributions::UpstreamKind::Cut) => {
+        Some(crate::upstream::UpstreamKind::Cut) => {
             crate::execution::branch_target::check_cut_shape(&snapshot)?;
         }
         None => {}
@@ -730,7 +728,7 @@ pub async fn prepare_issue_launch(
     request: &ExecutionRequest,
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
-    upstream: Option<crate::upstream_contributions::UpstreamKind>,
+    upstream: Option<crate::upstream::UpstreamKind>,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     compose_launch_snapshot(
         orch,
@@ -975,10 +973,10 @@ pub async fn insert_issue_execution_atomic(
             lifecycle: execution.lifecycle,
         };
         Box::pin(async move {
-            use crate::upstream_contributions::filing;
-            let remembered = filing::remembered_conn(conn, &issue_id).await?;
+            use crate::upstream;
+            let remembered = upstream::remembered_conn(conn, &issue_id).await?;
             if reservation.is_none() && remembered.is_some() {
-                return Err(filing::plain_launch_refusal());
+                return Err(upstream::plain_launch_refusal());
             }
             if let Some(reservation) = reservation.as_deref() {
                 let mut claim = conn.query(

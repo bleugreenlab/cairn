@@ -203,10 +203,7 @@ pub async fn get(
     project_card(orch, request, project_id).await.map(Some)
 }
 
-pub(super) async fn require_owned(
-    orch: &Orchestrator,
-    request: &OperatorRequest,
-) -> Result<(), String> {
+pub async fn require_owned(orch: &Orchestrator, request: &OperatorRequest) -> Result<(), String> {
     if project_for_card(orch, request, Reach::Page)
         .await?
         .is_none()
@@ -243,10 +240,10 @@ fn display_field(text: &str) -> (String, bool) {
     (shown, redacted)
 }
 
-pub(super) async fn refuse_redacted_fields(
+pub async fn refuse_redacted_fields(
     orch: &Orchestrator,
     request: &OperatorRequest,
-    fields: &[upstream_contribution::supply::FieldInput],
+    fields: &[upstream_contribution::FieldInput],
 ) -> Result<(), String> {
     let canonical = request.member_request_ids.first().unwrap_or(&request.id);
     let supplies = drafts::field_supplies(&orch.db.local, canonical)
@@ -330,7 +327,7 @@ fn contribution_facts(request: &OperatorRequest) -> Option<ActorFacts> {
     serde_json::from_value(facts.document.clone()).ok()
 }
 
-pub(super) fn displayed_fields(request: &OperatorRequest) -> Vec<(String, bool)> {
+pub fn displayed_fields(request: &OperatorRequest) -> Vec<(String, bool)> {
     let Some(facts) = contribution_facts(request) else {
         return Vec::new();
     };

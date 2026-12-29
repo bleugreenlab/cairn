@@ -149,7 +149,7 @@ pub(super) async fn dispatch(
                             .map_err(|error| build_failure(index, item, error))?;
                         let adopts = match &spec.contribution {
                             Some(contribution) => {
-                                let checked = cairn_core::upstream_contributions::filing::check(
+                                let checked = cairn_upstream::filing::check(
                                     orch,
                                     project,
                                     None,
@@ -165,7 +165,7 @@ pub(super) async fn dispatch(
                         };
                         let ports = match &spec.cut {
                             Some(named) => {
-                                let resolved = cairn_core::upstream_contributions::cut::resolve(
+                                let resolved = cairn_upstream::cut::resolve(
                                     orch,
                                     project,
                                     named,
@@ -1195,30 +1195,23 @@ fn parse_create_execution_spec(
             .transpose()?,
         contribution: match obj.get("contribution") {
             None | Some(serde_json::Value::Null) => None,
-            Some(value) => Some(
-                cairn_core::upstream_contributions::filing::ContributionFiling {
-                    named: cairn_core::upstream_contributions::filing::ContributionRef::parse(
-                        value,
+            Some(value) => Some(cairn_core::upstream::ContributionFiling {
+                named: cairn_core::upstream::ContributionRef::parse(value).map_err(|error| {
+                    build_failure(
+                        index,
+                        item,
+                        format!("payload.execution.contribution {error}"),
                     )
-                    .map_err(|error| {
-                        build_failure(
-                            index,
-                            item,
-                            format!("payload.execution.contribution {error}"),
-                        )
-                    })?,
-                    filer: Default::default(),
-                },
-            ),
+                })?,
+                filer: Default::default(),
+            }),
         },
         cut: match obj.get("cutFrom") {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => Some(
-                cairn_core::upstream_contributions::cut::CutSourceRef::parse_list(value).map_err(
-                    |error| {
-                        build_failure(index, item, format!("payload.execution.cutFrom {error}"))
-                    },
-                )?,
+                cairn_core::upstream::CutSourceRef::parse_list(value).map_err(|error| {
+                    build_failure(index, item, format!("payload.execution.cutFrom {error}"))
+                })?,
             ),
         },
         cut_onto: match obj.get("cutOnto") {
@@ -1231,13 +1224,9 @@ fn parse_create_execution_spec(
                      `cutFrom`. Nothing was filed.",
                 ))
             }
-            Some(value) => Some(
-                cairn_core::upstream_contributions::stack::CutOntoRef::parse(value).map_err(
-                    |error| {
-                        build_failure(index, item, format!("payload.execution.cutOnto {error}"))
-                    },
-                )?,
-            ),
+            Some(value) => Some(cairn_core::upstream::CutOntoRef::parse(value).map_err(
+                |error| build_failure(index, item, format!("payload.execution.cutOnto {error}")),
+            )?),
         },
         after: {
             super::executions::refuse_place(

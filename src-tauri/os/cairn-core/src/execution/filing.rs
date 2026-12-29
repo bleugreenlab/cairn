@@ -5,7 +5,7 @@ use crate::models::AgentSnapshot;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
-pub(crate) async fn resolve_project_and_issue(
+pub async fn resolve_project_and_issue(
     db: &LocalDb,
     project_key: &str,
     number: i32,
@@ -110,9 +110,7 @@ pub async fn resolved_filing(
                 }
             }
             let stewards_contribution =
-                crate::upstream_contributions::filing::remembered_conn(conn, &id)
-                    .await?
-                    .is_some();
+                crate::upstream::remembered_conn(conn, &id).await?.is_some();
             Ok(Some(ResolvedFiling {
                 issue_id: id,
                 title,
@@ -189,7 +187,7 @@ pub async fn check_filing(
     filing: &ExecutionFiling,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
-    upstream: Option<crate::upstream_contributions::UpstreamKind>,
+    upstream: Option<crate::upstream::UpstreamKind>,
 ) -> Result<(), String> {
     let owning_db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
@@ -325,7 +323,7 @@ pub async fn start_execution_from_collection(
         continuity,
         intent,
         after,
-        None::<crate::upstream_contributions::UpstreamLaunch>,
+        None::<crate::upstream::UpstreamLaunch>,
     )
     .await
     .map(|started| started.account)
@@ -341,7 +339,7 @@ pub async fn start_execution(
     continuity: Option<crate::models::Continuity>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
-    upstream: Option<impl Into<crate::upstream_contributions::UpstreamLaunch>>,
+    upstream: Option<impl Into<crate::upstream::UpstreamLaunch>>,
 ) -> Result<StartedExecution, String> {
     start_execution_placed(
         orch,
@@ -360,7 +358,7 @@ pub async fn start_execution(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_execution_placed(
+pub async fn start_execution_placed(
     orch: &Orchestrator,
     project_key: &str,
     number: i32,
@@ -369,7 +367,7 @@ pub(crate) async fn start_execution_placed(
     continuity: Option<crate::models::Continuity>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
-    upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
+    upstream: Option<crate::upstream::UpstreamLaunch>,
     initiated_via: Option<&str>,
     placement: crate::execution::recipe::LaunchPlacement,
 ) -> Result<StartedExecution, String> {

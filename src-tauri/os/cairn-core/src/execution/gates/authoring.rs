@@ -177,7 +177,7 @@ pub async fn preflight_after(
     validate_query_gates(orch, &predicates, key).await
 }
 
-pub(crate) async fn validate_query_gates(
+pub async fn validate_query_gates(
     orch: &crate::orchestrator::Orchestrator,
     predicates: &[String],
     key: &str,

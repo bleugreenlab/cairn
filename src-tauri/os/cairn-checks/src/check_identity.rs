@@ -292,6 +292,23 @@ pub fn workspace_inputs_reusable(
     policy.populate.is_empty()
 }
 
+pub fn contribution_input_hash(
+    head: &str,
+    suite: &str,
+    command: &str,
+    revision: &cairn_config::project_source::ConfigRevision,
+) -> String {
+    use cairn_config::project_source::ConfigRevision;
+    let source = match revision {
+        ConfigRevision::WorkspaceCommit { .. } => "workspace",
+        ConfigRevision::InTreeCommit(_) | ConfigRevision::InTreeCheckout => "in_tree",
+    };
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_string(&(head, suite, command, source)).unwrap_or_default())
+    )
+}
+
 pub fn workspace_input_hash(
     existing: &str,
     check: &CheckCommand,

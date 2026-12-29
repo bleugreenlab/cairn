@@ -6,4 +6,3 @@ mod registry;
 mod secret_slot;
 mod settings_change;
 mod tests;
-mod upstream_contribution;

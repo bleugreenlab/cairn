@@ -715,7 +715,7 @@ fn human_bytes(bytes: i64) -> String {
 
 fn render_upstream_ledger(
     project_key: &str,
-    summary: cairn_core::upstream_contributions::ledger::LedgerSummary,
+    summary: cairn_upstream::ledger::LedgerSummary,
 ) -> String {
     use std::fmt::Write as _;
     let mut output = String::new();
@@ -931,7 +931,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
         .map_err(|error| error.to_string())?
         .filter(|project| project.upstream_full_name.is_some())
     {
-        use cairn_core::upstream_contributions::ledger;
+        use cairn_upstream::ledger;
         output.push_str("## Upstream ledger\n\n");
         match ledger::summary(orch, db, &project).await {
             Ok(summary) => output.push_str(&render_upstream_ledger(&canonical_key, summary)),

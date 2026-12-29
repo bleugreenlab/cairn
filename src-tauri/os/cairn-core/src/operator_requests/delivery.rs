@@ -15,7 +15,7 @@ use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 static KICK: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
-pub(crate) fn kick() {
+pub fn kick() {
     KICK.notify_one();
 }
 
@@ -100,12 +100,9 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             let settlement: requests::RequestSettlement =
                 serde_json::from_value(intent.payload.clone())
                     .map_err(|error| error.to_string())?;
-            super::upstream_contribution::open::request_settled(
-                orch,
-                &intent.request_id,
-                settlement.outcome,
-            )
-            .await?;
+            orch.upstream()
+                .request_settled(orch, &intent.request_id, settlement.outcome)
+                .await?;
             crate::orchestrator::wakes::route_request_settlement(orch, settlement).await
         }
         "wake" => deliver_wake(orch, intent).await,
@@ -327,7 +324,7 @@ async fn filer(orch: &Orchestrator, run_id: &str) -> Result<Filer, String> {
     Ok(Filer::Live { db, job_id, run_id })
 }
 
-pub(crate) async fn notify_filer(
+pub async fn notify_filer(
     orch: &Orchestrator,
     run_id: &str,
     key: &str,

@@ -1940,7 +1940,7 @@ pub fn build_contribution_section(
 }
 
 fn build_cut_section(cut: &crate::models::UpstreamCut, builds: bool) -> String {
-    use crate::upstream_contributions::cut::fork_commit_trailer;
+    use crate::upstream::fork_commit_trailer;
     let base = cut.upstream_branch.as_str();
     let landings: Vec<String> = cut
         .sources

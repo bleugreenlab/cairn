@@ -1960,7 +1960,7 @@ where
                 && job.branch.is_none()
                 && continuation.adopt_head().is_none() =>
         {
-            run_db_borrowed(crate::upstream_contributions::stack::job_anchor(
+            run_db_borrowed(crate::execution::contribution_branch::job_anchor(
                 &journal, &job.id,
             ))?
         }

@@ -736,14 +736,9 @@ pub(super) async fn resolve_revision_contract(
         workspace_policy,
         sealed_workspace_check,
     ) = if let Some(name) = contribution {
-        let (command, governing) =
-            crate::operator_requests::upstream_contribution::open::requested_check(
-                orch,
-                &db,
-                &project_id,
-                name,
-                revision,
-            )
+        let (command, governing) = orch
+            .upstream()
+            .requested_check(orch, &db, &project_id, name, revision)
             .await?;
         let check = serde_json::from_value::<CheckCommand>(serde_json::json!({
             "command": command,
@@ -912,7 +907,7 @@ pub(super) async fn resolve_revision_contract(
         None => input_hash,
     };
     let input_hash = if contribution.is_some() {
-        crate::operator_requests::upstream_contribution::open::contribution_input_hash(
+        crate::execution::check_identity::contribution_input_hash(
             &commit,
             check_name,
             &check.command,
@@ -1804,14 +1799,15 @@ pub async fn execute_adopted_check_item(
         .name
         .strip_prefix(cairn_config::project_settings::CONTRIBUTION_CHECK_PREFIX)
     {
-        crate::operator_requests::upstream_contribution::open::requested_check(
-            orch,
-            &db,
-            &claim.project_id,
-            name,
-            Some(&recording.governing_revision),
-        )
-        .await?;
+        orch.upstream()
+            .requested_check(
+                orch,
+                &db,
+                &claim.project_id,
+                name,
+                Some(&recording.governing_revision),
+            )
+            .await?;
     } else if matches!(
         recording.governing_revision,
         ConfigRevision::WorkspaceCommit { .. }

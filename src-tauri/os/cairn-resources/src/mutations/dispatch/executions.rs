@@ -51,9 +51,9 @@ struct FilingKeys {
     request: cairn_core::models::ExecutionRequest,
     branch_target: Option<cairn_core::models::BranchTarget>,
     continuity: Option<cairn_core::models::Continuity>,
-    contribution: Option<cairn_core::upstream_contributions::filing::ContributionRef>,
-    cut: Option<Vec<cairn_core::upstream_contributions::cut::CutSourceRef>>,
-    cut_onto: Option<cairn_core::upstream_contributions::stack::CutOntoRef>,
+    contribution: Option<cairn_core::upstream::ContributionRef>,
+    cut: Option<Vec<cairn_core::upstream::CutSourceRef>>,
+    cut_onto: Option<cairn_core::upstream::CutOntoRef>,
     after: Vec<cairn_core::routes::TriggerClause>,
     intent: cairn_core::internal::execution::recipe::LaunchIntent,
 }
@@ -99,16 +99,14 @@ fn parse_filing_keys(
     };
     let contribution = match payload.and_then(|p| p.get("contribution")) {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            cairn_core::upstream_contributions::filing::ContributionRef::parse(value).map_err(
-                |error| build_failure(index, item, format!("payload.contribution {error}")),
-            )?,
-        ),
+        Some(value) => Some(cairn_core::upstream::ContributionRef::parse(value).map_err(
+            |error| build_failure(index, item, format!("payload.contribution {error}")),
+        )?),
     };
     let cut = match payload.and_then(|p| p.get("cutFrom")) {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(
-            cairn_core::upstream_contributions::cut::CutSourceRef::parse_list(value)
+            cairn_core::upstream::CutSourceRef::parse_list(value)
                 .map_err(|error| build_failure(index, item, format!("payload.cutFrom {error}")))?,
         ),
     };
@@ -123,7 +121,7 @@ fn parse_filing_keys(
             ))
         }
         Some(value) => Some(
-            cairn_core::upstream_contributions::stack::CutOntoRef::parse(value)
+            cairn_core::upstream::CutOntoRef::parse(value)
                 .map_err(|error| build_failure(index, item, format!("payload.cutOnto {error}")))?,
         ),
     };
@@ -191,7 +189,7 @@ pub(super) async fn dispatch(
                 mut after,
                 intent,
             } = parse_filing_keys(index, item, &mut adjustments)?;
-            use cairn_core::upstream_contributions::filing as contribution_filing;
+            use cairn_upstream::filing as contribution_filing;
             adjustments.extend(
                 cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
                     orch,
@@ -336,13 +334,11 @@ pub(super) async fn dispatch(
             let explicit_contribution = contribution.is_some();
             let resolved_cut = match &cut {
                 Some(named) => {
-                    cairn_core::upstream_contributions::cut::refuse_stewarded_issue(
-                        orch, project, *number,
-                    )
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                    cairn_upstream::cut::refuse_stewarded_issue(orch, project, *number)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
                     Some(
-                        cairn_core::upstream_contributions::cut::resolve(
+                        cairn_upstream::cut::resolve(
                             orch,
                             project,
                             named,
@@ -392,7 +388,7 @@ pub(super) async fn dispatch(
                     continuity.clone(),
                     resolved_cut
                         .as_ref()
-                        .map(|_| cairn_core::upstream_contributions::UpstreamKind::Cut),
+                        .map(|_| cairn_core::upstream::UpstreamKind::Cut),
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -481,9 +477,7 @@ pub(super) async fn dispatch(
                                     continuity,
                                     intent,
                                     after,
-                                    Some(cairn_core::upstream_contributions::UpstreamLaunch::Cut(
-                                        resolved.cut,
-                                    )),
+                                    Some(cairn_core::upstream::UpstreamLaunch::Cut(resolved.cut)),
                                 )
                                 .await
                                 .map(|started| format!("{porting}\n{}", started.account))

@@ -29,6 +29,7 @@ the dependency versions Cairn ships.
 | [`cairn-resources`](src-tauri/os/cairn-resources/README.md) | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
 | [`cairn-pages`](src-tauri/os/cairn-pages/README.md) | Thread pages and the database browser above the engine: page storage, gated reads and row writes, badges, and headless rendering |
 | [`cairn-search`](src-tauri/os/cairn-search/README.md) | Search query execution, indexing sources, stored results and attribution above the engine; implements its search port |
+| [`cairn-upstream`](src-tauri/os/cairn-upstream/README.md) | Upstream contributions of a forked project above the engine: stewardship rounds, cuts, stacks, the upstream ledger and their operator requests; implements its upstream port |
 | [`cairn-workflow`](src-tauri/os/cairn-workflow/README.md) | Durable recipe advancement, effect processing, and workflow persistence |
 | [`cairn-session`](src-tauri/os/cairn-session/README.md) | Agent session runtime and provider process protocols |
 | [`cairn-attention`](src-tauri/os/cairn-attention/README.md) | Durable agent attention, wake subscriptions, and delivery policy |

@@ -376,7 +376,7 @@ impl UpstreamLedgerPatch {
         dry_run: bool,
         principal: Option<&PrincipalRef>,
     ) -> Result<String, String> {
-        use cairn_core::upstream_contributions::ledger;
+        use cairn_upstream::ledger;
         let project = cairn_core_base::projects::crud::get_db(db, id)
             .await
             .map_err(|error| error.to_string())?

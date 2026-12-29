@@ -942,13 +942,8 @@ pub(crate) async fn resolve_recording_appearance(
                         .await?;
             }
             if resolved > 0 && became_terminal {
-                crate::upstream_contributions::refresh::apply_cairn_resolution_conn(
-                    conn,
-                    &id,
-                    resolution,
-                    now * 1_000,
-                )
-                .await?;
+                crate::upstream::apply_cairn_resolution_conn(conn, &id, resolution, now * 1_000)
+                    .await?;
             }
             let criteria_nudges = if resolved > 0 {
                 super::criteria::freeze_for_resolution_conn(conn, &id, resolution, now * 1_000)

@@ -16,10 +16,12 @@ compose it, and application surfaces attach through ports.
   workflow runtime.
 - [`SurfacePorts`](src/surface_ports.rs) bundles
   [`ResourcePort`](src/resource_support/port.rs),
-  [`CallbackPort`](src/callback/port.rs), and
-  [`PrPort`](src/merge_requests/port.rs). Transport installs implementations
+  [`CallbackPort`](src/callback/port.rs),
+  [`PrPort`](src/merge_requests/port.rs), and
+  [`UpstreamPort`](src/upstream/port.rs). Transport installs implementations
   from `cairn-resources` (resource dispatch and rendering), `cairn-mcp`
-  (callback and tool hosting), and `cairn-pr` (forge operations).
+  (callback and tool hosting), `cairn-pr` (forge operations), and
+  `cairn-upstream` (upstream contributions).
 - [`fleet_host.rs`](src/orchestrator/fleet_host.rs) implements fleet's
   `FleetHost` for the orchestrator and supplies its residency host.
 
@@ -32,7 +34,8 @@ durable workflow advancement; `cairn-session` owns the provider session
 runtime. Core supplies those engines with application context and policy.
 
 Principal direct callers are `cairn-transport`, `cairn-orch`, `cairn-server`,
-`cairn-resources`, `cairn-mcp`, `cairn-pages`, and `cairn-pr`. In the private tree,
+`cairn-resources`, `cairn-mcp`, `cairn-pages`, `cairn-pr`, and
+`cairn-upstream`. In the private tree,
 `desktop_and_bootstrap_crates_do_not_depend_on_runtime` in
 `src-tauri/tests/desktop_dependencies.rs` guards the desktop and bootstrap
 dependency graphs.

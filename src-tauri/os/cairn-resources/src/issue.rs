@@ -1066,15 +1066,11 @@ async fn render_issue_parts(
                 "│  ├─"
             };
             let status_icon = job_status_icon(status);
-            let handed_off =
-                cairn_core::upstream_contributions::cut::recorded_step(step.as_deref())
-                    .map(|(state, detail)| {
-                        format!(
-                            " {}",
-                            cairn_core::upstream_contributions::cut::describe_step(&state, &detail)
-                        )
-                    })
-                    .unwrap_or_default();
+            let handed_off = cairn_upstream::cut::recorded_step(step.as_deref())
+                .map(|(state, detail)| {
+                    format!(" {}", cairn_upstream::cut::describe_step(&state, &detail))
+                })
+                .unwrap_or_default();
             output.push_str(&format!(
                 "{} `{}`[{}]{}\n",
                 prefix,

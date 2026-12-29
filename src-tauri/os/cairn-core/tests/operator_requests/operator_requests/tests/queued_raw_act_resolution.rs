@@ -9,7 +9,7 @@ use cairn_common::requests::{HeldRunInputFailure, OperatorRequest, RequestAttemp
 use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
 use cairn_exec::result_retention::pre_start::{DispatchKind, PreStartAttempt};
 
-use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
+use super::fenced_command_acceptance::{act, filed_with};
 use super::*;
 use cairn_core::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
 use cairn_core::internal::node_scratch::owner::{self, ScratchOwner};

@@ -23,7 +23,7 @@ fn refuse_field_supply(payload: &serde_json::Value) -> Result<(), String> {
     if payload.get("fields").is_some() || payload.get("supply").is_some() {
         return Err(format!(
             "{}; nothing was saved",
-            cairn_core::operator_requests::upstream_contribution::supply::CARD_ONLY
+            cairn_upstream::requests::supply::CARD_ONLY
         ));
     }
     Ok(())

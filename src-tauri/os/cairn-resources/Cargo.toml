@@ -60,6 +60,7 @@ cairn-mcp = { path = "../cairn-mcp" }
 cairn-pages = { path = "../cairn-pages" }
 cairn-pr = { path = "../cairn-pr" }
 cairn-search = { path = "../cairn-search" }
+cairn-upstream = { path = "../cairn-upstream" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

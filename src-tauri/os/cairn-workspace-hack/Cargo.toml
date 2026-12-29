@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 3840ad257218f8dbd496b9e5db08a80734cb2663669693a62ef3e27a9c0e64d5
+# inputs-fingerprint: 4247be1efcc509b8f21cd44f207b2019b7d9470fc4fd0e8b16980733d8ed61b8
 
 [package]
 name = "cairn-workspace-hack"
@@ -54,6 +54,7 @@ ws-cairn-secret-store = ["dep:cairn-secret-store", "cairn-secret-store/test-util
 ws-cairn-session = ["dep:cairn-session", "cairn-session/test-utils"]
 ws-cairn-storage = ["dep:cairn-storage", "cairn-storage/default", "cairn-storage/test-utils"]
 ws-cairn-tenets = ["dep:cairn-tenets", "cairn-tenets/test-utils"]
+ws-cairn-upstream = ["dep:cairn-upstream", "cairn-upstream/test-utils"]
 ws-cairn-uri = ["dep:cairn-uri", "cairn-uri/schema", "cairn-uri/serde"]
 ws-cairn-vcs = ["dep:cairn-vcs", "cairn-vcs/test-utils"]
 ws-cairn-workflow = ["dep:cairn-workflow", "cairn-workflow/test-utils"]
@@ -88,6 +89,7 @@ cairn-secret-store = { path = "../cairn-secret-store", optional = true, default-
 cairn-session = { path = "../cairn-session", optional = true, default-features = false }
 cairn-storage = { path = "../cairn-storage", optional = true, default-features = false }
 cairn-tenets = { path = "../cairn-tenets", optional = true, default-features = false }
+cairn-upstream = { path = "../cairn-upstream", optional = true, default-features = false }
 cairn-uri = { path = "../cairn-uri", optional = true, default-features = false }
 cairn-vcs = { path = "../cairn-vcs", optional = true, default-features = false }
 cairn-workflow = { path = "../cairn-workflow", optional = true, default-features = false }

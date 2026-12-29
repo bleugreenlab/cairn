@@ -15,14 +15,14 @@ pub struct CreateExecutionSpec {
     pub branch_target: Option<crate::models::BranchTarget>,
     pub continuity: Option<crate::models::Continuity>,
     pub after: Vec<crate::routes::TriggerClause>,
-    pub contribution: Option<crate::upstream_contributions::filing::ContributionFiling>,
-    pub cut: Option<Vec<crate::upstream_contributions::cut::CutSourceRef>>,
-    pub cut_onto: Option<crate::upstream_contributions::stack::CutOntoRef>,
+    pub contribution: Option<crate::upstream::ContributionFiling>,
+    pub cut: Option<Vec<crate::upstream::CutSourceRef>>,
+    pub cut_onto: Option<crate::upstream::CutOntoRef>,
 }
 
 impl CreateExecutionSpec {
-    fn upstream_kind(&self) -> Option<crate::upstream_contributions::UpstreamKind> {
-        use crate::upstream_contributions::UpstreamKind;
+    fn upstream_kind(&self) -> Option<crate::upstream::UpstreamKind> {
+        use crate::upstream::UpstreamKind;
         match (&self.contribution, &self.cut) {
             (Some(_), _) => Some(UpstreamKind::Steward),
             (None, Some(_)) => Some(UpstreamKind::Cut),
@@ -377,15 +377,17 @@ pub async fn create_issue_in_project_with(
     let contribution = match &execution {
         Some(spec) => match &spec.contribution {
             Some(named) => {
-                let checked = crate::upstream_contributions::filing::check(
-                    orch,
-                    &ctx.project_key,
-                    None,
-                    &named.named,
-                    spec.branch_target,
-                    spec.continuity.as_ref(),
-                )
-                .await?;
+                let checked = orch
+                    .upstream()
+                    .check(
+                        orch,
+                        &ctx.project_key,
+                        None,
+                        &named.named,
+                        spec.branch_target,
+                        spec.continuity.as_ref(),
+                    )
+                    .await?;
                 Some((named.filer.clone(), checked))
             }
             None => None,
@@ -395,16 +397,17 @@ pub async fn create_issue_in_project_with(
     let cut = match &execution {
         Some(spec) => match &spec.cut {
             Some(named) => Some(
-                crate::upstream_contributions::cut::resolve(
-                    orch,
-                    &ctx.project_key,
-                    named,
-                    spec.cut_onto.as_ref(),
-                    spec.branch_target,
-                    spec.continuity.as_ref(),
-                    spec.contribution.is_some(),
-                )
-                .await?,
+                orch.upstream()
+                    .resolve_cut(
+                        orch,
+                        &ctx.project_key,
+                        named,
+                        spec.cut_onto.as_ref(),
+                        spec.branch_target,
+                        spec.continuity.as_ref(),
+                        spec.contribution.is_some(),
+                    )
+                    .await?,
             ),
             None => None,
         },
@@ -477,7 +480,7 @@ pub async fn create_issue_in_project_with(
             let started = match contribution {
                 Some((filer, checked)) => {
                     cairn_platform::stack::off_frame(|| {
-                        crate::upstream_contributions::filing::file(
+                        orch.upstream().file(
                             orch,
                             &filer,
                             &ctx.project_key,
@@ -504,7 +507,7 @@ pub async fn create_issue_in_project_with(
                             intent,
                             spec.after,
                             cut.map(|resolved| {
-                                crate::upstream_contributions::UpstreamLaunch::Cut(resolved.cut)
+                                crate::upstream::UpstreamLaunch::Cut(resolved.cut)
                             }),
                         )
                     })

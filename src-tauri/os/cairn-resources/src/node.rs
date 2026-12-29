@@ -3603,13 +3603,11 @@ async fn render_action_node(
         )
         .await
         .ok()
-        .and_then(|run| {
-            cairn_core::upstream_contributions::cut::recorded_step(run.output.as_deref())
-        });
+        .and_then(|run| cairn_upstream::cut::recorded_step(run.output.as_deref()));
         match handed_off {
             Some((state, detail)) => output.push_str(&format!(
                 "{}\n\n",
-                cairn_core::upstream_contributions::cut::describe_step(&state, &detail)
+                cairn_upstream::cut::describe_step(&state, &detail)
             )),
             None => output.push_str("Awaiting merge/close.\n\n"),
         }
@@ -3740,7 +3738,7 @@ async fn render_pr_publish_history(
             "\n{reason} Explicit retry starts a fresh attempt cycle without requiring changed inputs.\n\nRetry this failed PR node in place: `write({{changes:[{{target:\"{node_uri}\",mode:\"patch\",payload:{{action:\"retry\"}}}}]}})`.\n",
         ));
     } else if action.status == cairn_core::models::ActionRunStatus::Blocked {
-        match cairn_core::upstream_contributions::cut::recorded_step(action.output.as_deref()) {
+        match cairn_upstream::cut::recorded_step(action.output.as_deref()) {
             Some(_) => output.push_str(
                 "\nThis node opened no pull request: it handed its branch to the upstream \
                  contribution request, so there is nothing to retry or refresh here.\n",

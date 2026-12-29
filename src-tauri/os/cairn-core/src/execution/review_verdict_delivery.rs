@@ -107,9 +107,7 @@ impl Delivery {
             }
         }
         if let Some(execution) = self.approved_cut {
-            if let Err(error) =
-                crate::upstream_contributions::cut::rearm_contribution_step(orch, &execution).await
-            {
+            if let Err(error) = orch.upstream().rearm_step(orch, &execution).await {
                 log::warn!("Contribution step of {execution} not re-armed after approval: {error}");
             }
         }

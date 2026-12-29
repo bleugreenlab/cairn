@@ -63,6 +63,5 @@ mod storage_settings;
 mod teardown;
 mod tenets;
 mod threads;
-mod upstream_contributions;
 mod vcs_maintenance;
 mod workspace;

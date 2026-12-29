@@ -101,7 +101,7 @@ pub mod runtime_admission;
 pub mod skills;
 pub mod system_prompt;
 pub mod transcripts;
-pub mod upstream_contributions;
+pub mod upstream;
 
 mod agent_process;
 mod backends;

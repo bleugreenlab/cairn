@@ -2945,10 +2945,12 @@ impl Context<'_> {
         #[cfg(any(test, feature = "test-utils"))]
         testing::observe_replay(&self.store, testing::ReplayAdmissionObservation::Dependents);
         let snapshot = snapshot.with_dependent_bookmarks(self.dependents().await?);
-        let replay_floor =
-            crate::upstream_contributions::stack::replay_floor(self.db, &relationship.owner_job_id)
-                .await
-                .map_err(PreparationRefusal::Repository)?;
+        let replay_floor = crate::execution::contribution_branch::replay_floor(
+            self.db,
+            &relationship.owner_job_id,
+        )
+        .await
+        .map_err(PreparationRefusal::Repository)?;
         let replay_floor = match replay_floor {
             Some(floor) => cairn_vcs::jj::StoreGit::of(&self.store)
                 .and_then(|git| git.is_ancestor(&floor, &coordinate.head))

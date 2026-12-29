@@ -173,18 +173,20 @@ pub async fn execute_action_node(
                 .parent_job_id
                 .as_deref()
                 .ok_or("PR action run has no parent_job_id for contribution ownership")?;
-            let step = crate::upstream_contributions::cut::publish_step(
-                orch,
-                &db,
-                producing_job_id,
-                &action_run.project_id,
-                action_run.issue_id.as_deref(),
-                &implementation.branch,
-                &upstream,
-                &title,
-                body.as_deref(),
-            )
-            .await?;
+            let step = orch
+                .upstream()
+                .publish_step(
+                    orch,
+                    &db,
+                    producing_job_id,
+                    &action_run.project_id,
+                    action_run.issue_id.as_deref(),
+                    &implementation.branch,
+                    &upstream,
+                    &title,
+                    body.as_deref(),
+                )
+                .await?;
             cairn_workflow::ports::fire_pr_node_port(
                 &db,
                 &action_run.execution_id,
@@ -192,7 +194,7 @@ pub async fn execute_action_node(
                 "open",
             )
             .await?;
-            return Ok(Some(step.output()));
+            return Ok(Some(step));
         }
         let opened = orch.pr().handle_pr_node(orch, &action_run, inputs).await?;
         return Ok(Some(match opened.published_head {

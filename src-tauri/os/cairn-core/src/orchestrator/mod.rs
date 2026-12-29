@@ -2338,6 +2338,10 @@ impl Orchestrator {
         self.surfaces.pr.as_ref()
     }
 
+    pub fn upstream(&self) -> &dyn crate::upstream::UpstreamPort {
+        self.surfaces.upstream.as_ref()
+    }
+
     pub fn search(&self) -> &Arc<dyn crate::search_port::SearchPort> {
         &self.surfaces.search
     }
@@ -2659,7 +2663,7 @@ impl Orchestrator {
                 crate::security::mac_key_notices::refresh(&orch).await;
             });
         }
-        if let Err(error) = crate::operator_requests::upstream_contribution::install(self) {
+        if let Err(error) = self.upstream().start(self) {
             tracing::error!(%error, "upstream_contribution consumer registration failed");
         }
         crate::operator_requests::create_thread::spawn_recovery(self.clone());

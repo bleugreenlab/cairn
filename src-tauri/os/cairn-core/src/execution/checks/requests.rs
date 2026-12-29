@@ -899,14 +899,10 @@ async fn validate_filing_placement(
         if !matches!(revision, ManualCheckRevision::Captured(_)) {
             return Err("contribution checks require an exact commit SHA".into());
         }
-        let (command, _) = crate::operator_requests::upstream_contribution::open::requested_check(
-            orch,
-            db,
-            &spec.project_id,
-            name,
-            None,
-        )
-        .await?;
+        let (command, _) = orch
+            .upstream()
+            .requested_check(orch, db, &spec.project_id, name, None)
+            .await?;
         if let Some(pin) = spec.placement.as_ref() {
             let check = serde_json::from_value::<super::CheckCommand>(serde_json::json!({
                 "command": command,

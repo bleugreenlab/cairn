@@ -21,6 +21,9 @@ pub mod search_upgrade;
 pub mod secret_slot;
 pub mod security_key;
 pub mod settings_change;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub mod testing;
 pub mod upstream_contribution;
 pub mod wait;
 
@@ -778,21 +781,24 @@ async fn file_inner(
         RequestKind::UpstreamContribution => Some(match &frozen {
             Some(frozen) => frozen.clone(),
             None => {
-                upstream_contribution::freeze(
-                    orch,
-                    run_request()?,
-                    filed_target,
-                    input.act,
-                    draft.as_ref(),
-                )
-                .await?
+                orch.upstream()
+                    .freeze(
+                        orch,
+                        run_request()?,
+                        filed_target,
+                        input.act,
+                        draft.as_ref(),
+                    )
+                    .await?
             }
         }),
         kind => text_target(kind, input.target)?,
     };
     let facts = match (input.kind, &frozen, target_text.as_deref()) {
         (RequestKind::UpstreamContribution, None, Some(target)) => {
-            upstream_contribution::filing_facts(orch, target, draft.as_ref()).await?
+            orch.upstream()
+                .filing_facts(orch, target, draft.as_ref())
+                .await?
         }
         _ => adapter.facts(orch, None, target_text.as_deref()).await?,
     };
@@ -1019,7 +1025,8 @@ async fn file_inner(
             .map_err(|error| error.to_string())?;
     drop(filing_guard);
     if let Some(draft) = draft.as_ref().filter(|_| frozen.is_none()) {
-        upstream_contribution::record_draft(orch, &filed, draft)
+        orch.upstream()
+            .record_draft(orch, &filed, draft)
             .await
             .map_err(|error| {
                 format!(
@@ -1405,7 +1412,7 @@ pub(crate) fn installation_appearance(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn withdraw_operator_filing(
+pub async fn withdraw_operator_filing(
     orch: &Orchestrator,
     operator: &OperatorOrigin,
     filed: &FiledOperatorRequest,
@@ -1554,7 +1561,7 @@ fn meets_verification_floor(
     Ok(())
 }
 
-pub(crate) fn validate_operator(
+pub fn validate_operator(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<(), String> {
@@ -2239,12 +2246,7 @@ async fn check_snapshot(
             {
                 return Err("The displayed act differs from the act the facts describe".into());
             }
-            if let Some(open) = &acceptance.upstream_contribution_open {
-                upstream_contribution::open::refuse_unready(open)?;
-            }
-            if let Some(act) = &acceptance.upstream_contribution {
-                upstream_contribution::refuse_unready(act)?;
-            }
+            orch.upstream().refuse_unready(acceptance)?;
         }
         RequestKind::CreateThread => {
             if acceptance.target != request.target

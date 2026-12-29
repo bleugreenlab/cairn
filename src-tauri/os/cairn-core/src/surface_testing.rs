@@ -7,19 +7,33 @@ use crate::address_read::SearchSnapshot;
 use crate::callback::{
     dispatch_types::DispatchOutput, port::CallbackPort, types::McpCallbackRequest,
 };
+use crate::execution::filing::{ExecutionFiling, StartedExecution};
+use crate::execution::recipe::LaunchIntent;
 use crate::execution::terminal_refs::StopOutcome;
 use crate::merge_requests::{
     port::{PrOpened, PrPort},
     resolution::{MergePrecondition, PrResolutionAttribution},
 };
 use crate::models::{ActionRun, PrCache};
+use crate::models::{BranchTarget, Continuity};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::testing::ResourceTripwire;
+use crate::routes::TriggerClause;
 use crate::search_port::{IssueMatches, SearchPort};
 use crate::security::ObservedSafe;
 use crate::surface_ports::SurfacePorts;
 use crate::transitions::Resolution;
+use crate::upstream::{
+    CheckedContribution, ContributionRef, CutOntoRef, CutSourceRef, ResolvedCut, UpstreamPort,
+};
+use cairn_common::protocol::CallbackRequest;
+use cairn_common::requests::{
+    ActorFacts, ContributionAct, ContributionDraft, FiledOperatorRequest, RequestAcceptance,
+};
+use cairn_common::upstream_base::UpstreamBase;
+use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::storage::LocalDb;
+use cairn_db::storage::requests::SettlementOutcome;
 
 static INSTALLED: OnceLock<SurfacePorts> = OnceLock::new();
 
@@ -40,6 +54,7 @@ pub fn tripwires() -> SurfacePorts {
         callbacks: Arc::new(CallbackTripwire),
         pr: Arc::new(PrTripwire),
         search: Arc::new(SearchTripwire),
+        upstream: Arc::new(UpstreamTripwire),
     }
 }
 
@@ -70,6 +85,132 @@ pub(crate) fn tripped(surface: &str, method: &str) -> ! {
 struct CallbackTripwire;
 struct PrTripwire;
 struct SearchTripwire;
+struct UpstreamTripwire;
+
+impl UpstreamPort for UpstreamTripwire {
+    fn start(&self, _: &Orchestrator) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn check<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Option<i32>,
+        _: &'a ContributionRef,
+        _: Option<BranchTarget>,
+        _: Option<&'a Continuity>,
+    ) -> BoxFuture<'a, Result<CheckedContribution, String>> {
+        tripped("upstream", "check")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_cut<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: &'a [CutSourceRef],
+        _: Option<&'a CutOntoRef>,
+        _: Option<BranchTarget>,
+        _: Option<&'a Continuity>,
+        _: bool,
+    ) -> BoxFuture<'a, Result<ResolvedCut, String>> {
+        tripped("upstream", "resolve_cut")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn file<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a CallbackRequest,
+        _: &'a str,
+        _: i32,
+        _: CheckedContribution,
+        _: ExecutionFiling,
+        _: Option<Continuity>,
+        _: LaunchIntent,
+        _: Vec<TriggerClause>,
+    ) -> BoxFuture<'a, Result<StartedExecution, String>> {
+        tripped("upstream", "file")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_step<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: &'a UpstreamBase,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        tripped("upstream", "publish_step")
+    }
+
+    fn rearm_step<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        tripped("upstream", "rearm_step")
+    }
+
+    fn freeze<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a CallbackRequest,
+        _: bool,
+        _: Option<ContributionAct>,
+        _: Option<&'a ContributionDraft>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        tripped("upstream", "freeze")
+    }
+
+    fn filing_facts<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: Option<&'a ContributionDraft>,
+    ) -> BoxFuture<'a, Result<ActorFacts, String>> {
+        tripped("upstream", "filing_facts")
+    }
+
+    fn record_draft<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a FiledOperatorRequest,
+        _: &'a ContributionDraft,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        tripped("upstream", "record_draft")
+    }
+
+    fn refuse_unready(&self, _: &RequestAcceptance) -> Result<(), String> {
+        tripped("upstream", "refuse_unready")
+    }
+
+    fn request_settled<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: SettlementOutcome,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn requested_check<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a ConfigRevision>,
+    ) -> BoxFuture<'a, Result<(String, ConfigRevision), String>> {
+        tripped("upstream", "requested_check")
+    }
+}
 
 impl SearchPort for SearchTripwire {
     fn reserve_records(&self, _: &Orchestrator) {}

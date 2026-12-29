@@ -389,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn plain_insert_rechecks_stewardship_after_preflight() {
         use cairn_core::execution::gates::sweep::testing::{count, env};
-        use cairn_core::upstream_contributions::filing::admit_plain_launch;
+        use cairn_core::upstream::admit_plain_launch;
 
         let env = env("remembered-admission.db").await;
         admit_plain_launch(&env.db, "i2").await.unwrap();

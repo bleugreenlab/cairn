@@ -268,7 +268,7 @@ pub async fn close_as_duplicate(
     .await
 }
 
-pub(crate) async fn resolve_status_held(
+pub async fn resolve_status_held(
     orch: &Orchestrator,
     id: &str,
     status: &str,
