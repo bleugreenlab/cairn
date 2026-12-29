@@ -932,7 +932,7 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Singleton("the MCP callback secret"),
     ),
     // WHY: spelled out rather than through `auth`'s constant, which the
-    // operator-credential reach audit (cairn-core `callback::auth`) counts per file.
+    // operator-credential reach audit (`source-audits`) counts per file.
     file(
         "operator_auth_secret",
         "cairn-common auth",
