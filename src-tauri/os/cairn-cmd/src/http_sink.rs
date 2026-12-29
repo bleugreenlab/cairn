@@ -406,16 +406,24 @@ pub(crate) mod tests {
             format!("http://{}/api/mcp", listener.local_addr().unwrap()),
             None,
         );
-        let fixture = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (mut stream, head, bytes) = read_loopback_request(stream).await;
+        let received = || async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                read_loopback_request(stream).await
+            })
+            .await
+            .expect("the callback reached the loopback server")
+        };
+        let answers_late = async {
+            let (mut stream, head, bytes) = received().await;
             assert!(head.starts_with("POST /api/mcp "));
             let seen: CallbackRequest = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(seen.tool, request.tool);
             assert_eq!(seen.payload, request.payload);
             assert_eq!(seen.answer_bound_ms, Some(720_000));
-            // WHY: the reply must outlast a 30 s client timeout over a real socket, whose reads a paused clock would outrun.
-            tokio::time::sleep(Duration::from_secs(32)).await;
+            tokio::time::pause();
+            tokio::time::sleep(relay_timeout(&request)).await;
+            tokio::time::resume();
             let body = r#"{"result":"{\"applied\":[{\"data\":{\"size\":8}}]}"}"#;
             stream
                 .write_all(
@@ -428,15 +436,33 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         };
-        let (answered, ()) = tokio::time::timeout(Duration::from_secs(55), async {
-            tokio::join!(sink.call(&request), fixture)
-        })
-        .await
-        .expect("loopback callback watchdog expired");
+        let (answered, ()) = tokio::join!(sink.call(&request), answers_late);
         assert!(answered.transport_ok, "{}", answered.result);
         assert_eq!(
             crate::bucket::write_data(&answered.result).unwrap()["size"],
             8
+        );
+
+        let sent = tokio::time::Instant::now();
+        let never_answers = async {
+            let _held = received().await;
+            tokio::time::pause();
+            std::future::pending::<()>().await
+        };
+        let silent = tokio::select! {
+            silent = sink.call(&request) => silent,
+            () = never_answers => unreachable!(),
+        };
+        assert_eq!(
+            kind(&silent),
+            CallbackFailureKind::Timeout,
+            "{}",
+            silent.result
+        );
+        let waited = sent.elapsed();
+        assert!(
+            (Duration::from_secs(795)..Duration::from_secs(796)).contains(&waited),
+            "gave up after {waited:?}"
         );
     }
 

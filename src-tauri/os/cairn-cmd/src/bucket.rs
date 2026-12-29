@@ -242,9 +242,14 @@ fn materialize_projection(
     outcome
 }
 
-fn streaming_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(None)
+// WHY: reqwest's blocking client gives up after 30 seconds unless its timeout is lifted.
+const STREAM_TIMEOUT: Option<Duration> = None;
+
+fn streaming_client(
+    builder: reqwest::blocking::ClientBuilder,
+) -> Result<reqwest::blocking::Client, String> {
+    builder
+        .timeout(STREAM_TIMEOUT)
         .connect_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -256,11 +261,20 @@ fn request(
     method: reqwest::Method,
     descriptor: &Descriptor,
 ) -> Result<reqwest::blocking::RequestBuilder, String> {
+    let client = streaming_client(reqwest::blocking::Client::builder())?;
+    request_through(&client, method, descriptor)
+}
+
+fn request_through(
+    client: &reqwest::blocking::Client,
+    method: reqwest::Method,
+    descriptor: &Descriptor,
+) -> Result<reqwest::blocking::RequestBuilder, String> {
     let url = descriptor
         .url
         .as_deref()
         .ok_or("the descriptor names no URL to transfer through")?;
-    let mut request = streaming_client()?.request(method, url);
+    let mut request = client.request(method, url);
     for (key, value) in &descriptor.headers {
         request = request.header(key, value);
     }
@@ -1465,14 +1479,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_transfers_can_outlast_thirty_seconds() {
+    async fn streaming_transfers_outlast_the_clients_default_timeout() {
         use crate::http_sink::tests::read_loopback_request;
-        use std::time::{Duration, Instant};
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         const BYTES: &[u8] = b"12345678";
-        const PACE: Duration = Duration::from_secs(4);
+        const DEFAULT_TIMEOUT: Duration = Duration::from_millis(150);
+        const UPLOAD_PACE: Duration = Duration::from_millis(40);
+        const DOWNLOAD_GAP: Duration = Duration::from_millis(320);
+        const WATCHDOG: Duration = Duration::from_secs(10);
 
         struct PacedUpload(usize);
         impl Read for PacedUpload {
@@ -1480,36 +1496,25 @@ mod tests {
                 if buffer.is_empty() || self.0 == BYTES.len() {
                     return Ok(0);
                 }
-                std::thread::sleep(PACE);
+                std::thread::sleep(UPLOAD_PACE);
                 buffer[0] = BYTES[self.0];
                 self.0 += 1;
                 Ok(1)
             }
         }
 
-        async fn transfer(method: reqwest::Method) {
+        async fn transfer(
+            method: reqwest::Method,
+            client: fn(
+                reqwest::blocking::ClientBuilder,
+            ) -> Result<reqwest::blocking::Client, String>,
+        ) -> Result<(), String> {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut descriptor = descriptor(BYTES);
             descriptor.url = Some(format!("http://{}", listener.local_addr().unwrap()));
             let put = method == reqwest::Method::PUT;
-            let client = tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                let mut req = request(method, &descriptor)?;
-                if put {
-                    req = req.body(reqwest::blocking::Body::sized(
-                        PacedUpload(0),
-                        descriptor.size,
-                    ));
-                }
-                let response = req.send().map_err(transport_error)?;
-                assert!(response.status().is_success());
-                let mut bytes = Vec::new();
-                Body(response).read_to_end(&mut bytes).unwrap();
-                assert_eq!(bytes, if put { &[] } else { BYTES });
-                assert!(started.elapsed() > Duration::from_secs(30));
-                Ok::<(), String>(())
-            });
-            let fixture = tokio::time::timeout(Duration::from_secs(55), async move {
+            // WHY: the client has no timeout of its own, so only the peer closing its socket ends a stalled transfer.
+            let fixture = tokio::spawn(tokio::time::timeout(WATCHDOG, async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (mut stream, head, uploaded) = read_loopback_request(stream).await;
                 assert!(head.starts_with(if put { "PUT " } else { "GET " }));
@@ -1525,21 +1530,62 @@ mod tests {
                     .await
                     .unwrap();
                 if !put {
-                    for byte in BYTES {
-                        tokio::time::sleep(PACE).await;
-                        stream.write_all(&[*byte]).await.unwrap();
-                    }
+                    let (first, rest) = BYTES.split_at(1);
+                    stream.write_all(first).await.unwrap();
+                    tokio::time::sleep(DOWNLOAD_GAP).await;
+                    stream.write_all(rest).await.unwrap();
                 }
-            });
-            let (result, served) = tokio::join!(client, fixture);
-            result.unwrap().unwrap();
-            served.expect("loopback fixture watchdog expired");
+            }));
+            tokio::task::spawn_blocking(move || {
+                let client = client(reqwest::blocking::Client::builder().timeout(DEFAULT_TIMEOUT))?;
+                let mut req = request_through(&client, method, &descriptor)?;
+                if put {
+                    req = req.body(reqwest::blocking::Body::sized(
+                        PacedUpload(0),
+                        descriptor.size,
+                    ));
+                }
+                let mut response = req
+                    .send()
+                    .map_err(|error| format!("send timed out: {}", error.is_timeout()))?;
+                assert!(response.status().is_success());
+                let mut bytes = Vec::new();
+                response.read_to_end(&mut bytes).map_err(|error| {
+                    let timed_out = error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                        .is_some_and(reqwest::Error::is_timeout);
+                    format!("body timed out: {timed_out}")
+                })?;
+                assert_eq!(bytes, if put { &[] } else { BYTES });
+                Ok::<(), String>(())
+            })
+            .await
+            .unwrap()?;
+            fixture
+                .await
+                .unwrap()
+                .expect("loopback fixture watchdog expired");
+            Ok(())
         }
 
-        tokio::join!(
-            transfer(reqwest::Method::PUT),
-            transfer(reqwest::Method::GET)
+        fn unlifted(
+            builder: reqwest::blocking::ClientBuilder,
+        ) -> Result<reqwest::blocking::Client, String> {
+            builder.build().map_err(transport_error)
+        }
+
+        assert_eq!(STREAM_TIMEOUT, None);
+        let (put, get, cut_put, cut_get) = tokio::join!(
+            transfer(reqwest::Method::PUT, streaming_client),
+            transfer(reqwest::Method::GET, streaming_client),
+            transfer(reqwest::Method::PUT, unlifted),
+            transfer(reqwest::Method::GET, unlifted),
         );
+        put.unwrap();
+        get.unwrap();
+        assert_eq!(cut_put.unwrap_err(), "send timed out: true");
+        assert_eq!(cut_get.unwrap_err(), "body timed out: true");
     }
 
     #[tokio::test(flavor = "multi_thread")]

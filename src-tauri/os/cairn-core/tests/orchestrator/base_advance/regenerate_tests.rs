@@ -506,9 +506,12 @@ async fn pr_probe_does_not_retry_preparation_during_cooldown() {
     })
     .await
     .expect("background preparation reached the cooldown after taking its reservation");
-    // WHY: the cooldown ends at a stored wall-clock time, and Tokio cannot pause a multi-thread runtime's clock.
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert_eq!(sequence().await, prepared);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        sequence().await,
+        prepared,
+        "a cooling branch takes no new reservation"
+    );
     assert_eq!(episode_count(&h).await, 0);
     assert!(regenerate::latest(&h.db, PROJECT, BRANCH)
         .await
@@ -1596,6 +1599,15 @@ async fn rest_for(h: &Harness, id: i64, held: Duration) -> i64 {
     now + held
 }
 
+async fn recover_after_a_short_rest(h: &Harness, id: i64) -> i64 {
+    use orchestrator::base_advance::preparation::testing::JOB;
+    h.advance_main("out.gen", "derived by the newest main\n");
+    let newest = pr_conflict(h).await;
+    let rested = rest_for(h, id, Duration::from_millis(1500)).await;
+    newest.settle(&h.orch, JOB).await;
+    rested
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_newer_generated_conflict_regenerates_again_once_the_branch_has_rested() {
@@ -1606,7 +1618,7 @@ async fn a_newer_generated_conflict_regenerates_again_once_the_branch_has_rested
     })
     .await;
     let landed = h.tip(BRANCH);
-    let rested = rest_for(&h, first.id, Duration::from_secs(10)).await;
+    rest_for(&h, first.id, Duration::from_secs(600)).await;
     pr_conflict(&h).await.settle(&h.orch, JOB).await;
 
     let kept = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
@@ -1614,6 +1626,7 @@ async fn a_newer_generated_conflict_regenerates_again_once_the_branch_has_rested
     assert_eq!(kept.head_after, landed);
     assert_eq!(kept.base_commit, first.base_commit);
 
+    let rested = recover_after_a_short_rest(&h, first.id).await;
     until(
         "the background recovery regenerates after the rest",
         || async {
@@ -1797,13 +1810,14 @@ async fn a_proving_lane_that_clears_a_failure_does_not_end_the_rest() {
     let failed = settled(&h).await;
     assert_eq!(failed.state, regenerate::FAILED, "{failed:?}");
     let head = h.tip(BRANCH);
-    let rested = rest_for(&h, failed.id, Duration::from_secs(10)).await;
+    rest_for(&h, failed.id, Duration::from_secs(600)).await;
     assert!(regenerate::clear(&h.db, failed.id).await.unwrap());
 
     h.advance_main("out.gen", "derived by a newer main\n");
     pr_conflict(&h).await.settle(&h.orch, JOB).await;
     let kept = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     assert_eq!(kept.head_after, head, "the owner's commit takes no carry");
+    let rested = recover_after_a_short_rest(&h, failed.id).await;
 
     until("the recovery regenerates after the rest", || async {
         let row = regenerate::latest(&h.db, PROJECT, BRANCH)

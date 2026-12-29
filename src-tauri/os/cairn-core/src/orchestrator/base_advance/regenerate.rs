@@ -2031,6 +2031,11 @@ pub(crate) fn schedule_recovery(
     });
 }
 
+#[cfg(not(any(test, feature = "test-utils")))]
+const BUSY_STORE_RETRY: Duration = Duration::from_secs(5);
+#[cfg(any(test, feature = "test-utils"))]
+const BUSY_STORE_RETRY: Duration = Duration::from_millis(200);
+
 fn cooldown_delay(retry_at: i64) -> Duration {
     let now = chrono::Utc::now().timestamp();
     Duration::from_secs(retry_at.saturating_sub(now).max(1) as u64)
@@ -2080,7 +2085,7 @@ async fn recover_conflict(
         Err(PreparationRefusal::Busy(
             BusyReason::StoreLock { .. } | BusyReason::Reservation(_),
         )) => {
-            return Ok(Some(Duration::from_secs(5)));
+            return Ok(Some(BUSY_STORE_RETRY));
         }
         Err(PreparationRefusal::Moved { .. } | PreparationRefusal::AlreadyPublished) => {
             return Ok(None)

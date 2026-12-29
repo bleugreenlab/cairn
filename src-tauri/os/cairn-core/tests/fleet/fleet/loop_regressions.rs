@@ -13,8 +13,8 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 const GIB: u64 = 1 << 30;
-const WINDOW: Duration = Duration::from_secs(10);
-const SAMPLE_EVERY: Duration = Duration::from_millis(200);
+const WINDOW: Duration = Duration::from_secs(4);
+const SAMPLE_EVERY: Duration = Duration::from_millis(80);
 const AT_MOST: usize = 2;
 
 async fn orchestrator(dir: &std::path::Path) -> Arc<Orchestrator> {
