@@ -284,7 +284,7 @@ ref_store_samples id:0o project_id:0o store_path:0o kind:0o started_at:0o finish
 relay_channel id:0o channel_id:0o secret:0o public_key:0o private_key_encrypted:0o key_rotated_at:0o pending_public_key:0o pending_private_key_encrypted:0o last_event_sync:0o drained_at:0o health_state:0o health_reason:0o first_failure_at:0o last_failure_at:0o consecutive_failures:0o failing_event_id:0o failing_event_at:0o last_successful_delivery_at:0o undeliverable_since_healthy:0o created_at:0o updated_at:0o sealing_public_key:0o sealing_seed_encrypted:0o pending_sealing_public_key:0o pending_sealing_seed_encrypted:0o sealing_registered_at:0o sealing_boundary:0o classical_retired_at:0o downgrades_passed_through:0o
 remote_lifecycle_actions id:0o job_id:0o action:0o actor:0o created_at:0o
 repl_exchanges id:0o repl_id:0o project_id:0o generation:0o seq:0o origin:0o code:0o status:0o value:0o stdout:0o stderr:0o error:0o note:0o duration_ms:0o truncated:0o started_at:0o
-replay_comparisons id:0o project_id:0o store_path:0o bookmark:0o before_commit:0o after_commit:0o outcome:0o reason:0o observed_ms:0o
+replay_comparisons id:0o project_id:0o store_path:0o bookmark:0o before_commit:0o after_commit:0o outcome:0o reason:0o observed_ms:0o regenerable_only:0o
 replay_cost_samples id:0o project_id:0o store_path:0o branch:0o engine_version:0o budget_class:0o outcome:0o recorded_at:0o evidence_json:0o
 replay_timeout_blockers project_id:0o store_path:0o branch:0o head:0o base:0o mode:0o resolution:0o engine_version:0o base_branch:0o recorded_at:0o evidence_json:0o
 request_attempt_carries parent_attempt_id:0o child_attempt_id:0o root_event_id:0o created_at:0o

@@ -3556,6 +3556,7 @@ impl Context<'_> {
             coordinate.head.clone(),
             candidate.clone(),
             coordinate.base.clone(),
+            self.landing_config(&coordinate.base).await,
             compare_budget,
         )
         .await;
@@ -3776,8 +3777,16 @@ impl Context<'_> {
             None
         } else {
             Some(
-                compare_replayed_patch_bounded(jj, store, before, after, base, compare_budget)
-                    .await,
+                compare_replayed_patch_bounded(
+                    jj,
+                    store,
+                    before,
+                    after,
+                    base,
+                    self.landing_config(&installed.coordinate.base).await,
+                    compare_budget,
+                )
+                .await,
             )
         };
         let advance = match &comparison {
@@ -5211,6 +5220,27 @@ impl Context<'_> {
         })
     }
 
+    async fn landing_config(
+        &self,
+        base: &str,
+    ) -> Option<Arc<crate::config::project_source_context::ProjectSourceContext>> {
+        crate::config::project_source_context::ProjectSourceContext::load_in(
+            self.db,
+            &self.orch.config_dir,
+            &self.request.project_id,
+        )
+        .await
+        .map(Arc::new)
+        .map_err(|error| {
+            log::warn!(
+                "the config source of project {} could not be selected, so no declared landing \
+                 rule applies at {base}: {error}",
+                self.request.project_id,
+            );
+        })
+        .ok()
+    }
+
     async fn settle_conflict(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
@@ -5222,23 +5252,8 @@ impl Context<'_> {
             == cairn_core_base::jj::ConflictCondition::ContentConflict
             && diagnostic.validation.is_none()
             && diagnostic.scaffolding.is_none();
-        let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
-            self.db,
-            &self.orch.config_dir,
-            &self.request.project_id,
-        )
-        .await
-        {
-            Ok(config) => Arc::new(config),
-            Err(error) => {
-                log::warn!(
-                    "the config source of project {} could not be selected, so no declared \
-                     settlement applies at {}: {error}",
-                    self.request.project_id,
-                    coordinate.base
-                );
-                return Ok(SettleOutcome::None);
-            }
+        let Some(config) = self.landing_config(&coordinate.base).await else {
+            return Ok(SettleOutcome::None);
         };
         let regenerable = if plain_conflict && !paths.is_empty() {
             self.regenerate_rules_at(coordinate, config.clone())

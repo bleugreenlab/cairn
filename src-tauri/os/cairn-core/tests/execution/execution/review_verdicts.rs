@@ -218,12 +218,8 @@ mod tests {
         assert_eq!(exact.version, 1);
         assert_eq!(exact.verdict_uri, "cairn://p/proj/7/1/review/verdict");
         assert_eq!(approval("R2").await.unwrap().commit, "A");
-        assert!(proven_unchanged_replay(&db, "p", "b", "R1", "R2")
-            .await
-            .unwrap());
-        assert!(!proven_unchanged_replay(&db, "p", "b", "A", "R3")
-            .await
-            .unwrap());
+        assert!(review_covers_head(&db, "p", "b", "R1", "R2").await.unwrap());
+        assert!(!review_covers_head(&db, "p", "b", "A", "R3").await.unwrap());
         for head in ["B", "R3", "R4"] {
             let refused = approval(head).await.unwrap_err();
             assert!(refused.contains(&format!("approved `A`, not head `{head}`")));
@@ -384,5 +380,146 @@ mod tests {
         assert!(require_verdict_node(&db, &two_pairs).await.is_err());
         let two_reviews = duplicate(&build, &["Review", "Verdict"]);
         assert!(require_verdict_node(&db, &two_reviews).await.is_err());
+    }
+
+    struct Chain {
+        db: cairn_core_base::storage::LocalDb,
+    }
+
+    impl Chain {
+        async fn new(name: &str) -> Self {
+            let db = cairn_core_base::storage::migrated_test_db(name).await;
+            db.execute_script(
+                "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                   VALUES('p','default','P','proj','/nonexistent','1','1');",
+            )
+            .await
+            .unwrap();
+            Self { db }
+        }
+
+        async fn replay(&self, before: &str, after: &str, outcome: &str) {
+            let (outcome, regenerable) = match outcome {
+                "regenerable" => ("changed", 1),
+                outcome => (outcome, 0),
+            };
+            self.db
+                .execute_script(format!(
+                    "INSERT INTO branch_advance_acceptances
+                       (id, project_id, store_path, branch, head_before, head_after, base_branch,
+                        base_commit, captured_operation, dropped_commits_json,
+                        inherited_drops_json, status, created_at)
+                       VALUES('{before}-{after}','p','/s','b','{before}','{after}','main','base',
+                              'op','[]','[]','accepted',1);
+                     INSERT INTO replay_comparisons
+                       (project_id, store_path, bookmark, before_commit, after_commit, outcome,
+                        regenerable_only, observed_ms)
+                       VALUES('p','/s','b','{before}','{after}','{outcome}',{regenerable},1);"
+                ))
+                .await
+                .unwrap();
+        }
+
+        async fn regeneration(&self, rule: &str, at: &str, state: &str, commit: Option<&str>) {
+            self.db
+                .execute(
+                    "INSERT INTO branch_regenerations
+                       (project_id, store_path, bookmark, install_group, rule_json, stale_json,
+                        installed_head, base_commit, state, commit_id, created_ms, updated_ms)
+                       VALUES('p','/s','b','g',?1,'[]',?2,'base',?3,?4,1,1)",
+                    (
+                        format!(r#"{{"paths":["{rule}"],"regenerate":"r","check":"c"}}"#),
+                        at.to_string(),
+                        state.to_string(),
+                        commit.map(str::to_string),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn covers(&self, head: &str) -> bool {
+            review_covers_head(&self.db, "p", "b", "A", head)
+                .await
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_crosses_finished_regenerations_and_check_lanes_do_not() {
+        let chain = Chain::new("approval-regenerated.db").await;
+        chain.replay("A", "R", "regenerable").await;
+        chain.regeneration("x", "R", "succeeded", Some("X")).await;
+        chain.regeneration("y", "X", "succeeded", Some("Y")).await;
+        chain.replay("Y", "U", "unchanged").await;
+        chain.replay("U", "N", "regenerable").await;
+        chain.regeneration("x", "N", "succeeded", None).await;
+        for head in ["Y", "U", "N"] {
+            assert!(chain.covers(head).await, "{head}");
+        }
+        for head in ["R", "X"] {
+            assert!(
+                !chain.covers(head).await,
+                "{head} still holds the outputs its child regenerated"
+            );
+        }
+        for (head, credited) in [("R", 0), ("X", 0), ("Y", 0), ("U", 1), ("N", 0)] {
+            let steps = proven_unchanged_predecessors(&chain.db, "p", "b", head)
+                .await
+                .unwrap();
+            assert_eq!(steps.len(), credited, "{head}");
+        }
+
+        chain.replay("Y", "C", "changed").await;
+        chain.replay("authored", "D", "regenerable").await;
+        for head in ["C", "D", "authored"] {
+            assert!(!chain.covers(head).await, "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_regeneration_holds_the_approval_until_its_rule_succeeds() {
+        for state in ["pending", "running", "failed", "superseded", "cleared"] {
+            let chain = Chain::new(&format!("approval-{state}.db")).await;
+            chain.replay("A", "R", "regenerable").await;
+            chain
+                .regeneration("x", "R", state, Some("not-a-link"))
+                .await;
+            assert!(!chain.covers("R").await, "{state}");
+            assert!(!chain.covers("not-a-link").await, "{state}");
+
+            chain.replay("R", "S", "regenerable").await;
+            chain.regeneration("y", "S", "succeeded", Some("T")).await;
+            assert!(!chain.covers("T").await, "{state}: another rule succeeded");
+            chain.regeneration("x", "T", "succeeded", Some("V")).await;
+            assert!(
+                chain.covers("V").await,
+                "{state}: the same rule succeeded later"
+            );
+            for earlier in ["T", "R"] {
+                assert!(
+                    !chain.covers(earlier).await,
+                    "{state}: {earlier} stays stale"
+                );
+            }
+        }
+
+        for (at, name) in [("R", "sibling-before"), ("X", "sibling-after")] {
+            let chain = Chain::new(&format!("approval-{name}.db")).await;
+            chain.replay("A", "R", "regenerable").await;
+            chain.regeneration("x", "R", "succeeded", Some("X")).await;
+            chain.regeneration("y", at, "failed", None).await;
+            assert!(!chain.covers("X").await, "{name}");
+        }
+
+        let moved = Chain::new("approval-moved.db").await;
+        moved.replay("A", "R", "regenerable").await;
+        moved.replay("R", "U", "unchanged").await;
+        assert!(moved.covers("U").await);
+        moved.regeneration("x", "U", "failed", None).await;
+        assert!(
+            !moved.covers("U").await,
+            "a regeneration that moved to a later head and failed there still counts"
+        );
     }
 }

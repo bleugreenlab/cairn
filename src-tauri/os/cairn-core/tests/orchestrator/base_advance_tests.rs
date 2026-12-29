@@ -20,12 +20,19 @@ async fn replay_comparison_missing_tip_read_error_and_exhausted_budget_are_unrea
     let jj = cairn_core_base::jj::JjEnv::resolve("jj", store.path());
     let tip = "missing-tip".to_string();
     assert_eq!(
-        read_replayed_patch(&jj, store.path(), None, Some(&tip), &tip).0,
+        read_replayed_patch(&jj, store.path(), None, Some(&tip), &tip, Default::default).0,
         ReplayComparison::Unreadable {
             reason: "missing before or after tip".to_string()
         }
     );
-    let (error, _) = read_replayed_patch(&jj, store.path(), Some(&tip), Some(&tip), &tip);
+    let (error, _) = read_replayed_patch(
+        &jj,
+        store.path(),
+        Some(&tip),
+        Some(&tip),
+        &tip,
+        Default::default,
+    );
     assert!(matches!(error, ReplayComparison::Unreadable { .. }));
     let timed = compare_replayed_patch_bounded(
         jj,
@@ -33,10 +40,30 @@ async fn replay_comparison_missing_tip_read_error_and_exhausted_budget_are_unrea
         tip.clone(),
         tip.clone(),
         tip,
+        None,
         std::time::Duration::ZERO,
     )
     .await;
     assert!(matches!(timed, ReplayComparison::Unreadable { .. }));
+}
+
+#[test]
+fn a_patch_drops_only_sections_whose_path_is_declared() {
+    let section = |header: &str, line: &str| format!("diff --git {header}\n@@\n{line}\n");
+    let kept = [
+        section(
+            "a/src/b/lib.rs b/src/b/lib.rs",
+            "+diff --git a/x.gen b/x.gen",
+        ),
+        section(r#""a/\303\251.gen" "b/\303\251.gen""#, "+quoted"),
+    ]
+    .concat();
+    let declared = section("a/x b/y.gen b/x b/y.gen", "+derived");
+    let covers = |path: &str| path.ends_with(".gen");
+    assert_eq!(
+        patch_outside(&format!("{declared}{kept}{declared}"), covers),
+        kept
+    );
 }
 
 use cairn_core_base::db::DbState;

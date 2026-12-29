@@ -279,6 +279,23 @@ impl Fake {
     }
 }
 
+async fn approval_covers(h: &Harness, reviewed: &str, head: &str) -> bool {
+    cairn_core::execution::review_verdicts::review_covers_head(
+        &h.db, PROJECT, BRANCH, reviewed, head,
+    )
+    .await
+    .unwrap()
+}
+
+async fn lane_credit_heads(h: &Harness, head: &str) -> usize {
+    cairn_core::execution::review_verdicts::proven_unchanged_predecessors(
+        &h.db, PROJECT, BRANCH, head,
+    )
+    .await
+    .unwrap()
+    .len()
+}
+
 fn show(h: &Harness, commit: &str, path: &str) -> String {
     git(&h.repo, &["show", &format!("{commit}:{path}")])
 }
@@ -587,6 +604,7 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
         Some(gate.clone()),
         vec![Plan::Pass("derived from a and b\n")],
     );
+    let reviewed = h.tip(BRANCH);
 
     let prepared = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     assert!(prepared.advanced);
@@ -606,6 +624,10 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
         ["out.gen"]
     );
     assert_eq!(row.installed_head, prepared.head_after);
+    assert!(
+        !approval_covers(&h, &reviewed, &prepared.head_after).await,
+        "an approval waits for the regeneration to settle"
+    );
 
     let merge = h.prepare(PreparationPurpose::OwnerMerge).await.unwrap_err();
     assert!(
@@ -621,7 +643,42 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     let head = h.tip(BRANCH);
     assert_eq!(row.commit.as_deref(), Some(head.as_str()));
     assert_eq!(show(&h, &head, "out.gen"), "derived from a and b");
+    assert!(approval_covers(&h, &reviewed, &head).await);
+    assert!(
+        !approval_covers(&h, &reviewed, &prepared.head_after).await,
+        "the regeneration repaired its own commit, not the head before it"
+    );
+    assert_eq!(
+        lane_credit_heads(&h, &head).await + lane_credit_heads(&h, &prepared.head_after).await,
+        0,
+        "check lanes judge the regenerated head themselves"
+    );
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_replay_that_also_changes_an_undeclared_patch_loses_the_approval() {
+    let h = harness_or_skip!("regenerate-undeclared.db");
+    let lines = |first: &str, third: &str| format!("{first}\n2\n{third}\n4\n5\n");
+    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
+    h.advance_main(".cairn/config.yaml", CONFIG);
+    let fork = h.advance_main("near.txt", &lines("1", "3"));
+    h.set_bookmark(BRANCH, &fork);
+    h.commit(&h.branch_ws, BRANCH, "near.txt", &lines("one", "3"));
+    h.commit(&h.branch_ws, BRANCH, "out.gen", "derived from b\n");
+    h.advance_main("near.txt", &lines("1", "three"));
+    h.advance_main("out.gen", "derived from a\n");
+    Fake::install(&h, None, vec![Plan::Pass("derived from both\n")]);
+    let reviewed = h.tip(BRANCH);
+
+    h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    let row = settled(&h).await;
+    assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
+    let head = h.tip(BRANCH);
+    assert_eq!(row.commit.as_deref(), Some(head.as_str()));
+    assert!(approval_covers(&h, &row.installed_head, &head).await);
+    assert!(!approval_covers(&h, &reviewed, &head).await);
 }
 
 fn repository_landing_section() -> String {
@@ -1007,6 +1064,7 @@ async fn every_rule_of_one_install_regenerates_one_after_another() {
         None,
         vec![Plan::Pass("fresh a\n"), Plan::Pass("fresh b\n")],
     );
+    let reviewed = h.tip(BRANCH);
 
     h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     tokio::time::timeout(SETTLE, async {
@@ -1024,6 +1082,8 @@ async fn every_rule_of_one_install_regenerates_one_after_another() {
     let head = h.tip(BRANCH);
     assert_eq!(show(&h, &head, "a-out.gen"), "fresh a");
     assert_eq!(show(&h, &head, "b-out.gen"), "fresh b");
+    assert!(approval_covers(&h, &reviewed, &head).await);
+    assert_eq!(lane_credit_heads(&h, &head).await, 0);
     let subjects = git(&h.repo, &["log", "-2", "--format=%s", &head]);
     assert!(
         subjects.contains("regenerate a-*.gen after base advance")

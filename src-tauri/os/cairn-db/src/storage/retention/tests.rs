@@ -336,13 +336,6 @@ async fn every_selection_and_delete_seeks() {
         "idx_codemap_cache_project_computed_at",
     )
     .await;
-    assert_seeks(
-        &db,
-        REGENERATION_BRANCH,
-        2,
-        "idx_branch_regenerations_branch",
-    )
-    .await;
     assert_seeks(&db, &live_branch_sql(), 2, "idx_jobs_project_branch").await;
     assert_seeks(&db, ARC_CHAINS, 2, "idx_artifacts_output_job_version").await;
     assert_seeks(&db, ARC_SUPERSEDED, 4, "idx_artifacts_output_job_version").await;
@@ -1222,7 +1215,7 @@ async fn insert_regeneration(
 }
 
 #[tokio::test]
-async fn settled_regenerations_go_once_shadowed_or_retired_and_live_ones_never_do() {
+async fn settled_regenerations_go_a_week_after_no_live_job_holds_their_branch() {
     let (_temp, db) = private_db().await;
     seed_owners(&db).await;
     db.execute_script(
@@ -1246,7 +1239,7 @@ async fn settled_regenerations_go_once_shadowed_or_retired_and_live_ones_never_d
     let report = run(&db, UNBOUNDED, &[Eviction::SettledRegenerations]).await;
 
     assert_eq!(report.end, PassEnd::Complete, "{report}");
-    assert_eq!(report.rows(), 2, "{report}");
+    assert_eq!(report.rows(), 1, "{report}");
     let kept: Vec<i64> = db
         .query_all(
             "SELECT id FROM branch_regenerations ORDER BY id",
@@ -1255,7 +1248,7 @@ async fn settled_regenerations_go_once_shadowed_or_retired_and_live_ones_never_d
         )
         .await
         .unwrap();
-    assert_eq!(kept, vec![2, 3, 4, 6, 7]);
+    assert_eq!(kept, vec![1, 2, 3, 4, 6, 7]);
 }
 
 async fn insert_check_request(

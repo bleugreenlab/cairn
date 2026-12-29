@@ -2067,10 +2067,32 @@ async fn only_a_carry_the_approval_does_not_cover_is_reviewed_again() {
     let reply = resubmit(&orch, "The carry already submitted this head").await;
     assert!(reply.contains("only the PR's prose was"), "{reply}");
     assert_eq!(review_rounds(&f.db).await, (1, false, 0));
-    assert_eq!(approval_of(&f, &orch, &h3).await, Ok(h1));
+    assert_eq!(approval_of(&f, &orch, &h3).await, Ok(h1.clone()));
+
+    let replayed = f.commit(&orch, "feature.txt", "replayed\n").await;
+    record_carry(&f, &h3, &replayed, false).await;
+    let regenerated = f.commit(&orch, "feature.txt", "regenerated\n").await;
+    f.db.execute_script(format!(
+        "INSERT INTO replay_comparisons
+            (project_id, store_path, bookmark, before_commit, after_commit, outcome, regenerable_only, observed_ms)
+         VALUES ('{project}', '/store', '{BRANCH}', '{h3}', '{replayed}', 'changed', 1, 30);
+         INSERT INTO branch_regenerations
+            (project_id, store_path, bookmark, install_group, rule_json, stale_json, installed_head,
+             base_commit, state, commit_id, created_ms, updated_ms)
+         VALUES ('{project}', '/store', '{BRANCH}', 'g', '{{\"paths\":[\"x\"]}}', '[]', '{replayed}',
+                 'base', 'succeeded', '{regenerated}', 30, 30);",
+        project = f.project_id,
+    ))
+    .await
+    .unwrap();
+    submit_carried(&f, &regenerated).await;
+    let reply = resubmit(&orch, "Cairn regenerated the declared outputs").await;
+    assert!(reply.contains("only the PR's prose was"), "{reply}");
+    assert_eq!(review_rounds(&f.db).await, (1, false, 0));
+    assert_eq!(approval_of(&f, &orch, &regenerated).await, Ok(h1));
 
     let h4 = f.commit(&orch, "feature.txt", "h4\n").await;
-    record_carry(&f, &h3, &h4, false).await;
+    record_carry(&f, &regenerated, &h4, false).await;
     submit_carried(&f, &h4).await;
     assert_eq!(review_rounds(&f.db).await, (1, false, 0));
     let reply = resubmit(&orch, "An unproven carry needs review").await;

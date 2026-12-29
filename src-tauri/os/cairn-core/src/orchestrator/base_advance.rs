@@ -996,6 +996,7 @@ fn branch_fork_point(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayComparison {
     Unchanged,
+    RegenerableOnly,
     Changed,
     Unreadable { reason: String },
 }
@@ -1004,10 +1005,35 @@ impl ReplayComparison {
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::Unchanged => "replay: comparison unchanged".to_string(),
+            Self::RegenerableOnly => {
+                "replay: comparison changed only in declared regenerable paths".to_string()
+            }
             Self::Changed => "replay: comparison changed".to_string(),
             Self::Unreadable { reason } => format!("replay: comparison unreadable ({reason})"),
         }
     }
+}
+
+fn patch_section_path(header: &str) -> Option<&str> {
+    let half = header.len() / 2;
+    let before = header.get(..half)?.strip_prefix("a/")?;
+    let after = header.get(half + 1..)?.strip_prefix("b/")?;
+    (before == after).then_some(before)
+}
+
+#[doc(hidden)]
+pub fn patch_outside(patch: &str, covers: impl Fn(&str) -> bool) -> String {
+    let mut kept = String::with_capacity(patch.len());
+    let mut keep = true;
+    for line in patch.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            keep = !patch_section_path(header.trim_end_matches('\n')).is_some_and(&covers);
+        }
+        if keep {
+            kept.push_str(line);
+        }
+    }
+    kept
 }
 
 #[doc(hidden)]
@@ -1017,6 +1043,7 @@ pub fn read_replayed_patch(
     before: Option<&String>,
     after: Option<&String>,
     dest: &str,
+    rules: impl FnOnce() -> crate::orchestrator::landing::RegenerateRules,
 ) -> (ReplayComparison, Option<String>) {
     let (Some(before), Some(after)) = (before, after) else {
         return (
@@ -1029,11 +1056,20 @@ pub fn read_replayed_patch(
     let result = (|| {
         let before = cairn_core_base::jj::own_patch_against(jj, store, before, dest)?;
         let after = cairn_core_base::jj::own_patch_against(jj, store, after, dest)?;
-        Ok::<_, String>((before.patch == after.patch, before.base))
+        if before.patch == after.patch {
+            return Ok::<_, String>((ReplayComparison::Unchanged, before.base));
+        }
+        let rules = rules();
+        let outside = |patch: &str| patch_outside(patch, |path| rules.covers(path));
+        let comparison = if !rules.is_empty() && outside(&before.patch) == outside(&after.patch) {
+            ReplayComparison::RegenerableOnly
+        } else {
+            ReplayComparison::Changed
+        };
+        Ok((comparison, before.base))
     })();
     match result {
-        Ok((true, fork)) => (ReplayComparison::Unchanged, Some(fork)),
-        Ok((false, fork)) => (ReplayComparison::Changed, Some(fork)),
+        Ok((comparison, fork)) => (comparison, Some(fork)),
         Err(reason) => {
             log::warn!("replayed patch comparison {before} -> {after} unreadable: {reason}");
             (ReplayComparison::Unreadable { reason }, None)
@@ -1048,9 +1084,10 @@ pub async fn compare_replayed_patch_bounded(
     before: String,
     after: String,
     dest: String,
+    config: Option<std::sync::Arc<crate::config::project_source_context::ProjectSourceContext>>,
     budget: std::time::Duration,
 ) -> ReplayComparison {
-    read_replayed_patch_bounded(jj, store, before, after, dest, budget)
+    read_replayed_patch_bounded(jj, store, before, after, dest, config, budget)
         .await
         .0
 }
@@ -1061,13 +1098,18 @@ pub(crate) async fn read_replayed_patch_bounded(
     before: String,
     after: String,
     dest: String,
+    config: Option<std::sync::Arc<crate::config::project_source_context::ProjectSourceContext>>,
     budget: std::time::Duration,
 ) -> (ReplayComparison, Option<String>) {
     let jj = jj.with_operation_budget(budget);
     match tokio::time::timeout(
         budget,
         tokio::task::spawn_blocking(move || {
-            read_replayed_patch(&jj, &store, Some(&before), Some(&after), &dest)
+            read_replayed_patch(&jj, &store, Some(&before), Some(&after), &dest, || {
+                config
+                    .map(|config| preparation::regenerate_rules_at(&config, &jj, &store, &dest))
+                    .unwrap_or_default()
+            })
         }),
     )
     .await

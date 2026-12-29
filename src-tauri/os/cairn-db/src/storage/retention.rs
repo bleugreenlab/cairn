@@ -977,7 +977,6 @@ const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
 pub const AD_HOC_COMMAND_KEY_PREFIX: &str = "ad-hoc:";
 const AD_HOC_COMMAND_KEY_END: &str = "ad-hoc;";
 const WATCHDOG_RECOVERY_AGE_S: i64 = 30 * DAY_S;
-const SHADOWED_REGENERATION_AGE_S: i64 = DAY_S;
 const RETIRED_REGENERATION_AGE_S: i64 = 7 * DAY_S;
 const WAIT_PAGE_ROWS: usize = 128;
 const QUEUE_ENTRY_AGE_S: i64 = 7 * DAY_S;
@@ -1089,8 +1088,6 @@ pub(crate) const PIN_MOVE_WALK: &str = "SELECT m.rowid, CASE WHEN m.state <> 've
 
 pub(crate) const REGENERATION_WALK: &str = "SELECT id, project_id, bookmark, state, updated_ms \
      FROM branch_regenerations WHERE id > ?1 ORDER BY id LIMIT ?2";
-pub(crate) const REGENERATION_BRANCH: &str = "SELECT id, rule_json FROM branch_regenerations \
-     WHERE project_id = ?1 AND bookmark = ?2";
 
 pub(crate) const QUEUE_NEXT_INCARNATION: &str = "SELECT runner_incarnation FROM execution_queue \
      WHERE runner_incarnation > ?1 ORDER BY runner_incarnation LIMIT 1";
@@ -2917,19 +2914,11 @@ async fn select_settled_waits(db: &LocalDb, now: i64, cursor: &mut Cursor) -> Db
     })
 }
 
-fn regeneration_rule_key(rule_json: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(rule_json)
-        .ok()
-        .and_then(|rule| rule.get("paths").map(ToString::to_string))
-        .unwrap_or_else(|| rule_json.to_string())
-}
-
 async fn select_settled_regenerations(
     db: &LocalDb,
     now: i64,
     cursor: &mut Cursor,
 ) -> DbResult<Selection> {
-    let shadowed_cutoff = (now - SHADOWED_REGENERATION_AGE_S) * 1_000;
     let retired_cutoff = (now - RETIRED_REGENERATION_AGE_S) * 1_000;
     let after = cursor.rowid;
     let (rowids, walked, next) = db
@@ -2951,7 +2940,6 @@ async fn select_settled_regenerations(
                 drop(rows);
                 let count = walked.len();
                 let next = walked.last().map_or(after, |row| row.0);
-                let mut shadowed: HashMap<(String, String), HashSet<i64>> = HashMap::new();
                 let mut live: HashMap<(String, String), bool> = HashMap::new();
                 let live_sql = live_branch_sql();
                 let mut rowids = Vec::new();
@@ -2959,34 +2947,10 @@ async fn select_settled_regenerations(
                     if matches!(state.as_str(), "pending" | "running") {
                         continue;
                     }
-                    let branch = (project_id, bookmark);
-                    if !shadowed.contains_key(&branch) {
-                        let mut newest: HashMap<String, i64> = HashMap::new();
-                        let mut ids = Vec::new();
-                        let mut rows = conn
-                            .query(REGENERATION_BRANCH, (branch.0.clone(), branch.1.clone()))
-                            .await?;
-                        while let Some(row) = rows.next().await? {
-                            let (row_id, key) = (row.i64(0)?, regeneration_rule_key(&row.text(1)?));
-                            let top = newest.entry(key.clone()).or_insert(row_id);
-                            *top = (*top).max(row_id);
-                            ids.push((row_id, key));
-                        }
-                        drop(rows);
-                        let set = ids
-                            .into_iter()
-                            .filter(|(row_id, key)| newest[key] > *row_id)
-                            .map(|(row_id, _)| row_id)
-                            .collect();
-                        shadowed.insert(branch.clone(), set);
-                    }
-                    if shadowed[&branch].contains(&id) && updated_ms < shadowed_cutoff {
-                        rowids.push(id);
-                        continue;
-                    }
                     if updated_ms >= retired_cutoff {
                         continue;
                     }
+                    let branch = (project_id, bookmark);
                     let held = match live.get(&branch) {
                         Some(held) => *held,
                         None => {

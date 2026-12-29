@@ -4556,7 +4556,15 @@ async fn a_commit_that_moves_an_edit_between_identical_blocks_supersedes_the_req
     let head = advance_agent(&bin, &fixture, "second").await;
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     assert_eq!(
-        read_replayed_patch(&jj, &fixture.store, Some(&old), Some(&head), &fixture.main).0,
+        read_replayed_patch(
+            &jj,
+            &fixture.store,
+            Some(&old),
+            Some(&head),
+            &fixture.main,
+            Default::default
+        )
+        .0,
         ReplayComparison::Unchanged,
         "the patch text alone cannot tell the two edits apart"
     );

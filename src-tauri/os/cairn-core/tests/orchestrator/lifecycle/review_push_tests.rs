@@ -1,4 +1,4 @@
-use cairn_core::execution::review_verdicts::REPLAY_PREDECESSOR_SQL;
+use cairn_core::execution::review_verdicts::{BRANCH_REGENERATIONS_SQL, REPLAY_PREDECESSOR_SQL};
 use cairn_core::internal::orchestrator::attention_push::{
     latest_push_fingerprint, list_pending, stamp_delivered, Push, Wake,
 };
@@ -505,6 +505,20 @@ async fn review_readiness_statements_seek_by_job() {
     assert!(
         step.contains("idx_branch_advance_acceptances_replayed_head") && !step.contains("SCAN a"),
         "a replay-chain step seeks the accepted install by the head it produced:\n{step}"
+    );
+
+    let regenerations = query_plan(
+        &db,
+        BRANCH_REGENERATIONS_SQL,
+        vec![
+            Value::Text("p-rev".to_string()),
+            Value::Text("b".to_string()),
+        ],
+    )
+    .await;
+    assert!(
+        regenerations.contains("idx_branch_regenerations_branch"),
+        "the walk reads one branch's regenerations:\n{regenerations}"
     );
 
     let rearm = query_plan(&db, &rearm_candidate_jobs_sql(), Vec::new()).await;
@@ -1181,9 +1195,37 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         );
     }
 
+    let mut regenerable = replay("sha-r3", "sha-g1", Some("changed"));
+    regenerable.push_str(
+        "UPDATE replay_comparisons SET regenerable_only = 1
+          WHERE bookmark = 'b' AND after_commit = 'sha-g1';
+         INSERT INTO branch_regenerations
+           (project_id, store_path, bookmark, install_group, rule_json, stale_json,
+            installed_head, base_commit, state, created_ms, updated_ms)
+           VALUES('p-rev','/store','b','g','{\"paths\":[\"x\"]}','[]','sha-g1','base','pending',1,1);",
+    );
+    for (script, step) in [
+        (
+            regenerable.as_str(),
+            "a replay that changed only regenerable paths",
+        ),
+        (
+            "UPDATE branch_regenerations SET state = 'succeeded', commit_id = 'sha-g2';
+             UPDATE merge_requests SET head_sha='sha-g2' WHERE id='mr-rev';",
+            "the commit that regenerated them",
+        ),
+    ] {
+        orch.db.local.execute_script(script).await.unwrap();
+        run_pr_open(&orch).await;
+        assert!(
+            pending(&orch, "j-watch").await.is_empty(),
+            "{step} must not re-wake the reviewers"
+        );
+    }
+
     orch.db
         .local
-        .execute_script(replay("sha-r3", "sha-r4", Some("changed")))
+        .execute_script(replay("sha-g2", "sha-r4", Some("changed")))
         .await
         .unwrap();
     run_pr_open(&orch).await;

@@ -6,9 +6,10 @@ use cairn_db::storage::TrackedConnection;
 use super::review_rounds::VERDICT_TYPE;
 
 #[derive(Clone, Copy)]
-pub(crate) enum ReplayTolerance {
-    KeepsReviewWake,
-    ProvenUnchanged,
+enum ReplayTolerance {
+    ByteIdentical,
+    Approval,
+    ReviewWake,
 }
 
 const REPLAY_CHAIN_LIMIT: usize = 256;
@@ -16,7 +17,7 @@ const REPLAY_CHAIN_LIMIT: usize = 256;
 // WHY: spelled as the partial index spells it, so each step seeks by head
 // rather than scanning the branch-advance journal.
 macro_rules! replay_predecessor {
-    ($proof:literal) => {
+    ($changed:literal, $proof:literal) => {
         concat!(
             "SELECT a.head_before, a.base_commit FROM branch_advance_acceptances a
              WHERE a.project_id = ?1 AND a.branch = ?2 AND a.head_after = ?3
@@ -26,7 +27,9 @@ macro_rules! replay_predecessor {
                    SELECT 1 FROM replay_comparisons c
                     WHERE c.project_id = ?1 AND c.bookmark = ?2
                       AND c.before_commit = a.head_before AND c.after_commit = a.head_after
-                      AND c.outcome = 'changed')",
+                      AND c.outcome = 'changed'",
+            $changed,
+            ")",
             $proof,
             " ORDER BY a.created_at, a.id LIMIT 1"
         )
@@ -34,19 +37,122 @@ macro_rules! replay_predecessor {
 }
 
 #[doc(hidden)]
-pub const REPLAY_PREDECESSOR_SQL: &str = replay_predecessor!("");
-const PROVEN_PREDECESSOR_SQL: &str = replay_predecessor!(
+pub const REPLAY_PREDECESSOR_SQL: &str = replay_predecessor!(" AND c.regenerable_only = 0", "");
+const UNCHANGED_PREDECESSOR_SQL: &str = replay_predecessor!(
+    "",
     " AND EXISTS (
          SELECT 1 FROM replay_comparisons c
           WHERE c.project_id = ?1 AND c.bookmark = ?2
             AND c.before_commit = a.head_before AND c.after_commit = a.head_after
             AND c.outcome = 'unchanged')"
 );
+const REGENERABLE_PREDECESSOR_SQL: &str = replay_predecessor!(
+    " AND c.regenerable_only = 0",
+    " AND EXISTS (
+         SELECT 1 FROM replay_comparisons c
+          WHERE c.project_id = ?1 AND c.bookmark = ?2
+            AND c.before_commit = a.head_before AND c.after_commit = a.head_after
+            AND c.regenerable_only = 1)"
+);
+// WHY: ordering by id here makes Turso walk the whole table by rowid instead of seeking the branch.
+#[doc(hidden)]
+pub const BRANCH_REGENERATIONS_SQL: &str =
+    "SELECT installed_head, commit_id, base_commit, state, rule_json, id FROM branch_regenerations
+      WHERE project_id = ?1 AND bookmark = ?2";
 
 #[doc(hidden)]
 pub struct ReplayPredecessor {
     pub head: String,
     pub carried_onto: String,
+}
+
+struct RegenerationStep {
+    id: i64,
+    installed_head: String,
+    commit: Option<String>,
+    base_commit: String,
+    succeeded: bool,
+    rule_paths: String,
+}
+
+#[derive(Default)]
+struct Regenerations {
+    newest_first: Vec<RegenerationStep>,
+    regenerated: HashSet<String>,
+    unfinished: bool,
+}
+
+impl Regenerations {
+    async fn load_conn(conn: &TrackedConnection, project_id: &str, branch: &str) -> DbResult<Self> {
+        use crate::orchestrator::base_advance::regenerate::SUCCEEDED;
+        let mut rows = conn
+            .query(BRANCH_REGENERATIONS_SQL, (project_id, branch))
+            .await?;
+        let mut newest_first = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let rule = row.text(4)?;
+            newest_first.push(RegenerationStep {
+                id: row.i64(5)?,
+                installed_head: row.text(0)?,
+                commit: row.opt_text(1)?,
+                base_commit: row.text(2)?,
+                succeeded: row.text(3)? == SUCCEEDED,
+                rule_paths: serde_json::from_str::<serde_json::Value>(&rule)
+                    .ok()
+                    .and_then(|rule| rule.get("paths").map(ToString::to_string))
+                    .unwrap_or(rule),
+            });
+        }
+        newest_first.sort_by_key(|row: &RegenerationStep| std::cmp::Reverse(row.id));
+        Ok(Self {
+            newest_first,
+            ..Self::default()
+        })
+    }
+
+    // WHY: a success that sealed a commit left this head stale and repaired only that commit, so it
+    // counts through `cross`, when the walk came from the commit, and never at the head itself.
+    fn visit(&mut self, head: &str) {
+        for row in self
+            .newest_first
+            .iter()
+            .filter(|row| row.installed_head == head)
+        {
+            if row.succeeded && row.commit.is_none() {
+                self.regenerated.insert(row.rule_paths.clone());
+            } else if !self.regenerated.contains(&row.rule_paths) {
+                self.unfinished = true;
+            }
+        }
+    }
+
+    fn cross(&mut self, head: &str) -> Option<ReplayPredecessor> {
+        let row = self.newest_first.iter().find(|row| {
+            row.succeeded && row.commit.as_deref() == Some(head) && row.installed_head != head
+        })?;
+        self.regenerated.insert(row.rule_paths.clone());
+        Some(ReplayPredecessor {
+            head: row.installed_head.clone(),
+            carried_onto: row.base_commit.clone(),
+        })
+    }
+}
+
+async fn replay_predecessor_conn(
+    conn: &TrackedConnection,
+    sql: &str,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> DbResult<Option<ReplayPredecessor>> {
+    let mut rows = conn.query(sql, (project_id, branch, head)).await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(Some(ReplayPredecessor {
+        head: row.text(0)?,
+        carried_onto: row.text(1)?,
+    }))
 }
 
 async fn walk_replays_conn(
@@ -56,10 +162,17 @@ async fn walk_replays_conn(
     mut head: String,
     stop: Option<&str>,
     tolerance: ReplayTolerance,
-) -> Result<Vec<ReplayPredecessor>, DbError> {
+) -> DbResult<Vec<ReplayPredecessor>> {
+    let mut regenerations = match tolerance {
+        ReplayTolerance::ByteIdentical => Regenerations::default(),
+        ReplayTolerance::Approval | ReplayTolerance::ReviewWake => {
+            Regenerations::load_conn(conn, project_id, branch).await?
+        }
+    };
+    regenerations.visit(&head);
     let sql = match tolerance {
-        ReplayTolerance::KeepsReviewWake => REPLAY_PREDECESSOR_SQL,
-        ReplayTolerance::ProvenUnchanged => PROVEN_PREDECESSOR_SQL,
+        ReplayTolerance::ByteIdentical | ReplayTolerance::Approval => UNCHANGED_PREDECESSOR_SQL,
+        ReplayTolerance::ReviewWake => REPLAY_PREDECESSOR_SQL,
     };
     let mut seen = HashSet::from([head.clone()]);
     let mut predecessors = Vec::new();
@@ -67,19 +180,38 @@ async fn walk_replays_conn(
         if stop == Some(head.as_str()) {
             break;
         }
-        let mut rows = conn.query(sql, (project_id, branch, head.as_str())).await?;
-        let Some(row) = rows.next().await? else {
+        let step = match replay_predecessor_conn(conn, sql, project_id, branch, &head).await? {
+            Some(step) => Some(step),
+            None => match tolerance {
+                ReplayTolerance::ByteIdentical => None,
+                ReplayTolerance::ReviewWake => regenerations.cross(&head),
+                ReplayTolerance::Approval => {
+                    let step = match regenerations.cross(&head) {
+                        Some(step) => {
+                            regenerations.visit(&step.head);
+                            Some(step)
+                        }
+                        None => {
+                            replay_predecessor_conn(
+                                conn,
+                                REGENERABLE_PREDECESSOR_SQL,
+                                project_id,
+                                branch,
+                                &head,
+                            )
+                            .await?
+                        }
+                    };
+                    step.filter(|_| !regenerations.unfinished)
+                }
+            },
+        };
+        let Some(step) = step.filter(|step| seen.insert(step.head.clone())) else {
             break;
         };
-        let before = row.text(0)?;
-        if !seen.insert(before.clone()) {
-            break;
-        }
-        predecessors.push(ReplayPredecessor {
-            head: before.clone(),
-            carried_onto: row.text(1)?,
-        });
-        head = before;
+        head = step.head.clone();
+        regenerations.visit(&head);
+        predecessors.push(step);
     }
     Ok(predecessors)
 }
@@ -89,24 +221,13 @@ async fn walk_replays(
     project_id: &str,
     branch: &str,
     head: &str,
-    stop: Option<&str>,
     tolerance: ReplayTolerance,
 ) -> Result<Vec<ReplayPredecessor>, String> {
-    let (project_id, branch, head, stop) = (
-        project_id.to_string(),
-        branch.to_string(),
-        head.to_string(),
-        stop.map(str::to_string),
-    );
+    let (project_id, branch, head) = (project_id.to_string(), branch.to_string(), head.to_string());
     db.read(|conn| {
-        let (project_id, branch, head, stop) = (
-            project_id.clone(),
-            branch.clone(),
-            head.clone(),
-            stop.clone(),
-        );
+        let (project_id, branch, head) = (project_id.clone(), branch.clone(), head.clone());
         Box::pin(async move {
-            walk_replays_conn(conn, &project_id, &branch, head, stop.as_deref(), tolerance).await
+            walk_replays_conn(conn, &project_id, &branch, head, None, tolerance).await
         })
     })
     .await
@@ -119,21 +240,14 @@ pub(crate) async fn replay_invariant_head(
     branch: &str,
     head: &str,
 ) -> Result<String, String> {
-    walk_replays(
-        db,
-        project_id,
-        branch,
-        head,
-        None,
-        ReplayTolerance::KeepsReviewWake,
-    )
-    .await
-    .map(|steps| {
-        steps
-            .into_iter()
-            .last()
-            .map_or_else(|| head.to_string(), |step| step.head)
-    })
+    walk_replays(db, project_id, branch, head, ReplayTolerance::ReviewWake)
+        .await
+        .map(|steps| {
+            steps
+                .into_iter()
+                .last()
+                .map_or_else(|| head.to_string(), |step| step.head)
+        })
 }
 
 #[doc(hidden)]
@@ -143,36 +257,35 @@ pub async fn proven_unchanged_predecessors(
     branch: &str,
     head: &str,
 ) -> Result<Vec<ReplayPredecessor>, String> {
-    walk_replays(
-        db,
-        project_id,
-        branch,
-        head,
-        None,
-        ReplayTolerance::ProvenUnchanged,
-    )
-    .await
+    walk_replays(db, project_id, branch, head, ReplayTolerance::ByteIdentical).await
 }
 
-pub async fn proven_unchanged_replay(
+pub async fn review_covers_head(
     db: &LocalDb,
     project_id: &str,
     branch: &str,
-    before: &str,
+    reviewed_head: &str,
     head: &str,
 ) -> Result<bool, String> {
-    Ok(head == before
-        || walk_replays(
-            db,
-            project_id,
-            branch,
-            head,
-            Some(before),
-            ReplayTolerance::ProvenUnchanged,
-        )
-        .await?
-        .last()
-        .is_some_and(|step| step.head == before))
+    let (project_id, branch, reviewed_head, head) = (
+        project_id.to_string(),
+        branch.to_string(),
+        reviewed_head.to_string(),
+        head.to_string(),
+    );
+    db.read(|conn| {
+        let (project_id, branch, reviewed_head, head) = (
+            project_id.clone(),
+            branch.clone(),
+            reviewed_head.clone(),
+            head.clone(),
+        );
+        Box::pin(async move {
+            head_matches_review_conn(conn, &project_id, &branch, &head, &reviewed_head).await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug)]
@@ -720,7 +833,7 @@ pub(super) async fn head_matches_review_conn(
             branch,
             head.to_string(),
             Some(reviewed_head),
-            ReplayTolerance::ProvenUnchanged,
+            ReplayTolerance::Approval,
         )
         .await?
         .last()

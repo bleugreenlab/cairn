@@ -17,15 +17,17 @@ pub(crate) async fn record(
 ) -> Result<(), String> {
     let (outcome, reason) = match comparison {
         ReplayComparison::Unchanged => ("unchanged", None),
-        ReplayComparison::Changed => ("changed", None),
+        ReplayComparison::Changed | ReplayComparison::RegenerableOnly => ("changed", None),
         ReplayComparison::Unreadable { reason } => ("unreadable", Some(reason.as_str())),
     };
+    let regenerable_only = i64::from(*comparison == ReplayComparison::RegenerableOnly);
     db.execute(
         "INSERT INTO replay_comparisons
-         (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms,
+          regenerable_only)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![project_id, store.to_string_lossy().as_ref(), branch, before, after,
-                outcome, reason, chrono::Utc::now().timestamp_millis()],
+                outcome, reason, chrono::Utc::now().timestamp_millis(), regenerable_only],
     )
     .await
     .map(|_| ())

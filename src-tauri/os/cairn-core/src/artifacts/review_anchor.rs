@@ -228,7 +228,7 @@ pub(crate) async fn prepare_write(
         Some(before) => {
             let head = &head;
             if before == head
-                || crate::execution::review_verdicts::proven_unchanged_replay(
+                || crate::execution::review_verdicts::review_covers_head(
                     db, project_id, branch, before, head,
                 )
                 .await?

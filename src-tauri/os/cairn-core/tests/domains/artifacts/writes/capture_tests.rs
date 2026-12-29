@@ -460,9 +460,9 @@ async fn verdict_keeps_its_round_anchor_across_turns_and_requires_a_committed_he
              VALUES('r1','p','/store','builder-branch','{c}','{d}','main','base','op','[]','[]','accepted',3),
                    ('r2','p','/store','builder-branch','{d}','{e}','main','base','op','[]','[]','accepted',4);
              INSERT INTO replay_comparisons
-                (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
-             VALUES('p','/store','builder-branch','{c}','{d}','unchanged',NULL,3),
-                   ('p','/store','builder-branch','{d}','{e}','unreadable','unavailable',4);"
+                (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms, regenerable_only)
+             VALUES('p','/store','builder-branch','{c}','{d}','changed',NULL,3,1),
+                   ('p','/store','builder-branch','{d}','{e}','unreadable','unavailable',4,0);"
         )).await.unwrap();
     cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &d).unwrap();
     let replayed = store_verdict(approval.clone()).await.unwrap();
