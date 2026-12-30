@@ -1,4 +1,5 @@
 use super::*;
+use crate::push_destination::PushDestination;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -798,29 +799,35 @@ fn send_refs(
         "git remote get-url --push origin",
     )
     .map_err(LeasedPushError::Precondition)?;
+    let destination = PushDestination::unrecorded(&url);
     reached_step("leased push: preconditions proven");
-    match push_once(jj, repo, &url, updates, Pack::Thin) {
+    match push_once(jj, repo, &destination, updates, Pack::Thin) {
         Err(LeasedPushError::MissingObjects(error)) => {
             log::warn!(
                 "leased push: origin refused for missing objects and is unchanged; resending \
                  once with a full pack: {error}"
             );
             std::thread::sleep(MISSING_OBJECTS_RETRY_PAUSE);
-            push_once(jj, repo, &url, updates, Pack::Full)
+            push_once(jj, repo, &destination, updates, Pack::Full)
         }
         outcome => outcome,
     }
 }
 
-fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String> {
-    let mut args = vec![
+fn push_args(
+    destination: &PushDestination,
+    updates: &[&LeasedRefUpdate],
+    pack: Pack,
+) -> Vec<String> {
+    let mut args: Vec<String> = destination.global_options().map(str::to_string).into();
+    args.extend([
         "push".to_string(),
         "--porcelain".into(),
         // WHY: the store's pushes never run the user checkout's hooks (jj's own push
         // does not), and tags never ride along with a landing.
         "--no-verify".into(),
         "--no-follow-tags".into(),
-    ];
+    ]);
     if updates.len() > 1 {
         args.push("--atomic".into());
     }
@@ -834,7 +841,7 @@ fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String>
             update.expected_old.as_deref().unwrap_or("")
         ));
     }
-    args.push(url.to_string());
+    args.push(destination.name().to_string());
     for update in updates {
         args.push(format!(
             "{}:refs/heads/{}",
@@ -848,12 +855,12 @@ fn push_args(url: &str, updates: &[&LeasedRefUpdate], pack: Pack) -> Vec<String>
 fn push_once(
     jj: &JjEnv,
     repo: &Path,
-    url: &str,
+    destination: &PushDestination,
     updates: &[&LeasedRefUpdate],
     pack: Pack,
 ) -> Result<AcceptedHeads, LeasedPushError> {
     let heads = AcceptedHeads::of(updates);
-    let args = push_args(url, updates, pack);
+    let args = push_args(destination, updates, pack);
     let output = match jj.command_output(
         cairn_platform::env::git()
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1845,15 +1852,17 @@ pub fn push_release_tag(
             "the store's own {tag} names {local}, not {commit}: a release tag never moves"
         ));
     }
+    let destination = PushDestination::unrecorded(&url);
     let output = jj.command_output(
         cairn_platform::env::git()
             .env("GIT_TERMINAL_PROMPT", "0")
+            .args(destination.global_options())
             .args([
                 "push",
                 "--porcelain",
                 "--no-verify",
                 &format!("--force-with-lease={full}:"),
-                &url,
+                destination.name(),
                 &format!("{full}:{full}"),
             ])
             .current_dir(&repo),
@@ -2505,8 +2514,13 @@ mod tests {
             Err(LeasedPushError::TargetMoved { .. })
         ));
 
-        let thin = push_args("url", &updates, Pack::Thin);
-        let full = push_args("url", &updates, Pack::Full);
+        let url = "https://github.com/org/repo";
+        let destination = PushDestination::unrecorded(url);
+        let thin = push_args(&destination, &updates, Pack::Thin);
+        let full = push_args(&destination, &updates, Pack::Full);
+        assert_eq!(thin[..2], destination.global_options());
+        assert!(thin.iter().any(|arg| arg == destination.name()));
+        assert!(!thin.iter().any(|arg| arg == url), "{thin:?}");
         assert!(!thin.iter().any(|arg| arg == "--no-thin"));
         assert_eq!(
             full.iter()
@@ -3006,6 +3020,7 @@ mod tests {
         landed_and_deleted_locally(&fx);
         let heads =
             retire_remote_branch_unrecorded(&fx.jj, &fx.store, &fx.source, &fx.landing).unwrap();
+        assert_eq!(fx.tracking_ref(&fx.source), fx.landing, "nothing local");
         let recreated = fx.target_old.clone();
         fx.set_bookmark(&fx.source, &recreated);
         git(

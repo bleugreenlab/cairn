@@ -541,6 +541,13 @@ fn only_what_the_push_destination_itself_holds_is_left_out() {
     check(by_name, true, &["full"]);
     check(&["push", &address("full"), "main:x"], true, &["full"]);
     check(&["push", &address("empty"), "main:x"], false, &["empty"]);
+    let one_off = |server: &str| format!("remote.one-off.url={}", address(server));
+    let push_one_off = |server: &str, allowed: bool, expected: &[&str]| {
+        let push = ["-c", &one_off(server), "push", "one-off", "main:x"];
+        check(&push, allowed, expected);
+    };
+    push_one_off("full", true, &["full"]);
+    push_one_off("empty", false, &["empty"]);
 
     fixture.plain(&["config", "remote.o.pushurl", &address("empty")]);
     check(by_name, false, &["empty"]);
@@ -552,6 +559,7 @@ fn only_what_the_push_destination_itself_holds_is_left_out() {
     fixture.plain(&["config", &rewrite, &address("full")]);
     check(by_name, false, &["empty"]);
     check(&["push", &address("full"), "main:x"], false, &[]);
+    push_one_off("full", false, &[]);
     fixture.plain(&["config", "--unset-all", &rewrite]);
     let rewrite = format!("url.{}.insteadOf", address("empty"));
     fixture.plain(&["config", &rewrite, &address("full")]);

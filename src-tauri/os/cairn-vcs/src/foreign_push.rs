@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::push_destination::PushDestination;
 use cairn_common::git_command::GitCommand;
 use cairn_platform::process::{bounded_command_output, NETWORK_TIMEOUT};
 
@@ -85,7 +86,7 @@ pub fn push_create_foreign_ref(
     }
 }
 
-pub fn create_argv(url: &str, sha: &str, branch: &str) -> Result<Vec<String>, String> {
+fn create_argv(url: &str, sha: &str, branch: &str) -> Result<Vec<String>, String> {
     if url.is_empty() || url.starts_with('-') {
         return Err(format!("`{url}` is not a remote URL"));
     }
@@ -95,13 +96,21 @@ pub fn create_argv(url: &str, sha: &str, branch: &str) -> Result<Vec<String>, St
     if !plain_branch(branch) {
         return Err(format!("`{branch}` is not a plain branch name"));
     }
-    Ok(vec![
+    Ok(leased_argv(url, sha, branch, ""))
+}
+
+fn leased_argv(url: &str, sha: &str, branch: &str, expected_old: &str) -> Vec<String> {
+    let destination = PushDestination::unrecorded(url);
+    let [option, setting] = destination.global_options();
+    vec![
+        option.into(),
+        setting.into(),
         "push".into(),
         "--porcelain".into(),
-        format!("--force-with-lease=refs/heads/{branch}:"),
-        url.into(),
+        format!("--force-with-lease=refs/heads/{branch}:{expected_old}"),
+        destination.name().into(),
         format!("{sha}:refs/heads/{branch}"),
-    ])
+    ]
 }
 
 fn conditional_push(
@@ -178,7 +187,7 @@ fn porcelain_flag(listing: &str, branch: &str) -> Option<char> {
     })
 }
 
-pub fn push_argv(
+fn push_argv(
     url: &str,
     sha: &str,
     branch: &str,
@@ -202,13 +211,7 @@ pub fn push_argv(
     if !plain_branch(branch) {
         return Err(format!("`{branch}` is not a plain branch name"));
     }
-    Ok(vec![
-        "push".into(),
-        "--porcelain".into(),
-        format!("--force-with-lease=refs/heads/{branch}:{expected_old}"),
-        url.into(),
-        format!("{sha}:refs/heads/{branch}"),
-    ])
+    Ok(leased_argv(url, sha, branch, expected_old))
 }
 
 pub fn ls_remote_branch(repo: &Path, branch: &str) -> Result<Option<String>, String> {
@@ -316,13 +319,17 @@ mod tests {
         assert!(push_argv("--upload-pack=x", SHA, "perf/x", OLD).is_err());
         let argv = push_argv(URL, SHA, "perf/x", OLD).unwrap();
         let lease = format!("--force-with-lease=refs/heads/perf/x:{OLD}");
+        let remote = argv[5].as_str();
+        assert!(remote.starts_with("cairn-push-"), "{remote}");
         assert_eq!(
             argv,
             [
+                "-c",
+                &format!("remote.{remote}.url={URL}"),
                 "push",
                 "--porcelain",
                 lease.as_str(),
-                URL,
+                remote,
                 &format!("{SHA}:refs/heads/perf/x")
             ]
         );

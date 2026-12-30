@@ -6,6 +6,7 @@ pub mod history;
 pub mod init;
 pub mod jj;
 pub mod parse_gate;
+mod push_destination;
 mod repo_cache;
 
 pub use repo_cache::forget_cached_store;

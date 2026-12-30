@@ -540,14 +540,22 @@ impl GitCommand {
         let Some(named) = &push.destination else {
             return Ok(Err("the push names no destination".into()));
         };
-        let is_remote = settings.iter().any(|setting| {
-            setting
-                .key
-                .strip_prefix("remote.")
-                .and_then(|rest| rest.rsplit_once('.'))
-                .is_some_and(|(remote, _)| remote == named)
-        });
-        let (address, rewrites) = if is_remote {
+        let of_remote: Vec<(&str, &Setting)> = settings
+            .iter()
+            .filter_map(|setting| {
+                let (remote, variable) = setting.key.strip_prefix("remote.")?.rsplit_once('.')?;
+                (remote == named).then_some((variable, setting))
+            })
+            .collect();
+        // WHY: `git remote get-url` does not know a remote that only the command line defines. Git
+        // rewrites the lone URL of such a remote by the rules it applies to a bare URL.
+        let one_off = match of_remote.as_slice() {
+            [("url", setting)] if setting.scope == "command" => setting.value,
+            _ => None,
+        };
+        let (address, rewrites) = if let Some(url) = one_off {
+            (url.to_string(), ".pushinsteadof")
+        } else if !of_remote.is_empty() {
             let found = run(&mut self.probe(&["remote", "get-url", "--push", "--all", named]))?;
             if !found.status.success() {
                 return Ok(Err(failure(&found)));
