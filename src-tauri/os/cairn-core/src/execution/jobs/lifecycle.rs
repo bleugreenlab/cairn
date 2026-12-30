@@ -2611,6 +2611,21 @@ pub fn prepare_job(
         })?;
     }
     let prompt = apply_reseed_seed(prompt, reseed_outcome.as_ref());
+    // WHY: the last step that can fail, because it marks the notes delivered and an error after it
+    // would spend them on an agent that never ran.
+    let (prompt, initial_input_is_operator) = open_launch_on_pending_pushes(
+        orch,
+        &owning_db,
+        job_id,
+        &OpeningTurn {
+            run_id: &run_id,
+            session_id: &session_id,
+            turn_id: &turn_id,
+            now,
+        },
+        prompt,
+        initial_input_is_operator,
+    )?;
     if let Some(commit) = agent_start_commit.as_deref() {
         log::info!("[prepare_job] job {job_id}: agent_start_commit={commit} run_id={run_id}");
     }
@@ -5494,13 +5509,9 @@ fn continue_job_launch_locked_inner(
         job_id,
     );
 
-    let (drained_pushes, push_prompt, push_items) = {
-        let db = owning_db.clone();
-        cairn_core_base::storage::run_db_blocking(move || async move {
-            drain_resume_pushes(orch, &db, job_id).await
-        })
-        .map_err(|error| format!("could not read pending attention for this resume: {error}"))?
-    };
+    let opening_pushes = OpeningPushes::drain(orch, &owning_db, job_id)
+        .map_err(|error| format!("could not read pending attention for this resume: {error}"))?;
+    let drained_pushes = &opening_pushes.pushes;
     let has_pushes = !drained_pushes.is_empty();
     let mut event =
         crate::resume_timing::ResumeTimingEvent::new("resume_pushes_ready").elapsed(resume_started);
@@ -5508,30 +5519,8 @@ fn continue_job_launch_locked_inner(
     event.job_id = Some(job_id);
     event.session_id = Some(&session_id);
     event.count = Some(drained_pushes.len());
-    event.bytes = push_prompt.as_ref().map(String::len);
+    event.bytes = opening_pushes.prompt.as_ref().map(String::len);
     event.emit();
-    let push_summary =
-        if has_pushes {
-            Some(
-            cairn_core_base::storage::run_db_blocking({
-                let db = owning_db.clone();
-                let pushes = drained_pushes.clone();
-                let resolved = push_prompt.clone().unwrap_or_default();
-                move || async move {
-                    crate::orchestrator::attention_push::push_event_content_json_with_resolutions(
-                        &db, &pushes, &resolved,
-                    ).await.map_err(|error| error.to_string())
-                }
-            }).unwrap_or_else(|error| {
-                log::warn!("Failed to resolve resume push receipts: {}", error);
-                crate::orchestrator::attention_push::push_event_content_json(
-                    &drained_pushes, push_prompt.as_deref().unwrap_or_default(),
-                )
-            }),
-            )
-        } else {
-            None
-        };
     let mut pending_delivery = PendingContinuationDelivery {
         db: owning_db.clone(),
         turn_id: Some(turn_id.clone()),
@@ -5665,7 +5654,7 @@ fn continue_job_launch_locked_inner(
     for notice in &side_channel_notices {
         spoken.relayed(&notice.render());
     }
-    speak_pushes(&mut spoken, &drained_pushes, &push_items);
+    speak_pushes(&mut spoken, drained_pushes, &opening_pushes.items);
     if spoken.is_empty() {
         spoken.relayed(SYNTHETIC_CONTINUATION_PROMPT);
     }
@@ -5700,25 +5689,16 @@ fn continue_job_launch_locked_inner(
 
     let job_model = job.model.as_ref().map(Model::new);
 
-    if let Some(text) = &push_summary {
-        let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
-            drained_pushes.iter().map(Into::into).collect();
-        snapshots::store_attention_push_event(
-            orch,
-            &run_id,
-            &session_id,
-            snapshots::AttentionDelivery {
-                content: text,
-                items: &crate::messages::transcript::push_delivery_items(
-                    &drained_pushes,
-                    &push_items,
-                ),
-            },
-            &receipts,
+    opening_pushes.store(
+        orch,
+        &owning_db,
+        &OpeningTurn {
+            run_id: &run_id,
+            session_id: &session_id,
+            turn_id: &turn_id,
             now,
-            Some(&turn_id),
-        )?;
-    }
+        },
+    )?;
     if has_queued {
         for queued in &queued_messages {
             snapshots::store_queued_event_with_turn(
@@ -5786,19 +5766,7 @@ fn continue_job_launch_locked_inner(
 
     // WHY: rendered after the turn's events are stored, because a cut text cites the event that
     // holds it whole.
-    spoken.cut_to(cairn_common::delivery::TURN_INPUT_BYTE_CEILING, |text| {
-        cairn_core_base::storage::run_db_blocking(|| async {
-            Ok::<_, String>(
-                crate::messages::transcript::address_of_turn_text(
-                    &owning_db, &run_id, &turn_id, text,
-                )
-                .await,
-            )
-        })
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string())
-    });
+    cut_to_turn_ceiling(&mut spoken, &owning_db, &run_id, &turn_id);
     let (prompt, author) = spoken.render();
     let previous_turn_end = previous_turn_end_for_resume(owning_db.clone(), &turn_id)?;
     let prompt = prepend_resume_stamp(
@@ -5893,7 +5861,7 @@ fn continue_job_launch_locked_inner(
             .as_ref()
             .is_some_and(|context| context.leave_goal_untouched);
         let reports_refusal = reports_delivery_refusal(
-            continuation_origin(has_operator_queued, prompt_resume.as_ref(), &drained_pushes),
+            continuation_origin(has_operator_queued, prompt_resume.as_ref(), drained_pushes),
             (!trigger.synthetic).then_some(&trigger.message),
         );
         let delivered = if leave_goal_untouched {
@@ -6047,7 +6015,7 @@ fn continue_job_launch_locked_inner(
                 origin: continuation_origin(
                     has_operator_queued,
                     prompt_resume.as_ref(),
-                    &drained_pushes,
+                    drained_pushes,
                 ),
                 launch_claim: None,
             },
@@ -6343,6 +6311,116 @@ fn artifact_handoff_resume_note(
 pub struct ResumeTrigger {
     pub message: ResumeMessage<'static>,
     pub synthetic: bool,
+}
+
+struct OpeningPushes {
+    pushes: Vec<crate::orchestrator::attention_push::Push>,
+    prompt: Option<String>,
+    items: Vec<cairn_attention::delivery::RenderedPush>,
+}
+
+impl OpeningPushes {
+    fn drain(orch: &Orchestrator, db: &Arc<LocalDb>, job_id: &str) -> Result<Self, String> {
+        let db = db.clone();
+        let (pushes, prompt, items) =
+            cairn_core_base::storage::run_db_blocking(move || async move {
+                drain_resume_pushes(orch, &db, job_id).await
+            })?;
+        Ok(Self {
+            pushes,
+            prompt,
+            items,
+        })
+    }
+
+    fn store(
+        &self,
+        orch: &Orchestrator,
+        db: &Arc<LocalDb>,
+        turn: &OpeningTurn<'_>,
+    ) -> Result<(), String> {
+        use crate::orchestrator::attention_push;
+        if self.pushes.is_empty() {
+            return Ok(());
+        }
+        let resolved = self.prompt.as_deref().unwrap_or_default();
+        let content = cairn_core_base::storage::run_db_blocking({
+            let (db, pushes, resolved) = (db.clone(), self.pushes.clone(), resolved.to_string());
+            move || async move {
+                attention_push::push_event_content_json_with_resolutions(&db, &pushes, &resolved)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("Failed to resolve opening push receipts: {error}");
+            attention_push::push_event_content_json(&self.pushes, resolved)
+        });
+        let receipts: Vec<attention_push::PushReceipt> =
+            self.pushes.iter().map(Into::into).collect();
+        snapshots::store_attention_push_event(
+            orch,
+            turn.run_id,
+            turn.session_id,
+            snapshots::AttentionDelivery {
+                content: &content,
+                items: &crate::messages::transcript::push_delivery_items(&self.pushes, &self.items),
+            },
+            &receipts,
+            turn.now,
+            Some(turn.turn_id),
+        )
+        .map(|_| ())
+    }
+}
+
+fn cut_to_turn_ceiling(spoken: &mut SpokenPrompt, db: &Arc<LocalDb>, run_id: &str, turn_id: &str) {
+    spoken.cut_to(cairn_common::delivery::TURN_INPUT_BYTE_CEILING, |text| {
+        cairn_core_base::storage::run_db_blocking(|| async {
+            Ok::<_, String>(
+                crate::messages::transcript::address_of_turn_text(db, run_id, turn_id, text).await,
+            )
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cairn_common::delivery::TRANSCRIPT_ADDRESS.to_string())
+    });
+}
+
+fn open_launch_on_pending_pushes(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    turn: &OpeningTurn<'_>,
+    prompt: String,
+    prompt_is_operator: bool,
+) -> Result<(String, bool), String> {
+    let opening = match OpeningPushes::drain(orch, db, job_id) {
+        Ok(opening) if !opening.pushes.is_empty() => opening,
+        Ok(_) => return Ok((prompt, prompt_is_operator)),
+        Err(error) => {
+            log::warn!(
+                "job {job_id} launches without its pending notes, which stay pending: {error}"
+            );
+            return Ok((prompt, prompt_is_operator));
+        }
+    };
+    opening.store(orch, db, turn)?;
+    let mut notes = SpokenPrompt::default();
+    speak_pushes(&mut notes, &opening.pushes, &opening.items);
+    cut_to_turn_ceiling(&mut notes, db, turn.run_id, turn.turn_id);
+    let mut spoken = SpokenPrompt::default();
+    if prompt_is_operator {
+        spoken.operator(&prompt);
+    } else {
+        spoken.relayed(&prompt);
+    }
+    spoken.append(notes);
+    let (prompt, author) = spoken.render();
+    Ok((
+        prompt,
+        author == cairn_models::interface::session::InputAuthor::Operator,
+    ))
 }
 
 fn speak_pushes(

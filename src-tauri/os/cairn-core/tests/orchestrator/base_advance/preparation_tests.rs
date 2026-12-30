@@ -1664,6 +1664,202 @@ async fn a_handed_off_wave_carries_when_the_base_changes_its_patch() {
     assert_ne!(h.tip(BRANCH), head);
 }
 
+const REVIEWER: &str = "job-review";
+
+async fn seed_reviewer(h: &Harness) {
+    let snapshot = serde_json::json!({
+        "recipe": {
+            "id": "r", "name": "R", "description": null, "trigger": "manual", "edges": [],
+            "nodes": [{"id": "review", "nodeType": "agent", "name": "Review",
+                       "position": {"x": 0, "y": 0}, "agentConfig": {"rounds": 6}}]
+        },
+        "agents": {}, "skills": {},
+        "triggerContext": {"projectId": "proj-1", "triggerType": "manual"},
+        "createdAt": 1
+    });
+    h.db.execute_script(format!(
+        "UPDATE executions SET snapshot = '{snapshot}' WHERE id = 'exec-1';
+         INSERT INTO jobs (id, execution_id, recipe_node_id, parent_job_id, issue_id, project_id,
+                           uri_segment, status, branch, rounds_run, created_at, updated_at)
+           VALUES ('{REVIEWER}', 'exec-1', 'review', '{JOB}', 'issue-1', 'proj-1', 'review',
+                   'pending', '{BRANCH}', 1, 1, 1);"
+    ))
+    .await
+    .unwrap();
+}
+
+fn add_then_remove_what_main_adds(h: &Harness, files: &[&str]) {
+    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
+    let mut fork = h.advance_main(
+        ".cairn/config.yaml",
+        "landing:\n  regenerate:\n  - paths: ['*.gen']\n    regenerate: derive\n    \
+         check: derive --check\n    timeout: 30\n",
+    );
+    for file in files {
+        fork = h.advance_main(file, "first\nlast\n");
+    }
+    h.set_bookmark(BRANCH, &fork);
+    h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
+    for content in ["first\nfix\nlast\n", "first\nlast\n"] {
+        for file in files {
+            h.commit(&h.branch_ws, BRANCH, file, content);
+        }
+    }
+    for file in files {
+        h.advance_main(file, "first\nfix\nlast\n");
+    }
+}
+
+async fn pending_notes(h: &Harness, job: &str) -> Vec<(String, String)> {
+    h.db.query_all(
+        "SELECT m.content, p.wake FROM attention_pushes p
+           JOIN message_recipients mr ON mr.recipient_job_id = p.recipient
+           JOIN messages m ON m.id = mr.message_id AND p.key = 'direct:' || m.id
+          WHERE p.recipient = ?1 AND p.delivered_event_id IS NULL AND p.retired_at IS NULL
+          ORDER BY p.rowid",
+        (job.to_string(),),
+        |row| Ok((row.text(0)?, row.text(1)?)),
+    )
+    .await
+    .unwrap()
+}
+
+async fn recorded_gains(h: &Harness) -> Vec<Option<String>> {
+    h.db.query_all(
+        "SELECT gained_paths FROM replay_comparisons WHERE bookmark = ?1 ORDER BY id",
+        (BRANCH.to_string(),),
+        |row| row.opt_text(0),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_clean_carry_that_undoes_the_base_names_the_file_to_owner_and_reviewer() {
+    let h = harness_or_skip!("prep_gained_path");
+    seed_reviewer(&h).await;
+    add_then_remove_what_main_adds(&h, &["signin.txt", "out.gen"]);
+
+    let carried = h
+        .prepare(PreparationPurpose::Check)
+        .await
+        .unwrap_or_else(|refusal| panic!("the replay is clean: {refusal}"));
+    assert_eq!(
+        git(
+            &h.repo,
+            &["show", &format!("{}:signin.txt", carried.head_after)]
+        ),
+        "first\nlast",
+        "the carry silently dropped main's line"
+    );
+    assert_eq!(
+        recorded_gains(&h).await,
+        [Some(r#"["signin.txt"]"#.to_string())]
+    );
+
+    let owner = pending_notes(&h, JOB).await;
+    let [(note, wake)] = &owner[..] else {
+        panic!("one notice covers the carry: {owner:?}")
+    };
+    assert_eq!(wake, "wake");
+    let diff = format!(
+        "`cairn:@/vcs/diff?from={}&to={}`",
+        carried.base_commit, carried.head_after
+    );
+    assert!(
+        note.contains("(1): `signin.txt`.") && note.contains(&diff) && !note.contains("out.gen"),
+        "{note}"
+    );
+
+    let reviewer = pending_notes(&h, REVIEWER).await;
+    let [(note, wake)] = &reviewer[..] else {
+        panic!("the reviewer has one note: {reviewer:?}")
+    };
+    assert_eq!(wake, "passive");
+    assert!(
+        note.contains("`signin.txt`") && note.contains(&diff),
+        "{note}"
+    );
+    assert_eq!(
+        h.db.query_opt_i64("SELECT rounds_run FROM jobs WHERE id = ?1", (REVIEWER,))
+            .await
+            .unwrap(),
+        Some(1),
+        "a carry spends no review round"
+    );
+    let (_, prompt, _) = cairn_core::internal::execution::jobs::lifecycle::drain_resume_pushes(
+        &h.orch, &h.db, REVIEWER,
+    )
+    .await
+    .unwrap();
+    assert!(
+        prompt.is_some_and(|prompt| prompt.contains(&diff)),
+        "the drain a first launch and a resume both open on carries the note"
+    );
+
+    h.advance_main("later.txt", "later\n");
+    h.prepare(PreparationPurpose::Check)
+        .await
+        .unwrap_or_else(|refusal| panic!("a disjoint base replays cleanly: {refusal}"));
+    let owner = pending_notes(&h, JOB).await;
+    assert_eq!(
+        owner
+            .iter()
+            .map(|(_, wake)| wake.as_str())
+            .collect::<Vec<_>>(),
+        ["wake", "passive"],
+        "a later quiet carry leaves the warning pending"
+    );
+    assert!(owner[1]
+        .0
+        .trim_end()
+        .ends_with("Earlier check results do not cover the new base."));
+    assert_eq!(pending_notes(&h, REVIEWER).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_carry_that_gains_no_authored_file_stays_passive() {
+    let quiet = "no conflicts. Earlier check results do not cover the new base.";
+    let h = harness_or_skip!("prep_regenerable_quiet");
+    seed_reviewer(&h).await;
+    add_then_remove_what_main_adds(&h, &["out.gen"]);
+    h.prepare(PreparationPurpose::Check)
+        .await
+        .unwrap_or_else(|refusal| panic!("the replay is clean: {refusal}"));
+    assert_eq!(
+        h.db.query_opt_i64("SELECT regenerable_only FROM replay_comparisons", ())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let owner = pending_notes(&h, JOB).await;
+    assert!(
+        matches!(&owner[..], [(note, wake)] if wake == "passive" && note.trim_end().ends_with(quiet)),
+        "{owner:?}"
+    );
+    assert!(pending_notes(&h, REVIEWER).await.is_empty());
+
+    let h = harness_or_skip!("prep_changed_no_gain");
+    seed_reviewer(&h).await;
+    let start = h.advance_main("long.txt", "1\n2\n3\n4\n5\n6\n");
+    h.set_bookmark(BRANCH, &start);
+    h.commit(&h.branch_ws, BRANCH, "long.txt", "1\n2\n3\n4\n5\nsix\n");
+    h.advance_main("long.txt", "1\n2\nthree\n4\n5\n6\n");
+    h.prepare(PreparationPurpose::Check)
+        .await
+        .unwrap_or_else(|refusal| panic!("non-overlapping edits replay cleanly: {refusal}"));
+    assert_eq!(recorded_gains(&h).await, [Some("[]".to_string())]);
+    let owner = pending_notes(&h, JOB).await;
+    assert!(
+        matches!(&owner[..], [(note, wake)] if wake == "passive"
+            && note.contains(&format!("{quiet} The branch's net patch changed in this carry."))),
+        "{owner:?}"
+    );
+    assert!(pending_notes(&h, REVIEWER).await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_handed_off_wave_still_conflicts_and_carries_an_unreadable_comparison() {

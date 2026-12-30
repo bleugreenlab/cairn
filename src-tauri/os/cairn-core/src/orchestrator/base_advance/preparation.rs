@@ -16,6 +16,7 @@ use super::{
 };
 use crate::messages::delivery::{
     latest_run_for_job, queue_latest_system_direct, queue_system_direct_once,
+    queue_system_direct_once_to_job,
 };
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::conflict_session::{
@@ -3833,6 +3834,14 @@ impl Context<'_> {
             });
         }
 
+        let gained_paths = comparison
+            .as_ref()
+            .map_or(&[][..], super::ReplayComparison::gained_paths);
+        if !gained_paths.is_empty() {
+            self.notify_gained(jobs, relationship, installed, gained_paths)
+                .await;
+        }
+
         if merge_mode && installed.head != installed.coordinate.base {
             let mut report = cairn_core_base::jj::ReconcileReport::default();
             let jj = self.jj.with_operation_budget(PATCH_COMPARE_BUDGET);
@@ -3871,7 +3880,8 @@ impl Context<'_> {
                 .await;
             }
         } else {
-            self.notify_clean(jobs, relationship, installed).await;
+            self.notify_clean(jobs, relationship, installed, comparison.as_ref())
+                .await;
         }
     }
 
@@ -5904,11 +5914,78 @@ impl Context<'_> {
         Ok(())
     }
 
+    async fn notify_gained(
+        &self,
+        jobs: &[super::SiblingJob],
+        relationship: &BaseRelationship,
+        installed: &cairn_core_base::jj::InstalledBranchAdvance,
+        gained_paths: &[String],
+    ) {
+        let request = self.request;
+        // WHY: outside the clean notices' family, where a later quiet carry would delete this one
+        // unread.
+        let key = |job_id: &str| {
+            format!(
+                "prepare-gained:{}:{}:{job_id}:{}",
+                request.project_id, request.branch, installed.head
+            )
+        };
+        let note = build_gained_paths_note(
+            &request.branch,
+            &relationship.base_branch,
+            installed,
+            &request.trigger(),
+            gained_paths,
+        );
+        for job in branch_owners(jobs) {
+            let notices =
+                crate::resource_notices::render_for_job(self.orch, self.db, &job.id).await;
+            if let Err(error) = queue_system_direct_once_to_job(
+                self.orch,
+                &job.id,
+                &format!("{note}\n{notices}"),
+                DeliveryUrgency::Steer,
+                &key(&job.id),
+            ) {
+                log::warn!("tell job {} its carry gained paths: {error}", job.id);
+            }
+        }
+        let reviewer =
+            match crate::execution::review_rounds::reviewer_of(self.db, &relationship.owner_job_id)
+                .await
+            {
+                Ok(Some(reviewer)) => reviewer,
+                Ok(None) => return,
+                Err(error) => {
+                    log::warn!(
+                        "find the reviewer of job {}: {error}",
+                        relationship.owner_job_id
+                    );
+                    return;
+                }
+            };
+        if let Err(error) = queue_system_direct_once_to_job(
+            self.orch,
+            &reviewer,
+            &build_gained_paths_review_note(
+                &request.branch,
+                &relationship.base_branch,
+                installed,
+                gained_paths,
+            ),
+            DeliveryUrgency::Passive,
+            &key(&reviewer),
+        ) {
+            log::warn!("tell reviewer {reviewer} the carry gained paths: {error}");
+        }
+    }
+
     async fn notify_clean(
         &self,
         jobs: &[super::SiblingJob],
         relationship: &BaseRelationship,
         installed: &cairn_core_base::jj::InstalledBranchAdvance,
+        comparison: Option<&super::ReplayComparison>,
     ) {
         let request = self.request;
         if let Err(error) = crate::orchestrator::conflict_wake::clean_ordered(
@@ -5925,10 +6002,11 @@ impl Context<'_> {
         {
             log::warn!("close clean episode for branch {}: {error}", request.branch);
         }
-        if request.recovery_base.is_some() {
+        let told = comparison.is_some_and(|comparison| !comparison.gained_paths().is_empty());
+        if told || request.recovery_base.is_some() {
             return;
         }
-        let note = build_preparation_clean_note(
+        let mut note = build_preparation_clean_note(
             &request.branch,
             &relationship.base_branch,
             &installed.coordinate.base,
@@ -5936,6 +6014,9 @@ impl Context<'_> {
             &installed.head,
             &request.trigger(),
         );
+        if matches!(comparison, Some(super::ReplayComparison::Changed { .. })) {
+            note.push_str(" The branch's net patch changed in this carry.");
+        }
         for job in branch_owners(jobs) {
             let Some(run_id) = latest_run_for_job(self.db, &job.id) else {
                 continue;
@@ -6639,6 +6720,55 @@ fn build_preparation_clean_note(
         short(base_commit),
         short(head_before),
         short(head_after),
+    )
+}
+
+fn carried_diff(installed: &cairn_core_base::jj::InstalledBranchAdvance) -> String {
+    format!(
+        "cairn:@/vcs/diff?from={}&to={}",
+        installed.coordinate.base, installed.head
+    )
+}
+
+fn build_gained_paths_note(
+    branch: &str,
+    base_branch: &str,
+    installed: &cairn_core_base::jj::InstalledBranchAdvance,
+    trigger: &str,
+    gained_paths: &[String],
+) -> String {
+    format!(
+        "[Base branch update] `{branch}` carried onto `{base_branch}` at {} for {trigger}: head \
+         {} -> {}, no conflicts, but the carry added files to your branch's patch that it did not \
+         change before ({}): {}. The branch now differs from `{base_branch}` there, which can \
+         undo work that landed on it. Inspect with `{}`, and restore the base's version of any \
+         change you did not intend. Earlier check results do not cover the new base.",
+        short(&installed.coordinate.base),
+        short(&installed.coordinate.head),
+        short(&installed.head),
+        gained_paths.len(),
+        super::name_paths(gained_paths),
+        carried_diff(installed),
+    )
+}
+
+fn build_gained_paths_review_note(
+    branch: &str,
+    base_branch: &str,
+    installed: &cairn_core_base::jj::InstalledBranchAdvance,
+    gained_paths: &[String],
+) -> String {
+    format!(
+        "[Base branch update] Carrying `{branch}` onto `{base_branch}` at {} (head {} -> {}) \
+         added files to its patch that it did not change before ({}): {}. When you review a head \
+         that includes this carry, check whether they undo work that landed on `{base_branch}`: \
+         `{}`. The owner has been told. This does not start a review round.",
+        short(&installed.coordinate.base),
+        short(&installed.coordinate.head),
+        short(&installed.head),
+        gained_paths.len(),
+        super::name_paths(gained_paths),
+        carried_diff(installed),
     )
 }
 

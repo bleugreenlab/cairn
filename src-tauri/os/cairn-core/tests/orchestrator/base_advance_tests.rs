@@ -66,6 +66,28 @@ fn a_patch_drops_only_sections_whose_path_is_declared() {
     );
 }
 
+#[test]
+fn gained_paths_are_the_undeclared_sections_only_the_later_patch_has() {
+    let section = |header: &str| format!("diff --git {header}\n@@\n+line\n");
+    let kept = section("a/kept.rs b/kept.rs");
+    let quoted = section(r#""a/d/\303\251 \"q\".rs" "b/d/\303\251 \"q\".rs""#);
+    let after = [
+        kept.clone(),
+        section("a/new b/x.rs b/new b/x.rs"),
+        quoted.clone(),
+        section("a/out.gen b/out.gen"),
+        section(r#""a/\303\251.gen" "b/\303\251.gen""#),
+    ]
+    .concat();
+    let covers = |path: &str| path.ends_with(".gen");
+    let before = format!("{kept}{}", section("a/lost.rs b/lost.rs"));
+    assert_eq!(
+        gained_patch_paths(&before, &after, covers),
+        ["new b/x.rs", "d/é \"q\".rs"]
+    );
+    assert!(gained_patch_paths(&format!("{before}{quoted}"), &quoted, covers).is_empty());
+}
+
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
 use cairn_core_base::storage::{LocalDb, SearchIndex};

@@ -1668,7 +1668,7 @@ impl BranchAdvance {
             self,
             Self::Commit
                 | Self::BaseReplay {
-                    comparison: crate::orchestrator::base_advance::ReplayComparison::Changed
+                    comparison: crate::orchestrator::base_advance::ReplayComparison::Changed { .. }
                         | crate::orchestrator::base_advance::ReplayComparison::RegenerableOnly
                 }
         )

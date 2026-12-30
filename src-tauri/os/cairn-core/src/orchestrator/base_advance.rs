@@ -1004,7 +1004,7 @@ fn branch_fork_point(
 pub enum ReplayComparison {
     Unchanged,
     RegenerableOnly,
-    Changed,
+    Changed { gained_paths: Vec<String> },
     Unreadable { reason: String },
 }
 
@@ -1015,10 +1015,39 @@ impl ReplayComparison {
             Self::RegenerableOnly => {
                 "replay: comparison changed only in declared regenerable paths".to_string()
             }
-            Self::Changed => "replay: comparison changed".to_string(),
+            Self::Changed { gained_paths } if gained_paths.is_empty() => {
+                "replay: comparison changed".to_string()
+            }
+            Self::Changed { gained_paths } => format!(
+                "replay: comparison changed, adding {} to the branch's patch",
+                name_paths(gained_paths)
+            ),
             Self::Unreadable { reason } => format!("replay: comparison unreadable ({reason})"),
         }
     }
+
+    #[doc(hidden)]
+    pub fn gained_paths(&self) -> &[String] {
+        match self {
+            Self::Changed { gained_paths } => gained_paths,
+            Self::Unchanged | Self::RegenerableOnly | Self::Unreadable { .. } => &[],
+        }
+    }
+}
+
+const NAMED_PATHS: usize = 10;
+
+pub(crate) fn name_paths(paths: &[String]) -> String {
+    let mut named = paths
+        .iter()
+        .take(NAMED_PATHS)
+        .map(|path| format!("`{path}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > NAMED_PATHS {
+        named.push_str(&format!(" and {} more", paths.len() - NAMED_PATHS));
+    }
+    named
 }
 
 fn patch_section_path(header: &str) -> Option<&str> {
@@ -1026,6 +1055,61 @@ fn patch_section_path(header: &str) -> Option<&str> {
     let before = header.get(..half)?.strip_prefix("a/")?;
     let after = header.get(half + 1..)?.strip_prefix("b/")?;
     (before == after).then_some(before)
+}
+
+// WHY: git C-quotes a path holding a control character, quote, backslash or non-ASCII byte.
+fn unquote_git_path(quoted: &str) -> Option<String> {
+    let mut bytes = quoted.strip_prefix('"')?.strip_suffix('"')?.bytes();
+    let mut out = Vec::new();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        out.push(match bytes.next()? {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            first @ b'0'..=b'3' => {
+                let mut value = first - b'0';
+                for _ in 0..2 {
+                    let digit = bytes.next()?.checked_sub(b'0').filter(|digit| *digit < 8)?;
+                    value = value * 8 + digit;
+                }
+                value
+            }
+            literal => literal,
+        });
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn patch_paths(patch: &str) -> impl Iterator<Item = String> + '_ {
+    patch
+        .lines()
+        .filter_map(|line| line.strip_prefix("diff --git "))
+        .map(|header| {
+            patch_section_path(header)
+                .map(str::to_string)
+                .or_else(|| {
+                    unquote_git_path(header.get(..header.len() / 2)?)?
+                        .strip_prefix("a/")
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| header.to_string())
+        })
+}
+
+#[doc(hidden)]
+pub fn gained_patch_paths(before: &str, after: &str, covers: impl Fn(&str) -> bool) -> Vec<String> {
+    let before: BTreeSet<String> = patch_paths(before).collect();
+    patch_paths(after)
+        .filter(|path| !before.contains(path) && !covers(path))
+        .collect()
 }
 
 #[doc(hidden)]
@@ -1071,7 +1155,11 @@ pub fn read_replayed_patch(
         let comparison = if !rules.is_empty() && outside(&before.patch) == outside(&after.patch) {
             ReplayComparison::RegenerableOnly
         } else {
-            ReplayComparison::Changed
+            ReplayComparison::Changed {
+                gained_paths: gained_patch_paths(&before.patch, &after.patch, |path| {
+                    rules.covers(path)
+                }),
+            }
         };
         Ok((comparison, before.base))
     })();

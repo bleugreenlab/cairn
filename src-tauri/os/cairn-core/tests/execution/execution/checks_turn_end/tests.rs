@@ -624,7 +624,9 @@ async fn branch_advance_evidence_wait_cannot_delay_shared_cancellation_or_succes
     for advance in [
         BranchAdvance::Commit,
         BranchAdvance::BaseReplay {
-            comparison: ReplayComparison::Changed,
+            comparison: ReplayComparison::Changed {
+                gained_paths: Vec::new(),
+            },
         },
     ] {
         let orch = launchability_orchestrator("active", "complete").await;

@@ -128,6 +128,28 @@ pub async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Nod
     }))
 }
 
+pub(crate) async fn reviewer_of(
+    db: &cairn_core_base::storage::LocalDb,
+    builder: &str,
+) -> DbResult<Option<String>> {
+    let builder = builder.to_string();
+    db.read(|conn| {
+        let builder = builder.clone();
+        Box::pin(async move {
+            let Some(job) =
+                cairn_db::storage::address_lookup::task_job_id(conn, &builder, "review").await?
+            else {
+                return Ok(None);
+            };
+            Ok(node(conn, &job)
+                .await?
+                .filter(|node| node.bound.is_some() || node.produces_verdict)
+                .map(|_| job))
+        })
+    })
+    .await
+}
+
 pub(crate) use cairn_workflow::output_schemas::REVIEW_VERDICT_PRESET as VERDICT_TYPE;
 
 pub(crate) async fn verdict_output_conn(

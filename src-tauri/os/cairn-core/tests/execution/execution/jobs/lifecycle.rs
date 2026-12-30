@@ -4593,6 +4593,60 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
+    async fn a_first_launch_opens_on_a_waiting_note_and_returns_it_when_withdrawn() {
+        let Some((_project, orch)) = job_about_to_prepare("prepare-waiting-note").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        let note = "The carry added `signin.txt`.";
+        cairn_core::messages::delivery::queue_system_direct_once_to_job(
+            &orch,
+            "j",
+            note,
+            cairn_core::messages::queued::DeliveryUrgency::Passive,
+            "waiting-note",
+        )
+        .unwrap();
+        let pending = || async {
+            cairn_attention::push::pending_deliverable_live(
+                &db,
+                "j",
+                cairn_attention::push::Boundary::Event,
+            )
+            .await
+            .unwrap()
+            .len()
+        };
+        assert_eq!(pending().await, 1);
+
+        let launch = prepared(super::prepare_job(&orch, "j", &Default::default()).unwrap());
+        assert_eq!(launch.prompt.matches(note).count(), 1, "{}", launch.prompt);
+        assert!(!launch.initial_input_is_operator);
+        assert_eq!(
+            pending().await,
+            0,
+            "its first tool call does not deliver the note again"
+        );
+
+        db.execute("UPDATE runs SET status='exited' WHERE job_id='j'", ())
+            .await
+            .unwrap();
+        let starting = orch.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            cairn_core::execution::jobs::start_prepared_job_session(&starting, *launch, None)
+        })
+        .await
+        .unwrap();
+        assert_ne!(started, Ok(true), "an exited run is not launched");
+        assert_eq!(
+            pending().await,
+            1,
+            "a launch that never reached the agent leaves the note pending"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
     async fn relevant_tenets_open_the_issue_and_leave_the_system_prompt_alone() {
         use crate::execution::jobs::launch_context::{add_tenet, open_on_the_issue, FakeModels};
         use cairn_core::execution::jobs::launch_context::{gather, gather_with};

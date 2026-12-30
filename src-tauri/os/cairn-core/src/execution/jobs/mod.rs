@@ -555,16 +555,30 @@ pub fn start_prepared_job_session(
     mut prepared: PreparedJob,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
 ) -> Result<bool, String> {
-    if let Some(execution_id) = prepared.execution_id.as_deref() {
-        let backend = ordinary_admission::backend_key_for(&prepared);
-        run_db_borrowed(crate::orchestrator::inference_generate::admit_launch(
-            orch,
-            execution_id,
-            &prepared.job_id,
-            &backend,
-        ))?;
-    }
-    ordinary_admission::enqueue_or_start(orch, &mut prepared, identity_override)
+    let (run_id, turn_id) = (prepared.run_id.clone(), prepared.turn_id.clone());
+    let admitted = match prepared.execution_id.as_deref() {
+        Some(execution_id) => {
+            let backend = ordinary_admission::backend_key_for(&prepared);
+            run_db_borrowed(crate::orchestrator::inference_generate::admit_launch(
+                orch,
+                execution_id,
+                &prepared.job_id,
+                &backend,
+            ))
+            .map(|_| ())
+        }
+        None => Ok(()),
+    };
+    admitted
+        .and_then(|()| ordinary_admission::enqueue_or_start(orch, &mut prepared, identity_override))
+        .inspect_err(|_| {
+            ordinary_admission::return_undelivered_attention(
+                orch,
+                &run_id,
+                &turn_id,
+                crate::orchestrator::attention_push::TurnDelivery::Unknown,
+            )
+        })
 }
 
 fn start_ordinary_session_now(

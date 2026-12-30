@@ -1616,7 +1616,10 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
     for advance in [
         cairn_core::execution::checks::BranchAdvance::Commit,
         cairn_core::execution::checks::BranchAdvance::BaseReplay {
-            comparison: cairn_core::internal::orchestrator::base_advance::ReplayComparison::Changed,
+            comparison:
+                cairn_core::internal::orchestrator::base_advance::ReplayComparison::Changed {
+                    gained_paths: Vec::new(),
+                },
         },
     ] {
         let db = test_db().await;
@@ -1681,7 +1684,9 @@ async fn unreadable_replay_keeps_the_wave_until_a_later_changed_comparison() {
         &orch,
         "j-prod",
         BranchAdvance::BaseReplay {
-            comparison: ReplayComparison::Changed,
+            comparison: ReplayComparison::Changed {
+                gained_paths: Vec::new(),
+            },
         },
     )
     .await;

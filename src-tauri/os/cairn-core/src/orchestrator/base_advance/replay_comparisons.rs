@@ -17,17 +17,22 @@ pub(crate) async fn record(
 ) -> Result<(), String> {
     let (outcome, reason) = match comparison {
         ReplayComparison::Unchanged => ("unchanged", None),
-        ReplayComparison::Changed | ReplayComparison::RegenerableOnly => ("changed", None),
+        ReplayComparison::Changed { .. } | ReplayComparison::RegenerableOnly => ("changed", None),
         ReplayComparison::Unreadable { reason } => ("unreadable", Some(reason.as_str())),
     };
     let regenerable_only = i64::from(*comparison == ReplayComparison::RegenerableOnly);
+    let gained_paths = (outcome == "changed")
+        .then(|| serde_json::to_string(comparison.gained_paths()))
+        .transpose()
+        .map_err(|error| format!("encode the paths a replay gained: {error}"))?;
     db.execute(
         "INSERT INTO replay_comparisons
          (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms,
-          regenerable_only)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+          regenerable_only, gained_paths)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![project_id, store.to_string_lossy().as_ref(), branch, before, after,
-                outcome, reason, chrono::Utc::now().timestamp_millis(), regenerable_only],
+                outcome, reason, chrono::Utc::now().timestamp_millis(), regenerable_only,
+                gained_paths],
     )
     .await
     .map(|_| ())
@@ -40,6 +45,16 @@ pub struct Health {
     unreadable: i64,
     unreadable_day: i64,
     recent: Vec<Unreadable>,
+    gained: Vec<Gained>,
+}
+
+#[derive(Debug)]
+struct Gained {
+    branch: String,
+    before: Option<String>,
+    after: Option<String>,
+    paths: String,
+    observed_ms: i64,
 }
 
 #[derive(Debug)]
@@ -104,7 +119,33 @@ pub async fn health(
         health.unreadable_day = unreadable_day;
         health.recent.extend(recent);
     }
+    health.gained = db
+        .query_all(
+            "SELECT bookmark, before_commit, after_commit, gained_paths, observed_ms
+               FROM replay_comparisons
+              WHERE project_id = ?1 AND (?2 IS NULL OR bookmark = ?2)
+                AND gained_paths IS NOT NULL AND gained_paths <> '[]'
+              ORDER BY observed_ms DESC, id DESC LIMIT 5",
+            params![project_id, branch],
+            |row| {
+                Ok(Gained {
+                    branch: row.text(0)?,
+                    before: row.opt_text(1)?,
+                    after: row.opt_text(2)?,
+                    paths: row.text(3)?,
+                    observed_ms: row.get(4)?,
+                })
+            },
+        )
+        .await
+        .map_err(|error| format!("read the replays that gained paths: {error}"))?;
     Ok(health)
+}
+
+fn observed_at(observed_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(observed_ms)
+        .map(|time| time.to_rfc3339())
+        .unwrap_or_else(|| observed_ms.to_string())
 }
 
 fn one_line(value: &str) -> String {
@@ -133,9 +174,7 @@ pub fn render(result: &Result<Health, String>) -> String {
     if !health.recent.is_empty() {
         out.push_str("\nRecent unreadable comparisons (newest first, at most 5):\n");
         for row in &health.recent {
-            let time = chrono::DateTime::from_timestamp_millis(row.observed_ms)
-                .map(|time| time.to_rfc3339())
-                .unwrap_or_else(|| row.observed_ms.to_string());
+            let time = observed_at(row.observed_ms);
             out.push_str(&format!(
                 "- {time}: {} ({} → {}): {}\n",
                 one_line(&row.branch),
@@ -145,6 +184,23 @@ pub fn render(result: &Result<Health, String>) -> String {
             ));
         }
         out.push_str("\nUnreadable keeps the running wave at its original tree; it never proves equality or carries verdicts to the new head.\n");
+    }
+    if !health.gained.is_empty() {
+        out.push_str(
+            "\nRecent clean carries that added files to a branch's patch (newest first, at most 5):\n",
+        );
+        for row in &health.gained {
+            let paths = serde_json::from_str::<Vec<String>>(&row.paths)
+                .map(|paths| super::name_paths(&paths))
+                .unwrap_or_else(|_| one_line(&row.paths));
+            out.push_str(&format!(
+                "- {}: {} ({} → {}): {paths}\n",
+                observed_at(row.observed_ms),
+                one_line(&row.branch),
+                row.before.as_deref().unwrap_or("missing tip"),
+                row.after.as_deref().unwrap_or("missing tip"),
+            ));
+        }
     }
     out
 }
@@ -163,7 +219,9 @@ mod tests {
         ).await.unwrap();
         for comparison in [
             ReplayComparison::Unchanged,
-            ReplayComparison::Changed,
+            ReplayComparison::Changed {
+                gained_paths: vec!["src/gained.rs".into()],
+            },
             ReplayComparison::Unreadable {
                 reason: "operation budget exhausted".into(),
             },
@@ -221,6 +279,11 @@ mod tests {
         assert_eq!(
             (branch.comparisons, branch.unreadable, branch.unreadable_day),
             (4, 2, 1)
+        );
+        let page = render(&Ok(branch));
+        assert!(
+            page.contains("branch-a (old → new): `src/gained.rs`"),
+            "{page}"
         );
         let project = health(&db, "p", None, now).await.unwrap();
         assert_eq!((project.comparisons, project.unreadable), (5, 3));
