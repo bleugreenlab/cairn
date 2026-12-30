@@ -438,6 +438,135 @@ async fn a_correction_queued_behind_a_reserved_edit_is_withheld_then_delivered_o
     );
 }
 
+async fn edit_refused_after_the_provider_cut(
+    orch: &mut cairn_core::internal::orchestrator::Orchestrator,
+    db: &cairn_db::storage::LocalDb,
+    job: &str,
+) {
+    let request = edit_request(orch, job, "refused").await;
+    crash_at(orch, job, LifecyclePoint::Reserved);
+    assert!(replace(orch, request).await.is_err());
+    let operation = operations(db, job).await.remove(0).id;
+    db.write(|conn| {
+        let operation = operation.clone();
+        Box::pin(async move {
+            cairn_db::storage::message_replacements::mark_provider_unsafe_conn(conn, &operation)
+                .await?;
+            cairn_db::storage::message_replacements::fail_reserved_conn(
+                conn,
+                &operation,
+                "native_preparation_failed",
+            )
+            .await
+        })
+    })
+    .await
+    .unwrap();
+    assert!(provider_unsafe(db, job).await);
+
+    let (reader, job_id) = (orch.clone(), job.to_string());
+    let pending = tokio::task::spawn_blocking(move || {
+        cairn_core::messages::replacement::get_pending_operator_replacement(
+            &reader,
+            &job_id,
+            &actor(),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("the refused draft stays recoverable");
+    assert_eq!(pending.draft, CORRECTED);
+}
+
+async fn provider_unsafe(db: &cairn_db::storage::LocalDb, job: &str) -> bool {
+    count(
+        db,
+        "SELECT provider_continuation_unsafe FROM job_history_revisions WHERE job_id = ?1",
+        job,
+    )
+    .await
+        != 0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_after_an_edit_refused_past_the_provider_cut_starts_from_cairns_record() {
+    const LATER: &str = "and add a regression test";
+    let job = "edit-refused-send";
+    let (mut orch, db, prompts, starts, _backend) =
+        host_recording("replacement-refused-send", false).await;
+    job_with_answered_message(&orch, &db, job, 1).await;
+    edit_refused_after_the_provider_cut(&mut orch, &db, job).await;
+
+    queue_operator_message(&orch, job, LATER).await;
+    let sender = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        cairn_core::execution::jobs::continue_job_impl(
+            cairn_core::execution::jobs::WakeCause::Operator,
+            &sender,
+            job,
+            None,
+            None,
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let delivered = prompts_with(&prompts, LATER, 1).await;
+    assert_eq!(occurrences(&delivered, LATER), 1, "{delivered:#?}");
+    assert!(
+        !any_native_resume(&starts),
+        "the provider conversation is not reused"
+    );
+    let prompt = delivered
+        .iter()
+        .find(|prompt| prompt.contains(LATER))
+        .unwrap();
+    assert!(
+        prompt.contains(TYPO) && prompt.contains(ABANDONED_ANSWER),
+        "the unedited exchange still stands in Cairn's record: {prompt}"
+    );
+    assert!(orch
+        .process_state
+        .find_process_by_session(&format!("s-{job}"))
+        .is_none());
+    assert!(!provider_unsafe(&db, job).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_repeated_after_a_refusal_past_the_provider_cut_is_rebuilt_and_delivered_once() {
+    let job = "edit-refused-retry";
+    let (mut orch, db, prompts, starts, _backend) =
+        host_recording("replacement-refused-retry", false).await;
+    job_with_answered_message(&orch, &db, job, 1).await;
+    edit_refused_after_the_provider_cut(&mut orch, &db, job).await;
+
+    let retry = edit_request(&orch, job, "retry").await;
+    let outcome = replace(&orch, retry).await.unwrap().unwrap();
+    assert_eq!(outcome.stage, ReplacementStage::Installed, "{outcome:?}");
+    let installed = operations(&db, job)
+        .await
+        .into_iter()
+        .find(|operation| Some(&operation.id) == outcome.operation_id.as_ref())
+        .unwrap();
+    let continuation: serde_json::Value =
+        serde_json::from_str(installed.continuation.as_deref().unwrap()).unwrap();
+    assert!(
+        continuation
+            .to_string()
+            .contains("provider_history_uncertain"),
+        "{continuation}"
+    );
+
+    let delivered = prompts_with(&prompts, CORRECTED, 1).await;
+    assert_eq!(occurrences(&delivered, CORRECTED), 1, "{delivered:#?}");
+    assert_eq!(occurrences(&delivered, ABANDONED_ANSWER), 0);
+    assert!(!any_native_resume(&starts));
+    assert!(!provider_unsafe(&db, job).await);
+}
+
 const SUPERSEDING: &str = "revert the parser change instead";
 
 async fn operation_of(

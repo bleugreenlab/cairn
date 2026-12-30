@@ -203,6 +203,7 @@ pub enum ColdReason {
     PinChanged,
     ConversationChanged,
     HistoryModeUnsupported,
+    ProviderHistoryUncertain,
 }
 
 impl ColdReason {
@@ -222,6 +223,7 @@ impl ColdReason {
             Self::PinChanged => "pin_changed",
             Self::ConversationChanged => "conversation_changed",
             Self::HistoryModeUnsupported => "history_mode_unsupported",
+            Self::ProviderHistoryUncertain => "provider_history_uncertain",
         }
     }
 }

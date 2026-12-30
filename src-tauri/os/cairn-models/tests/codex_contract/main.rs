@@ -323,6 +323,11 @@ fn replacement_exclusion() {
 }
 
 #[test]
+fn a_forked_thread_reverts_its_own_turn() {
+    pass(cases::a_forked_thread_reverts_its_own_turn(&env()));
+}
+
+#[test]
 fn negative_replacement_exclusion_revert_omitted() {
     let result = cases::replacement_exclusion(&env(), true);
     assert!(

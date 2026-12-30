@@ -925,6 +925,14 @@ fn prepare(
     // WHY: A delivery checkpoint may still contain the spanning assistant event; this cut needs an earlier prefix.
     let selection = if expanded_cut {
         RewindSelection::Cold(cairn_models::interface::rewind::ColdReason::MidTurn)
+    } else if crate::execution::jobs::replacement::provider_continuation_unsafe(
+        db,
+        &operation.job_id,
+    )
+    .map_err(|error| Failure::Code("prepare_failed", error))?
+    {
+        // WHY: an earlier failed edit may already have cut the provider's history at this checkpoint, and Codex refuses to revert a turn it no longer has.
+        RewindSelection::Cold(cairn_models::interface::rewind::ColdReason::ProviderHistoryUncertain)
     } else {
         select_rewind(
             checkpoint(db, operation)?.as_ref(),

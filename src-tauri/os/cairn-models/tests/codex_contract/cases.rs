@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use cairn_models::interface::rewind::NativeRewind;
 use cairn_models::interface::session::{CodexNativeTools, CodexToolScope};
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::parse_cli_version;
@@ -2129,6 +2130,109 @@ pub fn replacement_exclusion(env: &ContractEnv, omit_revert: bool) -> CaseResult
             && requests[3].body.to_string().contains("ANSWER_CORRECTED_C"),
         || "ordinary resume lost corrected exchange".to_string(),
     )?;
+    env.no_egress(c)
+}
+
+pub fn a_forked_thread_reverts_its_own_turn(env: &ContractEnv) -> CaseResult {
+    let c = Check("a_forked_thread_reverts_its_own_turn");
+    let mcp = fixture_mcp();
+    env.fake.queue([
+        Mode::Reply("ANSWER_SOURCE".into()),
+        Mode::Reply("ANSWER_KEEP".into()),
+        Mode::Reply("ANSWER_DROP".into()),
+        Mode::Reply("ANSWER_CORRECTED".into()),
+        Mode::Reply("ANSWER_RESTART".into()),
+    ]);
+    let client = c.setup(env.launch(Some(&mcp), None), "starting app-server")?;
+    let mut parent = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone())),
+        "opening the source thread",
+    )?;
+    let source = parent.thread_id.clone();
+    let mut stream = env.stream(&client);
+    run_turn(c, &mut stream, &mut parent, "SOURCE_CANARY")?;
+    let mut child = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone()).fork(&source)),
+        "forking the source",
+    )?;
+    let fork = child.thread_id.clone();
+    run_turn(c, &mut stream, &mut child, "KEEP_CANARY")?;
+    let (excluded, _) = run_turn(c, &mut stream, &mut child, "DROP_CANARY")?;
+    let before = env.fake.served();
+    c.that(
+        before.last().is_some_and(|request| {
+            let body = request.body.to_string();
+            ["SOURCE_CANARY", "ANSWER_KEEP", "DROP_CANARY"]
+                .iter()
+                .all(|text| body.contains(text))
+        }),
+        || "the excluded turn never reached the model with its history".to_string(),
+    )?;
+    let read = c.ok(
+        client.send_request(
+            "thread/read",
+            json!({"threadId": fork, "includeTurns": false}),
+        ),
+        "reading the fork",
+    )?;
+    c.that(read["thread"]["forkedFromId"] == source, || {
+        format!("Codex does not name the fork's source, so the case proves nothing: {read}")
+    })?;
+
+    let rewind: NativeRewind = c.ok(
+        serde_json::from_value(
+            json!({"provider": "codex", "threadId": fork, "beforeTurnId": excluded}),
+        ),
+        "building the rewind",
+    )?;
+    let prepared = c.ok(
+        child.launched.control.prepare_rewind(&rewind),
+        "rewinding the fork",
+    )?;
+    c.that(prepared == fork, || {
+        format!("the rewind answered {prepared}, not the fork {fork}")
+    })?;
+    c.that(
+        child.launched.control.prepare_rewind(&rewind).is_err(),
+        || "Codex reverted a turn the thread no longer has".to_string(),
+    )?;
+
+    run_turn(c, &mut stream, &mut child, "CORRECTED_CANARY")?;
+    client.shutdown();
+    c.that(
+        crate::pool_probes::exits_within(&client, Duration::from_secs(10)),
+        || "app-server did not exit".to_string(),
+    )?;
+    let restarted = c.setup(env.launch(Some(&mcp), None), "restarting app-server")?;
+    let mut resumed = c.ok(
+        env.open(&restarted, Open::new().resume(&fork).mcp(mcp)),
+        "resuming the fork",
+    )?;
+    let mut stream = env.stream(&restarted);
+    run_turn(c, &mut stream, &mut resumed, "RESTART_CANARY")?;
+
+    let served = env.fake.served();
+    c.that(served.len() == 5, || {
+        format!("expected 5 Responses requests, got {}", served.len())
+    })?;
+    for request in &served[3..] {
+        let body = request.body.to_string();
+        c.that(
+            [
+                "SOURCE_CANARY",
+                "ANSWER_SOURCE",
+                "KEEP_CANARY",
+                "ANSWER_KEEP",
+                "CORRECTED_CANARY",
+            ]
+            .iter()
+            .all(|text| body.contains(text))
+                && !body.contains("DROP_CANARY")
+                && !body.contains("ANSWER_DROP")
+                && request.body.get("previous_response_id").is_none(),
+            || format!("the reverted fork sent the wrong history: {body}"),
+        )?;
+    }
     env.no_egress(c)
 }
 

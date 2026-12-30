@@ -52,11 +52,6 @@ pub fn verify_reverted_thread(response: &serde_json::Value, thread_id: &str) -> 
             "Codex thread/revert answered thread {reverted:?}, not the reverted thread {thread_id}"
         ));
     }
-    if let Some(forked_from) = thread.get("forkedFromId").filter(|value| !value.is_null()) {
-        return Err(format!(
-            "Codex thread/revert answered a thread forked from {forked_from}"
-        ));
-    }
     let mode = crate::interface::rewind::CodexHistoryMode::from_thread_response(response);
     if mode != crate::interface::rewind::CodexHistoryMode::Paginated {
         return Err(format!(
@@ -878,17 +873,22 @@ mod tests {
     }
 
     #[test]
-    fn a_revert_must_answer_the_same_unforked_paginated_thread() {
+    fn a_revert_must_answer_the_same_paginated_thread_forked_or_not() {
         let answer =
             |thread: serde_json::Value| json!({ "thread": thread, "turnsBackwardsCursor": null });
-        assert!(verify_reverted_thread(
-            &answer(json!({"id": "thread-s", "forkedFromId": null, "historyMode": "paginated"})),
-            "thread-s"
-        )
-        .is_ok());
+        for source in [json!(null), json!("thread-r")] {
+            verify_reverted_thread(
+                &answer(
+                    json!({"id": "thread-s", "forkedFromId": source, "historyMode": "paginated"}),
+                ),
+                "thread-s",
+            )
+            .unwrap();
+        }
         for wrong in [
             json!({"id": "thread-t", "historyMode": "paginated"}),
-            json!({"id": "thread-s", "forkedFromId": "thread-r", "historyMode": "paginated"}),
+            json!({"id": "thread-t", "forkedFromId": "thread-s", "historyMode": "paginated"}),
+            json!({"id": "thread-s", "forkedFromId": "thread-r", "historyMode": "legacy"}),
             json!({"id": "thread-s", "historyMode": "legacy"}),
             json!({"id": "thread-s"}),
         ] {
