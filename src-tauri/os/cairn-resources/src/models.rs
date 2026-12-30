@@ -6,8 +6,8 @@ use cairn_common::query::QueryParam;
 use cairn_config::allotment::model_ref;
 use cairn_config::models::{Model, ModelSelection};
 use cairn_models::interface::{
-    Catalog, CatalogListing, CatalogProvider, ListedProvider, ModelScope, Models, SessionState,
-    SessionView,
+    rediscover_call, Catalog, CatalogListing, CatalogProvider, DiscoveryActivity, ListedProvider,
+    ModelScope, Models, SessionState, SessionView,
 };
 use cairn_models::types::catalog::{
     custom_account_id, DiscoveredModel, Modalities, Modality, ModelAvailability, ModelPricing,
@@ -1077,6 +1077,35 @@ pub fn render_catalog(facet: &dyn Models, params: &[QueryParam]) -> Result<Strin
     }
 }
 
+fn discovery_state(provider: &ListedProvider) -> Option<String> {
+    let call = rediscover_call(&provider.descriptor.key);
+    let failed = provider
+        .catalog
+        .as_ref()
+        .is_some_and(|models| models.error.is_some());
+    match provider.discovery {
+        Some(DiscoveryActivity::Running) => Some("Discovery: running now".to_string()),
+        Some(DiscoveryActivity::Retrying { at }) => Some(format!(
+            "Discovery: failed; waiting to retry at {}. To run it now, {call}.",
+            chrono::DateTime::from_timestamp(at, 0)
+                .map(|at| at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_else(|| at.to_string())
+        )),
+        None if failed => Some(format!(
+            "Discovery: failed, and not retried until its cause is fixed. To run it again, {call}."
+        )),
+        None if provider.discovered == 0
+            && !provider
+                .catalog
+                .as_ref()
+                .is_some_and(|models| models.refreshed_at.is_some()) =>
+        {
+            Some(format!("Discovery: not run yet. To run it, {call}."))
+        }
+        None => None,
+    }
+}
+
 fn render_providers(
     listing: &CatalogListing,
     catalog: Option<&Catalog>,
@@ -1136,12 +1165,12 @@ fn render_providers(
                 unable.model, unable.verb, unable.why
             );
         }
+        if let Some(state) = discovery_state(provider) {
+            let _ = writeln!(out, "{state}");
+        }
         match &provider.catalog {
-            None => out.push_str("Models: not discovered yet\n"),
+            None => {}
             Some(models) => {
-                if models.refreshed_at.is_none() {
-                    out.push_str("Models: not discovered yet; still discovering. Retry discovery in Settings → Providers if this persists.\n");
-                }
                 let refreshed = models
                     .refreshed_at
                     .map(|at| format!(", refreshed {}", when(at)))
@@ -2728,6 +2757,7 @@ mod tests {
                         }),
                         serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
                         unable: Vec::new(),
+                        discovery: None,
                         alias_resolutions: Vec::new(),
                     }
                 })

@@ -295,10 +295,10 @@ impl AgentBackend for OpenRouterBackend {
     }
 
     fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-        match models::discover_catalog_blocking(&[]) {
-            (models, Some(error)) if models.is_empty() => Err(error),
-            (models, _) => Ok(models),
-        }
+        Err(
+            "OpenRouter discovery keeps the last listing's models, so it runs from the catalog"
+                .to_string(),
+        )
     }
 
     fn option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {

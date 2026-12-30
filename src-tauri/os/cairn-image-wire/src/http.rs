@@ -45,17 +45,19 @@ pub(crate) fn send(request: RequestBuilder, provider: &str) -> Result<String, Im
         }
     })?;
     let status = response.status();
-    let text = response.text().map_err(|error| {
+    if !status.is_success() {
+        return Err(ImageWireError::from_status(
+            status.as_u16(),
+            &response.text().unwrap_or_default(),
+        ));
+    }
+    response.text().map_err(|error| {
         if error.is_timeout() {
             ImageWireError::Timeout
         } else {
-            ImageWireError::InvalidResponse(error.to_string())
+            ImageWireError::Transport(format!("{provider} image reply was cut off: {error}"))
         }
-    })?;
-    if !status.is_success() {
-        return Err(ImageWireError::from_status(status.as_u16(), &text));
-    }
-    Ok(text)
+    })
 }
 
 pub(crate) fn read<T: DeserializeOwned>(text: &str, what: &str) -> Result<T, ImageWireError> {

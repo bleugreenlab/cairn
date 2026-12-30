@@ -1188,3 +1188,94 @@ async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
         assert!(prepared.is_empty(), "{payload} crossed: {prepared:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalog_says_where_discovery_stands_and_refresh_runs_it() {
+    use cairn_core::internal::orchestrator::catalog_discovery::DiscoveryTiming;
+    use cairn_models::discovery::DiscoveryFailure;
+    use std::sync::Mutex;
+
+    const CATALOG: &str = "cairn://models/catalog";
+    const PAGE: &str = "cairn://models/catalog?provider=openrouter";
+    let mut orch = seeded_orchestrator().await;
+    orch.store_settings_unchecked_for_test(cairn_core::models::UpdateSettings {
+        enabled_providers: Some(vec!["openrouter".into()]),
+        ..Default::default()
+    });
+    orch.catalog_rediscovery = true;
+    let hour = vec![std::time::Duration::from_secs(3_600)];
+    orch.catalog_discovery.set_timing_for_test(DiscoveryTiming {
+        listing: hour.clone(),
+        partial: hour,
+        ..Default::default()
+    });
+    let (release, released) = std::sync::mpsc::channel();
+    let released = Mutex::new(released);
+    orch.catalog_discovery
+        .stub_for_test(move |_, _| released.lock().unwrap().recv().unwrap());
+    let f = fixture_on(orch).await;
+    let refresh = || {
+        act(
+            &f,
+            CATALOG,
+            ChangeMode::Patch,
+            json!({"action": "refresh", "provider": "openrouter"}),
+        )
+    };
+
+    let (running, ()) = tokio::join!(refresh(), async {
+        let mut page = String::new();
+        for _ in 0..500 {
+            page = read(&f, PAGE).await;
+            if page.contains("Discovery: running now") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(page.contains("Discovery: running now"), "{page}");
+        release
+            .send((
+                Vec::new(),
+                Some(DiscoveryFailure::transient("connection refused")),
+            ))
+            .unwrap();
+    });
+    let failed = running.unwrap();
+    assert!(
+        failed.contains("connection refused") && failed.contains("retries it by itself"),
+        "{failed}"
+    );
+    let page = read(&f, PAGE).await;
+    assert!(page.contains("waiting to retry at"), "{page}");
+    assert!(page.contains("action:\"refresh\""), "{page}");
+    let listing = read(&f, &format!("{PAGE}&format=json")).await;
+    assert!(listing.contains("\"retrying\""), "{listing}");
+
+    release
+        .send((Vec::new(), Some(DiscoveryFailure::settled("rejected key"))))
+        .unwrap();
+    let settled = refresh().await.unwrap();
+    assert!(settled.contains("does not retry"), "{settled}");
+    let page = read(&f, PAGE).await;
+    assert!(
+        page.contains("not retried until its cause is fixed"),
+        "{page}"
+    );
+
+    release
+        .send((cairn_models::types::catalog::claude_models(), None))
+        .unwrap();
+    let found = refresh().await.unwrap();
+    assert!(found.starts_with("Discovered "), "{found}");
+    assert!(!read(&f, PAGE).await.contains("Discovery:"));
+
+    for payload in [
+        json!({"action": "refresh"}),
+        json!({"action": "refresh", "provider": "ollama"}),
+        json!({"action": "stop", "provider": "openrouter"}),
+    ] {
+        act(&f, CATALOG, ChangeMode::Patch, payload)
+            .await
+            .unwrap_err();
+    }
+}

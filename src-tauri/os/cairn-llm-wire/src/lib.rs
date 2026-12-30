@@ -72,7 +72,7 @@ pub fn upstream_error_detail(body: &str) -> String {
 
 // WHY: Cairn's gateway sends `Retry-After` only as delta-seconds, so an
 // HTTP-date is deliberately not parsed.
-pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     value.trim().parse::<u64>().ok().map(Duration::from_secs)
 }

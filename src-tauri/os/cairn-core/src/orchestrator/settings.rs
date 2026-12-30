@@ -332,6 +332,13 @@ impl Orchestrator {
             .filter(|key| !before.enabled_providers.contains(key))
             .cloned()
             .collect();
+        for removed in before
+            .enabled_providers
+            .iter()
+            .filter(|key| !current.enabled_providers.contains(key))
+        {
+            self.forget_provider_models(removed);
+        }
         if !added.is_empty() {
             self.spawn_provider_model_catalog_refresh(added);
         }

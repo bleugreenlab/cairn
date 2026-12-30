@@ -373,7 +373,7 @@ impl AgentBackend for OpenCodeBackend {
     }
 
     fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-        models::discover_models_blocking(None)
+        Err("OpenCode discovery runs from the catalog".to_string())
     }
 
     fn option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {

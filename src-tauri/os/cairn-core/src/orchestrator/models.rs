@@ -540,6 +540,7 @@ impl Orchestrator {
                 .unwrap_or_else(|| catalog::unknown_descriptor(key)),
             installed,
             models: self.provider_models(key),
+            discovery: self.catalog_discovery.activity(key),
             alias_resolutions: if key == "claude" {
                 self.claude_alias_resolutions()
             } else {
@@ -577,6 +578,7 @@ impl Models for Orchestrator {
                     models: None,
                     serves: Vec::new(),
                     unable: Vec::new(),
+                    discovery: None,
                     alias_resolutions: Vec::new(),
                 }),
         );

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use cairn_models::discovery::{answered, Deadline, DiscoveryFailure};
 use cairn_models::embed::families;
 use cairn_models::types::catalog::{
     DiscoveredModel, DiscoveredReasoningEffort, ListedArchitecture, Modalities, Modality,
@@ -9,15 +10,15 @@ use cairn_models::types::catalog::{
 use cairn_models::types::embedding::BatchLimits;
 use cairn_models::types::tokenizers::tokenizer_for;
 use cairn_models::types::usage::{BillingUnit, Charge, Meter};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
-const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
-const OPENROUTER_EMBEDDING_MODELS_URL: &str = "https://openrouter.ai/api/v1/embeddings/models";
-const OPENROUTER_DECISION_MODELS_URL: &str =
-    "https://openrouter.ai/api/v1/models?output_modalities=decisions";
+const MODELS_PATH: &str = "/models";
+const EMBEDDING_MODELS_PATH: &str = "/embeddings/models";
+const DECISION_MODELS_PATH: &str = "/models?output_modalities=decisions";
 
+const CHAT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const EMBEDDING_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const DECISION_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -25,56 +26,82 @@ const OPENROUTER_EMBED_MAX_TEXTS: u32 = 128;
 
 pub(crate) fn discover_catalog_blocking(
     previous: &[DiscoveredModel],
-) -> (Vec<DiscoveredModel>, Option<String>) {
+    deadline: Deadline,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
+    discover_catalog_from(
+        cairn_models::image_wire::openrouter::API_BASE,
+        previous,
+        deadline,
+    )
+}
+
+#[doc(hidden)]
+pub fn discover_catalog_from(
+    base_url: &str,
+    previous: &[DiscoveredModel],
+    deadline: Deadline,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
+    let panicked = |what: &str| DiscoveryFailure::transient(format!("{what} discovery panicked"));
     let (chat, images, embeddings, decisions) = std::thread::scope(|scope| {
-        let images =
-            scope.spawn(|| cairn_models::image::openrouter::discover(IMAGE_DISCOVERY_TIMEOUT));
-        let embeddings = scope.spawn(discover_embedding_models_blocking);
-        let decisions = scope.spawn(discover_decision_models_blocking);
-        let chat = discover_models_blocking(None);
-        let images = images
-            .join()
-            .unwrap_or_else(|_| Err("image discovery panicked".to_string()));
-        let embeddings = embeddings
-            .join()
-            .unwrap_or_else(|_| Err("embedding discovery panicked".to_string()));
-        let decisions = decisions
-            .join()
-            .unwrap_or_else(|_| Err("decision discovery panicked".to_string()));
-        (chat, images, embeddings, decisions)
+        let images = scope.spawn(|| {
+            cairn_models::image::openrouter::discover_from(
+                base_url,
+                IMAGE_DISCOVERY_TIMEOUT,
+                deadline,
+            )
+        });
+        let embeddings = scope.spawn(|| discover_embedding_models_blocking(base_url, deadline));
+        let decisions = scope.spawn(|| discover_decision_models_blocking(base_url, deadline));
+        let chat = discover_models_blocking(base_url, deadline);
+        (
+            chat,
+            images.join().unwrap_or_else(|_| Err(panicked("image"))),
+            embeddings
+                .join()
+                .unwrap_or_else(|_| Err(panicked("embedding"))),
+            decisions
+                .join()
+                .unwrap_or_else(|_| Err(panicked("decision"))),
+        )
     });
-    let (mut models, listing_error) = assemble(chat, embeddings, decisions, previous);
+    let (mut models, listing_failure) = assemble(chat, embeddings, decisions, previous);
     if models.is_empty() {
-        return (models, listing_error);
+        return (models, listing_failure);
     }
-    let mut errors: Vec<String> = listing_error.into_iter().collect();
+    let mut failures: Vec<DiscoveryFailure> = listing_failure.into_iter().collect();
     match images {
         Ok(found) => {
-            if let Some(first) = found.failures.first() {
-                errors.push(format!(
-                    "image models unavailable: {} endpoint records could not be read (first, {first}); those models serve nothing until the next refresh",
-                    found.failures.len()
-                ));
+            let unread = found.failures.len();
+            if let Some(first) = found.failures.first().map(ToString::to_string) {
+                failures.extend(DiscoveryFailure::joined(found.failures).map(|failure| {
+                    failure.partial().reworded(|_| {
+                        format!("image models unavailable: {unread} endpoint records could not be read (first, {first}); those models serve nothing until the next refresh")
+                    })
+                }));
             }
             merge_image_models(&mut models, found.models);
         }
-        Err(error) => errors.push(format!("image models unavailable: {error}")),
+        Err(failure) => failures.push(
+            failure
+                .partial()
+                .reworded(|error| format!("image models unavailable: {error}")),
+        ),
     }
-    (models, (!errors.is_empty()).then(|| errors.join("; ")))
+    (models, DiscoveryFailure::joined(failures))
 }
 
 #[doc(hidden)]
 pub fn assemble(
-    chat: Result<Vec<DiscoveredModel>, String>,
-    embeddings: Result<Vec<DiscoveredModel>, String>,
-    decisions: Result<Vec<DiscoveredModel>, String>,
+    chat: Result<Vec<DiscoveredModel>, DiscoveryFailure>,
+    embeddings: Result<Vec<DiscoveredModel>, DiscoveryFailure>,
+    decisions: Result<Vec<DiscoveredModel>, DiscoveryFailure>,
     previous: &[DiscoveredModel],
-) -> (Vec<DiscoveredModel>, Option<String>) {
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     let mut models = match chat {
         Ok(models) => models,
-        Err(error) => return (Vec::new(), Some(error)),
+        Err(failure) => return (Vec::new(), Some(failure)),
     };
-    let errors: Vec<String> = [
+    let failures = [
         merge_listing(
             &mut models,
             embeddings,
@@ -93,26 +120,28 @@ pub fn assemble(
     .into_iter()
     .flatten()
     .collect();
-    (models, (!errors.is_empty()).then(|| errors.join("; ")))
+    (models, DiscoveryFailure::joined(failures))
 }
 
 fn merge_listing(
     models: &mut Vec<DiscoveredModel>,
-    listing: Result<Vec<DiscoveredModel>, String>,
+    listing: Result<Vec<DiscoveredModel>, DiscoveryFailure>,
     previous: &[DiscoveredModel],
     verb: VerbKind,
     what: &str,
-) -> Option<String> {
+) -> Option<DiscoveryFailure> {
     match listing {
         Ok(found) => {
             merge_listed_models(models, found);
             None
         }
-        Err(error) => {
+        Err(failure) => {
             merge_listed_models(models, previous_offers(previous, verb));
-            Some(format!(
-                "{what} models unavailable: {error}; the last listing's {what} models are kept"
-            ))
+            Some(failure.partial().reworded(|error| {
+                format!(
+                    "{what} models unavailable: {error}; the last listing's {what} models are kept"
+                )
+            }))
         }
     }
 }
@@ -151,14 +180,16 @@ pub(crate) fn merge_listed_models(models: &mut Vec<DiscoveredModel>, listed: Vec
     }
 }
 
-fn discover_decision_models_blocking() -> Result<Vec<DiscoveredModel>, String> {
+fn discover_decision_models_blocking(
+    base_url: &str,
+    deadline: Deadline,
+) -> Result<Vec<DiscoveredModel>, DiscoveryFailure> {
     let body = listing(
-        OPENROUTER_DECISION_MODELS_URL,
-        None,
+        &format!("{base_url}{DECISION_MODELS_PATH}"),
         "decision model catalog",
-        Some(DECISION_DISCOVERY_TIMEOUT),
+        deadline.cap(DECISION_DISCOVERY_TIMEOUT)?,
     )?;
-    decode_decision_models(&body)
+    decode_decision_models(&body).map_err(DiscoveryFailure::settled)
 }
 
 pub fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String> {
@@ -189,14 +220,16 @@ pub fn decode_decision_models(body: &str) -> Result<Vec<DiscoveredModel>, String
 
 const DECISIONS_MODALITY: &str = "decisions";
 
-fn discover_embedding_models_blocking() -> Result<Vec<DiscoveredModel>, String> {
+fn discover_embedding_models_blocking(
+    base_url: &str,
+    deadline: Deadline,
+) -> Result<Vec<DiscoveredModel>, DiscoveryFailure> {
     let body = listing(
-        OPENROUTER_EMBEDDING_MODELS_URL,
-        None,
+        &format!("{base_url}{EMBEDDING_MODELS_PATH}"),
         "embedding model catalog",
-        Some(EMBEDDING_DISCOVERY_TIMEOUT),
+        deadline.cap(EMBEDDING_DISCOVERY_TIMEOUT)?,
     )?;
-    decode_embedding_models(&body)
+    decode_embedding_models(&body).map_err(DiscoveryFailure::settled)
 }
 
 #[doc(hidden)]
@@ -225,48 +258,24 @@ pub fn decode_embedding_models(body: &str) -> Result<Vec<DiscoveredModel>, Strin
         .collect())
 }
 
-#[doc(hidden)]
-pub fn listing(
-    url: &str,
-    api_key: Option<&str>,
-    what: &str,
-    timeout: Option<Duration>,
-) -> Result<String, String> {
+fn listing(url: &str, what: &str, timeout: Duration) -> Result<String, DiscoveryFailure> {
     let mut headers = HeaderMap::new();
-    if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
-        let value = HeaderValue::from_str(&format!("Bearer {api_key}"))
-            .map_err(|error| format!("invalid OpenRouter API key header: {error}"))?;
-        headers.insert(AUTHORIZATION, value);
-    }
     headers.insert(
         "HTTP-Referer",
         HeaderValue::from_static("https://cairn.computer"),
     );
     headers.insert("X-OpenRouter-Title", HeaderValue::from_static("Cairn"));
 
-    let mut client = cairn_tls::blocking_client_builder();
-    if let Some(timeout) = timeout {
-        client = client.timeout(timeout);
-    }
-    let response = client
+    let what = format!("OpenRouter {what}");
+    let client = cairn_tls::blocking_client_builder()
+        .timeout(timeout)
         .build()
-        .map_err(|error| format!("OpenRouter {what} client failed: {error}"))?
-        .get(url)
-        .headers(headers)
-        .send()
-        .map_err(|error| format!("OpenRouter {what} request failed: {error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| format!("OpenRouter {what} body failed: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "OpenRouter {what} returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
-    }
-    Ok(body)
+        .map_err(|error| DiscoveryFailure::transport(&format!("{what} client failed"), error))?;
+    answered(
+        &what,
+        client.get(url).headers(headers),
+        Some(str::to_string),
+    )
 }
 
 const IMAGE_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -347,9 +356,16 @@ struct OpenRouterReasoning {
     default_effort: Option<String>,
 }
 
-pub fn discover_models_blocking(api_key: Option<&str>) -> Result<Vec<DiscoveredModel>, String> {
-    let body = listing(OPENROUTER_MODELS_URL, api_key, "model catalog", None)?;
-    decode_models(&body)
+fn discover_models_blocking(
+    base_url: &str,
+    deadline: Deadline,
+) -> Result<Vec<DiscoveredModel>, DiscoveryFailure> {
+    let body = listing(
+        &format!("{base_url}{MODELS_PATH}"),
+        "model catalog",
+        deadline.cap(CHAT_DISCOVERY_TIMEOUT)?,
+    )?;
+    decode_models(&body).map_err(DiscoveryFailure::settled)
 }
 
 #[doc(hidden)]

@@ -729,6 +729,7 @@ mod tests {
                 }),
                 serves: Vec::new(),
                 unable: Vec::new(),
+                discovery: None,
                 alias_resolutions: Vec::new(),
             }],
         };

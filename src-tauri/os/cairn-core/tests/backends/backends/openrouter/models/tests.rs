@@ -83,12 +83,15 @@ fn a_failed_embeddings_listing_keeps_fresh_chat_models_and_the_last_embedding_of
     let chat = decode_models(LIVE).unwrap();
     let (models, error) = assemble(
         Ok(chat),
-        Err("HTTP 503".into()),
-        decode_decision_models(DECISIONS),
+        Err(cairn_models::discovery::DiscoveryFailure::transient(
+            "HTTP 503",
+        )),
+        decode_decision_models(DECISIONS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
         &previous,
     );
     assert_eq!(
-        error.as_deref(),
+        error.as_ref().map(|error| error.message.as_str()),
         Some(
             "embedding models unavailable: HTTP 503; the last listing's embedding models are kept"
         )
@@ -110,20 +113,29 @@ fn a_failed_embeddings_listing_keeps_fresh_chat_models_and_the_last_embedding_of
 #[test]
 fn a_failed_chat_listing_answers_nothing_so_the_last_catalog_stands() {
     let (models, error) = assemble(
-        Err("chat down".into()),
-        decode_embedding_models(EMBEDDINGS),
-        decode_decision_models(DECISIONS),
+        Err(cairn_models::discovery::DiscoveryFailure::transient(
+            "chat down",
+        )),
+        decode_embedding_models(EMBEDDINGS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
+        decode_decision_models(DECISIONS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
         &previous_catalog(),
     );
     assert!(models.is_empty());
-    assert_eq!(error.as_deref(), Some("chat down"));
+    assert_eq!(
+        error.as_ref().map(|error| error.message.as_str()),
+        Some("chat down")
+    );
 }
 
 fn previous_catalog() -> Vec<DiscoveredModel> {
     let (models, error) = assemble(
-        decode_models(LIVE),
-        decode_embedding_models(EMBEDDINGS),
-        decode_decision_models(DECISIONS),
+        decode_models(LIVE).map_err(cairn_models::discovery::DiscoveryFailure::settled),
+        decode_embedding_models(EMBEDDINGS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
+        decode_decision_models(DECISIONS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
         &[],
     );
     assert_eq!(error, None);
@@ -147,7 +159,8 @@ fn the_decisions_listing_serves_decide_over_system_one_at_its_listed_prices() {
     let (models, error) = assemble(
         Ok(chat),
         Ok(Vec::new()),
-        decode_decision_models(DECISIONS),
+        decode_decision_models(DECISIONS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
         &[],
     );
     assert_eq!(error, None);
@@ -195,13 +208,16 @@ fn the_decisions_listing_serves_decide_over_system_one_at_its_listed_prices() {
 fn a_failed_decisions_listing_keeps_fresh_chat_models_and_the_last_decision_offers() {
     let previous = previous_catalog();
     let (models, error) = assemble(
-        decode_models(LIVE),
-        decode_embedding_models(EMBEDDINGS),
-        Err("HTTP 502".into()),
+        decode_models(LIVE).map_err(cairn_models::discovery::DiscoveryFailure::settled),
+        decode_embedding_models(EMBEDDINGS)
+            .map_err(cairn_models::discovery::DiscoveryFailure::settled),
+        Err(cairn_models::discovery::DiscoveryFailure::transient(
+            "HTTP 502",
+        )),
         &previous,
     );
     assert_eq!(
-        error.as_deref(),
+        error.as_ref().map(|error| error.message.as_str()),
         Some("decision models unavailable: HTTP 502; the last listing's decision models are kept")
     );
     assert_eq!(models.len(), previous.len());
@@ -210,12 +226,16 @@ fn a_failed_decisions_listing_keeps_fresh_chat_models_and_the_last_decision_offe
         vec![(VerbKind::Decide, Wire::SystemOne)]
     );
     let (_, error) = assemble(
-        decode_models(LIVE),
-        Err("HTTP 503".into()),
-        Err("HTTP 502".into()),
+        decode_models(LIVE).map_err(cairn_models::discovery::DiscoveryFailure::settled),
+        Err(cairn_models::discovery::DiscoveryFailure::transient(
+            "HTTP 503",
+        )),
+        Err(cairn_models::discovery::DiscoveryFailure::transient(
+            "HTTP 502",
+        )),
         &previous,
     );
-    let error = error.unwrap();
+    let error = error.unwrap().message;
     assert!(
         error.starts_with("embedding models unavailable: HTTP 503"),
         "{error}"

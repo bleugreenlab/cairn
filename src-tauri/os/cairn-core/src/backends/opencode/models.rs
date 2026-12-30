@@ -1,4 +1,5 @@
 use super::OPENCODE_BACKEND_KEY;
+use cairn_models::discovery::{answered, Deadline, DiscoveryFailure};
 use cairn_models::types::catalog::{
     DiscoveredModel, DiscoveredReasoningEffort, Modalities, Modality, ModelPricing, Price,
     ServedVerb, Wire,
@@ -127,59 +128,26 @@ impl Protocol {
 }
 
 pub(crate) fn discover_models_blocking(
-    api_key: Option<&str>,
-) -> Result<Vec<DiscoveredModel>, String> {
-    let ids = fetch_subscription_model_ids(api_key)?;
-    let published = fetch_published_metadata()?;
+    deadline: Deadline,
+) -> Result<Vec<DiscoveredModel>, DiscoveryFailure> {
+    let ids = listing(SUBSCRIPTION_MODELS_URL, "catalog", deadline)?;
+    let ids = decode_subscription_model_ids(&ids).map_err(DiscoveryFailure::settled)?;
+    let published = listing(PUBLISHED_METADATA_URL, "metadata", deadline)?;
+    let published = decode_published_metadata(&published).map_err(DiscoveryFailure::settled)?;
     Ok(build_catalog(&ids, &published))
 }
 
-fn fetch_subscription_model_ids(api_key: Option<&str>) -> Result<Vec<String>, String> {
+fn listing(url: &str, what: &str, deadline: Deadline) -> Result<String, DiscoveryFailure> {
+    let what = format!("OpenCode Go model {what}");
     let client = cairn_tls::blocking_client_builder()
-        .timeout(DISCOVERY_TIMEOUT)
+        .timeout(deadline.cap(DISCOVERY_TIMEOUT)?)
         .build()
-        .map_err(|error| format!("OpenCode Go discovery client failed: {error}"))?;
-    let mut request = client.get(SUBSCRIPTION_MODELS_URL);
-    if let Some(api_key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
-        request = request.bearer_auth(api_key);
-    }
-    let response = request
-        .send()
-        .map_err(|error| format!("OpenCode Go model catalog request failed: {error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| format!("OpenCode Go model catalog body failed: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "OpenCode Go model catalog returned HTTP {}: {}",
-            status.as_u16(),
-            crate::backends::openai_compat::http::upstream_error_detail(&body)
-        ));
-    }
-    decode_subscription_model_ids(&body)
-}
-
-fn fetch_published_metadata() -> Result<HashMap<String, PublishedModel>, String> {
-    let client = cairn_tls::blocking_client_builder()
-        .timeout(DISCOVERY_TIMEOUT)
-        .build()
-        .map_err(|error| format!("OpenCode Go metadata client failed: {error}"))?;
-    let response = client
-        .get(PUBLISHED_METADATA_URL)
-        .send()
-        .map_err(|error| format!("OpenCode Go model metadata request failed: {error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| format!("OpenCode Go model metadata body failed: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "OpenCode Go model metadata returned HTTP {}",
-            status.as_u16()
-        ));
-    }
-    decode_published_metadata(&body)
+        .map_err(|error| DiscoveryFailure::transport(&format!("{what} client failed"), error))?;
+    answered(
+        &what,
+        client.get(url),
+        Some(crate::backends::openai_compat::http::upstream_error_detail),
+    )
 }
 
 #[doc(hidden)]

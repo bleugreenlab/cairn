@@ -45,6 +45,7 @@ fn a_registry_id_selects_the_tokenizer_of_its_repository() {
 #[test]
 fn a_503_means_no_model_loaded_not_a_dead_target() {
     let failure = classify(503, "no model loaded").unwrap_err();
+    assert!(failure.transient, "a model can still be loaded");
     assert_eq!(failure.state, TargetState::NoModelLoaded);
     assert_eq!(failure.detail.as_deref(), Some("no model loaded"));
 }
@@ -52,6 +53,7 @@ fn a_503_means_no_model_loaded_not_a_dead_target() {
 #[test]
 fn a_plain_text_401_classifies_without_parsing_the_body() {
     let failure = classify(401, "missing_or_malformed_credential").unwrap_err();
+    assert!(!failure.transient);
     assert_eq!(failure.state, TargetState::Unauthorized);
     assert_eq!(
         failure.detail.as_deref(),

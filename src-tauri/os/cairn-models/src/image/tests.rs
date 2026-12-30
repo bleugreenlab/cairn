@@ -788,6 +788,7 @@ fn provider(key: &str, models: Vec<DiscoveredModel>) -> CatalogProvider {
         }),
         serves: Vec::new(),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     }
 }

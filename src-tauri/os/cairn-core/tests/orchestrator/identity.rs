@@ -604,7 +604,10 @@ fi"#,
 
     let (models, error) = discover();
     assert!(models.is_empty(), "an ambient login is not a credential");
-    assert!(error.unwrap().contains("No Claude account is configured"));
+    assert!(error
+        .unwrap()
+        .message
+        .contains("No Claude account is configured"));
 
     let profile = orch
         .add_account(
@@ -616,7 +619,7 @@ fi"#,
         .unwrap();
     let (models, error) = discover();
     assert!(models.is_empty(), "a profile that is not signed in");
-    assert!(error.unwrap().contains("signed in"));
+    assert!(error.unwrap().message.contains("signed in"));
 
     TempHomes::new(orch.config_dir.join("claude-profiles")).sign_in(&profile.id);
     let (models, error) = discover();

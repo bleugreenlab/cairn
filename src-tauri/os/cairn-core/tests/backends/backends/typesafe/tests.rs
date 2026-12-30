@@ -26,11 +26,13 @@ fn the_listing_adds_an_unknown_alias_beside_the_declared_ids() {
 #[test]
 fn a_failed_listing_keeps_the_declared_models_and_says_why() {
     let (models, error) = assemble(Some(Err(
-        "TypeSafe rejected the API key (HTTP 401): bad key".to_string(),
+        cairn_models::discovery::DiscoveryFailure::settled(
+            "TypeSafe rejected the API key (HTTP 401): bad key",
+        ),
     )));
     assert_eq!(models.len(), 4);
     assert_eq!(
-        error.as_deref(),
+        error.as_ref().map(|error| error.message.as_str()),
         Some("TypeSafe rejected the API key (HTTP 401): bad key")
     );
 
@@ -38,5 +40,6 @@ fn a_failed_listing_keeps_the_declared_models_and_says_why() {
     assert_eq!(models.len(), 4);
     assert!(error
         .unwrap()
+        .message
         .starts_with("unreadable TypeSafe model listing"));
 }

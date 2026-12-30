@@ -73,6 +73,18 @@ const MODELS_USAGE_PROVIDER: KeySpec = KeySpec::new(
     "KEY — the installed provider to re-measure, e.g. claude, codex, openrouter",
 );
 
+const MODELS_CATALOG_ACTION: KeySpec = KeySpec::new(
+    "action",
+    KeyType::Str,
+    "refresh — run one installed provider's model discovery now and wait for its result",
+);
+
+const MODELS_CATALOG_PROVIDER: KeySpec = KeySpec::new(
+    "provider",
+    KeyType::Str,
+    "KEY — the installed provider whose models to discover again, e.g. openrouter, ollama, custom:<account id>",
+);
+
 const MODELS_ACCOUNT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
@@ -391,7 +403,7 @@ pub(crate) const MODELS_CATALOG_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsCatalog,
     uri_template: "cairn://models/catalog",
     name: "Model catalog",
-    description: "Every provider this workspace installed, in the order Settings → Providers lists them: its category, whether an account or host is configured, what model discovery last found (each model led by the provider/model pair that runs it, as a task's models entry or a thread's model, then its name, context window, pricing where the provider reports it with each price in its own unit, what the model takes in and gives out, and the verbs it serves with the wire each rides; or the discovery error), what the provider serves for any model it routes, and any model observed unable to serve a verb it declares, with why. The same catalog is what selection and context-window lookup read, so a model listed here is one an allotment can select.",
+    description: "Every provider this workspace installed, in the order Settings → Providers lists them: its category, whether an account or host is configured, what model discovery last found (each model led by the provider/model pair that runs it, as a task's models entry or a thread's model, then its name, context window, pricing where the provider reports it with each price in its own unit, what the model takes in and gives out, and the verbs it serves with the wire each rides; or the discovery error), what the provider serves for any model it routes, and any model observed unable to serve a verb it declares, with why. A provider whose discovery is running, or failed, says so, with the error and when Cairn retries it; a connection failure, timeout, rate limit or server error is retried until it succeeds, and any other failure waits for its cause to be fixed. Patch {action:\"refresh\", provider} to run one provider's discovery now. The same catalog is what selection and context-window lookup read, so a model listed here is one an allotment can select.",
     read_projections: &[
         ProjectionSpec { key: "format", values: "markdown (default) | json — filtered CatalogListing for providers, or CatalogModel array for models; both include live availability where reported (loaded, loadable with expectedLoadMs, or loading with expectedLoadMs and elapsedMs, in a named pool)" },
         ProjectionSpec { key: "view", values: "providers (default) | models — each model once under its canonical model id when known, otherwise provider/model, with every provider offering it" },
@@ -401,7 +413,14 @@ pub(crate) const MODELS_CATALOG_CONTRACT: ResourceContract = ResourceContract {
     ],
     related: &[RelatedSpec { label: "accounts behind each provider", kind: ResourceKind::ModelsAccounts, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[MODELS_CATALOG_ACTION, MODELS_CATALOG_PROVIDER],
+        optional: &[],
+        authority: Authority::Anyone,
+        label: "run one provider's model discovery now",
+        example: r#"write({changes:[{target:"cairn://models/catalog",mode:"patch",payload:{action:"refresh",provider:"openrouter"}}]})"#,
+    }],
 };
 
 pub(crate) const MODELS_DECIDE_CONTRACT: ResourceContract = ResourceContract {

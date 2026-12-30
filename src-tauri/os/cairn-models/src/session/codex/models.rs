@@ -1,3 +1,4 @@
+use crate::discovery::{Deadline, DiscoveryFailure};
 use crate::interface::session::Secret;
 use crate::types::catalog::{DiscoveredModel, DiscoveredReasoningEffort};
 use serde::Deserialize;
@@ -6,6 +7,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 struct DiscoveryHome(std::path::PathBuf);
 
@@ -19,11 +22,15 @@ struct DiscoveryChild(std::process::Child);
 
 const STDERR_TAIL_LINES: usize = 20;
 
+const SESSION_DISCOVERY_LIMIT: Duration = Duration::from_secs(60);
+
+const STDERR_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+
 // WHY: an undrained stderr pipe (16 KB on macOS) blocks the app-server's logging and stalls
 // discovery before its first answer.
 struct StderrTail(
     std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
-    Option<std::thread::JoinHandle<()>>,
+    Option<Receiver<()>>,
 );
 
 impl StderrTail {
@@ -33,7 +40,9 @@ impl StderrTail {
         ));
         let kept = lines.clone();
         let reader = stderr.map(|stderr| {
+            let (reading, ended) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
+                let _reading: Sender<()> = reading;
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     let Ok(mut kept) = kept.lock() else { return };
                     if kept.len() == STDERR_TAIL_LINES {
@@ -41,14 +50,16 @@ impl StderrTail {
                     }
                     kept.push_back(line);
                 }
-            })
+            });
+            ended
         });
         Self(lines, reader)
     }
 
-    fn finish(mut self) -> String {
-        if let Some(reader) = self.1.take() {
-            let _ = reader.join();
+    // WHY: a process the app-server left behind can hold this pipe open after it is killed.
+    fn finish(mut self, deadline: Deadline) -> String {
+        if let Some(ended) = self.1.take() {
+            let _ = ended.recv_timeout(deadline.remaining().min(STDERR_DRAIN_LIMIT));
         }
         self.0
             .lock()
@@ -105,24 +116,67 @@ pub(super) fn without_launch_credentials(mut command: Command) -> Command {
     command
 }
 
+#[derive(Debug)]
+pub struct CodexDiscovery {
+    pub models: Vec<DiscoveredModel>,
+    pub cache: Option<CodexModelsCache>,
+}
+
+#[derive(Debug)]
+pub struct CodexModelsCache(Vec<u8>);
+
+impl CodexModelsCache {
+    pub fn publish(&self, codex_home: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(codex_home)
+            .map_err(|error| format!("Failed to create Cairn Codex home: {error}"))?;
+        let failed =
+            |error: &dyn std::fmt::Display| format!("Failed to publish Codex model cache: {error}");
+        let mut staged =
+            tempfile::NamedTempFile::new_in(codex_home).map_err(|error| failed(&error))?;
+        staged.write_all(&self.0).map_err(|error| failed(&error))?;
+        staged
+            .persist(codex_home.join("models_cache.json"))
+            .map_err(|error| failed(&error))?;
+        Ok(())
+    }
+}
+
 pub fn discover_codex_models(
     codex_path: &str,
-    codex_home: &Path,
     login: Option<&Secret<Value>>,
     extra_env: &HashMap<String, String>,
-) -> Result<Vec<DiscoveredModel>, String> {
+    deadline: Deadline,
+) -> Result<CodexDiscovery, DiscoveryFailure> {
+    let secrets: Vec<&str> = login
+        .and_then(|login| login.expose().as_object())
+        .into_iter()
+        .flat_map(|fields| fields.values().filter_map(Value::as_str))
+        .collect();
+    list_models(codex_path, login, extra_env, deadline)
+        .map_err(|failure| failure.redacting(secrets))
+}
+
+fn list_models(
+    codex_path: &str,
+    login: Option<&Secret<Value>>,
+    extra_env: &HashMap<String, String>,
+    deadline: Deadline,
+) -> Result<CodexDiscovery, DiscoveryFailure> {
     let discovery_home = DiscoveryHome(std::env::temp_dir().join(format!(
         "cairn-codex-model-discovery-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     )));
-    std::fs::create_dir_all(&discovery_home.0)
-        .map_err(|error| format!("Failed to create Codex discovery home: {error}"))?;
+    std::fs::create_dir_all(&discovery_home.0).map_err(|error| {
+        DiscoveryFailure::settled(format!("Failed to create Codex discovery home: {error}"))
+    })?;
     std::fs::write(
         discovery_home.0.join("config.toml"),
         "[features]\napps = false\nshell_tool = false\nunified_exec = false\nmulti_agent = false\ncollab = false\nmulti_agent_v2 = false\n",
     )
-    .map_err(|error| format!("Failed to write Codex discovery config: {error}"))?;
+    .map_err(|error| {
+        DiscoveryFailure::settled(format!("Failed to write Codex discovery config: {error}"))
+    })?;
     let mut child = DiscoveryChild(
         without_launch_credentials(cairn_common::spawn::command(codex_path))
             .arg("app-server")
@@ -132,115 +186,152 @@ pub fn discover_codex_models(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to start Codex app-server: {}", e))?,
+            .map_err(|e| {
+                DiscoveryFailure::settled(format!("Failed to start Codex app-server: {e}"))
+            })?,
     );
 
-    let mut stdin = child
+    let stdin = child
         .0
         .stdin
         .take()
-        .ok_or_else(|| "Failed to capture Codex app-server stdin".to_string())?;
-    let stdout = child
-        .0
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture Codex app-server stdout".to_string())?;
-    let mut reader = BufReader::new(stdout);
+        .ok_or_else(|| DiscoveryFailure::settled("Failed to capture Codex app-server stdin"))?;
+    let stdout =
+        child.0.stdout.take().ok_or_else(|| {
+            DiscoveryFailure::settled("Failed to capture Codex app-server stdout")
+        })?;
+    let lines = stdout_lines(stdout);
+    let requests = stdin_writer(stdin);
     let mut stderr = Some(StderrTail::drain(child.0.stderr.take()));
 
-    send_message(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "cairn",
-                    "title": "Cairn",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "capabilities": {
-                    "experimentalApi": true,
-                }
+    let _ = requests.send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "cairn",
+                "title": "Cairn",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {
+                "experimentalApi": true,
             }
-        }),
-    )?;
-    send_message(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "initialized",
-            "params": {}
-        }),
-    )?;
+        }
+    }));
+    let _ = requests.send(json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    }));
     if let Some(login) = login {
-        send_message(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "account/login/start",
-                "params": login.expose()
-            }),
-        )?;
-        let Some(response) = read_response(&mut reader, 3)? else {
+        let _ = requests.send(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "account/login/start",
+            "params": login.expose()
+        }));
+        let Some(response) = read_response(&lines, 3, deadline)? else {
             return Err(exited_before(
                 &mut child,
                 &mut stderr,
                 "account/login/start",
+                deadline,
             ));
         };
         if let Some(error) = response.get("error") {
-            return Err(format!("Codex rejected the discovery login: {error}"));
+            return Err(DiscoveryFailure::settled(format!(
+                "Codex rejected the discovery login: {error}"
+            )));
         }
     }
-    send_message(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "model/list",
-            "params": {}
-        }),
-    )?;
+    let _ = requests.send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "model/list",
+        "params": {}
+    }));
 
-    let Some(response) = read_response(&mut reader, 2)? else {
-        return Err(exited_before(&mut child, &mut stderr, "model/list"));
+    let Some(response) = read_response(&lines, 2, deadline)? else {
+        return Err(exited_before(
+            &mut child,
+            &mut stderr,
+            "model/list",
+            deadline,
+        ));
     };
-    let result: CodexModelListResult = serde_json::from_value(
-        response
-            .get("result")
-            .cloned()
-            .ok_or_else(|| "Codex model/list response missing result".to_string())?,
-    )
-    .map_err(|e| format!("Failed to decode Codex model/list result: {}", e))?;
+    let result: CodexModelListResult =
+        serde_json::from_value(response.get("result").cloned().ok_or_else(|| {
+            DiscoveryFailure::transient(match response.get("error") {
+                Some(error) => format!("Codex model/list failed: {error}"),
+                None => "Codex model/list response missing result".to_string(),
+            })
+        })?)
+        .map_err(|e| {
+            DiscoveryFailure::settled(format!("Failed to decode Codex model/list result: {e}"))
+        })?;
     let _ = child.0.kill();
     let _ = child.0.wait();
-    finish_model_discovery(result, &discovery_home.0, codex_home)
+    finish_model_discovery(result, &discovery_home.0).map_err(DiscoveryFailure::settled)
 }
 
-fn send_message(stdin: &mut impl Write, message: &Value) -> Result<(), String> {
-    writeln!(stdin, "{}", message)
-        .and_then(|()| stdin.flush())
-        .map_err(|e| format!("Failed to write to Codex app-server stdin: {}", e))
-}
-
-fn read_response(reader: &mut impl BufRead, id: i64) -> Result<Option<Value>, String> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed reading Codex app-server output: {}", e))?;
-        if read == 0 {
-            return Ok(None);
+// WHY: an app-server that stops reading blocks a write once its pipe fills, so the writes
+// happen off the thread that watches the deadline.
+fn stdin_writer(mut stdin: std::process::ChildStdin) -> Sender<Value> {
+    let (send, requests) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for request in requests {
+            if writeln!(stdin, "{request}")
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                return;
+            }
         }
+    });
+    send
+}
+
+fn stdout_lines(stdout: std::process::ChildStdout) -> Receiver<std::io::Result<String>> {
+    let (sent, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let failed = line.is_err();
+            if sent.send(line).is_err() || failed {
+                return;
+            }
+        }
+    });
+    lines
+}
+
+fn read_response(
+    lines: &Receiver<std::io::Result<String>>,
+    id: i64,
+    deadline: Deadline,
+) -> Result<Option<Value>, DiscoveryFailure> {
+    loop {
+        let received = match deadline.remaining() {
+            Duration::ZERO => Err(RecvTimeoutError::Timeout),
+            remaining => lines.recv_timeout(remaining),
+        };
+        let line = match received {
+            Ok(line) => line.map_err(|e| {
+                DiscoveryFailure::transient(format!("Failed reading Codex app-server output: {e}"))
+            })?,
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(DiscoveryFailure::transient(
+                    "Codex app-server did not answer in time",
+                ))
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = serde_json::from_str(line.trim())
-            .map_err(|e| format!("Failed to parse Codex app-server output: {}", e))?;
+        let value: Value = serde_json::from_str(line.trim()).map_err(|e| {
+            DiscoveryFailure::settled(format!("Failed to parse Codex app-server output: {e}"))
+        })?;
         if value.get("id").and_then(Value::as_i64) == Some(id) {
             return Ok(Some(value));
         }
@@ -251,32 +342,33 @@ fn exited_before(
     child: &mut DiscoveryChild,
     stderr: &mut Option<StderrTail>,
     awaiting: &str,
-) -> String {
+    deadline: Deadline,
+) -> DiscoveryFailure {
     let _ = child.0.kill();
     let _ = child.0.wait();
-    let stderr = stderr.take().map(StderrTail::finish).unwrap_or_default();
-    if stderr.trim().is_empty() {
+    let stderr = stderr
+        .take()
+        .map(|stderr| stderr.finish(deadline))
+        .unwrap_or_default();
+    DiscoveryFailure::transient(if stderr.trim().is_empty() {
         format!("Codex app-server exited before answering {awaiting}")
     } else {
         format!(
             "Codex app-server exited before answering {awaiting}: {}",
-            stderr.trim()
+            crate::discovery::shown_body(&stderr)
         )
-    }
+    })
 }
 
 fn finish_model_discovery(
     result: CodexModelListResult,
     discovery_home: &Path,
-    codex_home: &Path,
-) -> Result<Vec<DiscoveredModel>, String> {
-    let discovered_cache = discovery_home.join("models_cache.json");
-    if discovered_cache.exists() {
-        std::fs::create_dir_all(codex_home)
-            .map_err(|error| format!("Failed to create Cairn Codex home: {error}"))?;
-        std::fs::copy(&discovered_cache, codex_home.join("models_cache.json"))
-            .map_err(|error| format!("Failed to publish Codex model cache: {error}"))?;
-    }
+) -> Result<CodexDiscovery, String> {
+    let cache = match std::fs::read(discovery_home.join("models_cache.json")) {
+        Ok(cache) => Some(CodexModelsCache(cache)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Failed to read Codex model cache: {error}")),
+    };
     let models = result
         .data
         .into_iter()
@@ -314,7 +406,7 @@ fn finish_model_discovery(
             tokenizer: None,
         })
         .collect();
-    Ok(models)
+    Ok(CodexDiscovery { models, cache })
 }
 
 pub fn refresh_codex_model_cache(
@@ -323,7 +415,19 @@ pub fn refresh_codex_model_cache(
     login: Option<&Secret<Value>>,
     extra_env: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let discovery = discover_codex_models(codex_path, codex_home, login, extra_env);
+    let discovery = discover_codex_models(
+        codex_path,
+        login,
+        extra_env,
+        Deadline::after(SESSION_DISCOVERY_LIMIT),
+    )
+    .map_err(|failure| failure.message)
+    .and_then(|found| {
+        if let Some(cache) = &found.cache {
+            cache.publish(codex_home)?;
+        }
+        Ok(found.models)
+    });
     let published_cache_exists = codex_home.join("models_cache.json").exists();
     resolve_cache_refresh(discovery, published_cache_exists)
 }
@@ -350,6 +454,18 @@ fn resolve_cache_refresh(
 mod tests {
     use super::*;
 
+    fn finished(
+        result: CodexModelListResult,
+        discovery_home: &Path,
+        codex_home: &Path,
+    ) -> Vec<DiscoveredModel> {
+        let found = finish_model_discovery(result, discovery_home).unwrap();
+        if let Some(cache) = &found.cache {
+            cache.publish(codex_home).unwrap();
+        }
+        found.models
+    }
+
     #[test]
     fn cacheless_model_list_publishes_no_session_catalog() {
         let home = tempfile::tempdir().unwrap();
@@ -358,7 +474,7 @@ mod tests {
             "id": "gpt-6-astra", "model": "gpt-6-astra", "displayName": "GPT-6-Astra"
         }]}))
         .unwrap();
-        let models = finish_model_discovery(result, home.path(), &published).unwrap();
+        let models = finished(result, home.path(), &published);
         assert_eq!(models.len(), 1);
         assert!(!published.join("models_cache.json").exists());
         let error = resolve_cache_refresh(Ok(models), false).unwrap_err();
@@ -374,7 +490,7 @@ mod tests {
             {"id": "gpt-6-luna", "model": "gpt-6-luna"}
         ]}))
         .unwrap();
-        let models = finish_model_discovery(result, home.path(), home.path()).unwrap();
+        let models = finished(result, home.path(), home.path());
         assert_eq!(
             models
                 .iter()
@@ -401,7 +517,7 @@ mod tests {
             "supportedReasoningEfforts": [{"reasoningEffort": "high"}]
         }]}))
         .unwrap();
-        let models = finish_model_discovery(result, home.path(), published.path()).unwrap();
+        let models = finished(result, home.path(), published.path());
         let astra: Vec<_> = models
             .iter()
             .filter(|model| model.model == "gpt-6-astra")
@@ -420,12 +536,11 @@ mod tests {
         let published = home.path().join("published");
         let cache = r#"{"models":[{"slug":"gpt-6-astra"}]}"#;
         std::fs::write(home.path().join("models_cache.json"), cache).unwrap();
-        let models = finish_model_discovery(
+        let models = finished(
             serde_json::from_value(json!({"data": []})).unwrap(),
             home.path(),
             &published,
-        )
-        .unwrap();
+        );
         assert_eq!(
             std::fs::read_to_string(published.join("models_cache.json")).unwrap(),
             cache
@@ -525,11 +640,53 @@ done
     fn rejected_discovery_login_fails_discovery() {
         let bin = tempfile::tempdir().unwrap();
         let codex = scripted_app_server(bin.path());
-        let home = tempfile::tempdir().unwrap();
         let env = HashMap::from([("FAKE_LOGIN".to_string(), "reject".to_string())]);
         let login = Secret::new(json!({}));
-        let error = discover_codex_models(&codex, home.path(), Some(&login), &env).unwrap_err();
-        assert!(error.contains("invalid tokens"), "{error}");
+        let error = discover_codex_models(
+            &codex,
+            Some(&login),
+            &env,
+            Deadline::after(Duration::from_secs(20)),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("invalid tokens"), "{error}");
+        assert!(!error.transient, "a refused login is not retried");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_that_stops_reading_or_leaves_a_pipe_open_is_ended_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let login = Secret::new(json!({"apiKey": "k".repeat(1 << 20)}));
+        for (script, expected) in [
+            ("exec sleep 30", "did not answer in time"),
+            (
+                "sleep 30 </dev/null >/dev/null &",
+                "exited before answering",
+            ),
+            (
+                "while :; do echo '{\"method\":\"noise\"}'; done",
+                "did not answer in time",
+            ),
+        ] {
+            let bin = tempfile::tempdir().unwrap();
+            let codex = bin.path().join("codex");
+            std::fs::write(&codex, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = std::time::Instant::now();
+            let error = discover_codex_models(
+                &codex.to_string_lossy(),
+                Some(&login),
+                &HashMap::new(),
+                Deadline::after(Duration::from_secs(1)),
+            )
+            .unwrap_err();
+            assert!(
+                error.transient && error.message.contains(expected),
+                "{script}: {error}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(15), "{script}");
+        }
     }
 
     #[test]

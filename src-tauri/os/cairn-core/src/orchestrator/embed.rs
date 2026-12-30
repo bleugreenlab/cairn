@@ -9,9 +9,7 @@ use cairn_models::interface::embed::{
     EmbedCall, EmbedError, EmbedRequest, EmbedRoute, Embeddings, Purpose, Width, EMBED_TIMEOUT,
 };
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
-use cairn_models::interface::{
-    Catalog, CatalogProvider, ModelScope, Models, NoOffer, SelectedOffer,
-};
+use cairn_models::interface::{Catalog, CatalogProvider, ModelScope, Models, SelectedOffer};
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::types::catalog::{
     self, DiscoveredModel, Modalities, Modality, ProviderModelCatalog, ServedVerb, Verb, Wire,
@@ -409,6 +407,7 @@ pub fn cairn_gateway_provider() -> CatalogProvider {
         }),
         serves: Vec::new(),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     }
 }
@@ -1037,12 +1036,7 @@ impl Orchestrator {
             let lead = "Name the model to embed with (a catalog id, or provider/model): this door never chooses one, because vectors are only comparable within one model";
             let offers = embed_offers_named(&catalog);
             return Err(if offers.is_empty() {
-                let nothing = NoOffer {
-                    verb: VerbKind::Embed,
-                    requested: None,
-                    detail: None,
-                    ambiguous: false,
-                };
+                let nothing = catalog.nothing_serves(VerbKind::Embed);
                 format!("{lead}. {nothing}")
             } else {
                 format!("{lead}; offers that serve embed: {offers}.")

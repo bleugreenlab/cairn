@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
-use cairn_models::interface::{Catalog, ModelScope, Models, NoOffer, OfferQuery};
+use cairn_models::interface::{Catalog, ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::types::usage::MeteredUsage;
 use serde_json::Value;
@@ -188,12 +188,7 @@ impl Orchestrator {
             let lead = "Name the model to complete with (a catalog id or provider/model): this door never chooses one";
             let offers = complete_offers_named(&catalog);
             return Err(if offers.is_empty() {
-                let nothing = NoOffer {
-                    verb: VerbKind::Complete,
-                    requested: None,
-                    detail: None,
-                    ambiguous: false,
-                };
+                let nothing = catalog.nothing_serves(VerbKind::Complete);
                 format!("{lead}. {nothing}")
             } else {
                 format!("{lead}; offers that serve complete: {offers}.")

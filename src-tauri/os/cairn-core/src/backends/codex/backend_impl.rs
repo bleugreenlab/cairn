@@ -6,6 +6,7 @@ use crate::backends::run_state::{
 };
 use crate::credentials::CodexAuth;
 use crate::credentials::RoutedProvider;
+use crate::orchestrator::catalog_discovery::Discovered;
 use crate::orchestrator::session::{
     assemble_prompt_segments, base_instructions_from_segments,
     developer_instructions_from_segments, insert_error_event, persist_system_prompt_event,
@@ -13,7 +14,9 @@ use crate::orchestrator::session::{
 };
 use crate::orchestrator::Orchestrator;
 use cairn_models::codex::token_requests::renew_for_launch;
+use cairn_models::codex::tokens::CodexRefreshFailureKind;
 use cairn_models::codex::tokens::{find_codex_oauth_account_id, CodexAuthState};
+use cairn_models::discovery::{Deadline, DiscoveryFailure};
 use cairn_models::interface::session::{
     Cli, CodexModels, CodexNativeTools, CodexResumeLaunch, CodexServer, CodexSpec, CodexToolScope,
     NativeGoal, ProviderSpec, Secret, SecretEnv, ServerLaunch, SessionError, SessionEvents,
@@ -21,7 +24,9 @@ use cairn_models::interface::session::{
 };
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::ManagedToolStatus;
-use cairn_models::session::codex::models::discover_codex_models;
+use cairn_models::session::codex::models::{
+    discover_codex_models, CodexDiscovery, CodexModelsCache,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -84,54 +89,80 @@ fn resolve_codex_cli(
     crate::orchestrator::models::resolve_managed_cli(orch, host, Cli::Codex, run_id, session_id)
 }
 
-pub(crate) fn discover_catalog_blocking(
-    orch: &Orchestrator,
-) -> (Vec<DiscoveredModel>, Option<String>) {
-    let codex = &orch.models_runtime().managed.codex;
-    let discovered = (|| {
-        let Some(installed) = codex.installed() else {
-            return Err(match codex.status() {
-                ManagedToolStatus::Failed(refusal) => refusal,
-                ManagedToolStatus::Installing { .. } => {
-                    "Cairn is installing Codex; its models appear once the install finishes."
-                        .to_string()
-                }
-                _ => "Codex is not installed. Install it in its provider section.".to_string(),
-            });
-        };
-        let _guard = CODEX_START_LOCK
-            .lock()
-            .map_err(|_| "Codex start lock poisoned".to_string())?;
-        let auth = orch
-                .get_identity()
-                .and_then(|identity| identity.codex_auth)
-                .ok_or_else(|| "Codex models are not discovered yet. Sign in to Codex or add an OpenAI API key in Settings → Providers.".to_string())?;
-        let (state, _) = codex_oauth_state(orch, &auth)?;
-        let login = codex_login(orch, &auth, state.as_ref())?;
-        let models = discover_codex_models(
-            &installed.path.to_string_lossy(),
-            &super::cairn_codex_home(),
-            login.as_ref(),
-            &HashMap::new(),
-        )?;
-        if models.is_empty() {
-            return Err("Codex models are not discovered yet: the signed-in model/list returned no models. Retry discovery in Settings → Providers.".to_string());
+pub(crate) fn discover_catalog_blocking(orch: &Orchestrator, deadline: Deadline) -> Discovered {
+    match discover_signed_in(orch, deadline) {
+        Ok(mut found) => {
+            found.models.extend(CodexBackend.declared_models());
+            Discovered {
+                once_accepted: found
+                    .cache
+                    .map(|cache| Box::new(move || publish_models_cache(&cache)) as _),
+                ..(found.models, None).into()
+            }
         }
-        Ok(models)
-    })();
-    match discovered {
-        Ok(mut models) => {
-            models.extend(CodexBackend.declared_models());
-            (models, None)
-        }
-        Err(error) => (Vec::new(), Some(error)),
+        Err(failure) => (Vec::new(), Some(failure)).into(),
     }
+}
+
+// WHY: a launch refreshes and reads this cache under the start lock with its own login, so
+// discovery leaves it alone while one is under way.
+fn publish_models_cache(cache: &CodexModelsCache) {
+    let Ok(_guard) = CODEX_START_LOCK.try_lock() else {
+        return;
+    };
+    if let Err(error) = cache.publish(&super::cairn_codex_home()) {
+        log::warn!("models: {error}");
+    }
+}
+
+fn discover_signed_in(
+    orch: &Orchestrator,
+    deadline: Deadline,
+) -> Result<CodexDiscovery, DiscoveryFailure> {
+    let codex = &orch.models_runtime().managed.codex;
+    let Some(installed) = codex.installed() else {
+        return Err(DiscoveryFailure::settled(match codex.status() {
+            ManagedToolStatus::Failed(refusal) => refusal,
+            ManagedToolStatus::Installing { .. } => {
+                "Cairn is installing Codex; its models appear once the install finishes."
+                    .to_string()
+            }
+            _ => "Codex is not installed. Install it in its provider section.".to_string(),
+        }));
+    };
+    let auth = orch
+        .get_identity()
+        .and_then(|identity| identity.codex_auth)
+        .ok_or_else(|| {
+            DiscoveryFailure::settled("Codex models are not discovered yet. Sign in to Codex or add an OpenAI API key in Settings → Providers.")
+        })?;
+    let (state, _) = renewed_oauth_state(orch, &auth)?;
+    let login = codex_login(orch, &auth, state.as_ref()).map_err(DiscoveryFailure::settled)?;
+    let found = discover_codex_models(
+        &installed.path.to_string_lossy(),
+        login.as_ref(),
+        &HashMap::new(),
+        deadline,
+    )?;
+    if found.models.is_empty() {
+        return Err(DiscoveryFailure::transient(
+            "Codex models are not discovered yet: the signed-in model/list returned no models",
+        ));
+    }
+    Ok(found)
 }
 
 type CodexOAuth = (Option<Arc<Mutex<CodexAuthState>>>, Option<String>);
 
 #[doc(hidden)]
 pub fn codex_oauth_state(orch: &Orchestrator, auth: &CodexAuth) -> Result<CodexOAuth, String> {
+    renewed_oauth_state(orch, auth).map_err(|failure| failure.message)
+}
+
+fn renewed_oauth_state(
+    orch: &Orchestrator,
+    auth: &CodexAuth,
+) -> Result<CodexOAuth, DiscoveryFailure> {
     let CodexAuth::OAuthToken(json) = auth else {
         return Ok((None, None));
     };
@@ -139,10 +170,12 @@ pub fn codex_oauth_state(orch: &Orchestrator, auth: &CodexAuth) -> Result<CodexO
         .get_credential_store()
         .and_then(|store| find_codex_oauth_account_id(&store, json));
     let state = CodexAuthState::new_for_account(orch, json, account_id.clone())
-        .map_err(|e| format!("Invalid Codex OAuth tokens: {}", e))?;
+        .map_err(|e| DiscoveryFailure::settled(format!("Invalid Codex OAuth tokens: {e}")))?;
     let state = Arc::new(Mutex::new(state));
-    renew_for_launch(orch, orch.subscriptions(), &state)
-        .map_err(|failure| failure.operator_message())?;
+    renew_for_launch(orch, orch.subscriptions(), &state).map_err(|failure| DiscoveryFailure {
+        transient: failure.kind != CodexRefreshFailureKind::Unrecoverable,
+        ..DiscoveryFailure::settled(failure.operator_message())
+    })?;
     Ok((Some(state), account_id))
 }
 

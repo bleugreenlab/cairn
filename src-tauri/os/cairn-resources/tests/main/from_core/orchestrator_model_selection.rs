@@ -329,6 +329,7 @@ fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
             cairn_models::types::catalog::Wire::OpenAiChatCompletions,
         ),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     };
     catalog

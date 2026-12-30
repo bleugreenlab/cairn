@@ -1213,6 +1213,7 @@ fn provider(account: &str, models: Vec<DiscoveredModel>) -> CatalogProvider {
         descriptor,
         serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     }
 }

@@ -1,5 +1,6 @@
 use super::CustomProviderConfig;
 use crate::credentials::{CustomModelPolicy, CustomProtocol};
+use cairn_models::discovery::{answered, DiscoveryFailure};
 use cairn_models::embed::{families, local_server_limits};
 use cairn_models::interface::speak;
 use cairn_models::types::catalog::{
@@ -8,7 +9,6 @@ use cairn_models::types::catalog::{
 use cairn_models::types::embedding::EmbeddingCapabilities;
 use cairn_models::types::tokenizers::tokenizer_for;
 use serde::Deserialize;
-use std::error::Error;
 use std::time::Duration;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,7 +34,9 @@ pub struct ModelEntry {
 }
 
 #[doc(hidden)]
-pub fn discover_blocking(config: &CustomProviderConfig) -> (Vec<DiscoveredModel>, Option<String>) {
+pub fn discover_blocking(
+    config: &CustomProviderConfig,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     if config.protocol.is_speech() {
         return discover_speech(config);
     }
@@ -146,7 +148,7 @@ pub fn listed_model(config: &CustomProviderConfig, entry: ModelEntry) -> Offered
     offer
 }
 
-fn listed(config: &CustomProviderConfig) -> (Vec<Offered>, Option<String>) {
+fn listed(config: &CustomProviderConfig) -> (Vec<Offered>, Option<DiscoveryFailure>) {
     match &config.models {
         CustomModelPolicy::Explicit { ids } => (
             ids.iter()
@@ -178,7 +180,9 @@ struct ElevenLabsModel {
     can_do_text_to_speech: Option<bool>,
 }
 
-fn discover_speech(config: &CustomProviderConfig) -> (Vec<DiscoveredModel>, Option<String>) {
+fn discover_speech(
+    config: &CustomProviderConfig,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     let declared: &[String] = match &config.models {
         CustomModelPolicy::Explicit { ids } => ids,
         CustomModelPolicy::Discover => &[],
@@ -188,7 +192,7 @@ fn discover_speech(config: &CustomProviderConfig) -> (Vec<DiscoveredModel>, Opti
         Err(error) if declared.is_empty() => (Vec::new(), Some(error)),
         Err(error) => (
             Vec::new(),
-            Some(format!("{error}; the declared models are still offered")),
+            Some(error.reworded(|error| format!("{error}; the declared models are still offered"))),
         ),
     };
     for id in declared {
@@ -199,11 +203,15 @@ fn discover_speech(config: &CustomProviderConfig) -> (Vec<DiscoveredModel>, Opti
     (models, error)
 }
 
-fn fetch_speech(config: &CustomProviderConfig) -> Result<Vec<DiscoveredModel>, String> {
+fn fetch_speech(config: &CustomProviderConfig) -> Result<Vec<DiscoveredModel>, DiscoveryFailure> {
     let body = listing(config)?;
     let found: Vec<DiscoveredModel> = match config.protocol {
         CustomProtocol::ElevenLabs => serde_json::from_str::<Vec<ElevenLabsModel>>(&body)
-            .map_err(|error| format!("model listing was not an ElevenLabs model list: {error}"))?
+            .map_err(|error| {
+                DiscoveryFailure::settled(format!(
+                    "model listing was not an ElevenLabs model list: {error}"
+                ))
+            })?
             .into_iter()
             .filter(|entry| entry.can_do_text_to_speech == Some(true))
             .map(|entry| {
@@ -216,7 +224,11 @@ fn fetch_speech(config: &CustomProviderConfig) -> Result<Vec<DiscoveredModel>, S
             })
             .collect(),
         _ => serde_json::from_str::<ModelsResponse>(&body)
-            .map_err(|error| format!("model listing was not an OpenAI model list: {error}"))?
+            .map_err(|error| {
+                DiscoveryFailure::settled(format!(
+                    "model listing was not an OpenAI model list: {error}"
+                ))
+            })?
             .data
             .into_iter()
             .filter(|entry| speak::recognises(config.wire(), &entry.id))
@@ -224,26 +236,30 @@ fn fetch_speech(config: &CustomProviderConfig) -> Result<Vec<DiscoveredModel>, S
             .collect(),
     };
     if found.is_empty() {
-        return Err(
-            "the endpoint listed no speech model Cairn recognises; list its model ids".to_string(),
-        );
+        return Err(DiscoveryFailure::settled(
+            "the endpoint listed no speech model Cairn recognises; list its model ids",
+        ));
     }
     Ok(found)
 }
 
-fn fetch(config: &CustomProviderConfig) -> Result<Vec<ModelEntry>, String> {
+fn fetch(config: &CustomProviderConfig) -> Result<Vec<ModelEntry>, DiscoveryFailure> {
     match config.protocol {
         CustomProtocol::Decisions => {
-            return Err("a Decisions provider lists its models explicitly".to_string())
+            return Err(DiscoveryFailure::settled(
+                "a Decisions provider lists its models explicitly",
+            ))
         }
         CustomProtocol::OpenAiImages => {
-            return Err("an OpenAI Images provider lists its models explicitly".to_string())
+            return Err(DiscoveryFailure::settled(
+                "an OpenAI Images provider lists its models explicitly",
+            ))
         }
         CustomProtocol::OpenAiChatCompletions
         | CustomProtocol::OpenAiSpeech
         | CustomProtocol::ElevenLabs => {}
     }
-    decode_listing(&listing(config)?)
+    decode_listing(&listing(config)?).map_err(DiscoveryFailure::settled)
 }
 
 #[doc(hidden)]
@@ -259,29 +275,18 @@ pub fn decode_listing(body: &str) -> Result<Vec<ModelEntry>, String> {
     Ok(parsed.data)
 }
 
-#[doc(hidden)]
-pub fn listing(config: &CustomProviderConfig) -> Result<String, String> {
+fn listing(config: &CustomProviderConfig) -> Result<String, DiscoveryFailure> {
     let client = cairn_tls::blocking_client_builder()
         .connect_timeout(DISCOVERY_TIMEOUT)
         .timeout(DISCOVERY_TIMEOUT)
         .build()
-        .map_err(|error| with_causes("client failed", &error))?;
+        .map_err(|error| DiscoveryFailure::transport("client failed", error))?;
     let mut request = client.get(config.models_url());
     for (name, value) in &config.headers {
         request = request.header(name, value);
     }
-    let response = request
-        .send()
-        .map_err(|error| with_causes("model listing failed", &error))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| with_causes("model listing body failed", &error))?;
-    if !status.is_success() {
-        // WHY: Discovery errors surface in settings, and a rejected credential can be echoed in the response body.
-        return Err(format!("model listing returned HTTP {}", status.as_u16()));
-    }
-    Ok(body)
+    // WHY: Discovery errors surface in settings, and a rejected credential can be echoed in the response body.
+    answered("model listing", request, None)
 }
 
 #[doc(hidden)]
@@ -322,14 +327,4 @@ pub fn model(
         availability_by_verb: Default::default(),
         tokenizer,
     }
-}
-
-fn with_causes(context: &str, error: &dyn Error) -> String {
-    let mut message = format!("{context}: {error}");
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(&format!(": {cause}"));
-        source = cause.source();
-    }
-    message
 }

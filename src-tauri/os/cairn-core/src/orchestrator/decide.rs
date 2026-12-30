@@ -13,9 +13,7 @@ use cairn_models::interface::decide::{
     decide_needs, read_from_chat, DecideRequest, DecisionCall, DecisionRoute,
 };
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
-use cairn_models::interface::{
-    Catalog, ModelScope, Models, NoOffer, OfferQuery, SelectedOffer, Unable,
-};
+use cairn_models::interface::{Catalog, ModelScope, Models, OfferQuery, SelectedOffer, Unable};
 use cairn_models::types::catalog::{VerbKind, Wire};
 use cairn_models::types::decision::DecideNeeds;
 use cairn_models::types::usage::{BillingUnit, Charge};
@@ -1047,12 +1045,7 @@ impl Orchestrator {
         let lead = "Name the model to decide with (a catalog id, or `model` with `provider`): this door never chooses one";
         let alternatives = alternatives(&catalog, questions, &question_needs(questions));
         Ok(if alternatives.is_empty() {
-            let nothing = NoOffer {
-                verb: VerbKind::Decide,
-                requested: None,
-                detail: None,
-                ambiguous: false,
-            };
+            let nothing = catalog.nothing_serves(VerbKind::Decide);
             format!("{lead}. {nothing}")
         } else {
             format!("{lead}; offers that serve decide: {alternatives}.")

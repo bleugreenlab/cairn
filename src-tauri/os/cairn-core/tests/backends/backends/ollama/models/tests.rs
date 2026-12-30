@@ -170,19 +170,26 @@ fn reports_empty_host_configuration() {
 
 #[test]
 fn aggregates_host_labels_for_discovery_errors() {
-    let (models, error) = discover_hosts_with_errors(vec![
-        ("a".into(), "Studio".into(), "://invalid-a".into()),
-        ("b".into(), "Laptop".into(), "://invalid-b".into()),
-    ]);
+    let (models, error) = discover_hosts_with_errors(
+        vec![
+            ("a".into(), "Studio".into(), "://invalid-a".into()),
+            ("b".into(), "Laptop".into(), "://invalid-b".into()),
+        ],
+        limit(),
+    );
     assert!(models.is_empty());
     error.expect("host errors");
 }
 
+fn limit() -> cairn_models::discovery::Deadline {
+    cairn_models::discovery::Deadline::after(std::time::Duration::from_secs(20))
+}
+
 fn discover_hosts(hosts: Vec<(String, String, String)>) -> Result<Vec<DiscoveredModel>, String> {
-    let (models, error) = discover_hosts_with_errors(hosts);
+    let (models, error) = discover_hosts_with_errors(hosts, limit());
     if models.is_empty() {
         if let Some(error) = error {
-            return Err(error);
+            return Err(error.message);
         }
     }
     Ok(models)

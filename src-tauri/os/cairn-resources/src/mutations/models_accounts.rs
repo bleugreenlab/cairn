@@ -238,23 +238,28 @@ fn refresh_provider(
     orch: &Orchestrator,
     provider: Option<&str>,
 ) -> Result<ModelAccountChange, String> {
+    installed_provider(orch, provider, "re-measure")
+        .map(|backend| ModelAccountChange::RefreshProvider { backend })
+}
+
+pub(crate) fn installed_provider(
+    orch: &Orchestrator,
+    provider: Option<&str>,
+    purpose: &str,
+) -> Result<String, String> {
     let catalog = Models::catalog(orch, &ModelScope::workspace())?;
     let installed: Vec<String> = catalog
         .installed()
         .map(|provider| provider.descriptor.key.to_string())
         .collect();
     match provider {
-        Some(key) if installed.iter().any(|installed| installed == key) => {
-            Ok(ModelAccountChange::RefreshProvider {
-                backend: key.to_string(),
-            })
-        }
+        Some(key) if installed.iter().any(|installed| installed == key) => Ok(key.to_string()),
         Some(key) => Err(format!(
             "No installed provider '{key}'. Installed: {}.",
             installed.join(", ")
         )),
         None => Err(format!(
-            "payload.provider is required: the installed provider to re-measure ({}).",
+            "payload.provider is required: the installed provider to {purpose} ({}).",
             installed.join(", ")
         )),
     }

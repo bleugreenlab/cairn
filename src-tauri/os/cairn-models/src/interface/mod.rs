@@ -53,11 +53,36 @@ pub struct CatalogProvider {
     pub descriptor: ProviderDescriptor,
     pub installed: bool,
     pub models: Option<ProviderModelCatalog>,
+    pub discovery: Option<DiscoveryActivity>,
     pub serves: Vec<ServedVerb>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unable: Vec<Unable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alias_resolutions: Vec<AliasResolution>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum DiscoveryActivity {
+    Running,
+    Retrying { at: i64 },
+}
+
+struct DiscoveryGap {
+    detail: String,
+    empty: bool,
+    failed: bool,
+}
+
+pub fn rediscover_call(provider: &str) -> String {
+    format!("patch cairn://models/catalog with {{action:\"refresh\", provider:\"{provider}\"}}")
+}
+
+fn rediscover_fix(provider: &str) -> String {
+    format!(
+        "To run {provider}'s discovery now, {}, or refresh its models in Settings → Providers.",
+        rediscover_call(provider)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -86,8 +111,14 @@ impl CatalogProvider {
             return Ok(served);
         }
         let key = self.descriptor.key.as_ref();
+        let gap = self
+            .discovery_gap(verb)
+            .filter(|_| self.discovered(model).is_none());
+        let fix = gap.as_ref().map(|_| rediscover_fix(key));
         let detail = if let Some(why) = self.unable_to(model, verb) {
             format!("'{model}' on {key} {why}")
+        } else if let Some(gap) = gap {
+            gap.detail
         } else if self.discovered(model).is_none() && best(&self.serves, verb).is_none() {
             format!(
                 "{key} has not listed '{model}' and serves nothing for a model it has not \
@@ -110,6 +141,56 @@ impl CatalogProvider {
             requested: Some(model.to_string()),
             detail: Some(detail),
             ambiguous: false,
+            fix,
+        })
+    }
+
+    pub fn awaits_discovery(&self, verb: VerbKind) -> bool {
+        self.discovery_gap(verb).is_some_and(|gap| gap.empty)
+    }
+
+    fn discovery_gap(&self, verb: VerbKind) -> Option<DiscoveryGap> {
+        let key = self.descriptor.key.as_ref();
+        let found = self.models.as_ref();
+        let error = found.and_then(|found| found.error.as_deref());
+        let empty = found.is_none_or(|found| {
+            found.models.is_empty()
+                || (found.refreshed_at.is_none() && error.is_some())
+                // WHY: Codex declares its image offer apart from its
+                // conversation inventory, so a listing with no
+                // conversation model is not a discovered catalog.
+                || (key == "codex"
+                    && matches!(verb, VerbKind::Session | VerbKind::Complete)
+                    && !found.models.iter().any(|model| {
+                        best(model.serves.as_deref().unwrap_or(&self.serves), verb).is_some()
+                    }))
+        });
+        if !empty && error.is_none() {
+            return None;
+        }
+        let next = match self.discovery {
+            Some(DiscoveryActivity::Running) => "; discovery is running now".to_string(),
+            Some(DiscoveryActivity::Retrying { at }) => format!(
+                "; Cairn retries it at {}",
+                chrono::DateTime::from_timestamp(at, 0)
+                    .map(|at| at.format("%H:%M:%S UTC").to_string())
+                    .unwrap_or_else(|| at.to_string())
+            ),
+            None => String::new(),
+        };
+        let detail = match error.map(|error| error.trim_end_matches('.')) {
+            None => format!("{key}'s catalog is not discovered yet{next}"),
+            Some(error) if empty => {
+                format!("{key} is installed, but its model discovery failed: {error}{next}")
+            }
+            Some(error) => format!(
+                "{key}'s last model refresh failed, so its list may be out of date: {error}{next}"
+            ),
+        };
+        Some(DiscoveryGap {
+            detail,
+            empty,
+            failed: error.is_some(),
         })
     }
 
@@ -140,6 +221,7 @@ impl CatalogProvider {
             serves: self.serves.clone(),
             unable: self.unable.clone(),
             discovered: self.models.as_ref().map_or(0, |found| found.models.len()),
+            discovery: self.discovery,
             catalog,
         }
     }
@@ -207,6 +289,7 @@ pub struct ListedProvider {
     pub unable: Vec<Unable>,
     pub catalog: Option<ProviderModelCatalog>,
     pub discovered: usize,
+    pub discovery: Option<DiscoveryActivity>,
 }
 
 fn kinds(serves: &[ServedVerb]) -> Vec<VerbKind> {
@@ -345,6 +428,7 @@ pub struct NoOffer {
     pub requested: Option<String>,
     pub detail: Option<String>,
     pub ambiguous: bool,
+    pub fix: Option<String>,
 }
 
 impl fmt::Display for NoOffer {
@@ -361,7 +445,11 @@ impl fmt::Display for NoOffer {
         if let Some(detail) = &self.detail {
             write!(f, ": {detail}")?;
         }
-        write!(f, ". {}", fixes(self.verb))
+        write!(
+            f,
+            ". {}",
+            self.fix.as_deref().unwrap_or_else(|| fixes(self.verb))
+        )
     }
 }
 
@@ -455,6 +543,7 @@ fn agy_effort_slug_refusal(
             id = spec.id
         )),
         ambiguous: false,
+        fix: None,
     })
 }
 
@@ -558,6 +647,7 @@ pub fn ambiguous(verb: VerbKind, requested: &str, capable: &[SelectedOffer]) -> 
         requested: Some(requested.to_string()),
         detail: Some(detail),
         ambiguous: true,
+        fix: None,
     })
 }
 
@@ -707,6 +797,7 @@ impl Catalog {
                 requested: None,
                 detail: Some("an edit names the model it pins".to_string()),
                 ambiguous: false,
+                fix: None,
             });
         };
         let models = self.models();
@@ -820,14 +911,66 @@ impl Catalog {
                     requested: Some(requested.to_string()),
                     detail: Some(detail),
                     ambiguous: true,
+                    fix: None,
                 })
             }
         }
     }
 
+    fn unlisted(&self, query: &OfferQuery<'_>, requested: &str) -> (String, Option<String>) {
+        let nothing = format!("no installed provider offers '{requested}'");
+        if let Some(provider) = self.qualified_by(requested).0.or(query.provider) {
+            let gap = self
+                .provider(provider)
+                .and_then(|known| known.discovery_gap(query.verb));
+            return match gap {
+                Some(gap) if gap.empty && gap.failed => {
+                    (gap.detail, Some(rediscover_fix(provider)))
+                }
+                Some(gap) => (
+                    format!("{nothing}; {}", gap.detail),
+                    Some(rediscover_fix(provider)),
+                ),
+                None => (nothing, None),
+            };
+        }
+        let (failed, fix) = self.failed_discoveries(query);
+        let detail = std::iter::once(nothing)
+            .chain(failed)
+            .collect::<Vec<_>>()
+            .join("; ");
+        (detail, fix)
+    }
+
+    fn failed_discoveries(&self, query: &OfferQuery<'_>) -> (Vec<String>, Option<String>) {
+        let failed: Vec<(&str, String)> = self
+            .installed()
+            .filter(|provider| query.admits_provider(&provider.descriptor.key))
+            .filter_map(|provider| {
+                let gap = provider
+                    .discovery_gap(query.verb)
+                    .filter(|gap| gap.failed)?;
+                Some((provider.descriptor.key.as_ref(), gap.detail))
+            })
+            .collect();
+        let fix = failed.first().map(|(provider, _)| rediscover_fix(provider));
+        (failed.into_iter().map(|(_, detail)| detail).collect(), fix)
+    }
+
+    pub fn nothing_serves(&self, verb: VerbKind) -> NoOffer {
+        let (failed, fix) = self.failed_discoveries(&OfferQuery::new(verb));
+        NoOffer {
+            verb,
+            requested: None,
+            detail: (!failed.is_empty()).then(|| failed.join("; ")),
+            ambiguous: false,
+            fix,
+        }
+    }
+
     fn unoffered(&self, query: &OfferQuery<'_>, requested: &str) -> NoOffer {
         const NAMES_IN_REFUSAL: usize = 12;
-        let mut detail = format!("no installed provider offers '{requested}'");
+        let (mut detail, fix) = self.unlisted(query, requested);
         let provider = self.qualified_by(requested).0.or(query.provider);
         if let Some(provider) = provider {
             let offers = self.candidates(&OfferQuery {
@@ -836,31 +979,6 @@ impl Catalog {
                 ..*query
             });
             let names = self.request_names(&offers);
-            if names.is_empty()
-                && self.installed().any(|known| {
-                    known.descriptor.key == provider
-                        && known.models.as_ref().is_none_or(|catalog| {
-                            catalog.models.is_empty()
-                                || catalog.refreshed_at.is_none()
-                                // WHY: Codex declares its image offer apart from its
-                                // conversation inventory, so a listing with no
-                                // conversation model is not a discovered catalog.
-                                || (provider == "codex"
-                                    && matches!(query.verb, VerbKind::Session | VerbKind::Complete)
-                                    && !catalog.models.iter().any(|model| {
-                                        best(
-                                            model.serves.as_deref().unwrap_or(&known.serves),
-                                            query.verb,
-                                        )
-                                        .is_some()
-                                    }))
-                        })
-                })
-            {
-                detail.push_str(&format!(
-                    "; {provider}'s catalog is not discovered yet; wait for discovery or retry in Settings → Providers"
-                ));
-            }
             if !names.is_empty() {
                 detail.push_str(&format!(
                     "; {provider} offers {}",
@@ -879,6 +997,7 @@ impl Catalog {
             requested: Some(requested.to_string()),
             detail: Some(detail),
             ambiguous: false,
+            fix,
         }
     }
 
@@ -928,6 +1047,7 @@ impl Catalog {
             requested: requested.map(str::to_string),
             detail: Some(detail),
             ambiguous: false,
+            fix: None,
         })
     }
 
@@ -943,6 +1063,7 @@ impl Catalog {
             requested: requested.map(str::to_string),
             detail,
             ambiguous: false,
+            fix: None,
         };
         let Some(requested) = requested else {
             return Some(self.candidates(&query))
@@ -966,12 +1087,20 @@ impl Catalog {
                             })
                         })
                         .collect();
-                    refuse((!unable.is_empty()).then(|| {
-                        format!(
-                            "every offer that could was seen unable ({})",
-                            unable.join("; ")
-                        )
-                    }))
+                    let (mut reasons, fix) = self.failed_discoveries(&query);
+                    if !unable.is_empty() {
+                        reasons.insert(
+                            0,
+                            format!(
+                                "every offer that could was seen unable ({})",
+                                unable.join("; ")
+                            ),
+                        );
+                    }
+                    NoOffer {
+                        fix,
+                        ..refuse((!reasons.is_empty()).then(|| reasons.join("; ")))
+                    }
                 });
         };
 
@@ -986,13 +1115,19 @@ impl Catalog {
                 .map(|offer| format!("{}/{}", offer.provider, offer.model))
                 .collect();
             outside.dedup();
-            return Err(refuse(Some(match query.narrowing() {
-                Some(narrowing) if !outside.is_empty() => format!(
+            return Err(match query.narrowing() {
+                Some(narrowing) if !outside.is_empty() => refuse(Some(format!(
                     "'{requested}' names {}, outside {narrowing}, and that model has no offer within it",
                     outside.join(" and ")
-                ),
-                _ => format!("no installed provider offers '{requested}'"),
-            })));
+                ))),
+                _ => {
+                    let (detail, fix) = self.unlisted(&query, requested);
+                    NoOffer {
+                        fix,
+                        ..refuse(Some(detail))
+                    }
+                }
+            });
         }
         if capable.is_empty() {
             let mut providers: Vec<String> = Vec::new();
@@ -1245,6 +1380,7 @@ mod tests {
             }),
             serves: Vec::new(),
             unable: Vec::new(),
+            discovery: None,
             alias_resolutions: Vec::new(),
         }
     }
@@ -1328,6 +1464,7 @@ mod tests {
             }),
             serves: Vec::new(),
             unable: Vec::new(),
+            discovery: None,
             alias_resolutions: Vec::new(),
         }
     }
@@ -1907,6 +2044,76 @@ mod tests {
         assert_eq!(
             pin(&cased, "jev-1", None),
             Ok(("custom:acc_b".into(), "jev-1".into()))
+        );
+    }
+
+    #[test]
+    fn every_verb_refuses_a_failed_discovery_with_its_error_and_the_action() {
+        for activity in [None, Some(DiscoveryActivity::Retrying { at: 0 })] {
+            let mut openrouter = conversing(provider("openrouter", Some(Vec::new())));
+            openrouter.discovery = activity;
+            let entry = openrouter.models.as_mut().unwrap();
+            entry.refreshed_at = None;
+            entry.error = Some("connection refused.".into());
+            let catalog = Catalog {
+                providers: vec![openrouter],
+            };
+            for verb in VerbKind::ALL {
+                for (requested, provider) in [
+                    (Some("openrouter/anthropic/claude-haiku-5.5"), None),
+                    (Some("anthropic/claude-haiku-5.5"), Some("openrouter")),
+                    (Some("claude-haiku-5.5"), None),
+                    (None, None),
+                ] {
+                    let query = OfferQuery {
+                        requested,
+                        provider,
+                        ..OfferQuery::new(verb)
+                    };
+                    let mut refusals = vec![
+                        catalog.offer_for(query).unwrap_err(),
+                        catalog
+                            .admitting_offer(query, |_| Ok::<_, String>(()))
+                            .unwrap_err(),
+                    ];
+                    if requested.is_some() {
+                        refusals.push(catalog.pinned_offer(query).unwrap_err());
+                    }
+                    for refusal in refusals {
+                        let refusal = refusal.to_string();
+                        for expected in [
+                            "openrouter is installed, but its model discovery failed: connection refused",
+                            "cairn://models/catalog",
+                            "provider:\"openrouter\"",
+                        ] {
+                            assert!(refusal.contains(expected), "{verb:?}: {refusal}");
+                        }
+                        assert!(!refusal.contains("install or"), "{refusal}");
+                        assert_eq!(refusal.contains("Cairn retries it"), activity.is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_missing_from_a_kept_list_is_refused_naming_the_failed_refresh() {
+        let mut openrouter = conversing(provider("openrouter", Some(vec![model("kept", None)])));
+        openrouter.models.as_mut().unwrap().error = Some("timed out".into());
+        let catalog = Catalog {
+            providers: vec![openrouter],
+        };
+        let ask = |requested| {
+            catalog.offer_for(OfferQuery {
+                requested: Some(requested),
+                ..OfferQuery::new(VerbKind::Complete)
+            })
+        };
+        assert!(ask("openrouter/kept").is_ok());
+        let refusal = ask("openrouter/new").unwrap_err().to_string();
+        assert!(
+            refusal.contains("last model refresh failed") && refusal.contains("timed out"),
+            "{refusal}"
         );
     }
 

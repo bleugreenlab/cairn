@@ -23,6 +23,7 @@ pub struct Resolved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServedRefusal {
     NotFound { model: String },
+    Undiscovered { model: String, provider: String },
     Renamed { asked: String, real: String },
     Unserved { model: String, detail: String },
     RemoteNotGranted { model: String, provider: String },
@@ -68,6 +69,29 @@ fn renamed(asked: &str, served: &[ServedModel]) -> Option<String> {
     )
 }
 
+fn undiscovered(
+    asked: &str,
+    door: RelayDoor,
+    catalog: &Catalog,
+    may_use: impl Fn(&str) -> bool,
+    relays: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut usable = catalog.installed().filter(|provider| {
+        let key = provider.descriptor.key.as_ref();
+        (key == LOCAL_PROVIDER || may_use(key))
+            && relays(key)
+            && provider.awaits_discovery(door.verb())
+    });
+    let named = usable.find(|provider| {
+        let key = provider.descriptor.key.as_ref();
+        match asked.split_once('/') {
+            Some((qualifier, _)) if catalog.provider(qualifier).is_some() => qualifier == key,
+            _ => provider.discovery.is_some(),
+        }
+    })?;
+    Some(named.descriptor.key.to_string())
+}
+
 pub fn resolve(
     name: &str,
     door: RelayDoor,
@@ -102,7 +126,15 @@ pub fn resolve_relaying(
         .filter(|offer| relays(&offer.provider))
         .collect();
     if offers.is_empty() {
-        return Err(ServedRefusal::NotFound { model: asked });
+        return Err(
+            match undiscovered(&asked, door, catalog, &may_use, &relays) {
+                Some(provider) => ServedRefusal::Undiscovered {
+                    model: asked,
+                    provider,
+                },
+                None => ServedRefusal::NotFound { model: asked },
+            },
+        );
     }
     let verb = door.verb();
     let mut refusals = Vec::new();

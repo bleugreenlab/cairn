@@ -218,6 +218,7 @@ fn deciding_provider(
         }),
         serves: Vec::new(),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     }
 }

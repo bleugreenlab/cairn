@@ -25,6 +25,7 @@ mod base_advance_tests;
 mod base_branch_sync_tests;
 mod branch_reservation_tests;
 mod build_services;
+mod catalog_discovery;
 mod catch_up;
 mod complete;
 mod config_resource;

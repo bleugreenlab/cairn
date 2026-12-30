@@ -170,6 +170,11 @@ pub fn serve_blocking(
                     "model_not_found",
                     format!("no provider serves {model}; GET /v1/models lists the model names"),
                 ),
+                ServedRefusal::Undiscovered { model, provider } => ServedError::new(
+                    503,
+                    "model_unavailable",
+                    format!("{provider}'s models could not be listed yet, so whether it serves {model} is not known; try again shortly"),
+                ),
                 ServedRefusal::Renamed { asked, real } => ServedError::new(
                     404,
                     "model_not_found",

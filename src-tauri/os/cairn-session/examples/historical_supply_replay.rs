@@ -146,6 +146,7 @@ fn catalog(backend: &str, model: &str, metered: bool) -> Option<CatalogProvider>
         }),
         serves: Vec::new(),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     })
 }

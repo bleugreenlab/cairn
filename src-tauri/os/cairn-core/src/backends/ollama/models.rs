@@ -1,10 +1,10 @@
 use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::orchestrator::Orchestrator;
+use cairn_models::discovery::{answered, Deadline, DiscoveryFailure};
 use cairn_models::embed::{families, local_server_limits};
 use cairn_models::types::catalog::{DiscoveredModel, Modalities, Modality, ServedVerb, Verb, Wire};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::time::Duration;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Deserialize)]
@@ -13,12 +13,12 @@ struct TagsResponse {
     models: Vec<TagModel>,
 }
 
-fn bounded_model_failures(errors: &[String]) -> String {
+fn bounded_model_failures(errors: &[DiscoveryFailure]) -> String {
     const MAX_NAMES: usize = 5;
     let shown = errors
         .iter()
         .take(MAX_NAMES)
-        .cloned()
+        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
     if errors.len() > MAX_NAMES {
@@ -52,7 +52,7 @@ pub struct HostModels {
     #[doc(hidden)]
     pub models: Vec<(String, ShowResponse)>,
     #[doc(hidden)]
-    pub errors: Vec<String>,
+    pub errors: Vec<DiscoveryFailure>,
 }
 
 #[derive(Default)]
@@ -66,107 +66,96 @@ pub struct MergedModel {
     embeds: bool,
     embedding_width: Option<u32>,
 }
-#[allow(dead_code)]
-pub(crate) fn discover_models_blocking(
-    orch: &Orchestrator,
-) -> Result<Vec<DiscoveredModel>, String> {
-    let (models, error) = discover_catalog_blocking(orch);
-    if models.is_empty() {
-        if let Some(error) = error {
-            return Err(error);
-        }
-    }
-    Ok(models)
-}
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
-) -> (Vec<DiscoveredModel>, Option<String>) {
-    let Some(store) = orch.get_credential_store() else {
-        return (vec![], Some("No Ollama hosts configured".into()));
-    };
-    let hosts = store
-        .accounts_for_provider(ApiProvider::Ollama, None)
-        .into_iter()
-        .filter_map(|a| match &a.auth {
-            ProviderAuth::BaseUrl { url } => Some((a.id.clone(), a.label.clone(), url.clone())),
-            _ => None,
+    deadline: Deadline,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
+    let hosts = orch
+        .get_credential_store()
+        .map(|store| {
+            store
+                .accounts_for_provider(ApiProvider::Ollama, None)
+                .into_iter()
+                .filter_map(|a| match &a.auth {
+                    ProviderAuth::BaseUrl { url } => {
+                        Some((a.id.clone(), a.label.clone(), url.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
         })
-        .collect();
-    discover_hosts_with_errors(hosts)
+        .unwrap_or_default();
+    discover_hosts_with_errors(hosts, deadline)
 }
 #[doc(hidden)]
 pub fn discover_hosts_with_errors(
     hosts: Vec<(String, String, String)>,
-) -> (Vec<DiscoveredModel>, Option<String>) {
+    deadline: Deadline,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     if hosts.is_empty() {
-        return (vec![], Some("No Ollama hosts configured".into()));
+        return (
+            vec![],
+            Some(DiscoveryFailure::settled("No Ollama hosts configured")),
+        );
     }
     let mut ok = Vec::new();
-    let mut errors = Vec::new();
+    let mut failures = Vec::new();
     for (id, label, url) in hosts {
-        match discover_host(&id, &url) {
+        match discover_host(&id, &url, deadline) {
             Ok(v) => {
-                if !v.errors.is_empty() {
-                    errors.push(format!("{label}: {}", bounded_model_failures(&v.errors)));
-                }
+                let detail = bounded_model_failures(&v.errors);
+                failures.extend(
+                    DiscoveryFailure::joined(v.errors.clone()).map(|failure| {
+                        failure.partial().reworded(|_| format!("{label}: {detail}"))
+                    }),
+                );
                 ok.push(v)
             }
-            Err(e) => errors.push(format!("{label}: {e}")),
+            Err(failure) => {
+                failures.push(failure.reworded(|error| format!("{label}: {error}")));
+            }
         }
     }
-    let error = (!errors.is_empty()).then(|| errors.join("; "));
-    (merge_hosts(ok), error)
-}
-fn error_with_causes(context: &str, error: &dyn Error) -> String {
-    let mut message = format!("{context}: {error}");
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(&format!(": {cause}"));
-        source = cause.source();
-    }
-    message
+    (merge_hosts(ok), DiscoveryFailure::joined(failures))
 }
 
-fn discover_host(account_id: &str, base_url: &str) -> Result<HostModels, String> {
+fn discover_host(
+    account_id: &str,
+    base_url: &str,
+    deadline: Deadline,
+) -> Result<HostModels, DiscoveryFailure> {
+    let base_url = base_url.trim_end_matches('/');
     let client = cairn_tls::blocking_client_builder()
         .connect_timeout(DISCOVERY_TIMEOUT)
-        .timeout(DISCOVERY_TIMEOUT)
         .build()
-        .map_err(|e| error_with_causes("client failed", &e))?;
-    let response = client
-        .get(format!("{}/api/tags", base_url.trim_end_matches('/')))
-        .send()
-        .map_err(|e| error_with_causes("tags request failed", &e))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|e| error_with_causes("tags body failed", &e))?;
-    if !status.is_success() {
-        return Err(format!("tags returned HTTP {}: {}", status.as_u16(), body));
-    }
-    let tags: TagsResponse =
-        serde_json::from_str(&body).map_err(|e| format!("tags JSON failed: {e}"))?;
+        .map_err(|error| DiscoveryFailure::transport("client failed", error))?;
+    let body = answered(
+        "tags",
+        client
+            .get(format!("{base_url}/api/tags"))
+            .timeout(deadline.cap(DISCOVERY_TIMEOUT)?),
+        Some(str::to_string),
+    )?;
+    let tags: TagsResponse = serde_json::from_str(&body)
+        .map_err(|e| DiscoveryFailure::settled(format!("tags JSON failed: {e}")))?;
     let mut models = Vec::new();
     let mut errors = Vec::new();
     for tag in tags.models {
-        let result = (|| -> Result<ShowResponse, String> {
-            let response = client
-                .post(format!("{}/api/show", base_url.trim_end_matches('/')))
-                .json(&serde_json::json!({"model": &tag.name}))
-                .send()
-                .map_err(|e| error_with_causes("request failed", &e))?;
-            let status = response.status();
-            let body = response
-                .text()
-                .map_err(|e| error_with_causes("body failed", &e))?;
-            if !status.is_success() {
-                return Err(format!("HTTP {}", status.as_u16()));
-            }
-            serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))
-        })();
-        match result {
+        let shown = deadline.cap(DISCOVERY_TIMEOUT).and_then(|timeout| {
+            let body = answered(
+                "show",
+                client
+                    .post(format!("{base_url}/api/show"))
+                    .json(&serde_json::json!({"model": &tag.name}))
+                    .timeout(timeout),
+                None,
+            )?;
+            serde_json::from_str::<ShowResponse>(&body)
+                .map_err(|e| DiscoveryFailure::settled(format!("invalid JSON: {e}")))
+        });
+        match shown {
             Ok(show) => models.push((tag.name, show)),
-            Err(_) => errors.push(tag.name),
+            Err(failure) => errors.push(failure.reworded(|_| tag.name)),
         }
     }
     Ok(HostModels {

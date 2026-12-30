@@ -32,6 +32,7 @@ use crate::models::decision::DecisionFailure;
 use crate::orchestrator::inference_route::{self, ready_blocking};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::run_db_blocking;
+use cairn_models::discovery::{Deadline, DiscoveryFailure};
 
 pub(crate) const INFERENCE_BACKEND_NAME: &str = "Cairn inference";
 
@@ -273,13 +274,19 @@ pub fn discovered(served: &ServedModel) -> DiscoveredModel {
 
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
-) -> (Vec<DiscoveredModel>, Option<String>) {
-    match run_db_blocking(|| inference_route::served_now(orch)) {
+    deadline: Deadline,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
+    let served = run_db_blocking(|| async move {
+        tokio::time::timeout(deadline.remaining(), inference_route::served_now(orch))
+            .await
+            .unwrap_or_else(|_| Err("reading the served models ran out of time".to_string()))
+    });
+    match served {
         Ok(served) => {
             *UNABLE.lock().unwrap_or_else(|error| error.into_inner()) = unable(&served);
             (served.iter().map(discovered).collect(), None)
         }
-        Err(error) => (Vec::new(), Some(error)),
+        Err(error) => (Vec::new(), Some(DiscoveryFailure::transient(error))),
     }
 }
 

@@ -162,6 +162,7 @@ mod tests {
             }),
             serves: vec![],
             unable: vec![],
+            discovery: None,
             alias_resolutions: observations,
         }
     }

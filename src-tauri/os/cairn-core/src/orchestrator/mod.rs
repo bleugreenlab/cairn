@@ -19,6 +19,8 @@ pub mod base_advance;
 pub mod branch_recovery;
 pub mod build_change;
 pub mod build_services;
+#[doc(hidden)]
+pub mod catalog_discovery;
 pub mod catch_up;
 pub mod check_config_boot;
 mod claude_credentials;
@@ -142,7 +144,6 @@ use tokio::sync::broadcast;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::agent_process::process::AgentProcessState;
-use crate::backends::backend_for_name;
 use crate::callback::auth::McpAuthState;
 use crate::credentials::{CredentialStore, CredentialStoreHandle};
 use crate::effects::executor::EffectExecutor;
@@ -913,6 +914,7 @@ impl OrchestratorBuilder {
                 "Claude alias observations",
             )),
             catalog_rediscovery: self.catalog_rediscovery,
+            catalog_discovery: Arc::default(),
             host_memory: self.host_memory,
             provider_usage_snapshots: self.provider_usage_snapshots,
             provider_usage_captures: self.provider_usage_captures,
@@ -1654,6 +1656,8 @@ pub struct Orchestrator {
     // the network and stamps errors over whatever catalog the test seeded.
     #[doc(hidden)]
     pub catalog_rediscovery: bool,
+    #[doc(hidden)]
+    pub catalog_discovery: Arc<catalog_discovery::CatalogDiscovery>,
     pub(crate) host_memory: Arc<dyn crate::agent_process::memory::MemoryProbe>,
     pub provider_usage_snapshots: ProviderUsageSnapshots,
     #[doc(hidden)]
@@ -4509,85 +4513,6 @@ impl Orchestrator {
     }
 
     #[doc(hidden)]
-    pub fn refresh_provider_model_catalog_blocking(
-        &self,
-        backend_name: &str,
-    ) -> ProviderModelCatalog {
-        let backend = backend_for_name(Some(backend_name));
-        let (mut models, error) = if let Some(account_id) =
-            cairn_models::types::catalog::custom_account_id(backend_name)
-        {
-            match crate::backends::custom::CustomProviderConfig::resolve(self, account_id, None) {
-                Ok(config) => crate::backends::custom::models::discover_blocking(&config),
-                Err(error) => (Vec::new(), Some(error)),
-            }
-        } else if backend_name == "claude" {
-            crate::backends::claude::discover_catalog_blocking(self)
-        } else if backend_name == "codex" {
-            crate::backends::codex::discover_catalog_blocking(self)
-        } else if backend_name == "ollama" {
-            crate::backends::ollama::models::discover_catalog_blocking(self)
-        } else if backend_name == crate::backends::actual::ACTUAL_BACKEND_KEY {
-            crate::backends::actual::models::discover_catalog_blocking(self)
-        } else if backend_name == crate::backends::inference::INFERENCE_BACKEND_KEY {
-            crate::backends::inference::discover_catalog_blocking(self)
-        } else if backend_name == crate::backends::openrouter::OPENROUTER_BACKEND_KEY {
-            let previous = self
-                .model_catalog
-                .read()
-                .ok()
-                .and_then(|catalog| catalog.get(backend_name).map(|entry| entry.models.clone()))
-                .unwrap_or_default();
-            crate::backends::openrouter::discover_catalog_blocking(&previous)
-        } else if backend_name == crate::backends::typesafe::TYPESAFE_BACKEND_KEY {
-            crate::backends::typesafe::discover_catalog_blocking(self)
-        } else {
-            match backend.discover_models() {
-                Ok(models) => (models, None),
-                Err(error) => (Vec::new(), Some(error)),
-            }
-        };
-        let mut refreshed_at = error.is_none().then(|| chrono::Utc::now().timestamp());
-        if error.is_some() {
-            if let Some(previous) = self
-                .model_catalog
-                .read()
-                .ok()
-                .and_then(|catalog| catalog.get(backend_name).cloned())
-            {
-                if models.is_empty() {
-                    models = previous.models;
-                    refreshed_at = previous.refreshed_at;
-                } else if cairn_models::types::catalog::custom_account_id(backend_name).is_some() {
-                    for model in previous.models {
-                        if !models.iter().any(|known| known.id == model.id) {
-                            models.push(model);
-                        }
-                    }
-                }
-            }
-        }
-        let entry = ProviderModelCatalog {
-            backend: backend_name.to_string(),
-            models,
-            options: backend.option_descriptors(),
-            refreshed_at,
-            error,
-        };
-        let published = if let Ok(mut catalog) = self.model_catalog.write() {
-            catalog.insert(backend_name.to_string(), entry.clone());
-            true
-        } else {
-            false
-        };
-        crate::token_meters::set_offer_tokenizers(backend_name, &entry.models);
-        if published {
-            self.retry_workspace_embedding_for(backend_name);
-        }
-        entry
-    }
-
-    #[doc(hidden)]
     pub fn refresh_model_catalog(&self) {
         if !self.catalog_rediscovery {
             return;
@@ -4597,8 +4522,12 @@ impl Orchestrator {
         if !backends.iter().any(|key| key == inference) {
             backends.push(inference.to_string());
         }
-        for backend_name in backends {
-            self.refresh_provider_model_catalog_blocking(&backend_name);
+        let queued: Vec<_> = backends
+            .into_iter()
+            .map(|backend| (self.catalog_discovery.queue(&backend), backend))
+            .collect();
+        for (_queued, backend) in queued {
+            self.refresh_provider(&backend, true);
         }
         self.model_catalog_refreshed();
     }
@@ -4632,8 +4561,8 @@ impl Orchestrator {
         if !cairn_models::types::catalog::is_supported(&backend) {
             return Err(format!("Unsupported backend: {backend}"));
         }
-        if !self.provider_enabled(&backend) && !cairn_models::types::catalog::is_built_in(&backend)
-        {
+        let installed = self.provider_enabled(&backend);
+        if !installed && !cairn_models::types::catalog::is_built_in(&backend) {
             return Err(format!(
                 "{backend} is not enabled in this workspace. Add it from Settings → Providers first."
             ));
@@ -4641,7 +4570,7 @@ impl Orchestrator {
         let orch = self.clone();
         let name = backend.clone();
         tokio::task::spawn_blocking(move || {
-            let mut catalog = orch.refresh_provider_model_catalog_blocking(&name);
+            let mut catalog = orch.refresh_provider(&name, installed);
             if name == crate::backends::inference::INFERENCE_BACKEND_KEY {
                 crate::backends::inference::live_catalog(&orch, &mut catalog);
             }
@@ -4651,9 +4580,22 @@ impl Orchestrator {
         .map_err(|e| format!("model catalog refresh task failed: {e}"))
     }
 
+    pub async fn rediscover_provider_models(
+        &self,
+        backend: &str,
+    ) -> Result<cairn_models::interface::ListedProvider, String> {
+        let listed = self.refresh_catalog_listing(backend).await?;
+        let orch = self.clone();
+        tokio::task::spawn_blocking(move || orch.model_catalog_refreshed())
+            .await
+            .map_err(|error| format!("announcing the refreshed catalog failed: {error}"))?;
+        Ok(listed)
+    }
+
     // WHY: discovery builds `reqwest::blocking` clients, whose runtimes panic when
     // dropped in an async context, so the refresh runs on a dedicated thread.
     pub fn spawn_model_catalog_refresh(&self) {
+        self.catalog_discovery.supersede_all();
         let orch = self.clone();
         std::thread::spawn(move || {
             orch.refresh_model_catalog();
@@ -4664,10 +4606,13 @@ impl Orchestrator {
         if !self.catalog_rediscovery {
             return;
         }
+        for backend in &backends {
+            self.catalog_discovery.supersede(backend);
+        }
         let orch = self.clone();
         std::thread::spawn(move || {
             for backend in &backends {
-                orch.refresh_provider_model_catalog_blocking(backend);
+                orch.refresh_provider(backend, true);
             }
             orch.model_catalog_refreshed();
         });
@@ -4770,7 +4715,7 @@ pub mod typesafe_testing {
             models,
             options: Vec::new(),
             refreshed_at: Some(1_790_000_000),
-            error,
+            error: error.map(|failure| failure.message),
         });
         (orch, server)
     }

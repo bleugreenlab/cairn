@@ -582,7 +582,7 @@ fn a_refused_model_listing_reports_the_status_without_echoing_the_body() {
     ));
     let (models, error) = discover_blocking(&config("spark", &url, CustomModelPolicy::Discover));
     assert!(models.is_empty());
-    let error = error.expect("a refused listing is an error");
+    let error = error.expect("a refused listing is an error").message;
     assert!(error.contains("401"), "{error}");
     assert!(
         !error.contains("sk-secret-value"),
@@ -597,6 +597,7 @@ fn an_endpoint_that_lists_nothing_says_so_rather_than_looking_healthy() {
     assert!(models.is_empty());
     assert!(error
         .expect("empty is an error")
+        .message
         .contains("list them explicitly"));
 }
 
@@ -624,8 +625,8 @@ fn a_speech_provider_speaks_per_model_and_serves_nothing_else() {
     let (models, error) = discover_blocking(&openai);
     assert!(
         error
-            .as_deref()
-            .is_some_and(|e| e.ends_with("the declared models are still offered")),
+            .as_ref()
+            .is_some_and(|e| e.message.ends_with("the declared models are still offered")),
         "{error:?}"
     );
     let speaks = |index: usize| {
@@ -740,13 +741,16 @@ fn a_failed_speech_listing_keeps_the_declared_models() {
     ));
     assert_eq!(ids(&models), vec!["kokoro"]);
     assert_eq!(
-        error.as_deref(),
+        error.as_ref().map(|error| error.message.as_str()),
         Some("model listing returned HTTP 503; the declared models are still offered")
     );
     let base = serve_once(http_response("200 OK", r#"{"data":[{"id":"gpt-4o"}]}"#));
     let (models, error) = discover_blocking(&discovering(CustomProtocol::OpenAiSpeech, &base, &[]));
     assert!(models.is_empty());
-    assert!(error.unwrap().contains("no speech model Cairn recognises"));
+    assert!(error
+        .unwrap()
+        .message
+        .contains("no speech model Cairn recognises"));
 }
 
 #[test]

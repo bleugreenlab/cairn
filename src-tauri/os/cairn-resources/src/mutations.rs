@@ -28,7 +28,7 @@ pub(crate) use dispatch::{
 pub(crate) use hash::hash_resource_target;
 pub(crate) use mcp::workspace_mcp_authority;
 pub(crate) use models_accounts::{
-    authorize_account_change, authorize_sign_in, models_account_authority,
+    authorize_account_change, authorize_sign_in, installed_provider, models_account_authority,
     parse_models_account_change, ModelAccountChange,
 };
 pub(crate) use projects::project_write_crossing_path;

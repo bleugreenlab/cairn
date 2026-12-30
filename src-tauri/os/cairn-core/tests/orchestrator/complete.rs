@@ -177,3 +177,37 @@ async fn the_door_refuses_naming_the_fix_and_sends_nothing() {
         }
     assert!(sent.lock().unwrap().is_empty(), "nothing was sent");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_whose_discovery_failed_is_refused_with_its_error_not_an_install() {
+    let (orch, sent, _) = workspace(Vec::new()).await;
+    let mut enabled = orch.enabled_providers();
+    enabled.push("openrouter".into());
+    orch.update_settings(cairn_core::models::UpdateSettings {
+        enabled_providers: Some(enabled),
+        ..Default::default()
+    })
+    .unwrap();
+    orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
+        backend: "openrouter".into(),
+        models: Vec::new(),
+        options: Vec::new(),
+        refreshed_at: None,
+        error: Some("OpenRouter model catalog request failed: connection refused".into()),
+    });
+    let refusal = complete(
+        &orch,
+        json!({"model": "openrouter/anthropic/claude-haiku-5.5", "prompt": "hi"}),
+    )
+    .await
+    .unwrap_err();
+    for expected in [
+        "openrouter is installed, but its model discovery failed",
+        "connection refused",
+        "patch cairn://models/catalog",
+    ] {
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+    assert!(!refusal.contains("install or"), "{refusal}");
+    assert!(sent.lock().unwrap().is_empty());
+}

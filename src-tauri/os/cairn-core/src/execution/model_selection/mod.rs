@@ -915,6 +915,7 @@ pub mod testing {
             }),
             serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
             unable: Vec::new(),
+            discovery: None,
             alias_resolutions: Vec::new(),
         }
     }

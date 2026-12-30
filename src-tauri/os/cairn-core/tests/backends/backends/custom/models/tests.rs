@@ -319,7 +319,10 @@ fn declared_models_stay_offered_when_the_listing_fails() {
         "http://127.0.0.1:9/v1",
         CustomModelPolicy::Discover,
     ));
-    assert!(error.unwrap().contains("model listing failed"));
+    assert!(error
+        .unwrap()
+        .message
+        .contains("model listing request failed"));
     assert_eq!(
         models
             .iter()

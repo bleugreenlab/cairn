@@ -1468,10 +1468,18 @@ fn serve_one_shot(
 }
 
 #[doc(hidden)]
-pub fn discover_catalog_blocking(orch: &Orchestrator) -> (Vec<DiscoveredModel>, Option<String>) {
+pub fn discover_catalog_blocking(
+    orch: &Orchestrator,
+) -> (
+    Vec<DiscoveredModel>,
+    Option<cairn_models::discovery::DiscoveryFailure>,
+) {
     match usable_claude_credential(orch) {
         Ok(()) => (cairn_models::types::catalog::claude_models(), None),
-        Err(error) => (Vec::new(), Some(error)),
+        Err(error) => (
+            Vec::new(),
+            Some(cairn_models::discovery::DiscoveryFailure::settled(error)),
+        ),
     }
 }
 

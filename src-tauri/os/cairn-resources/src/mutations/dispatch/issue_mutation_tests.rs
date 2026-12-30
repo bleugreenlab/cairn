@@ -3341,6 +3341,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::Inference => "cairn://inference",
         K::InferenceDeployment => "cairn://inference/deployments/dsv4f-tp2",
         K::ModelsAccounts => "cairn://models/accounts",
+        K::ModelsCatalog => "cairn://models/catalog",
         K::ModelsAccount => "cairn://models/accounts/acc_1",
         K::ModelsClients => "cairn://models/clients",
         K::ModelsClient => "cairn://models/clients/cli_0011223344556677",

@@ -1,11 +1,11 @@
 use super::Target;
 use crate::credentials::ActualTargetKind;
 use crate::orchestrator::Orchestrator;
+use cairn_models::discovery::{Deadline, DiscoveryFailure};
 use cairn_models::types::catalog::{DiscoveredModel, ACTUAL_BACKEND_KEY};
 use cairn_models::types::tokenizers::{tokenizer_for, TokenizerRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::time::Duration;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,18 +86,27 @@ pub fn probe_targets_blocking(
 }
 
 pub(crate) fn probe_target(target: &Target) -> ActualTargetStatus {
-    probe_target_with_models(target).0
+    probe_target_with_models(target, Deadline::after(DISCOVERY_TIMEOUT)).status
 }
 
-fn probe_target_with_models(target: &Target) -> (ActualTargetStatus, Vec<(String, Option<i64>)>) {
-    let (state, detail, models) = match fetch_models(target) {
-        Ok(models) => (TargetState::Ready, None, models),
+struct Probe {
+    status: ActualTargetStatus,
+    models: Vec<(String, Option<i64>)>,
+    transient: bool,
+    retry_after: Option<Duration>,
+}
+
+fn probe_target_with_models(target: &Target, deadline: Deadline) -> Probe {
+    let (state, detail, models, transient, retry_after) = match fetch_models(target, deadline) {
+        Ok(models) => (TargetState::Ready, None, models, false, None),
         Err(failure) => (
             failure.state,
             failure
                 .detail
                 .map(|detail| target.redact_credential(detail)),
             Vec::new(),
+            failure.transient,
+            failure.retry_after,
         ),
     };
     let status = ActualTargetStatus {
@@ -111,7 +120,12 @@ fn probe_target_with_models(target: &Target) -> (ActualTargetStatus, Vec<(String
         detail,
         models: models.iter().map(|(id, _)| id.clone()).collect(),
     };
-    (status, models)
+    Probe {
+        status,
+        models,
+        transient,
+        retry_after,
+    }
 }
 
 #[derive(Debug)]
@@ -121,66 +135,106 @@ pub struct ProbeFailure {
     pub state: TargetState,
     #[doc(hidden)]
     pub detail: Option<String>,
+    #[doc(hidden)]
+    pub transient: bool,
+    retry_after: Option<Duration>,
 }
 
-fn fetch_models(target: &Target) -> Result<Vec<(String, Option<i64>)>, ProbeFailure> {
-    let client = cairn_tls::blocking_client_builder()
-        .connect_timeout(DISCOVERY_TIMEOUT)
-        .timeout(DISCOVERY_TIMEOUT)
-        .build()
-        .map_err(|error| ProbeFailure {
+impl ProbeFailure {
+    fn answered(status: u16, state: TargetState, detail: Option<String>) -> Self {
+        Self {
+            state,
+            detail,
+            transient: DiscoveryFailure::http(status, None, "").transient,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<DiscoveryFailure> for ProbeFailure {
+    fn from(failure: DiscoveryFailure) -> Self {
+        Self {
             state: TargetState::Unreachable,
-            detail: Some(error_with_causes("client failed", &error)),
-        })?;
+            detail: Some(failure.message),
+            transient: failure.transient,
+            retry_after: failure.retry_after,
+        }
+    }
+}
+
+fn fetch_models(
+    target: &Target,
+    deadline: Deadline,
+) -> Result<Vec<(String, Option<i64>)>, ProbeFailure> {
+    let timeout = deadline.cap(DISCOVERY_TIMEOUT)?;
+    let client = cairn_tls::blocking_client_builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|error| DiscoveryFailure::transport("client failed", error))?;
     let mut request = client.get(target.url("/v1/models"));
     for (name, value) in target.headers() {
         request = request.header(name, value);
     }
-    let response = request.send().map_err(|error| ProbeFailure {
-        state: TargetState::Unreachable,
-        detail: Some(error_with_causes("models request failed", &error)),
-    })?;
+    let response = request
+        .send()
+        .map_err(|error| DiscoveryFailure::transport("models request failed", error))?;
+    let retry_after = cairn_models::wire::retry_after(response.headers());
     let status = response.status().as_u16();
-    let body = response.text().unwrap_or_default();
-    classify(status, &body)
+    let body = match response.text() {
+        Err(error) if status == 200 => {
+            return Err(DiscoveryFailure::transport("models body failed", error).into())
+        }
+        body => body.unwrap_or_default(),
+    };
+    classify(status, &body).map_err(|failure| ProbeFailure {
+        retry_after,
+        ..failure
+    })
 }
 
 #[doc(hidden)]
 pub fn classify(status: u16, body: &str) -> Result<Vec<(String, Option<i64>)>, ProbeFailure> {
     match status {
         200 => {
-            let parsed: ModelsResponse =
-                serde_json::from_str(body).map_err(|error| ProbeFailure {
-                    state: TargetState::DiscoveryUnsupported,
-                    detail: Some(format!("models response was not a model list: {error}")),
-                })?;
+            let parsed: ModelsResponse = serde_json::from_str(body).map_err(|error| {
+                ProbeFailure::answered(
+                    status,
+                    TargetState::DiscoveryUnsupported,
+                    Some(format!("models response was not a model list: {error}")),
+                )
+            })?;
             Ok(parsed
                 .data
                 .into_iter()
                 .map(|entry| (entry.id, entry.context_length))
                 .collect())
         }
-        503 => Err(ProbeFailure {
-            state: TargetState::NoModelLoaded,
-            detail: detail_of(body),
-        }),
-        401 | 403 => Err(ProbeFailure {
-            state: TargetState::Unauthorized,
-            detail: detail_of(body),
-        }),
-        404 | 405 | 501 => Err(ProbeFailure {
-            state: TargetState::DiscoveryUnsupported,
-            detail: detail_of(body),
-        }),
-        other => Err(ProbeFailure {
-            state: TargetState::Unreachable,
-            detail: Some(format!(
+        503 => Err(ProbeFailure::answered(
+            status,
+            TargetState::NoModelLoaded,
+            detail_of(body),
+        )),
+        401 | 403 => Err(ProbeFailure::answered(
+            status,
+            TargetState::Unauthorized,
+            detail_of(body),
+        )),
+        404 | 405 | 501 => Err(ProbeFailure::answered(
+            status,
+            TargetState::DiscoveryUnsupported,
+            detail_of(body),
+        )),
+        other => Err(ProbeFailure::answered(
+            status,
+            TargetState::Unreachable,
+            Some(format!(
                 "models returned HTTP {other}{}",
                 detail_of(body)
                     .map(|detail| format!(": {detail}"))
                     .unwrap_or_default()
             )),
-        }),
+        )),
     }
 }
 
@@ -200,43 +254,43 @@ pub fn detail_of(body: &str) -> Option<String> {
     })
 }
 
-fn error_with_causes(context: &str, error: &dyn Error) -> String {
-    let mut message = format!("{context}: {error}");
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(&format!(": {cause}"));
-        source = cause.source();
-    }
-    message
-}
-
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
-) -> (Vec<DiscoveredModel>, Option<String>) {
+    deadline: Deadline,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     let targets = super::targets_in_project(orch, None);
     if targets.is_empty() {
         return (
             vec![],
-            Some("No Actual instance or Private Relay target configured".into()),
+            Some(DiscoveryFailure::settled(
+                "No Actual instance or Private Relay target configured",
+            )),
         );
     }
     let mut statuses = Vec::with_capacity(targets.len());
+    let mut failures = Vec::new();
     let mut context_windows: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for target in &targets {
-        let (status, models) = probe_target_with_models(target);
-        for (id, window) in models {
+        let probe = probe_target_with_models(target, deadline);
+        for (id, window) in probe.models {
             context_windows.entry(id).or_insert(window);
         }
-        statuses.push(status);
+        if probe.status.state != TargetState::Ready {
+            failures.push(DiscoveryFailure {
+                transient: probe.transient,
+                retry_after: probe.retry_after,
+                ..DiscoveryFailure::settled(format!(
+                    "{}: {}",
+                    probe.status.label, probe.status.summary
+                ))
+            });
+        }
+        statuses.push(probe.status);
     }
-    let models = merge_targets(&statuses, &context_windows);
-    let problems: Vec<String> = statuses
-        .iter()
-        .filter(|status| status.state != TargetState::Ready)
-        .map(|status| format!("{}: {}", status.label, status.summary))
-        .collect();
-    let error = (!problems.is_empty()).then(|| problems.join("; "));
-    (models, error)
+    (
+        merge_targets(&statuses, &context_windows),
+        DiscoveryFailure::joined(failures),
+    )
 }
 
 #[doc(hidden)]

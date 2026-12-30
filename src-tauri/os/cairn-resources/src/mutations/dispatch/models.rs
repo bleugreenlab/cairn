@@ -16,6 +16,9 @@ pub(super) async fn dispatch(
     if let (CairnResource::ModelsEmbeddings, ChangeMode::Patch) = (resource, item.mode) {
         return backfill(orch, index, item, dry_run).await.map(Some);
     }
+    if let (CairnResource::ModelsCatalog, ChangeMode::Patch) = (resource, item.mode) {
+        return rediscover(orch, index, item, dry_run).await.map(Some);
+    }
     let (CairnResource::ModelsSession { id }, ChangeMode::Patch) = (resource, item.mode) else {
         return Ok(None);
     };
@@ -95,4 +98,59 @@ async fn backfill(
     } else {
         format!("Resumed the history backfill from where it stopped.{progress}")
     })
+}
+
+async fn rediscover(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+) -> ResourceMutationResult<String> {
+    let fail = |error: String| build_failure(index, item, error);
+    let field = |key: &str| item.payload.as_ref()?.get(key)?.as_str().map(str::trim);
+    match field("action") {
+        Some("refresh") => {}
+        Some(other) => {
+            return Err(fail(format!(
+                "payload.action '{other}' is not supported; refresh is the only action the catalog accepts"
+            )))
+        }
+        None => {
+            return Err(fail(
+                "payload.action must be the string \"refresh\"".to_string(),
+            ))
+        }
+    }
+    let provider = super::super::installed_provider(orch, field("provider"), "discover again")
+        .map_err(fail)?;
+    if dry_run {
+        return Ok(format!("Would run `{provider}`'s model discovery now."));
+    }
+    let listed = orch
+        .rediscover_provider_models(&provider)
+        .await
+        .map_err(fail)?;
+    let error = listed
+        .catalog
+        .as_ref()
+        .and_then(|catalog| catalog.error.as_deref());
+    let read = format!("Read cairn://models/catalog?provider={provider}.");
+    let Some(error) = error else {
+        return Ok(format!(
+            "Discovered {} models from `{provider}`. {read}",
+            listed.discovered
+        ));
+    };
+    let error = error.trim_end_matches('.');
+    let next = match listed.discovery {
+        Some(cairn_models::interface::DiscoveryActivity::Retrying { .. }) => {
+            "Cairn retries it by itself."
+        }
+        Some(cairn_models::interface::DiscoveryActivity::Running) => "Another run is under way.",
+        None => "Cairn does not retry this failure by itself; fix its cause first.",
+    };
+    Ok(format!(
+        "`{provider}`'s model discovery failed: {error}. {next} {} models are listed. {read}",
+        listed.discovered
+    ))
 }

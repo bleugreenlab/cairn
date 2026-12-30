@@ -12,6 +12,7 @@ use cairn_models_types::image::{
 };
 use cairn_models_types::usage::{BillingUnit, Charge, Meter};
 
+use crate::discovery::{Deadline, DiscoveryFailure};
 use crate::image_wire::openrouter::discovery::{
     list_image_models, model_endpoints, Descriptor, EndpointRecord, ImageModel, ModelEndpoints,
 };
@@ -36,18 +37,18 @@ pub fn endpoint(api_key: &str, attribution: &Attribution) -> ImageRoute {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageDiscovery {
     pub models: Vec<DiscoveredModel>,
-    pub failures: Vec<String>,
+    pub failures: Vec<DiscoveryFailure>,
 }
 
-pub fn discover(timeout: Duration) -> Result<ImageDiscovery, String> {
-    discover_from(API_BASE, timeout)
-}
-
-pub fn discover_from(base_url: &str, timeout: Duration) -> Result<ImageDiscovery, String> {
-    let listing = list_image_models(base_url, timeout)
-        .map_err(|error| format!("OpenRouter image model listing failed: {error}"))?;
+pub fn discover_from(
+    base_url: &str,
+    timeout: Duration,
+    deadline: Deadline,
+) -> Result<ImageDiscovery, DiscoveryFailure> {
+    let listing = list_image_models(base_url, deadline.cap(timeout)?)
+        .map_err(|error| DiscoveryFailure::image("OpenRouter image model listing failed", error))?;
     let models = listing.data;
-    let records: Mutex<Vec<Option<Result<ModelEndpoints, String>>>> =
+    let records: Mutex<Vec<Option<Result<ModelEndpoints, DiscoveryFailure>>>> =
         Mutex::new(vec![None; models.len()]);
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -57,8 +58,10 @@ pub fn discover_from(base_url: &str, timeout: Duration) -> Result<ImageDiscovery
                 let Some(model) = models.get(index) else {
                     return;
                 };
-                let record = model_endpoints(base_url, &model.id, timeout)
-                    .map_err(|error| error.to_string());
+                let record = deadline.cap(timeout).and_then(|timeout| {
+                    model_endpoints(base_url, &model.id, timeout)
+                        .map_err(|error| DiscoveryFailure::image(&model.id, error))
+                });
                 records.lock().expect("discovery lock")[index] = Some(record);
             });
         }
@@ -69,11 +72,19 @@ pub fn discover_from(base_url: &str, timeout: Duration) -> Result<ImageDiscovery
         .iter()
         .zip(records)
         .map(|(model, record)| {
-            let record = record.unwrap_or_else(|| Err("never read".to_string()));
+            let record = record.unwrap_or_else(|| {
+                Err(DiscoveryFailure::transient(format!(
+                    "{}: never read",
+                    model.id
+                )))
+            });
             if let Err(error) = &record {
-                failures.push(format!("{}: {error}", model.id));
+                failures.push(error.clone());
             }
-            discovered_model(model, record.as_ref().map_err(String::as_str))
+            discovered_model(
+                model,
+                record.as_ref().map_err(|error| error.message.as_str()),
+            )
         })
         .collect();
     Ok(ImageDiscovery { models, failures })

@@ -49,6 +49,7 @@ fn provider(key: &str, models: Vec<DiscoveredModel>) -> CatalogProvider {
         }),
         serves: ServedVerb::conversation(Wire::OpenAiChatCompletions),
         unable: Vec::new(),
+        discovery: None,
         alias_resolutions: Vec::new(),
     }
 }
@@ -403,6 +404,41 @@ fn an_unknown_name_is_not_found() {
         chat("nothing/here", true),
         Err(ServedRefusal::NotFound {
             model: "nothing/here".into()
+        })
+    );
+}
+
+#[test]
+fn a_granted_provider_awaiting_discovery_is_not_a_missing_model() {
+    let mut openrouter = provider("openrouter", Vec::new());
+    let entry = openrouter.models.as_mut().unwrap();
+    entry.refreshed_at = None;
+    entry.error = Some("internal detail".into());
+    let catalog = Catalog {
+        providers: vec![openrouter],
+    };
+    let asked = "openrouter/anthropic/claude-haiku-5.5";
+    let ask = |granted: bool| {
+        resolve_relaying(
+            asked,
+            RelayDoor::ChatCompletions,
+            &[],
+            &catalog,
+            |_| granted,
+            |_| true,
+        )
+    };
+    assert_eq!(
+        ask(true),
+        Err(ServedRefusal::Undiscovered {
+            model: asked.into(),
+            provider: "openrouter".into()
+        })
+    );
+    assert_eq!(
+        ask(false),
+        Err(ServedRefusal::NotFound {
+            model: asked.into()
         })
     );
 }

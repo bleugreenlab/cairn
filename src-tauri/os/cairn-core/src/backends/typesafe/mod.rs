@@ -16,6 +16,7 @@ use crate::backends::{AgentBackend, SessionConfig};
 use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::models::decision::DecisionFailure;
 use crate::orchestrator::Orchestrator;
+use cairn_models::discovery::{answered, shown_body, DiscoveryFailure};
 use cairn_models::interface::decide::DecisionRoute;
 use cairn_models::interface::SelectedOffer;
 use cairn_models::types::catalog::{
@@ -152,18 +153,31 @@ struct ListedModel {
 fn decode_listing(body: &str) -> Result<Vec<ListedModel>, String> {
     serde_json::from_str::<ListingResponse>(body)
         .map(|listing| listing.models)
-        .map_err(|error| format!("unreadable TypeSafe model listing: {error}: {body}"))
+        .map_err(|error| {
+            format!(
+                "unreadable TypeSafe model listing: {error}: {}",
+                shown_body(body)
+            )
+        })
 }
 
-pub fn assemble(listing: Option<Result<String, String>>) -> (Vec<DiscoveredModel>, Option<String>) {
+pub fn assemble(
+    listing: Option<Result<String, DiscoveryFailure>>,
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     let Some(listing) = listing else {
-        return (Vec::new(), None);
+        return (
+            Vec::new(),
+            Some(DiscoveryFailure::settled(
+                "No TypeSafe API key is configured. Add one in Settings → Providers.",
+            )),
+        );
     };
     let mut models = declared_models();
-    let listed = match listing.and_then(|body| decode_listing(&body)) {
-        Ok(listed) => listed,
-        Err(error) => return (models, Some(error)),
-    };
+    let listed =
+        match listing.and_then(|body| decode_listing(&body).map_err(DiscoveryFailure::settled)) {
+            Ok(listed) => listed,
+            Err(error) => return (models, Some(error)),
+        };
     for entry in listed {
         if models.iter().any(|model| model.id == entry.name) {
             continue;
@@ -173,38 +187,36 @@ pub fn assemble(listing: Option<Result<String, String>>) -> (Vec<DiscoveredModel
     (models, None)
 }
 
-fn list_models(api_key: &str) -> Result<String, String> {
-    let bearer = HeaderValue::from_str(&format!("Bearer {api_key}"))
-        .map_err(|error| format!("invalid TypeSafe API key header: {error}"))?;
-    let response = cairn_tls::blocking_client_builder()
+fn list_models(api_key: &str) -> Result<String, DiscoveryFailure> {
+    let bearer = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|error| {
+        DiscoveryFailure::settled(format!("invalid TypeSafe API key header: {error}"))
+    })?;
+    let client = cairn_tls::blocking_client_builder()
         .timeout(LISTING_TIMEOUT)
         .build()
-        .map_err(|error| format!("TypeSafe model listing client failed: {error}"))?
-        .get(format!("{TYPESAFE_API_BASE}/models"))
-        .header(AUTHORIZATION, bearer)
-        .send()
-        .map_err(|error| format!("TypeSafe model listing request failed: {error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| format!("TypeSafe model listing body failed: {error}"))?;
-    if status.is_success() {
-        return Ok(body);
-    }
-    let detail = cairn_models::wire::upstream_error_detail(&body);
-    Err(if status == reqwest::StatusCode::UNAUTHORIZED {
-        format!("TypeSafe rejected the API key (HTTP 401): {detail}")
-    } else {
-        format!(
-            "TypeSafe model listing returned HTTP {}: {detail}",
-            status.as_u16()
-        )
+        .map_err(|error| {
+            DiscoveryFailure::transport("TypeSafe model listing client failed", error)
+        })?;
+    answered(
+        "TypeSafe model listing",
+        client
+            .get(format!("{TYPESAFE_API_BASE}/models"))
+            .header(AUTHORIZATION, bearer),
+        Some(cairn_models::wire::upstream_error_detail),
+    )
+    .map_err(|failure| {
+        let failure = if failure.status == Some(401) {
+            failure.reworded(|error| format!("TypeSafe rejected the API key: {error}"))
+        } else {
+            failure
+        };
+        failure.redacting([api_key])
     })
 }
 
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
-) -> (Vec<DiscoveredModel>, Option<String>) {
+) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
     assemble(typesafe_api_key(orch).map(|key| list_models(&key)))
 }
 

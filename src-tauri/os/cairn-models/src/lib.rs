@@ -10,6 +10,7 @@ pub mod codex;
 pub mod complete;
 pub mod continuation;
 pub mod decide;
+pub mod discovery;
 pub mod embed;
 pub mod image;
 pub mod interface;

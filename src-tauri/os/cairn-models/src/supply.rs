@@ -1320,6 +1320,7 @@ mod tests {
             models: None,
             serves: Vec::new(),
             unable: Vec::new(),
+            discovery: None,
             alias_resolutions: Vec::new(),
         }
     }
