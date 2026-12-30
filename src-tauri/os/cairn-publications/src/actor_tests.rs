@@ -1153,21 +1153,25 @@ mod actor {
             (fleet, Arc::new(AtomicU64::new(at)))
         }
 
-        fn after_the_first_windows_probe(
+        async fn changing_once_only_windows_is_left(
+            fleet: Fleet,
+            clock: Arc<AtomicU64>,
             probes: Arc<AtomicUsize>,
             change: impl Fn() + Send + Sync + 'static,
-        ) -> Script {
+        ) -> Harness {
+            let last_leg_before_windows = "macos-linux verify";
             let releasing = releasing(probes);
-            let seen = AtomicUsize::new(0);
-            Box::new(move |name: &str| {
-                let answer = releasing(name);
-                if name == "publish x86_64-pc-windows-msvc build"
-                    && seen.fetch_add(1, Ordering::SeqCst) == 0
-                {
+            let script = Box::new(move |name: &str| {
+                if name.strip_prefix("publish ") == Some(last_leg_before_windows) {
                     change();
                 }
-                answer
-            })
+                releasing(name)
+            });
+            let h = harness_with(fleet, clock, script).await;
+            let first_windows_probe = format!("{WIN} build");
+            hold(&h, &format!("{LINUX} build"), &first_windows_probe);
+            hold(&h, &first_windows_probe, last_leg_before_windows);
+            h
         }
 
         #[tokio::test]
@@ -1177,7 +1181,7 @@ mod actor {
             let (fleet, clock) = measured_at(t0);
             let probes = Arc::new(AtomicUsize::new(0));
             let (changes, ticks) = (fleet.clone(), clock.clone());
-            let script = after_the_first_windows_probe(probes.clone(), move || {
+            let h = changing_once_only_windows_is_left(fleet, clock, probes.clone(), move || {
                 ticks.store(t0 + 100 * MINUTE_MS, Ordering::SeqCst);
                 for publisher in ["cairn-release", "cairn-release-mac"] {
                     measure(
@@ -1187,12 +1191,12 @@ mod actor {
                         t0 + 95 * MINUTE_MS,
                     );
                 }
-            });
-            let h = harness_with(fleet, clock, script).await;
+            })
+            .await;
             let publication = claim(&h, "rel-1", "live").await;
             let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
             let (summary, legs) =
-                release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                release(&h, &publication, &effects, Duration::from_secs(600)).await;
             assert!(summary.contains("succeeded"), "{summary}");
             assert_eq!(row(&legs, WIN, "build").state, "succeeded");
             assert_eq!(probes.load(Ordering::SeqCst), 2);
@@ -1211,10 +1215,10 @@ mod actor {
             let (fleet, clock) = measured_at(t0);
             let probes = Arc::new(AtomicUsize::new(0));
             let ticks = clock.clone();
-            let script = after_the_first_windows_probe(probes.clone(), move || {
+            let h = changing_once_only_windows_is_left(fleet, clock, probes.clone(), move || {
                 ticks.store(t0 + 91 * MINUTE_MS, Ordering::SeqCst);
-            });
-            let h = harness_with(fleet, clock, script).await;
+            })
+            .await;
             assert_refused_on_the_next_poll(&h, &probes, "stale").await;
         }
 
@@ -1224,7 +1228,7 @@ mod actor {
             let (fleet, clock) = measured_at(t0);
             let probes = Arc::new(AtomicUsize::new(0));
             let changes = fleet.clone();
-            let script = after_the_first_windows_probe(probes.clone(), move || {
+            let h = changing_once_only_windows_is_left(fleet, clock, probes.clone(), move || {
                 measure(
                     &changes,
                     "cairn-release",
@@ -1233,15 +1237,16 @@ mod actor {
                     },
                     t0,
                 );
-            });
-            let h = harness_with(fleet, clock, script).await;
+            })
+            .await;
             assert_refused_on_the_next_poll(&h, &probes, "isolation FAIL").await;
         }
 
         async fn assert_refused_on_the_next_poll(h: &Harness, probes: &AtomicUsize, why: &str) {
             let publication = claim(h, "rel-1", "live").await;
             let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
-            let (summary, legs) = release(h, &publication, &effects, Duration::from_secs(60)).await;
+            let (summary, legs) =
+                release(h, &publication, &effects, Duration::from_secs(600)).await;
             assert!(
                 summary.contains("Windows") && summary.contains("did not publish"),
                 "{summary}"
