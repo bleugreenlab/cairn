@@ -603,7 +603,7 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "cairn-orch executor distribution",
         "execution",
         Lifecycle {
-            keyed_on: "executor protocol (current and predecessor) and machine-service selection",
+            keyed_on: "executor protocol (current and predecessor, or the newest supported executor a target holds when neither has one) and machine-service selection",
             enforcer: "cairn-orch executor_distribution retention",
         },
     ),
