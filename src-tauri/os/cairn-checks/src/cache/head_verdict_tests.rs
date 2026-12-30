@@ -1,6 +1,10 @@
 use super::*;
 use crate::cache::testing::cache_db;
 use crate::check_identity::check_toolchain_identity;
+use cairn_config::project_source::ConfigRevision;
+use cairn_core_base::storage::LocalDb;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 fn current_check_environment_fingerprint() -> String {
     cairn_checkenv::local_fingerprint(Vec::new())

@@ -685,6 +685,7 @@ mod tests {
             "os/cairn-core/src/execution/checks/planning.rs",
             "os/cairn-checks/src/board.rs",
             "os/cairn-checks/src/cache.rs",
+            "os/cairn-checks/src/cache/observation_write.rs",
             "os/cairn-checks/src/verdict.rs",
             "os/cairn-checks/src/check_identity.rs",
             "os/cairn-checks/src/check_placement.rs",
@@ -703,6 +704,8 @@ mod tests {
         }
         for path in [
             "os/cairn-core/tests/execution/execution/checks/requests/planned/tests.rs",
+            "os/cairn-checks/src/cache/head_verdict_tests.rs",
+            "os/cairn-checks/src/cache/tests/observation_write.rs",
             "os/cairn-checks/src/check_identity/base_relative_key_tests.rs",
             "os/cairn-checks/src/failure/host_ended_compile_specimens.rs",
             "os/cairn-core/tests/execution/execution/impact_slice/tests.rs",
