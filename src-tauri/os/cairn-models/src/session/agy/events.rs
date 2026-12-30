@@ -244,6 +244,7 @@ impl AgyEventMapper {
                     cost_usd: None,
                     error: tool_failure,
                     host_interrupted: interrupt_cause.is_some(),
+                    prompt_id: None,
                 });
             }
             StopReason::Cancelled => {
@@ -256,6 +257,7 @@ impl AgyEventMapper {
                     cost_usd: None,
                     error: Some(interrupt_note(interrupt_cause)),
                     host_interrupted,
+                    prompt_id: None,
                 });
             }
             StopReason::Other(reason) => {
@@ -279,6 +281,7 @@ impl AgyEventMapper {
                         "Antigravity ended the turn with stopReason {reason:?}"
                     )),
                     host_interrupted: false,
+                    prompt_id: None,
                 });
             }
         }
@@ -307,6 +310,7 @@ impl AgyEventMapper {
                 rpc_err.message
             }),
             host_interrupted: false,
+            prompt_id: None,
         });
         events
     }
@@ -322,6 +326,7 @@ impl AgyEventMapper {
             cost_usd: None,
             error: Some(error),
             host_interrupted: false,
+            prompt_id: None,
         });
         events
     }
@@ -361,6 +366,7 @@ impl AgyEventMapper {
             cost_usd: None,
             error: Some(error),
             host_interrupted,
+            prompt_id: None,
         });
         events
     }

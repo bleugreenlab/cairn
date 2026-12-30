@@ -943,6 +943,345 @@ async fn an_operator_message_never_starts_on_a_process_being_held() {
     assert_eq!(*sent.lock().unwrap(), Some(Ok(())));
 }
 
+fn operator_send(
+    orch: &Orchestrator,
+    message: &'static str,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let sender = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        continue_job_impl(
+            WakeCause::Operator,
+            &sender,
+            "j",
+            Some(ResumeMessage::operator(message)),
+            None,
+            None,
+        )
+        .map(|_| ())
+    })
+}
+
+async fn result_rows(orch: &Orchestrator) -> Vec<(String, Option<i64>)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT e.event_type, t.sequence FROM events e LEFT JOIN turns t ON t.id=e.turn_id
+              WHERE e.event_type LIKE 'result:%' ORDER BY e.rowid",
+            (),
+            |row| Ok((row.text(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .unwrap()
+}
+
+async fn until_result_rows(orch: &Orchestrator, expected: &[(&str, Option<i64>)]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(kind, turn)| (kind.to_string(), *turn))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows = result_rows(orch).await;
+        if rows == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{rows:?}, not {expected:?}; turns {:?}",
+            turn_ends(orch).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const CORRECTED: &str = "CORRECTED_AFTER_STOP_CANARY";
+
+async fn corrected_before_the_stopped_prompt_is_answered(
+    name: &str,
+    after_a_terminal_tool: bool,
+) -> (
+    Orchestrator,
+    Arc<AcpPipeHost>,
+    Value,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
+    let (orch, host) = agy_job(name).await;
+    on_legacy_login(&orch).await;
+    send(&orch, "begin").await;
+    let stopped = until_prompted(&orch, &host, 1).await.remove(0);
+    until_turns(&orch, &["running:"]).await;
+    if after_a_terminal_tool {
+        let run = orch.process_state.run_ids().remove(0);
+        assert!(orch.process_state.arm_terminal_tool(&run));
+    }
+    let stopper = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::stop_job(&stopper, "j").unwrap()
+    })
+    .await
+    .unwrap();
+    let sending = operator_send(&orch, CORRECTED);
+    until_turns(&orch, &["interrupted:user_stop", "running:"]).await;
+    assert_eq!(until_prompted(&orch, &host, 1).await.len(), 1);
+    (orch, host, stopped, sending)
+}
+
+async fn a_late_answer_leaves_the_next_turn_alone(
+    name: &str,
+    after_a_terminal_tool: bool,
+    late: Value,
+    recorded_as: &str,
+) {
+    let (orch, host, stopped, sending) =
+        corrected_before_the_stopped_prompt_is_answered(name, after_a_terminal_tool).await;
+    host.answer(&stopped, late);
+    sending.await.unwrap().unwrap();
+    let corrected = until_prompted(&orch, &host, 2).await.remove(1);
+    until_result_rows(&orch, &[(recorded_as, None)]).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        turn_ends(&orch).await,
+        ["interrupted:user_stop", "running:"]
+    );
+    assert_eq!(holds(&orch).await, 0);
+    assert_eq!(orch.process_state.processes.lock().unwrap().len(), 1);
+
+    host.reply(&corrected, "Done.");
+    until_turns(&orch, &["interrupted:user_stop", "complete:"]).await;
+    until_result_rows(&orch, &[(recorded_as, None), ("result:success", Some(3))]).await;
+    assert_eq!(processes_prompted_with(&host, CORRECTED), [1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_error_leaves_the_next_turn_alone() {
+    let late = serde_json::json!({"error": {"code": -32000, "message": "cancel failed"}});
+    a_late_answer_leaves_the_next_turn_alone("agy-late-error.db", false, late, "result:error")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_cancel_leaves_the_next_turn_alone() {
+    for after_a_terminal_tool in [false, true] {
+        let late = serde_json::json!({"result": {"stopReason": "cancelled"}});
+        a_late_answer_leaves_the_next_turn_alone(
+            "agy-late-cancel.db",
+            after_a_terminal_tool,
+            late,
+            "result:interrupted",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_normal_end_leaves_the_next_turn_alone() {
+    let late = serde_json::json!({"result": {"stopReason": "end_turn"}});
+    a_late_answer_leaves_the_next_turn_alone("agy-late-end.db", false, late, "result:success")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_refusal_leaves_the_next_turn_alone() {
+    let late = serde_json::json!({"error": {"code": -32000, "message": "Authentication required"}});
+    a_late_answer_leaves_the_next_turn_alone("agy-late-refusal.db", false, late, "result:error")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_answer_after_a_refused_message_settles_nothing() {
+    for (late, recorded_as) in [
+        (
+            serde_json::json!({"error": {"code": -32000, "message": "cancel failed"}}),
+            "result:error",
+        ),
+        (
+            serde_json::json!({"result": {"stopReason": "end_turn"}}),
+            "result:success",
+        ),
+    ] {
+        let (orch, host, stopped, sending) =
+            corrected_before_the_stopped_prompt_is_answered("agy-late-refused.db", false).await;
+        let watched = orch.clone();
+        let served_once_unlocked = std::thread::spawn(move || {
+            let lock = watched.job_launch_lock("j");
+            let _launch = lock.lock().unwrap();
+            let run = watched.process_state.run_ids().remove(0);
+            watched.process_state.get_current_turn_id(&run)
+        });
+        let refused = sending.await.unwrap().unwrap_err();
+        assert!(refused.contains("previous cancelled"), "{refused}");
+        assert_eq!(
+            served_once_unlocked.join().unwrap(),
+            None,
+            "the refused turn is detached before the reader can take the lock"
+        );
+        let ends = turn_ends(&orch).await;
+        assert_eq!(ends.len(), 2, "{ends:?}");
+        assert_ne!(ends[1], "running:");
+        assert!(launch_state(&orch).await.contains("previous cancelled"));
+
+        host.answer(&stopped, late);
+        until_result_rows(&orch, &[(recorded_as, None)]).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(turn_ends(&orch).await, ends);
+        let kept = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE event_type='user' AND data LIKE '%CORRECTED_AFTER_STOP%'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept, Some(1), "the refused message is still in the chat");
+
+        operator_send(&orch, "again").await.unwrap().unwrap();
+        let again = until_prompted(&orch, &host, 2).await.remove(1);
+        host.reply(&again, "Done.");
+        until_turns(&orch, &[&ends[0], &ends[1], "complete:"]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_off_turn_takes_no_later_prompt_before_it_settles() {
+    let (orch, host) = agy_job("agy-handoff-first.db").await;
+    on_legacy_login(&orch).await;
+    send(&orch, "begin").await;
+    let prompt = until_prompted(&orch, &host, 1).await.remove(0);
+    until_turns(&orch, &["running:"]).await;
+    let run = orch.process_state.run_ids().remove(0);
+    assert!(orch.process_state.arm_terminal_tool(&run));
+    let early = operator_send(&orch, "too early").await.unwrap();
+    assert!(early.is_err());
+    assert!(
+        orch.process_state.terminal_tool_armed(&run),
+        "a refused message leaves the handoff armed"
+    );
+    assert_eq!(until_prompted(&orch, &host, 1).await.len(), 1);
+    host.answer(
+        &prompt,
+        serde_json::json!({"result": {"stopReason": "cancelled"}}),
+    );
+    until_turns(&orch, &["complete:artifact_handoff"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_made_before_the_opening_turn_binds_completes_it() {
+    let (orch, host) = agy_job("agy-handoff-before-binding.db").await;
+    on_legacy_login(&orch).await;
+    let armed = Arc::new(Mutex::new(Vec::new()));
+    let (caller, seen) = (orch.clone(), armed.clone());
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeOpeningTurnBinds,
+        Arc::new(move || {
+            let run = caller.process_state.run_ids().remove(0);
+            let unbound = caller.process_state.get_current_turn_id(&run).is_none();
+            let accepted = caller.process_state.arm_terminal_tool(&run);
+            seen.lock().unwrap().push((unbound, accepted));
+        }),
+    );
+    send(&orch, "begin").await;
+    let prompt = until_prompted(&orch, &host, 1).await.remove(0);
+    host.answer(
+        &prompt,
+        serde_json::json!({"result": {"stopReason": "cancelled"}}),
+    );
+    until_turns(&orch, &["complete:artifact_handoff"]).await;
+    assert_eq!(*armed.lock().unwrap(), [(true, true)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_settling_after_a_stop_and_a_new_message_leaves_the_new_turn_alone() {
+    let (orch, host) = agy_job("agy-fail-overtaken.db").await;
+    on_legacy_login(&orch).await;
+    send(&orch, "begin").await;
+    let failing = until_prompted(&orch, &host, 1).await.remove(0);
+    until_turns(&orch, &["running:"]).await;
+    let (overtaker, runtime) = (orch.clone(), tokio::runtime::Handle::current());
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeFailedTurnSettles,
+        Arc::new(move || {
+            let _runtime = runtime.enter();
+            crate::orchestrator::lifecycle::stop_job(&overtaker, "j").unwrap();
+            continue_job_impl(
+                WakeCause::Operator,
+                &overtaker,
+                "j",
+                Some(ResumeMessage::operator(CORRECTED)),
+                None,
+                None,
+            )
+            .unwrap();
+        }),
+    );
+    host.answer(
+        &failing,
+        serde_json::json!({"error": {"code": -32000, "message": "model exploded"}}),
+    );
+    let corrected = until_prompted(&orch, &host, 2).await.remove(1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        turn_ends(&orch).await,
+        ["interrupted:user_stop", "running:"]
+    );
+    host.reply(&corrected, "Done.");
+    until_turns(&orch, &["interrupted:user_stop", "complete:"]).await;
+    assert_eq!(processes_prompted_with(&host, CORRECTED), [1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_settling_after_a_newer_turn_was_stopped_keeps_its_process() {
+    let (orch, host) = agy_job("agy-fail-overtaken-stopped.db").await;
+    on_legacy_login(&orch).await;
+    send(&orch, "begin").await;
+    let failing = until_prompted(&orch, &host, 1).await.remove(0);
+    until_turns(&orch, &["running:"]).await;
+    let (overtaker, runtime) = (orch.clone(), tokio::runtime::Handle::current());
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeFailedTurnSettles,
+        Arc::new(move || {
+            let _runtime = runtime.enter();
+            crate::orchestrator::lifecycle::stop_job(&overtaker, "j").unwrap();
+            continue_job_impl(
+                WakeCause::Operator,
+                &overtaker,
+                "j",
+                Some(ResumeMessage::operator(CORRECTED)),
+                None,
+                None,
+            )
+            .unwrap();
+            crate::orchestrator::lifecycle::stop_job(&overtaker, "j").unwrap();
+        }),
+    );
+    host.answer(
+        &failing,
+        serde_json::json!({"error": {"code": -32000, "message": "model exploded"}}),
+    );
+    let corrected = until_prompted(&orch, &host, 2).await.remove(1);
+    let stopped = ["interrupted:user_stop", "interrupted:user_stop"];
+    until_turns(&orch, &stopped).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(orch.process_state.processes.lock().unwrap().len(), 1);
+
+    host.answer(
+        &corrected,
+        serde_json::json!({"result": {"stopReason": "cancelled"}}),
+    );
+    operator_send(&orch, "again").await.unwrap().unwrap();
+    let again = until_prompted(&orch, &host, 3).await.remove(2);
+    host.reply(&again, "Done.");
+    until_turns(&orch, &[stopped[0], stopped[1], "complete:"]).await;
+    assert_eq!(
+        host.spawned_homes().len(),
+        1,
+        "the stopped process stays warm"
+    );
+}
+
 // WHY: one test, because every test process of a run shares the legacy login's home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_end_is_settled_by_a_reading_taken_after_it() {

@@ -468,6 +468,13 @@ impl AgyControl {
         self.warmup_ceiling = ceiling;
     }
 
+    pub fn last_prompt_id(&self) -> Option<u64> {
+        self.turn_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_prompt_id
+    }
+
     pub fn prompt_images(&self) -> bool {
         self.prompt_images
     }

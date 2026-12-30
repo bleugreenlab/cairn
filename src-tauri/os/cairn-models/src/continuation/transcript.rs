@@ -247,6 +247,7 @@ mod tests {
             cost_usd: None,
             error: error.map(str::to_string),
             host_interrupted: false,
+            prompt_id: None,
         }
     }
 

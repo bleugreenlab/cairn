@@ -125,12 +125,18 @@ pub(crate) fn stop_process_launch_locked(orch: &Orchestrator, run_id: &str) -> b
     release_and_stop_process(orch, run_id)
 }
 
-pub(crate) fn stop_process_if_idle(orch: &Orchestrator, run_id: &str) {
+// WHY: idle is not enough once the lock is free: the process may since have served a newer prompt,
+// so the caller says, under the lock, whether it is still the one it means to stop.
+pub(crate) fn stop_process_if_idle(
+    orch: &Orchestrator,
+    run_id: &str,
+    still_meant: impl FnOnce() -> bool,
+) {
     let launch_lock = job_id_for_run(orch, run_id).map(|job_id| orch.job_launch_lock(&job_id));
     let _launch_guard = launch_lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    if orch.process_state.is_warm(run_id) {
+    if orch.process_state.is_warm(run_id) && still_meant() {
         stop_process_launch_locked(orch, run_id);
     }
 }

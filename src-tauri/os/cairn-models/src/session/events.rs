@@ -67,6 +67,8 @@ pub enum SessionEvent {
         error: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         host_interrupted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<u64>,
     },
     Error {
         message: String,
@@ -246,6 +248,7 @@ pub mod claude {
                     usage: usage.as_ref().map(neutral_usage),
                     cost_usd: *total_cost_usd,
                     host_interrupted: false,
+                    prompt_id: None,
                 }]
             }
             ClaudeEvent::RateLimitEvent { rate_limit_info } => vec![SessionEvent::RateLimit {
@@ -436,6 +439,7 @@ pub mod codex {
                 cost_usd: None,
                 error,
                 host_interrupted: false,
+                prompt_id: None,
             }
         }
     }

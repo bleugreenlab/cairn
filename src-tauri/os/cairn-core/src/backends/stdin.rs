@@ -263,6 +263,17 @@ fn with_codex<T>(
     })
 }
 
+pub(crate) fn last_agy_prompt(process_state: &AgentProcessState, run_id: &str) -> Option<u64> {
+    with_session_control(process_state, run_id, |control, _claim| {
+        Ok(control
+            .as_any_mut()
+            .downcast_mut::<cairn_models::session::agy::AgyControl>()
+            .and_then(|agy| agy.last_prompt_id()))
+    })
+    .ok()
+    .flatten()
+}
+
 pub(crate) fn serves_a_turn(
     process_state: &AgentProcessState,
     run_id: &str,

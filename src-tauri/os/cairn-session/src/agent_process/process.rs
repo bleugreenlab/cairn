@@ -238,6 +238,9 @@ pub struct RunHandle {
     pub credential_feed: Option<FeedRegistration>,
     pub profile_lease: Option<Box<dyn Send + Sync>>,
     pub terminal_tool_called: Arc<AtomicBool>,
+    // WHY: a launch sends its prompt before it binds the turn, so the opening turn's terminal
+    // tool can arm first; until something ends or binds a turn, an arm belongs to that one.
+    awaiting_opening_turn: bool,
     turn_accounting_only: Arc<AtomicBool>,
     turn_forward: Arc<Mutex<ProviderOwnerLink>>,
     pub last_recommend_pos: Arc<Mutex<Option<Vec<u8>>>>,
@@ -311,6 +314,7 @@ impl RunHandle {
             credential_feed: None,
             profile_lease: None,
             terminal_tool_called: Arc::new(AtomicBool::new(false)),
+            awaiting_opening_turn: true,
             turn_accounting_only: Arc::new(AtomicBool::new(false)),
             turn_forward: Arc::new(Mutex::new(ProviderOwnerLink::default())),
             last_recommend_pos: Arc::new(Mutex::new(None)),
@@ -384,7 +388,14 @@ impl RunHandle {
         }
         self.occupancy = RunOccupancy::ServingTurn(turn_id.to_string());
         self.last_activity = Instant::now();
-        self.terminal_tool_called.store(false, Ordering::Release);
+        self.drop_earlier_terminal_arm();
+        self.awaiting_opening_turn = false;
+    }
+
+    fn drop_earlier_terminal_arm(&self) {
+        if !self.awaiting_opening_turn {
+            self.terminal_tool_called.store(false, Ordering::Release);
+        }
     }
 
     fn yield_for_host(&mut self, turn_id: &str) {
@@ -400,6 +411,7 @@ impl RunHandle {
         // WHY: the terminal-tool arm ends only this turn; left set, it re-fires the
         // interrupt on the next turn this warm process serves.
         self.terminal_tool_called.store(false, Ordering::Release);
+        self.awaiting_opening_turn = false;
     }
 
     pub(crate) fn session_id(&self) -> Option<&str> {
@@ -417,6 +429,7 @@ impl RunHandle {
         // WHY: a resume prompt can arrive before the next turn's reset, so a stale arm
         // would interrupt it; `was_warm` dominates this flag in `classify_eof`.
         self.terminal_tool_called.store(false, Ordering::Release);
+        self.awaiting_opening_turn = false;
     }
 
     fn transition_to_active(&mut self) {
@@ -425,7 +438,7 @@ impl RunHandle {
             self.occupancy = RunOccupancy::Busy;
         }
         self.last_activity = Instant::now();
-        self.terminal_tool_called.store(false, Ordering::Release);
+        self.drop_earlier_terminal_arm();
     }
 
     #[allow(dead_code)]
@@ -2630,6 +2643,30 @@ mod tests {
         let handle = processes.get("run-1").unwrap();
         assert!(!handle.terminal_tool_called.load(Ordering::Acquire));
         assert!(handle.is_active());
+    }
+
+    #[test]
+    fn a_terminal_tool_armed_before_the_opening_turn_binds_ends_only_that_turn() {
+        let state = state_with_run("run-1");
+        let identity = state.capture_process_identity("run-1").unwrap();
+        assert!(state.arm_terminal_tool("run-1"));
+        state.begin_turn_if_identity(&identity, "turn-1").unwrap();
+        assert!(state.terminal_tool_armed("run-1"));
+        state.begin_turn_if_identity(&identity, "turn-2").unwrap();
+        assert!(!state.terminal_tool_armed("run-1"));
+    }
+
+    #[test]
+    fn a_turnless_call_keeps_an_arm_made_before_it_was_marked_active() {
+        let state = state_with_run("run-1");
+        assert!(state.arm_terminal_tool("run-1"));
+        state.transition_to_active("run-1");
+        assert!(state.terminal_tool_armed("run-1"));
+        state.transition_to_warm("run-1");
+        assert!(!state.terminal_tool_armed("run-1"));
+        assert!(state.arm_terminal_tool("run-1"));
+        state.transition_to_active("run-1");
+        assert!(!state.terminal_tool_armed("run-1"));
     }
 
     #[test]

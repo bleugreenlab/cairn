@@ -24,6 +24,7 @@ const STDERR_EOF_SETTLE: Duration = Duration::from_millis(50);
 pub(crate) struct TurnState {
     pub in_flight: bool,
     pub active_prompt_id: Option<u64>,
+    pub last_prompt_id: Option<u64>,
     pub interrupt_cause: Option<InterruptCause>,
     pub retired: Option<String>,
     pub session_id: Option<String>,
@@ -267,6 +268,9 @@ impl AcpClient {
             }
             state.in_flight = true;
             state.active_prompt_id = Some(id);
+            // WHY: claimed before the write, because an unconfirmed prompt still outdates every
+            // earlier answer waiting to be read.
+            state.last_prompt_id = Some(id);
             state.interrupt_cause = None;
             state.denied_permission = None;
         }
@@ -464,7 +468,8 @@ fn run_stdout_loop(
                         },
                         Err(rpc_err) => mapper.settle_prompt_error(rpc_err),
                     };
-                    for mut event in events {
+                    for event in events {
+                        let mut event = answering(event, numeric_id);
                         if let (Some(denial), SessionEvent::TurnComplete { status, error, .. }) =
                             (&denied_permission, &mut event)
                         {
@@ -528,19 +533,25 @@ fn run_stdout_loop(
         state.retired = Some("Antigravity's stdout closed".to_string());
         if state.in_flight || state.active_prompt_id.is_some() {
             state.in_flight = false;
-            state.active_prompt_id = None;
-            Some(state.interrupt_cause.take())
+            Some((state.active_prompt_id.take(), state.interrupt_cause.take()))
         } else {
             None
         }
     };
-    if let Some(interrupt_cause) = owed_interrupt {
+    if let Some((prompt_id, interrupt_cause)) = owed_interrupt {
         for event in mapper.settle_eof(&stderr_text, interrupt_cause) {
-            let _ = event_tx.send(event);
+            let _ = event_tx.send(answering(event, prompt_id));
         }
     }
     turn_settle_cv.notify_all();
     drop(event_tx);
+}
+
+fn answering(mut event: SessionEvent, answered: Option<u64>) -> SessionEvent {
+    if let SessionEvent::TurnComplete { prompt_id, .. } = &mut event {
+        *prompt_id = answered;
+    }
+    event
 }
 
 fn write_reply(writer: &Arc<Mutex<Option<Box<dyn Write + Send>>>>, frame: &Value) {

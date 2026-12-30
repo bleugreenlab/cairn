@@ -12,7 +12,7 @@ use cairn_models::types::catalog::Wire;
 use cairn_models::wire::agy_acp::ProviderRefusal;
 use cairn_models::wire::agy_acp::QuotaReset;
 use cairn_session::backends::agy::AgyHost;
-use cairn_session::backends::agy::AgyTurnEnd;
+use cairn_session::backends::agy::{AgyTurnEnd, AnsweredTurn};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread;
@@ -362,6 +362,13 @@ async fn a_silent_end_of_a_turn_already_set_aside_settles_like_any_other() {
     );
 }
 
+fn answer(host: &AgyReaderHost, end: AgyTurnEnd, terminal_tool_called: bool) {
+    let AnsweredTurn::Current(answer) = host.answered_turn(None) else {
+        panic!("no later prompt was sent");
+    };
+    host.complete(end, &answer, terminal_tool_called);
+}
+
 async fn settled_without_a_reading(turn_state: &str, end: AgyTurnEnd) -> (String, i64) {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     orch.turn_end_tails.set_inline(true);
@@ -402,7 +409,7 @@ async fn settled_without_a_reading(turn_state: &str, end: AgyTurnEnd) -> (String
     // WHY: Leave the runtime unpolled so the detached usage probe cannot execute a real CLI.
     let state = thread::spawn(move || {
         assert!(tokio::runtime::Handle::try_current().is_err());
-        host.complete(end, false);
+        answer(&host, end, false);
         run_backend_db(AGY_BACKEND_NAME, async move {
             db.read(|conn| {
                 Box::pin(async move {
@@ -472,7 +479,8 @@ async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to
     assert!(!orch.process_state.is_warm(&run_id));
     let host_bg = Arc::clone(&host);
     let handle = thread::spawn(move || {
-        host_bg.complete(
+        answer(
+            &host_bg,
             AgyTurnEnd::Interrupted {
                 message: "Antigravity turn interrupted by operator".to_string(),
                 host_requested: true,
@@ -492,7 +500,8 @@ async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to
     );
     assert!(orch.process_state.is_warm(&run_id));
 
-    host.complete(
+    answer(
+        &host,
         AgyTurnEnd::Interrupted {
             message: "Antigravity turn stopped after artifact handoff".to_string(),
             host_requested: true,
@@ -525,7 +534,8 @@ async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to
             run_db: orch.db.local.clone(),
         },
     };
-    host2.complete(
+    answer(
+        &host2,
         AgyTurnEnd::Interrupted {
             message: "Antigravity cancelled the turn".to_string(),
             host_requested: false,

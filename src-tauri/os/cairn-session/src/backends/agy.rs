@@ -1,4 +1,6 @@
-use crate::agent_process::process::{AgentProcessState, RunOccupancy};
+use crate::agent_process::process::{
+    AgentProcessState, ProcessIdentity, ProcessTurnOwner, RunOccupancy,
+};
 use crate::agent_process::stream::{TokenCounts, ToolUseInfo, TranscriptEvent, TranscriptJson};
 use crate::backends::claude::{lease_misses_turn, served_turn, ClaudeTurnProgressWatchdog};
 use crate::backends::codex::events::emit_streaming_delta;
@@ -55,13 +57,27 @@ pub enum AgyTurnEnd {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptAnswer {
+    pub prompt_id: Option<u64>,
+    pub process: Option<ProcessIdentity>,
+    pub turn: Option<ProcessTurnOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnsweredTurn {
+    Current(PromptAnswer),
+    Earlier,
+}
+
 pub trait AgyHost: Send + Sync {
     fn transcripts(&self) -> &dyn TranscriptHost;
     fn emitter(&self) -> &Arc<dyn cairn_platform::services::emitter::EventEmitter>;
     fn error(&self, message: &str);
     fn first_output(&self);
     fn subscription_tier(&self, id: Option<&str>, name: Option<&str>);
-    fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool);
+    fn answered_turn(&self, prompt_id: Option<u64>) -> AnsweredTurn;
+    fn complete(&self, end: AgyTurnEnd, answer: &PromptAnswer, terminal_tool_called: bool);
     fn recover_watchdog(&self, identity: &WatchdogIdentity, now: i64) -> Result<(), String>;
     fn eof(&self);
     fn context_usage(&self, used_tokens: u64, context_window: Option<u64>);
@@ -161,7 +177,6 @@ impl AgyRuntime {
                         session_id.as_deref(),
                         &system_init(session_id.as_deref(), &backend_session_id, &model),
                         TokenCounts::default(),
-                        None,
                     );
                     if let (false, Some(session), Some(conversation)) = (
                         conversation_confirmed,
@@ -218,7 +233,6 @@ impl AgyRuntime {
                                 event.content = Some(text)
                             }),
                             TokenCounts::default(),
-                            None,
                         );
                     }
                 }
@@ -238,7 +252,6 @@ impl AgyRuntime {
                             event.tool_uses = Some(vec![ToolUseInfo { id, name, input }]);
                         }),
                         TokenCounts::default(),
-                        None,
                     );
                 }
                 SessionEvent::ToolResult {
@@ -258,7 +271,6 @@ impl AgyRuntime {
                             event.is_error = is_error;
                         }),
                         TokenCounts::default(),
-                        None,
                     );
                 }
                 SessionEvent::ContextUsage {
@@ -287,11 +299,19 @@ impl AgyRuntime {
                     usage,
                     error,
                     host_interrupted,
+                    prompt_id,
                     ..
                 } => {
-                    let turn_id = self.process_state.get_current_turn_id(run_id);
-                    watchdog.turn_settled(turn_id.as_deref());
                     self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
+                    let answered = self.host.answered_turn(prompt_id);
+                    let turn_id = match &answered {
+                        AnsweredTurn::Current(answer) => answer
+                            .turn
+                            .as_ref()
+                            .map(|owner| owner.turn_id().to_string()),
+                        AnsweredTurn::Earlier => None,
+                    };
+                    watchdog.prompt_answered(turn_id.as_deref());
                     let counts = usage
                         .as_ref()
                         .map(|usage| TokenCounts::from(&cairn_models::usage::metered(usage)))
@@ -313,9 +333,10 @@ impl AgyRuntime {
                         TurnStatus::Interrupted => ("result:interrupted", false),
                         TurnStatus::Failed => ("result:error", true),
                     };
-                    self.store(
+                    self.store_on_turn(
                         run_id,
                         session_id.as_deref(),
+                        turn_id.clone(),
                         &row(event_type, session_id.as_deref(), |event| {
                             event.is_error = is_error;
                             event.raw = Some(serde_json::json!({
@@ -327,13 +348,16 @@ impl AgyRuntime {
                             }));
                         }),
                         counts,
-                        Some(
-                            turn_id
-                                .as_deref()
-                                .map(|id| format!("{id}:agy-result"))
-                                .unwrap_or_else(|| ids::mint_child(run_id)),
-                        ),
+                        turn_id
+                            .map(|id| format!("{id}:agy-result"))
+                            .unwrap_or_else(|| ids::mint_child(run_id)),
                     );
+                    let AnsweredTurn::Current(answer) = answered else {
+                        log::info!(
+                            "agy answered an earlier prompt of run {run_id} after a later one was sent; the turn being served is unaffected"
+                        );
+                        continue;
+                    };
                     let message = error.unwrap_or_else(|| {
                         "Antigravity ended the turn without saying why".to_string()
                     });
@@ -354,7 +378,7 @@ impl AgyRuntime {
                         },
                         (TurnStatus::Failed, None) => AgyTurnEnd::Failed { message },
                     };
-                    self.host.complete(end, terminal_tool_called);
+                    self.host.complete(end, &answer, terminal_tool_called);
                 }
                 other => log::debug!("agy: an event no Antigravity session carries: {other:?}"),
             }
@@ -482,11 +506,28 @@ impl AgyRuntime {
         session_id: Option<&str>,
         event: &TranscriptEvent,
         counts: TokenCounts,
-        event_id: Option<String>,
+    ) {
+        self.store_on_turn(
+            run_id,
+            session_id,
+            self.process_state.get_current_turn_id(run_id),
+            event,
+            counts,
+            ids::mint_child(run_id),
+        );
+    }
+
+    fn store_on_turn(
+        &self,
+        run_id: &str,
+        session_id: Option<&str>,
+        turn_id: Option<String>,
+        event: &TranscriptEvent,
+        counts: TokenCounts,
+        event_id: String,
     ) {
         let now = chrono::Utc::now().timestamp() as i32;
         let data = event.clone().observed().to_event_json();
-        let event_id = event_id.unwrap_or_else(|| ids::mint_child(run_id));
         let transcripts = self.host.transcripts();
         let inserted = transcripts.insert_event(EventInsert {
             selected_model: None,
@@ -503,7 +544,7 @@ impl AgyRuntime {
             cache_create_tokens: counts.cache_create,
             output_tokens: counts.output,
             thinking_tokens: counts.thinking,
-            turn_id: self.process_state.get_current_turn_id(run_id),
+            turn_id,
             cost_usd: None,
         });
         match inserted {
@@ -736,15 +777,20 @@ impl TurnWatchdog {
         }
     }
 
-    fn turn_settled(&self, turn_id: Option<&str>) {
-        if let Ok(mut clock) = self.state.lock() {
-            let now = Instant::now();
-            if let Some(turn_id) = turn_id {
-                clock.clock.settle(turn_id, now);
-            }
-            clock.clock.set_pending_tool_count(0);
-            clock.clock.observe_turn(None, now);
-            // WHY: state before lease, held through the durable disarm so no poll replaces the lease.
+    // WHY: a poll can arm a later turn before the answer to an earlier one is handled, so only the
+    // answered turn's own clock and lease end here. The tool count always restarts: agy runs one
+    // prompt at a time, and its answer closes every call it had open.
+    fn prompt_answered(&self, turn_id: Option<&str>) {
+        let Ok(mut clock) = self.state.lock() else {
+            return;
+        };
+        clock.clock.set_pending_tool_count(0);
+        let Some(turn_id) = turn_id else {
+            return;
+        };
+        clock.clock.settle(turn_id, Instant::now());
+        // WHY: state before lease, held through the durable disarm so no poll replaces the lease.
+        if !lease_misses_turn(&self.lease, Some(turn_id)) {
             self.disarm("turn_settled");
         }
     }
@@ -908,7 +954,7 @@ mod tests {
             };
             assert!(poll("turn-1", now).is_none());
             let generation = lease.lock().unwrap().as_ref().unwrap().generation.clone();
-            watchdog.turn_settled(Some("turn-1"));
+            watchdog.prompt_answered(Some("turn-1"));
             assert!(lease.lock().unwrap().is_none());
             assert!(poll("turn-1", now + Duration::from_secs(1)).is_none());
             assert!(
@@ -926,12 +972,20 @@ mod tests {
                 lease.lock().unwrap().as_ref().unwrap().provider_turn_id,
                 "turn-2"
             );
+            let armed = lease.lock().unwrap().clone();
+            watchdog.prompt_answered(Some("turn-1"));
+            watchdog.prompt_answered(None);
+            assert_eq!(
+                *lease.lock().unwrap(),
+                armed,
+                "an earlier turn's answer leaves the armed turn its lease"
+            );
             assert_eq!(
                 poll("turn-2", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 4),
                 Some("turn-2".to_string())
             );
-            watchdog.turn_settled(Some("turn-2"));
-            watchdog.turn_settled(Some("turn-3"));
+            watchdog.prompt_answered(Some("turn-2"));
+            watchdog.prompt_answered(Some("turn-3"));
             assert!(poll("turn-3", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 5).is_none());
             assert!(lease.lock().unwrap().is_none());
             watchdog.stop();
@@ -1079,6 +1133,8 @@ mod tests {
         errors: Mutex<Vec<String>>,
         eofs: Mutex<usize>,
         context_usages: Mutex<Vec<(u64, Option<u64>)>>,
+        last_prompt: Option<u64>,
+        serving: PromptAnswer,
     }
 
     impl Default for RecordingHost {
@@ -1095,6 +1151,8 @@ mod tests {
                 errors: Mutex::new(Vec::new()),
                 eofs: Mutex::new(0),
                 context_usages: Mutex::new(Vec::new()),
+                last_prompt: None,
+                serving: PromptAnswer::default(),
             }
         }
     }
@@ -1143,7 +1201,14 @@ mod tests {
         }
         fn first_output(&self) {}
         fn subscription_tier(&self, _id: Option<&str>, _name: Option<&str>) {}
-        fn complete(&self, end: AgyTurnEnd, _terminal_tool_called: bool) {
+        fn answered_turn(&self, prompt_id: Option<u64>) -> AnsweredTurn {
+            if prompt_id != self.last_prompt {
+                return AnsweredTurn::Earlier;
+            }
+            AnsweredTurn::Current(self.serving.clone())
+        }
+        fn complete(&self, end: AgyTurnEnd, answer: &PromptAnswer, _terminal_tool_called: bool) {
+            assert_eq!(answer, &self.serving);
             self.ends.lock().unwrap().push(end);
         }
         fn recover_watchdog(&self, _identity: &WatchdogIdentity, _now: i64) -> Result<(), String> {
@@ -1245,6 +1310,7 @@ mod tests {
                 cost_usd: None,
                 error: None,
                 host_interrupted: false,
+                prompt_id: None,
             },
         ]);
 
@@ -1351,6 +1417,7 @@ mod tests {
                 cost_usd: None,
                 error: None,
                 host_interrupted,
+                prompt_id: None,
             });
             let host = Arc::new(RecordingHost::default());
             let process_state = Arc::new(AgentProcessState::default());
@@ -1406,6 +1473,7 @@ mod tests {
                 cost_usd: None,
                 error: Some("Antigravity turn interrupted by operator".to_string()),
                 host_interrupted: true,
+                prompt_id: None,
             },
             SessionEvent::ProviderRefused {
                 refusal: ProviderRefusal::AuthenticationRequired,
@@ -1419,6 +1487,7 @@ mod tests {
                 cost_usd: None,
                 error: Some("Authentication required".to_string()),
                 host_interrupted: false,
+                prompt_id: None,
             },
         ]);
 
@@ -1443,6 +1512,81 @@ mod tests {
                     message: "Authentication required".to_string(),
                     tool_in_flight: false,
                 },
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_earlier_prompts_answer_leaves_the_served_turn_to_its_own() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-acp-earlier.db").await);
+        let process_state = Arc::new(AgentProcessState::default());
+        process_state
+            .register_process(
+                "run-1".to_string(),
+                crate::agent_process::process::ActiveProcess::new(
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(Mutex::new(None)),
+                    None,
+                    None,
+                ),
+            )
+            .unwrap();
+        process_state.begin_turn("run-1", "turn-new");
+        let host = Arc::new(RecordingHost {
+            last_prompt: Some(3),
+            serving: PromptAnswer {
+                prompt_id: Some(3),
+                process: process_state.capture_process_identity("run-1"),
+                turn: process_state.capture_turn_owner("run-1", "turn-new"),
+            },
+            ..Default::default()
+        });
+        let runtime = AgyRuntime {
+            process_state,
+            boot_id: "boot-1".to_string(),
+            host: host.clone(),
+        };
+        let end = |prompt_id, status, error: Option<&str>| SessionEvent::TurnComplete {
+            status,
+            text: None,
+            structured: None,
+            usage: None,
+            cost_usd: None,
+            error: error.map(str::to_string),
+            host_interrupted: false,
+            prompt_id: Some(prompt_id),
+        };
+        let events = SessionEvents::agy_replay(vec![
+            SessionEvent::ProviderRefused {
+                refusal: ProviderRefusal::AuthenticationRequired,
+                evidence: "Authentication required".to_string(),
+            },
+            end(2, TurnStatus::Failed, Some("Authentication required")),
+            SessionEvent::TextDelta {
+                text: "Done.".to_string(),
+                parent_tool_use_id: None,
+            },
+            end(3, TurnStatus::Completed, None),
+        ]);
+        tokio::task::spawn_blocking(move || {
+            runtime.reader_thread("run-1", None, false, events, db);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*host.ends.lock().unwrap(), vec![AgyTurnEnd::Completed]);
+        let results: Vec<_> = host
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| (row.event_type.clone(), row.turn_id.clone()))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("result:error".to_string(), None),
+                ("result:success".to_string(), Some("turn-new".to_string())),
             ]
         );
     }

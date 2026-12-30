@@ -750,6 +750,11 @@ pub(super) fn start_prepared_turn_and_publish(
 ) -> Result<crate::agent_process::process::ProcessTurnOwner, String> {
     let run_id = identity.run_id();
     start_prepared_turn(orch, turn_id, launch_run_id, run_id)?;
+    #[cfg(any(test, feature = "test-utils"))]
+    crate::orchestrator::lifecycle::test_hooks::reach(
+        &orch.db.local,
+        crate::orchestrator::lifecycle::test_hooks::Seam::BeforeOpeningTurnBinds,
+    );
     orch.process_state
         .begin_turn_if_identity(identity, turn_id)
         .ok_or_else(|| {

@@ -1050,6 +1050,18 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
     )));
 
     let second_turn = collect_until_turn_complete(&mut reader);
+    let answered = |events: &[SessionEvent]| match events.last() {
+        Some(SessionEvent::TurnComplete { prompt_id, .. }) => prompt_id.unwrap(),
+        other => panic!("expected a turn end, got {other:?}"),
+    };
+    let last_prompt = launched
+        .control
+        .as_any_mut()
+        .downcast_mut::<AgyControl>()
+        .unwrap()
+        .last_prompt_id();
+    assert!(answered(&first_turn) < answered(&second_turn));
+    assert_eq!(last_prompt, Some(answered(&second_turn)));
     assert!(second_turn
         .iter()
         .any(|ev| matches!(ev, SessionEvent::TextDelta { text, .. } if text == "warm-ok")));
@@ -1838,4 +1850,43 @@ fn a_readiness_file_from_an_earlier_launch_never_counts() {
         .files()
         .iter()
         .all(|file| !earlier.contains(file)));
+}
+
+#[test]
+fn an_unconfirmed_prompt_still_outdates_the_answers_before_it() {
+    struct BrokenPipe;
+    impl Write for BrokenPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let turn_state = Arc::new(Mutex::new(TurnState {
+        last_prompt_id: Some(0),
+        ..Default::default()
+    }));
+    let (events, _received) = unbounded();
+    let client = AcpClient::start(
+        Box::new(BrokenPipe),
+        Box::new(std::io::empty()),
+        None,
+        vec![],
+        events,
+        turn_state.clone(),
+        Arc::new(Condvar::new()),
+    );
+    while turn_state.lock().unwrap().retired.take().is_none() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        client.start_prompt(json!({})),
+        Err(InputError::Unconfirmed(_))
+    ));
+    let state = turn_state.lock().unwrap();
+    assert_eq!(
+        (state.active_prompt_id, state.last_prompt_id),
+        (None, Some(1))
+    );
 }

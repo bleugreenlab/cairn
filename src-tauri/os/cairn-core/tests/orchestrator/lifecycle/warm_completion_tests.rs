@@ -3297,7 +3297,7 @@ mod claude_and_owned_completion {
         use cairn_core::internal::backends::{
             agy::AgyReaderHost, transcript_host::SessionTranscriptHost,
         };
-        use cairn_session::backends::agy::{AgyHost, AgyTurnEnd};
+        use cairn_session::backends::agy::{AgyHost, AgyTurnEnd, AnsweredTurn};
         for with_turn in [true, false] {
             let orch = serving_call_child("agy-builder", with_turn).await;
             let host = AgyReaderHost {
@@ -3309,10 +3309,14 @@ mod claude_and_owned_completion {
                     run_db: orch.db.local.clone(),
                 },
             };
+            let AnsweredTurn::Current(answer) = host.answered_turn(None) else {
+                panic!("no later prompt was sent");
+            };
             host.complete(
                 AgyTurnEnd::Failed {
                     message: "fixture provider failure".into(),
                 },
+                &answer,
                 false,
             );
             assert_caller_received(&orch, "fixture provider failure").await;

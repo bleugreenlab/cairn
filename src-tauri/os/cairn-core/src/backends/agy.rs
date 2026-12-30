@@ -4,11 +4,11 @@ use super::run_state::{
 use super::{AgentBackend, SessionConfig};
 use crate::agent_process::completion::ClaudeTurnOutcome;
 use crate::agent_process::process::ProcessTurnOwner;
-use crate::models::RunStatus;
+use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::common::turn_state;
 use crate::orchestrator::lifecycle::{
-    apply_claude_artifact_handoff, apply_claude_turn_completion, fail_owned_turn,
-    was_host_interrupted, ClaudeTurnContext, ProcessAfterTurn,
+    apply_claude_turn_completion, fail_owned_turn, finish_resolution_response,
+    transition_owned_completion_to_warm, was_host_interrupted, ClaudeTurnContext, ProcessAfterTurn,
 };
 use crate::orchestrator::session::{
     assemble_prompt_segments, flatten_prompt_segments, insert_error_event,
@@ -28,7 +28,9 @@ use cairn_models::types::catalog::{
 use cairn_models::types::usage::{ProviderUsageSnapshot, ProviderUsageWindow};
 use cairn_models::wire::agy_acp::{ProviderRefusal, QuotaReset};
 pub use cairn_session::backends::agy::AGY_BACKEND_NAME;
-use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd, AGY_SILENT_END};
+use cairn_session::backends::agy::{
+    AgyHost, AgyRuntime, AgyTurnEnd, AnsweredTurn, PromptAnswer, AGY_SILENT_END,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -677,7 +679,7 @@ fn hold_run_for_refusal(
     let launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if owner.is_some_and(|owner| owner.turn_id() != turn_id || !turn_still_runs(orch, owner)) {
+    if owner.is_some_and(|owner| owner.turn_id() != turn_id || !turn_still_open(orch, owner)) {
         return Ok(HoldOutcome::TurnGone);
     }
     if let (Some(id), Some(reset)) = (account_id.as_deref(), hold.retry_not_before) {
@@ -727,6 +729,13 @@ fn hold_run_for_refusal(
 fn turn_still_runs(orch: &Orchestrator, owner: &ProcessTurnOwner) -> bool {
     orch.process_state.is_turn_owner_current(owner)
         && turn_state(orch, owner.turn_id()).as_deref() == Some("running")
+}
+
+fn turn_still_open(orch: &Orchestrator, owner: &ProcessTurnOwner) -> bool {
+    orch.process_state.is_turn_owner_current(owner)
+        && turn_state(orch, owner.turn_id())
+            .and_then(|state| state.parse::<TurnState>().ok())
+            .is_some_and(|state| !state.is_terminal())
 }
 
 fn silent_end_quota_refusal(
@@ -801,29 +810,49 @@ fn silent_end_failure(
 }
 
 impl AgyReaderHost {
-    fn settle_completed(&self, terminal_tool_called: bool) {
+    fn settle_completed(&self, turn: Option<&ProcessTurnOwner>, terminal_tool_called: bool) {
         let account_id = self.orch.process_state.get_account_id(&self.run_id);
         self.orch
             .capture_agy_usage_after_launch(account_id.as_deref());
-        apply_claude_turn_completion(
-            &self.orch,
-            &self.emitter,
-            &self.run_id,
-            self.session_id.as_deref(),
-            ClaudeTurnOutcome::Completed,
-            ClaudeTurnContext {
-                terminal_tool_completed: terminal_tool_called,
-                terminal_interrupt_ack_pending: false,
-            },
-        )
+        if terminal_tool_called && finish_resolution_response(&self.orch, &self.run_id) {
+            return;
+        }
+        self.warm(turn, None);
     }
 
-    fn settle_silent(&self, tool_in_flight: bool, terminal_tool_called: bool) {
-        let ended_at = chrono::Utc::now().timestamp();
-        self.wait_for_launch_lock();
+    fn warm(&self, turn: Option<&ProcessTurnOwner>, reason: Option<TurnEndReason>) {
         let processes = &self.orch.process_state;
-        let Some(owner) = self.running_turn() else {
-            self.settle_completed(terminal_tool_called);
+        let warmed = match turn {
+            Some(owner) => transition_owned_completion_to_warm(
+                &self.orch,
+                owner.process_identity(),
+                Some(owner),
+                Some((TurnState::Complete, reason)),
+            ),
+            None => processes
+                .capture_process_identity(&self.run_id)
+                .is_some_and(|identity| {
+                    transition_owned_completion_to_warm(&self.orch, &identity, None, None)
+                }),
+        };
+        if warmed || processes.is_warm(&self.run_id) {
+            let _ = self.emitter.emit(
+                "run-turn-completed",
+                serde_json::json!({"run_id": self.run_id, "is_warm": true}),
+            );
+        }
+    }
+
+    fn settle_silent(
+        &self,
+        turn: Option<&ProcessTurnOwner>,
+        tool_in_flight: bool,
+        terminal_tool_called: bool,
+    ) {
+        let ended_at = chrono::Utc::now().timestamp();
+        let processes = &self.orch.process_state;
+        let Some(owner) = turn.filter(|owner| turn_still_runs(&self.orch, owner)) else {
+            self.settle_completed(turn, terminal_tool_called);
             return;
         };
         let model = processes.effective_model(&self.run_id);
@@ -846,7 +875,7 @@ impl AgyReaderHost {
                 &refusal,
                 &evidence,
                 tool_in_flight,
-                Some(&owner),
+                Some(owner),
             ) {
                 Ok(HoldOutcome::Held | HoldOutcome::TurnGone) => return,
                 Err(error) => {
@@ -856,7 +885,7 @@ impl AgyReaderHost {
             },
             None => silent_end_failure(&reading, model.as_deref(), now),
         };
-        if turn_still_runs(&self.orch, &owner) {
+        if turn_still_runs(&self.orch, owner) {
             crate::orchestrator::lifecycle::set_aside_calls_open_at_turn_end(
                 &self.orch,
                 &self.run_id,
@@ -868,19 +897,18 @@ impl AgyReaderHost {
         fail_owned_turn(
             &self.orch,
             &self.emitter,
-            &owner,
+            owner,
             self.session_id.as_deref(),
             &message,
             ProcessAfterTurn::Kept,
         );
     }
 
-    fn running_turn(&self) -> Option<ProcessTurnOwner> {
+    fn served_turn(&self) -> Option<ProcessTurnOwner> {
         let processes = &self.orch.process_state;
         processes
             .capture_process_identity(&self.run_id)
             .and_then(|identity| processes.capture_turn_owner_for_identity(&identity))
-            .filter(|owner| turn_still_runs(&self.orch, owner))
     }
 
     // WHY: the ACP reader is a std thread, and the probe needs the orchestrator's Tokio runtime.
@@ -900,19 +928,15 @@ impl AgyReaderHost {
             .unwrap_or_else(|_| Err("the usage check did not finish".to_string()))
     }
 
-    fn wait_for_launch_lock(&self) {
-        let job_id = self
-            .orch
+    fn launch_lock(&self) -> Option<Arc<Mutex<()>>> {
+        self.orch
             .process_state
             .processes
             .lock()
             .ok()
             .and_then(|procs| procs.get(&self.run_id).and_then(|p| p.job_id.clone()))
-            .or_else(|| run_job_id(AGY_BACKEND_NAME, &self.run_db, &self.run_id));
-        if let Some(job_id) = job_id {
-            let lock = self.orch.job_launch_lock(&job_id);
-            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
+            .or_else(|| run_job_id(AGY_BACKEND_NAME, &self.run_db, &self.run_id))
+            .map(|job_id| self.orch.job_launch_lock(&job_id))
     }
 
     fn host_owns_the_end(&self) -> bool {
@@ -924,15 +948,22 @@ impl AgyReaderHost {
                 .is_none()
     }
 
-    fn retire(&self, message: &str) {
-        self.wait_for_launch_lock();
-        let owner = self.running_turn();
+    fn a_later_prompt_was_sent(&self, answered: Option<u64>) -> bool {
+        let last = crate::backends::stdin::last_agy_prompt(&self.orch.process_state, &self.run_id);
+        answered
+            .zip(last)
+            .is_some_and(|(answered, last)| answered != last)
+    }
+
+    fn retire(&self, answer: &PromptAnswer, message: &str) {
+        let turn = answer.turn.as_ref();
+        let running = turn.filter(|owner| turn_still_runs(&self.orch, owner));
         #[cfg(any(test, feature = "test-utils"))]
         crate::orchestrator::lifecycle::test_hooks::reach(
             &self.orch.db.local,
             crate::orchestrator::lifecycle::test_hooks::Seam::BeforeFailedTurnSettles,
         );
-        let settled = owner.as_ref().is_some_and(|owner| {
+        let settled = running.is_some_and(|owner| {
             fail_owned_turn(
                 &self.orch,
                 &self.emitter,
@@ -942,9 +973,10 @@ impl AgyReaderHost {
                 ProcessAfterTurn::Stopped,
             )
         });
-        let still_this_turn = owner
-            .as_ref()
-            .is_none_or(|owner| turn_still_runs(&self.orch, owner));
+        let still_this_turn = match running {
+            Some(owner) => turn_still_runs(&self.orch, owner),
+            None => self.served_turn().as_ref() == turn,
+        };
         if !settled && still_this_turn && !self.host_owns_the_end() {
             apply_claude_turn_completion(
                 &self.orch,
@@ -961,25 +993,13 @@ impl AgyReaderHost {
                 },
             );
         }
-        crate::orchestrator::lifecycle::stop_process_if_idle(&self.orch, &self.run_id);
-    }
-
-    fn hold(
-        &self,
-        refusal: &ProviderRefusal,
-        evidence: &str,
-        tool_in_flight: bool,
-    ) -> Result<(), String> {
-        hold_run_for_refusal(
-            &self.orch,
-            &self.run_db,
-            &self.run_id,
-            refusal,
-            evidence,
-            tool_in_flight,
-            None,
-        )
-        .map(drop)
+        crate::orchestrator::lifecycle::stop_process_if_idle(&self.orch, &self.run_id, || {
+            self.orch
+                .process_state
+                .capture_process_identity(&self.run_id)
+                == answer.process
+                && !self.a_later_prompt_was_sent(answer.prompt_id)
+        });
     }
 }
 
@@ -1011,82 +1031,74 @@ impl AgyHost for AgyReaderHost {
         crate::execution::jobs::spawn_produced_first_output(&self.orch, &self.run_id);
     }
 
-    fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool) {
+    // WHY: a warm send attaches its turn and then waits for agy to answer the prompt before it, so
+    // the turn being served may not be the one answered. The send holds the launch lock until its
+    // prompt is written, and one prompt can span two turns, so the prompts decide, under that lock.
+    fn answered_turn(&self, prompt_id: Option<u64>) -> AnsweredTurn {
+        let lock = self.launch_lock();
+        let _guard = lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        if self.a_later_prompt_was_sent(prompt_id) {
+            return AnsweredTurn::Earlier;
+        }
+        AnsweredTurn::Current(PromptAnswer {
+            prompt_id,
+            process: self
+                .orch
+                .process_state
+                .capture_process_identity(&self.run_id),
+            turn: self.served_turn(),
+        })
+    }
+
+    fn complete(&self, end: AgyTurnEnd, answer: &PromptAnswer, terminal_tool_called: bool) {
+        let turn = answer.turn.as_ref();
         match end {
-            AgyTurnEnd::Completed => self.settle_completed(terminal_tool_called),
+            AgyTurnEnd::Completed => self.settle_completed(turn, terminal_tool_called),
             AgyTurnEnd::Silent { tool_in_flight } => {
-                self.settle_silent(tool_in_flight, terminal_tool_called)
+                self.settle_silent(turn, tool_in_flight, terminal_tool_called)
             }
             AgyTurnEnd::Interrupted { .. } if terminal_tool_called => {
-                apply_claude_artifact_handoff(&self.orch, &self.emitter, &self.run_id);
+                if !finish_resolution_response(&self.orch, &self.run_id) {
+                    self.warm(turn, Some(TurnEndReason::ArtifactHandoff));
+                }
             }
             AgyTurnEnd::Interrupted {
                 message,
                 host_requested,
             } => {
-                if host_requested {
-                    // WHY: An ACP cancel acknowledgement can beat the host's transition to warm.
-                    self.wait_for_launch_lock();
-                    if was_host_interrupted(&self.orch, &self.run_id) {
-                        apply_claude_turn_completion(
-                            &self.orch,
-                            &self.emitter,
-                            &self.run_id,
-                            self.session_id.as_deref(),
-                            ClaudeTurnOutcome::Failed {
-                                message,
-                                resume_note: None,
-                            },
-                            ClaudeTurnContext {
-                                terminal_tool_completed: false,
-                                terminal_interrupt_ack_pending: false,
-                            },
-                        );
-                    } else if self.orch.process_state.has_process(&self.run_id) == Some(true) {
-                        crate::orchestrator::lifecycle::transition_to_warm_state(
-                            &self.orch,
-                            &self.run_id,
-                            None,
-                        );
-                        let _ = self.emitter.emit(
-                            "run-turn-completed",
-                            serde_json::json!({"run_id": self.run_id, "is_warm": true}),
-                        );
-                    }
-                } else if was_host_interrupted(&self.orch, &self.run_id) {
-                    apply_claude_turn_completion(
-                        &self.orch,
-                        &self.emitter,
-                        &self.run_id,
-                        self.session_id.as_deref(),
-                        ClaudeTurnOutcome::Failed {
-                            message,
-                            resume_note: None,
-                        },
-                        ClaudeTurnContext {
-                            terminal_tool_completed: false,
-                            terminal_interrupt_ack_pending: false,
-                        },
-                    );
+                if host_requested || was_host_interrupted(&self.orch, &self.run_id) {
+                    self.warm(turn, None);
                 } else {
-                    self.retire(&message);
+                    self.retire(answer, &message);
                 }
             }
-            AgyTurnEnd::Failed { message } => self.retire(&message),
+            AgyTurnEnd::Failed { message } => self.retire(answer, &message),
             AgyTurnEnd::Refused {
                 refusal,
                 evidence,
                 message,
                 tool_in_flight,
             } => {
-                // WHY: agy can refuse before admission attaches the turn the hold yields.
-                self.wait_for_launch_lock();
-                if let Err(error) = self.hold(&refusal, &evidence, tool_in_flight) {
+                let Some(owner) = turn else {
+                    self.retire(answer, &message);
+                    return;
+                };
+                if let Err(error) = hold_run_for_refusal(
+                    &self.orch,
+                    &self.run_db,
+                    &self.run_id,
+                    &refusal,
+                    &evidence,
+                    tool_in_flight,
+                    Some(owner),
+                ) {
                     log::warn!("Could not hold Antigravity run {}: {error}", self.run_id);
                     self.error(&format!(
                         "Cairn could not hold this work after Antigravity's refusal ({error}); it failed instead: {message}"
                     ));
-                    self.retire(&message);
+                    self.retire(answer, &message);
                 }
             }
         }

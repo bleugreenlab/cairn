@@ -49,6 +49,7 @@ pub mod test_hooks {
         BeforeSilentEndSettles,
         BeforeFailedTurnSettles,
         BeforeIdleProcessStops,
+        BeforeOpeningTurnBinds,
     }
 
     #[doc(hidden)]
