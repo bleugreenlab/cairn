@@ -12408,6 +12408,11 @@ pub struct LearnedResourceEstimate {
 /// publication legs. Those legs are submitted through the same check batch path
 /// with the same fields, and no message is built or read differently, so an
 /// older executor receives the publication batches it always did.
+///
+/// An executor waits for its volume's clock to pass a tree's newest file stamp
+/// before it relies on that tree's fingerprint. Fingerprints are compared inside
+/// the executor that took them and are never sent, so an older executor exchanges
+/// the same messages and only keeps its narrower check for a write in between.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

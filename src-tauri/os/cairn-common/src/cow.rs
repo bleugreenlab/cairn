@@ -972,17 +972,42 @@ fn platform_exclusive_bytes(_path: &Path, _strict: bool) -> io::Result<Option<u6
     Ok(None)
 }
 
-// WHY: Equal fingerprints around a clone show no writer touched the tree only because
-// ctime is included: even a metadata-only write moves it.
-pub fn tree_fingerprint(root: &Path, exclude: &[PathBuf]) -> io::Result<String> {
-    tree_fingerprint_until(root, exclude, &|| Ok(()))
-}
+const CLOCK_TICK_LIMIT: Duration = Duration::from_secs(3);
+const CLOCK_TICK_POLL: Duration = Duration::from_millis(1);
 
+// WHY: `probe_dir` must be on the tree's volume, whose clock stamps the tree, and outside
+// the tree, since creating a probe restamps the directory that holds it.
 pub fn tree_fingerprint_until(
     root: &Path,
     exclude: &[PathBuf],
+    probe_dir: &Path,
     check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<String> {
+    if device_id(root)? != device_id(probe_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the clock probe directory is on a different volume from the tree",
+        ));
+    }
+    fingerprint_with(root, exclude, check, &metadata_times_ns, &|| {
+        let probe = tempfile::Builder::new()
+            .prefix(".cairn-clock-probe-")
+            .tempfile_in(probe_dir)?;
+        Ok(write_stamp(metadata_times_ns(&probe.as_file().metadata()?)))
+    })
+}
+
+// WHY: Equal fingerprints around a clone show no writer touched the tree because every write
+// moves ctime, even a metadata-only one. Some kernels advance file stamps only once per clock
+// tick, so that holds only for writes made after the tick of the newest stamp read here.
+fn fingerprint_with(
+    root: &Path,
+    exclude: &[PathBuf],
+    check: &dyn Fn() -> io::Result<()>,
+    times: &dyn Fn(&fs::Metadata) -> (i128, i128),
+    volume_now: &dyn Fn() -> io::Result<i128>,
+) -> io::Result<String> {
+    let mut newest = None;
     let mut digest = Sha256::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative_dir) = pending.pop() {
@@ -1009,12 +1034,48 @@ pub fn tree_fingerprint_until(
             digest.update([0]);
             digest.update([u8::from(file_type.is_dir()) | (u8::from(file_type.is_symlink()) << 1)]);
             digest.update(metadata.len().to_le_bytes());
-            let (mtime, ctime) = metadata_times_ns(&metadata);
+            let (mtime, ctime) = times(&metadata);
             digest.update(mtime.to_le_bytes());
             digest.update(ctime.to_le_bytes());
+            newest = newest.max(Some(write_stamp((mtime, ctime))));
         }
     }
+    if let Some(newest) = newest {
+        outlast_stamp(newest, check, volume_now)?;
+    }
     Ok(hex::encode(digest.finalize()))
+}
+
+fn outlast_stamp(
+    newest: i128,
+    check: &dyn Fn() -> io::Result<()>,
+    volume_now: &dyn Fn() -> io::Result<i128>,
+) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        check()?;
+        let now = volume_now()?;
+        if now > newest {
+            return Ok(());
+        }
+        if newest - now > CLOCK_TICK_LIMIT.as_nanos() as i128
+            || started.elapsed() >= CLOCK_TICK_LIMIT
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the tree holds a timestamp the volume's clock has not passed",
+            ));
+        }
+        std::thread::sleep(CLOCK_TICK_POLL);
+    }
+}
+
+fn write_stamp((mtime, ctime): (i128, i128)) -> i128 {
+    if cfg!(unix) {
+        ctime
+    } else {
+        mtime
+    }
 }
 
 #[cfg(unix)]
@@ -1044,11 +1105,12 @@ mod tests {
     #[test]
     fn fingerprint_interrupts_during_directory_walk() {
         let temp = tempfile::tempdir().unwrap();
+        let probes = tempfile::tempdir().unwrap();
         for n in 0..16 {
             fs::write(temp.path().join(n.to_string()), b"x").unwrap();
         }
         let calls = std::cell::Cell::new(0);
-        let result = tree_fingerprint_until(temp.path(), &[], &|| {
+        let result = tree_fingerprint_until(temp.path(), &[], probes.path(), &|| {
             calls.set(calls.get() + 1);
             if calls.get() == 5 {
                 Err(io::Error::new(io::ErrorKind::Interrupted, "stop"))
@@ -1058,6 +1120,111 @@ mod tests {
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(calls.get(), 5);
+    }
+
+    const TICK: i128 = 4_000_000;
+
+    struct CoarseVolume {
+        temp: tempfile::TempDir,
+        now: std::cell::Cell<i128>,
+        reads: std::cell::Cell<usize>,
+        reads_per_tick: usize,
+    }
+
+    impl CoarseVolume {
+        fn new(reads_per_tick: usize) -> Self {
+            Self {
+                temp: tempfile::tempdir().unwrap(),
+                now: std::cell::Cell::new(1_700_000_000_000_000_000),
+                reads: std::cell::Cell::new(0),
+                reads_per_tick,
+            }
+        }
+
+        fn write(&self, name: &str, content: &[u8]) {
+            let path = self.temp.path().join(name);
+            fs::write(&path, content).unwrap();
+            let stamp = std::time::UNIX_EPOCH + Duration::from_nanos(self.now.get() as u64);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(stamp))
+                .unwrap();
+        }
+
+        fn fingerprint(&self, check: &dyn Fn() -> io::Result<()>) -> io::Result<String> {
+            let times = |metadata: &fs::Metadata| {
+                let (mtime, _) = metadata_times_ns(metadata);
+                (mtime, mtime)
+            };
+            fingerprint_with(self.temp.path(), &[], check, &times, &|| {
+                self.reads.set(self.reads.get() + 1);
+                if self.reads.get().is_multiple_of(self.reads_per_tick) {
+                    self.now.set(self.now.get() + TICK);
+                }
+                Ok(self.now.get())
+            })
+        }
+    }
+
+    #[test]
+    fn fingerprint_sees_a_same_size_rewrite_on_a_coarse_clock() {
+        let volume = CoarseVolume::new(3);
+        volume.write("file", b"before");
+        let before = volume.fingerprint(&|| Ok(())).unwrap();
+        let waited = volume.reads.get();
+        volume.write("file", b"after!");
+        assert_ne!(volume.fingerprint(&|| Ok(())).unwrap(), before);
+        assert_eq!(waited, 3);
+    }
+
+    #[test]
+    fn fingerprint_of_an_untouched_tree_repeats_without_waiting_again() {
+        let volume = CoarseVolume::new(3);
+        volume.write("file", b"content");
+        let before = volume.fingerprint(&|| Ok(())).unwrap();
+        assert_eq!(volume.reads.get(), 3);
+        assert_eq!(volume.fingerprint(&|| Ok(())).unwrap(), before);
+        assert_eq!(volume.reads.get(), 4);
+    }
+
+    #[test]
+    fn fingerprint_wait_stops_on_request_and_refuses_a_future_stamp() {
+        let volume = CoarseVolume::new(usize::MAX);
+        volume.write("file", b"content");
+        let stopped = volume.fingerprint(&|| {
+            if volume.reads.get() == 2 {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "stop"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(volume.reads.get(), 2);
+
+        volume
+            .now
+            .set(volume.now.get() - 2 * CLOCK_TICK_LIMIT.as_nanos() as i128);
+        let refused = volume.fingerprint(&|| Ok(()));
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(volume.reads.get(), 3);
+    }
+
+    #[test]
+    fn fingerprint_sees_every_immediate_rewrite_on_this_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        let file = tree.join("file");
+        let fingerprint = || tree_fingerprint_until(&tree, &[], temp.path(), &|| Ok(())).unwrap();
+        for round in 0..200_u32 {
+            fs::write(&file, round.to_le_bytes()).unwrap();
+            let before = fingerprint();
+            fs::write(&file, (!round).to_le_bytes()).unwrap();
+            assert_ne!(fingerprint(), before, "round {round}");
+        }
+        assert_eq!(names(temp.path()), ["tree"]);
     }
 
     #[test]
