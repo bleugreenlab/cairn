@@ -1125,10 +1125,6 @@ pub(super) fn render_ref_store(
                 ));
             }
             out.push('\n');
-            let keep = |sample: &cairn_core::internal::vcs_maintenance::RefStoreSample| {
-                let (packed, loose) = sample.namespace("jj/keep");
-                packed + loose
-            };
             let growth = [
                 ("24 hours", &overview.day_ago),
                 ("7 days", &overview.week_ago),
@@ -1139,7 +1135,7 @@ pub(super) fn render_ref_store(
                     format!(
                         "{} refs ({} keep refs) than {window} ago",
                         difference(latest.total_refs(), sample.total_refs()),
-                        difference(keep(latest), keep(sample)),
+                        difference(latest.size().keep_refs, sample.size().keep_refs),
                     )
                 })
             })
@@ -1159,17 +1155,23 @@ pub(super) fn render_ref_store(
                     thousands(latest.ref_locks)
                 ));
             }
-            if keep(latest) > KEEP_REF_THRESHOLD {
+            let growth = latest.size().growth_since(overview.last_collection);
+            let since = if overview.last_collection.is_some() {
+                " added since the last collection"
+            } else {
+                ""
+            };
+            if growth.over_keep_refs() {
                 over_threshold.push(format!(
-                    "{} jj keep refs is above the {} threshold",
-                    thousands(keep(latest)),
+                    "{} jj keep refs{since} is above the {} threshold",
+                    thousands(growth.keep_refs),
                     thousands(KEEP_REF_THRESHOLD)
                 ));
             }
-            if latest.packed_bytes > PACKED_BYTES_THRESHOLD {
+            if growth.over_packed_bytes() {
                 over_threshold.push(format!(
-                    "a {} `packed-refs` is above the {} threshold",
-                    human_bytes(latest.packed_bytes as i64),
+                    "{} of `packed-refs`{since} is above the {} threshold",
+                    human_bytes(growth.packed_bytes as i64),
                     human_bytes(PACKED_BYTES_THRESHOLD as i64)
                 ));
             }
@@ -1343,8 +1345,11 @@ pub(super) fn render_ref_store(
         let due = last + PRUNE_INTERVAL.as_secs() as i64;
         if due > now {
             out.push_str(&format!(
-                "The next prune is due in {}.\n\n",
-                cairn_core::internal::clock::format_elapsed(due - now)
+                "The next prune is due in {}, or sooner if the store gains more than {} keep refs \
+                 or {} of `packed-refs`.\n\n",
+                cairn_core::internal::clock::format_elapsed(due - now),
+                thousands(KEEP_REF_THRESHOLD),
+                human_bytes(PACKED_BYTES_THRESHOLD as i64)
             ));
         } else {
             out.push_str("A prune is due at the next hourly pass.\n\n");
@@ -2820,6 +2825,34 @@ mod ref_store_render_tests {
         };
         let text = render_ref_store(&overview, "CAIRN", NOW);
         assert!(text.contains("cairn://p/CAIRN"));
+    }
+
+    #[test]
+    fn an_early_prune_is_announced_for_growth_and_not_for_size() {
+        let latest = sample(NOW - 60, 147_863, 143_681);
+        let settled = RefStoreOverview {
+            last_collection: Some(latest.size()),
+            latest: Some(latest),
+            last_ok_prune_at: Some(NOW - HOUR),
+            last_truncation_at: Some(NOW - HOUR),
+            ..Default::default()
+        };
+        let text = render_ref_store(&settled, "CAIRN", NOW);
+        assert!(text.contains("The next prune is due in 23h"), "{text}");
+        assert!(!text.contains("due at the next hourly pass"), "{text}");
+
+        let grown = RefStoreOverview {
+            latest: Some(sample(NOW - 60, 207_863, 203_681)),
+            ..settled
+        };
+        let text = render_ref_store(&grown, "CAIRN", NOW);
+        assert!(
+            text.contains(
+                "A prune is due at the next hourly pass: 60,000 jj keep refs added since the last \
+                 collection"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

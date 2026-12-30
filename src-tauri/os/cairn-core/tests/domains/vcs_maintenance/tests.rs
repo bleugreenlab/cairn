@@ -29,20 +29,47 @@ fn census(keep: u64, packed_bytes: u64) -> RefStoreCensus {
 }
 
 #[test]
-fn a_prune_is_due_daily_or_when_a_threshold_is_crossed() {
+fn a_prune_is_due_daily_or_when_growth_crosses_a_threshold() {
     let now = 10 * DAY as i64;
-    let small = census(100, 1024);
-    assert!(!prune_is_due(&small, Some(now - 3600), now));
-    assert!(prune_is_due(&small, Some(now - DAY as i64), now));
+    let hour_ago = Some(now - 3600);
+    let floor = RefStoreSize {
+        keep_refs: 2 * KEEP_REF_THRESHOLD,
+        packed_bytes: 2 * PACKED_BYTES_THRESHOLD,
+    };
+    let grown = |keep_refs, packed_bytes| {
+        census(
+            floor.keep_refs + keep_refs,
+            floor.packed_bytes + packed_bytes,
+        )
+    };
+    let at_limits = grown(KEEP_REF_THRESHOLD, PACKED_BYTES_THRESHOLD);
     assert!(
-        prune_is_due(&census(KEEP_REF_THRESHOLD + 1, 1024), Some(now - 60), now),
-        "too many keep refs makes a prune due at once"
+        !prune_is_due(&at_limits, Some(floor), hour_ago, now),
+        "the size a prune could not remove does not make the next one due"
     );
     assert!(prune_is_due(
-        &census(100, PACKED_BYTES_THRESHOLD + 1),
-        Some(now - 60),
+        &grown(0, 0),
+        Some(floor),
+        Some(now - DAY as i64),
         now
     ));
+    assert!(prune_is_due(
+        &grown(KEEP_REF_THRESHOLD + 1, 0),
+        Some(floor),
+        hour_ago,
+        now
+    ));
+    assert!(prune_is_due(
+        &grown(0, PACKED_BYTES_THRESHOLD + 1),
+        Some(floor),
+        hour_ago,
+        now
+    ));
+    assert!(
+        prune_is_due(&grown(0, 0), None, hour_ago, now),
+        "a store never collected is measured from nothing"
+    );
+    assert!(!prune_is_due(&census(100, 1024), None, hour_ago, now));
 }
 
 #[test]
@@ -802,6 +829,79 @@ mod pass {
         assert!(
             local.contains("agent/live"),
             "an open issue's branch is untouched"
+        );
+    }
+
+    fn grow_packed_refs_past_the_threshold(fx: &Fixture) {
+        git(&fx.repo, &["pack-refs", "--all"]);
+        let path = fx.repo.join(".git/packed-refs");
+        let packed = std::fs::read_to_string(&path).unwrap();
+        let (header, refs) = packed.split_once('\n').unwrap();
+        let now_ms = unix_now() * 1000;
+        let padding = "x".repeat(200);
+        let line = |index: u64| {
+            format!(
+                "{} refs/cairn/rescued/{padding}{index:06}/{now_ms}",
+                fx.commit
+            )
+        };
+        let count = PACKED_BYTES_THRESHOLD / line(0).len() as u64 + 1;
+        let mut lines: Vec<String> = refs.lines().map(str::to_string).collect();
+        lines.extend((0..count).map(line));
+        lines.sort_by(|left, right| left[41..].cmp(&right[41..]));
+        std::fs::write(&path, format!("{header}\n{}\n", lines.join("\n"))).unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn the_hourly_pass_prunes_early_for_growth_and_not_for_what_a_prune_left() {
+        let Some(fx) = fixture().await else {
+            eprintln!("skipping ref-store growth test: jj not resolvable");
+            return;
+        };
+        run_pass_with_settle_for_test(&fx.orch, TEST_SETTLE).await;
+        assert_eq!(sample_count(&fx, "prune").await, 1);
+
+        grow_packed_refs_past_the_threshold(&fx);
+        run_pass_with_settle_for_test(&fx.orch, TEST_SETTLE).await;
+        assert_eq!(
+            sample_count(&fx, "prune").await,
+            2,
+            "growth is pruned early"
+        );
+        assert_eq!(fx.last_prune().await.0, "ok");
+        let left = ref_store_overview(&fx.orch, "p-refs", &fx.repo)
+            .await
+            .last_collection
+            .unwrap();
+        assert!(
+            left.packed_bytes > PACKED_BYTES_THRESHOLD,
+            "precondition: the prune could not get below the threshold"
+        );
+
+        run_pass_with_settle_for_test(&fx.orch, TEST_SETTLE).await;
+        assert_eq!(
+            sample_count(&fx, "prune").await,
+            2,
+            "what the last prune left does not make another due"
+        );
+
+        fx.orch
+            .db
+            .local
+            .execute(
+                "UPDATE ref_store_samples
+                 SET outcome = 'partial:store reclamation deferred', removed_keep_refs = NULL
+                 WHERE rowid = (SELECT MAX(rowid) FROM ref_store_samples WHERE kind = 'prune')",
+                (),
+            )
+            .await
+            .unwrap();
+        run_pass_with_settle_for_test(&fx.orch, TEST_SETTLE).await;
+        assert_eq!(
+            sample_count(&fx, "prune").await,
+            3,
+            "a prune that collected nothing does not reset the growth"
         );
     }
 

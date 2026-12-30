@@ -160,7 +160,9 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
             PruneGate::OptedOut => {}
             PruneGate::AwaitingConfirmation => record_awaiting_confirmation(db, &project).await,
             PruneGate::Open => {
-                if pending.reclaim_deferred.is_none() && prune_is_due(&census, last_ok, unix_now())
+                let collected = last_collection(db, &project.store).await;
+                if pending.reclaim_deferred.is_none()
+                    && prune_is_due(&census, collected, last_ok, unix_now())
                 {
                     prune(orch, &project, settle).await;
                 }
@@ -333,13 +335,48 @@ pub fn prune_gate(policy: PrunePolicy, ever_pruned: bool, census: &RefStoreCensu
     match policy {
         PrunePolicy::OptedOut => PruneGate::OptedOut,
         PrunePolicy::Confirmed => PruneGate::Open,
-        PrunePolicy::Default if ever_pruned || !over_threshold(census) => PruneGate::Open,
+        PrunePolicy::Default if ever_pruned || !RefStoreSize::of(census).over_threshold() => {
+            PruneGate::Open
+        }
         PrunePolicy::Default => PruneGate::AwaitingConfirmation,
     }
 }
 
-pub(crate) fn over_threshold(census: &RefStoreCensus) -> bool {
-    keep_refs(census) > KEEP_REF_THRESHOLD || census.packed_bytes > PACKED_BYTES_THRESHOLD
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefStoreSize {
+    pub keep_refs: u64,
+    pub packed_bytes: u64,
+}
+
+impl RefStoreSize {
+    fn of(census: &RefStoreCensus) -> Self {
+        Self {
+            keep_refs: keep_refs(census),
+            packed_bytes: census.packed_bytes,
+        }
+    }
+
+    // WHY: a collection recreates a keep ref for every head of jj's append-only commit index and
+    // spares recent ones, so the size it leaves is a floor no prune can go below.
+    pub fn growth_since(self, collected: Option<Self>) -> Self {
+        let floor = collected.unwrap_or_default();
+        Self {
+            keep_refs: self.keep_refs.saturating_sub(floor.keep_refs),
+            packed_bytes: self.packed_bytes.saturating_sub(floor.packed_bytes),
+        }
+    }
+
+    pub fn over_keep_refs(self) -> bool {
+        self.keep_refs > KEEP_REF_THRESHOLD
+    }
+
+    pub fn over_packed_bytes(self) -> bool {
+        self.packed_bytes > PACKED_BYTES_THRESHOLD
+    }
+
+    fn over_threshold(self) -> bool {
+        self.over_keep_refs() || self.over_packed_bytes()
+    }
 }
 
 async fn record_awaiting_confirmation(db: &LocalDb, project: &ProjectStore) {
@@ -581,6 +618,23 @@ async fn last_successful_prune(db: &LocalDb, store: &Path) -> Option<i64> {
     .flatten()
 }
 
+async fn last_collection(db: &LocalDb, store: &Path) -> Option<RefStoreSize> {
+    db.query_opt(
+        format!(
+            "SELECT {SAMPLE_COLUMNS} FROM ref_store_samples
+             WHERE store_path = ?1 AND kind = 'prune' AND removed_keep_refs IS NOT NULL
+               AND packed_bytes IS NOT NULL AND namespaces_json IS NOT NULL
+               AND (outcome = 'ok' OR outcome LIKE 'partial:%')
+             ORDER BY started_at DESC, rowid DESC LIMIT 1"
+        ),
+        params![store_key(store)],
+        |row| sample_from_row(row).map(|sample| sample.size()),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn last_truncation(db: &LocalDb, store: &Path) -> Option<i64> {
     db.query_opt(
         "SELECT MAX(started_at) FROM ref_store_samples
@@ -611,8 +665,15 @@ pub async fn last_successful_reclaim(db: &LocalDb, store: &Path) -> Option<i64> 
 }
 
 #[doc(hidden)]
-pub fn prune_is_due(census: &RefStoreCensus, last_ok_prune: Option<i64>, now: i64) -> bool {
-    over_threshold(census)
+pub fn prune_is_due(
+    census: &RefStoreCensus,
+    collected: Option<RefStoreSize>,
+    last_ok_prune: Option<i64>,
+    now: i64,
+) -> bool {
+    RefStoreSize::of(census)
+        .growth_since(collected)
+        .over_threshold()
         || last_ok_prune.is_none_or(|last| now - last >= PRUNE_INTERVAL.as_secs() as i64)
 }
 
@@ -1977,6 +2038,7 @@ pub struct RefStoreOverview {
     pub week_ago: Option<RefStoreSample>,
     pub last_prune: Option<PruneSample>,
     pub last_ok_prune_at: Option<i64>,
+    pub last_collection: Option<RefStoreSize>,
     pub last_truncation_at: Option<i64>,
     pub objects: Option<ObjectStoreCensus>,
     pub last_compaction: Option<ObjectStepSample>,
@@ -2005,6 +2067,14 @@ pub struct RefStoreSample {
 impl RefStoreSample {
     pub fn total_refs(&self) -> u64 {
         self.packed_entries + self.loose_refs
+    }
+
+    pub fn size(&self) -> RefStoreSize {
+        let (packed, loose) = self.namespace("jj/keep");
+        RefStoreSize {
+            keep_refs: packed + loose,
+            packed_bytes: self.packed_bytes,
+        }
     }
 
     pub fn namespace(&self, name: &str) -> (u64, u64) {
@@ -2186,6 +2256,7 @@ pub async fn ref_store_overview(
         week_ago: sample_at_or_before(db, project_id, now - 7 * DAY as i64).await,
         last_prune,
         last_ok_prune_at: last_successful_prune(db, &store).await,
+        last_collection: last_collection(db, &store).await,
         last_truncation_at: last_truncation(db, &store).await,
         objects,
         last_compaction,
