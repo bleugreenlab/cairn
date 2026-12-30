@@ -1,4 +1,4 @@
-pub use cairn_common::desktop_protocol::{BrowserCommand, NavPhase};
+pub use cairn_common::desktop_protocol::{BrowserCommand, BrowserNavReport, NavPhase};
 use std::time::Duration;
 
 use cairn_db::turso::params;
@@ -537,6 +537,23 @@ pub struct BrowserNavEvent {
     pub browser_id: String,
     pub url: String,
     pub phase: NavPhase,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserRefusal {
+    pub url: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for BrowserRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The browser refused to open {}: {}",
+            self.url, self.reason
+        )
+    }
 }
 
 pub type BrowserCommandTx = tokio::sync::mpsc::UnboundedSender<BrowserCommand>;
@@ -847,6 +864,10 @@ pub async fn await_browser_nav(
     tokio::time::timeout(timeout, async {
         loop {
             match rx.recv().await {
+                Ok(event) if event.phase == NavPhase::ActionRefused => continue,
+                Ok(event) if event.browser_id == browser_id && event.phase == NavPhase::Refused => {
+                    return None
+                }
                 Ok(event)
                     if event.browser_id == browser_id
                         && (!require_finished || event.phase == NavPhase::Finished) =>

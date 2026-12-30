@@ -3,14 +3,15 @@ use std::time::Duration;
 use cairn_uri::CairnResource;
 
 use crate::browsers::{
-    await_browser_nav, browser_bridge_roundtrip, browser_clear_data_roundtrip,
-    resolve_browser_target, BRIDGE_TIMEOUT,
+    browser_bridge_roundtrip, browser_clear_data_roundtrip, resolve_browser_target, BRIDGE_TIMEOUT,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::browsers::{
     ensure_open_browser, find_browser_by_scope_and_slug, mark_browser_closed, BridgeRequest,
-    BrowserCommand, JobBrowser,
+    BrowserCommand, BrowserNavEvent, BrowserRefusal, JobBrowser, NavPhase,
 };
+use tokio::sync::broadcast::{error::RecvError, Receiver};
+use tokio::time::Instant;
 
 const DEFAULT_WAIT_FOR_MS: u64 = 5000;
 
@@ -72,6 +73,136 @@ fn send_command(orch: &Orchestrator, command: BrowserCommand) {
     }
 }
 
+const LOCAL_FILE_ANSWER: Duration = Duration::from_secs(5);
+
+fn local_file(url: &str) -> Option<url::Url> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    parsed.set_fragment(None);
+    (parsed.scheme() == "file").then_some(parsed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NavOutcome {
+    Navigated(String),
+    Refused(String),
+    Unconfirmed(String),
+    Nothing,
+}
+
+fn refusal_text(event: BrowserNavEvent) -> String {
+    BrowserRefusal {
+        url: event.url,
+        reason: event
+            .reason
+            .unwrap_or_else(|| "it gave no reason.".to_string()),
+    }
+    .to_string()
+}
+
+// WHY: the pane is shared and WebKit does not say what started a load, so a refusal seen during an
+// action's wait may belong to an earlier action or to the operator.
+fn pane_refusal(slug: &str, detail: &str, refusal: &str) -> String {
+    format!("Browser '{slug}': {detail}. While this action waited, the pane refused a load that this action or something else in the pane started. {refusal}")
+}
+
+fn last_refusal(orch: &Orchestrator, browser_id: &str) -> Option<String> {
+    orch.browser_refusal(browser_id)
+        .map(|refusal| refusal.to_string())
+}
+
+async fn next_event(
+    events: &mut Receiver<BrowserNavEvent>,
+    browser_id: &str,
+    deadline: Instant,
+) -> Option<BrowserNavEvent> {
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(event)) if event.browser_id == browser_id => return Some(event),
+            Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => continue,
+            Ok(Err(RecvError::Closed)) | Err(_) => return None,
+        }
+    }
+}
+
+async fn await_local_file(
+    events: &mut Receiver<BrowserNavEvent>,
+    browser_id: &str,
+    asked: &url::Url,
+    budget: Duration,
+) -> NavOutcome {
+    let deadline = Instant::now() + budget;
+    while let Some(event) = next_event(events, browser_id, deadline).await {
+        if local_file(&event.url).as_ref() != Some(asked) {
+            continue;
+        }
+        match event.phase {
+            NavPhase::Started | NavPhase::ActionRefused => {}
+            NavPhase::Finished => return NavOutcome::Navigated(event.url),
+            NavPhase::Refused => return NavOutcome::Refused(refusal_text(event)),
+        }
+    }
+    NavOutcome::Unconfirmed(asked.to_string())
+}
+
+// WHY: the desktop checks a local file again after it reports the start, so for one of those only a
+// finish or a refusal says what happened.
+async fn await_navigation(
+    events: &mut Receiver<BrowserNavEvent>,
+    browser_id: &str,
+    budget: Duration,
+    require_finished: bool,
+) -> NavOutcome {
+    let mut deadline = Instant::now() + budget;
+    let mut opening = None;
+    while let Some(event) = next_event(events, browser_id, deadline).await {
+        match event.phase {
+            NavPhase::Refused => return NavOutcome::Refused(refusal_text(event)),
+            NavPhase::ActionRefused if opening.is_none() && !require_finished => {
+                return NavOutcome::Refused(refusal_text(event))
+            }
+            NavPhase::ActionRefused => {}
+            NavPhase::Finished => return NavOutcome::Navigated(event.url),
+            NavPhase::Started if opening.is_some() || require_finished => {}
+            NavPhase::Started if local_file(&event.url).is_some() => {
+                deadline = deadline.max(Instant::now() + LOCAL_FILE_ANSWER);
+                opening = Some(event.url);
+            }
+            NavPhase::Started => return NavOutcome::Navigated(event.url),
+        }
+    }
+    opening.map_or(NavOutcome::Nothing, NavOutcome::Unconfirmed)
+}
+
+// WHY: a refusal this action cannot own is kept and reported, but it must not end the wait, or the
+// action's own navigation would go unseen. Only the page the action saw start can end it that way.
+async fn await_action_navigation(
+    events: &mut Receiver<BrowserNavEvent>,
+    browser_id: &str,
+) -> (NavOutcome, Option<String>) {
+    let mut deadline = Instant::now() + NAV_CONFIRM_WINDOW;
+    let mut opening: Option<String> = None;
+    let mut seen = None;
+    while let Some(event) = next_event(events, browser_id, deadline).await {
+        match event.phase {
+            NavPhase::Refused if opening.as_ref() == Some(&event.url) => {
+                return (NavOutcome::Refused(refusal_text(event)), None)
+            }
+            NavPhase::Refused | NavPhase::ActionRefused => seen = Some(refusal_text(event)),
+            NavPhase::Finished => return (NavOutcome::Navigated(event.url), seen),
+            NavPhase::Started if opening.is_some() => {}
+            NavPhase::Started if local_file(&event.url).is_some() => {
+                deadline = deadline.max(Instant::now() + LOCAL_FILE_ANSWER);
+                opening = Some(event.url);
+            }
+            NavPhase::Started => return (NavOutcome::Navigated(event.url), seen),
+        }
+    }
+    (
+        opening.map_or(NavOutcome::Nothing, NavOutcome::Unconfirmed),
+        seen,
+    )
+}
+
 pub(super) async fn apply_browser_ensure(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -83,6 +214,15 @@ pub(super) async fn apply_browser_ensure(
         ensure_open_browser(&orch.db.local, scope, &slug, url.clone(), now).await?;
     orch.browser_network
         .activate(&browser.id, &browser.webview_label);
+    let _turn = match url.as_deref().and_then(local_file) {
+        Some(_) => Some(orch.browser_turn(&browser.id).await),
+        None => None,
+    };
+    // WHY: subscribe before the commands go out so a fast answer cannot race the waiter.
+    let mut events = orch.browser_nav_events.subscribe();
+    if url.is_some() {
+        orch.set_browser_refusal(&browser.id, None);
+    }
     send_command(
         orch,
         BrowserCommand::Open {
@@ -101,6 +241,25 @@ pub(super) async fn apply_browser_ensure(
         );
     }
     emit_db_change(orch, if inserted { "insert" } else { "update" });
+    if let Some(asked) = url.as_deref().and_then(local_file) {
+        let answer = if orch.browser_command_tx.is_some() {
+            await_local_file(&mut events, &browser.id, &asked, LOCAL_FILE_ANSWER).await
+        } else {
+            NavOutcome::Nothing
+        };
+        match answer {
+            NavOutcome::Navigated(_) => {}
+            NavOutcome::Refused(refusal) => return Err(format!("Browser '{slug}': {refusal}")),
+            NavOutcome::Unconfirmed(_) | NavOutcome::Nothing => {
+                if let Some(refusal) = orch.browser_refusal(&browser.id) {
+                    return Err(format!("Browser '{slug}': {refusal}"));
+                }
+                return Ok(format!(
+                    "Asked browser '{slug}' to open {asked}, but the desktop has not confirmed it, so the page is not confirmed open. Read the browser to see what it shows."
+                ));
+            }
+        }
+    }
     Ok(match (inserted, &url) {
         (true, Some(url)) => format!("Opened browser '{slug}' at {url}"),
         (true, None) => format!("Opened browser '{slug}'"),
@@ -313,9 +472,16 @@ async fn run_browser_interaction(
     action: &str,
     args: BrowserInteractionArgs,
 ) -> Result<String, String> {
-    // WHY: subscribe before the bridge round-trip so a fast navigation cannot race the awaiter.
     let expects_nav = action == "click" || (action == "type" && args.submit == Some(true));
+    let _turn = match expects_nav {
+        true => Some(orch.browser_turn(&browser.id).await),
+        false => None,
+    };
+    // WHY: subscribe before the bridge round-trip so a fast navigation cannot race the awaiter.
     let mut nav_rx = expects_nav.then(|| orch.browser_nav_events.subscribe());
+    if expects_nav {
+        orch.set_browser_refusal(&browser.id, None);
+    }
 
     let drag_ends = (action == "drag").then(|| {
         (
@@ -352,12 +518,23 @@ async fn run_browser_interaction(
             _ => "ok".to_string(),
         };
         if let Some(rx) = nav_rx.as_mut() {
-            return Ok(
-                match await_browser_nav(rx, &browser.id, NAV_CONFIRM_WINDOW, false).await {
-                    Some(url) => format!("Browser '{slug}': {detail}; navigated to {url}"),
-                    None => format!("Browser '{slug}': {detail}; no navigation occurred"),
-                },
-            );
+            let (outcome, seen) = await_action_navigation(rx, &browser.id).await;
+            let (detail, refusal) = match outcome {
+                NavOutcome::Navigated(url) => (format!("{detail}; navigated to {url}"), seen),
+                NavOutcome::Refused(refusal) => (detail, Some(refusal)),
+                NavOutcome::Unconfirmed(url) => (
+                    format!("{detail}; {url} started to open, but it is not confirmed open"),
+                    seen.or_else(|| last_refusal(orch, &browser.id)),
+                ),
+                NavOutcome::Nothing => (
+                    format!("{detail}; no navigation occurred"),
+                    seen.or_else(|| last_refusal(orch, &browser.id)),
+                ),
+            };
+            return Ok(match refusal {
+                Some(refusal) => pane_refusal(slug, &detail, &refusal),
+                None => format!("Browser '{slug}': {detail}"),
+            });
         }
         Ok(format!("Browser '{slug}': {detail}"))
     } else if response.timed_out == Some(true) {
@@ -384,18 +561,25 @@ async fn wait_for_navigation(
     let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_WAIT_NAV_MS);
     let mut rx = orch.browser_nav_events.subscribe();
     let timeout = Duration::from_millis(timeout_ms);
-    match await_browser_nav(&mut rx, &browser.id, timeout, require_finished).await {
-        Some(url) if require_finished => Ok(format!("Browser '{slug}': loaded {url}")),
-        Some(url) => Ok(format!("Browser '{slug}': navigated to {url}")),
-        None => {
+    let outcome = await_navigation(&mut rx, &browser.id, timeout, require_finished).await;
+    Ok(match outcome {
+        NavOutcome::Navigated(url) if require_finished => {
+            format!("Browser '{slug}': loaded {url}")
+        }
+        NavOutcome::Navigated(url) => format!("Browser '{slug}': navigated to {url}"),
+        NavOutcome::Refused(refusal) => format!("Browser '{slug}': {refusal}"),
+        NavOutcome::Unconfirmed(url) => {
+            format!("Browser '{slug}': {url} started to open, but it is not confirmed open")
+        }
+        NavOutcome::Nothing => {
             let what = if require_finished {
                 "load"
             } else {
                 "navigation"
             };
-            Ok(format!("Browser '{slug}': no {what} within {timeout_ms}ms"))
+            format!("Browser '{slug}': no {what} within {timeout_ms}ms")
         }
-    }
+    })
 }
 
 pub(super) async fn apply_browser_delete(
@@ -597,9 +781,10 @@ mod tests {
         assert!(budget > Duration::from_millis(3000));
     }
 
+    use cairn_common::desktop_protocol::RefusedLoad;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
     use cairn_core_base::browsers::{
-        ensure_open_browser, list_browsers_by_scope, BrowserNavEvent, BrowserScope, NavPhase,
+        ensure_open_browser, list_browsers_by_scope, BrowserNavReport, BrowserScope,
     };
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
@@ -689,6 +874,308 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1, "idempotent: exactly one row");
         assert_eq!(rows[0].url.as_deref(), Some("https://example.com"));
+    }
+
+    const PAGE: &str = "file:///tmp/a%20page/index.html";
+
+    fn answer_navigations(
+        orch: &Orchestrator,
+        mut commands: UnboundedReceiver<BrowserCommand>,
+        phase: NavPhase,
+    ) {
+        let orch = orch.clone();
+        cairn_common::task::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let BrowserCommand::Navigate { id, url } = command else {
+                    continue;
+                };
+                for (url, phase) in [
+                    (
+                        "https://example.com/earlier".to_string(),
+                        NavPhase::Finished,
+                    ),
+                    (url.clone(), NavPhase::Started),
+                    (url, phase),
+                ] {
+                    let _ = orch.browser_nav_events.send(BrowserNavEvent {
+                        browser_id: id.clone(),
+                        url,
+                        phase,
+                        reason: (phase == NavPhase::Refused).then(|| "it is planted".into()),
+                    });
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn opening_a_local_file_reports_what_the_desktop_did() {
+        let (orch, rx, _dir) = orch_with_tx().await;
+        answer_navigations(&orch, rx, NavPhase::Finished);
+        let opened = apply_browser_ensure(&orch, &default_browser(), Some(PAGE.into()))
+            .await
+            .unwrap();
+        assert_eq!(opened, format!("Opened browser 'default' at {PAGE}"));
+
+        let (orch, rx, _dir) = orch_with_tx().await;
+        answer_navigations(&orch, rx, NavPhase::Refused);
+        let refused = apply_browser_ensure(&orch, &default_browser(), Some(PAGE.into()))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(PAGE), "{refused}");
+        assert!(refused.contains("it is planted"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_silent_desktop_is_never_reported_as_success() {
+        let (orch, _rx, _dir) = orch_with_tx().await;
+        let asked = local_file(PAGE).unwrap();
+        let mut events = orch.browser_nav_events.subscribe();
+        let answer = await_local_file(&mut events, "any", &asked, Duration::from_millis(20)).await;
+        assert_eq!(answer, NavOutcome::Unconfirmed(PAGE.into()));
+
+        let mut headless = orch;
+        headless.browser_command_tx = None;
+        let message = apply_browser_ensure(&headless, &default_browser(), Some(PAGE.into()))
+            .await
+            .unwrap();
+        assert!(message.contains("not confirmed open"), "{message}");
+        assert!(!message.contains("Opened") && !message.contains("Navigated"));
+    }
+
+    async fn click_while_the_desktop_reports(events: Vec<(&'static str, NavPhase)>) -> String {
+        let (orch, mut rx, _dir) = orch_with_tx().await;
+        let desktop = orch.clone();
+        cairn_common::task::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                let BrowserCommand::Bridge { id, request_id, .. } = command else {
+                    continue;
+                };
+                let _ = desktop
+                    .browser_bridge_responses
+                    .send((request_id, "{\"ok\":true}".to_string()));
+                for (url, phase) in &events {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ = desktop.browser_nav_events.send(BrowserNavEvent {
+                        browser_id: id.clone(),
+                        url: url.to_string(),
+                        phase: *phase,
+                        reason: (*phase == NavPhase::Refused).then(|| "it is planted".into()),
+                    });
+                }
+            }
+        });
+        let args = BrowserInteractionArgs {
+            selector: Some("a".into()),
+            ..Default::default()
+        };
+        apply_browser_action(&orch, &default_browser(), "click".into(), args)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_click_waits_past_the_start_of_a_local_file_for_its_outcome() {
+        use NavPhase::{Finished, Refused, Started};
+        let refused = click_while_the_desktop_reports(vec![(PAGE, Started), (PAGE, Refused)]).await;
+        assert!(refused.contains("it is planted"), "{refused}");
+        assert!(!refused.contains("navigated to"), "{refused}");
+
+        let opened = click_while_the_desktop_reports(vec![
+            (PAGE, Started),
+            ("https://example.com/frame", Started),
+            (PAGE, Finished),
+        ])
+        .await;
+        assert!(opened.contains(&format!("navigated to {PAGE}")), "{opened}");
+
+        let elsewhere =
+            click_while_the_desktop_reports(vec![(PAGE, NavPhase::ActionRefused)]).await;
+        for refused in [refused, elsewhere] {
+            assert!(
+                refused.contains("this action or something else in the pane"),
+                "a refusal nobody can attribute is not the click's own: {refused}"
+            );
+            assert!(refused.contains(PAGE), "{refused}");
+        }
+
+        let operators = "file:///tmp/operators";
+        for (phase, own) in [
+            (
+                NavPhase::ActionRefused,
+                vec![("https://example.com/own", Started)],
+            ),
+            (Refused, vec![("https://example.com/own", Started)]),
+            (Refused, vec![(PAGE, Started), (PAGE, Finished)]),
+        ] {
+            let expected = format!("navigated to {}", own[0].0);
+            let events = std::iter::once((operators, phase)).chain(own).collect();
+            let clicked = click_while_the_desktop_reports(events).await;
+            assert!(
+                clicked.contains(&expected) && clicked.contains(operators),
+                "the click reports its own navigation and the refusal before it: {clicked}"
+            );
+        }
+        let during = click_while_the_desktop_reports(vec![
+            (PAGE, Started),
+            (operators, Refused),
+            (PAGE, Finished),
+        ])
+        .await;
+        assert!(during.contains(&format!("navigated to {PAGE}")), "{during}");
+
+        let web = click_while_the_desktop_reports(vec![("https://example.com/", Started)]).await;
+        assert!(web.contains("navigated to https://example.com/"), "{web}");
+    }
+
+    const NO_DOWNLOAD: &str = "it does not save copies of local files.";
+
+    fn refusal_report(id: &str, load: RefusedLoad) -> BrowserNavReport {
+        BrowserNavReport::refused(id, PAGE, NO_DOWNLOAD, load)
+    }
+
+    fn start_report(id: &str) -> BrowserNavReport {
+        BrowserNavReport {
+            browser_id: id.to_string(),
+            url: Some(PAGE.into()),
+            phase: Some(NavPhase::Started),
+            reason: None,
+            loading: Some(true),
+            main_frame: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_download_reaches_the_write_and_the_click_that_met_it() {
+        let (orch, mut rx, _dir) = orch_with_tx().await;
+        let desktop = orch.clone();
+        cairn_common::task::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                match command {
+                    BrowserCommand::Navigate { id, .. } => {
+                        desktop.record_browser_navigation(start_report(&id));
+                        desktop.record_browser_navigation(refusal_report(&id, RefusedLoad::Page));
+                    }
+                    BrowserCommand::Bridge { id, request_id, .. } => {
+                        let _ = desktop
+                            .browser_bridge_responses
+                            .send((request_id, "{\"ok\":true}".to_string()));
+                        desktop.record_browser_navigation(refusal_report(&id, RefusedLoad::Action));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let asked = std::time::Instant::now();
+        let opened = apply_browser_ensure(&orch, &default_browser(), Some(PAGE.into())).await;
+        assert!(opened.unwrap_err().contains(NO_DOWNLOAD));
+        assert!(
+            asked.elapsed() < NAV_CONFIRM_WINDOW,
+            "the write did not wait out a timeout"
+        );
+        let click = BrowserInteractionArgs {
+            selector: Some("a".into()),
+            ..Default::default()
+        };
+        let clicked = apply_browser_action(&orch, &default_browser(), "click".into(), click)
+            .await
+            .unwrap();
+        assert!(clicked.contains(NO_DOWNLOAD), "{clicked}");
+    }
+
+    #[tokio::test]
+    async fn a_click_does_not_take_the_refusal_another_click_caused() {
+        let (orch, mut rx, _dir) = orch_with_tx().await;
+        let desktop = orch.clone();
+        cairn_common::task::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                let BrowserCommand::Bridge {
+                    id,
+                    request_id,
+                    request_json,
+                } = command
+                else {
+                    continue;
+                };
+                let _ = desktop
+                    .browser_bridge_responses
+                    .send((request_id, "{\"ok\":true}".to_string()));
+                if request_json.contains("#refused") {
+                    let desktop = desktop.clone();
+                    cairn_common::task::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        desktop.record_browser_navigation(refusal_report(&id, RefusedLoad::Action));
+                    });
+                }
+            }
+        });
+        let pane = default_browser();
+        let click = |selector: &str| {
+            let args = BrowserInteractionArgs {
+                selector: Some(selector.into()),
+                ..Default::default()
+            };
+            apply_browser_action(&orch, &pane, "click".into(), args)
+        };
+        ensure_open_browser(
+            &orch.db.local,
+            BrowserScope::Project("p-brw".into()),
+            "default",
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+        for refused_first in [true, false] {
+            let (refused, idle) = if refused_first {
+                tokio::join!(click("#refused"), click("#idle"))
+            } else {
+                let (idle, refused) = tokio::join!(click("#idle"), click("#refused"));
+                (refused, idle)
+            };
+            let (refused, idle) = (refused.unwrap(), idle.unwrap());
+            assert!(refused.contains(NO_DOWNLOAD), "{refused}");
+            assert!(idle.contains("no navigation occurred"), "{idle}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_elsewhere_in_the_pane_does_not_end_a_page_load() {
+        let (orch, _rx, _dir) = orch_with_tx().await;
+        let mut events = orch.browser_nav_events.subscribe();
+        let mut reader = orch.browser_nav_events.subscribe();
+        orch.record_browser_navigation(start_report("b"));
+        orch.record_browser_navigation(refusal_report("b", RefusedLoad::Frame));
+        orch.record_browser_navigation(refusal_report("b", RefusedLoad::Action));
+        orch.record_browser_navigation(BrowserNavReport {
+            phase: Some(NavPhase::Finished),
+            loading: Some(false),
+            ..start_report("b")
+        });
+        let (outcome, seen) = await_action_navigation(&mut events, "b").await;
+        assert_eq!(outcome, NavOutcome::Navigated(PAGE.into()));
+        assert!(seen.is_some_and(|refusal| refusal.contains(NO_DOWNLOAD)));
+        let read = cairn_core_base::browsers::await_browser_nav(
+            &mut reader,
+            "b",
+            NAV_CONFIRM_WINDOW,
+            true,
+        );
+        assert_eq!(read.await.as_deref(), Some(PAGE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_file_that_only_starts_is_not_reported_as_open() {
+        let (tx, mut events) = tokio::sync::broadcast::channel(4);
+        tx.send(BrowserNavEvent {
+            browser_id: "b".into(),
+            url: PAGE.into(),
+            phase: NavPhase::Started,
+            reason: None,
+        })
+        .unwrap();
+        let outcome = await_action_navigation(&mut events, "b").await;
+        assert_eq!(outcome, (NavOutcome::Unconfirmed(PAGE.into()), None));
     }
 
     #[tokio::test]
@@ -841,6 +1328,7 @@ mod tests {
             browser_id: id,
             url: "https://example.com/next".into(),
             phase: NavPhase::Started,
+            reason: None,
         });
         let msg = waiter.await.unwrap().unwrap();
         assert!(

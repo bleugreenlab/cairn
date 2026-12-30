@@ -397,6 +397,7 @@ pub(crate) async fn render_browser_screenshot(
     } else {
         header
     };
+    let header = with_refusal(orch, &browser, &header);
 
     match capture_browser_png(
         orch.browser_command_tx.as_ref(),
@@ -594,6 +595,16 @@ async fn open_for_read(orch: &Orchestrator, browser: &JobBrowser, ack_timeout: D
     .await;
 }
 
+// WHY: a pane reopened on a refused address reports the refusal after its open is acknowledged.
+const REFUSAL_GRACE: Duration = Duration::from_millis(500);
+
+fn with_refusal(orch: &Orchestrator, browser: &JobBrowser, header: &str) -> String {
+    match orch.browser_refusal(&browser.id) {
+        Some(refusal) => format!("{header}\n\n({refusal})"),
+        None => header.to_string(),
+    }
+}
+
 enum Bridged {
     Replied(BridgeResponse),
     NotReady(String),
@@ -618,13 +629,26 @@ async fn read_bridge_with_readiness(
             .await
             .is_none()
     {
+        if orch.browser_refusal(&browser.id).is_some() {
+            return Err(with_refusal(orch, browser, header));
+        }
         return Ok(Bridged::NotReady(
             page_not_ready_message(header, browser, budgets.probe).await,
         ));
     }
 
     match browser_bridge_roundtrip(orch, &browser.id, request, budgets.bridge).await {
-        Ok(response) => Ok(Bridged::Replied(response)),
+        Ok(response) => {
+            if !response.ok && url.starts_with("file:") {
+                if orch.browser_refusal(&browser.id).is_none() {
+                    await_browser_nav(&mut nav_rx, &browser.id, REFUSAL_GRACE, true).await;
+                }
+                if orch.browser_refusal(&browser.id).is_some() {
+                    return Err(with_refusal(orch, browser, header));
+                }
+            }
+            Ok(Bridged::Replied(response))
+        }
         Err(_) => {
             if orch.is_browser_loading(&browser.id) {
                 if await_browser_nav(&mut nav_rx, &browser.id, budgets.readiness, true)
@@ -699,6 +723,7 @@ pub(crate) async fn render_browser(
         Bridged::Replied(response) => response,
         Bridged::NotReady(page) => return Ok(page),
     };
+    let header = with_refusal(orch, &browser, &header);
     if response.ok {
         let content = response.content.unwrap_or_default();
         let body = if response.format.as_deref() == Some("html") {
@@ -2074,6 +2099,7 @@ mod tests {
                 browser_id: "bid".to_string(),
                 url: "http://x".to_string(),
                 phase: NavPhase::Finished,
+                reason: None,
             });
         });
         let browser = browser_with_id("bid", "http://x");
@@ -2096,6 +2122,64 @@ mod tests {
         assert_eq!(resp.content.as_deref(), Some("hello"));
         drop(orch);
         join_host_drain(task).await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_reopened_on_a_refused_file_reads_as_refused() {
+        let (orch, mut rx, _dir) = orch_with_browser_tx().await;
+        let desktop = orch.clone();
+        let url = "file:///tmp/planted";
+        let task = cairn_common::task::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                let (request_id, reply) = match command {
+                    BrowserCommand::OpenForRead { request_id, .. } => (request_id, "{}"),
+                    BrowserCommand::Bridge { request_id, .. } => {
+                        (request_id, "{\"ok\":false,\"error\":\"not loaded\"}")
+                    }
+                    _ => continue,
+                };
+                let late = reply != "{}";
+                let _ = desktop
+                    .browser_bridge_responses
+                    .send((request_id, reply.to_string()));
+                if late {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    desktop.set_browser_refusal(
+                        "bid",
+                        Some(cairn_core_base::browsers::BrowserRefusal {
+                            url: url.into(),
+                            reason: "it is planted".into(),
+                        }),
+                    );
+                    let _ = desktop.browser_nav_events.send(BrowserNavEvent {
+                        browser_id: "bid".into(),
+                        url: url.into(),
+                        phase: NavPhase::Refused,
+                        reason: Some("it is planted".into()),
+                    });
+                    return;
+                }
+            }
+        });
+        let refused = read_bridge_with_readiness(
+            &orch,
+            &browser_with_id("bid", url),
+            "# Browser main",
+            &BridgeRequest::Extract {
+                format: BridgeFormat::Markdown,
+            },
+            test_budgets(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ),
+        )
+        .await;
+        let Err(message) = refused else {
+            panic!("a refused page must not read as a page");
+        };
+        assert!(message.contains("it is planted"), "{message}");
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -2126,6 +2210,7 @@ mod tests {
                 browser_id: "bid".to_string(),
                 url: "http://x".to_string(),
                 phase: NavPhase::Finished,
+                reason: None,
             });
         });
         let browser = browser_with_id("bid", "http://x");
@@ -2170,6 +2255,7 @@ mod tests {
                                 browser_id: "bid".to_string(),
                                 url: "http://x".to_string(),
                                 phase: NavPhase::Finished,
+                                reason: None,
                             });
                         });
                     }
@@ -2249,6 +2335,7 @@ mod tests {
                                 browser_id: "bid".to_string(),
                                 url: "http://x".to_string(),
                                 phase: NavPhase::Finished,
+                                reason: None,
                             });
                         });
                     }

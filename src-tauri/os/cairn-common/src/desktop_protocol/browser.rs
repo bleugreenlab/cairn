@@ -1,9 +1,56 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum NavPhase {
     Started,
     Finished,
+    Refused,
+    ActionRefused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedLoad {
+    Page,
+    Frame,
+    Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserNavReport {
+    pub browser_id: String,
+    pub url: Option<String>,
+    pub phase: Option<NavPhase>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub loading: Option<bool>,
+    // WHY: the desktop app and cairn-orch can run different builds, and an app that predates this
+    // field sends none.
+    #[serde(default = "reports_the_page")]
+    pub main_frame: bool,
+}
+
+fn reports_the_page() -> bool {
+    true
+}
+
+impl BrowserNavReport {
+    // WHY: a refused link download or new window ends the action that asked for it while the page
+    // it came from stays open, so it has a phase of its own.
+    pub fn refused(browser_id: &str, url: &str, reason: &str, load: RefusedLoad) -> Self {
+        Self {
+            browser_id: browser_id.to_string(),
+            url: Some(url.to_string()),
+            phase: Some(match load {
+                RefusedLoad::Page | RefusedLoad::Frame => NavPhase::Refused,
+                RefusedLoad::Action => NavPhase::ActionRefused,
+            }),
+            reason: Some(reason.to_string()),
+            loading: (load == RefusedLoad::Page).then_some(false),
+            main_frame: load == RefusedLoad::Page,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +130,34 @@ pub const MAX_CAPTURES_PER_BATCH: usize = 128;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_navigation_report_without_a_frame_is_about_the_page() {
+        for (phase, expected) in [
+            (json!("started"), Some(NavPhase::Started)),
+            (json!("finished"), Some(NavPhase::Finished)),
+            (json!(null), None),
+        ] {
+            let report: BrowserNavReport = serde_json::from_value(json!({
+                "browserId": "b",
+                "url": "https://example.com/",
+                "phase": phase,
+                "loading": true,
+            }))
+            .unwrap();
+            assert_eq!(
+                report,
+                BrowserNavReport {
+                    browser_id: "b".into(),
+                    url: Some("https://example.com/".into()),
+                    phase: expected,
+                    reason: None,
+                    loading: Some(true),
+                    main_frame: true,
+                }
+            );
+        }
+    }
 
     #[test]
     fn browser_command_wire_keeps_camel_case_tags_and_snake_case_fields() {

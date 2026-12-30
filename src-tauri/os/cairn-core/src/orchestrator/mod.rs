@@ -902,6 +902,8 @@ impl OrchestratorBuilder {
             execution_sweeps: Arc::new(cairn_workflow::advancement::ExecutionSweeps::new()),
             browser_command_tx: self.browser_command_tx,
             browser_loading: Arc::new(Mutex::new(HashMap::new())),
+            browser_refusals: Arc::default(),
+            browser_turns: Arc::default(),
             executor: Arc::new(OnceLock::new()),
             mcp_gateway: Arc::new(OnceLock::new()),
             model_catalog: self.model_catalog,
@@ -1630,6 +1632,10 @@ pub struct Orchestrator {
     pub browser_command_tx: Option<cairn_core_base::browsers::BrowserCommandTx>,
 
     pub browser_loading: Arc<Mutex<HashMap<String, bool>>>,
+
+    browser_refusals: Arc<Mutex<HashMap<String, cairn_core_base::browsers::BrowserRefusal>>>,
+
+    browser_turns: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 
     pub(crate) executor: Arc<OnceLock<Arc<dyn EffectExecutor>>>,
 
@@ -2424,6 +2430,71 @@ impl Orchestrator {
         if let Ok(mut map) = self.browser_loading.lock() {
             map.insert(browser_id.to_string(), loading);
         }
+    }
+
+    // WHY: WebKit does not say which click or address started a load, so two actions waiting on one
+    // pane could each take the other's outcome. Each holds its turn until it has its own.
+    pub async fn browser_turn(&self, browser_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self
+            .browser_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(browser_id.to_string())
+            .or_default()
+            .clone();
+        turn.lock_owned().await
+    }
+
+    pub fn record_browser_navigation(&self, report: cairn_core_base::browsers::BrowserNavReport) {
+        use cairn_core_base::browsers::{BrowserNavEvent, BrowserRefusal, NavPhase};
+        if let Some(loading) = report.loading {
+            self.set_browser_loading(&report.browser_id, loading);
+        }
+        let (Some(url), Some(phase)) = (report.url, report.phase) else {
+            return;
+        };
+        match phase {
+            NavPhase::Refused | NavPhase::ActionRefused => self.set_browser_refusal(
+                &report.browser_id,
+                Some(BrowserRefusal {
+                    url: url.clone(),
+                    reason: report.reason.clone().unwrap_or_default(),
+                }),
+            ),
+            NavPhase::Started if report.main_frame => {
+                self.set_browser_refusal(&report.browser_id, None)
+            }
+            NavPhase::Started | NavPhase::Finished => {}
+        }
+        // WHY: waiters follow the page and the action that opened it; a frame decides neither.
+        if report.main_frame || phase == NavPhase::ActionRefused {
+            let _ = self.browser_nav_events.send(BrowserNavEvent {
+                browser_id: report.browser_id,
+                url,
+                phase,
+                reason: report.reason,
+            });
+        }
+    }
+
+    pub fn set_browser_refusal(
+        &self,
+        browser_id: &str,
+        refusal: Option<cairn_core_base::browsers::BrowserRefusal>,
+    ) {
+        if let Ok(mut map) = self.browser_refusals.lock() {
+            match refusal {
+                Some(refusal) => map.insert(browser_id.to_string(), refusal),
+                None => map.remove(browser_id),
+            };
+        }
+    }
+
+    pub fn browser_refusal(
+        &self,
+        browser_id: &str,
+    ) -> Option<cairn_core_base::browsers::BrowserRefusal> {
+        self.browser_refusals.lock().ok()?.get(browser_id).cloned()
     }
 
     pub fn is_browser_loading(&self, browser_id: &str) -> bool {
