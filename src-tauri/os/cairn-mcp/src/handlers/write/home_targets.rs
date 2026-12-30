@@ -98,12 +98,11 @@ fn renamed_home(home_uri: &str, item: &ChangeItem) -> Option<RenamedHome> {
         return None;
     }
     let parsed = parse_uri(home_uri)?;
-    let (_, home, _) = cairn_uri::thread_home_path(&parsed)?;
-    let path = home.path();
-    let (key, rest) = home_uri.strip_prefix("cairn://p/")?.split_once('/')?;
-    let beneath = rest.strip_prefix(path.as_str())?;
-    let thread_uri = format!("cairn://p/{key}/{path}");
-    if canonicalize_uri_identity(&item.target) != canonicalize_uri_identity(&thread_uri) {
+    let (project, home, _) = cairn_uri::thread_home_path(&parsed)?;
+    let thread_uri = cairn_uri::build_thread_uri(&project, &home);
+    let home_uri = canonicalize_uri_identity(home_uri);
+    let beneath = home_uri.strip_prefix(&thread_uri)?;
+    if canonicalize_uri_identity(&item.target) != thread_uri {
         return None;
     }
     let new_name = item.payload.as_ref()?.get("name")?.as_str()?.trim();
@@ -111,11 +110,14 @@ fn renamed_home(home_uri: &str, item: &ChangeItem) -> Option<RenamedHome> {
         return None;
     }
     let renamed = match home.parts() {
-        (_, None) => new_name.to_string(),
-        (parent, Some(_)) => format!("{parent}/{new_name}"),
+        (_, None) => cairn_uri::ThreadHome::top(new_name),
+        (parent, Some(_)) => cairn_uri::ThreadHome::nested(parent, new_name),
     };
     Some(RenamedHome {
-        home_uri: format!("cairn://p/{key}/{renamed}{beneath}"),
+        home_uri: format!(
+            "{}{beneath}",
+            cairn_uri::build_thread_uri(&project, &renamed)
+        ),
         new_name: new_name.to_string(),
     })
 }
@@ -204,13 +206,38 @@ mod tests {
     }
 
     #[test]
+    fn either_spelling_of_the_thread_moves_the_home() {
+        for (home, target, expected) in [
+            (
+                "cairn://p/cairn/thread-7/task/probe",
+                "cairn://p/cairn/t/thread-7",
+                "cairn://p/cairn/execution/task/probe",
+            ),
+            (
+                "cairn://p/cairn/t/thread-7/task/probe",
+                "cairn://p/cairn/thread-7",
+                "cairn://p/cairn/execution/task/probe",
+            ),
+            (
+                "cairn://p/cairn/harness/thread-7",
+                "cairn://p/cairn/t/harness/thread-7",
+                "cairn://p/cairn/harness/execution",
+            ),
+        ] {
+            let renamed = renamed_home(home, &patch(target, json!({"name": "execution"})))
+                .expect("a spelling is not identity");
+            assert_eq!(renamed.home_uri, expected);
+        }
+    }
+
+    #[test]
     fn an_uppercase_project_key_still_recognizes_its_own_rename() {
         let renamed = renamed_home(
             "cairn://p/MCP/thread-7",
             &patch("cairn://p/MCP/thread-7", json!({"name": "execution"})),
         )
         .expect("case is not identity");
-        assert_eq!(renamed.home_uri, "cairn://p/MCP/execution");
+        assert_eq!(renamed.home_uri, "cairn://p/mcp/execution");
         assert!(renamed_home(
             "cairn://p/MCP/thread-7",
             &patch("cairn://p/mcp/thread-7", json!({"name": "execution"})),

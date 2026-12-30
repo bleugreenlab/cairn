@@ -108,17 +108,42 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
 // threads, and `cairn://p/<P>/root` is a thread. The thread lifecycle reserves it.
 pub const ROOT_THREAD_NAME: &str = "root";
 
+// WHY: the segment that marks a thread address. It stays reserved among project
+// names so a flat address can never mean a thread called `t`.
+pub(crate) const THREAD_MARKER: &str = "t";
+
+pub(crate) fn address_segment(name: &str) -> String {
+    if RESERVED_PROJECT_SEGMENTS.contains(&name) {
+        format!("{THREAD_MARKER}/{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 pub fn validate_child_thread_name(name: &str) -> Result<(), String> {
+    check_child_name(name)?;
+    validate_thread_name(name)
+}
+
+pub(crate) fn check_child_name(name: &str) -> Result<(), String> {
     if RESERVED_THREAD_SEGMENTS.contains(&name) {
         return Err(format!(
             "child thread name '{name}' is reserved: it is a thread sub-address. A child thread may not be named any of: {}",
             RESERVED_THREAD_SEGMENTS.join(", ")
         ));
     }
-    validate_thread_name(name)
+    check_name(name)
 }
 
 pub fn validate_thread_name(name: &str) -> Result<(), String> {
+    check_name(name)?;
+    if RESERVED_PROJECT_SEGMENTS.contains(&name) {
+        return Err(format!("thread name is reserved: {name}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("thread name must not be empty".into());
     }
@@ -138,9 +163,6 @@ pub fn validate_thread_name(name: &str) -> Result<(), String> {
     }
     if name.starts_with('-') || name.ends_with('-') {
         return Err("thread name must not start or end with '-'".into());
-    }
-    if RESERVED_PROJECT_SEGMENTS.contains(&name) {
-        return Err(format!("thread name is reserved: {name}"));
     }
     Ok(())
 }

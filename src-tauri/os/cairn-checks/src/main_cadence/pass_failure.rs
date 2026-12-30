@@ -344,7 +344,7 @@ async fn try_file(
     .or_else(|| {
         lanes
             .and_then(|lanes| lanes.first())
-            .map(|lane| format!("cairn://p/{project_key}/{}", lane.notify))
+            .map(|lane| notify_uri(project_key, &lane.notify))
     });
     let fingerprint = fingerprint();
     let observed_at = now / 1000;

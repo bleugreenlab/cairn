@@ -422,17 +422,9 @@ impl ChannelRouter {
         mention: &str,
         body: &str,
     ) -> Result<bool, String> {
-        let path = &mention[1..];
-        if path.contains('?') {
-            return Ok(false);
-        }
-        let Some((project, home)) = parse_uri(&format!("cairn://p/{path}"))
-            .as_ref()
-            .and_then(cairn_uri::thread_root)
-        else {
+        let Some((project, home)) = cairn_uri::parse_thread_mention(&mention[1..]) else {
             return Ok(false);
         };
-        let project = cairn_uri::canonical_project(project);
         let db = &self.orch.db.local;
         let Some(project_id) = db
             .query_opt_text(
@@ -1118,6 +1110,13 @@ mod tests {
                     "parent/child",
                     "@cairn/parent/child",
                 ),
+                (
+                    None,
+                    "@cairn/t/channels marked",
+                    "marked",
+                    "channels",
+                    "@cairn/t/channels",
+                ),
             ];
             for (guid, text, ..) in admitted {
                 router
@@ -1160,7 +1159,7 @@ mod tests {
 
             assert_eq!(
                 thread_messages(db, "t-channels").await,
-                ["hello", "colon", "comma"]
+                ["hello", "colon", "comma", "marked"]
             );
             assert_eq!(thread_messages(db, "t-child").await, ["hello"]);
             assert!(thread_messages(db, "t-parent").await.is_empty());

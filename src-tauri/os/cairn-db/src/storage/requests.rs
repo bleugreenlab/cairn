@@ -987,13 +987,8 @@ async fn announce_thread_destinations(
     let keys: std::collections::BTreeSet<String> = destinations
         .iter()
         .filter_map(|destination| {
-            let rest = destination.strip_prefix("cairn://p/")?;
-            let (key, name) = rest.split_once('/')?;
-            let is_thread = !key.is_empty()
-                && !name.is_empty()
-                && !name.contains('/')
-                && !name.chars().all(|c| c.is_ascii_digit());
-            is_thread.then(|| key.to_ascii_lowercase())
+            let (key, _) = cairn_uri::thread_root(&cairn_uri::parse_uri(destination)?)?;
+            Some(key)
         })
         .collect();
     for key in keys {

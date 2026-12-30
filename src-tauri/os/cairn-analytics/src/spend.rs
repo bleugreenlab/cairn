@@ -200,14 +200,15 @@ async fn load_graph(db: &LocalDb, job_ids: HashSet<String>) -> DbResult<ParentGr
         .collect();
     let threads = by_ids(
         db,
-        "SELECT id, project_id, name FROM threads WHERE id IN",
+        "SELECT t.id, t.project_id, t.name, parent.name FROM threads t
+           LEFT JOIN threads parent ON parent.id = t.parent_thread_id WHERE t.id IN",
         &thread_ids,
         |row| {
             Ok((
                 row.text(0)?,
                 ThreadInfo {
                     project_id: row.text(1)?,
-                    name: row.text(2)?,
+                    home: cairn_db::lineage::thread_home(row.text(2)?, row.opt_text(3)?),
                 },
             ))
         },
@@ -325,10 +326,10 @@ impl Tree {
         for (thread, branch) in self.threads {
             let info = graph.threads.get(&thread);
             let key = info.and_then(|i| keys.get(&i.project_id)).cloned();
-            let name = info.map_or_else(|| thread.clone(), |i| i.name.clone());
-            let id = match &key {
-                Some(key) => format!("cairn://p/{key}/{name}"),
-                None => format!("thread:{thread}"),
+            let name = info.map_or_else(|| thread.clone(), |i| i.home.path());
+            let id = match (&key, info) {
+                (Some(key), Some(info)) => cairn_uri::build_thread_uri(key, &info.home),
+                _ => format!("thread:{thread}"),
             };
             let label = match (&key, ctx.qualify) {
                 (Some(key), true) => format!("{key}/{name}"),

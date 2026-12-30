@@ -3373,10 +3373,16 @@ async fn retry_incident_intents(host: &Host, db: &LocalDb) {
                 };
                 match db
                     .query_opt(
-                        "SELECT p.id,t.name FROM issues i JOIN projects p ON p.id=i.project_id
-                     JOIN threads t ON t.id=i.parent_thread_id WHERE p.key=?1 AND i.number=?2",
+                        "SELECT p.id,t.name,par.name FROM issues i JOIN projects p ON p.id=i.project_id
+                     JOIN threads t ON t.id=i.parent_thread_id
+                     LEFT JOIN threads par ON par.id=t.parent_thread_id
+                     WHERE p.key=?1 AND i.number=?2",
                         (project.to_string(), number),
-                        |row| Ok((row.text(0)?, row.text(1)?)),
+                        |row| {
+                            let home =
+                                cairn_db::lineage::thread_home(row.text(1)?, row.opt_text(2)?);
+                            Ok((row.text(0)?, home.path()))
+                        },
                     )
                     .await
                 {
@@ -3984,15 +3990,19 @@ fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
     }
 }
 
+fn notify_home(thread: &str) -> cairn_uri::ThreadHome {
+    cairn_uri::ThreadHome::parse_path(thread).unwrap_or_else(|_| cairn_uri::ThreadHome::top(thread))
+}
+
+fn notify_uri(project_key: &str, thread: &str) -> String {
+    cairn_uri::build_thread_uri(project_key, &notify_home(thread))
+}
+
 async fn notify_thread_id(db: &LocalDb, project_id: &str, thread: &str) -> Result<String, String> {
-    cairn_core_base::threads::address::thread_id_in_project(
-        db,
-        project_id,
-        &cairn_uri::ThreadHome::top(thread),
-    )
-    .await
-    .map_err(|error| format!("main cadence notify thread lookup failed: {error}"))?
-    .ok_or_else(|| format!("main cadence notify thread {thread:?} does not exist"))
+    cairn_core_base::threads::address::thread_id_in_project(db, project_id, &notify_home(thread))
+        .await
+        .map_err(|error| format!("main cadence notify thread lookup failed: {error}"))?
+        .ok_or_else(|| format!("main cadence notify thread {thread:?} does not exist"))
 }
 
 #[doc(hidden)]

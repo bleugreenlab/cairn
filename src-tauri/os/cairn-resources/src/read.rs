@@ -910,7 +910,7 @@ async fn produce_thread_db_resource(
         &db,
         params,
         affordance,
-        &format!("{}/db", cairn_uri::build_thread_uri(project, home)),
+        &cairn_uri::build_thread_db_uri(project, home),
         SqlResourceMode::Thread,
         read,
         ReadLimits::for_request(request),
@@ -1081,7 +1081,7 @@ async fn produce_db_rows_resource(
     let mut rendered = match resource {
         CairnResource::ThreadDbTable { project, home, .. }
         | CairnResource::ThreadDbRow { project, home, .. } => {
-            let root = format!("{}/db", cairn_uri::build_thread_uri(project, home));
+            let root = cairn_uri::build_thread_db_uri(project, home);
             let db = match open_thread_store(orch, project, home).await {
                 Ok(db) => db,
                 Err(error) => return RenderedResource::failed(error, affordance),

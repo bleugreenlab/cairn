@@ -16,19 +16,24 @@ async fn author(
     let actor = cairn_core::internal::fleet::management::thread_drain_actor(orch, request).await?;
     for db in orch.db.all_dbs().await {
         let found = db.query_opt(
-            "SELECT p.key,t.name FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
+            "SELECT p.key,t.name,parent.name FROM threads t JOIN projects p ON p.id=t.project_id
+             LEFT JOIN threads parent ON parent.id=t.parent_thread_id WHERE t.id=?1",
             (actor.thread_id.clone(),),
             |row| {
                 use cairn_core_base::storage::RowExt;
-                Ok((row.text(0)?, row.text(1)?))
+                Ok((
+                    row.text(0)?,
+                    cairn_db::lineage::thread_home(row.text(1)?, row.opt_text(2)?),
+                ))
             },
         ).await.map_err(|error| error.to_string())?;
-        if let Some((key, name)) = found {
+        if let Some((key, home)) = found {
             let key = cairn_uri::canonical_project(&key);
             if project.is_some_and(|project| cairn_uri::canonical_project(project) != key) {
                 return Err("A thread pins notices in its own project; the target belongs to another project".into());
             }
-            return Ok((key.clone(), format!("cairn://p/{key}/{name}")));
+            let author = cairn_uri::build_thread_uri(&key, &home);
+            return Ok((key, author));
         }
     }
     Err("The authenticated thread no longer exists".into())

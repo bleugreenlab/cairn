@@ -196,14 +196,7 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
         }
         "thread-path" => {
             let (project, path): (String, String) = serde_json::from_str(args).ok()?;
-            let home = match path.split_once('/') {
-                Some((parent, child)) => ThreadHome::parse_child(parent, child).ok()?,
-                None => {
-                    cairn_uri::thread_name::validate_thread_name(&path).ok()?;
-                    ThreadHome::top(path)
-                }
-            };
-            return checked_thread_uri(&project, &home);
+            return checked_thread_uri(&project, &ThreadHome::parse_path(&path).ok()?);
         }
         "project-shorthand" => {
             let (value,): (String,) = serde_json::from_str(args).ok()?;

@@ -1169,8 +1169,117 @@ fn numeric_and_reserved_segments_do_not_parse_as_thread_names() {
 }
 
 #[test]
-fn retired_thread_alias_does_not_parse() {
-    assert_eq!(parse_uri("cairn://p/cairn/t/design-review"), None);
+fn every_thread_address_reads_the_same_in_both_spellings() {
+    const TOP: &str = "cairn://p/cairn/design-review";
+    const MARKED: &str = "cairn://p/cairn/t/design-review";
+    let ancestors = |uri: &str| {
+        std::iter::successors(nearest_ancestor(uri), |uri| nearest_ancestor(uri))
+            .map(|uri| canonicalize_uri_identity(&uri))
+            .collect::<Vec<_>>()
+    };
+    let mut tails = vec![
+        String::new(),
+        "/attachments".into(),
+        "/attachments/3".into(),
+        "/images".into(),
+        "/images/3".into(),
+        "/images/zero".into(),
+        "/diff".into(),
+        "/task/probe/task/inner/chat".into(),
+    ];
+    tails.extend(
+        crate::samples::every_resource_variant()
+            .into_iter()
+            .chain(crate::samples::execution_output_variants())
+            .filter_map(|sample| {
+                let uri = sample.resource.to_uri();
+                uri.strip_prefix(TOP)
+                    .or_else(|| uri.strip_prefix("cairn://p/cairn/uri-parity"))
+                    .map(str::to_string)
+            }),
+    );
+    tails.extend(
+        crate::thread_name::RESERVED_THREAD_SEGMENTS
+            .iter()
+            .map(|segment| format!("/{segment}")),
+    );
+    assert!(tails.len() > 70, "{}", tails.len());
+    for tail in tails {
+        for child in ["", "/latency"] {
+            let flat = format!("{TOP}{child}{tail}");
+            let marked = format!("{MARKED}{child}{tail}");
+            let parsed = parse_uri(&flat);
+            assert_eq!(parse_uri(&marked), parsed, "{marked}");
+            assert_eq!(canonicalize_uri_identity(&marked), flat);
+            assert_eq!(owning_home(&marked), owning_home(&flat), "{marked}");
+            assert_eq!(ancestors(&marked), ancestors(&flat), "{marked}");
+            let Some(parsed) = parsed else { continue };
+            assert_eq!(
+                parse_uri(&marked).map(delegate_thread_descendant),
+                Some(delegate_thread_descendant(parsed.clone())),
+                "{marked}"
+            );
+            assert_eq!(parse_uri(&marked).unwrap().to_uri(), parsed.to_uri());
+        }
+    }
+}
+
+#[test]
+fn a_reserved_name_is_a_thread_only_behind_the_marker() {
+    for name in crate::thread_name::RESERVED_PROJECT_SEGMENTS {
+        for tail in ["", "/latency", "/chat", "/attachments/3", "/latency/images"] {
+            let uri = format!("cairn://p/cairn/t/{name}{tail}");
+            let resolved = delegate_thread_descendant(parse_uri(&uri).expect(&uri)).expect(&uri);
+            assert_eq!(resolved.to_uri(), uri);
+            assert_eq!(
+                resolve_uri(&resolved.to_uri()).as_ref(),
+                Some(&resolved),
+                "{uri}"
+            );
+            assert_eq!(canonicalize_uri_identity(&uri), uri);
+        }
+        let flat = format!("cairn://p/cairn/{name}");
+        assert_eq!(canonicalize_uri_identity(&flat), flat);
+    }
+    for name in ["Design", "42", "-x", "road_map"] {
+        let uri = format!("cairn://p/cairn/t/{name}");
+        assert_eq!(parse_uri(&uri), None, "{uri}");
+        assert_eq!(canonicalize_uri_identity(&uri), uri);
+    }
+    assert_eq!(parse_uri("cairn://p/cairn/t"), None);
+    assert_eq!(
+        canonicalize_uri_identity("review:cairn://p/CAIRN/t/general/task/x?View=Raw#A"),
+        "review:cairn://p/cairn/general/task/x?View=Raw#A"
+    );
+}
+
+fn resolve_uri(uri: &str) -> Option<CairnResource> {
+    delegate_thread_descendant(parse_uri(uri)?).ok()
+}
+
+#[test]
+fn a_mention_always_names_a_thread() {
+    let top = |name: &str| Some(("cairn".to_string(), ThreadHome::top(name)));
+    assert_eq!(parse_thread_mention("cairn/general"), top("general"));
+    assert_eq!(parse_thread_mention("Cairn/t/general"), top("general"));
+    assert_eq!(parse_thread_mention("cairn/issues"), top("issues"));
+    for child in ["cairn/general/latency", "cairn/t/general/latency"] {
+        assert_eq!(
+            parse_thread_mention(child),
+            Some(("cairn".into(), ThreadHome::nested("general", "latency")))
+        );
+    }
+    for other in [
+        "cairn",
+        "cairn/",
+        "/general",
+        "cairn/42",
+        "cairn/general/chat",
+        "cairn/general?limit=1",
+        "cairn/general/latency/deeper",
+    ] {
+        assert_eq!(parse_thread_mention(other), None, "{other}");
+    }
 }
 
 #[test]

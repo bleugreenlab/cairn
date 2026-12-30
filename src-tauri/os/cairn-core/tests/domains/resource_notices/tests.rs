@@ -96,6 +96,35 @@ async fn authors_replace_clear_preview_and_live_expiry_counts() {
 }
 
 #[tokio::test]
+async fn both_spellings_of_a_thread_address_name_one_notice() {
+    let env = env("resource-notices-thread.db").await;
+    let orch = &env.orch;
+    crate::common::unit_test_defaults(orch);
+    let flat = "cairn://p/prj/devops/latency";
+    let marked = "cairn://p/prj/t/devops/latency";
+    for (resource, text) in [(flat, "First"), (marked, "Second")] {
+        set(
+            orch,
+            "prj",
+            resource,
+            "bob",
+            &json!({ "text": text }),
+            false,
+        )
+        .await
+        .unwrap();
+        let rows = load(&orch.db.local, None).await.unwrap();
+        assert_eq!(rows.len(), 1, "{resource}");
+        assert_eq!(rows[0].resource, flat);
+        assert!(render_for(orch, flat).await.contains(text));
+    }
+    set(orch, "prj", marked, "bob", &json!({"text":null}), false)
+        .await
+        .unwrap();
+    assert!(load(&orch.db.local, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn global_notices_and_evaluation_errors_are_visible() {
     let env = env("resource-notices-global.db").await;
     let target = "cairn://executors";

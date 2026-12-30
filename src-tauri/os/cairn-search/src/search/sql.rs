@@ -51,7 +51,7 @@ fn view_ctes(
     let uri = |tail: &str| {
         format!(
             "CASE d.uri_base WHEN 'absolute' THEN {tail} \
-             WHEN 'thread' THEN 'cairn://p/' || ({project}) || '/' || ({thread}) || ({tail}) \
+             WHEN 'thread' THEN 'cairn://p/' || ({project}) || (n.r ->> d.thread_id) || ({tail}) \
              ELSE 'cairn://p/' || ({project}) || ({tail}) END"
         )
     };
@@ -75,17 +75,20 @@ fn view_ctes(
             )),
         )
     };
+    let threads = |render: fn(&cairn_uri::ThreadHome) -> String| {
+        let rendered = names
+            .threads
+            .iter()
+            .map(|(id, home)| (id.clone(), render(home)))
+            .collect();
+        sql_literal(&json(&rendered))
+    };
     let mut ctes = vec![
         format!(
-            "__names(p, t) AS (SELECT {}, {})",
+            "__names(p, t, r) AS (SELECT {}, {}, {})",
             sql_literal(&json(&names.projects)),
-            sql_literal(&json(
-                &names
-                    .threads
-                    .iter()
-                    .map(|(id, home)| (id.clone(), home.path()))
-                    .collect::<std::collections::HashMap<_, _>>()
-            ))
+            threads(cairn_uri::ThreadHome::path),
+            threads(cairn_uri::thread_address_tail)
         ),
         format!(
             "documents AS (SELECT d.key AS key, {document_uri} AS uri, d.kind AS kind, {project} AS project, \

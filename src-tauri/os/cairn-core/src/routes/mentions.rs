@@ -13,13 +13,7 @@ pub(crate) async fn structural_mentions(db: &LocalDb, text: &str) -> Vec<String>
     for candidate in text.split(|character: char| {
         !character.is_ascii_alphanumeric() && !matches!(character, '-' | '/')
     }) {
-        if !matches!(candidate.split('/').count(), 2 | 3) {
-            continue;
-        }
-        let Some((project, home)) = cairn_uri::parse_uri(&format!("cairn://p/{candidate}"))
-            .as_ref()
-            .and_then(cairn_uri::thread_root)
-        else {
+        let Some((project, home)) = cairn_uri::parse_thread_mention(candidate) else {
             continue;
         };
         let uri = cairn_uri::build_thread_uri(&project, &home);
@@ -100,6 +94,14 @@ mod tests {
             )
             .await,
             vec!["cairn://p/cairn/harness/latency", "cairn://p/cairn/harness"]
+        );
+        assert_eq!(
+            structural_mentions(
+                &db,
+                "cairn://p/cairn/t/harness, cairn/harness, cairn/t/harness/latency, cairn/issues"
+            )
+            .await,
+            vec!["cairn://p/cairn/harness", "cairn://p/cairn/harness/latency"]
         );
     }
 }

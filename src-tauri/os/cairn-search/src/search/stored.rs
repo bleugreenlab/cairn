@@ -753,6 +753,16 @@ enum Located {
     At(Vec<DocumentAddress>),
 }
 
+// WHY: a document filed under a top-level thread can have a tail that reads as a child thread's name.
+fn thread_homes(uri: &str) -> Vec<cairn_uri::ThreadHome> {
+    let owner = std::iter::successors(Some(uri.to_string()), |uri| {
+        cairn_uri::nearest_ancestor(uri)
+    })
+    .find_map(|uri| cairn_uri::owning_thread_home(&cairn_uri::parse_uri(&uri)?));
+    let parent = owner.as_ref().and_then(cairn_uri::ThreadHome::parent_home);
+    owner.into_iter().chain(parent).collect()
+}
+
 struct Resolver<'a> {
     db: &'a LocalDb,
     projects: HashMap<String, Option<String>>,
@@ -812,23 +822,12 @@ impl Resolver<'_> {
         let Some(project_id) = self.project(key).await? else {
             return Ok(Located::At(Vec::new()));
         };
-        let prefix = format!("cairn://p/{key}");
-        let tail = &uri[prefix.len()..];
-        let path = tail.split('?').next().unwrap_or_default();
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let uri = &cairn_uri::canonicalize_uri_identity(uri);
+        let tail = &uri[cairn_uri::build_project_uri(key).len()..];
         let mut out = Vec::new();
-        let homes: Vec<cairn_uri::ThreadHome> = match segments.as_slice() {
-            [first, ..] if first.parse::<u64>().is_ok() => Vec::new(),
-            [first, second, ..] => vec![
-                cairn_uri::ThreadHome::nested(first.to_string(), second.to_string()),
-                cairn_uri::ThreadHome::top(first.to_string()),
-            ],
-            [first] => vec![cairn_uri::ThreadHome::top(first.to_string())],
-            [] => Vec::new(),
-        };
-        for home in homes {
+        for home in thread_homes(uri) {
             if let Some(thread_id) = self.thread(&project_id, &home).await? {
-                let thread_prefix = format!("{prefix}/{}", home.path());
+                let thread_prefix = cairn_uri::build_thread_uri(key, &home);
                 if let Some(thread_tail) = uri.strip_prefix(&thread_prefix) {
                     out.push(DocumentAddress {
                         project_id: project_id.clone(),
@@ -1197,6 +1196,26 @@ mod tests {
             *rank < 0,
             "a section place ranks apart from the records: {rank}"
         );
+    }
+
+    #[test]
+    fn a_kept_address_names_its_thread_and_that_threads_parent() {
+        let top = cairn_uri::ThreadHome::top("general");
+        let child = cairn_uri::ThreadHome::nested("general", "latency");
+        for (uri, homes) in [
+            ("cairn://p/a/general/db/notes/1?x=1", vec![top.clone()]),
+            ("cairn://p/a/t/general/chat", vec![top.clone()]),
+            ("cairn://p/a/general/Unparsed", vec![top.clone()]),
+            (
+                "cairn://p/a/general/latency/chat",
+                vec![child.clone(), top.clone()],
+            ),
+            ("cairn://p/a/t/general/latency", vec![child, top]),
+            ("cairn://p/a/7/1/builder/chat", Vec::new()),
+            ("cairn://p/a/issues", Vec::new()),
+        ] {
+            assert_eq!(super::thread_homes(uri), homes, "{uri}");
+        }
     }
 
     #[tokio::test]

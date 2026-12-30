@@ -313,6 +313,8 @@ pub async fn canonical_target(
     db: &cairn_core_base::db::DbState,
     target: &str,
 ) -> Option<(String, cairn_common::adjustment::Adjustment)> {
+    let target = cairn_uri::canonicalize_uri_identity(target);
+    let target = target.as_str();
     let identity = target
         .split_once(['?', '#'])
         .map_or(target, |(identity, _)| identity);

@@ -253,7 +253,10 @@ async fn top_level_thread_uri(
         .await
         .map_err(|error| format!("failed to read the parent thread: {error}"))?
         .ok_or_else(|| format!("parent thread {thread_id} not found"))?;
-    Ok(format!("cairn://p/{project}/{name}"))
+    Ok(cairn_uri::build_thread_uri(
+        project,
+        &cairn_uri::ThreadHome::top(name),
+    ))
 }
 
 pub(super) fn take_retire(

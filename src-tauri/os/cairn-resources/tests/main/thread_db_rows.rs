@@ -992,6 +992,33 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
 }
 
 #[tokio::test]
+async fn either_spelling_of_a_thread_gives_its_database_the_same_owner() {
+    let fixture = fixture().await;
+    let flat = commits_table(&fixture).await;
+    let marked = format!("cairn://p/{PROJECT}/t/{THREAD}/db/commits");
+    let row = |sha: &str| Some(json!({ "sha": sha, "subject": sha }));
+    let owned = write(&fixture, &marked, "append", row("owned")).await;
+    assert_eq!(
+        report(&owned)["applied"][0]["data"]["uri"],
+        format!("{flat}/owned"),
+        "{owned}"
+    );
+    for target in [&flat, &marked] {
+        let refused = crate::callback_fixtures::change_resource_as_run(
+            &fixture.orch,
+            json!([{ "target": target, "mode": "append", "payload": row("stolen") }]),
+            Some(&fixture.intruder_run),
+        )
+        .await;
+        assert!(
+            refused.contains("Only that thread, the tasks it spawns"),
+            "{target}: {refused}"
+        );
+        assert_eq!(total(&fixture, &format!("{target}?format=json")).await, 1);
+    }
+}
+
+#[tokio::test]
 async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
     use cairn_common::read::ReadBatchEnvelope;

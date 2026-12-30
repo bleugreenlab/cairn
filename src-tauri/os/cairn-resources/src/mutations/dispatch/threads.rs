@@ -54,8 +54,10 @@ use cairn_core_base::threads::queries::by_home as thread_by_home;
 fn thread_db_refusal(project: &str, home: &cairn_uri::ThreadHome, issue: Option<i32>) -> String {
     let name = home.path();
     let to = issue.map(|n| n.to_string()).unwrap_or_else(|| "N".into());
+    let uri = cairn_uri::build_thread_uri(project, home);
+    let db = cairn_uri::build_thread_db_uri(project, home);
     format!(
-        "cairn://p/{project}/{name}/db is thread '{name}'s own store. Only that thread, the tasks it spawns, and the operator (through a page it owns or the app's database browser) may write it, and anyone may read it with `?sql=`. A node of an unresolved child issue can be granted row writes on named tables. If needed, make the issue a child of this thread first. Then ask {name} (cairn://p/{project}/{name}) to patch its db with {{grant:{{tables:[...], to:\"cairn://p/{project}/{to}\"}}}}."
+        "{db} is thread '{name}'s own store. Only that thread, the tasks it spawns, and the operator (through a page it owns or the app's database browser) may write it, and anyone may read it with `?sql=`. A node of an unresolved child issue can be granted row writes on named tables. If needed, make the issue a child of this thread first. Then ask {name} ({uri}) to patch its db with {{grant:{{tables:[...], to:\"cairn://p/{project}/{to}\"}}}}."
     )
 }
 
@@ -725,7 +727,7 @@ pub(super) async fn dispatch(
     let summary = match (resource, item.mode) {
         (CairnResource::ThreadDb { project, home }, ChangeMode::Patch) => {
             let name = home.path();
-            let uri = format!("{}/db", cairn_uri::build_thread_uri(project, home));
+            let uri = cairn_uri::build_thread_db_uri(project, home);
             let payload = item
                 .payload
                 .as_ref()

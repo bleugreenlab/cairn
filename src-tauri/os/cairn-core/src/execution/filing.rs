@@ -61,11 +61,12 @@ pub async fn resolved_filing(
                     concat!(
                         "SELECT resolved_issue.id, resolved_issue.title,
                             resolved_issue.merged_at IS NOT NULL, parent.number, t.name,
-                            resolved_issue.done_at IS NOT NULL
+                            resolved_issue.done_at IS NOT NULL, tp.name
                      FROM issues resolved_issue
                      JOIN projects p ON p.id = resolved_issue.project_id
                      LEFT JOIN issues parent ON parent.id = resolved_issue.parent_issue_id
                      LEFT JOIN threads t ON t.id = resolved_issue.parent_thread_id
+                     LEFT JOIN threads tp ON tp.id = t.parent_thread_id
                      WHERE p.key = ?1 AND resolved_issue.number = ?2 AND ",
                         cairn_db::resolved_issue_sql!()
                     ),
@@ -81,7 +82,10 @@ pub async fn resolved_filing(
             let done = row.i64(5)? != 0;
             let parent = match (row.opt_i64(3)?, row.opt_text(4)?) {
                 (Some(number), _) => Some(cairn_uri::build_issue_uri(&key, number as i32)),
-                (_, Some(thread)) => Some(format!("cairn://p/{key}/{thread}")),
+                (_, Some(thread)) => Some(cairn_uri::build_thread_uri(
+                    &key,
+                    &cairn_db::lineage::thread_home(thread, row.opt_text(6)?),
+                )),
                 _ => None,
             };
             let mut continuity = crate::models::Continuity::Clean;

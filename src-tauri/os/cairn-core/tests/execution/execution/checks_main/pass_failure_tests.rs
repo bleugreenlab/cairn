@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::{count_rows, notifying_orchestrator};
 use cairn_checks::cadence_rows::*;
+use cairn_checks::incident_evidence::{persist_incident_intents, IncidentDraft};
 use cairn_checks::main_cadence::pass_failure::*;
 use cairn_checks::main_cadence::*;
 use cairn_checks::main_report::*;
@@ -57,6 +58,91 @@ async fn told(db: &LocalDb, thread: &str) -> Vec<String> {
     )
     .await
     .unwrap()
+}
+
+async fn child_thread_fixture(root: &tempfile::TempDir) -> (Orchestrator, Arc<LocalDb>) {
+    let (orch, db) = fixture(root).await;
+    db.execute_script(
+        "INSERT INTO threads(id,project_id,parent_thread_id,name,status,attention,created_at,updated_at)
+           VALUES('child','p','web','uptime','active','none',1,1),
+                 ('namesake','p',NULL,'uptime','active','none',1,1);",
+    )
+    .await
+    .unwrap();
+    (orch, db)
+}
+
+async fn only_the_child_was_told(db: &LocalDb) -> String {
+    let mut child = told(db, "child").await;
+    assert_eq!(child.len(), 1, "{child:#?}");
+    for other in ["web", "namesake", "testing"] {
+        assert_eq!(told(db, other).await, Vec::<String>::new(), "{other}");
+    }
+    assert_eq!(
+        db.query_all("SELECT parent_thread_id FROM issues", (), |row| row
+            .opt_text(0))
+            .await
+            .unwrap(),
+        [Some("child".to_string())]
+    );
+    child.remove(0)
+}
+
+#[tokio::test]
+async fn a_lane_that_notifies_a_child_thread_tells_and_files_under_that_child() {
+    let root = tempfile::tempdir().unwrap();
+    let (orch, db) = child_thread_fixture(&root).await;
+    report(
+        &orch.checks_host(),
+        &db,
+        "p",
+        "cairn",
+        &[lane("site", "web/uptime")],
+        "config.yaml failed to parse",
+        None,
+    )
+    .await;
+    let notice = only_the_child_was_told(&db).await;
+    assert!(
+        notice.contains("- Incident: cairn://p/cairn/1\n"),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_filing_tells_the_child_thread_that_owns_the_issue() {
+    let root = tempfile::tempdir().unwrap();
+    let (orch, db) = child_thread_fixture(&root).await;
+    db.execute("UPDATE projects SET repo_path='' WHERE id='p'", ())
+        .await
+        .unwrap();
+    persist_incident_intents(
+        &db,
+        "p",
+        &[IncidentDraft {
+            fingerprint: "fingerprint".into(),
+            identity: "cadence-pass".into(),
+            signature: "signature".into(),
+            class: "infrastructure".into(),
+            title: "Main infrastructure".into(),
+            body: "evidence".into(),
+            owner_uri: Some("cairn://p/cairn/web/uptime".into()),
+            existing_issue_uri: None,
+            event_key: "event".into(),
+            observation_id: None,
+            observed_at: Some(1),
+        }],
+        &cairn_core_base::issues::authorship::installation_machine_authorship("fixture-device", 1)
+            .unwrap(),
+        1,
+    )
+    .await
+    .unwrap();
+    arm_all_current(&orch.checks_host(), Trigger::ScheduledBackstop.into())
+        .await
+        .unwrap();
+    let notice = only_the_child_was_told(&db).await;
+    assert!(notice.contains("- cairn://p/cairn/1"), "{notice}");
 }
 
 #[tokio::test]

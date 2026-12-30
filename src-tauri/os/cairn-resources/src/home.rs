@@ -196,7 +196,7 @@ async fn home_candidates(
     let mut rows = conn
         .query(
             &home_sql(),
-            cairn_db::turso::params![project_id, key, at, id, sql_limit(limit)],
+            cairn_db::turso::params![project_id, at, id, sql_limit(limit)],
         )
         .await?;
     let mut candidates = Vec::new();
@@ -206,15 +206,23 @@ async fn home_candidates(
             (Some(job), Some(session), Some(sequence)) => Some((job, session, sequence)),
             _ => None,
         });
+        let kind = r.text(2)?;
+        let source = r.opt_text(6)?.map_or_else(
+            || cairn_uri::build_project_uri(key),
+            |path| thread_uri(key, &path),
+        );
         candidates.push(HomeCandidate {
             entry: HomeEntry {
                 at: r.i64(0)?,
                 id: r.text(1)?,
-                kind: r.text(2)?,
-                author: r.text(3)?,
-                target: r.opt_text(4)?,
+                author: r.opt_text(3)?.unwrap_or_else(|| source.clone()),
+                target: r.opt_text(4)?.map(|path| thread_uri(key, &path)),
                 body: r.opt_text(5)?.unwrap_or_default(),
-                source: r.text(6)?,
+                source: format!(
+                    "{source}/{}",
+                    if kind == "say" { "chat" } else { "messages" }
+                ),
+                kind,
             },
             event: r
                 .opt_text(7)?
@@ -240,6 +248,14 @@ async fn home_candidates(
     Ok(candidates)
 }
 
+fn thread_uri(key: &str, path: &str) -> String {
+    let home = match path.split_once('/') {
+        Some((parent, name)) => cairn_uri::ThreadHome::nested(parent, name),
+        None => cairn_uri::ThreadHome::top(path),
+    };
+    cairn_uri::build_thread_uri(key, &home)
+}
+
 fn home_entry_body(body: String) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(&body)
         .ok()
@@ -256,19 +272,21 @@ fn home_entry_body(body: String) -> Option<String> {
 fn home_sql() -> String {
     let prose = PROSE_SHAPE;
     let hot_columns = HotRow::columns(Some("e"));
+    let thread_path = "COALESCE(parent.name||'/','')||t.name";
     format!(
         r#"
 WITH thread_jobs AS (
- SELECT j.id job_id,t.name thread_name FROM threads t
+ SELECT j.id job_id,{thread_path} thread_path FROM threads t
+ LEFT JOIN threads parent ON parent.id=t.parent_thread_id
  JOIN jobs j ON j.thread_id=t.id AND j.parent_job_id IS NULL AND j.uri_segment='thread'
  WHERE t.project_id=?1
 ), thread_runs AS (
- SELECT r.id run_id,tj.thread_name thread_name,tj.job_id job_id FROM thread_jobs tj
+ SELECT r.id run_id,tj.thread_path thread_path,tj.job_id job_id FROM thread_jobs tj
  JOIN runs r ON r.job_id=tj.job_id
 ), home_entries AS (
  SELECT * FROM (
-  SELECT pick.at at,pick.id id,'say' kind,'cairn://p/'||?2||'/'||tr.thread_name author,NULL target,
-  'cairn://p/'||?2||'/'||tr.thread_name||'/chat' source,pick.run_id run_id,pick.event_rowid event_rowid,
+  SELECT pick.at at,pick.id id,'say' kind,NULL author,NULL target,
+  tr.thread_path source,pick.run_id run_id,pick.event_rowid event_rowid,
   tr.job_id job_id,pick.session_id session_id,pick.seq seq
   FROM (
    SELECT e.created_at at,e.id id,e.run_id run_id,tu.session_id session_id,tu.sequence seq,e.rowid event_rowid
@@ -276,16 +294,16 @@ WITH thread_jobs AS (
    CROSS JOIN events e INDEXED BY idx_events_home_prose ON e.run_id=tr.run_id AND e.event_type='assistant'
    JOIN turns tu ON tu.id=e.turn_id
    WHERE {prose}
-   AND (?3 IS NULL OR e.created_at<?3 OR (e.created_at=?3 AND e.id<?4))
-   ORDER BY e.created_at DESC,e.id DESC LIMIT ?5
+   AND (?2 IS NULL OR e.created_at<?2 OR (e.created_at=?2 AND e.id<?3))
+   ORDER BY e.created_at DESC,e.id DESC LIMIT ?4
   ) pick
   JOIN thread_runs tr ON tr.run_id=pick.run_id
-  ORDER BY pick.at DESC,pick.id DESC LIMIT ?5
+  ORDER BY pick.at DESC,pick.id DESC LIMIT ?4
  )
  UNION ALL
  SELECT * FROM (
   SELECT pick.at,pick.id,'say','operator',NULL,
-  'cairn://p/'||?2||'/'||tr.thread_name||'/chat',pick.run_id,pick.event_rowid,
+  tr.thread_path,pick.run_id,pick.event_rowid,
   tr.job_id,pick.session_id,pick.seq
   FROM (
    SELECT e.created_at at,e.id id,e.run_id run_id,tu.session_id session_id,tu.sequence seq,e.rowid event_rowid
@@ -294,20 +312,20 @@ WITH thread_jobs AS (
    JOIN turns tu ON tu.id=e.turn_id AND tu.start_reason IN ('initial','follow_up')
    WHERE {prose}
    AND NOT EXISTS(SELECT 1 FROM attention_pushes ap WHERE ap.delivered_event_id=e.id)
-   AND (?3 IS NULL OR e.created_at<?3 OR (e.created_at=?3 AND e.id<?4))
-   ORDER BY e.created_at DESC,e.id DESC LIMIT ?5
+   AND (?2 IS NULL OR e.created_at<?2 OR (e.created_at=?2 AND e.id<?3))
+   ORDER BY e.created_at DESC,e.id DESC LIMIT ?4
   ) pick
   JOIN thread_runs tr ON tr.run_id=pick.run_id
-  ORDER BY pick.at DESC,pick.id DESC LIMIT ?5
+  ORDER BY pick.at DESC,pick.id DESC LIMIT ?4
  )
  UNION ALL
  SELECT * FROM (
   SELECT pick.at,pick.id,'message',m.sender_name,
   pick.recipient_thread,
-  CASE WHEN sender.thread_name IS NOT NULL THEN 'cairn://p/'||?2||'/'||sender.thread_name||'/messages' ELSE pick.recipient_thread||'/messages' END,NULL,NULL,NULL,NULL,NULL
+  COALESCE(sender.thread_path,pick.recipient_thread),NULL,NULL,NULL,NULL,NULL
   FROM (
    SELECT m.created_at at,m.id id,
-   (SELECT 'cairn://p/'||?2||'/'||tj.thread_name FROM message_recipients mr
+   (SELECT tj.thread_path FROM message_recipients mr
      JOIN thread_jobs tj ON tj.job_id=mr.recipient_job_id
      WHERE mr.message_id=m.id ORDER BY mr.position LIMIT 1) recipient_thread
    FROM messages m
@@ -315,41 +333,42 @@ WITH thread_jobs AS (
    WHERE m.channel_type='direct'
    AND (sender.run_id IS NOT NULL OR EXISTS(SELECT 1 FROM message_recipients mr
      JOIN thread_jobs tj ON tj.job_id=mr.recipient_job_id WHERE mr.message_id=m.id))
-   AND (?3 IS NULL OR m.created_at<?3 OR (m.created_at=?3 AND m.id<?4))
-   ORDER BY m.created_at DESC,m.id DESC LIMIT ?5
+   AND (?2 IS NULL OR m.created_at<?2 OR (m.created_at=?2 AND m.id<?3))
+   ORDER BY m.created_at DESC,m.id DESC LIMIT ?4
   ) pick
   JOIN messages m ON m.id=pick.id
   LEFT JOIN thread_runs sender ON sender.run_id=m.sender_run_id
-  ORDER BY pick.at DESC,pick.id DESC LIMIT ?5
+  ORDER BY pick.at DESC,pick.id DESC LIMIT ?4
  )
  UNION ALL
  SELECT * FROM (
-  SELECT pick.at,pick.id,'message',m.sender_name,'cairn://p/'||?2||'/'||t.name,'cairn://p/'||?2||'/'||t.name||'/messages',NULL,NULL,NULL,NULL,NULL
+  SELECT pick.at,pick.id,'message',m.sender_name,{thread_path},{thread_path},NULL,NULL,NULL,NULL,NULL
   FROM (
    SELECT m.created_at at,m.id id FROM messages m
    JOIN threads t ON t.id=m.channel_id AND t.project_id=?1
    WHERE m.channel_type='thread'
-   AND (?3 IS NULL OR m.created_at<?3 OR (m.created_at=?3 AND m.id<?4))
-   ORDER BY m.created_at DESC,m.id DESC LIMIT ?5
+   AND (?2 IS NULL OR m.created_at<?2 OR (m.created_at=?2 AND m.id<?3))
+   ORDER BY m.created_at DESC,m.id DESC LIMIT ?4
   ) pick
   JOIN messages m ON m.id=pick.id
   JOIN threads t ON t.id=m.channel_id
-  ORDER BY pick.at DESC,pick.id DESC LIMIT ?5
+  LEFT JOIN threads parent ON parent.id=t.parent_thread_id
+  ORDER BY pick.at DESC,pick.id DESC LIMIT ?4
  )
  UNION ALL
  SELECT * FROM (
-  SELECT pick.at,pick.id,'message',m.sender_name,NULL,'cairn://p/'||?2||'/messages',NULL,NULL,NULL,NULL,NULL
+  SELECT pick.at,pick.id,'message',m.sender_name,NULL,NULL,NULL,NULL,NULL,NULL,NULL
   FROM (
    SELECT m.created_at at,m.id id FROM messages m INDEXED BY idx_messages_channel
    WHERE m.channel_type='project' AND m.channel_id=?1 AND trim(m.content)!=''
-   AND (?3 IS NULL OR m.created_at<?3 OR (m.created_at=?3 AND m.id<?4))
-   ORDER BY m.created_at DESC,m.id DESC LIMIT ?5
+   AND (?2 IS NULL OR m.created_at<?2 OR (m.created_at=?2 AND m.id<?3))
+   ORDER BY m.created_at DESC,m.id DESC LIMIT ?4
   ) pick
   JOIN messages m ON m.id=pick.id
-  ORDER BY pick.at DESC,pick.id DESC LIMIT ?5
+  ORDER BY pick.at DESC,pick.id DESC LIMIT ?4
  )
 ), selected_keys AS (
- SELECT * FROM home_entries ORDER BY at DESC,id DESC LIMIT ?5
+ SELECT * FROM home_entries ORDER BY at DESC,id DESC LIMIT ?4
 )
 SELECT pick.at,pick.id,pick.kind,pick.author,pick.target,m.content,pick.source,
        pick.run_id,pick.event_rowid,pick.job_id,pick.session_id,pick.seq,{hot_columns}
@@ -884,13 +903,7 @@ mod tests {
                     let mut rows = conn
                         .query(
                             &sql,
-                            cairn_db::turso::params![
-                                "p",
-                                "proj",
-                                None::<i64>,
-                                None::<String>,
-                                50i64
-                            ],
+                            cairn_db::turso::params!["p", None::<i64>, None::<String>, 50i64],
                         )
                         .await?;
                     let mut steps = Vec::new();
@@ -977,6 +990,39 @@ mod tests {
             "a direct message belongs to Home exactly when a thread run sits on \
              one of its ends, and is attributed to that end"
         );
+    }
+
+    #[tokio::test]
+    async fn a_child_threads_entries_name_it_beneath_its_parent() {
+        let db = migrated_test_db("home-child-thread.db").await;
+        seed_project_with_thread(&db).await;
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,parent_thread_id,created_at,updated_at) VALUES ('c','p','latency','t',1,1);
+             UPDATE jobs SET thread_id='c' WHERE id='j';
+             INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,created_at,turn_id)
+               VALUES ('spoken','r',1,1,'assistant','{\"content\":\"child speech\"}',30,'tu');
+             INSERT INTO messages(id,channel_type,channel_id,sender_name,content,created_at)
+               VALUES ('posted','thread','c','someone','to the child',20);
+             INSERT INTO messages(id,channel_type,sender_name,sender_run_id,content,created_at)
+               VALUES ('direct','direct','someone','outsider','straight to the child',10);
+             INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at)
+               VALUES ('direct',0,'j','r',10);",
+        )
+        .await
+        .unwrap();
+        let payload = query_project_home(&db, "p", "proj", 20, None)
+            .await
+            .unwrap();
+        let child = "cairn://p/proj/general/latency";
+        assert_eq!(payload.entries.len(), 3);
+        assert_eq!(payload.entries[0].author, child);
+        assert!(payload.entries[0]
+            .source
+            .starts_with(&format!("{child}/chat")));
+        for entry in &payload.entries[1..] {
+            assert_eq!(entry.target.as_deref(), Some(child), "{}", entry.id);
+            assert_eq!(entry.source, format!("{child}/messages"), "{}", entry.id);
+        }
     }
 
     #[tokio::test]

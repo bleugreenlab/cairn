@@ -24,12 +24,31 @@ pub fn canonicalize_uri_identity(value: &str) -> String {
         .find(['/', '?', '#'])
         .map(|offset| project_start + offset)
         .unwrap_or(value.len());
+    let below = &value[project_end..];
     format!(
         "{}{}{}",
         &value[..project_start],
         canonical_project(&value[project_start..project_end]),
-        &value[project_end..]
+        respell_thread(below).as_deref().unwrap_or(below)
     )
+}
+
+fn respell_thread(below: &str) -> Option<String> {
+    let path = below.strip_prefix('/')?;
+    let marked = path
+        .strip_prefix(crate::thread_name::THREAD_MARKER)
+        .and_then(|rest| rest.strip_prefix('/'));
+    let path = marked.unwrap_or(path);
+    let (name, rest) = path.split_at(path.find(['/', '?', '#', ':']).unwrap_or(path.len()));
+    if marked.is_some() {
+        crate::thread_name::check_name(name).ok()?;
+    } else {
+        crate::thread_name::validate_thread_name(name).ok()?;
+    }
+    Some(format!(
+        "/{}{rest}",
+        crate::thread_name::address_segment(name)
+    ))
 }
 
 pub fn encode_path_segment(segment: &str) -> String {
@@ -189,8 +208,25 @@ pub fn build_project_threads_uri(project: &str) -> String {
     format!("{}/threads", build_project_uri(project))
 }
 
+pub fn thread_address_tail(home: &ThreadHome) -> String {
+    let (name, child) = home.parts();
+    let root = crate::thread_name::address_segment(name);
+    match child {
+        Some(child) => format!("/{root}/{child}"),
+        None => format!("/{root}"),
+    }
+}
+
 pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {
-    format!("{}/{}", build_project_uri(project), home.path())
+    format!(
+        "{}{}",
+        build_project_uri(project),
+        thread_address_tail(home)
+    )
+}
+
+pub fn build_thread_db_uri(project: &str, home: &ThreadHome) -> String {
+    format!("{}/db", build_thread_uri(project, home))
 }
 
 pub fn build_thread_task_uri(project: &str, home: &ThreadHome, task_segment: &str) -> String {
@@ -1514,27 +1550,21 @@ impl CairnResource {
             }
             Self::ThreadChildren { project, home } => build_thread_children_uri(project, home),
             Self::ThreadQueue { project, home } => build_thread_queue_uri(project, home),
-            Self::ThreadDb { project, home } => {
-                format!("{}/db", build_thread_uri(project, home))
-            }
+            Self::ThreadDb { project, home } => build_thread_db_uri(project, home),
             Self::ThreadDbSchema { project, home } => {
-                format!("{}/db/schema", build_thread_uri(project, home))
+                format!("{}/schema", build_thread_db_uri(project, home))
             }
             Self::ThreadDbTable {
                 project,
                 home,
                 table,
-            } => build_db_table_uri(&format!("{}/db", build_thread_uri(project, home)), table),
+            } => build_db_table_uri(&build_thread_db_uri(project, home), table),
             Self::ThreadDbRow {
                 project,
                 home,
                 table,
                 pk,
-            } => build_db_row_uri(
-                &format!("{}/db", build_thread_uri(project, home)),
-                table,
-                pk,
-            ),
+            } => build_db_row_uri(&build_thread_db_uri(project, home), table, pk),
             Self::ThreadTools { project, home } => build_thread_tools_uri(project, home),
             Self::ThreadTool {
                 project,

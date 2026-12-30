@@ -3,7 +3,62 @@ use super::types::{
     fold_task_path, is_reserved_node_segment, is_valid_write_id, AttachmentRef, AttachmentScopeRef,
     CairnResource, ThreadHome, DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
 };
-use crate::thread_name::validate_thread_name;
+use crate::thread_name::{check_name, validate_thread_name, THREAD_MARKER};
+
+fn parse_thread(project: &str, segments: &[&str]) -> Option<CairnResource> {
+    let (name, path) = segments.split_first()?;
+    check_name(name).ok()?;
+    let project = canonical_project(project);
+    let (home, below) = match path {
+        [child, below @ ..] if matches!(below.first(), Some(&("attachments" | "images"))) => {
+            match ThreadHome::parse_child(name, child) {
+                Ok(home) => (home, below),
+                Err(_) => (ThreadHome::top(*name), path),
+            }
+        }
+        _ => (ThreadHome::top(*name), path),
+    };
+    let scope = AttachmentScopeRef::Thread(home);
+    Some(match below {
+        ["attachments"] => CairnResource::ProjectAttachments { project, scope },
+        ["attachments", ordinal] => CairnResource::ProjectAttachment {
+            project,
+            reference: AttachmentRef::Scoped {
+                scope,
+                ordinal: parse_positive_i32(ordinal)?,
+            },
+        },
+        ["images"] => CairnResource::ProjectImages { project, scope },
+        ["images", ordinal] => CairnResource::ProjectImage {
+            project,
+            reference: AttachmentRef::Scoped {
+                scope,
+                ordinal: parse_positive_i32(ordinal)?,
+            },
+        },
+        _ => CairnResource::Thread {
+            project,
+            home: ThreadHome::top(*name),
+            path: path.iter().map(|segment| (*segment).to_string()).collect(),
+        },
+    })
+}
+
+pub fn parse_thread_mention(mention: &str) -> Option<(String, ThreadHome)> {
+    let (project, path) = mention.split_once('/')?;
+    if path.contains(['?', '#']) {
+        return None;
+    }
+    let path = path
+        .strip_prefix(THREAD_MARKER)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(path);
+    let uri = format!(
+        "{}/{THREAD_MARKER}/{path}",
+        crate::build_project_uri(project)
+    );
+    crate::thread_root(&parse_uri(&uri)?)
+}
 
 fn valid_opaque_id(value: &str) -> bool {
     !value.is_empty()
@@ -138,6 +193,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     };
 
     match parts.as_slice() {
+        [PROJECT_SCOPE, project, THREAD_MARKER, thread @ ..] => parse_thread(project, thread),
         ["db"] => Some(CairnResource::Db),
         ["db", table] => Some(CairnResource::DbTable {
             table: decode_path_segment(table).ok()?,
@@ -696,82 +752,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             slug: DEFAULT_BROWSER_SLUG.to_string(),
         }),
-        [PROJECT_SCOPE, project, name, "attachments"] if validate_thread_name(name).is_ok() => {
-            Some(CairnResource::ProjectAttachments {
-                project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
-            })
-        }
-        [PROJECT_SCOPE, project, name, "attachments", ordinal]
-            if validate_thread_name(name).is_ok() =>
-        {
-            Some(CairnResource::ProjectAttachment {
-                project: canonical_project(project),
-                reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
-                    ordinal: parse_positive_i32(ordinal)?,
-                },
-            })
-        }
-        [PROJECT_SCOPE, project, name, "images"] if validate_thread_name(name).is_ok() => {
-            Some(CairnResource::ProjectImages {
-                project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
-            })
-        }
-        [PROJECT_SCOPE, project, name, "images", ordinal] if validate_thread_name(name).is_ok() => {
-            Some(CairnResource::ProjectImage {
-                project: canonical_project(project),
-                reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::top(*name)),
-                    ordinal: parse_positive_i32(ordinal)?,
-                },
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "attachments"]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectAttachments {
-                project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "attachments", ordinal]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectAttachment {
-                project: canonical_project(project),
-                reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-                    ordinal: parse_positive_i32(ordinal)?,
-                },
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "images"]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectImages {
-                project: canonical_project(project),
-                scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-            })
-        }
-        [PROJECT_SCOPE, project, name, child, "images", ordinal]
-            if ThreadHome::parse_child(name, child).is_ok() =>
-        {
-            Some(CairnResource::ProjectImage {
-                project: canonical_project(project),
-                reference: AttachmentRef::Scoped {
-                    scope: AttachmentScopeRef::Thread(ThreadHome::nested(*name, *child)),
-                    ordinal: parse_positive_i32(ordinal)?,
-                },
-            })
-        }
-        [PROJECT_SCOPE, project, name, rest @ ..] if validate_thread_name(name).is_ok() => {
-            Some(CairnResource::Thread {
-                project: canonical_project(project),
-                home: ThreadHome::top(*name),
-                path: rest.iter().map(|segment| (*segment).to_string()).collect(),
-            })
+        [PROJECT_SCOPE, project, name, ..] if validate_thread_name(name).is_ok() => {
+            parse_thread(project, &parts[2..])
         }
         [PROJECT_SCOPE, project, number] => Some(CairnResource::Issue {
             project: canonical_project(project),

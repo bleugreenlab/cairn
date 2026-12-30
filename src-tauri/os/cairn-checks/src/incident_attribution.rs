@@ -324,14 +324,21 @@ pub async fn bracket_owner(
     else {
         return Ok(None);
     };
-    let name = db
-        .query_opt_text(
-            "SELECT t.name FROM issues i JOIN threads t ON t.id=i.parent_thread_id
+    let home = db
+        .query_opt(
+            "SELECT t.name, par.name FROM issues i JOIN threads t ON t.id=i.parent_thread_id
+          LEFT JOIN threads par ON par.id=t.parent_thread_id
           WHERE i.project_id=?1 AND i.number=?2 AND t.project_id=?1 AND t.status='active'",
             (project.to_string(), number),
+            |row| {
+                Ok(cairn_db::lineage::thread_home(
+                    row.text(0)?,
+                    row.opt_text(1)?,
+                ))
+            },
         )
         .await?;
-    Ok(name.map(|name| format!("cairn://p/{key}/{name}")))
+    Ok(home.map(|home| cairn_uri::build_thread_uri(key, &home)))
 }
 
 pub fn comparable_note(report: &CadenceReport<'_>, test: Option<&str>) -> String {

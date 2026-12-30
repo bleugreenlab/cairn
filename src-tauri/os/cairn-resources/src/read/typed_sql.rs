@@ -36,7 +36,7 @@ pub(crate) async fn read_typed_sql(
         }
         CairnResource::ThreadDb { project, home } => {
             sql_policy::refuse_retired_rulings(&read.sql).map_err(TypedSqlError::refused)?;
-            let database = format!("{}/db", cairn_uri::build_thread_uri(&project, &home));
+            let database = cairn_uri::build_thread_db_uri(&project, &home);
             match super::open_thread_store(orch, &project, &home).await {
                 Ok(store) => (Box::new(store), database),
                 Err(error) => return Err(TypedSqlError::refused(error)),

@@ -1401,6 +1401,29 @@ async fn a_page_appends_many_rows_and_deletes_the_rows_a_where_names() {
         "{announced:?}"
     );
 
+    let marked = ATTEMPTS.replacen("cairn://p/prj/", "cairn://p/prj/t/", 1);
+    let response = page_write(
+        &orch,
+        &write_request(json!({"changes": [
+            {"target": format!("{marked}?where=problem=a"), "mode": "patch", "payload": {"result": "again"}}
+        ]})),
+        &operator(),
+    )
+    .await
+    .unwrap();
+    let report: Value = serde_json::from_str(response["result"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (
+            &report["applied"][0]["target"],
+            &report["applied"][0]["data"]
+        ),
+        (
+            &json!(format!("{ATTEMPTS}?where=problem=a")),
+            &json!({"count": 1})
+        ),
+        "{report}"
+    );
+
     for change in [
         json!({"target": "cairn:~/db/attempts?limit=1", "mode": "delete"}),
         json!({"target": "cairn:~/db/attempts?where=problem=a", "mode": "append", "payload": {"problem": "x"}}),

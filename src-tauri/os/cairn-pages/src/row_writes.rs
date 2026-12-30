@@ -60,10 +60,7 @@ impl RowTarget {
 
     pub(crate) fn collection(&self) -> String {
         cairn_uri::build_db_table_uri(
-            &format!(
-                "{}/db",
-                cairn_uri::build_thread_uri(&self.project, &self.home)
-            ),
+            &cairn_uri::build_thread_db_uri(&self.project, &self.home),
             &self.table,
         )
     }
@@ -130,7 +127,10 @@ impl GatedChange {
         mutation: AuthorityMutation,
     ) -> Self {
         let mut item = change.object.clone();
-        item.insert("target".to_string(), Value::String(resolved));
+        item.insert(
+            "target".to_string(),
+            Value::String(cairn_uri::canonicalize_uri_identity(&resolved)),
+        );
         Self {
             item: Value::Object(item),
             mutation,

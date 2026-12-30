@@ -675,15 +675,30 @@ fn bind_uri_template(current: &CairnResource, target_template: &str) -> Option<S
         .split('/')
         .collect();
     let concrete_segments: Vec<&str> = current_uri.strip_prefix("cairn://")?.split('/').collect();
-    let name_at = template_segments
-        .iter()
-        .position(|segment| *segment == "{name}");
-    let span = concrete_segments
-        .len()
-        .checked_sub(template_segments.len())
-        .filter(|_| name_at.is_some())
-        .unwrap_or(0)
-        + 1;
+    const HOME_AT: usize = 2;
+    let home_span = matches!(
+        template_segments.get(HOME_AT),
+        Some(&("{name}" | "{thread}"))
+    )
+    .then(|| cairn_uri::owning_thread_home(current))
+    .flatten()
+    .and_then(|home| {
+        let root = cairn_uri::build_thread_uri(current.project()?, &home);
+        Some(cairn_uri::uri_segments(&root).ok()?.len() - HOME_AT)
+    });
+    let name_at = home_span.map(|_| HOME_AT).or_else(|| {
+        template_segments
+            .iter()
+            .position(|segment| *segment == "{name}")
+    });
+    let span = home_span.unwrap_or_else(|| {
+        concrete_segments
+            .len()
+            .checked_sub(template_segments.len())
+            .filter(|_| name_at.is_some())
+            .unwrap_or(0)
+            + 1
+    });
     let mut bindings = std::collections::HashMap::new();
     for (index, template) in template_segments.iter().enumerate() {
         let Some(name) = template

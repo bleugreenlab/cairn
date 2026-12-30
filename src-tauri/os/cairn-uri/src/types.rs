@@ -193,9 +193,16 @@ impl ThreadHome {
     }
 
     pub fn parse_child(parent: &str, child: &str) -> Result<Self, String> {
-        crate::thread_name::validate_thread_name(parent)?;
-        crate::thread_name::validate_child_thread_name(child)?;
+        crate::thread_name::check_name(parent)?;
+        crate::thread_name::check_child_name(child)?;
         Ok(Self::nested(parent, child))
+    }
+
+    pub fn parse_path(path: &str) -> Result<Self, String> {
+        match path.split_once('/') {
+            Some((parent, child)) => Self::parse_child(parent, child),
+            None => crate::thread_name::check_name(path).map(|()| Self::top(path)),
+        }
     }
 
     pub fn parts(&self) -> (&str, Option<&str>) {

@@ -103,7 +103,7 @@ pub(crate) async fn evaluate(
     state.scope =
         json!({ "store": "thread", "thread": thread_home.path(), "tables": [badge.table] });
     let project = cairn_uri::canonical_project(subject.project_key);
-    let db_root = format!("{}/db", cairn_uri::build_thread_uri(&project, &thread_home));
+    let db_root = cairn_uri::build_thread_db_uri(&project, &thread_home);
     let table_uri = cairn_uri::build_db_table_uri(&db_root, &badge.table);
 
     let target = PageTarget {

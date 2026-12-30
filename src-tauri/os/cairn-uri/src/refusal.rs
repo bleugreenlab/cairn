@@ -189,6 +189,22 @@ impl UriGrammar {
             });
         }
 
+        if let [crate::PROJECT_SCOPE, _, crate::thread_name::THREAD_MARKER, thread @ ..] =
+            segments.as_slice()
+        {
+            let Some(name) = thread.first() else {
+                return UriRefusal::Malformed(MalformedUri::Incomplete { next: Vec::new() });
+            };
+            let culprit = if crate::thread_name::check_name(name).is_err() {
+                Some(*name)
+            } else {
+                thread.last().copied()
+            };
+            return UriRefusal::Malformed(MalformedUri::InvalidValue {
+                segment: culprit.map(str::to_string),
+            });
+        }
+
         let mut alive: Vec<&Vec<Part>> = self.shapes.iter().collect();
         for (index, segment) in segments.iter().enumerate() {
             let reaching: Vec<&Vec<Part>> = alive

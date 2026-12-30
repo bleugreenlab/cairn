@@ -59,19 +59,25 @@ pub(super) async fn resolve_migrated_thread_uri(
     // WHY: an unresolved alias is `None`, never an error, so the contract gate's
     // unsupported-mutation rejection downstream still wins.
     let alias = format!("cairn://p/{}/{}", parts[0], parts[1]);
-    let lookup = alias.clone();
     let resolved = read_resource(db, move |conn| {
         Box::pin(async move {
-            cairn_core::threads::resolve_parent_thread_uri_conn(conn, &lookup)
+            let Some((id, _, _)) =
+                cairn_core::threads::resolve_parent_thread_uri_conn(conn, &alias)
+                    .await
+                    .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            cairn_db::lineage::home_for_thread_conn(conn, &id)
                 .await
                 .map_err(|e| e.to_string())
         })
     })
     .await?;
-    let Some((_, _, name)) = resolved else {
+    let Some((project, home)) = resolved else {
         return Ok(None);
     };
-    let canonical = format!("cairn://p/{}/{}", parts[0], name);
+    let canonical = cairn_uri::build_thread_uri(&project, &home);
     let mapped = match parts.as_slice() {
         [_, _, _, "thread", tail @ ..] if !tail.is_empty() => {
             format!("{canonical}/{}", tail.join("/"))
@@ -232,7 +238,7 @@ pub(super) async fn read_thread(
                     cairn_uri::build_thread_uri(&project.project_key, &home)
                 ));
             }
-            let canonical = format!("cairn://p/{}/{}", project.project_key, name);
+            let canonical = cairn_uri::build_thread_uri(&project.project_key, &home);
             let mut out = format!("# {name}\n\n");
             if let Some(jurisdiction) = jurisdiction {
                 out.push_str(&format!("Jurisdiction: {jurisdiction}\n\n"));
@@ -710,6 +716,28 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn migrated_number_of_a_thread_that_became_a_child_resolves_under_its_parent() {
+        let db = fixture().await;
+        db.execute_script(
+            "INSERT INTO threads (id, project_id, name, created_at, updated_at)
+             VALUES ('t-parent', 'p-threads', 'architecture', 2, 3);
+             UPDATE threads SET parent_thread_id = 't-parent' WHERE id = 't-design';",
+        )
+        .await
+        .unwrap();
+        let child = "cairn://p/thr/architecture/design-review";
+        for (address, mapped) in [
+            ("cairn://p/thr/3404", child.to_string()),
+            ("cairn://p/thr/3404/1/thread/chat", format!("{child}/chat")),
+        ] {
+            assert_eq!(
+                resolve_migrated_thread_uri(&db, address).await.unwrap(),
+                Some((mapped, child.to_string()))
+            );
+        }
     }
 
     #[tokio::test]

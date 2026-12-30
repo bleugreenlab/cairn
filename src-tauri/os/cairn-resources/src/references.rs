@@ -217,11 +217,8 @@ impl NodeRef {
     }
 
     fn home(&self) -> String {
-        let base = if self.number == 0 {
-            format!("cairn://p/{}/{}", self.project, self.node_id)
-        } else {
-            cairn_uri::build_node_uri(&self.project, self.number, self.exec_seq, &self.node_id)
-        };
+        let base =
+            cairn_uri::build_node_uri(&self.project, self.number, self.exec_seq, &self.node_id);
         match &self.task {
             Some(task) => format!("{base}/task/{task}"),
             None => base,

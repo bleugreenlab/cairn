@@ -24,6 +24,31 @@ fn dot_dot_climbs_past_segment_prefixes_that_name_nothing() {
 }
 
 #[test]
+fn dot_dot_from_a_marked_thread_reaches_the_project() {
+    for (from, to) in [
+        (
+            "cairn://p/cairn/t/general/chat",
+            "cairn://p/cairn/t/general",
+        ),
+        (
+            "cairn://p/cairn/t/general/latency",
+            "cairn://p/cairn/t/general",
+        ),
+        ("cairn://p/cairn/t/general", "cairn://p/cairn"),
+    ] {
+        assert_eq!(resolve_relative(from, "..").unwrap(), to);
+    }
+    assert_eq!(
+        resolve_relative("cairn://p/cairn", "t/general/chat").unwrap(),
+        "cairn://p/cairn/t/general/chat"
+    );
+    assert_eq!(
+        anchor_address("cairn:@/t/general/chat", None, Some("CAIRN")).as_deref(),
+        Some("cairn://p/cairn/t/general/chat")
+    );
+}
+
+#[test]
 fn dot_dot_at_the_root_is_an_error_not_a_silent_no_op() {
     assert!(resolve_relative(ROOT_URI, "..").is_err());
 }

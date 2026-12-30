@@ -1002,6 +1002,7 @@ dependencies = [
  "cairn-common",
  "cairn-db",
  "cairn-models-types",
+ "cairn-uri",
  "chrono",
  "log",
  "serde",

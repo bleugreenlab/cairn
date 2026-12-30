@@ -1234,6 +1234,21 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
         .await
         .unwrap();
     assert_eq!(parent, "feature-thread");
+
+    db.execute_script(
+        "INSERT INTO threads(id,project_id,parent_thread_id,name,created_at,updated_at)
+           VALUES('child-thread','p','feature-thread','rollout',1,1);
+         UPDATE issues SET parent_thread_id='child-thread' WHERE id='intro';",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bracket_owner(&db, "p", "proj", &report, "binary$test", "env")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("cairn://p/proj/feature/rollout")
+    );
 }
 
 #[tokio::test]

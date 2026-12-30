@@ -114,6 +114,79 @@ async fn a_message_to_a_child_thread_reaches_the_child_and_not_its_parent() {
 }
 
 #[tokio::test]
+async fn a_marked_address_reaches_the_same_threads() {
+    let f = family().await;
+    apply(
+        &f.orch,
+        &append(
+            "cairn://p/cairn/t/execution/latency/messages",
+            json!({"content": "marked", "cc": ["cairn://p/cairn/t/execution"]}),
+        ),
+    )
+    .await
+    .unwrap();
+    let reached = recipients_of(&f.orch, "marked").await;
+    assert!(
+        reached.contains(&f.parent_session) && reached.contains(&f.child_session),
+        "{reached:?}"
+    );
+    let refused = apply(
+        &f.orch,
+        &append(
+            "cairn://p/cairn/threads",
+            json!({"name": "issues", "jurisdiction": "x"}),
+        ),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(refused.contains("reserved"), "{refused}");
+}
+
+#[tokio::test]
+async fn records_that_name_a_child_thread_name_it_beneath_its_parent() {
+    let f = family().await;
+    let (issue_id, number) = add_issue(&f.orch, &f.project_id, "Done").await;
+    exec_sql(
+        &f.orch,
+        format!(
+            "UPDATE issues SET parent_thread_id = '{}', status = 'done', done_at = 5 \
+             WHERE id = '{issue_id}'",
+            f.child_id
+        ),
+    )
+    .await;
+    let filing = cairn_core::internal::execution::filing::resolved_filing(&f.orch, "cairn", number)
+        .await
+        .unwrap()
+        .expect("a done issue is resolved");
+    assert_eq!(filing.parent.as_deref(), Some(CHILD));
+
+    apply_as_run(
+        &f.orch,
+        &change_item(
+            "cairn://p/cairn/notices",
+            ChangeMode::Patch,
+            Some(json!({
+                "resource": "cairn://p/cairn/*/*/*/rebase",
+                "text": "pinned by the child"
+            })),
+        ),
+        CHILD_RUN,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}", error.error));
+    let author = f
+        .orch
+        .db
+        .local
+        .query_opt_text("SELECT author FROM resource_notices", ())
+        .await
+        .unwrap();
+    assert_eq!(author.as_deref(), Some(CHILD));
+}
+
+#[tokio::test]
 async fn a_metric_the_child_owns_alerts_the_child() {
     let f = family().await;
     for (name, recipient) in [("latency.p99", CHILD), ("latency.p50", PARENT)] {

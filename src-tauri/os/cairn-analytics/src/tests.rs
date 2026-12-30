@@ -3068,10 +3068,10 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
             .unwrap_or_else(|| panic!("no root {id}: {:#?}", spend.roots))
     };
 
-    let models = root("cairn://p/PRJ/models");
+    let models = root("cairn://p/prj/models");
     assert_eq!(models.kind, SpendNodeKind::Thread);
 
-    let own = spend_child(models, "cairn://p/PRJ/models#own");
+    let own = spend_child(models, "cairn://p/prj/models#own");
     assert_eq!(own.kind, SpendNodeKind::Own);
     assert_eq!(own.models[0].model, "opus");
     let child = spend_child(models, "cairn://p/PRJ/1");
@@ -3113,6 +3113,28 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
     let labels: Vec<&str> = scoped.roots.iter().map(|r| r.label.as_str()).collect();
     assert!(labels.contains(&"models"), "{labels:?}");
     assert!(!labels.iter().any(|l| l.contains("general")), "{labels:?}");
+
+    db.execute_script(
+        "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+          VALUES ('t-infra', 'proj', 'infra', 1, 1);
+         UPDATE threads SET parent_thread_id = 't-infra' WHERE id = 't-models';",
+    )
+    .await
+    .unwrap();
+    let nested = spend_by_thread(
+        &db,
+        &Scope::new(Some("proj".into())),
+        &TimeRange::default(),
+        Bucket::Hour,
+    )
+    .await
+    .unwrap();
+    let child = nested
+        .roots
+        .iter()
+        .find(|root| root.id == "cairn://p/prj/infra/models")
+        .unwrap_or_else(|| panic!("{:#?}", nested.roots));
+    assert_eq!(child.label, "infra/models");
 }
 
 #[test]

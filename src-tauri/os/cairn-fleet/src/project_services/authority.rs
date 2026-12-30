@@ -95,10 +95,7 @@ fn classify_page_call(
     tool: &str,
     payload: &Value,
 ) -> Result<(), String> {
-    let root = format!(
-        "{}/db",
-        cairn_uri::build_thread_uri(&run.project_key, thread)
-    );
+    let root = cairn_uri::build_thread_db_uri(&run.project_key, thread);
     let refused = |what: String| {
         format!(
             "service `{}` serving a page may not {what}: a page's call reads and writes only its \

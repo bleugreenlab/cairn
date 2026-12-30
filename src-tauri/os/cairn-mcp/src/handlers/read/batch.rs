@@ -1633,6 +1633,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(canonical, "cairn://p/rb/beta/db/journal?limit=2");
+        let (marked, _) = cairn_core::threads::aliases::canonical_target(
+            &orch.db,
+            "cairn://p/rb/t/alpha/db/journal?limit=2",
+        )
+        .await
+        .expect("a former name resolves in either spelling");
+        assert_eq!(marked, canonical);
         let line = adjustment.to_string();
         assert!(
             line.starts_with(
@@ -1644,6 +1651,12 @@ mod tests {
             cairn_core::threads::aliases::canonical_target(&orch.db, "cairn://p/rb/beta/chat")
                 .await
                 .is_none()
+        );
+        assert!(
+            cairn_core::threads::aliases::canonical_target(&orch.db, "cairn://p/rb/t/beta/chat")
+                .await
+                .is_none(),
+            "a spelling is not a former address, so it carries no adjustment"
         );
     }
     fn file_segment(uri: &str, lines: usize) -> ReadSegment {

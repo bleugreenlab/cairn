@@ -40,7 +40,7 @@ pub async fn record(
             "- Requested commit: `{}`\n- Requested platform: `{}`\n- Actual tree/platform/runtime/executor: unavailable; no observation was produced.\n",
             report.commit.unwrap_or("unresolved"), report.platform), String::new()),
     };
-    let fallback = format!("cairn://p/{key}/{notify}");
+    let fallback = notify_uri(key, notify);
     let execution = cairn_core_base::threads::address::active_thread_in_project(
         db,
         project,

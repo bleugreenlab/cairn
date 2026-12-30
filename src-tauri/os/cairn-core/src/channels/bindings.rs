@@ -61,8 +61,10 @@ impl BindingTarget {
 
     pub fn uri(&self) -> String {
         match self {
-            Self::Thread { project, name } => format!("cairn://p/{project}/{name}"),
-            Self::Issue { project, number } => format!("cairn://p/{project}/{number}"),
+            Self::Thread { project, name } => {
+                cairn_uri::build_thread_uri(project, &cairn_uri::ThreadHome::top(name))
+            }
+            Self::Issue { project, number } => cairn_uri::build_issue_uri(project, *number),
         }
     }
 }

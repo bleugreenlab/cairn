@@ -58,17 +58,22 @@ impl ContextSnapshot {
                 .await
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
-            let name = db
+            let home = db
                 .query_opt(
-                    "SELECT name FROM threads WHERE id = ?1 AND project_id = ?2",
+                    "SELECT t.name, parent.name FROM threads t
+                       LEFT JOIN threads parent ON parent.id = t.parent_thread_id
+                      WHERE t.id = ?1 AND t.project_id = ?2",
                     cairn_db::turso::params![thread_id, project_id],
-                    |r| r.text(0),
+                    |r| Ok(cairn_db::lineage::thread_home(r.text(0)?, r.opt_text(1)?)),
                 )
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("thread {thread_id} is not in project {project_id}"))?;
             (
-                format!("cairn://p/{project_key}/{name}/db/intent/1.current_intent"),
+                format!(
+                    "{}/intent/1.current_intent",
+                    cairn_uri::build_thread_db_uri(project_key, &home)
+                ),
                 direction,
             )
         } else {

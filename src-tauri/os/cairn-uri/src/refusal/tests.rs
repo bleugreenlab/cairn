@@ -145,6 +145,25 @@ fn a_garbled_address_names_its_fault() {
 }
 
 #[test]
+fn a_marked_thread_address_names_its_own_fault() {
+    assert_eq!(
+        malformed(classify_uri("cairn://p/cairn/t")),
+        MalformedUri::Incomplete { next: Vec::new() }
+    );
+    for (uri, segment) in [
+        ("cairn://p/cairn/t/Bad_Name/chat", "Bad_Name"),
+        ("cairn://p/cairn/t/general/images/zero", "zero"),
+    ] {
+        assert_eq!(
+            malformed(classify_uri(uri)),
+            MalformedUri::InvalidValue {
+                segment: Some(segment.to_string())
+            }
+        );
+    }
+}
+
+#[test]
 fn the_query_does_not_take_part_in_classification() {
     let refusal = unknown(classify_uri("cairn://modles?limit=5"));
     assert_eq!(refusal.segment, "modles");

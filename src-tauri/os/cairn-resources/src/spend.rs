@@ -102,14 +102,22 @@ pub(crate) async fn read_spend(
     }
 }
 
-fn thread_name(node: &SpendNode) -> &str {
-    node.id.rsplit('/').next().unwrap_or(&node.label)
+fn thread_name(node: &SpendNode) -> String {
+    cairn_uri::parse_uri(&node.id)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
+        .map_or_else(|| node.id.clone(), |(_, home)| home.path())
+}
+
+fn is_named(node: &SpendNode, wanted: &str) -> bool {
+    let name = thread_name(node);
+    name == wanted || name.rsplit('/').next() == Some(wanted)
 }
 
 fn qualified(node: &SpendNode) -> String {
     match &node.project_key {
         Some(key) => format!("{key}/{}", thread_name(node)),
-        None => thread_name(node).to_string(),
+        None => thread_name(node),
     }
 }
 
@@ -126,17 +134,16 @@ fn find_root<'a>(spend: &'a SpendByThread, wanted: &str) -> Result<&'a SpendNode
         .roots
         .iter()
         .filter(|r| r.kind == SpendNodeKind::Thread);
-    let matches: Vec<&SpendNode> = match wanted.split_once('/') {
-        Some((key, name)) => threads
-            .filter(|r| {
+    let matches: Vec<&SpendNode> = threads
+        .filter(|r| {
+            let within = wanted.split_once('/').filter(|(key, _)| {
                 r.project_key
                     .as_deref()
                     .is_some_and(|k| k.eq_ignore_ascii_case(key))
-                    && thread_name(r) == name
-            })
-            .collect(),
-        None => threads.filter(|r| thread_name(r) == wanted).collect(),
-    };
+            });
+            is_named(r, wanted) || within.is_some_and(|(_, name)| is_named(r, name))
+        })
+        .collect();
     match matches.as_slice() {
         [one] => Ok(one),
         [] => {

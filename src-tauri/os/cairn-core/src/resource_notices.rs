@@ -82,6 +82,11 @@ pub async fn set(
     payload: &Value,
     dry_run: bool,
 ) -> Result<String, String> {
+    let resource = &if resource.contains('*') {
+        resource.to_owned()
+    } else {
+        cairn_uri::canonicalize_uri_identity(resource)
+    };
     validate_resource(project, resource)?;
     let project_id = project_id(orch, project).await?;
     if author.trim().is_empty() {
@@ -133,14 +138,14 @@ pub async fn set(
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(project_id,resource_uri,author) DO UPDATE SET
              text=excluded.text,refs=excluded.refs,created_at=excluded.created_at,expires=excluded.expires,shown_count=0",
-            params![uuid::Uuid::new_v4().to_string(), project_id, resource, author, text,
+            params![uuid::Uuid::new_v4().to_string(), project_id, resource.as_str(), author, text,
                 serde_json::to_string(&refs).map_err(|e| e.to_string())?, orch.services.clock.now(), expires],
         ).await.map_err(|e| e.to_string())?;
         Ok(adjusted(format!("Set notice on {resource}")))
     } else {
         orch.db.local.execute(
             "DELETE FROM resource_notices WHERE project_id=?1 AND resource_uri=?2 AND author=?3",
-            params![project_id, resource, author],
+            params![project_id, resource.as_str(), author],
         ).await.map_err(|e| e.to_string())?;
         Ok(adjusted(format!("Cleared notice on {resource}")))
     }

@@ -20,10 +20,10 @@ pub(crate) struct IssueEdge {
     pub parent_thread_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ThreadInfo {
     pub project_id: String,
-    pub name: String,
+    pub home: cairn_uri::ThreadHome,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -167,7 +167,7 @@ mod tests {
             "t-models".into(),
             ThreadInfo {
                 project_id: "p".into(),
-                name: "models".into(),
+                home: cairn_uri::ThreadHome::top("models"),
             },
         );
         g.issues

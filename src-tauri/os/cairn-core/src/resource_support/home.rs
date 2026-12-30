@@ -53,18 +53,22 @@ pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets", "tools", "scratch"]
 
 pub const SCOPE_ANCHORED_HOME_SUFFIXES: &[&str] = &["attachments"];
 
-pub fn scope_anchor_of(home_uri: &str) -> Option<&str> {
+pub fn scope_anchor_of(home_uri: &str) -> Option<String> {
     let project_uri = project_uri_from_home(home_uri)?;
+    if let Some((project, home, _)) = cairn_uri::parse_uri(home_uri)
+        .as_ref()
+        .and_then(cairn_uri::thread_home_path)
+    {
+        return Some(cairn_uri::build_thread_uri(&project, &home));
+    }
     let rest = home_uri[project_uri.len()..].trim_start_matches('/');
     let Some(segment) = rest.split('/').next().filter(|s| !s.is_empty()) else {
-        return Some(project_uri);
+        return Some(project_uri.to_string());
     };
-    if segment.parse::<i32>().is_ok_and(|number| number > 0)
-        || cairn_uri::thread_name::validate_thread_name(segment).is_ok()
-    {
-        return Some(&home_uri[..project_uri.len() + 1 + segment.len()]);
+    if segment.parse::<i32>().is_ok_and(|number| number > 0) {
+        return Some(format!("{project_uri}/{segment}"));
     }
-    Some(project_uri)
+    Some(project_uri.to_string())
 }
 
 pub fn resolve_home_suffix(home_uri: &str, suffix: &str) -> String {
@@ -134,6 +138,30 @@ mod tests {
                     assert_eq!(resource.kind(), kind);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn attachments_resolve_to_the_scope_that_owns_the_home() {
+        for (home, scope) in [
+            ("cairn://p/cairn/harness", "cairn://p/cairn/harness"),
+            (
+                "cairn://p/cairn/harness/refusals/task/probe",
+                "cairn://p/cairn/harness/refusals",
+            ),
+            (
+                "cairn://p/cairn/t/harness/refusals",
+                "cairn://p/cairn/harness/refusals",
+            ),
+            ("cairn://p/cairn/t/issues", "cairn://p/cairn/t/issues"),
+            ("cairn://p/cairn/42/1/builder", "cairn://p/cairn/42"),
+            ("cairn://p/cairn", "cairn://p/cairn"),
+        ] {
+            assert_eq!(
+                resolve_home_relative_against(home, "cairn:~/attachments/3"),
+                Some(format!("{scope}/attachments/3")),
+                "{home}"
+            );
         }
     }
 

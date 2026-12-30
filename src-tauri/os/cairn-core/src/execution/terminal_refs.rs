@@ -70,10 +70,10 @@ pub async fn resolve_terminal_ref(
     if !address.contains(':') && !address.contains('/') {
         return Ok(caller.own(address));
     }
-    let canonical = match address.strip_prefix("cairn:@/") {
+    let canonical = uri::canonicalize_uri_identity(&match address.strip_prefix("cairn:@/") {
         Some(rest) => format!("{}/{rest}", uri::build_project_uri(caller.project_key)),
-        None => uri::canonicalize_uri_identity(address),
-    };
+        None => address.to_string(),
+    });
     if let Some(slug) = canonical.strip_prefix(&caller.own_terminal_uri("")) {
         return slug_of(reference, slug).map(|slug| caller.own(slug));
     }
