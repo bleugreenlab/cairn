@@ -307,6 +307,20 @@ const REMOVED: &str = "[removed]";
 const LINK_REMOVED: &str = "[link removed]";
 const EMAIL_REMOVED: &str = "[email removed]";
 
+// WHY: a control string (OSC, DCS and kin) stops at the end of its line even when unterminated, so
+// a truncated one cannot take the rest of the text with it.
+pub fn strip_terminal_sequences(text: &str) -> Cow<'_, str> {
+    static TERMINAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:\x1b[\]PX^_]|[\u{90}\u{98}\u{9d}-\u{9f}])[^\x07\x1b\u{9c}\r\n]*(?:\x07|\x1b\\|\u{9c})?",
+            r"|(?:\x1b\[|\u{9b})[0-?]*[ -/]*[@-~]?",
+            r"|\x1b[ -/]*[0-~]?",
+        ))
+        .expect("valid regex")
+    });
+    TERMINAL.replace_all(text, "")
+}
+
 // WHY: the result may be kept in a row that can never be edited or deleted, so a string that only
 // looks like a credential is dropped too.
 pub fn clean_failure_text(text: &str) -> String {
@@ -317,11 +331,9 @@ pub fn clean_failure_text(text: &str) -> String {
 }
 
 fn clean_failure_text_with(text: &str, sanitizer: &mut Sanitizer<'_>) -> String {
-    static TERMINAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x1b]\[[0-?]*[ -/]*[@-~]?|\x1b[^\[\]]?|[\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2069}\u{feff}]",
-        )
-        .expect("valid regex")
+    static INVISIBLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2069}\u{feff}]")
+            .expect("valid regex")
     });
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://\S+|[^\s?]*\?[^\s=]+=\S*").expect("valid regex")
@@ -336,7 +348,8 @@ fn clean_failure_text_with(text: &str, sanitizer: &mut Sanitizer<'_>) -> String 
     static RUN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[A-Za-z0-9_\-+/=.~#%]+").expect("valid regex"));
 
-    let text = TERMINAL.replace_all(text, "");
+    let text = strip_terminal_sequences(text);
+    let text = INVISIBLE.replace_all(&text, "");
     let line = text
         .split(|ch: char| ch.is_whitespace() || ch.is_control())
         .filter(|word| !word.is_empty())
@@ -501,6 +514,26 @@ mod tests {
     }
 
     #[test]
+    fn terminal_sequences_go_and_everything_else_stays() {
+        for (raw, shown) in [
+            ("\u{1b}[31mFA\u{1b}[1;38;5;9mIL\u{1b}[0m", "FAIL"),
+            (
+                "\u{1b}]8;;https://x.example\u{7}link\u{1b}]8;;\u{1b}\\ end",
+                "link end",
+            ),
+            ("\u{1b}(Bplain\u{1b}7\u{1b}=", "plain"),
+            ("\u{9b}31mred", "red"),
+            ("\u{1b}Pq payload\u{1b}\\after", "after"),
+            ("\u{1b}]0;cut\r\nnext\n", "\r\nnext\n"),
+            ("\u{1b}\nnext\u{1b}", "\nnext"),
+            ("\u{1b}[\nnext", "\nnext"),
+            ("a [31m b\tc  \r\n\n", "a [31m b\tc  \r\n\n"),
+        ] {
+            assert_eq!(strip_terminal_sequences(raw), shown, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn failure_text_keeps_the_reason() {
         for reason in [
             "Could not unlock the Antigravity Keychain (OSStatus -25293)",
@@ -556,6 +589,18 @@ mod tests {
             let cleaned = clean(text);
             assert!(!cleaned.contains(planted), "{text:?} became {cleaned:?}");
             assert!(!cleaned.contains('\u{1b}'), "{cleaned:?}");
+        }
+        for text in [
+            "failed \u{1b}]0;title\nsk-live-Qa9Zm2Xp7Lr4 refused",
+            "failed \u{1b}]8;;https://x.example/?code=abc\nsk-live-Qa9Zm2Xp7Lr4 refused",
+            "failed \u{1b}]0;\u{1b}\nsk-live-Qa9Zm2Xp7Lr4 refused\u{1b}",
+        ] {
+            let cleaned = clean(text);
+            assert!(cleaned.starts_with("failed "), "{cleaned:?}");
+            assert!(cleaned.ends_with(" refused"), "{cleaned:?}");
+            assert!(!cleaned.contains(SECRET), "{cleaned:?}");
+            assert!(!cleaned.contains("x.example"), "{cleaned:?}");
+            assert!(!cleaned.contains(char::is_control), "{cleaned:?}");
         }
         let long = clean(&"no luck ".repeat(100));
         assert_eq!(long.chars().count(), MAX_FAILURE_TEXT_CHARS);

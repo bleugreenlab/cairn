@@ -6,6 +6,7 @@ use cairn_core::internal::node_scratch::{
     snapshot::{self, Entry, Snapshot, SnapshotBody},
 };
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::text_content::{readable_text, ReadableText};
 use cairn_core_base::{attachments, routing, run_context, storage::LocalDb};
 use cairn_uri::CairnResource;
 use std::fmt::Write;
@@ -148,6 +149,7 @@ pub(crate) async fn promotion_source(
 
 pub(crate) enum Body {
     Text(String),
+    File(ReadableText),
     Image { bytes: Vec<u8>, media_type: String },
 }
 
@@ -254,6 +256,7 @@ fn render_entry(out: &mut String, address: &str, entry: &Entry) {
 fn render_file(entry: Entry, bytes: Option<Vec<u8>>) -> Body {
     let capped = bytes.is_none();
     let mut media_type = "unknown (not measured)".to_owned();
+    let mut refusal = String::new();
     if let Some(bytes) = bytes {
         if entry.is_symlink() {
             return Body::Text(format!(
@@ -265,10 +268,9 @@ fn render_file(entry: Entry, bytes: Option<Vec<u8>>) -> Body {
         if media_type.starts_with("image/") {
             return Body::Image { bytes, media_type };
         }
-        if attachments::is_text_media_type(&media_type) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                return Body::Text(text);
-            }
+        match readable_text(&bytes) {
+            Ok(text) => return Body::File(text),
+            Err(reason) => refusal = format!(" Not shown as text: {reason}."),
         }
     }
     let kind = if entry.is_symlink() {
@@ -282,7 +284,7 @@ fn render_file(entry: Entry, bytes: Option<Vec<u8>>) -> Body {
         ""
     };
     Body::Text(format!(
-        "{kind}: {} · media type: {media_type} · object digest: `{}`.{cap_note}",
+        "{kind}: {} · media type: {media_type} · object digest: `{}`.{cap_note}{refusal}",
         report::bytes(entry.size),
         entry.digest
     ))

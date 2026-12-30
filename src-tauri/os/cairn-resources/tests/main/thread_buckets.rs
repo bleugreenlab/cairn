@@ -617,6 +617,135 @@ async fn a_bucket_object_is_an_image_only_when_its_bytes_are() {
     }
 }
 
+const COLOURED_LOG: &str =
+    "\u{1b}[32mzebra\u{1b}[0m\n\u{1b}[31mFA\u{1b}[1mIL\u{1b}[0m needle\nyak\n";
+
+fn utf16le(text: &str) -> Vec<u8> {
+    std::iter::once(0xFEFF)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+async fn assert_text_files_read_as_text(fixture: &Fixture, run: &str, root: &str) {
+    let read = |path: &str| {
+        let paths = [format!("{root}/{path}")];
+        async move { read_batch(fixture, run, &paths).await.0.text }
+    };
+    for log in ["full.log", "octets.log", "wide.log"] {
+        let whole = read(log).await;
+        assert!(
+            whole.contains("zebra") && whole.contains("FAIL needle") && whole.contains("yak"),
+            "{log}: {whole}"
+        );
+        for query in ["grep=FAIL", "offset=1&limit=1"] {
+            let shown = read(&format!("{log}?{query}")).await;
+            assert!(
+                shown.contains("FAIL needle") && !shown.contains("zebra") && !shown.contains("yak"),
+                "{log}?{query}: {shown}"
+            );
+            assert!(
+                shown.contains("stored bytes differ"),
+                "{log}?{query}: {shown}"
+            );
+            assert!(!shown.contains('\u{1b}'), "{log}?{query}: {shown:?}");
+        }
+        assert!(whole.contains("stored bytes differ"), "{log}: {whole}");
+        assert!(!whole.contains('\u{1b}'), "{log}: {whole:?}");
+    }
+    let plain = read("plain.log").await;
+    assert!(
+        plain.contains("FAIL needle") && !plain.contains("stored bytes differ"),
+        "{plain}"
+    );
+    for (path, reason) in [
+        ("zero.log", "zero byte"),
+        ("latin1.log", "not UTF-8: first invalid byte at offset 3"),
+    ] {
+        let described = read(path).await;
+        assert!(described.contains(reason), "{path}: {described}");
+        assert!(!described.contains("needle"), "{path}: {described}");
+    }
+}
+
+fn text_files() -> Vec<(&'static str, Vec<u8>, Option<&'static str>)> {
+    vec![
+        ("full.log", COLOURED_LOG.into(), None),
+        (
+            "octets.log",
+            COLOURED_LOG.into(),
+            Some("application/octet-stream"),
+        ),
+        ("wide.log", utf16le(COLOURED_LOG), None),
+        ("plain.log", b"zebra\nFAIL needle\n".to_vec(), None),
+        ("zero.log", b"needle\0\n".to_vec(), Some("text/plain")),
+        (
+            "latin1.log",
+            b"caf\xe9 needle\n".to_vec(),
+            Some("text/plain"),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_bucket_log_with_colour_codes_reads_as_text() {
+    let fixture = fixture().await;
+    for (name, bytes, content_type) in text_files() {
+        let mut payload = base64_payload(&bytes);
+        if let Some(content_type) = content_type {
+            payload["contentType"] = json!(content_type);
+        }
+        applied(
+            &write(
+                &fixture,
+                OWNER,
+                &bucket(&format!("data/{name}")),
+                "create",
+                payload,
+            )
+            .await,
+        );
+    }
+    assert_text_files_read_as_text(&fixture, OWNER, &bucket("data")).await;
+}
+
+#[tokio::test]
+async fn a_scratch_log_with_colour_codes_reads_as_text_and_keeps_its_bytes() {
+    let fixture = fixture().await;
+    let root = format!("cairn://p/{PROJECT}/1/1/builder/scratch");
+    for (name, bytes, _) in text_files() {
+        applied(
+            &write(
+                &fixture,
+                CHILD,
+                &format!("{root}/{name}"),
+                "create",
+                base64_payload(&bytes),
+            )
+            .await,
+        );
+    }
+    let head = || async {
+        fixture
+            .db
+            .query_opt_text("SELECT manifest_digest FROM node_scratches", ())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let stored = head().await;
+    assert_text_files_read_as_text(&fixture, CHILD, &root).await;
+
+    let log = format!("{root}/full.log");
+    let copied = json!({"old_string": "FAIL needle", "new_string": "ok"});
+    refused(&write(&fixture, CHILD, &log, "patch", copied).await);
+    assert_eq!(head().await, stored);
+
+    let exact = json!({"old_string": COLOURED_LOG, "new_string": "ok"});
+    applied(&write(&fixture, CHILD, &log, "patch", exact).await);
+    assert_ne!(head().await, stored);
+}
+
 #[tokio::test]
 async fn a_thread_hands_its_child_issue_exactly_what_it_attached() {
     let fixture = fixture().await;

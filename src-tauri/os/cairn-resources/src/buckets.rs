@@ -8,6 +8,7 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core_base::attachments;
+use cairn_core_base::text_content::readable_text;
 use cairn_uri::ThreadHome;
 
 use super::scratch::Body;
@@ -209,29 +210,7 @@ pub(crate) async fn read_thread_bucket(
     Ok(Body::Text(out))
 }
 
-// WHY: an upload's content type is optional and unchecked, so an image is known only by its bytes.
-fn may_be_image(content_type: Option<&str>) -> bool {
-    content_type.is_some_and(|value| {
-        let value = value.to_ascii_lowercase();
-        value.starts_with("image/") || value.starts_with("application/octet-stream")
-    })
-}
-
-fn is_text_type(content_type: Option<&str>) -> bool {
-    match content_type {
-        None => true,
-        Some(value) => {
-            let value = value.to_ascii_lowercase();
-            value.starts_with("text/")
-                || value.contains("json")
-                || value.contains("xml")
-                || value.contains("yaml")
-                || value.contains("csv")
-                || value.contains("javascript")
-        }
-    }
-}
-
+// WHY: an upload's content type is optional and unchecked, so the bytes alone decide what is shown.
 async fn render_object(
     service: &BucketService<'_>,
     actor: &BucketActor,
@@ -241,9 +220,9 @@ async fn render_object(
     entry: BucketEntry,
 ) -> Result<Body, String> {
     let size = u64::try_from(entry.size_bytes).unwrap_or(u64::MAX);
-    let content_type = entry.content_type.as_deref();
-    let is_text = is_text_type(content_type);
-    if size <= INLINE_READ_MAX && (is_text || may_be_image(content_type)) {
+    let refusal = if size > INLINE_READ_MAX {
+        "larger than the 4 MiB read inline".to_string()
+    } else {
         let (_, bytes) = service
             .read_bytes(actor, bucket_id, object, INLINE_READ_MAX)
             .await
@@ -252,27 +231,19 @@ async fn render_object(
         if media_type.starts_with("image/") {
             return Ok(Body::Image { bytes, media_type });
         }
-        if is_text {
-            if let Ok(text) = String::from_utf8(bytes) {
-                if !text.contains('\0') {
-                    return Ok(Body::Text(text));
-                }
-            }
+        match readable_text(&bytes) {
+            Ok(text) => return Ok(Body::File(text)),
+            Err(reason) => reason,
         }
-    }
+    };
     Ok(Body::Text(format!(
         "# {address}\n\n\
-         An object of {size} bytes that does not read as text here{}.\n\n\
+         An object of {size} bytes that does not read as text here ({refusal}).\n\n\
          - sha256: `{}`\n\
          - content type: {}\n\
          - bound by: {} (run {}, job {})\n\
          - created: {}\n\n\
          Fetch it with `cairn bucket get {address} <dest>`; its history is at {address}?history.\n",
-        if size > INLINE_READ_MAX {
-            " (larger than the 4 MiB read inline)"
-        } else {
-            ""
-        },
         entry.sha256,
         entry.content_type.as_deref().unwrap_or("unknown"),
         entry.issue_uri.as_deref().unwrap_or("a thread run"),

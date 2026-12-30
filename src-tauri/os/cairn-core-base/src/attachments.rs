@@ -262,7 +262,7 @@ pub fn measure_media_type(bytes: &[u8], file_name: &str) -> String {
     if let Some(sniffed) = sniff_binary_media_type(bytes) {
         return sniffed.to_string();
     }
-    if looks_like_text(bytes) {
+    if crate::text_content::is_text(bytes) {
         return text_media_type_for(file_name).to_string();
     }
     "application/octet-stream".to_string()
@@ -274,7 +274,7 @@ fn is_riff(bytes: &[u8], form: &[u8; 4]) -> bool {
     bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == form && bytes.contains(&0)
 }
 
-fn sniff_binary_media_type(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_binary_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -315,15 +315,6 @@ fn is_mp3(bytes: &[u8]) -> bool {
     }
 }
 
-fn looks_like_text(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    !text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-}
-
 fn text_media_type_for(file_name: &str) -> &'static str {
     let extension = file_name
         .rsplit_once('.')
@@ -340,14 +331,6 @@ fn text_media_type_for(file_name: &str) -> &'static str {
         "toml" => "text/plain",
         _ => "text/plain",
     }
-}
-
-pub fn is_text_media_type(media_type: &str) -> bool {
-    media_type.starts_with("text/")
-        || matches!(
-            media_type,
-            "application/json" | "application/xml" | "application/yaml"
-        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1979,7 +1962,11 @@ mod tests {
         );
         assert_eq!(
             measure_media_type(&[0xFF, 0xFE, b'h', 0x00, b'i', 0x00], "notes.txt"),
-            "application/octet-stream"
+            "text/plain"
+        );
+        assert_eq!(
+            measure_media_type(b"\x1b[31mFAIL\x1b[0m\n", "full.log"),
+            "text/plain"
         );
         assert_eq!(
             measure_media_type(b"ID3 tags, a primer", "notes.md"),
