@@ -5,14 +5,14 @@ fn a_placed_batch_carries_the_run_its_commands_act_with() {
     assert_eq!(
         placed_process_env(
             Some("run-7"),
-            Some("cairn://p/cairn/thread"),
+            Some("cairn://p/cairn/t/thread"),
             None,
             Some("agent/cairn-3381-builder-0"),
             None
         ),
         [
             ("CAIRN_RUN_ID".into(), "run-7".into()),
-            ("CAIRN_HOME_URI".into(), "cairn://p/cairn/thread".into()),
+            ("CAIRN_HOME_URI".into(), "cairn://p/cairn/t/thread".into()),
             (
                 "CAIRN_WORKTREE_BRANCH".into(),
                 "agent/cairn-3381-builder-0".into()
@@ -22,14 +22,14 @@ fn a_placed_batch_carries_the_run_its_commands_act_with() {
     assert_eq!(
         placed_process_env(
             Some("run-7"),
-            Some("cairn://p/cairn/thread"),
+            Some("cairn://p/cairn/t/thread"),
             Some("main"),
             None,
             None
         ),
         [
             ("CAIRN_RUN_ID".into(), "run-7".into()),
-            ("CAIRN_HOME_URI".into(), "cairn://p/cairn/thread".into()),
+            ("CAIRN_HOME_URI".into(), "cairn://p/cairn/t/thread".into()),
             ("CAIRN_WORKTREE_BRANCH".into(), "main".into())
         ]
     );

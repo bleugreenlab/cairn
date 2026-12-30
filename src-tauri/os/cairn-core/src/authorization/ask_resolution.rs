@@ -264,6 +264,16 @@ pub struct AskResolution {
 }
 
 impl AskResolution {
+    pub fn won_by(&self, actor: &str) -> bool {
+        let principal =
+            |actor: &str| serde_json::from_str::<cairn_common::identity::PrincipalRef>(actor).ok();
+        self.winner_actor == actor
+            || principal(&self.winner_actor)
+                .is_some_and(|winner| principal(actor).as_ref() == Some(&winner))
+    }
+}
+
+impl AskResolution {
     #[doc(hidden)]
     pub fn resolution_provenance(
         &self,

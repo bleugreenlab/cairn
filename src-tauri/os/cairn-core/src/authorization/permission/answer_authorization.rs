@@ -130,7 +130,7 @@ async fn check_agent(
         return Err("This answer is not from an authenticated agent run.".to_string());
     };
     let agent = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
-    if &agent.home != node {
+    if !cairn_uri::same_home(&agent.home, node) {
         return Err("The answer's agent home does not match its stored run.".to_string());
     }
     if !is_ancestor(db, &record.id, &agent.job_id).await? {

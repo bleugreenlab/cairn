@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn a_thread_service_process_is_the_same_confined_pipe_on_its_own_lease() {
-        let uri = "cairn://p/cairn/spanish/services/echo";
+        let uri = "cairn://p/cairn/t/spanish/services/echo";
         let package = super::super::declaration::thread_package(
             "echo",
             uri,

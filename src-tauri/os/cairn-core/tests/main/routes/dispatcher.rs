@@ -113,17 +113,17 @@ fn message_targets_resolve_to_useful_canonical_history_refs() {
         )
     );
     assert_eq!(
-        resolve_message_target("cairn://p/cairn/devops").unwrap(),
+        resolve_message_target("cairn://p/cairn/t/devops").unwrap(),
         (
             MessageTarget::Thread {
                 project: "cairn".into(),
                 home: cairn_uri::ThreadHome::top("devops")
             },
-            "cairn://p/cairn/devops".into()
+            "cairn://p/cairn/t/devops".into()
         )
     );
     assert!(resolve_message_target("cairn://p/cairn/42/messages").is_err());
-    assert!(resolve_message_target("cairn://p/cairn/devops/messages").is_err());
+    assert!(resolve_message_target("cairn://p/cairn/t/devops/messages").is_err());
 }
 
 fn never_decides(_: &DecisionNode, _: String) -> DecisionFuture {

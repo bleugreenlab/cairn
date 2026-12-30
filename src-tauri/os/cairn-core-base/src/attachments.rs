@@ -1661,7 +1661,7 @@ mod tests {
         assert_eq!(second.uri, "cairn://p/cairn/7/images/2");
         assert_eq!(file.uri, "cairn://p/cairn/7/attachments/3");
         assert_eq!(other_issue.uri, "cairn://p/cairn/8/images/1");
-        assert_eq!(thread.uri, "cairn://p/cairn/harness/images/1");
+        assert_eq!(thread.uri, "cairn://p/cairn/t/harness/images/1");
         assert_eq!(projectwide.uri, "cairn://p/cairn/images/1");
     }
 

@@ -235,14 +235,14 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
         seven.headline,
         Some(cairn_core::threads::headlines::HeadlineAbout {
             line: "Merging #7 retires the old home.".into(),
-            uri: "cairn://p/nh/coord/db/headlines/2".into(),
+            uri: "cairn://p/nh/t/coord/db/headlines/2".into(),
         })
     );
     assert_eq!(by_key["pr:nh-mr8"].headline, None);
     let wire = serde_json::to_value(seven).unwrap();
     assert_eq!(
         wire["headline"],
-        serde_json::json!({"line": "Merging #7 retires the old home.", "uri": "cairn://p/nh/coord/db/headlines/2"})
+        serde_json::json!({"line": "Merging #7 retires the old home.", "uri": "cairn://p/nh/t/coord/db/headlines/2"})
     );
 }
 
@@ -454,14 +454,14 @@ async fn a_threads_non_blocking_question_stays_open_across_turns_and_resolves_ev
     let entry = question(&entries).expect("the non-blocking question is listed");
     assert_eq!(entry.state, NotificationState::Open);
     assert_eq!(entry.summary, "thread platform asks: Merge #4382?");
-    assert_eq!(entry.source_uri, "cairn://p/tq/platform");
+    assert_eq!(entry.source_uri, "cairn://p/tq/t/platform");
     assert_eq!(
         entry.action,
         Some(NotificationAction::Question {
             prompt_id: "tq-p1".into(),
             run_id: "tq-run".into(),
             questions: "[{\"question\":\"Merge #4382?\"}]".into(),
-            uri: Some("cairn://p/tq/platform/questions/q-1".into()),
+            uri: Some("cairn://p/tq/t/platform/questions/q-1".into()),
             context: Some("About cairn://p/tq/4382".into()),
         })
     );

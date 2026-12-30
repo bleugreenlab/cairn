@@ -86,7 +86,7 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
             contradiction_alerted_at: None,
             proposer: serde_json::from_value(serde_json::json!({
                 "kind": "agent",
-                "node": format!("cairn://p/{project_key}/{}", tenet.thread),
+                "node": format!("cairn://p/{project_key}/t/{}", tenet.thread),
                 "run_id": null
             }))
             .expect("an agent principal"),

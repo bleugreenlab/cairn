@@ -222,6 +222,63 @@ fn every_actor_home_names_a_stored_field() {
 }
 
 #[test]
+fn a_clause_naming_a_thread_matches_either_spelling_of_its_address() {
+    let flat = serde_json::json!("cairn://p/cairn/ui");
+    let marked = serde_json::json!("cairn://p/cairn/t/ui");
+    assert!(value_matches(&marked, &flat) && value_matches(&flat, &marked));
+    assert!(value_matches(
+        &serde_json::json!([marked]),
+        &serde_json::json!(["x", flat])
+    ));
+    assert!(!value_matches(
+        &marked,
+        &serde_json::json!("cairn://p/cairn/t/ui/chat")
+    ));
+}
+
+#[test]
+fn a_prefix_clause_matches_either_spelling_of_a_thread_address() {
+    let fires = |field: &str, actual: &str, prefix: &str| {
+        let fields = BTreeMap::from([(field.to_string(), serde_json::json!(actual))]);
+        let clause = BTreeMap::from([(format!("{field}Prefix"), serde_json::json!(prefix))]);
+        matches(
+            &[clause],
+            &Fact {
+                source: "post_created",
+                fields: &fields,
+                presence: Presence::Away,
+            },
+        )
+    };
+    let owner = "cairn://p/cairn/t/thread-79";
+    for prefix in [
+        "cairn://p/cairn/thread-",
+        "cairn://p/cairn/t/thread-",
+        "cairn://p/cairn/thread-79",
+        "cairn://p/cairn/t",
+        "cairn://p/cairn/",
+        "cairn://p/ca",
+    ] {
+        assert!(fires("owningThread", owner, prefix), "{prefix}");
+        assert!(fires("detailUri", owner, prefix), "{prefix}");
+    }
+    for (actual, prefix) in [
+        (owner, "cairn://p/cairn/thread-8"),
+        ("cairn://p/cairn/t/general", "cairn://p/cairn/t"),
+        ("cairn://p/cairn/42", "cairn://p/cairn/t"),
+    ] {
+        assert!(!fires("owningThread", actual, prefix), "{actual} {prefix}");
+    }
+    assert!(fires(
+        "detailUri",
+        "cairn://p/cairn/tenets/4",
+        "cairn://p/cairn/t"
+    ));
+    assert!(fires("path", "src/ui/a.ts", "src/ui/"));
+    assert!(!fires("path", "src/ui/a.ts", "src/web/"));
+}
+
+#[test]
 fn an_array_on_either_side_of_a_field_test_is_membership() {
     let list = serde_json::json!(["ui", "signal"]);
     assert!(value_matches(&list, &serde_json::json!("signal")));

@@ -53,7 +53,7 @@ fn a_delivered_decision_cites_only_the_picks_whose_message_fired() {
             "outcome": "admitted",
             "pick": "devops",
             "picks": ["devops", "docs", "ui"],
-            "addresses": [DEVOPS, DOCS, "cairn://p/cairn/ui"],
+            "addresses": [DEVOPS, DOCS, "cairn://p/cairn/t/ui"],
             "citations": ["devops (0.48, native, rev a)", "docs (0.47, native, rev b)", "ui (0.45, native, rev c)"],
         }},
     }])
@@ -65,7 +65,7 @@ fn a_delivered_decision_cites_only_the_picks_whose_message_fired() {
         delivered_decisions(&[
             firing("dropped", Some("actor"), DEVOPS),
             firing("fired", None, DOCS),
-            firing("failed", None, "cairn://p/cairn/ui"),
+            firing("failed", None, "cairn://p/cairn/t/ui"),
         ]),
         [DeliveredDecision {
             route_id: "post-relevance".into(),
@@ -216,8 +216,8 @@ fn a_citation_carries_its_revision() {
 
 #[test]
 fn a_child_threads_address_is_a_thread_to_route_to() {
-    const PARENT: &str = "cairn://p/cairn/execution";
-    const CHILD: &str = "cairn://p/cairn/execution/latency";
+    const PARENT: &str = "cairn://p/cairn/t/execution";
+    const CHILD: &str = "cairn://p/cairn/t/execution/latency";
     for thread in [PARENT, CHILD] {
         assert!(names_thread(thread), "{thread}");
         assert!(
@@ -230,8 +230,8 @@ fn a_child_threads_address_is_a_thread_to_route_to() {
         );
     }
     for beneath in [
-        "cairn://p/cairn/execution/latency/task/probe",
-        "cairn://p/cairn/execution/chat",
+        "cairn://p/cairn/t/execution/latency/task/probe",
+        "cairn://p/cairn/t/execution/chat",
     ] {
         assert!(!names_thread(beneath), "{beneath}");
         assert!(

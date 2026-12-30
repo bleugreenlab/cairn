@@ -69,7 +69,7 @@ pub(crate) const NODE_SCRATCH_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_SCRATCH_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadScratch,
-    uri_template: "cairn://p/{project}/{thread}/scratch/{path}",
+    uri_template: "cairn://p/{project}/t/{thread}/scratch/{path}",
     name: "Thread scratch",
     ..NODE_SCRATCH_CONTRACT
 };

@@ -74,10 +74,11 @@ async fn contributions(
         out.push(RequestContribution {
             id: r.text(0)?,
             request_id: r.text(1)?,
-            origin_uri: r.text(2)?,
+            // WHY: the row keeps the bytes it was filed with; readers compare one spelling.
+            origin_uri: cairn_uri::canonical_home(&r.text(2)?),
             run_id: r.text(3)?,
             principal: decode(&r.text(4)?)?,
-            wake_destination: r.text(5)?,
+            wake_destination: cairn_uri::canonical_home(&r.text(5)?),
             rationale: r.text(6)?,
             requirements: decode(&r.text(7)?)?,
             minimum_target: r.opt_text(8)?,
@@ -85,7 +86,7 @@ async fn contributions(
             active: r.i64(10)? != 0,
             satisfied_by_attempt: r.opt_text(11)?,
             created_at: r.i64(12)?,
-            owner_uri: r.text(13)?,
+            owner_uri: cairn_uri::canonical_home(&r.text(13)?),
             answered_by_call: r.i64(14)? != 0,
             withdrawal: r.opt_text(15)?.map(|value| decode(&value)).transpose()?,
             filer_appearance: r.opt_text(16)?.map(|value| decode(&value)).transpose()?,
@@ -337,14 +338,21 @@ pub async fn list_requests(
     let filter_owned = filter.clone();
 
     db.read(move |conn| { let workspace=workspace_owned.clone(); let filter=filter_owned.clone(); Box::pin(async move {let workspace=workspace.as_str(); let filter=&filter;
-        let mut rows=conn.query("SELECT (SELECT MIN(rep.id) FROM requests rep WHERE rep.cohort_id=c.id AND rep.state=c.state) FROM requests r JOIN request_cohorts c ON c.id=r.cohort_id WHERE r.workspace_id=?1 AND (?2 IS NULL OR c.state=?2) AND (?3 IS NULL OR r.kind=?3) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM request_requesters x WHERE x.request_id=r.id AND x.origin_uri=?4)) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM request_requesters x JOIN request_waiting w ON w.contribution_id=x.id WHERE x.request_id=r.id AND w.uri=?5)) GROUP BY r.cohort_id ORDER BY MAX(r.updated_at) DESC,r.cohort_id LIMIT ?6 OFFSET ?7",
+        let [requester,flat_requester]=either_spelling(filter.requester.as_deref(),cairn_uri::home_spellings);
+        let [waiting,flat_waiting]=either_spelling(filter.waiting.as_deref(),cairn_uri::address_spellings);
+        let mut rows=conn.query("SELECT (SELECT MIN(rep.id) FROM requests rep WHERE rep.cohort_id=c.id AND rep.state=c.state) FROM requests r JOIN request_cohorts c ON c.id=r.cohort_id WHERE r.workspace_id=?1 AND (?2 IS NULL OR c.state=?2) AND (?3 IS NULL OR r.kind=?3) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM request_requesters x WHERE x.request_id=r.id AND x.origin_uri IN (?4,?8))) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM request_requesters x JOIN request_waiting w ON w.contribution_id=x.id WHERE x.request_id=r.id AND w.uri IN (?5,?9))) GROUP BY r.cohort_id ORDER BY MAX(r.updated_at) DESC,r.cohort_id LIMIT ?6 OFFSET ?7",
             params![workspace,filter.status.map(|s|s.as_str().to_string()),filter.kind.map(|k|k.as_str().to_string()),
-                filter.requester.clone(),filter.waiting.clone(),limit,filter.offset.unwrap_or(0).max(0)]).await?;
+                requester,waiting,limit,filter.offset.unwrap_or(0).max(0),flat_requester,flat_waiting]).await?;
         let mut ids=vec![]; while let Some(r)=rows.next().await? {ids.push(r.text(0)?);}
         drop(rows);
         let mut out=vec![]; for id in ids {if let Some(r)=get_conn(conn,&id).await? {out.push(r);}}
         Ok(out)
     }) }).await
+}
+fn either_spelling(value: Option<&str>, spell: fn(&str) -> [String; 2]) -> [Option<String>; 2] {
+    value
+        .map(spell)
+        .map_or([None, None], |spellings| spellings.map(Some))
 }
 pub async fn list_project_requests(
     db: &LocalDb,
@@ -1216,13 +1224,18 @@ async fn file_conn(
     let c = &input.contribution;
     let requirements = encode(&c.requirements)?;
     let normalized = encode(&c.normalized_target)?;
-    let filing_key = encode(&json!({
-        "filing": c.normalized_target.get("filing").cloned().unwrap_or_else(
-            || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
-        ),
-        "home": c.wake_destination,
-    }))?;
-    let duplicate=text(conn,"SELECT id FROM request_requesters WHERE request_id=?1 AND origin_uri=?2 AND rationale=?3 AND filing_key=?4",params![request.clone(),c.origin_uri.clone(),c.rationale.clone(),filing_key.clone()]).await?;
+    let filing_key_from = |home: &str| {
+        encode(&json!({
+            "filing": c.normalized_target.get("filing").cloned().unwrap_or_else(
+                || json!({"requirements":c.requirements,"normalized_target":c.normalized_target}),
+            ),
+            "home": home,
+        }))
+    };
+    let filing_key = filing_key_from(&c.wake_destination)?;
+    let [_, flat_home] = cairn_uri::home_spellings(&c.wake_destination);
+    let [origin, flat_origin] = cairn_uri::home_spellings(&c.origin_uri);
+    let duplicate=text(conn,"SELECT id FROM request_requesters WHERE request_id=?1 AND origin_uri IN (?2,?5) AND rationale=?3 AND filing_key IN (?4,?6)",params![request.clone(),origin,c.rationale.clone(),filing_key.clone(),flat_origin,filing_key_from(&flat_home)?]).await?;
     let contribution = duplicate.clone().unwrap_or_else(id);
     let mut modified = duplicate.is_none();
     if duplicate.is_none() {
@@ -1500,7 +1513,10 @@ async fn operator_adopt_lineage(
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        if row.text(0)? != "open" || row.text(1)? != c.origin_uri || row.text(2)? != c.rationale {
+        if row.text(0)? != "open"
+            || !cairn_uri::same_home(&row.text(1)?, &c.origin_uri)
+            || row.text(2)? != c.rationale
+        {
             return Err(error("this round already has its operator adopt"));
         }
     }
@@ -1652,17 +1668,20 @@ async fn replace_settings_drafts(
     now: i64,
 ) -> DbResult<()> {
     let filer = &input.contribution;
+    let [origin, flat_origin] = cairn_uri::home_spellings(&filer.origin_uri);
     let mut rows = conn
         .query(
             "SELECT r.id, r.cohort_id, c.id FROM requests r
              JOIN request_requesters c ON c.request_id=r.id
              WHERE r.workspace_id=?1 AND r.kind='settings_change' AND r.state='open'
-               AND r.target_identity=?2 AND c.active=1 AND c.run_id=?3 AND c.origin_uri=?4",
+               AND r.target_identity=?2 AND c.active=1 AND c.run_id=?3
+               AND c.origin_uri IN (?4,?5)",
             params![
                 input.workspace_id.clone(),
                 input.target_identity.clone(),
                 filer.run_id.clone(),
-                filer.origin_uri.clone()
+                origin,
+                flat_origin
             ],
         )
         .await?;
@@ -1854,7 +1873,7 @@ async fn enqueue_withdrawal_notice(
         .withdrawer_home
         .as_deref()
         .unwrap_or(&withdrawal.withdrawer_uri);
-    if actor_home == contribution.wake_destination {
+    if cairn_uri::same_home(actor_home, &contribution.wake_destination) {
         return Ok(());
     }
     enqueue(
@@ -3704,7 +3723,7 @@ async fn record_run_inputs(
     }
     let mut rows = conn.query(
         "SELECT id,head_commit,head_seq,manifest_digest FROM node_scratches WHERE owner_uri=?1 AND closed_at IS NULL AND retired_at IS NULL",
-        params![accepted.act.node.split_once("/task/").map_or(accepted.act.node.as_str(), |(node, _)| node)],
+        params![cairn_uri::canonical_home(accepted.act.node.split_once("/task/").map_or(accepted.act.node.as_str(), |(node, _)| node))],
     ).await?;
     let matching = match (rows.next().await?, &inputs.scratch) {
         (None, None) => true,
@@ -4955,7 +4974,7 @@ pub async fn hand_back_to_wake_conn(
     Ok(handed_back)
 }
 pub async fn pending_outbox(db: &LocalDb, limit: i64) -> DbResult<Vec<RequestOutbox>> {
-    db.query_all("SELECT id,request_id,kind,destination,payload_json,created_at FROM request_outbox WHERE delivered_at IS NULL ORDER BY COALESCE(last_attempt_at,0),created_at,id LIMIT ?1".to_string(),(limit.clamp(1,200),),|r|Ok(RequestOutbox {id:r.text(0)?,request_id:r.text(1)?,kind:r.text(2)?,destination:r.opt_text(3)?,payload:decode(&r.text(4)?)?,created_at:r.i64(5)?})).await
+    db.query_all("SELECT id,request_id,kind,destination,payload_json,created_at FROM request_outbox WHERE delivered_at IS NULL ORDER BY COALESCE(last_attempt_at,0),created_at,id LIMIT ?1".to_string(),(limit.clamp(1,200),),|r|Ok(RequestOutbox {id:r.text(0)?,request_id:r.text(1)?,kind:r.text(2)?,destination:r.opt_text(3)?.map(|home|cairn_uri::canonical_home(&home)),payload:decode(&r.text(4)?)?,created_at:r.i64(5)?})).await
 }
 pub async fn acknowledge_outbox(db: &LocalDb, item: &str, now: i64) -> DbResult<()> {
     let item_owned = item.to_string();
@@ -6014,8 +6033,8 @@ mod tests {
                     node: "cairn://p/cairn/1/1/builder".into(),
                     run_id: Some("run".into()),
                 },
-                wake_destination: "cairn://p/cairn/devops".into(),
-                owner_uri: "cairn://p/cairn/devops".into(),
+                wake_destination: "cairn://p/cairn/t/devops".into(),
+                owner_uri: "cairn://p/cairn/t/devops".into(),
                 answered_by_call: false,
                 rationale: format!("please {origin}"),
                 waiting: vec!["cairn://p/cairn/1".into()],
@@ -6498,7 +6517,7 @@ mod tests {
         not_a_uri.contribution.wake_destination = "anywhere".into();
         refusals.push(("an origin that is no issue", not_a_uri));
         let mut owned_elsewhere = operator_adopt("e1");
-        owned_elsewhere.contribution.owner_uri = "cairn://p/omlx/stewardship".into();
+        owned_elsewhere.contribution.owner_uri = "cairn://p/omlx/t/stewardship".into();
         refusals.push(("an owner other than the issue's", owned_elsewhere));
         for (why, filing) in &refusals {
             assert!(file_operator_adopt(&db, filing, 1).await.is_err(), "{why}");
@@ -6691,7 +6710,7 @@ mod tests {
         destination.contribution.wake_destination = STORAGE_SETTINGS_ORIGIN.into();
         refusals.push(("a destination", destination));
         let mut owner = canonical();
-        owner.contribution.owner_uri = "cairn://p/cairn/devops".into();
+        owner.contribution.owner_uri = "cairn://p/cairn/t/devops".into();
         refusals.push(("an owner", owner));
         let mut waiting = canonical();
         waiting.contribution.waiting = vec!["cairn://p/cairn/1".into()];
@@ -6806,7 +6825,7 @@ mod tests {
         system.contribution.owner_uri = STORAGE_SETTINGS_ORIGIN.into();
         assert!(file_system_request(&db, &system, 1).await.is_err());
         let mut address = input(RequestKind::CreateThread, STORAGE_SETTINGS_ORIGIN, None);
-        address.target = Some("cairn://p/cairn/new".into());
+        address.target = Some("cairn://p/cairn/t/new".into());
         assert!(file_address_request(&db, &address, 1).await.is_err());
         assert_eq!(count(&db, "requests").await, 0);
 
@@ -7298,7 +7317,7 @@ mod tests {
         assert_eq!(reopened.cohort_id, next.request.cohort_id);
         assert_eq!(reopened.member_request_ids.len(), 2);
         let stale = envelope(&db, &old.request.id).await;
-        let withdrawn = withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/devops", 8)
+        let withdrawn = withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/t/devops", 8)
             .await
             .unwrap();
         assert_eq!(withdrawn.state, RequestState::Withdrawn);
@@ -7622,7 +7641,7 @@ mod tests {
                 .filter(|i| i.payload["phase"] == "run_retained")
                 .count()
         }
-        const OWNER: &str = "cairn://p/cairn/devops";
+        const OWNER: &str = "cairn://p/cairn/t/devops";
         fn owner_attribution() -> RequestWithdrawal {
             let principal = PrincipalRef::Agent {
                 node: OWNER.into(),
@@ -7724,7 +7743,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0].destination.as_deref(),
-            Some("cairn://p/cairn/devops")
+            Some("cairn://p/cairn/t/devops")
         );
         assert_eq!(lines[0].payload["requests"][0]["state"], "failed");
         reconcile_run_request_resolution(&db, ISSUE, &merged(), 11)
@@ -7744,7 +7763,7 @@ mod tests {
             .await
             .unwrap();
         let a = envelope(&db, &r.request.id).await;
-        withdraw_request(&db, &r.request.id, "a", "cairn://p/cairn/devops", 4)
+        withdraw_request(&db, &r.request.id, "a", "cairn://p/cairn/t/devops", 4)
             .await
             .unwrap();
         let before = count(&db, "request_outbox").await;
@@ -8074,7 +8093,7 @@ mod tests {
         )
         .await
         .unwrap();
-        withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/devops", 7)
+        withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/t/devops", 7)
             .await
             .unwrap();
         let cards = list_requests(
@@ -8096,6 +8115,63 @@ mod tests {
             .requesters
             .iter()
             .any(|c| c.origin_uri == "a" && !c.active));
+    }
+
+    #[tokio::test]
+    async fn a_request_filed_under_the_flat_spelling_is_found_and_never_filed_twice() {
+        const FLAT: &str = "cairn://p/cairn/devops";
+        const MARKED: &str = "cairn://p/cairn/t/devops";
+        let db = db().await;
+        let ask = input(RequestKind::Rebuild, MARKED, None);
+        let filed = file_request(&db, &ask, 1).await.unwrap();
+        db.execute(
+            "UPDATE request_requesters SET origin_uri=?1, wake_destination=?1, owner_uri=?1,
+                    filing_key=replace(filing_key, ?2, ?1)",
+            params![FLAT, MARKED],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE request_waiting SET uri='cairn://p/cairn/general'",
+            (),
+        )
+        .await
+        .unwrap();
+
+        for (requester, waiting) in [
+            (Some(MARKED), None),
+            (Some(FLAT), None),
+            (None, Some("cairn://p/cairn/t/general")),
+            (None, Some("cairn://p/cairn/general")),
+        ] {
+            let cards = list_requests(
+                &db,
+                "default",
+                &RequestFilter {
+                    requester: requester.map(Into::into),
+                    waiting: waiting.map(Into::into),
+                    ..Default::default()
+                },
+                Some(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(cards.len(), 1, "{requester:?} {waiting:?}");
+            assert_eq!(cards[0].requesters[0].origin_uri, MARKED);
+            assert_eq!(cards[0].requesters[0].wake_destination, MARKED);
+        }
+
+        let again = file_request(&db, &ask, 2).await.unwrap();
+        assert_eq!(again.contribution_id, filed.contribution_id);
+        let stored = db
+            .query_opt_text("SELECT origin_uri FROM request_requesters", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some(FLAT),
+            "the filed bytes never change"
+        );
     }
 
     async fn wake_ids(db: &LocalDb) -> std::collections::BTreeSet<String> {
@@ -8459,8 +8535,8 @@ mod tests {
         let db = db().await;
         let card = two_member_cohort(&db).await;
         let mut third = input(RequestKind::Rebuild, "c", None);
-        third.contribution.wake_destination = "cairn://p/cairn/execution".into();
-        third.contribution.owner_uri = "cairn://p/cairn/execution".into();
+        third.contribution.wake_destination = "cairn://p/cairn/t/execution".into();
+        third.contribution.owner_uri = "cairn://p/cairn/t/execution".into();
         file_request(&db, &third, 7).await.unwrap();
         let card = get_request(&db, &card.id).await.unwrap().unwrap();
         let before = wake_ids(&db).await;
@@ -8490,7 +8566,7 @@ mod tests {
             .collect();
         assert_eq!(
             destinations,
-            ["cairn://p/cairn/devops", "cairn://p/cairn/execution"]
+            ["cairn://p/cairn/t/devops", "cairn://p/cairn/t/execution"]
                 .into_iter()
                 .collect()
         );
@@ -8503,7 +8579,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 origins,
-                if wake.destination.as_deref() == Some("cairn://p/cairn/devops") {
+                if wake.destination.as_deref() == Some("cairn://p/cairn/t/devops") {
                     vec!["a", "b"]
                 } else {
                     vec!["c"]
@@ -8987,7 +9063,7 @@ mod tests {
                 .is_err());
         }
 
-        let mut thread = input(RequestKind::CreateThread, "cairn://p/cairn/devops", None);
+        let mut thread = input(RequestKind::CreateThread, "cairn://p/cairn/t/devops", None);
         thread.target = Some("{\"act\":1}".into());
         thread.target_identity = "create_thread:p:-:latency".into();
         thread.coalescing_key = Some("create_thread:p:-:latency".into());
@@ -9013,7 +9089,7 @@ mod tests {
             RequestKind::CreateThread
         );
         let mut other = thread.clone();
-        other.contribution.origin_uri = "cairn://p/cairn/harness".into();
+        other.contribution.origin_uri = "cairn://p/cairn/t/harness".into();
         let refused = file_address_request(&db, &other, 7)
             .await
             .unwrap_err()
@@ -9102,7 +9178,7 @@ mod tests {
     mod chain {
         use super::*;
 
-        pub(super) const DESTINATION: &str = "cairn://p/cairn/devops";
+        pub(super) const DESTINATION: &str = "cairn://p/cairn/t/devops";
 
         pub(super) fn landed() -> String {
             "c".repeat(40)
@@ -9854,7 +9930,7 @@ mod tests {
                 }
                 for statement in [
                     "INSERT INTO request_cohort_members(cohort_id,request_id) VALUES('bump-cohort','bump')",
-                    "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at) VALUES('bump-ask','bump','cairn://p/cairn/1','run','{}','cairn://p/cairn/devops','bump it','{\"commits\":[]}','2.0.0','{}','key',1,1)",
+                    "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,filing_key,active,created_at) VALUES('bump-ask','bump','cairn://p/cairn/1','run','{}','cairn://p/cairn/t/devops','bump it','{\"commits\":[]}','2.0.0','{}','key',1,1)",
                     "INSERT INTO request_waiting(contribution_id,uri) VALUES('bump-ask','cairn://p/cairn/1')",
                     "INSERT INTO request_facts(cohort_id,version,revision,schema_version,observed_at,document_json) VALUES('bump-cohort',1,1,1,1,'{}')",
                     "INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,decided_at,actor_principal_json,appearance_snapshot_json,request_acceptance_json) VALUES('bump-event','scope','resource','run','{}','update','accept bump','request_accepted','accepted','{}','{}','default',1,'{}','{}','{\"facts_version\":1}')",

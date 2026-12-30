@@ -126,7 +126,7 @@ async fn a_resumed_filing_tells_the_child_thread_that_owns_the_issue() {
             class: "infrastructure".into(),
             title: "Main infrastructure".into(),
             body: "evidence".into(),
-            owner_uri: Some("cairn://p/cairn/web/uptime".into()),
+            owner_uri: Some("cairn://p/cairn/t/web/uptime".into()),
             existing_issue_uri: None,
             event_key: "event".into(),
             observation_id: None,

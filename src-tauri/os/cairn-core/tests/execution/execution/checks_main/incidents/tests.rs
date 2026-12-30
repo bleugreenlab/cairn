@@ -1149,7 +1149,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
             .await
             .unwrap()
             .as_deref(),
-        Some("cairn://p/proj/feature")
+        Some("cairn://p/proj/t/feature")
     );
     assert!(
         bracket_owner(&db, "p", "proj", &report, "binary$test", "different-env")
@@ -1167,7 +1167,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
             .await
             .unwrap()
             .as_deref(),
-        Some("cairn://p/proj/feature")
+        Some("cairn://p/proj/t/feature")
     );
     for changed_inputs in [false, true] {
         let mut prior = previous.clone();
@@ -1207,7 +1207,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("cairn://p/proj/feature")
+            Some("cairn://p/proj/t/feature")
         );
     }
     let cross = Comparison::OtherExecutor { previous };
@@ -1247,7 +1247,7 @@ async fn single_merge_owner_requires_same_host_environment_and_a_passing_test() 
             .await
             .unwrap()
             .as_deref(),
-        Some("cairn://p/proj/feature/rollout")
+        Some("cairn://p/proj/t/feature/rollout")
     );
 }
 

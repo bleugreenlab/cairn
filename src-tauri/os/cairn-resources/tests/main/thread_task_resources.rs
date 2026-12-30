@@ -72,7 +72,7 @@ async fn a_thread_task_writes_the_artifact_it_was_spawned_to_produce() {
         .unwrap();
     assert_eq!(
         home.as_deref(),
-        Some(format!("cairn://p/{PROJECT}/{THREAD}/task/{TASK}").as_str())
+        Some(format!("cairn://p/{PROJECT}/t/{THREAD}/task/{TASK}").as_str())
     );
 
     let result = crate::callback_fixtures::change_resource(
@@ -100,7 +100,7 @@ async fn a_thread_task_owns_its_todos_and_its_session_keeps_its_own() {
     let result = crate::callback_fixtures::change_resource(
         &orch,
         json!([{
-            "target": format!("cairn://p/{PROJECT}/{THREAD}/task/{TASK}/todos"),
+            "target": format!("cairn://p/{PROJECT}/t/{THREAD}/task/{TASK}/todos"),
             "mode": "append",
             "payload": { "todos": [{ "content": "read the parser", "status": "pending" }] }
         }]),
@@ -128,7 +128,7 @@ async fn an_unknown_thread_task_is_refused_by_its_own_address() {
     let result = crate::callback_fixtures::change_resource(
         &orch,
         json!([{
-            "target": format!("cairn://p/{PROJECT}/{THREAD}/task/ghost/return"),
+            "target": format!("cairn://p/{PROJECT}/t/{THREAD}/task/ghost/return"),
             "mode": "create",
             "payload": { "content": "x" }
         }]),
@@ -159,7 +159,7 @@ async fn thread_refusal_links_open_the_addressed_contract() {
     .await
     .unwrap();
 
-    let parent = format!("cairn://p/{PROJECT}/{THREAD}");
+    let parent = format!("cairn://p/{PROJECT}/t/{THREAD}");
     let child = format!("{parent}/latency");
     for thread in [&parent, &child] {
         let task = format!("{thread}/task/{TASK}");

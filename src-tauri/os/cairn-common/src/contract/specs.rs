@@ -339,7 +339,7 @@ pub(crate) const LAUNCH_OVERRIDES: KeySpec = KeySpec::new(
 pub(crate) const PARENT: KeySpec = KeySpec::new(
     "parent",
     KeyType::Str,
-    "canonical issue URI (cairn://p/PROJECT/N) or thread URI (cairn://p/PROJECT/thread-name) of the parent: an issue parent also confers branch ancestry (the child branches from / PRs into it), a thread parent routes attention only; defaults to the thread the creating agent is acting for, and to unparented outside a thread",
+    "canonical issue URI (cairn://p/PROJECT/N) or thread URI (cairn://p/PROJECT/t/thread-name) of the parent: an issue parent also confers branch ancestry (the child branches from / PRs into it), a thread parent routes attention only; defaults to the thread the creating agent is acting for, and to unparented outside a thread",
 );
 pub(crate) const SUCCESS: KeySpec = KeySpec::with_aliases(
     "success",
@@ -962,7 +962,7 @@ pub(crate) const PROJECT_RELATED: &[RelatedSpec] = &[
 pub(crate) const ISSUE_BUCKETS: KeySpec = KeySpec::new(
     "buckets",
     KeyType::Array(&KeyType::Object),
-    "[{uri, mode}]: hand this thread's bucket, folder or object (cairn://p/P/THREAD/buckets/NAME[/PATH]) to its child issue as ro | rw | append, up to what the thread holds; none detaches on a patch. A refusal files nothing; access lapses when the issue resolves or moves",
+    "[{uri, mode}]: hand this thread's bucket, folder or object (cairn://p/P/t/THREAD/buckets/NAME[/PATH]) to its child issue as ro | rw | append, up to what the thread holds; none detaches on a patch. A refusal files nothing; access lapses when the issue resolves or moves",
 );
 pub(crate) const PROJECT_CHILD_RELATED: &[RelatedSpec] = &[RelatedSpec {
     label: "up",

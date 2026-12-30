@@ -83,7 +83,7 @@ pub(crate) const PROJECT_ROADMAPS_CONTRACT: ResourceContract = ResourceContract 
         optional: &[LEAD, IDLE_AFTER_HOURS, SLICES],
         authority: Authority::Anyone,
         label: "create a roadmap",
-        example: "write({changes:[{target:\"cairn:@/roadmaps\",mode:\"append\",payload:{slug:\"device-pairing\",title:\"Device pairing\",goal:\"A new machine joins with one code and no typed keys.\",slices:[{slug:\"core\",title:\"Pairing exchange\",owner:\"cairn://p/PROJECT/identity\",issues:[\"cairn://p/PROJECT/12\"]},{slug:\"boot\",title:\"First-boot join\",owner:\"cairn://p/PROJECT/execution\",after:[\"core\"]}]}}]})",
+        example: "write({changes:[{target:\"cairn:@/roadmaps\",mode:\"append\",payload:{slug:\"device-pairing\",title:\"Device pairing\",goal:\"A new machine joins with one code and no typed keys.\",slices:[{slug:\"core\",title:\"Pairing exchange\",owner:\"cairn://p/PROJECT/t/identity\",issues:[\"cairn://p/PROJECT/12\"]},{slug:\"boot\",title:\"First-boot join\",owner:\"cairn://p/PROJECT/t/execution\",after:[\"core\"]}]}}]})",
     }],
 };
 
@@ -116,6 +116,6 @@ pub(crate) const PROJECT_ROADMAP_CONTRACT: ResourceContract = ResourceContract {
         ],
         authority: Authority::Anyone,
         label: "change the roadmap or its slices, pause it, or close it",
-        example: "write({changes:[{target:\"cairn:@/roadmaps/device-pairing\",mode:\"patch\",payload:{slices:[{slug:\"boot\",attach:[\"cairn://p/PROJECT/14\"]},{slug:\"docs\",title:\"Pairing guide\",owner:\"cairn://p/PROJECT/docs\",after:[\"boot\"]}]}}]}) | drop a slice: payload:{slices:[{slug:\"docs\",dropped:true,reason:\"covered by the setup page\"}]} | close: payload:{status:\"closed\",reason:\"...\"}",
+        example: "write({changes:[{target:\"cairn:@/roadmaps/device-pairing\",mode:\"patch\",payload:{slices:[{slug:\"boot\",attach:[\"cairn://p/PROJECT/14\"]},{slug:\"docs\",title:\"Pairing guide\",owner:\"cairn://p/PROJECT/t/docs\",after:[\"boot\"]}]}}]}) | drop a slice: payload:{slices:[{slug:\"docs\",dropped:true,reason:\"covered by the setup page\"}]} | close: payload:{status:\"closed\",reason:\"...\"}",
     }],
 };

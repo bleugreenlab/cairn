@@ -404,7 +404,7 @@ async fn a_blind_confirmation_is_shown_the_whole_artifact() {
     assert!(plan_confirmed(&db).await);
 }
 
-const DESIGN_OR_OPERATOR: &str = "cairn://p/cfa/design (this issue's gate owner) or the operator";
+const DESIGN_OR_OPERATOR: &str = "cairn://p/cfa/t/design (this issue's gate owner) or the operator";
 
 #[tokio::test]
 async fn the_producer_and_its_own_tasks_cannot_confirm_its_plan() {
@@ -423,7 +423,7 @@ async fn an_unrelated_thread_a_sibling_node_and_an_unrun_caller_cannot_confirm()
         &orch,
         json!([{"target": PLAN_URI, "mode": "patch", "payload": {
             "confirmed": true,
-            "actor": "cairn://p/cfa/design",
+            "actor": "cairn://p/cfa/t/design",
             "run_id": "run-design",
         }}]),
         Some("run-other"),
@@ -487,7 +487,7 @@ async fn a_reparented_childs_new_parent_thread_confirms_its_plan() {
     )
     .await
     .unwrap();
-    let other_or_operator = "cairn://p/cfa/other (this issue's gate owner) or the operator";
+    let other_or_operator = "cairn://p/cfa/t/other (this issue's gate owner) or the operator";
     assert_refused(&orch, &db, Some("run-job-coord"), other_or_operator).await;
     assert_refused(&orch, &db, Some("run-design"), other_or_operator).await;
     assert_confirms(&orch, &db, "run-other").await;

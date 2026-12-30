@@ -53,7 +53,7 @@ async fn require_project(
 async fn gate_read(orch: &Orchestrator, project_id: &str, target: &str) -> Result<(), String> {
     if !target.starts_with("cairn://") {
         return Err(format!(
-            "{target}: the database browser reads database URIs by canonical address (cairn://p/PROJECT/THREAD/db..., or cairn://db...)"
+            "{target}: the database browser reads database URIs by canonical address (cairn://p/PROJECT/t/THREAD/db..., or cairn://db...)"
         ));
     }
     let identity = target.split(['?', '#']).next().unwrap_or_default();
@@ -130,7 +130,7 @@ fn gate_write(changes: &[Value]) -> Result<(Vec<GatedChange>, WriteThread), Vec<
         let target = change.target.as_str();
         if !target.starts_with("cairn://") {
             refusals.push(format!(
-                "{target}: the database browser writes rows by canonical address, cairn://p/PROJECT/THREAD/db/<table>[/<pk>]"
+                "{target}: the database browser writes rows by canonical address, cairn://p/PROJECT/t/THREAD/db/<table>[/<pk>]"
             ));
             continue;
         }

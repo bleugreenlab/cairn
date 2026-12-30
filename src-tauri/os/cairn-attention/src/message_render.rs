@@ -337,12 +337,12 @@ mod tests {
     #[test]
     fn thread_senders_reply_to_their_messages_collections() {
         assert_eq!(
-            reply_to_uri("cairn://p/cairn/general").unwrap(),
-            "cairn://p/cairn/general/messages"
+            reply_to_uri("cairn://p/cairn/t/general").unwrap(),
+            "cairn://p/cairn/t/general/messages"
         );
         assert_eq!(
-            reply_to_uri("cairn://p/cairn/general/task/explore").unwrap(),
-            "cairn://p/cairn/general/task/explore/messages"
+            reply_to_uri("cairn://p/cairn/t/general/task/explore").unwrap(),
+            "cairn://p/cairn/t/general/task/explore/messages"
         );
     }
 
@@ -436,7 +436,7 @@ mod tests {
             uri: "cairn://models/clients/cli_00aa".into(),
             label: "operator".into(),
         });
-        message.recipients = vec![recipient(READER, "cairn://p/cairn/general")];
+        message.recipients = vec![recipient(READER, "cairn://p/cairn/t/general")];
         let rendered = render_direct_message(&message, READER);
         assert_eq!(
             rendered,
@@ -471,7 +471,7 @@ mod tests {
                 uncited
             );
 
-            msg.recipients = vec![recipient(READER, "cairn://p/rs/main")];
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/t/main")];
             let cited = render_direct_message(&msg, READER);
             assert_eq!(
                 cited,
@@ -481,7 +481,7 @@ mod tests {
                 )
             );
 
-            msg.recipients = vec![recipient(READER, "cairn://p/rs/main/child")];
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/t/main/child")];
             let child = render_direct_message(&msg, READER);
             let child_hint = format!(
                 "An ordinary chat reply stays in Cairn, and a write to \
@@ -491,7 +491,7 @@ mod tests {
             assert!(!child.contains("Reply on iMessage"), "{child}");
             assert!(!child.contains("Reply on Telegram"), "{child}");
             let uncited_child =
-                render_unstored_direct_message(&sender, words, Some("cairn://p/rs/main/child"));
+                render_unstored_direct_message(&sender, words, Some("cairn://p/rs/t/main/child"));
 
             for rendered in [uncited, cited, child, uncited_child] {
                 assert_eq!(
@@ -517,11 +517,11 @@ mod tests {
         for sender in [
             "operator via imessage",
             "operator via telegram",
-            "cairn://p/rs/main",
+            "cairn://p/rs/t/main",
             SYSTEM_SENDER,
         ] {
             let mut msg = direct_from(sender, words);
-            msg.recipients = vec![recipient(READER, "cairn://p/rs/main")];
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/t/main")];
             let rendered = render_direct_message(&msg, READER);
             assert_eq!(
                 parse_direct_envelope(&rendered),
@@ -539,9 +539,9 @@ mod tests {
     #[test]
     fn a_senders_own_reply_instruction_is_kept() {
         let words = "The lane is held.\n(Reply to cairn://p/cairn/123 if this still happens.)";
-        for sender in [SYSTEM_SENDER, "cairn://p/rs/main"] {
+        for sender in [SYSTEM_SENDER, "cairn://p/rs/t/main"] {
             let mut msg = direct_from(sender, words);
-            msg.recipients = vec![recipient(READER, "cairn://p/rs/main")];
+            msg.recipients = vec![recipient(READER, "cairn://p/rs/t/main")];
             for rendered in [
                 render_direct_message(&msg, READER),
                 format!("[Direct message from {sender}] {words}"),
@@ -593,10 +593,10 @@ mod tests {
 
     #[test]
     fn a_cc_envelope_names_the_other_recipients_and_one_reply_address() {
-        let mut msg = direct_from("cairn://p/rs/main", "slot 3 is free");
+        let mut msg = direct_from("cairn://p/rs/t/main", "slot 3 is free");
         msg.recipients = vec![
             recipient("a", "cairn://p/rs/147/1/builder"),
-            recipient("b", "cairn://p/rs/host"),
+            recipient("b", "cairn://p/rs/t/host"),
             MessageRecipient {
                 job_id: None,
                 address: None,
@@ -607,26 +607,26 @@ mod tests {
         let rendered = render_direct_message(&msg, "b");
         assert!(
             rendered.starts_with(
-                "[Direct message from cairn://p/rs/main, also sent to cairn://p/rs/147/1/builder, \
+                "[Direct message from cairn://p/rs/t/main, also sent to cairn://p/rs/147/1/builder, \
                  run gone (no longer resolvable)] slot 3 is free\n"
             ),
             "{rendered}"
         );
         assert!(
             rendered.ends_with(
-                "\n(Cite as cairn://p/rs/messages/1. Reply to cairn://p/rs/main/messages.)"
+                "\n(Cite as cairn://p/rs/messages/1. Reply to cairn://p/rs/t/main/messages.)"
             ),
             "{rendered}"
         );
         let first = render_direct_message(&msg, "a");
         assert!(
-            first.contains("also sent to cairn://p/rs/host, run gone"),
+            first.contains("also sent to cairn://p/rs/t/host, run gone"),
             "{first}"
         );
 
         assert_eq!(
             parse_direct_envelope(&rendered),
-            Some(("cairn://p/rs/main".into(), "slot 3 is free".into()))
+            Some(("cairn://p/rs/t/main".into(), "slot 3 is free".into()))
         );
     }
 
@@ -634,36 +634,36 @@ mod tests {
     fn the_envelope_parser_reads_old_and_new_hints() {
         assert_eq!(
             parse_direct_envelope(
-                "[Direct message from cairn://p/p/x] Take it.\nTo reply, use the message tool with to: \"cairn://p/p/x/messages\""
+                "[Direct message from cairn://p/p/t/x] Take it.\nTo reply, use the message tool with to: \"cairn://p/p/t/x/messages\""
             ),
-            Some(("cairn://p/p/x".into(), "Take it.".into()))
+            Some(("cairn://p/p/t/x".into(), "Take it.".into()))
         );
         for stored in [
-            "(Cite as cairn://p/p/messages/1. Reply with write {target:\"cairn://p/p/x/messages\", mode:\"append\", payload:{content}}. A reply reaches only the address it names, not the others this was sent to.)",
-            "(Reply with write {target:\"cairn://p/p/x/messages\", mode:\"append\", payload:{content}}.)",
+            "(Cite as cairn://p/p/messages/1. Reply with write {target:\"cairn://p/p/t/x/messages\", mode:\"append\", payload:{content}}. A reply reaches only the address it names, not the others this was sent to.)",
+            "(Reply with write {target:\"cairn://p/p/t/x/messages\", mode:\"append\", payload:{content}}.)",
         ] {
             assert_eq!(
                 parse_direct_envelope(&format!(
-                    "[Direct message from cairn://p/p/x] Take it.\n{stored}"
+                    "[Direct message from cairn://p/p/t/x] Take it.\n{stored}"
                 )),
-                Some(("cairn://p/p/x".into(), "Take it.".into())),
+                Some(("cairn://p/p/t/x".into(), "Take it.".into())),
                 "{stored}"
             );
         }
-        let uncited = render_direct_message(&direct_from("cairn://p/p/x", "Take it."), READER);
+        let uncited = render_direct_message(&direct_from("cairn://p/p/t/x", "Take it."), READER);
         assert_eq!(
             uncited,
-            "[Direct message from cairn://p/p/x] Take it.\n(Reply to cairn://p/p/x/messages.)"
+            "[Direct message from cairn://p/p/t/x] Take it.\n(Reply to cairn://p/p/t/x/messages.)"
         );
         assert_eq!(
             parse_direct_envelope(&uncited),
-            Some(("cairn://p/p/x".into(), "Take it.".into()))
+            Some(("cairn://p/p/t/x".into(), "Take it.".into()))
         );
-        let mut msg = direct_from("cairn://p/p/x", "Take it.\nThen tell me.");
+        let mut msg = direct_from("cairn://p/p/t/x", "Take it.\nThen tell me.");
         msg.recipients = vec![recipient(READER, "cairn://p/p/1/1/a")];
         assert_eq!(
             parse_direct_envelope(&render_direct_message(&msg, READER)),
-            Some(("cairn://p/p/x".into(), "Take it.\nThen tell me.".into()))
+            Some(("cairn://p/p/t/x".into(), "Take it.\nThen tell me.".into()))
         );
         assert_eq!(parse_direct_envelope("Ship it."), None);
     }
@@ -691,7 +691,7 @@ mod tests {
         let broadcast = render_project_line(
             "cairn",
             BROADCAST_NOTICE_KIND,
-            Some("cairn://p/cairn/harness"),
+            Some("cairn://p/cairn/t/harness"),
             "Main is red.",
             "cairn://p/cairn/events/8",
         );
@@ -715,15 +715,15 @@ mod tests {
         let broadcast = render_project_line(
             "cairn",
             BROADCAST_NOTICE_KIND,
-            Some("cairn://p/cairn/harness"),
+            Some("cairn://p/cairn/t/harness"),
             "Main is red.",
             "cairn://x",
         );
-        let msg = direct_from("cairn://p/cairn/harness", &broadcast);
+        let msg = direct_from("cairn://p/cairn/t/harness", &broadcast);
         assert_eq!(render_direct_message(&msg, READER), broadcast);
-        let spoofed = direct_from("cairn://p/cairn/general", &broadcast);
+        let spoofed = direct_from("cairn://p/cairn/t/general", &broadcast);
         assert!(render_direct_message(&spoofed, READER)
-            .starts_with("[Direct message from cairn://p/cairn/general] "));
+            .starts_with("[Direct message from cairn://p/cairn/t/general] "));
     }
 
     #[test]

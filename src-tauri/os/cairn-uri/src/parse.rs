@@ -3,7 +3,7 @@ use super::types::{
     fold_task_path, is_reserved_node_segment, is_valid_write_id, AttachmentRef, AttachmentScopeRef,
     CairnResource, ThreadHome, DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
 };
-use crate::thread_name::{check_name, validate_thread_name, THREAD_MARKER};
+use crate::thread_name::{check_name, is_flat_thread_name, THREAD_MARKER};
 
 fn parse_thread(project: &str, segments: &[&str]) -> Option<CairnResource> {
     let (name, path) = segments.split_first()?;
@@ -752,7 +752,13 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             slug: DEFAULT_BROWSER_SLUG.to_string(),
         }),
-        [PROJECT_SCOPE, project, name, ..] if validate_thread_name(name).is_ok() => {
+        // WHY: stands in for a project noun added after NAMES_NEVER_FLAT_THREADS closed.
+        // A real one is written the same way: exact arms here, never `rest @ ..`.
+        #[cfg(test)]
+        [PROJECT_SCOPE, project, "example-noun"] => Some(CairnResource::ProjectMap {
+            project: canonical_project(project),
+        }),
+        [PROJECT_SCOPE, project, name, ..] if is_flat_thread_name(name) => {
             parse_thread(project, &parts[2..])
         }
         [PROJECT_SCOPE, project, number] => Some(CairnResource::Issue {

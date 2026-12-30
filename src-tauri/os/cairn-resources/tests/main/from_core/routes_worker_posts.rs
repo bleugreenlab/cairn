@@ -68,7 +68,7 @@ async fn bare_names_wake_no_one_and_a_qualified_thread_reaches_its_current_sessi
     );
     assert_eq!(
         fields(&row_of(&db, &post_uri(&qualified)).await)["mentions"],
-        serde_json::json!(["cairn://p/cairn/ui"])
+        serde_json::json!(["cairn://p/cairn/t/ui"])
     );
     assert_eq!(
         woke(&db, &post_uri(&qualified)).await,
@@ -121,9 +121,9 @@ async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citatio
     .await;
     drain_fact_log(&orch).await;
 
-    let on_design = comment(&orch, &design, "cc cairn://p/cairn/ui", human(), None).await;
+    let on_design = comment(&orch, &design, "cc cairn://p/cairn/t/ui", human(), None).await;
     let on_other = comment(&orch, &other, "unrelated", human(), None).await;
-    let ui = agent("cairn://p/cairn/ui");
+    let ui = agent("cairn://p/cairn/t/ui");
     let citing = post(
         &orch,
         Some("p"),
@@ -150,7 +150,7 @@ async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citatio
     assert_eq!(stored["postUri"], design_uri.as_str());
     assert_eq!(
         stored["mentions"],
-        serde_json::json!(["cairn://p/cairn/ui"])
+        serde_json::json!(["cairn://p/cairn/t/ui"])
     );
     assert_eq!(
         woke(&db, &comment_uri(&on_design)).await,
@@ -178,7 +178,7 @@ async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citatio
     let explained = read(
         &orch,
         &format!(
-            "cairn://p/cairn/events/{}?explain=cairn://p/cairn/ui",
+            "cairn://p/cairn/events/{}?explain=cairn://p/cairn/t/ui",
             row.id
         ),
     )
@@ -294,7 +294,7 @@ async fn a_scoped_comment_watch_delivers_once_and_obeys_its_lifecycle() {
     let wakes_help = read(&orch, "cairn://help?kind=node-wakes").await;
     assert!(wakes_help.contains(r#"subscribe:{kind:"post",ref:"cairn://posts/1"}"#));
     let change = |key: &str, reference: &str, mode| ChangeItem {
-        target: "cairn://p/cairn/feed/wakes".to_string(),
+        target: "cairn://p/cairn/t/feed/wakes".to_string(),
         mode,
         payload: Some(json!({(key): {"kind": "post", "ref": reference}})),
     };
@@ -339,7 +339,7 @@ async fn a_scoped_comment_watch_delivers_once_and_obeys_its_lifecycle() {
 
     for (action, mode, body, count) in [
         ("mute", ChangeMode::Append, "muted reply", 2),
-        ("unmute", ChangeMode::Patch, "cc cairn://p/cairn/feed", 3),
+        ("unmute", ChangeMode::Patch, "cc cairn://p/cairn/t/feed", 3),
         ("unsubscribe", ChangeMode::Delete, "unsubscribed reply", 3),
     ] {
         let item = change(action, &uri, mode);

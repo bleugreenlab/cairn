@@ -379,7 +379,7 @@ fn a_message_sink_urgency_is_passive_or_queue_and_defaults_to_queue() {
         RouteSink::Message { urgency, .. } => urgency,
         other => panic!("a message sink: {other:?}"),
     };
-    let thread = "kind: message, target: 'cairn://p/cairn/devops'";
+    let thread = "kind: message, target: 'cairn://p/cairn/t/devops'";
     assert_eq!(urgency(&format!("{{ {thread} }}")), SinkUrgency::Queue);
     assert_eq!(
         urgency(&format!("{{ {thread}, urgency: queue }}")),
@@ -685,7 +685,7 @@ fn message_sink_rejects_unsupported_project_subresources() {
     .unwrap_err();
     assert!(error.contains("canonical project, issue, or thread URI"));
     assert!(parse(&graph_route(
-        "{ kind: message, target: 'cairn://p/cairn/devops' }",
+        "{ kind: message, target: 'cairn://p/cairn/t/devops' }",
         "",
     ))
     .is_ok());

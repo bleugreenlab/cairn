@@ -1940,7 +1940,7 @@ fn timed_out_step(branch: &str, step: &str, error: &str) -> String {
         "Explicit replay of `{branch}` timed out in {step}: {error}. Nothing was installed and \
          `{branch}` is unchanged. This step is not the replay's computation, so no automatic \
          cooldown and no repeat block was recorded. An unchanged branch needs the same time for \
-         it again: if it times out again, report it on cairn://p/cairn/execution rather than \
+         it again: if it times out again, report it on cairn://p/cairn/t/execution rather than \
          repeating it.\n\n{}",
         super::replay_cost::merge_catch_up_exit()
     )

@@ -412,7 +412,7 @@ async fn catchup_question_answers_are_never_operator_words() {
                 id,
                 format!("node-authored {id}"),
                 delivered_at,
-                r#"{"id":"resolution-1","surface":"resource_patch","provider":null,"conversation":null,"actor":"cairn://p/proj/watcher","resolvedAt":200000}"#
+                r#"{"id":"resolution-1","surface":"resource_patch","provider":null,"conversation":null,"actor":"cairn://p/proj/t/watcher","resolvedAt":200000}"#
             ],
         )
         .await

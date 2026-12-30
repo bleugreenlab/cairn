@@ -221,6 +221,6 @@ pub(crate) const PROJECT_EVENT_FEEDBACK_CONTRACT: ResourceContract = ResourceCon
         optional: &[FEEDBACK_TO, FEEDBACK_NOTE],
         authority: Authority::Anyone,
         label: "label a decision routing",
-        example: "write({changes:[{target:\"cairn://p/PROJECT/events/feedback\",mode:\"append\",payload:{event:\"cairn://p/PROJECT/events/ID\",verdict:\"reroute\",to:\"cairn://p/PROJECT/THREAD\"}}]})",
+        example: "write({changes:[{target:\"cairn://p/PROJECT/events/feedback\",mode:\"append\",payload:{event:\"cairn://p/PROJECT/events/ID\",verdict:\"reroute\",to:\"cairn://p/PROJECT/t/THREAD\"}}]})",
     }],
 };

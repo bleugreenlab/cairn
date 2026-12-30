@@ -64,36 +64,36 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             Surface::ProjectThreads { project: p() },
         ),
         (
-            "cairn://p/cairn/root",
+            "cairn://p/cairn/t/root",
             Surface::ProjectHome { project: p() },
         ),
         (
-            "cairn://p/cairn/root/chat",
+            "cairn://p/cairn/t/root/chat",
             Surface::ProjectHome { project: p() },
         ),
         (
-            "cairn://p/cairn/root/chat/turn/3",
+            "cairn://p/cairn/t/root/chat/turn/3",
             Surface::ProjectHome { project: p() },
         ),
         (
-            "cairn://p/cairn/root/task/review/chat",
+            "cairn://p/cairn/t/root/task/review/chat",
             Surface::ProjectHome { project: p() },
         ),
         (
-            "cairn://p/ws/root",
+            "cairn://p/ws/t/root",
             Surface::ProjectHome {
                 project: "ws".into(),
             },
         ),
         (
-            "cairn://p/cairn/root/tenets",
+            "cairn://p/cairn/t/root/tenets",
             Surface::ThreadTenets {
                 project: p(),
                 home: ThreadHome::top("root"),
             },
         ),
         (
-            "cairn://p/cairn/root/pages/board",
+            "cairn://p/cairn/t/root/pages/board",
             Surface::ThreadPage {
                 project: p(),
                 home: ThreadHome::top("root"),
@@ -215,21 +215,21 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             "cairn://p/cairn/42/1/builder/batches",
             read("cairn://p/cairn/42/1/builder/batches"),
         ),
-        ("cairn://p/cairn/general", thread("general")),
-        ("cairn://p/cairn/general/chat", thread("general")),
+        ("cairn://p/cairn/t/general", thread("general")),
+        ("cairn://p/cairn/t/general/chat", thread("general")),
         (
-            "cairn://p/cairn/general/task/review/chat",
+            "cairn://p/cairn/t/general/task/review/chat",
             thread("general"),
         ),
         (
-            "cairn://p/cairn/general/tenets",
+            "cairn://p/cairn/t/general/tenets",
             Surface::ThreadTenets {
                 project: p(),
                 home: ThreadHome::top("general"),
             },
         ),
         (
-            "cairn://p/cairn/general/pages/board",
+            "cairn://p/cairn/t/general/pages/board",
             Surface::ThreadPage {
                 project: p(),
                 home: ThreadHome::top("general"),
@@ -237,12 +237,12 @@ fn each_address_opens_the_view_the_app_has_for_it() {
             },
         ),
         (
-            "cairn://p/cairn/general/questions",
-            read("cairn://p/cairn/general/questions"),
+            "cairn://p/cairn/t/general/questions",
+            read("cairn://p/cairn/t/general/questions"),
         ),
         (
-            "cairn://p/cairn/general/todos",
-            read("cairn://p/cairn/general/todos"),
+            "cairn://p/cairn/t/general/todos",
+            read("cairn://p/cairn/t/general/todos"),
         ),
         ("cairn://requests", Surface::Requests { request: None }),
         (

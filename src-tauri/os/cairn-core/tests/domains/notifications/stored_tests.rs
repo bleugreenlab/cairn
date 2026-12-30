@@ -641,7 +641,7 @@ fn proposer() -> cairn_tenets::Proposer {
         project_id: "p".into(),
         thread_id: "t-design".into(),
         principal: cairn_common::identity::PrincipalRef::Agent {
-            node: "cairn://p/prj/design".into(),
+            node: "cairn://p/prj/t/design".into(),
             run_id: Some("run-1".into()),
         },
     }
@@ -2087,7 +2087,7 @@ async fn a_child_threads_failed_turn_wakes_its_parent_once_and_never_the_operato
     let ended = fail(&db, "ct1", stored::FailureOwner::Operator).await;
     cairn_core::notifications::parent_wakes::deliver_due(&orch, ended + 1).await;
     cairn_core::notifications::parent_wakes::deliver_due(&orch, ended + 2).await;
-    let failed = "Child thread cairn://p/prj/design/latency: turn failed.";
+    let failed = "Child thread cairn://p/prj/t/design/latency: turn failed.";
     assert_eq!(
         told(&db, failed).await,
         1,
@@ -2181,8 +2181,8 @@ async fn a_question_from_a_childs_task_at_depth_one_or_two_wakes_the_parent_once
             .find(|message| message.contains(asked))
             .unwrap_or_else(|| panic!("{run}: {messages:#?}"));
         assert!(
-            message.starts_with("Child thread cairn://p/prj/design/latency asks you")
-                && message.contains("cairn://p/prj/design/latency/task/")
+            message.starts_with("Child thread cairn://p/prj/t/design/latency asks you")
+                && message.contains("cairn://p/prj/t/design/latency/task/")
                 && message.contains("/questions/"),
             "{message}"
         );
@@ -2446,7 +2446,7 @@ async fn operator_messages_to_a_child_reach_its_parent_as_one_passive_line() {
     assert_eq!((found[0].0.as_str(), count_of(&found[0].2)), ("op-1", 2));
 
     cairn_core::notifications::parent_wakes::deliver_due(&orch, now + 1).await;
-    let line = "The operator talked to your child thread cairn://p/prj/design/latency directly (2 messages";
+    let line = "The operator talked to your child thread cairn://p/prj/t/design/latency directly (2 messages";
     assert_eq!(told(&db, line).await, 0, "not while the sitting is open");
     cairn_core::notifications::parent_wakes::deliver_due(&orch, now + SITTING_GAP_SECS + 5).await;
     cairn_core::notifications::parent_wakes::deliver_due(&orch, now + SITTING_GAP_SECS + 10).await;
@@ -2461,8 +2461,9 @@ async fn operator_messages_to_a_child_reach_its_parent_as_one_passive_line() {
             .await
             .iter()
             .any(|message| message.contains(line)
-                && message
-                    .contains("not in its transcript yet: read cairn://p/prj/design/latency/chat")),
+                && message.contains(
+                    "not in its transcript yet: read cairn://p/prj/t/design/latency/chat"
+                )),
         "an undelivered message is pointed at by the child's chat"
     );
     assert_eq!(
@@ -2513,7 +2514,7 @@ async fn the_operators_stop_or_close_of_a_child_wakes_its_parent_once() {
     let now = chrono::Utc::now().timestamp();
     cairn_core::notifications::parent_wakes::deliver_due(&orch, now + 1).await;
     cairn_core::notifications::parent_wakes::deliver_due(&orch, now + 2).await;
-    let stopped = "The operator stopped your child thread cairn://p/prj/design/latency.";
+    let stopped = "The operator stopped your child thread cairn://p/prj/t/design/latency.";
     assert_eq!(
         told(&db, stopped).await,
         1,
@@ -2522,7 +2523,7 @@ async fn the_operators_stop_or_close_of_a_child_wakes_its_parent_once() {
     );
     assert_eq!(
         pushes_to(&db, &top).await,
-        vec!["cairn://p/prj/design wake".to_string()],
+        vec!["cairn://p/prj/t/design wake".to_string()],
         "a stop wakes the parent"
     );
 
@@ -2546,7 +2547,7 @@ async fn the_operators_stop_or_close_of_a_child_wakes_its_parent_once() {
             .unwrap();
         }
     };
-    let closed = "The operator closed your child thread cairn://p/prj/design/latency,";
+    let closed = "The operator closed your child thread cairn://p/prj/t/design/latency,";
     let deliver = || {
         let orch = orch.clone();
         async move {

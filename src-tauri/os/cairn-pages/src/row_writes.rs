@@ -323,23 +323,23 @@ mod tests {
 
     #[test]
     fn a_row_target_is_a_thread_table_or_row_with_at_most_a_where() {
-        let table = row_target("cairn://p/prj/roadmap/db/attempts", "t")
+        let table = row_target("cairn://p/prj/t/roadmap/db/attempts", "t")
             .unwrap()
             .unwrap();
-        assert_eq!(table.collection(), "cairn://p/prj/roadmap/db/attempts");
+        assert_eq!(table.collection(), "cairn://p/prj/t/roadmap/db/attempts");
 
-        let row = row_target("cairn://p/prj/roadmap/db/attempts/7", "t")
+        let row = row_target("cairn://p/prj/t/roadmap/db/attempts/7", "t")
             .unwrap()
             .unwrap();
         assert_eq!(row.mutation("append"), None);
 
-        let scoped = row_target("cairn://p/prj/roadmap/db/attempts?where=result=null", "t")
+        let scoped = row_target("cairn://p/prj/t/roadmap/db/attempts?where=result=null", "t")
             .unwrap()
             .unwrap();
         assert_eq!(scoped.mutation("delete"), Some(AuthorityMutation::Delete));
 
-        row_target("cairn://p/prj/roadmap/db/attempts?limit=1", "t").unwrap_err();
-        row_target("cairn://p/prj/roadmap/db/attempts#x", "t").unwrap_err();
+        row_target("cairn://p/prj/t/roadmap/db/attempts?limit=1", "t").unwrap_err();
+        row_target("cairn://p/prj/t/roadmap/db/attempts#x", "t").unwrap_err();
     }
 
     #[test]

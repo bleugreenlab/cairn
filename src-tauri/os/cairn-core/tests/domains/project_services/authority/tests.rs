@@ -169,9 +169,9 @@ fn spanish() -> cairn_fleet::project_services::ServiceOwner {
 fn a_thread_service_admits_only_callers_acting_for_its_thread() {
     let owner = spanish();
     for acting_for in [
-        "cairn://p/cairn/french/task/spanish",
-        "cairn://p/other/spanish",
-        "cairn://p/cairn/spanish/services/tutor",
+        "cairn://p/cairn/t/french/task/spanish",
+        "cairn://p/other/t/spanish",
+        "cairn://p/cairn/t/spanish/services/tutor",
         "not a uri",
     ] {
         admit_caller(&owner, "cairn", &caller(CallerKind::Agent, acting_for)).unwrap_err();
@@ -185,11 +185,11 @@ fn a_thread_services_standing_run_reaches_only_its_home() {
     standing.service = "tutor".into();
     let read = |path: &str| classify(&standing, "read_batch", &json!({"paths": [path]}));
     assert!(read("cairn:~/status").is_ok());
-    assert!(read("cairn://p/cairn/spanish/services/tutor/log").is_ok());
+    assert!(read("cairn://p/cairn/t/spanish/services/tutor/log").is_ok());
     for outside in [
-        "cairn://p/cairn/spanish",
-        "cairn://p/cairn/spanish/db?sql=SELECT 1",
-        "cairn://p/cairn/spanish/services/other",
+        "cairn://p/cairn/t/spanish",
+        "cairn://p/cairn/t/spanish/db?sql=SELECT 1",
+        "cairn://p/cairn/t/spanish/services/other",
         "cairn://p/cairn/services/tutor",
     ] {
         assert!(read(outside).is_err(), "{outside}");
@@ -197,7 +197,7 @@ fn a_thread_services_standing_run_reaches_only_its_home() {
     assert!(classify(
         &standing,
         "write",
-        &json!({"changes": [{"target": "cairn://p/cairn/spanish/db/rows", "mode": "create"}]})
+        &json!({"changes": [{"target": "cairn://p/cairn/t/spanish/db/rows", "mode": "create"}]})
     )
     .is_err());
 }
@@ -216,7 +216,7 @@ fn a_thread_service_may_push_metric_readings_and_nothing_else_of_metrics() {
     standing.service = "tutor".into();
     let mut owner_call = run(ServiceRunRole::Delegated {
         caller_kind: CallerKind::Schedule,
-        acting_for: "cairn://p/cairn/spanish".into(),
+        acting_for: "cairn://p/cairn/t/spanish".into(),
         scope: DelegatedScope::Owner {
             thread: cairn_uri::ThreadHome::top("spanish"),
         },
@@ -280,7 +280,10 @@ fn caller(
 fn the_thread_a_call_acts_for_owns_its_data() {
     let project = cairn_fleet::project_services::ServiceOwner::Project;
     assert_eq!(
-        delegation_for(&project, &caller(CallerKind::Page, "cairn://p/cairn/prep")),
+        delegation_for(
+            &project,
+            &caller(CallerKind::Page, "cairn://p/cairn/t/prep")
+        ),
         DelegatedScope::PageCall {
             thread: cairn_uri::ThreadHome::top("prep")
         }
@@ -288,7 +291,7 @@ fn the_thread_a_call_acts_for_owns_its_data() {
     assert_eq!(
         delegation_for(
             &project,
-            &caller(CallerKind::Agent, "cairn://p/cairn/prep/task/scout")
+            &caller(CallerKind::Agent, "cairn://p/cairn/t/prep/task/scout")
         ),
         DelegatedScope::ProjectAgent {
             thread: Some(cairn_uri::ThreadHome::top("prep"))
@@ -320,7 +323,7 @@ fn only_the_owner_scope_runs_tool_targets() {
     let delegated_as = |scope: DelegatedScope| {
         let mut run = run(ServiceRunRole::Delegated {
             caller_kind: CallerKind::Schedule,
-            acting_for: "cairn://p/cairn/spanish".into(),
+            acting_for: "cairn://p/cairn/t/spanish".into(),
             scope,
         });
         run.owner = spanish();
@@ -358,7 +361,7 @@ fn only_the_owner_scope_runs_tool_targets() {
         "cairn://mcp/cairn-bugs",
         "cairn://executors/local",
         "cairn://executors/local/look",
-        "cairn://p/cairn/spanish/procedures/collect",
+        "cairn://p/cairn/t/spanish/procedures/collect",
     ] {
         assert!(
             classify(&owner, "run", &target(refused)).is_err(),
@@ -394,7 +397,7 @@ fn only_the_owner_scope_runs_tool_targets() {
 fn page_call() -> ServiceRun {
     run(ServiceRunRole::Delegated {
         caller_kind: CallerKind::Page,
-        acting_for: "cairn://p/cairn/prep".into(),
+        acting_for: "cairn://p/cairn/t/prep".into(),
         scope: DelegatedScope::PageCall {
             thread: cairn_uri::ThreadHome::top("prep"),
         },
@@ -409,12 +412,12 @@ fn a_page_call_reads_and_writes_its_owning_threads_database_and_nothing_else() {
     assert!(classify(
             &page,
             "read_batch",
-            &json!({"paths": ["cairn://p/cairn/prep/db?sql=SELECT 1", "cairn://p/cairn/prep/db/attempts/7"]})
+            &json!({"paths": ["cairn://p/cairn/t/prep/db?sql=SELECT 1", "cairn://p/cairn/t/prep/db/attempts/7"]})
         )
         .is_ok());
     for (target, mode) in [
-        ("cairn://p/cairn/prep/db", "patch"),
-        ("cairn://p/cairn/prep/db/attempts/7", "patch"),
+        ("cairn://p/cairn/t/prep/db", "patch"),
+        ("cairn://p/cairn/t/prep/db/attempts/7", "patch"),
         ("cairn:@/prep/db/attempts/7", "delete"),
     ] {
         assert!(
@@ -428,8 +431,8 @@ fn a_page_call_reads_and_writes_its_owning_threads_database_and_nothing_else() {
         );
     }
     for (target, mode) in [
-        ("cairn://p/cairn/prep/db/schema", "create"),
-        ("cairn://p/cairn/prep/messages", "append"),
+        ("cairn://p/cairn/t/prep/db/schema", "create"),
+        ("cairn://p/cairn/t/prep/messages", "append"),
         ("cairn://p/cairn/12", "append"),
     ] {
         assert!(
@@ -446,7 +449,7 @@ fn a_page_call_reads_and_writes_its_owning_threads_database_and_nothing_else() {
         ("read_batch", json!({"paths": ["cairn:@/issues"]})),
         (
             "read_batch",
-            json!({"paths": ["cairn://p/cairn/other/db?sql=SELECT 1"]}),
+            json!({"paths": ["cairn://p/cairn/t/other/db?sql=SELECT 1"]}),
         ),
         ("read_batch", json!({"paths": ["https://example.com"]})),
         ("read_batch", json!({"paths": ["cairn://p/cairn/12"]})),
@@ -543,7 +546,7 @@ fn a_page_call_runs_only_verdict_only_command_and_code_items() {
 fn an_agent_call_writes_its_own_threads_database_only() {
     let from_thread = run(ServiceRunRole::Delegated {
         caller_kind: CallerKind::Agent,
-        acting_for: "cairn://p/cairn/prep".into(),
+        acting_for: "cairn://p/cairn/t/prep".into(),
         scope: DelegatedScope::ProjectAgent {
             thread: Some(cairn_uri::ThreadHome::top("prep")),
         },
@@ -555,9 +558,9 @@ fn an_agent_call_writes_its_own_threads_database_only() {
             &json!({"changes": [{"target": target, "mode": "create"}]}),
         )
     };
-    assert!(write(&from_thread, "cairn://p/cairn/prep/db/attempts").is_ok());
-    assert!(write(&from_thread, "cairn://p/cairn/other/db/attempts").is_err());
-    assert!(write(&delegated(), "cairn://p/cairn/prep/db/attempts").is_err());
+    assert!(write(&from_thread, "cairn://p/cairn/t/prep/db/attempts").is_ok());
+    assert!(write(&from_thread, "cairn://p/cairn/t/other/db/attempts").is_err());
+    assert!(write(&delegated(), "cairn://p/cairn/t/prep/db/attempts").is_err());
 }
 
 #[test]
@@ -621,7 +624,7 @@ fn delegated_writes_are_records_never_actors() {
     for (target, mode) in [
         ("cairn://p/cairn/12", "append"),
         ("cairn:@/12/messages", "append"),
-        ("cairn://p/cairn/prep/messages", "append"),
+        ("cairn://p/cairn/t/prep/messages", "append"),
     ] {
         assert!(
             classify(
@@ -641,10 +644,10 @@ fn delegated_writes_are_records_never_actors() {
         ("cairn:@/issues", "append"),
         ("cairn://p/cairn/12", "patch"),
         ("cairn://p/cairn/12", "delete"),
-        ("cairn://p/cairn/prep/db/schema", "create"),
-        ("cairn://p/cairn/prep/db/attempts", "create"),
-        ("cairn://p/cairn/prep/db/attempts/7", "patch"),
-        ("cairn://p/cairn/prep/pages/ide", "create"),
+        ("cairn://p/cairn/t/prep/db/schema", "create"),
+        ("cairn://p/cairn/t/prep/db/attempts", "create"),
+        ("cairn://p/cairn/t/prep/db/attempts/7", "patch"),
+        ("cairn://p/cairn/t/prep/pages/ide", "create"),
     ] {
         assert!(
             classify(

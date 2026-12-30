@@ -164,19 +164,22 @@ mod tests {
     #[test]
     fn binding_ref_round_trips_the_sender_home() {
         for home in [
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
             "cairn://p/cairn/4881/1/planner",
             "cairn://p/cairn/4881/1/builder/task/review",
         ] {
             let binding = binding_ref("intent-1", home);
             assert_eq!(sender_home(&binding), Some(home));
         }
-        assert_eq!(sender_home("route:x:cairn://p/cairn/general"), None);
+        assert_eq!(sender_home("route:x:cairn://p/cairn/t/general"), None);
     }
 
     #[test]
     fn context_header_names_the_speaker() {
-        assert_eq!(context_header("cairn://p/cairn/general"), "[cairn/general]");
+        assert_eq!(
+            context_header("cairn://p/cairn/t/general"),
+            "[cairn/general]"
+        );
         assert_eq!(
             context_header("cairn://p/cairn/4881/1/planner"),
             "[cairn/4881 planner]"

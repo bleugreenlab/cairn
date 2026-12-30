@@ -59,8 +59,8 @@ async fn create(orch: &Orchestrator) -> String {
         json!({
             "slug": "pairing", "title": "Device pairing", "goal": "A machine joins by itself",
             "slices": [
-                {"slug": "core", "title": "Core", "owner": "cairn://p/prj/roadmap", "issues": ["cairn://p/prj/7"]},
-                {"slug": "boot", "title": "Boot", "owner": "cairn://p/prj/devops", "after": ["core"]},
+                {"slug": "core", "title": "Core", "owner": "cairn://p/prj/t/roadmap", "issues": ["cairn://p/prj/7"]},
+                {"slug": "boot", "title": "Boot", "owner": "cairn://p/prj/t/devops", "after": ["core"]},
             ]
         }),
     )
@@ -94,7 +94,7 @@ async fn a_thread_creates_a_roadmap_and_reads_it_in_every_form() {
     let entity = read_json(&orch, &format!("{ENTITY}?format=json")).await;
     assert_eq!(entity["uri"], ENTITY);
     assert_eq!(entity["lead"], "roadmap");
-    assert_eq!(entity["leadUri"], "cairn://p/prj/roadmap");
+    assert_eq!(entity["leadUri"], "cairn://p/prj/t/roadmap");
     assert_eq!(entity["idleAfterSeconds"], 86_400);
     assert_eq!(
         entity["progress"],
@@ -102,7 +102,7 @@ async fn a_thread_creates_a_roadmap_and_reads_it_in_every_form() {
     );
     assert_eq!(entity["slices"][0]["state"], "in_progress");
     assert_eq!(entity["slices"][0]["issues"][0]["status"], "active");
-    assert_eq!(entity["slices"][1]["ownerUri"], "cairn://p/prj/devops");
+    assert_eq!(entity["slices"][1]["ownerUri"], "cairn://p/prj/t/devops");
     assert_eq!(entity["slices"][1]["after"], json!(["core"]));
 
     let list = read_json(&orch, &format!("{COLLECTION}?format=json")).await;
@@ -129,7 +129,7 @@ async fn the_collection_filters_by_status_owner_and_lead_and_pages_by_slug() {
         None,
         COLLECTION,
         ChangeMode::Append,
-        json!({"slug": "archive", "title": "Archive", "goal": "Old work moves out", "lead": "cairn://p/prj/devops"}),
+        json!({"slug": "archive", "title": "Archive", "goal": "Old work moves out", "lead": "cairn://p/prj/t/devops"}),
     )
     .await
     .unwrap();
@@ -146,7 +146,7 @@ async fn the_collection_filters_by_status_owner_and_lead_and_pages_by_slug() {
     };
     assert_eq!(slugs("").await, ["archive", "pairing"]);
     assert_eq!(slugs("lead=devops&").await, ["archive"]);
-    assert_eq!(slugs("owner=cairn://p/prj/devops&").await, ["pairing"]);
+    assert_eq!(slugs("owner=cairn://p/prj/t/devops&").await, ["pairing"]);
     assert_eq!(slugs("after=archive&").await, ["pairing"]);
     let first = read_json(&orch, &format!("{COLLECTION}?limit=1&format=json")).await;
     assert_eq!(first["after"], "archive");
@@ -324,7 +324,7 @@ async fn a_patch_changes_slices_and_a_written_state_is_refused() {
 
     let summary = patch(json!({"title": "Pairing", "slices": [
         {"slug": "core", "detach": ["cairn://p/prj/7"], "dropped": true, "reason": "cut"},
-        {"slug": "docs", "title": "Docs", "owner": "cairn://p/prj/roadmap", "after": ["boot"]},
+        {"slug": "docs", "title": "Docs", "owner": "cairn://p/prj/t/roadmap", "after": ["boot"]},
     ]}))
     .await
     .unwrap();

@@ -51,7 +51,7 @@ fn a_fenced_replay_selects_by_stream_not_command_and_withholds_batch_publication
     for item in [
         serde_json::json!({}),
         serde_json::json!({"target": "cairn:~/tools/probe"}),
-        serde_json::json!({"target": "cairn://p/test/harness/refusals/tools/probe"}),
+        serde_json::json!({"target": "cairn://p/test/t/harness/refusals/tools/probe"}),
     ] {
         original.payload["commands"] = serde_json::json!([item]);
         assert!(fenced_item_selection(&original, None).is_none());

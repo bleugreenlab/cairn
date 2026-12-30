@@ -379,7 +379,7 @@ async fn thread_task_permission_patch_resolves_the_tasks_request() {
                 "run-t1",
                 json!({
                     "changes": [{
-                        "target": "cairn://p/tpt/design/task/probe/permissions/perm-1",
+                        "target": "cairn://p/tpt/t/design/task/probe/permissions/perm-1",
                         "mode": "patch",
                         "payload": {"decision": decision}
                     }]
@@ -830,7 +830,7 @@ const THREAD_FILED: Filing = Filing {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parent_thread_permission_patch_continues_a_parked_batch_with_its_denial() {
-    const PARENT: &str = "cairn://p/tpa/other";
+    const PARENT: &str = "cairn://p/tpa/t/other";
     const NOTE: &str = "Write it under $TMPDIR instead.";
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -1060,7 +1060,7 @@ async fn grandparent_thread_answers_through_the_parent_edges_as_they_stand() {
         )
         .await;
         assert_eq!(perm_status(&db).await.as_deref(), Some("denied"), "{case}");
-        assert_resolution_actor(&db, "perm-row-1", "cairn://p/tpa/other", "run-other").await;
+        assert_resolution_actor(&db, "perm-row-1", "cairn://p/tpa/t/other", "run-other").await;
     }
 }
 
@@ -1119,7 +1119,7 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
                 "perm-2",
                 "perm-row-2",
             ),
-            ("run-other", "cairn://p/tpa/other", "perm-3", "perm-row-3"),
+            ("run-other", "cairn://p/tpa/t/other", "perm-3", "perm-row-3"),
         ] {
             handle_write(
                 &orch,
@@ -1136,9 +1136,9 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
         }
         let target = "cairn://p/tpa/1/1/builder/permissions/perm-1";
         let parents = if orphan_first {
-            vec![serde_json::Value::Null, json!("cairn://p/tpa/adopter")]
+            vec![serde_json::Value::Null, json!("cairn://p/tpa/t/adopter")]
         } else {
-            vec![json!("cairn://p/tpa/adopter")]
+            vec![json!("cairn://p/tpa/t/adopter")]
         };
         let mut refusals = 0;
         for parent in parents {
@@ -1202,7 +1202,7 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
             ),
         )
         .await;
-        assert_resolution_actor(&db, "perm-row-1", "cairn://p/tpa/adopter", "run-new").await;
+        assert_resolution_actor(&db, "perm-row-1", "cairn://p/tpa/t/adopter", "run-new").await;
     }
 }
 
@@ -1289,8 +1289,8 @@ const THREAD_ADOPTER: Adopter = Adopter {
     label: "thread",
     run: "run-other",
     job: "other-job",
-    home: "cairn://p/tpa/other",
-    parent_uri: "cairn://p/tpa/other",
+    home: "cairn://p/tpa/t/other",
+    parent_uri: "cairn://p/tpa/t/other",
     issue_parent: None,
     thread_parent: Some("other-thread"),
 };

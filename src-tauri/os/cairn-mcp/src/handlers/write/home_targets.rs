@@ -187,41 +187,41 @@ mod tests {
     #[test]
     fn a_thread_session_moves_its_own_home() {
         let renamed = renamed_home(
-            "cairn://p/cairn/thread-7",
-            &patch("cairn://p/cairn/thread-7", json!({"name": "execution"})),
+            "cairn://p/cairn/t/thread-7",
+            &patch("cairn://p/cairn/t/thread-7", json!({"name": "execution"})),
         )
         .expect("the run's own thread was renamed");
-        assert_eq!(renamed.home_uri, "cairn://p/cairn/execution");
+        assert_eq!(renamed.home_uri, "cairn://p/cairn/t/execution");
         assert_eq!(renamed.new_name, "execution");
     }
 
     #[test]
     fn a_task_beneath_the_thread_moves_with_it() {
         let renamed = renamed_home(
-            "cairn://p/cairn/thread-7/task/probe",
-            &patch("cairn://p/cairn/thread-7", json!({"name": "execution"})),
+            "cairn://p/cairn/t/thread-7/task/probe",
+            &patch("cairn://p/cairn/t/thread-7", json!({"name": "execution"})),
         )
         .expect("the task's own thread was renamed");
-        assert_eq!(renamed.home_uri, "cairn://p/cairn/execution/task/probe");
+        assert_eq!(renamed.home_uri, "cairn://p/cairn/t/execution/task/probe");
     }
 
     #[test]
     fn either_spelling_of_the_thread_moves_the_home() {
         for (home, target, expected) in [
             (
-                "cairn://p/cairn/thread-7/task/probe",
-                "cairn://p/cairn/t/thread-7",
-                "cairn://p/cairn/execution/task/probe",
+                "cairn://p/cairn/t/thread-7/task/probe",
+                "cairn://p/cairn/thread-7",
+                "cairn://p/cairn/t/execution/task/probe",
             ),
             (
                 "cairn://p/cairn/t/thread-7/task/probe",
-                "cairn://p/cairn/thread-7",
-                "cairn://p/cairn/execution/task/probe",
+                "cairn://p/cairn/t/thread-7",
+                "cairn://p/cairn/t/execution/task/probe",
             ),
             (
-                "cairn://p/cairn/harness/thread-7",
                 "cairn://p/cairn/t/harness/thread-7",
-                "cairn://p/cairn/harness/execution",
+                "cairn://p/cairn/t/harness/thread-7",
+                "cairn://p/cairn/t/harness/execution",
             ),
         ] {
             let renamed = renamed_home(home, &patch(target, json!({"name": "execution"})))
@@ -233,14 +233,14 @@ mod tests {
     #[test]
     fn an_uppercase_project_key_still_recognizes_its_own_rename() {
         let renamed = renamed_home(
-            "cairn://p/MCP/thread-7",
-            &patch("cairn://p/MCP/thread-7", json!({"name": "execution"})),
+            "cairn://p/MCP/t/thread-7",
+            &patch("cairn://p/MCP/t/thread-7", json!({"name": "execution"})),
         )
         .expect("case is not identity");
-        assert_eq!(renamed.home_uri, "cairn://p/mcp/execution");
+        assert_eq!(renamed.home_uri, "cairn://p/mcp/t/execution");
         assert!(renamed_home(
-            "cairn://p/MCP/thread-7",
-            &patch("cairn://p/mcp/thread-7", json!({"name": "execution"})),
+            "cairn://p/MCP/t/thread-7",
+            &patch("cairn://p/mcp/t/thread-7", json!({"name": "execution"})),
         )
         .is_some());
     }
@@ -248,21 +248,21 @@ mod tests {
     #[test]
     fn nothing_else_moves_the_home() {
         assert!(renamed_home(
-            "cairn://p/cairn/thread-7",
+            "cairn://p/cairn/t/thread-7",
             &patch(
-                "cairn://p/cairn/thread-7/db/intent/1",
+                "cairn://p/cairn/t/thread-7/db/intent/1",
                 json!({"name": "execution"}),
             ),
         )
         .is_none());
         assert!(renamed_home(
-            "cairn://p/cairn/thread-7",
-            &patch("cairn://p/cairn/thread-7", json!({"status": "closed"})),
+            "cairn://p/cairn/t/thread-7",
+            &patch("cairn://p/cairn/t/thread-7", json!({"status": "closed"})),
         )
         .is_none());
         assert!(renamed_home(
-            "cairn://p/cairn/thread-7",
-            &patch("cairn://p/cairn/thread-7", json!({"name": "thread-7"})),
+            "cairn://p/cairn/t/thread-7",
+            &patch("cairn://p/cairn/t/thread-7", json!({"name": "thread-7"})),
         )
         .is_none());
         assert!(renamed_home(

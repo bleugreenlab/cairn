@@ -1174,7 +1174,7 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
     };
     let fixture = behind_base_fixture(&bin).await;
     let orch = &fixture.orch;
-    const REQUESTER: &str = "cairn://p/proj/thread-x";
+    const REQUESTER: &str = "cairn://p/proj/t/thread-x";
 
     let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, Some(NODE_URI))
         .await
@@ -2616,7 +2616,7 @@ async fn resolution_withdraws_only_uncaptured_requests_targeting_the_child() {
     let tips = fixture.tips().await;
     let request = |suite, revision| {
         let mut request = spec(suite, Some(revision));
-        request.requester_ref = "cairn://p/proj/requester".into();
+        request.requester_ref = "cairn://p/proj/t/requester".into();
         request.requester_job_id = Some("request-job".into());
         request
     };
@@ -2867,7 +2867,7 @@ fn submitted_request_across_resolution(target: FiledTarget, at: LaneAt) {
                     FiledTarget::ExactCommit => Some(fixture.agent.as_str()),
                 };
                 let mut filing = spec("unit", revision);
-                filing.requester_ref = "cairn://p/proj/requester".into();
+                filing.requester_ref = "cairn://p/proj/t/requester".into();
                 filing.requester_job_id = Some("request-job".into());
                 filing
             };

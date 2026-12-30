@@ -153,7 +153,7 @@ pub(super) async fn add_tenet(db: &LocalDb, project_key: &str, number: i64, stat
         "INSERT INTO tenets (id, project_id, number, proposing_thread_id, statement, status,
              verdict, answer_source, answered_at, origin, proposer_principal_json, created_at, updated_at)
          VALUES (?1, 'p', ?2, 't-design', ?3, ?4, 'yes', 'device', 1, 'standing',
-             '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/design\",\"run_id\":null}', 1, 1)",
+             '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/t/design\",\"run_id\":null}', 1, 1)",
         params![format!("tenet-{number}"), number, statement.as_str(), status],
     )
     .await

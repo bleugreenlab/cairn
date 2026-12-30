@@ -753,7 +753,7 @@ mod tests {
         for i in 0..60 {
             script.push_str(&format!(
                 "INSERT INTO messages(id,channel_type,sender_name,content,created_at,urgency) \
-                 VALUES('old-{i}','direct','cairn://p/p/peer','history {i:02}',{at},'steer');
+                 VALUES('old-{i}','direct','cairn://p/p/t/peer','history {i:02}',{at},'steer');
                  INSERT INTO message_recipients(message_id,position,recipient_job_id,recipient_run_id,created_at) \
                  VALUES('old-{i}',0,'j','r1',{at});",
                 at = 100 + i

@@ -545,7 +545,7 @@ fn generation_of(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResu
         project_id: row.text(1)?,
         issue_id: row.opt_text(2)?,
         job_id: row.text(3)?,
-        node_uri: row.text(4)?,
+        node_uri: cairn_uri::canonical_home(&row.text(4)?),
         model: row.text(5)?,
         pool: row.text(6)?,
         state: row.text(7)?,

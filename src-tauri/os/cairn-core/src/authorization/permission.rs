@@ -2088,9 +2088,9 @@ async fn resolve_permission_request_impl(
             crate::authorization::ask_resolution::AskClaim::Won(winner) => (true, winner),
             crate::authorization::ask_resolution::AskClaim::Existing(winner) => (false, winner),
         };
-        let answered_by_this_caller = won
-            || (winner.winner_surface == resolution_surface
-                && winner.winner_actor == resolution_actor.as_deref().unwrap_or_default());
+        let same_actor = winner.won_by(resolution_actor.as_deref().unwrap_or_default());
+        let answered_by_this_caller =
+            won || (winner.winner_surface == resolution_surface && same_actor);
         if !answered_by_this_caller && winner_settled_for_a_later_answer(&winner) {
             return Ok(ResolveOutcome {
                 duplicate: true,
@@ -2113,7 +2113,7 @@ async fn resolve_permission_request_impl(
                         | AppearanceTransport::RemoteClient
                 ) && answer.operator_approval().is_some()
                     && winner.winner_surface == resolution_surface
-                    && winner.winner_actor == resolution_actor.as_deref().unwrap_or_default() =>
+                    && same_actor =>
             {
                 answer
             }
@@ -4199,7 +4199,7 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
         thread_id: "t-1".into(),
     });
     let thread_label = BindingLabels {
-        holder: Some("cairn://p/demo/storage".into()),
+        holder: Some("cairn://p/demo/t/storage".into()),
         ..Default::default()
     };
     assert_eq!(
@@ -4211,7 +4211,7 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
             standing,
             &thread_label
         ),
-        "runs acting for thread cairn://p/demo/storage",
+        "runs acting for thread cairn://p/demo/t/storage",
     );
     let place =
         cairn_common::bucket_place::BucketPlace::new("demo", "t-1", "b", vec!["runs".into()])
@@ -4223,7 +4223,7 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
     });
     let issue_labels = BindingLabels {
         holder: Some("cairn://p/demo/9612".into()),
-        bucket_thread: Some("cairn://p/demo/storage".into()),
+        bucket_thread: Some("cairn://p/demo/t/storage".into()),
         bucket_name: Some("runs".into()),
     };
     let unnamed = grant_verification_binding(
@@ -4249,7 +4249,7 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
     );
     assert_eq!(
         read,
-        "runs of issue cairn://p/demo/9612 until it resolves; read in bucket runs of cairn://p/demo/storage at runs"
+        "runs of issue cairn://p/demo/9612 until it resolves; read in bucket runs of cairn://p/demo/t/storage at runs"
     );
     issue.constraints.push(AuthorityConstraint::MutationModes {
         modes: vec![cairn_common::authorization::AuthorityMutation::Create],
@@ -4263,7 +4263,7 @@ fn verification_label_follows_the_grants_actual_actor_binding() {
         &issue_labels,
     );
     assert!(
-        append.ends_with("append (create only) in bucket runs of cairn://p/demo/storage at runs")
+        append.ends_with("append (create only) in bucket runs of cairn://p/demo/t/storage at runs")
     );
     for summary in [read, append] {
         assert!(!summary.contains("any caller"), "{summary}");

@@ -181,8 +181,8 @@ mod tests {
             .unwrap();
         let parse = |uri: &str| cairn_uri::parse_uri(uri).unwrap();
         for (uri, session) in [
-            ("cairn://p/cairn/execution/latency", &child_session),
-            ("cairn://p/cairn/execution", &parent_session),
+            ("cairn://p/cairn/t/execution/latency", &child_session),
+            ("cairn://p/cairn/t/execution", &parent_session),
         ] {
             assert!(names_home(&parse(uri)), "{uri}");
             assert_eq!(
@@ -195,8 +195,10 @@ mod tests {
             );
         }
         assert!(names_home(&parse(
-            "cairn://p/cairn/execution/latency/task/explore"
+            "cairn://p/cairn/t/execution/latency/task/explore"
         )));
-        assert!(!names_home(&parse("cairn://p/cairn/execution/latency/db")));
+        assert!(!names_home(&parse(
+            "cairn://p/cairn/t/execution/latency/db"
+        )));
     }
 }

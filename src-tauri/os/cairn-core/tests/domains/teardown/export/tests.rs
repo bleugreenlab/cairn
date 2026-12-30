@@ -170,11 +170,11 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
         "INSERT INTO discord_surface(id, guild_id, surface_kind, project_key, updated_at)
            VALUES (101, '1', 'project_category', 'export-fixture', 1);
          INSERT INTO discord_surface(id, guild_id, surface_kind, project_key, target_uri, parent_surface_id, updated_at)
-           VALUES (102, '1', 'thread_channel', 'export-fixture', 'cairn://p/export-fixture/general', 101, 1);
+           VALUES (102, '1', 'thread_channel', 'export-fixture', 'cairn://p/export-fixture/t/general', 101, 1);
          INSERT INTO channel_state_card(provider, conversation, subject_uri, target_uri, project_key, job_id, created_at, updated_at)
-           VALUES ('discord', 'discord:1/102', 'cairn://p/export-fixture/general', 'cairn://p/export-fixture/general', 'export-fixture', 'historical-job', 1, 1);
+           VALUES ('discord', 'discord:1/102', 'cairn://p/export-fixture/t/general', 'cairn://p/export-fixture/t/general', 'export-fixture', 'historical-job', 1, 1);
          INSERT INTO channel_conversation_binding(provider, conversation, target_uri, binding_kind, message_classes, bound_at)
-           VALUES ('discord', 'discord:1/102', 'cairn://p/export-fixture/general', 'structural', 7, 1);",
+           VALUES ('discord', 'discord:1/102', 'cairn://p/export-fixture/t/general', 'structural', 7, 1);",
     )
     .await
     .unwrap();

@@ -274,7 +274,7 @@ async fn a_digest_carries_the_record_and_leaves_the_source_and_its_chat_alone() 
     for carried in [
         "Waiting on review of the parser",
         "Lease renewals",
-        "cairn://p/proj/general/db/journal/1",
+        "cairn://p/proj/t/general/db/journal/1",
         "Parser landed",
         "The second era",
     ] {

@@ -1637,7 +1637,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(canonical, "cairn://p/rb/beta/db/journal?limit=2");
+        assert_eq!(canonical, "cairn://p/rb/t/beta/db/journal?limit=2");
         let (marked, _) = cairn_core::threads::aliases::canonical_target(
             &orch.db,
             "cairn://p/rb/t/alpha/db/journal?limit=2",
@@ -1648,15 +1648,16 @@ mod tests {
         let line = adjustment.to_string();
         assert!(
             line.starts_with(
-                "Adjusted: `target` `cairn://p/rb/alpha` \u{2192} `cairn://p/rb/beta`, its address since "
+                "Adjusted: `target` `cairn://p/rb/t/alpha` \u{2192} `cairn://p/rb/t/beta`, its address since "
             ) && line.contains("the thread was renamed"),
             "{line}"
         );
-        assert!(
-            cairn_core::threads::aliases::canonical_target(&orch.db, "cairn://p/rb/beta/chat")
-                .await
-                .is_none()
-        );
+        assert!(cairn_core::threads::aliases::canonical_target(
+            &orch.db,
+            "cairn://p/rb/t/beta/chat"
+        )
+        .await
+        .is_none());
         assert!(
             cairn_core::threads::aliases::canonical_target(&orch.db, "cairn://p/rb/t/beta/chat")
                 .await
@@ -1712,7 +1713,7 @@ mod tests {
         let lines = 220;
         let mut segments: Vec<ReadSegment> = [
             ("cairn://p/X/1", cairn_uri::ResourceKind::Issue),
-            ("cairn://p/X/topic", cairn_uri::ResourceKind::Thread),
+            ("cairn://p/X/t/topic", cairn_uri::ResourceKind::Thread),
         ]
         .into_iter()
         .map(|(uri, kind)| {
@@ -1754,7 +1755,7 @@ mod tests {
         assert!(!envelope.text.contains("## Issue"), "{}", envelope.text);
         for reference in [
             "cairn://help?kind=issue",
-            "cairn://p/X/topic?affordance=full",
+            "cairn://p/X/t/topic?affordance=full",
         ] {
             assert!(
                 envelope

@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn a_home_names_its_project() {
         assert_eq!(
-            project_key_of_home("cairn://p/cairn/design-review").unwrap(),
+            project_key_of_home("cairn://p/cairn/t/design-review").unwrap(),
             "cairn"
         );
         assert!(project_key_of_home("cairn:~/").is_err());

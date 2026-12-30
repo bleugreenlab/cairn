@@ -802,8 +802,8 @@ mod tests {
         assert_eq!(
             sources,
             [
-                ("late", "cairn://p/proj/general/chat/turn/3"),
-                ("early", "cairn://p/proj/general/chat/turn/2"),
+                ("late", "cairn://p/proj/t/general/chat/turn/3"),
+                ("early", "cairn://p/proj/t/general/chat/turn/2"),
             ]
         );
     }
@@ -970,21 +970,21 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                ("from", None, "cairn://p/proj/general/messages"),
+                ("from", None, "cairn://p/proj/t/general/messages"),
                 (
                     "to",
-                    Some("cairn://p/proj/general"),
-                    "cairn://p/proj/general/messages"
+                    Some("cairn://p/proj/t/general"),
+                    "cairn://p/proj/t/general/messages"
                 ),
                 (
                     "both",
-                    Some("cairn://p/proj/testing"),
-                    "cairn://p/proj/general/messages"
+                    Some("cairn://p/proj/t/testing"),
+                    "cairn://p/proj/t/general/messages"
                 ),
                 (
                     "cc",
-                    Some("cairn://p/proj/testing"),
-                    "cairn://p/proj/testing/messages"
+                    Some("cairn://p/proj/t/testing"),
+                    "cairn://p/proj/t/testing/messages"
                 ),
             ],
             "a direct message belongs to Home exactly when a thread run sits on \
@@ -1013,7 +1013,7 @@ mod tests {
         let payload = query_project_home(&db, "p", "proj", 20, None)
             .await
             .unwrap();
-        let child = "cairn://p/proj/general/latency";
+        let child = "cairn://p/proj/t/general/latency";
         assert_eq!(payload.entries.len(), 3);
         assert_eq!(payload.entries[0].author, child);
         assert!(payload.entries[0]

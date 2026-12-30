@@ -10,7 +10,7 @@ fn validates_thread_names() {
     ] {
         assert!(validate_thread_name(invalid).is_err(), "{invalid}");
     }
-    for reserved in RESERVED_PROJECT_SEGMENTS {
+    for reserved in NAMES_NEVER_FLAT_THREADS {
         assert!(validate_thread_name(reserved).is_err(), "{reserved}");
     }
 }

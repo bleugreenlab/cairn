@@ -230,19 +230,19 @@ mod tests {
                 Some((Questions, true)),
             ),
             (
-                "cairn://p/cairn/harness/tasks",
+                "cairn://p/cairn/t/harness/tasks",
                 "append",
                 task.clone(),
                 Some((Tasks, true)),
             ),
             (
-                "cairn://p/cairn/harness/questions",
+                "cairn://p/cairn/t/harness/questions",
                 "append",
                 ask.clone(),
                 Some((Questions, true)),
             ),
             (
-                "cairn://p/cairn/harness/refusals/questions",
+                "cairn://p/cairn/t/harness/refusals/questions",
                 "append",
                 ask.clone(),
                 Some((Questions, true)),

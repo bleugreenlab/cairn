@@ -177,7 +177,8 @@ async fn recipient_for(db: &LocalDb, issue: &IssueRow) -> Option<String> {
         let author: serde_json::Value =
             serde_json::from_str(issue.author_principal_json.as_deref()?).ok()?;
         let node = author.get("node")?.as_str()?;
-        let (_, home) = cairn_uri::thread_root(&cairn_uri::parse_uri(node)?)?;
+        let node = cairn_uri::canonical_home(node);
+        let (_, home) = cairn_uri::thread_root(&cairn_uri::parse_uri(&node)?)?;
         cairn_core_base::threads::address::thread_id_in_project(db, &issue.project_id, &home)
             .await
             .ok()

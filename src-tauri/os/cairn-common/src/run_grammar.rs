@@ -599,7 +599,7 @@ mod tests {
                     "grants": [],
                     "payload": {"args_json": {"nested": {"'quoted'": 7}}}
                 },
-                {"target": "cairn://p/test/harness/refusals/tools/other"}
+                {"target": "cairn://p/test/t/harness/refusals/tools/other"}
             ]
         });
         let (normalized, _) = normalize_run_input(&call).unwrap();

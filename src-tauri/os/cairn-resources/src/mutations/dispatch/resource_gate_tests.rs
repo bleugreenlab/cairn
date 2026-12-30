@@ -304,7 +304,7 @@ fn a_process_filter_with_a_phrase_is_read_as_a_terminal_output_watch() {
     );
     let value = serde_json::json!({
         "kind": "process",
-        "ref": "cairn://p/rs/host/terminal/relay50",
+        "ref": "cairn://p/rs/t/host/terminal/relay50",
         "phrase": "listening",
     });
     for field in ["subscribe", "unsubscribe"] {
@@ -315,7 +315,7 @@ fn a_process_filter_with_a_phrase_is_read_as_a_terminal_output_watch() {
         assert_eq!(filter.adjustments.len(), 1, "{field}");
     }
     let plain =
-        serde_json::json!({ "kind": "process", "ref": "cairn://p/rs/host/terminal/relay50" });
+        serde_json::json!({ "kind": "process", "ref": "cairn://p/rs/t/host/terminal/relay50" });
     assert_eq!(
         parse_wake_filter(0, &it, &plain, "subscribe").unwrap().kind,
         "process"
@@ -557,7 +557,7 @@ async fn writer_requires_verified_operator_or_authenticated_run() {
     call.origin = None;
     assert_eq!(
         writer(&env.orch, &call).await.unwrap().principal(),
-        "cairn://p/prj/actor"
+        "cairn://p/prj/t/actor"
     );
     call.payload = serde_json::json!({"_cairn_origin": "cli"});
     let attribution = resolution_attribution(&env.orch, &call).await.unwrap();
@@ -566,7 +566,7 @@ async fn writer_requires_verified_operator_or_authenticated_run() {
             attribution.actor_kind,
             attribution.actor_identity.as_deref()
         ),
-        ("agent", Some("cairn://p/prj/actor"))
+        ("agent", Some("cairn://p/prj/t/actor"))
     );
     let mut forged = request(Some("missing-run"));
     forged.payload = call.payload.clone();

@@ -237,13 +237,13 @@ mod tests {
         for (conversation, target, kind, classes) in [
             (
                 "telegram:-100202",
-                "cairn://p/prj/general",
+                "cairn://p/prj/t/general",
                 BindingKind::Structural,
                 MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             ),
             (
                 "telegram:-100203",
-                "cairn://p/prj/other",
+                "cairn://p/prj/t/other",
                 BindingKind::Structural,
                 MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             ),
@@ -509,7 +509,7 @@ mod tests {
                     rejection_reason: None,
                     acknowledged_at: None,
                     conversation: Some(conversation.into()),
-                    target_uri: Some("cairn://p/prj/general".into()),
+                    target_uri: Some("cairn://p/prj/t/general".into()),
                     binding_kind: Some("structural".into()),
                     addressed_by: None,
                     message_guid: guid.map(str::to_string),
@@ -525,7 +525,7 @@ mod tests {
                     id,
                     channel: "telegram",
                     kind: "message",
-                    binding_ref: &format!("message:{id}:cairn://p/prj/general"),
+                    binding_ref: &format!("message:{id}:cairn://p/prj/t/general"),
                     conversation: "telegram:-100202",
                     job_id: None,
                     rendered_text: "earlier",

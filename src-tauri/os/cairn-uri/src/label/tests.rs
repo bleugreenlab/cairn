@@ -25,12 +25,12 @@ fn the_frontend_labels_are_reproduced() {
     let task_batches = "cairn://p/CAIRN/42/1/builder/task/review";
     let cases: Vec<(String, LabelContext, &str)> = vec![
         (
-            "cairn://p/cairn/ui/images/1".into(),
+            "cairn://p/cairn/t/ui/images/1".into(),
             plain.clone(),
             "cairn/ui / image 1",
         ),
         (
-            "cairn://p/CAIRN/roadmap-2/images".into(),
+            "cairn://p/CAIRN/t/roadmap-2/images".into(),
             plain.clone(),
             "cairn/roadmap-2 / images",
         ),
@@ -56,27 +56,27 @@ fn the_frontend_labels_are_reproduced() {
             "cairn / image 7",
         ),
         (
-            "cairn://p/CAIRN/general".into(),
+            "cairn://p/CAIRN/t/general".into(),
             plain.clone(),
             "cairn/general",
         ),
         (
-            "cairn://p/CAIRN/general/chat".into(),
+            "cairn://p/CAIRN/t/general/chat".into(),
             plain.clone(),
             "cairn/general / chat",
         ),
         (
-            "cairn://p/CAIRN/general/task/review/create-pr".into(),
+            "cairn://p/CAIRN/t/general/task/review/create-pr".into(),
             plain.clone(),
             "cairn/general / create-pr",
         ),
         (
-            "cairn://p/CAIRN/general/chat/turn/60".into(),
+            "cairn://p/CAIRN/t/general/chat/turn/60".into(),
             plain.clone(),
             "cairn/general / 60",
         ),
         (
-            "cairn://p/CAIRN/general/questions".into(),
+            "cairn://p/CAIRN/t/general/questions".into(),
             plain.clone(),
             "cairn/general / questions",
         ),
@@ -288,11 +288,11 @@ fn the_wider_style_holds_for_kinds_the_frontend_never_labelled() {
             "cairn/6241 / builder / messages",
         ),
         (
-            "cairn://p/cairn/uri-parity/questions",
+            "cairn://p/cairn/t/uri-parity/questions",
             "cairn/uri-parity / questions",
         ),
         (
-            "cairn://p/cairn/uri-parity/db/attempt%20log",
+            "cairn://p/cairn/t/uri-parity/db/attempt%20log",
             "cairn/uri-parity / attempt log",
         ),
         ("cairn://p/cairn/42/comments/3", "cairn/42 / comment 3"),

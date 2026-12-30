@@ -466,9 +466,9 @@ pub(super) mod tests {
             )
             .unwrap();
         let (agent, agent_appearance) = peer_creation_pair("cairn://p/p/1/1/builder");
-        let (thread, thread_appearance) = peer_creation_pair("cairn://p/p/identity");
+        let (thread, thread_appearance) = peer_creation_pair("cairn://p/p/t/identity");
         let (service, service_appearance) =
-            peer_creation_pair("cairn://p/p/identity/services/monitor");
+            peer_creation_pair("cairn://p/p/t/identity/services/monitor");
         let cases = [
             (
                 "desktop",

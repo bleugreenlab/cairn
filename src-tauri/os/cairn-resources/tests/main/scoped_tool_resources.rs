@@ -26,7 +26,7 @@ async fn scoped_tool_resource_crud_requires_the_exact_owner() {
     let (orch, _) =
         cairn_pages::testing::seeded_with(cairn_core::surface_testing::surface_ports()).await;
     for (home, owner) in [
-        ("cairn://p/prj/roadmap", "roadmap-run"),
+        ("cairn://p/prj/t/roadmap", "roadmap-run"),
         ("cairn://p/prj/7/1/builder", "node-run"),
     ] {
         let catalog = format!("{home}/tools");
@@ -135,7 +135,7 @@ async fn scoped_tool_child_tasks_can_read_only_canonical_parent_thread_tools() {
     seed_run(&orch, "node-task-run", "node-task").await;
     let parent = request("/tmp", Some("roadmap-run"), json!({}));
     let task = request("/tmp", Some("node-task-run"), json!({}));
-    let thread_tool = "cairn://p/prj/roadmap/tools/fixture";
+    let thread_tool = "cairn://p/prj/t/roadmap/tools/fixture";
     let node_tool = "cairn://p/prj/7/1/builder/tools/fixture";
     change(
         &orch,

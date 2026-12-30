@@ -637,7 +637,7 @@ async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<St
     if raw.starts_with("cairn:") {
         let Some((project, home)) = parse_uri(raw).as_ref().and_then(cairn_uri::thread_root) else {
             return Err(format!(
-                "thread='{raw}' is not a thread URI (cairn://p/PROJECT/NAME)"
+                "thread='{raw}' is not a thread URI (cairn://p/PROJECT/t/NAME)"
             ));
         };
         let (id, key) = project_by_key(db, &project).await?;
@@ -2901,8 +2901,8 @@ mod local_time_tests {
             order(&places),
             [
                 "cairn://p/proj/7",
-                "cairn://p/proj/general/chat",
-                "cairn://p/proj/general/chat"
+                "cairn://p/proj/t/general/chat",
+                "cairn://p/proj/t/general/chat"
             ]
         );
         assert_eq!(places[1].span_time, Some((1_000 + hour, 1_060 + hour)));
@@ -3180,11 +3180,11 @@ mod local_time_tests {
                 SearchContentType::Message => "cairn://p/c/messages/12",
                 SearchContentType::Post => "cairn://posts/5",
                 SearchContentType::Tenet => "cairn://p/c/tenets/12",
-                SearchContentType::ThreadRow => "cairn://p/c/harness/db/notes/1",
+                SearchContentType::ThreadRow => "cairn://p/c/t/harness/db/notes/1",
                 SearchContentType::Notice => "cairn://p/c/notices",
                 SearchContentType::Request => "cairn://requests/12",
                 SearchContentType::Question => "cairn://p/c/40/1/builder/questions/q-1",
-                SearchContentType::Thread => "cairn://p/c/harness",
+                SearchContentType::Thread => "cairn://p/c/t/harness",
                 SearchContentType::Help => "cairn://help?kind=issue",
                 SearchContentType::File => "file:src/foo.rs?branch=main",
                 SearchContentType::Skill => "cairn://skills/testing",
@@ -3204,7 +3204,7 @@ mod local_time_tests {
         }
         assert!(address_names_kind(
             "chat_turn",
-            "cairn://p/c/harness/chat/turn/317"
+            "cairn://p/c/t/harness/chat/turn/317"
         ));
         assert!(address_names_kind("skill", "cairn://p/c/skills/testing"));
     }
@@ -3222,7 +3222,7 @@ mod local_time_tests {
             ..place(uri, 0, None)
         };
         let mut turn = hit(
-            "cairn://p/c/harness/chat/turn/317",
+            "cairn://p/c/t/harness/chat/turn/317",
             "chat_turn",
             "assistant",
             "\u{2026} the quill was dry \u{2026}",
@@ -3268,7 +3268,7 @@ mod local_time_tests {
                 "1. cairn://p/c/tenets/12  Docs describe the present system. · {time}\n   \
                  Why: a reader trusts what it reads \u{2026}\n\
                  2. cairn://p/c/40  Quill pens leak · {time}\n\
-                 3. cairn://p/c/harness/chat/turn/317 · {time}\n   \
+                 3. cairn://p/c/t/harness/chat/turn/317 · {time}\n   \
                  \u{2026} the quill was dry \u{2026}\n\
                  4. cairn://p/c/41 · comment · {time}\n   the quill again\n\
                  5. file:src/quill.rs?branch=main · {time}\n   fn quill() \u{2026}\n\

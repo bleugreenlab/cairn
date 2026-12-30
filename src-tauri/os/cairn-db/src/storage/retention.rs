@@ -457,7 +457,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("check_observation_relabels", "check_result_observations"),
     undecided(
         "runtime_admission_requests",
-        "cairn://p/cairn/execution",
+        "cairn://p/cairn/t/execution",
         "delete settled requests 30 days after they settle; prepared launches and calls cascade",
     ),
     owned("prepared_ordinary_launches", "runtime_admission_requests").budget(384),
@@ -491,7 +491,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     evict("inference_pin_moves", Eviction::EndedPinMoves).budget(4),
     undecided(
         "job_file_activity",
-        "cairn://p/cairn/performance",
+        "cairn://p/cairn/t/performance",
         "delete with its job; no foreign key carries it today",
     ),
     owned("operator_deliveries", "jobs"),

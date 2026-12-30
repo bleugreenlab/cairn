@@ -173,7 +173,7 @@ mod tests {
         let mut call = request(Some("actor-run"));
         assert_eq!(
             requester(&env.orch, &call, "prj").await.unwrap(),
-            "cairn://p/prj/actor"
+            "cairn://p/prj/t/actor"
         );
         assert!(requester(&env.orch, &call, "other").await.is_err());
         call.origin = Some(DispatchOrigin::UnverifiedLocal);

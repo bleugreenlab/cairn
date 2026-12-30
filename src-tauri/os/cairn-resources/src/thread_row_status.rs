@@ -523,12 +523,12 @@ mod tests {
             assert!(line.starts_with(expected), "{path}: {line}");
         }
 
-        let one = ["cairn://p/records/alpha/db/journal/1"];
+        let one = ["cairn://p/records/t/alpha/db/journal/1"];
         let many = [
             one[0],
-            "cairn://p/records/alpha/db/journal/2",
-            "cairn://p/records/alpha/db/journal/3",
-            "cairn://p/records/broken/db/journal/1",
+            "cairn://p/records/t/alpha/db/journal/2",
+            "cairn://p/records/t/alpha/db/journal/3",
+            "cairn://p/records/t/broken/db/journal/1",
         ];
         let (_, few) = record_steps(read_all(&db, &one)).await;
         let (_, more) = record_steps(read_all(&db, &many)).await;

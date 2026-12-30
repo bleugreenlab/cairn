@@ -46,7 +46,7 @@ pub(crate) fn thread_db_hint(uri: &str) -> Option<String> {
         return None;
     }
     Some(
-        "A durable database belongs to a thread, not to an execution node. A node is branch-bound and ephemeral; state that must outlive it belongs on the thread that owns the work (`cairn://p/{project}/{thread}/db`) or in the issue itself. To query the app's own database read-only, use `cairn://db`."
+        "A durable database belongs to a thread, not to an execution node. A node is branch-bound and ephemeral; state that must outlive it belongs on the thread that owns the work (`cairn://p/{project}/t/{thread}/db`) or in the issue itself. To query the app's own database read-only, use `cairn://db`."
             .to_string(),
     )
 }
@@ -1282,7 +1282,7 @@ mod tests {
         let orch = seeded_orch().await;
         seed_thread_terminals(&orch).await;
 
-        let session = read_terminal(&orch, "cairn://p/th/thread-ux/terminal/smoke2").await;
+        let session = read_terminal(&orch, "cairn://p/th/t/thread-ux/terminal/smoke2").await;
         assert_eq!(session.status, "exited", "{}", session.output);
         assert!(
             session.output.contains("thread-output"),
@@ -1290,7 +1290,7 @@ mod tests {
             session.output
         );
 
-        let task = read_terminal(&orch, "cairn://p/th/thread-ux/task/probe/terminal/build").await;
+        let task = read_terminal(&orch, "cairn://p/th/t/thread-ux/task/probe/terminal/build").await;
         assert_eq!(task.status, "exited", "{}", task.output);
         assert!(task.output.contains("task-output"), "{}", task.output);
         assert!(!task.output.contains("thread-output"), "{}", task.output);
@@ -1359,7 +1359,7 @@ mod task_home_coverage_tests {
     #[test]
     fn root_and_descendant_shorthand_queries_resolve_from_every_home() {
         for home in [
-            "cairn://p/cairn/harness",
+            "cairn://p/cairn/t/harness",
             "cairn://p/cairn/42/1/builder",
             "cairn://p/cairn/42/1/builder/task/probe",
         ] {
@@ -1444,7 +1444,7 @@ mod task_home_coverage_tests {
         let homes = [
             format!("{SAMPLE_NODE}/task/probe"),
             format!("{SAMPLE_NODE}/task/probe/task/inner"),
-            "cairn://p/cairn/design-review/task/probe".to_string(),
+            "cairn://p/cairn/t/design-review/task/probe".to_string(),
         ];
         let failures: Vec<String> = homes
             .iter()

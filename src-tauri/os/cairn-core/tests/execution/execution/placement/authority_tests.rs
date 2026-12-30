@@ -541,7 +541,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     );
     assert_eq!(
         initial.context.direction_source,
-        "cairn://p/p/direction/db/intent/1.current_intent"
+        "cairn://p/p/t/direction/db/intent/1.current_intent"
     );
     write_direction(
         &orch,
@@ -632,7 +632,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
         project_id: "p".into(),
         thread_id: thread_id.clone(),
         principal: PrincipalRef::Agent {
-            node: "cairn://p/p/direction".into(),
+            node: "cairn://p/p/t/direction".into(),
             run_id: None,
         },
     };
@@ -1873,7 +1873,7 @@ async fn approve_direction(orch: &Orchestrator, statement: &str) {
             project_id: "p".into(),
             thread_id: "dir".into(),
             principal: PrincipalRef::Agent {
-                node: "cairn://p/p/direction".into(),
+                node: "cairn://p/p/t/direction".into(),
                 run_id: None,
             },
         },

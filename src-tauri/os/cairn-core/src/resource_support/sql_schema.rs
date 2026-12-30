@@ -430,7 +430,7 @@ struct Catalog {
 
 fn thread_tables_line(count: usize) -> String {
     format!(
-        "{count} tables that threads made (thread_obj_<n>) are listed under their own names in each thread's database: cairn://p/PROJECT/THREAD/db"
+        "{count} tables that threads made (thread_obj_<n>) are listed under their own names in each thread's database: cairn://p/PROJECT/t/THREAD/db"
     )
 }
 

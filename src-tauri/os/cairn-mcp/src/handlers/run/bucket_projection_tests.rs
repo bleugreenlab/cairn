@@ -19,7 +19,7 @@ const PINS: &str = "SELECT COUNT(*) FROM bucket_projection_pins";
 const ROWS: &[u8] = b"projected rows";
 
 fn train() -> Value {
-    json!([{"uri": "cairn://p/proj/devops/buckets/data/train", "as": "inputs"}])
+    json!([{"uri": "cairn://p/proj/t/devops/buckets/data/train", "as": "inputs"}])
 }
 
 fn child(run_id: Option<&str>, payload: Value) -> McpCallbackRequest {

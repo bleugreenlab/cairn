@@ -224,7 +224,7 @@ async fn workspace_general_accepts_a_cross_project_append_after_boot() {
         let mut request = callback_request("write", Some("sender-run"));
         request.payload = serde_json::json!({
             "changes": [{
-                "target": "cairn://p/ws/general/messages",
+                "target": "cairn://p/ws/t/general/messages",
                 "mode": "append",
                 "payload": {"content": "hello workspace"}
             }]
@@ -260,7 +260,7 @@ async fn workspace_general_accepts_a_cross_project_append_after_boot() {
             (
                 "hello workspace".to_string(),
                 "sender-run".to_string(),
-                "cairn://p/proj/sender".to_string(),
+                "cairn://p/proj/t/sender".to_string(),
             ),
         );
     }

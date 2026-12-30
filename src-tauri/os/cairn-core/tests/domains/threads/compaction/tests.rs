@@ -125,7 +125,7 @@ async fn a_rotated_generation_consumes_its_marks_and_leaves_the_rest() {
         &db,
         "j",
         &applied(
-            vec![entry("cairn://p/prj/c1", 0, 3)],
+            vec![entry("cairn://p/prj/t/c1", 0, 3)],
             vec!["c1".to_string()],
         ),
         1_000,
@@ -149,7 +149,7 @@ async fn re_marking_a_consumed_child_does_not_resurrect_it() {
         &db,
         "j",
         &applied(
-            vec![entry("cairn://p/prj/c1", 0, 3)],
+            vec![entry("cairn://p/prj/t/c1", 0, 3)],
             vec!["c1".to_string()],
         ),
         1_000,
@@ -175,15 +175,15 @@ async fn generations_advance_and_the_latest_table_of_contents_wins() {
     persist_generation(
         &db,
         "j",
-        &applied(vec![entry("cairn://p/prj/c1", 0, 3)], vec![]),
+        &applied(vec![entry("cairn://p/prj/t/c1", 0, 3)], vec![]),
         1_000,
     )
     .await
     .unwrap();
     let mut second_compaction = applied(
         vec![
-            entry("cairn://p/prj/c1", 0, 3),
-            entry("cairn://p/prj/c2", 4, 9),
+            entry("cairn://p/prj/t/c1", 0, 3),
+            entry("cairn://p/prj/t/c2", 4, 9),
         ],
         vec![],
     );
@@ -204,8 +204,8 @@ async fn generations_advance_and_the_latest_table_of_contents_wins() {
         2,
         "the newest generation carries the whole table of contents"
     );
-    assert_eq!(entries[0].content_uri, "cairn://p/prj/c1");
-    assert_eq!(entries[1].content_uri, "cairn://p/prj/c2");
+    assert_eq!(entries[0].content_uri, "cairn://p/prj/t/c1");
+    assert_eq!(entries[1].content_uri, "cairn://p/prj/t/c2");
     assert_eq!(entries[1].start_block, 4);
 }
 
@@ -220,7 +220,7 @@ async fn a_generation_whose_rotation_never_landed_leaves_the_retry_fully_armed()
         &db,
         "j",
         &applied(
-            vec![entry("cairn://p/prj/c1", 0, 3)],
+            vec![entry("cairn://p/prj/t/c1", 0, 3)],
             vec!["c1".to_string()],
         ),
         1_000,
@@ -250,7 +250,7 @@ async fn a_generation_whose_rotation_never_landed_leaves_the_retry_fully_armed()
         &db,
         "j",
         &applied(
-            vec![entry("cairn://p/prj/c1", 0, 3)],
+            vec![entry("cairn://p/prj/t/c1", 0, 3)],
             vec!["c1".to_string()],
         ),
         2_000,

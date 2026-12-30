@@ -92,11 +92,11 @@ mod tests {
 
     #[test]
     fn binding_target_round_trips_canonical_vocabulary() {
-        for uri in ["cairn://p/cairn/general", "cairn://p/cairn/4006"] {
+        for uri in ["cairn://p/cairn/t/general", "cairn://p/cairn/4006"] {
             assert_eq!(BindingTarget::parse(uri).unwrap().uri(), uri);
         }
         assert!(BindingTarget::parse("cairn:~/general").is_err());
-        assert!(BindingTarget::parse("cairn://p/cairn/general/messages").is_err());
+        assert!(BindingTarget::parse("cairn://p/cairn/t/general/messages").is_err());
     }
 
     #[test]

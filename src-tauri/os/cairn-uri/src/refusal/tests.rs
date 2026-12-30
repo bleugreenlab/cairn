@@ -153,6 +153,8 @@ fn a_marked_thread_address_names_its_own_fault() {
     for (uri, segment) in [
         ("cairn://p/cairn/t/Bad_Name/chat", "Bad_Name"),
         ("cairn://p/cairn/t/general/images/zero", "zero"),
+        ("cairn://p/cairn/general/images/zero", "zero"),
+        ("cairn://p/cairn/general/latency/attachments/x", "x"),
     ] {
         assert_eq!(
             malformed(classify_uri(uri)),

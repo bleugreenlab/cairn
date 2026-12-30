@@ -974,7 +974,7 @@ mod tests {
             let thread_send = agent_message::enqueue(
                 db,
                 &destination(provider_id).parse().unwrap(),
-                "cairn://p/cairn/last",
+                "cairn://p/cairn/t/last",
                 None,
                 "From the thread",
                 None,
@@ -992,7 +992,7 @@ mod tests {
             db.execute(
                 "INSERT INTO channel_outbound
                  (id, channel, kind, binding_ref, conversation, provider_guid, rendered_text, rendering, status, created_at, sent_at)
-                 VALUES ('other', ?1, 'message', 'message:other:cairn://p/cairn/first', 'other', 'node-guid', 'x', 'text', 'sent', 3, 3),
+                 VALUES ('other', ?1, 'message', 'message:other:cairn://p/cairn/t/first', 'other', 'node-guid', 'x', 'text', 'sent', 3, 3),
                         ('legacy', ?2, 'permission', 'legacy', 'operator', 'perm', 'allow?', 'text', 'sent', 4, 4)",
                 (other.to_string(), provider_id.to_string()),
             ).await.unwrap();
@@ -1037,7 +1037,7 @@ mod tests {
 
             db.execute(
                 "INSERT INTO operator_messages (id, project_id, sender_home, sender_job_id, via, content, created_at)
-                 VALUES ('old', 'p', 'cairn://p/cairn/first', 'j-sender', ?1, 'Historical text', 1)",
+                 VALUES ('old', 'p', 'cairn://p/cairn/t/first', 'j-sender', ?1, 'Historical text', 1)",
                 (provider_id,),
             ).await.unwrap();
             db.execute(
@@ -1197,7 +1197,7 @@ mod tests {
                 typed,
                 admitted.map(|(_, _, body, home, mention)| (
                     body.to_string(),
-                    format!("cairn://p/cairn/{home}"),
+                    format!("cairn://p/cairn/t/{home}"),
                     ledger::InboundAddress::Typed(mention.into()),
                 ))
             );
@@ -1249,7 +1249,7 @@ mod tests {
         let id = agent_message::enqueue(
             db,
             &destination(router.provider_id).parse().unwrap(),
-            "cairn://p/cairn/closed",
+            "cairn://p/cairn/t/closed",
             None,
             "From the closed thread",
             None,
@@ -1286,7 +1286,7 @@ mod tests {
         assert_eq!(sends.len(), 2);
         assert!(sends
             .iter()
-            .all(|send| send.text.contains("cairn://p/cairn/closed")));
+            .all(|send| send.text.contains("cairn://p/cairn/t/closed")));
     }
 
     #[tokio::test]

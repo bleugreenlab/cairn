@@ -171,7 +171,7 @@ pub(crate) const MODELS_DECIDE_RUN_TARGET: RunTargetSpec = RunTargetSpec {
         MODELS_DECIDE_IMAGES,
         MODELS_DECIDE_ADAPTER,
     ],
-    example: r#"run({commands:[{target:"cairn://models/decide",payload:{args_json:{model:"MODEL",input:"...",questions:[{name:"a",type:"predicate",instructions:"...",adapter:"cairn://p/PROJECT/THREAD/buckets/adapters/gate-a"},{name:"b",type:"predicate",instructions:"...",adapter:"cairn://p/PROJECT/THREAD/buckets/adapters/gate-b"}]}}}]})"#,
+    example: r#"run({commands:[{target:"cairn://models/decide",payload:{args_json:{model:"MODEL",input:"...",questions:[{name:"a",type:"predicate",instructions:"...",adapter:"cairn://p/PROJECT/t/THREAD/buckets/adapters/gate-a"},{name:"b",type:"predicate",instructions:"...",adapter:"cairn://p/PROJECT/t/THREAD/buckets/adapters/gate-b"}]}}}]})"#,
 };
 
 const MODELS_EMBED_MODEL: KeySpec = KeySpec::new(

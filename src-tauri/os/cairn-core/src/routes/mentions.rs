@@ -60,7 +60,7 @@ mod tests {
             vec![
                 "cairn://p/cairn/42",
                 "cairn://posts/7",
-                "cairn://p/cairn/harness"
+                "cairn://p/cairn/t/harness"
             ]
         );
         assert!(
@@ -93,7 +93,10 @@ mod tests {
                 "ask cairn/harness/latency, then cairn/harness, not cairn/harness/missing"
             )
             .await,
-            vec!["cairn://p/cairn/harness/latency", "cairn://p/cairn/harness"]
+            vec![
+                "cairn://p/cairn/t/harness/latency",
+                "cairn://p/cairn/t/harness"
+            ]
         );
         assert_eq!(
             structural_mentions(
@@ -101,7 +104,10 @@ mod tests {
                 "cairn://p/cairn/t/harness, cairn/harness, cairn/t/harness/latency, cairn/issues"
             )
             .await,
-            vec!["cairn://p/cairn/harness", "cairn://p/cairn/harness/latency"]
+            vec![
+                "cairn://p/cairn/t/harness",
+                "cairn://p/cairn/t/harness/latency"
+            ]
         );
     }
 }

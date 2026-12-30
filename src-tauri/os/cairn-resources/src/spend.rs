@@ -390,7 +390,7 @@ mod tests {
             vec![grandchild, own],
         );
         let session = node(
-            "cairn://p/PRJ/models#own",
+            "cairn://p/PRJ/t/models#own",
             SpendNodeKind::Own,
             "thread session",
             Some("PRJ"),
@@ -399,7 +399,7 @@ mod tests {
         );
         let roots = vec![
             node(
-                "cairn://p/PRJ/models",
+                "cairn://p/PRJ/t/models",
                 SpendNodeKind::Thread,
                 "PRJ/models",
                 Some("PRJ"),
@@ -407,7 +407,7 @@ mod tests {
                 vec![child, session],
             ),
             node(
-                "cairn://p/PRJ/general",
+                "cairn://p/PRJ/t/general",
                 SpendNodeKind::Thread,
                 "PRJ/general",
                 Some("PRJ"),
@@ -415,7 +415,7 @@ mod tests {
                 vec![],
             ),
             node(
-                "cairn://p/TWO/general",
+                "cairn://p/TWO/t/general",
                 SpendNodeKind::Thread,
                 "TWO/general",
                 Some("TWO"),
@@ -451,7 +451,7 @@ mod tests {
         let one: SpendNode =
             serde_json::from_str(&rendered(&[("format", "json"), ("thread", "models")]).unwrap())
                 .expect("json node");
-        assert_eq!(one.id, "cairn://p/PRJ/models");
+        assert_eq!(one.id, "cairn://p/PRJ/t/models");
         assert_eq!(one.children[0].children[0].label, "#2 Grandchild");
     }
 

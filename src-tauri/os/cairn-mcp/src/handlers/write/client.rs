@@ -207,7 +207,7 @@ mod tests {
             |item: &ChangeItem, may_post: bool| item_refusal(&origin, 0, item, may_post, "none");
         let content = serde_json::json!({"content": "hello"});
         for target in [
-            "cairn://p/cairn/general/messages",
+            "cairn://p/cairn/t/general/messages",
             "cairn://p/cairn/8011/messages",
             "cairn://p/cairn/8011/1/builder/messages",
             "cairn://p/cairn/8011/1/builder/task/explore/messages",
@@ -233,7 +233,7 @@ mod tests {
         );
         outside("cairn://p/cairn/8011", ChangeMode::Append, content.clone());
         outside(
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
             ChangeMode::Append,
             content.clone(),
         );
@@ -257,7 +257,7 @@ mod tests {
             assert!(refusal.contains(&format!("instead of {form}. This item did not apply.")));
         }
 
-        let thread = "cairn://p/cairn/general/messages";
+        let thread = "cairn://p/cairn/t/general/messages";
         for key in ["cc", "escalate", "urgency"] {
             let value = match key {
                 "cc" => serde_json::json!(["cairn://p/cairn/8011/1/builder"]),
@@ -273,7 +273,7 @@ mod tests {
         let node = "cairn://p/cairn/8011/1/builder/messages";
         for (written, key, value) in [
             ("URGENCY", "urgency", serde_json::json!("interrupt")),
-            ("Cc", "cc", serde_json::json!(["cairn://p/cairn/general"])),
+            ("Cc", "cc", serde_json::json!(["cairn://p/cairn/t/general"])),
             ("ESCALATE", "escalate", serde_json::json!(true)),
         ] {
             let payload = serde_json::json!({"content": "hi", written: value});
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn a_misspelt_key_is_read_the_way_an_agents_is() {
         let origin = origin();
-        let target = "cairn://p/cairn/general/messages";
+        let target = "cairn://p/cairn/t/general/messages";
         let agents = |payload: serde_json::Value| {
             let mut read = item(target, ChangeMode::Append, payload);
             let verdict =

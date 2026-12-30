@@ -1271,7 +1271,7 @@ mod tests {
         let node = cairn_uri::parse_uri("cairn://p/p/12/1/builder/terminal/dev").unwrap();
         assert_eq!(ExpiryBasis::for_resource(&node), ExpiryBasis::Resolution);
         let thread = cairn_uri::delegate_thread_descendant(
-            cairn_uri::parse_uri("cairn://p/p/thread-ux/terminal/dev").unwrap(),
+            cairn_uri::parse_uri("cairn://p/p/t/thread-ux/terminal/dev").unwrap(),
         )
         .unwrap();
         assert_eq!(ExpiryBasis::for_resource(&thread), ExpiryBasis::Exit);

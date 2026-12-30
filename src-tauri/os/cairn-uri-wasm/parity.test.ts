@@ -61,16 +61,16 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
     expect(grammar.parse(`${encoded}/1`)).toBeUndefined();
   });
 
-  test("a thread address marked with /t/ reads as its flat form", () => {
-    const flat = "cairn://p/cairn/design-review";
-    const threads = fixture.samples.filter((sample) => sample.uri.startsWith(flat));
+  test("a flat thread address reads as its /t/ form", () => {
+    const marked = "cairn://p/cairn/t/design-review";
+    const threads = fixture.samples.filter((sample) => sample.uri.startsWith(marked));
     expect(threads.length).toBeGreaterThan(20);
     for (const sample of threads) {
-      const marked = sample.uri.replace(flat, "cairn://p/cairn/t/design-review");
-      expect(grammar.parse(marked), marked).toBe(sample.parse);
-      expect(grammar.surface(marked), marked).toBe(sample.surface);
-      expect(grammar.canonical(marked), marked).toBe(sample.canonical);
-      expect(grammar.home(marked) ?? null, marked).toBe(sample.home);
+      const flat = sample.uri.replace(marked, "cairn://p/cairn/design-review");
+      expect(grammar.parse(flat), flat).toBe(sample.parse);
+      expect(grammar.surface(flat), flat).toBe(sample.surface);
+      expect(grammar.canonical(flat), flat).toBe(sample.canonical);
+      expect(grammar.home(flat) ?? null, flat).toBe(sample.home);
     }
   });
 

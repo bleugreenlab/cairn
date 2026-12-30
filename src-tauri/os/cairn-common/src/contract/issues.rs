@@ -129,7 +129,7 @@ pub(crate) const PROJECT_THREADS_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_DB_SCHEMA_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDbSchema,
-    uri_template: "cairn://p/{project}/{name}/db/schema",
+    uri_template: "cairn://p/{project}/t/{name}/db/schema",
     name: "Thread database schema",
     description: "Generated, read-only SQL source for this thread database. It includes tables, indexes, triggers, views, and other schema objects in deterministic order, with Cairn-owned and agent-owned objects identified explicitly. Schema mutations continue through SQL writes to the thread database; this projection is not a second mutation authority.",
     read_projections: NO_PROJECTIONS,
@@ -144,9 +144,9 @@ pub(crate) const THREAD_DB_SCHEMA_CONTRACT: ResourceContract = ResourceContract 
 
 pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadChildren,
-    uri_template: "cairn://p/{project}/{thread}/threads",
+    uri_template: "cairn://p/{project}/t/{thread}/threads",
     name: "Child threads",
-    description: "A top-level thread's child threads (tenet 1510), one level deep. Each is a thread in every respect (its own session, record, database, pages, services and wakes) addressed beneath its parent at cairn://p/{project}/{thread}/{child}, working inside the parent's charter and reporting to it: its headlines, questions and failed turns reach the parent, not the operator. Read it for each open child's charter, open questions, open issues and live headlines. Append to create one: only the parent thread itself may, from its session or a task it spawned; any other writer, including one acting for no thread, is refused, so the operator asks the parent. A child has no child threads, so a child's own address has no `threads` collection. Close a child by patching it with {status:\"closed\"}; closing the parent closes its children, and reopening the parent leaves them closed.",
+    description: "A top-level thread's child threads (tenet 1510), one level deep. Each is a thread in every respect (its own session, record, database, pages, services and wakes) addressed beneath its parent at cairn://p/{project}/t/{thread}/{child}, working inside the parent's charter and reporting to it: its headlines, questions and failed turns reach the parent, not the operator. Read it for each open child's charter, open questions, open issues and live headlines. Append to create one: only the parent thread itself may, from its session or a task it spawned; any other writer, including one acting for no thread, is refused, so the operator asks the parent. A child has no child threads, so a child's own address has no `threads` collection. Close a child by patching it with {status:\"closed\"}; closing the parent closes its children, and reopening the parent leaves them closed.",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -181,7 +181,7 @@ pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_QUEUE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadQueue,
-    uri_template: "cairn://p/{project}/{thread}/queue",
+    uri_template: "cairn://p/{project}/t/{thread}/queue",
     name: "Thread queue",
     description: "This thread's filtered slice of the runner's single queue: the same global positions, order and plain states. Read-only; change the canonical queue at cairn:@/queue with move, park or unpark.",
     read_projections: NO_PROJECTIONS,
@@ -192,7 +192,7 @@ pub(crate) const THREAD_QUEUE_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_DB_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDb,
-    uri_template: "cairn://p/{project}/{name}/db",
+    uri_template: "cairn://p/{project}/t/{name}/db",
     name: "Thread database",
     description: "This thread's own durable SQL store: a private database that survives compaction, session teardown, and executor placement. SQL is the whole grammar — CREATE TABLE declares the schema. Read it bare for a compact schema overview (tables, columns with types, each table's max rowid as a size that costs a seek rather than a count, index counts), or with ?sql= (SELECT / read-only WITH / EXPLAIN / schema PRAGMA) — from any thread, by canonical URI. There is no per-task database: cairn:~/db from a spawned task resolves to this owning thread's store. Only the owning thread (and tasks it spawned) may write SQL or grant and revoke row writes on named agent-owned tables to an issue in the same project. Every node of that issue, including its tasks, may write those rows until revocation or issue resolution; reopening does not revive a grant. Granted writes are attributed to their node, and the bare overview lists live grants. The operator, through a page the thread owns or the app's database browser, may write rows. Every store is born with the thread's record, two tables whose shape is Cairn's and whose rows are the thread's: intent (one row at /db/intent/1) and journal (a kinded running record); the compaction seed renders both (cairn://skills/thread-db). The thread's own tables never enter the seed, which carries a one-line census of them instead. Thread-store rows are not exported.",
     read_projections: &[
@@ -269,7 +269,7 @@ pub(crate) const DB_ROW_PROJECTIONS: &[ProjectionSpec] = &[ProjectionSpec {
 
 pub(crate) const THREAD_DB_TABLE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDbTable,
-    uri_template: "cairn://p/{project}/{name}/db/{table}",
+    uri_template: "cairn://p/{project}/t/{name}/db/{table}",
     name: "Thread database table",
     description: "The rows of one table in this thread's database, each addressed by its own row URI when the table has a single-column primary key. Read with where= filters, ordering, and paging. Append a column map to insert a row, and the reply carries the new row's URI (a generated key included); append {rows:[...]} to insert up to 1000 in one transaction, the reply naming each row in order; add upsert:true to update a row's given columns, leaving the rest, when its primary key already exists. Patch or delete the collection with where= in the target to change every matching row; the reply carries the count, and without where= the write is refused. On a child thread's headlines, its parent patches {seen:{through:N}} (no where=) to mark them read through headline N; that cursor is the parent's own, and the operator's reading never moves it. The affordance block lists the live columns, types, nullability, and primary key. The segment `schema` is reserved: read a table named `schema` with ?sql= or the database's ?table=schema.",
     read_projections: DB_TABLE_PROJECTIONS,
@@ -309,7 +309,7 @@ pub(crate) const THREAD_DB_TABLE_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_DB_ROW_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDbRow,
-    uri_template: "cairn://p/{project}/{name}/db/{table}/{pk}",
+    uri_template: "cairn://p/{project}/t/{name}/db/{table}/{pk}",
     name: "Thread database row",
     description: "One row of a thread database table, addressed by its single-column primary key. Patch a column map to update it, or replace text in place in one column with {old_string, new_string, field?, replace_all?} (field defaults to the table's only non-key TEXT column, or among several to the one whose text contains old_string; these are operation keys unless the table has a column named old_string); delete to remove it. On a headlines row, {retire:true} sets until to now. The primary key is the row's address and is not patchable. A table with a composite or absent primary key has no row URIs; read its rows with ?sql= or the collection's where= filter.",
     read_projections: DB_ROW_PROJECTIONS,
@@ -341,7 +341,7 @@ pub(crate) const THREAD_DB_ROW_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Thread,
-    uri_template: "cairn://p/{project}/{name}",
+    uri_template: "cairn://p/{project}/t/{name}",
     name: "Thread",
     description: "A first-class thread overview: its live children (unresolved, most recently active first, with live detail) and a count of resolved ones (merged, closed, done) with the address that lists them, then those same children's branches' literal head/base and bounded ahead/behind counts (≥ means capped; unresolved ancestry is unknown). Reading never prepares branches or acquires a checkout. Its session owns the same job-scoped resources an execution node does, addressed beneath the thread name: /chat, /queue (this thread's slice of the run queue; reorder at cairn:@/queue), /todos, /tasks, /task/{task}, /messages, /wakes, /questions, /permissions, /terminal/{slug}, /browser, /repl/{slug}, /calls, /agent-calls, /progress, /symbols, /db, /pages, /services, /checks (the check requests it filed; append one with {suite, revision}, the revision required). The session has no branch. Branch-shaped resources (diff, changed, rebase) do not apply to the thread session itself.",
     read_projections: &[ProjectionSpec {
@@ -386,12 +386,12 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
             ],
             authority: Authority::Anyone,
             label: "patch, move or stop thread",
-            example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"patch\",payload:{action:\"stop\"}}]}) | set the placement default: write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{os:\"linux\"}}}]})",
+            example: "write({changes:[{target:\"cairn://p/PROJECT/t/NAME\",mode:\"patch\",payload:{action:\"stop\"}}]}) | set the placement default: write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{os:\"linux\"}}}]})",
         },
         MutationSpec {
             authority: Authority::Anyone,
             label: "append thread message",
-            example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"append\",payload:{content:\"...\"}}]})",
+            example: "write({changes:[{target:\"cairn://p/PROJECT/t/NAME\",mode:\"append\",payload:{content:\"...\"}}]})",
             ..MESSAGE_APPEND
         },
         MutationSpec {
@@ -400,7 +400,7 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
             optional: &[],
             authority: Authority::Anyone,
             label: "delete thread",
-            example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"delete\"}]})",
+            example: "write({changes:[{target:\"cairn://p/PROJECT/t/NAME\",mode:\"delete\"}]})",
         },
     ],
 };

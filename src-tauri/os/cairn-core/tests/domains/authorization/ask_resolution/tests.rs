@@ -111,6 +111,17 @@ fn stored_winner(surface: &str, provider: &str, conversation: &str, actor: &str)
 }
 
 #[test]
+fn an_answer_claimed_under_the_flat_spelling_belongs_to_the_same_thread() {
+    let actor = |node: &str| format!(r#"{{"kind":"agent","node":"{node}","run_id":"r"}}"#);
+    let winner = stored_winner("resource_patch", "", "", &actor("cairn://p/cairn/general"));
+    assert!(winner.won_by(&actor("cairn://p/cairn/t/general")));
+    assert!(!winner.won_by(&actor("cairn://p/cairn/t/general/latency")));
+    assert!(!winner.won_by(""));
+    let channel = stored_winner("channel_reply", "telegram", "chat", "sender:1");
+    assert!(channel.won_by("sender:1") && !channel.won_by("sender:2"));
+}
+
+#[test]
 fn direct_lease_winner_executes_with_stored_claim_winner_provenance() {
     let provenance = stored_winner(
         "channel_reply",

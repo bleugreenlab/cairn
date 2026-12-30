@@ -2,6 +2,7 @@ mod accessors;
 pub mod bucket;
 mod build;
 mod executor_name;
+mod identity;
 mod kind;
 mod label;
 pub mod legacy;
@@ -23,6 +24,9 @@ mod types;
 
 pub use build::*;
 pub use executor_name::normalize_executor_name;
+pub use identity::{
+    address_spellings, canonical_home, home_spellings, is_agent_home, same_address, same_home,
+};
 pub use kind::ResourceKind;
 pub use label::LabelContext;
 pub use library_kind::LibraryKind;

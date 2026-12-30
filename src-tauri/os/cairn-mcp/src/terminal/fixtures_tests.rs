@@ -450,7 +450,7 @@ pub(super) async fn seed_live_turn(db: &LocalDb) {
     .unwrap();
 }
 
-pub(super) const THREAD_TERMINAL_URI: &str = "cairn://p/p/thread-ux/terminal/origin-watch";
+pub(super) const THREAD_TERMINAL_URI: &str = "cairn://p/p/t/thread-ux/terminal/origin-watch";
 
 pub(super) async fn seed_live_thread(db: &LocalDb) -> String {
     db.execute_script(

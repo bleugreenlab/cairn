@@ -21,9 +21,9 @@ pub(crate) async fn seeded() -> (Orchestrator, Arc<CapturingEmitter>) {
 }
 
 fn owner_run(target: &str) -> &'static str {
-    if target.starts_with("cairn://p/prj/roadmap/") {
+    if target.starts_with("cairn://p/prj/t/roadmap/") {
         "roadmap-run"
-    } else if target.starts_with("cairn://p/prj/devops/") {
+    } else if target.starts_with("cairn://p/prj/t/devops/") {
         "devops-run"
     } else {
         "node-run"
@@ -93,16 +93,16 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
         run_id: Some("roadmap-run".to_string()),
         tool: "write".to_string(),
         payload: json!({"changes": [
-            {"target": "cairn://p/prj/roadmap/db/journal", "mode": "append",
+            {"target": "cairn://p/prj/t/roadmap/db/journal", "mode": "append",
              "payload": {"kind": "decision", "body": "Kept the cap"}},
-            {"target": "cairn://p/prj/roadmap/db/journal", "mode": "decision",
+            {"target": "cairn://p/prj/t/roadmap/db/journal", "mode": "decision",
              "payload": {"note": "The mode was a kind"}},
-            {"target": "cairn://p/prj/roadmap/db/headlines", "mode": "append",
+            {"target": "cairn://p/prj/t/roadmap/db/headlines", "mode": "append",
              "payload": {"line": "word ".repeat(60), "ref": "cairn://p/prj/7"}},
-            {"target": "cairn://p/prj/roadmap/db/headlines", "mode": "append",
+            {"target": "cairn://p/prj/t/roadmap/db/headlines", "mode": "append",
              "payload": {"line": format!("{}Padded headline", "\n".repeat(300)),
                          "ref": "cairn://p/prj/7"}},
-            {"target": "cairn://p/prj/roadmap/pages/board", "mode": "create",
+            {"target": "cairn://p/prj/t/roadmap/pages/board", "mode": "create",
              "payload": page(json!({"\"index.js\"": "export default () => null;"}))}
         ]}),
         ..request()
@@ -124,7 +124,7 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
         summaries[4]
     );
     let board: Value =
-        serde_json::from_str(&read(&orch, "cairn://p/prj/roadmap/pages/board?format=json").await)
+        serde_json::from_str(&read(&orch, "cairn://p/prj/t/roadmap/pages/board?format=json").await)
             .unwrap();
     assert_eq!(
         board["files"],
@@ -136,7 +136,7 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
         async move {
             let rendered = read(
                 orch,
-                &format!("cairn://p/prj/roadmap/db/{table}?format=json"),
+                &format!("cairn://p/prj/t/roadmap/db/{table}?format=json"),
             )
             .await;
             let document: Value = serde_json::Deserializer::from_str(&rendered)
@@ -199,7 +199,7 @@ async fn actor_rows(orch: &Orchestrator, uri: &str) -> Vec<(String, String, Stri
 #[tokio::test]
 async fn a_page_declaring_manifest_network_is_refused_at_write_naming_services() {
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write(
         &orch,
         uri,
@@ -217,7 +217,7 @@ async fn a_page_declaring_manifest_network_is_refused_at_write_naming_services()
 #[tokio::test]
 async fn only_the_owning_thread_or_the_drafts_own_node_writes_a_page() {
     let (orch, _) = seeded().await;
-    let thread_page = "cairn://p/prj/roadmap/pages/board";
+    let thread_page = "cairn://p/prj/t/roadmap/pages/board";
 
     cairn_resources::testing::mutations::dispatch_resource_change(
         &orch,
@@ -240,7 +240,7 @@ async fn only_the_owning_thread_or_the_drafts_own_node_writes_a_page() {
     write_as(
         &orch,
         "roadmap-run",
-        "cairn://p/prj/devops/pages/board",
+        "cairn://p/prj/t/devops/pages/board",
         page(index_js()),
     )
     .await
@@ -268,7 +268,7 @@ async fn a_named_lookup_on_the_current_session_finds_a_page_an_earlier_session_w
     let (orch, _) = seeded().await;
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/board",
+        "cairn://p/prj/t/roadmap/pages/board",
         ChangeMode::Create,
         page(json!({"index.js": "v1"})),
     )
@@ -285,7 +285,7 @@ async fn a_named_lookup_on_the_current_session_finds_a_page_an_earlier_session_w
         .unwrap();
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/other",
+        "cairn://p/prj/t/roadmap/pages/other",
         ChangeMode::Create,
         page(json!({"index.js": "x"})),
     )
@@ -313,7 +313,7 @@ async fn a_named_lookup_on_the_current_session_finds_a_page_an_earlier_session_w
 #[tokio::test]
 async fn a_thread_page_continues_its_chain_across_a_new_session_job() {
     let (orch, emitter) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write(
         &orch,
         uri,
@@ -392,7 +392,7 @@ async fn an_invalid_write_stores_nothing_and_mints_no_session() {
     }
     write(
         &orch,
-        "cairn://p/prj/devops/pages/board",
+        "cairn://p/prj/t/devops/pages/board",
         ChangeMode::Create,
         json!({"title": "t", "files": {"app.js": ""}}),
     )
@@ -426,7 +426,7 @@ async fn a_draft_renders_on_its_node_and_only_promoted_thread_pages_are_indexed(
 
     write(
         &orch,
-        "cairn://p/prj/devops/pages/release-board",
+        "cairn://p/prj/t/devops/pages/release-board",
         ChangeMode::Create,
         json!({"title": "Release board", "description": "Versions and merges", "files": index_js(), "promoted": true}),
     )
@@ -434,7 +434,7 @@ async fn a_draft_renders_on_its_node_and_only_promoted_thread_pages_are_indexed(
     .unwrap();
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/scratch",
+        "cairn://p/prj/t/roadmap/pages/scratch",
         ChangeMode::Create,
         json!({"title": "Scratch", "files": index_js()}),
     )
@@ -442,7 +442,7 @@ async fn a_draft_renders_on_its_node_and_only_promoted_thread_pages_are_indexed(
     .unwrap();
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/retired",
+        "cairn://p/prj/t/roadmap/pages/retired",
         ChangeMode::Create,
         json!({"title": "Retired", "files": index_js(), "promoted": true}),
     )
@@ -450,7 +450,7 @@ async fn a_draft_renders_on_its_node_and_only_promoted_thread_pages_are_indexed(
     .unwrap();
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/retired",
+        "cairn://p/prj/t/roadmap/pages/retired",
         ChangeMode::Patch,
         json!({"promoted": false}),
     )
@@ -464,7 +464,7 @@ async fn a_draft_renders_on_its_node_and_only_promoted_thread_pages_are_indexed(
     let board = &pages[0];
     assert_eq!(board.name, "release-board");
     assert_eq!(board.thread_name, "devops");
-    assert_eq!(board.uri, "cairn://p/prj/devops/pages/release-board");
+    assert_eq!(board.uri, "cairn://p/prj/t/devops/pages/release-board");
     assert_eq!(board.description.as_deref(), Some("Versions and merges"));
     let wire = serde_json::to_value(board).unwrap();
     for key in [
@@ -520,7 +520,7 @@ async fn a_generic_artifact_write_cannot_create_a_page() {
 fn read_request(paths: &[&str], purpose: PageReadPurpose) -> PageReadRequest {
     PageReadRequest {
         project_id: "p".into(),
-        page: "cairn://p/prj/roadmap/pages/board".into(),
+        page: "cairn://p/prj/t/roadmap/pages/board".into(),
         version: 1,
         paths: paths.iter().map(|p| p.to_string()).collect(),
         include_bodies: true,
@@ -677,7 +677,7 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
         serde_json::from_str(response["result"].as_str().unwrap()).unwrap();
     assert_eq!(
         envelope.segments[0].uri,
-        "cairn://p/prj/roadmap/db/attempts?format=json"
+        "cairn://p/prj/t/roadmap/db/attempts?format=json"
     );
     let bodies = envelope.bodies.unwrap();
     assert!(bodies[0].trim_start().starts_with('{'), "{}", bodies[0]);
@@ -751,10 +751,10 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
 #[tokio::test]
 async fn an_inline_page_queries_rows_with_live_scopes_without_storing_a_page() {
     let (orch, _) = seeded().await;
-    let thread = "cairn://p/prj/roadmap";
+    let thread = "cairn://p/prj/t/roadmap";
     write(
         &orch,
-        "cairn://p/prj/roadmap/db",
+        "cairn://p/prj/t/roadmap/db",
         ChangeMode::Patch,
         json!({"sql": "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT)"}),
     )
@@ -762,7 +762,7 @@ async fn an_inline_page_queries_rows_with_live_scopes_without_storing_a_page() {
     .unwrap();
     write(
         &orch,
-        "cairn://p/prj/roadmap/db/attempts",
+        "cairn://p/prj/t/roadmap/db/attempts",
         ChangeMode::Append,
         json!({"problem": "two-sum"}),
     )
@@ -799,8 +799,8 @@ async fn an_inline_page_queries_rows_with_live_scopes_without_storing_a_page() {
     );
 
     for target in [
-        "cairn://p/prj/roadmap/chat",
-        "cairn://p/other/roadmap/db/attempts",
+        "cairn://p/prj/t/roadmap/chat",
+        "cairn://p/other/t/roadmap/db/attempts",
         "cairn://db?sql=SELECT * FROM runs",
     ] {
         assert!(
@@ -821,8 +821,8 @@ async fn an_inline_page_queries_rows_with_live_scopes_without_storing_a_page() {
     }
     for (project, home) in [
         ("other", thread),
-        ("p", "cairn://p/prj/missing"),
-        ("p", "cairn://p/prj/roadmap/db"),
+        ("p", "cairn://p/prj/t/missing"),
+        ("p", "cairn://p/prj/t/roadmap/db"),
     ] {
         assert!(
             matches!(
@@ -886,7 +886,7 @@ async fn an_inline_page_save_is_atomic_create_only_and_reopens_as_a_thread_page(
     .await
     .unwrap();
 
-    let thread = "cairn://p/prj/roadmap/release-notes";
+    let thread = "cairn://p/prj/t/roadmap/release-notes";
     let preview = inline_page_read(
         &orch,
         "p",
@@ -995,7 +995,7 @@ async fn a_page_read_carries_a_body_past_the_agent_budget_whole() {
     let (orch, _) = seeded().await;
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/board",
+        "cairn://p/prj/t/roadmap/pages/board",
         ChangeMode::Create,
         page(index_js()),
     )
@@ -1055,7 +1055,7 @@ async fn a_page_read_carries_a_large_target_without_a_size_refusal() {
 #[tokio::test]
 async fn page_log_event_records_against_an_existing_version_only() {
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write(&orch, uri, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
@@ -1087,9 +1087,9 @@ async fn page_log_event_records_against_an_existing_version_only() {
     assert!(matches!(missing, PageCallError::BadRequest(_)));
 }
 
-const WRITE_PAGE: &str = "cairn://p/prj/roadmap/pages/board";
+const WRITE_PAGE: &str = "cairn://p/prj/t/roadmap/pages/board";
 
-pub(crate) const ATTEMPTS: &str = "cairn://p/prj/roadmap/db/attempts";
+pub(crate) const ATTEMPTS: &str = "cairn://p/prj/t/roadmap/db/attempts";
 
 pub(crate) fn operator() -> PageOperator {
     use cairn_common::identity::{
@@ -1133,7 +1133,7 @@ pub(crate) async fn seeded_for_writes() -> (Orchestrator, Arc<CapturingEmitter>)
     let (orch, emitter) = seeded().await;
     write(
         &orch,
-        "cairn://p/prj/roadmap/db",
+        "cairn://p/prj/t/roadmap/db",
         ChangeMode::Patch,
         json!({"sql": "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT NOT NULL, code TEXT, result TEXT, created_at INTEGER); CREATE TABLE other(id INTEGER PRIMARY KEY, x TEXT)"}),
     )
@@ -1228,7 +1228,7 @@ async fn a_page_write_inserts_a_row_attributed_to_the_operator_through_the_page(
     assert_eq!(actor["kind"], "desktop_operator");
     assert_eq!(
         actor["instrument"],
-        json!({"page": WRITE_PAGE, "version": 1, "owner": "cairn://p/prj/roadmap"})
+        json!({"page": WRITE_PAGE, "version": 1, "owner": "cairn://p/prj/t/roadmap"})
     );
 
     let journal = orch
@@ -1263,7 +1263,7 @@ async fn a_page_write_inserts_a_row_attributed_to_the_operator_through_the_page(
     );
     assert_eq!(
         principal["instrument"],
-        json!({"kind": "page", "page": WRITE_PAGE, "version": 1, "owner": "cairn://p/prj/roadmap"})
+        json!({"kind": "page", "page": WRITE_PAGE, "version": 1, "owner": "cairn://p/prj/t/roadmap"})
     );
     assert!(actor.as_deref().unwrap().contains("device-1"));
     assert!(appearance
@@ -1318,7 +1318,7 @@ async fn a_page_write_outside_its_manifest_is_refused_whole_and_logged() {
             "manifest.writes",
         ),
         (
-            json!({"changes": [{"target": "cairn://p/prj/devops/db/attempts", "mode": "append", "payload": {}}]}),
+            json!({"changes": [{"target": "cairn://p/prj/t/devops/db/attempts", "mode": "append", "payload": {}}]}),
             "manifest.writes",
         ),
         (
@@ -1401,11 +1401,11 @@ async fn a_page_appends_many_rows_and_deletes_the_rows_a_where_names() {
         "{announced:?}"
     );
 
-    let marked = ATTEMPTS.replacen("cairn://p/prj/", "cairn://p/prj/t/", 1);
+    let flat = ATTEMPTS.replacen("/t/", "/", 1);
     let response = page_write(
         &orch,
         &write_request(json!({"changes": [
-            {"target": format!("{marked}?where=problem=a"), "mode": "patch", "payload": {"result": "again"}}
+            {"target": format!("{flat}?where=problem=a"), "mode": "patch", "payload": {"result": "again"}}
         ]})),
         &operator(),
     )
@@ -1487,7 +1487,7 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
             .find(|thread| thread.name == "roadmap")
             .unwrap()
             .id,
-        owner: "cairn://p/prj/roadmap".to_string(),
+        owner: "cairn://p/prj/t/roadmap".to_string(),
         project_id: "p".to_string(),
         actor: operator.actor.clone(),
         appearance: operator.appearance.clone(),
@@ -1512,10 +1512,10 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
         json!({"target": "cairn://p/prj/tenets/1", "mode": "patch", "payload": {"verdict": "approved"}}),
         json!({"target": "cairn://settings", "mode": "patch", "payload": {"models": {}}}),
         json!({"target": "cairn://agents/build", "mode": "patch", "payload": {"description": "x"}}),
-        json!({"target": "cairn://p/prj/roadmap/db", "mode": "patch", "payload": {"sql": "DELETE FROM attempts"}}),
+        json!({"target": "cairn://p/prj/t/roadmap/db", "mode": "patch", "payload": {"sql": "DELETE FROM attempts"}}),
         json!({"target": "cairn:~/db/attempts", "mode": "append", "payload": {"problem": "p"}}),
         json!({"target": "file:x", "mode": "create", "payload": {"content": ""}}),
-        json!({"target": "cairn://p/prj/devops/db/attempts", "mode": "append", "payload": {"problem": "p"}}),
+        json!({"target": "cairn://p/prj/t/devops/db/attempts", "mode": "append", "payload": {"problem": "p"}}),
     ] {
         let report = dispatch(json!({"changes": [change.clone()]})).await;
         assert_eq!(report["applied"], json!([]), "{change}: {report}");
@@ -1580,7 +1580,7 @@ async fn a_page_reaches_only_the_services_its_manifest_declares_and_every_call_i
     let (orch, _) = seeded().await;
     let (host, _) =
         cairn_core::internal::project_services::supervisor::testing::install_fakes(&orch);
-    let declared = "cairn://p/prj/roadmap/pages/board";
+    let declared = "cairn://p/prj/t/roadmap/pages/board";
     write(
         &orch,
         declared,
@@ -1589,7 +1589,7 @@ async fn a_page_reaches_only_the_services_its_manifest_declares_and_every_call_i
     )
     .await
     .unwrap();
-    let plain = "cairn://p/prj/roadmap/pages/plain";
+    let plain = "cairn://p/prj/t/roadmap/pages/plain";
     write(&orch, plain, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
@@ -1611,7 +1611,7 @@ async fn a_page_reaches_only_the_services_its_manifest_declares_and_every_call_i
 
     let frame = &host.frames_of("call")[0];
     assert_eq!(frame["caller"]["kind"], "page");
-    assert_eq!(frame["caller"]["actingFor"], "cairn://p/prj/roadmap");
+    assert_eq!(frame["caller"]["actingFor"], "cairn://p/prj/t/roadmap");
     assert_eq!(frame["caller"]["instrument"]["page"], declared);
     assert_eq!(
         frame["caller"]["viewer"],
@@ -1657,7 +1657,7 @@ async fn a_page_reaches_only_the_services_its_manifest_declares_and_every_call_i
 #[tokio::test]
 async fn a_reader_whose_grants_cannot_be_represented_is_refused_every_read() {
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write(&orch, uri, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
@@ -1698,7 +1698,7 @@ async fn a_reader_whose_grants_cannot_be_represented_is_refused_every_read() {
 #[tokio::test]
 async fn an_agent_reader_is_recorded_as_the_viewer() {
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write(&orch, uri, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
@@ -1726,7 +1726,7 @@ async fn a_page_reader_comes_from_verified_origin_never_from_a_missing_run() {
     use cairn_core::internal::callback::api_client;
 
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write(&orch, uri, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
@@ -1901,7 +1901,7 @@ async fn a_page_renders_as_text_for_the_agent_that_reads_it() {
         return;
     }
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write_page_source(
         &orch,
         uri,
@@ -1921,7 +1921,7 @@ async fn a_version_renders_as_it_was() {
         return;
     }
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     let titled = |title: &str| json!({ "index.js": format!("import {{ html, Page }} from \"@cairn/page-kit\";\nexport default () => html`<${{Page}} title=\"{title}\" />`;\n") });
     write_page_source(&orch, uri, ChangeMode::Create, "Board", titled("First")).await;
     write_page_source(&orch, uri, ChangeMode::Patch, "Board", titled("Second")).await;
@@ -2009,7 +2009,7 @@ async fn a_rendered_page_reading_anything_but_rows_lists_the_refusal() {
         return;
     }
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     let source = r#"import { html, Page, Text, cairn, useEffect, useState } from "@cairn/page-kit";
 export default function Board() {
   const [said, setSaid] = useState("reading");
@@ -2098,7 +2098,7 @@ async fn render_unconfined(files: Value) -> String {
         .unwrap();
     let init = json!({
         "page": {
-            "uri": "cairn://p/prj/roadmap/pages/board",
+            "uri": "cairn://p/prj/t/roadmap/pages/board",
             "name": "board",
             "version": 1,
             "entry": "index.js",
@@ -2218,7 +2218,7 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
 
     let started = std::time::Instant::now();
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write_page_source(&orch, uri, ChangeMode::Create, "Board", files).await;
     eprintln!("seeded in {:?}", started.elapsed());
     let started = std::time::Instant::now();
@@ -2277,7 +2277,7 @@ async fn a_page_that_stops_reading_its_results_is_stopped_not_waited_on() {
         return;
     }
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     let source = r#"import { html, Page, Text, useEffect, useRows } from "@cairn/page-kit";
 export default function Stuck() {
   const reads = Array.from({ length: 12 }, (_, i) => useRows("issues", { offset: i }, { store: "app" }));
@@ -2323,7 +2323,7 @@ async fn an_unrepresentable_reader_sees_refusals_not_the_owners_content() {
         return;
     }
     let (orch, _) = seeded().await;
-    let uri = "cairn://p/prj/roadmap/pages/board";
+    let uri = "cairn://p/prj/t/roadmap/pages/board";
     write_page_source(
         &orch,
         uri,
@@ -2358,7 +2358,7 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     let (orch, _) = seeded().await;
     let (host, _) =
         cairn_core::internal::project_services::supervisor::testing::install_fakes(&orch);
-    let service = "cairn://p/prj/roadmap/services/tutor";
+    let service = "cairn://p/prj/t/roadmap/services/tutor";
     write(
         &orch,
         service,
@@ -2446,7 +2446,7 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     .await
     .expect("the owning agent may call its service");
 
-    let page_uri = "cairn://p/prj/roadmap/pages/lesson";
+    let page_uri = "cairn://p/prj/t/roadmap/pages/lesson";
     write(
         &orch,
         page_uri,
@@ -2470,10 +2470,10 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     assert_eq!(answered["value"]["generation"], 1);
     assert_eq!(
         host.frames_of("call")[0]["caller"]["actingFor"],
-        "cairn://p/prj/roadmap"
+        "cairn://p/prj/t/roadmap"
     );
 
-    let foreign = "cairn://p/prj/devops/pages/peek";
+    let foreign = "cairn://p/prj/t/devops/pages/peek";
     write(
         &orch,
         foreign,
@@ -2538,7 +2538,7 @@ async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
     let (orch, _) = seeded().await;
     let (host, _) =
         cairn_core::internal::project_services::supervisor::testing::install_fakes(&orch);
-    let service = "cairn://p/prj/roadmap/services/tutor";
+    let service = "cairn://p/prj/t/roadmap/services/tutor";
     write(
         &orch,
         service,
@@ -2551,7 +2551,7 @@ async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
     write(&orch, service, ChangeMode::Patch, json!({"title": "Tutor"}))
         .await
         .unwrap();
-    let page_uri = "cairn://p/prj/roadmap/pages/lesson";
+    let page_uri = "cairn://p/prj/t/roadmap/pages/lesson";
     write(
         &orch,
         page_uri,
@@ -2591,7 +2591,7 @@ async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
         0,
         "no late row restarts the log"
     );
-    let listed = read(&orch, "cairn://p/prj/roadmap/services").await;
+    let listed = read(&orch, "cairn://p/prj/t/roadmap/services").await;
     assert!(!listed.contains("tutor"), "{listed}");
 
     let viewer = json!({"kind": "desktop_operator"});
@@ -2626,7 +2626,7 @@ async fn a_thread_deletes_its_scheduled_service_and_the_name_starts_again() {
 #[tokio::test]
 async fn a_thread_deletes_its_page_with_every_version_and_its_log() {
     let (orch, emitter) = seeded().await;
-    let board = "cairn://p/prj/roadmap/pages/board";
+    let board = "cairn://p/prj/t/roadmap/pages/board";
     write(&orch, board, ChangeMode::Create, page(index_js()))
         .await
         .unwrap();
@@ -2677,7 +2677,7 @@ async fn a_thread_deletes_its_page_with_every_version_and_its_log() {
     assert!(again.contains("version 1)"), "{again}");
 }
 
-const ASKS_PAGE: &str = "cairn://p/prj/roadmap/pages/asks";
+const ASKS_PAGE: &str = "cairn://p/prj/t/roadmap/pages/asks";
 
 async fn seed_asks(orch: &Orchestrator, open: usize, closed: usize) {
     let mut values: Vec<String> = Vec::new();
@@ -2696,7 +2696,7 @@ async fn seed_asks(orch: &Orchestrator, open: usize, closed: usize) {
     }
     write(
         orch,
-        "cairn://p/prj/roadmap/db",
+        "cairn://p/prj/t/roadmap/db",
         ChangeMode::Patch,
         json!({ "sql": sql }),
     )
@@ -2843,7 +2843,7 @@ async fn the_page_listings_show_the_same_badge_counts() {
     for (page, filter, promoted) in [
         (ASKS_PAGE, json!({"status": "open"}), true),
         (
-            "cairn://p/prj/roadmap/pages/done",
+            "cairn://p/prj/t/roadmap/pages/done",
             json!({"status": "none"}),
             true,
         ),
@@ -2860,7 +2860,7 @@ async fn the_page_listings_show_the_same_badge_counts() {
     }
     write(
         &orch,
-        "cairn://p/prj/roadmap/pages/broken",
+        "cairn://p/prj/t/roadmap/pages/broken",
         ChangeMode::Create,
         json!({"title": "Broken", "files": index_js(), "promoted": true,
                "badge": {"table": "cairn:~/db/gone"}}),
@@ -2868,24 +2868,24 @@ async fn the_page_listings_show_the_same_badge_counts() {
     .await
     .unwrap();
 
-    let thread = read_as_agent(&orch, "cairn://p/prj/roadmap/pages").await;
+    let thread = read_as_agent(&orch, "cairn://p/prj/t/roadmap/pages").await;
     assert!(
-        thread.contains("[asks](cairn://p/prj/roadmap/pages/asks) · Open asks [2] ·"),
+        thread.contains("[asks](cairn://p/prj/t/roadmap/pages/asks) · Open asks [2] ·"),
         "{thread}"
     );
     assert!(
-        thread.contains("[done](cairn://p/prj/roadmap/pages/done) · Open asks ·"),
+        thread.contains("[done](cairn://p/prj/t/roadmap/pages/done) · Open asks ·"),
         "{thread}"
     );
     assert!(thread.contains("badge hidden: No table `gone`"), "{thread}");
 
     let project = read_as_agent(&orch, "cairn://p/prj/pages").await;
     assert!(
-        project.contains("[Open asks](cairn://p/prj/roadmap/pages/asks) [2] ·"),
+        project.contains("[Open asks](cairn://p/prj/t/roadmap/pages/asks) [2] ·"),
         "{project}"
     );
     assert!(
-        project.contains("[Open asks](cairn://p/prj/roadmap/pages/done) · done"),
+        project.contains("[Open asks](cairn://p/prj/t/roadmap/pages/done) · done"),
         "{project}"
     );
     assert!(
@@ -2921,7 +2921,7 @@ async fn the_page_listings_show_the_same_badge_counts() {
             origin: Some(DispatchOrigin::VerifiedRunLineage),
             ..request()
         },
-        "cairn://p/prj/roadmap/pages",
+        "cairn://p/prj/t/roadmap/pages",
     )
     .await;
     assert!(!stranger.contains("[2]"), "{stranger}");

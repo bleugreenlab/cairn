@@ -885,7 +885,7 @@ mod tests {
             revoked_by: None,
         })
         .unwrap();
-        let page = PageAddress::parse("cairn://p/prj/roadmap/pages/board").unwrap();
+        let page = PageAddress::parse("cairn://p/prj/t/roadmap/pages/board").unwrap();
         let targets = gate_targets(&page, &["cairn:~/db/attempts".into()]).unwrap();
         assert_eq!(
             PageReader::Client(Box::new(client)).narrow(&targets),

@@ -397,7 +397,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         &request,
         "p",
         &exec,
-        push_def(Some("cairn://p/p/storage")),
+        push_def(Some("cairn://p/p/t/storage")),
         false,
     )
     .await
@@ -442,7 +442,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     );
 
     let patch = ItemPatch::Change(Patch {
-        owner: Some("cairn://p/p/storage".into()),
+        owner: Some("cairn://p/p/t/storage".into()),
         ..Patch::default()
     });
     patch_metric(
@@ -499,7 +499,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     .unwrap_err();
     assert!(stopped.contains("owner is unavailable"), "{stopped}");
     let patch = ItemPatch::Change(Patch {
-        owner: Some("cairn://p/p/execution".into()),
+        owner: Some("cairn://p/p/t/execution".into()),
         ..Patch::default()
     });
     patch_metric(

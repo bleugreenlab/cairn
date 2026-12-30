@@ -160,7 +160,7 @@ async fn a_child_request_creates_nothing_until_accepted_then_exactly_the_thread(
     .await
     .unwrap()
     .is_none());
-    let pending = pending_for(&orch, "cairn://p/project/devops")
+    let pending = pending_for(&orch, "cairn://p/project/t/devops")
         .await
         .unwrap();
     assert_eq!(pending.len(), 1);
@@ -186,7 +186,7 @@ async fn a_child_request_creates_nothing_until_accepted_then_exactly_the_thread(
         current_report(&orch, &filed.request.id, "$.evidence.thread.uri")
             .await
             .as_deref(),
-        Some("cairn://p/project/devops/latency")
+        Some("cairn://p/project/t/devops/latency")
     );
     let born = current_report(&orch, &filed.request.id, "$.evidence.thread.id")
         .await
@@ -201,7 +201,7 @@ async fn a_child_request_creates_nothing_until_accepted_then_exactly_the_thread(
     );
     let outcome = cairn_core::operator_requests::wait::render_outcome(&done);
     assert!(
-        outcome.contains("the thread cairn://p/project/devops/latency now exists"),
+        outcome.contains("the thread cairn://p/project/t/devops/latency now exists"),
         "{outcome}"
     );
     assert!(emitter
@@ -210,7 +210,7 @@ async fn a_child_request_creates_nothing_until_accepted_then_exactly_the_thread(
         .any(|event| event["table"] == "threads" && event["action"] == "insert"));
     drain(&orch).await;
     assert_eq!(threads_named(&orch, "latency").await, 1);
-    assert!(pending_for(&orch, "cairn://p/project/devops")
+    assert!(pending_for(&orch, "cairn://p/project/t/devops")
         .await
         .unwrap()
         .is_empty());
@@ -241,7 +241,7 @@ async fn a_declined_request_creates_nothing_and_wakes_the_requester_with_the_rea
     assert_eq!(
             count(
                 &orch,
-                "SELECT count(*) FROM request_outbox WHERE kind = 'wake' AND destination = 'cairn://p/project/devops'"
+                "SELECT count(*) FROM request_outbox WHERE kind = 'wake' AND destination = 'cairn://p/project/t/devops'"
             )
             .await,
             1
@@ -394,7 +394,7 @@ async fn a_claimed_birth_interrupted_by_a_restart_is_finished_once_by_recovery()
     assert_eq!(
             count(
                 &orch,
-                "SELECT count(*) FROM request_outbox WHERE kind = 'wake' AND destination = 'cairn://p/project/devops'"
+                "SELECT count(*) FROM request_outbox WHERE kind = 'wake' AND destination = 'cairn://p/project/t/devops'"
             )
             .await,
             1

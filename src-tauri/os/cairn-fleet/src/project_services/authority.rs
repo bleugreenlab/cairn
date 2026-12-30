@@ -555,8 +555,8 @@ mod child_thread_write_tests {
     #[test]
     fn a_child_threads_messages_are_writable_as_a_top_level_threads_are() {
         for thread in [
-            "cairn://p/cairn/execution",
-            "cairn://p/cairn/execution/latency",
+            "cairn://p/cairn/t/execution",
+            "cairn://p/cairn/t/execution/latency",
         ] {
             let resource =
                 |suffix: &str| cairn_uri::parse_uri(&format!("{thread}/{suffix}")).unwrap();

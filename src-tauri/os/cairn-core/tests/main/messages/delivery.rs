@@ -1537,7 +1537,7 @@ async fn seed_agent_direct(db: &LocalDb, id: &str, key: &str) {
     orchestrator::attention_push::push(
         db,
         "job-thread",
-        "cairn://p/proj/thread",
+        "cairn://p/proj/t/thread",
         orchestrator::attention_push::Wake::Wake,
         orchestrator::attention_push::Boundary::Event,
         key,

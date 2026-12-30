@@ -53,7 +53,7 @@ const MUTATIONS: &[MutationSpec] = &[
 
 pub(crate) const THREAD_TOOL_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadTool,
-    uri_template: "cairn://p/{project}/{name}/tools/{tool}",
+    uri_template: "cairn://p/{project}/t/{name}/tools/{tool}",
     name: "Thread tool",
     description: "A stored run definition and invocation example. Only the owning home can create, edit, or delete it",
     read_projections: NO_PROJECTIONS,
@@ -64,7 +64,7 @@ pub(crate) const THREAD_TOOL_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_TOOLS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadTools,
-    uri_template: "cairn://p/{project}/{name}/tools",
+    uri_template: "cairn://p/{project}/t/{name}/tools",
     name: "Thread tools",
     description: "The tools owned by this thread, with their parameters and run defaults",
     read_projections: NO_PROJECTIONS,

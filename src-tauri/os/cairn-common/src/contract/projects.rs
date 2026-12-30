@@ -32,7 +32,7 @@ pub(crate) const PROJECT_ATTACHMENTS_CONTRACT: ResourceContract = ResourceContra
     kind: ResourceKind::ProjectAttachments,
     uri_template: "cairn://p/{project}/{issue}/attachments",
     name: "Attachments",
-    description: "Every durable object uploaded into this scope — files and images in one ordinal sequence. Also addressable per thread (cairn://p/{project}/{thread}/attachments) and project-wide (cairn://p/{project}/attachments); cairn:~/attachments resolves to the reader's own scope. Ordinals are stable and never reused, so a sibling's URI can be constructed directly (attachments/4) instead of looked up",
+    description: "Every durable object uploaded into this scope — files and images in one ordinal sequence. Also addressable per thread (cairn://p/{project}/t/{thread}/attachments) and project-wide (cairn://p/{project}/attachments); cairn:~/attachments resolves to the reader's own scope. Ordinals are stable and never reused, so a sibling's URI can be constructed directly (attachments/4) instead of looked up",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -184,7 +184,7 @@ pub(crate) const PROJECT_HOME_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectHome,
     uri_template: "cairn://p/{project}/home",
     name: "Project merged feed",
-    description: "A bounded newest-first merge of every thread's speech and messages; delivered transcript echoes are excluded structurally. The project's Home chat is its root thread, cairn://p/{project}/root",
+    description: "A bounded newest-first merge of every thread's speech and messages; delivered transcript echoes are excluded structurally. The project's Home chat is its root thread, cairn://p/{project}/t/root",
     read_projections: &[
         ProjectionSpec { key: "format", values: "json for the structured home payload" },
         ProjectionSpec { key: "limit", values: "N (default 50, maximum 200)" },
@@ -594,10 +594,10 @@ pub(crate) const EXECUTION_OUTPUT_CONTRACT: ResourceContract = ResourceContract 
         "`cairn://p/{project}/{number}/{exec}/{node}/calls/{n}/items/{item}/output`; ",
         "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/terminal/{slug}/output`; ",
         "`cairn://p/{project}/{number}/{exec}/{node}/task/{task}/calls/{n}/items/{item}/output`; ",
-        "`cairn://p/{project}/{thread}/terminal/{slug}/output`; ",
-        "`cairn://p/{project}/{thread}/calls/{n}/items/{item}/output`; ",
-        "`cairn://p/{project}/{thread}/task/{task}/terminal/{slug}/output`; ",
-        "`cairn://p/{project}/{thread}/task/{task}/calls/{n}/items/{item}/output`.",
+        "`cairn://p/{project}/t/{thread}/terminal/{slug}/output`; ",
+        "`cairn://p/{project}/t/{thread}/calls/{n}/items/{item}/output`; ",
+        "`cairn://p/{project}/t/{thread}/task/{task}/terminal/{slug}/output`; ",
+        "`cairn://p/{project}/t/{thread}/task/{task}/calls/{n}/items/{item}/output`.",
     ),
     read_projections: &[
         ProjectionSpec {

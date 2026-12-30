@@ -149,11 +149,11 @@ fn inherited_bucket_references_resolve_against_the_source_home() {
         {"uri": "cairn:~/buckets/fixtures/audio"},
         {"uri": "cairn:@/data/buckets/fixtures/images"}
     ]});
-    resolve_inherited_buckets(&mut payload, Some("cairn://p/demo/original")).unwrap();
+    resolve_inherited_buckets(&mut payload, Some("cairn://p/demo/t/original")).unwrap();
     assert_eq!(
         payload["buckets"],
         json!([
-            {"uri": "cairn://p/demo/original/buckets/fixtures/audio"},
+            {"uri": "cairn://p/demo/t/original/buckets/fixtures/audio"},
             {"uri": "cairn://p/demo/data/buckets/fixtures/images"}
         ])
     );
@@ -166,7 +166,7 @@ fn run_replay_inherits_replaces_and_clears_bucket_requests() {
             Verb::Run,
             json!({
                 "commands": [{"command": "true"}],
-                "buckets": [{"uri": "cairn://p/demo/data/buckets/fixtures/images"}]
+                "buckets": [{"uri": "cairn://p/demo/t/data/buckets/fixtures/images"}]
             }),
             &[ItemOutcome::Succeeded],
         )
@@ -174,7 +174,7 @@ fn run_replay_inherits_replaces_and_clears_bucket_requests() {
     let (inherited, _) = replay(original(), json!({})).unwrap();
     assert_eq!(
         inherited["buckets"],
-        json!([{"uri": "cairn://p/demo/data/buckets/fixtures/images"}])
+        json!([{"uri": "cairn://p/demo/t/data/buckets/fixtures/images"}])
     );
     let replacement = json!([{"uri": "cairn:~/buckets/fixtures/audio", "as": "audio"}]);
     let (overridden, _) = replay(original(), json!({"buckets": replacement})).unwrap();
@@ -395,7 +395,7 @@ fn javascript_that_may_have_changed_something_is_not_run_again_unasked() {
 fn a_patch_cannot_forge_a_tool_snapshot() {
     let run = source(
         Verb::Run,
-        json!({"commands": [{"command": "true", "payload": {"uri": "cairn://p/x/tools/y"}}]}),
+        json!({"commands": [{"command": "true", "payload": {"uri": "cairn://p/x/t/tools/y"}}]}),
         &[ItemOutcome::Failed],
     );
     let mut options = Map::new();

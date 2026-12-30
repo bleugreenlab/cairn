@@ -208,7 +208,7 @@ async fn notice_mutation_attributes_operator_and_thread_and_rejects_unverified()
         )
         .await
         .unwrap();
-    assert_eq!(authors, vec!["cairn://p/prj/maintenance", "operator"]);
+    assert_eq!(authors, vec!["cairn://p/prj/t/maintenance", "operator"]);
     let clear = ChangeItem {
         target: item.target.clone(),
         mode: ChangeMode::Patch,

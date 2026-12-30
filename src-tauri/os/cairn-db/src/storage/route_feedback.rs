@@ -464,10 +464,10 @@ mod tests {
     #[tokio::test]
     async fn a_repeated_sweep_inserts_nothing_and_the_cursor_only_advances() {
         let db = crate::storage::migrated_test_db("route-feedback-idempotent.db").await;
-        let devops = Some("cairn://p/cairn/devops");
+        let devops = Some("cairn://p/cairn/t/devops");
         let batch = vec![
             swept(1, devops, addresses_from::FIRINGS),
-            swept(1, Some("cairn://p/cairn/docs"), addresses_from::FIRINGS),
+            swept(1, Some("cairn://p/cairn/t/docs"), addresses_from::FIRINGS),
             swept(2, None, addresses_from::NONE),
         ];
         let first = record_swept(&db, batch.clone(), 5).await.unwrap();
@@ -498,7 +498,7 @@ mod tests {
     async fn route_node_and_project_partition_both_delivered_and_refused_rows() {
         let db = crate::storage::migrated_test_db("route-feedback-keys.db").await;
         let mut batch = Vec::new();
-        for recipient in [None, Some("cairn://p/cairn/devops")] {
+        for recipient in [None, Some("cairn://p/cairn/t/devops")] {
             let base = swept(9, recipient, addresses_from::FIRINGS);
             batch.push(base.clone());
             let mut other_route = base.clone();
@@ -548,9 +548,9 @@ mod tests {
             row.id,
             RouteLabel {
                 verdict: "reroute".into(),
-                reroute_to: Some("cairn://p/cairn/docs".into()),
+                reroute_to: Some("cairn://p/cairn/t/docs".into()),
                 note: None,
-                labelled_by: "cairn://p/cairn/devops".into(),
+                labelled_by: "cairn://p/cairn/t/devops".into(),
                 labelled_at: 150,
             },
         )
@@ -589,14 +589,14 @@ mod tests {
     #[tokio::test]
     async fn a_second_label_keeps_the_first_labelled_time() {
         let db = crate::storage::migrated_test_db("route-feedback-relabel.db").await;
-        let row = ensure(&db, swept(4, Some("cairn://p/cairn/devops"), "firings"))
+        let row = ensure(&db, swept(4, Some("cairn://p/cairn/t/devops"), "firings"))
             .await
             .unwrap();
         let label = |verdict: &str, at: i64| RouteLabel {
             verdict: verdict.into(),
             reroute_to: None,
             note: None,
-            labelled_by: "cairn://p/cairn/devops".into(),
+            labelled_by: "cairn://p/cairn/t/devops".into(),
             labelled_at: at,
         };
         set_label(&db, row.id, label("not_mine", 10)).await.unwrap();
@@ -644,7 +644,7 @@ mod tests {
         let db = crate::storage::migrated_test_db("route-feedback-engagement.db").await;
         record_swept(
             &db,
-            vec![swept(5, Some("cairn://p/cairn/devops"), "firings")],
+            vec![swept(5, Some("cairn://p/cairn/t/devops"), "firings")],
             5,
         )
         .await
@@ -668,7 +668,7 @@ mod tests {
         );
         let filter = RouteFeedbackFilter {
             engaged: Some(Engagement::Engaged),
-            thread: Some("cairn://p/cairn/devops".into()),
+            thread: Some("cairn://p/cairn/t/devops".into()),
             ..Default::default()
         };
         assert_eq!(list(&db, &filter, 0, Some(10)).await.unwrap().len(), 1);

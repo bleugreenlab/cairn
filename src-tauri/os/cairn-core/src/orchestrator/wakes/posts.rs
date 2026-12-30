@@ -25,7 +25,7 @@ fn principal_home(principal: &PrincipalRef) -> Option<String> {
     let PrincipalRef::Agent { node, .. } = principal else {
         return None;
     };
-    cairn_uri::parse_uri(node).map(|home| home.to_uri())
+    cairn_uri::is_agent_home(node).then(|| cairn_uri::canonical_home(node))
 }
 
 fn first_line(text: &str) -> &str {

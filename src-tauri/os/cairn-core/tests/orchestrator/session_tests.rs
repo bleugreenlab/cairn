@@ -286,7 +286,7 @@ fn placement_default_line() -> String {
 fn orientation_block_states_placement_default() {
     let line = placement_default_line();
     let block = build_orientation_block(
-        "cairn://p/cairn/execution",
+        "cairn://p/cairn/t/execution",
         Some("cairn"),
         None,
         Some("main"),
@@ -2076,7 +2076,7 @@ async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration(
             assert!(has(prompt, section), "{label}: {section}");
         }
     }
-    assert!(thread.contains("cairn://p/thread-project/design"));
+    assert!(thread.contains("cairn://p/thread-project/t/design"));
     assert!(
         explore.len() + 1_500 < build_task.len(),
         "the reading prompt is materially smaller: {} vs {}",

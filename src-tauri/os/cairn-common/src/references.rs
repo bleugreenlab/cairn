@@ -297,7 +297,7 @@ mod tests {
         let references = References {
             entries: vec![
                 ReferenceEntry::Quotation {
-                    uri: "cairn://p/cairn/execution/chat/turn/3".into(),
+                    uri: "cairn://p/cairn/t/execution/chat/turn/3".into(),
                     resource: "node-chat-turn".into(),
                     author: "the operator".into(),
                     at: Some(5),
@@ -323,11 +323,11 @@ mod tests {
         assert_eq!(
             render_references_block(&references, &stamp).unwrap(),
             "## References\n\n\
-             - [Transcript turn](cairn://p/cairn/execution/chat/turn/3): quoted from the operator, T5\n\
+             - [Transcript turn](cairn://p/cairn/t/execution/chat/turn/3): quoted from the operator, T5\n\
              \x20 > First.\n\
              \x20 >\n\
              \x20 > Second.\n\
-             \x20 > … (elided; read cairn://p/cairn/execution/chat/turn/3 for the rest)\n\
+             \x20 > … (elided; read cairn://p/cairn/t/execution/chat/turn/3 for the rest)\n\
              - [Issue details](cairn://p/cairn/7): Fix it · active\n\
              - and 2 more references not shown"
         );

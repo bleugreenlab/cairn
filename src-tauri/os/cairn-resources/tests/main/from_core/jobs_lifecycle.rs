@@ -55,7 +55,7 @@ async fn a_passive_push_to_a_crashed_thread_run_rides_the_next_resume_inline() {
     assert_eq!(pushes.len(), 1, "{pushes:?}");
     let prompt = prompt.expect("the passive push renders into the resume prompt");
     assert!(
-        prompt.starts_with("Attention update (passive): cairn://p/p/ux"),
+        prompt.starts_with("Attention update (passive): cairn://p/p/t/ux"),
         "{prompt}"
     );
     assert!(
@@ -721,7 +721,7 @@ async fn session_events(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() {
     const HEADING: &str = "## Pointers in this record";
-    const BATCH: &str = "cairn://p/p/tracker/batches/159";
+    const BATCH: &str = "cairn://p/p/t/tracker/batches/159";
     const RAN_COMMIT: &str = "b313e89820c1bcd0b3cfa35cca3e4522feefda43";
 
     async fn read_status(orch: &Orchestrator, address: &str) -> String {
@@ -746,7 +746,7 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     cairn_core::threads::testing::seed_record(&db, &thread)
         .await
         .execute(
-            "UPDATE intent SET working = 'Tracking cairn://p/p/77; measured in cairn://p/p/tracker/batches/159.' WHERE id = 1",
+            "UPDATE intent SET working = 'Tracking cairn://p/p/77; measured in cairn://p/p/t/tracker/batches/159.' WHERE id = 1",
             (),
         )
         .await

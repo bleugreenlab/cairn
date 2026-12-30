@@ -176,7 +176,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     )
     .build();
     let adjusted = format!(
-        "Adjusted: `address` `cairn://p/prj/builder/batches/{REQUEST}` → `cairn://p/prj/builder/calls/1` (a call has one address; the older one still resolves to it).\n\n"
+        "Adjusted: `address` `cairn://p/prj/t/builder/batches/{REQUEST}` → `cairn://p/prj/t/builder/calls/1` (a call has one address; the older one still resolves to it).\n\n"
     );
     for state in ["parked", "running", "settled", "lost"] {
         db.execute(
@@ -205,7 +205,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         let expected = if matches!(state, "parked" | "running") {
             format!(
                 "{adjusted}{request_page}{}",
-                super::super::node::unsettled_lines("cairn://p/prj/builder/calls/1")
+                super::super::node::unsettled_lines("cairn://p/prj/t/builder/calls/1")
             )
         } else {
             format!("{adjusted}{request_page}")
@@ -274,7 +274,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         "{redirect}"
     );
     assert!(
-        redirect.contains("cairn://p/prj/builder/calls/1"),
+        redirect.contains("cairn://p/prj/t/builder/calls/1"),
         "{redirect}"
     );
     assert!(!redirect.contains("batch output"), "{redirect}");
@@ -300,7 +300,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     )
     .await
     .unwrap();
-    let home = "cairn://p/prj/builder";
+    let home = "cairn://p/prj/t/builder";
     let collection =
         super::super::node::read_node_batches(&orch, &db, "prj", 0, 0, "builder", None, None)
             .await
@@ -373,12 +373,12 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         .await
         .unwrap_or_else(|refusal| panic!("{refusal}"));
     assert!(
-        detached.starts_with("Would cancel run batch `cairn://p/prj/builder/calls/3`"),
+        detached.starts_with("Would cancel run batch `cairn://p/prj/t/builder/calls/3`"),
         "{detached}"
     );
     let inline = cancel("2").await.unwrap_err();
     assert!(
-        inline.contains("no run batch `cairn://p/prj/builder/calls/2` is in flight"),
+        inline.contains("no run batch `cairn://p/prj/t/builder/calls/2` is in flight"),
         "the inline batch has ended: {inline}"
     );
 
@@ -547,7 +547,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             batch_page,
             format!(
                 "{adjusted}{project_page}{}",
-                super::super::node::unsettled_lines("cairn://p/prj/builder/calls/1")
+                super::super::node::unsettled_lines("cairn://p/prj/t/builder/calls/1")
             )
         );
         assert!(
@@ -1096,7 +1096,7 @@ async fn a_running_batch_offers_its_cancel_only_beneath_a_home_with_batches() {
     for (home, offered) in [
         ("cairn://p/prj/2/1/builder", true),
         ("cairn://p/prj/services/svc-1", false),
-        ("cairn://p/prj/devops/services/monitor", false),
+        ("cairn://p/prj/t/devops/services/monitor", false),
     ] {
         let context = Context {
             node: Some(home.into()),

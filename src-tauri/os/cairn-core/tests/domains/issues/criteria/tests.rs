@@ -184,8 +184,8 @@ async fn fixture(name: &str) -> Fixture {
         .await
         .unwrap();
     for (id, number, node) in [
-        ("i1", 1, "cairn://p/p/harness"),
-        ("i2", 2, "cairn://p/p/old"),
+        ("i1", 1, "cairn://p/p/t/harness"),
+        ("i2", 2, "cairn://p/p/t/old"),
     ] {
         let (principal, appearance) = authorship(node);
         local

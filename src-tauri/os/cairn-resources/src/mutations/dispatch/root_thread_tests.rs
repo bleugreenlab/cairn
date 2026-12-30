@@ -3,7 +3,7 @@ use super::issue_mutation_tests::{apply_as_run, change_item};
 use super::*;
 use serde_json::json;
 
-const ROOT: &str = "cairn://p/cairn/root";
+const ROOT: &str = "cairn://p/cairn/t/root";
 const THREADS: &str = "cairn://p/cairn/threads";
 
 #[cfg(test)]

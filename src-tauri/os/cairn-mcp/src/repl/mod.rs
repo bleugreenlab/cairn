@@ -654,7 +654,7 @@ mod process_env_tests {
 
     #[test]
     fn an_unowned_branchless_repl_carries_nothing() {
-        let env = repl_process_env(None, Some("cairn://p/cairn/thread"), None);
+        let env = repl_process_env(None, Some("cairn://p/cairn/t/thread"), None);
         assert!(env.is_empty(), "{env:?}");
     }
 }

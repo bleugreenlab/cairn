@@ -10,7 +10,7 @@ use super::*;
 use cairn_core_base::storage::RowExt;
 use serde_json::json;
 
-const HARNESS: &str = "cairn://p/cairn/harness";
+const HARNESS: &str = "cairn://p/cairn/t/harness";
 
 fn patch(target: &str, payload: serde_json::Value) -> ChangeItem {
     change_item(target, ChangeMode::Patch, Some(payload))
@@ -186,7 +186,7 @@ async fn a_name_collision_is_refused_naming_the_holder_and_name_resolves_it() {
         .unwrap_err()
         .error;
     assert!(
-        refused.contains("cairn://p/cairn/latency is another thread's address")
+        refused.contains("cairn://p/cairn/t/latency is another thread's address")
             && refused.contains("Pass name"),
         "{refused}"
     );
@@ -202,7 +202,7 @@ async fn a_name_collision_is_refused_naming_the_holder_and_name_resolves_it() {
     .await
     .unwrap();
     assert!(
-        moved.contains("to cairn://p/cairn/latency-metrics."),
+        moved.contains("to cairn://p/cairn/t/latency-metrics."),
         "{moved}"
     );
     assert_eq!(parent_of(orch, &tree.child_id).await, None);
@@ -262,12 +262,12 @@ async fn moves_that_cannot_be_carried_out_are_refused_and_change_nothing() {
     for (payload, expected) in [
         (json!({"parent": CHILD}), "is itself a child thread"),
         (
-            json!({"parent": "cairn://p/other/elsewhere"}),
+            json!({"parent": "cairn://p/other/t/elsewhere"}),
             "in another project",
         ),
         (json!({"parent": HARNESS}), "is closed"),
         (
-            json!({"parent": "cairn://p/cairn/probe"}),
+            json!({"parent": "cairn://p/cairn/t/probe"}),
             "cannot be its own parent",
         ),
         (json!({"parent": PARENT, "name": "chat"}), "reserved"),
@@ -276,13 +276,13 @@ async fn moves_that_cannot_be_carried_out_are_refused_and_change_nothing() {
             "a move takes parent and name only",
         ),
     ] {
-        let refused = as_operator(orch, &patch("cairn://p/cairn/probe", payload.clone()))
+        let refused = as_operator(orch, &patch("cairn://p/cairn/t/probe", payload.clone()))
             .await
             .unwrap_err()
             .error;
         assert!(refused.contains(expected), "{payload}: {refused}");
     }
-    let probe = "cairn://p/cairn/probe";
+    let probe = "cairn://p/cairn/t/probe";
     let refused = preview_as_operator(orch, &patch(probe, json!({"parent": CHILD})))
         .await
         .unwrap_err()
@@ -350,11 +350,11 @@ async fn only_the_operator_or_the_childs_own_parent_moves_it() {
         ("run-latency", "a thread does not move itself"),
         (
             "run-throughput",
-            "only cairn://p/cairn/execution/latency's parent",
+            "only cairn://p/cairn/t/execution/latency's parent",
         ),
         (
             harness_run.as_str(),
-            "only cairn://p/cairn/execution/latency's parent",
+            "only cairn://p/cairn/t/execution/latency's parent",
         ),
     ] {
         let refused = apply_as_run(orch, &promote, run).await.unwrap_err().error;
@@ -362,7 +362,7 @@ async fn only_the_operator_or_the_childs_own_parent_moves_it() {
     }
     let adopt = apply_as_run(
         orch,
-        &patch("cairn://p/cairn/probe", json!({"parent": PARENT})),
+        &patch("cairn://p/cairn/t/probe", json!({"parent": PARENT})),
         &tree.parent_run,
     )
     .await
@@ -394,14 +394,14 @@ async fn only_the_operator_or_the_childs_own_parent_moves_it() {
         .unwrap_err()
         .error;
     assert!(
-        old.contains("only cairn://p/cairn/harness answers them"),
+        old.contains("only cairn://p/cairn/t/harness answers them"),
         "{old}"
     );
     apply_as_run(orch, &answer, &harness_run).await.unwrap();
 
     as_operator(
         orch,
-        &patch("cairn://p/cairn/probe", json!({"parent": HARNESS})),
+        &patch("cairn://p/cairn/t/probe", json!({"parent": HARNESS})),
     )
     .await
     .unwrap();
@@ -418,7 +418,7 @@ async fn the_former_address_after_a_move_resolves_with_the_moved_line() {
         cairn_core::threads::aliases::canonical_target(&orch.db, &format!("{CHILD}/questions"))
             .await
             .expect("the former address resolves");
-    assert_eq!(canonical, "cairn://p/cairn/latency/questions");
+    assert_eq!(canonical, "cairn://p/cairn/t/latency/questions");
     assert!(
         adjustment.reason.starts_with("the thread moved"),
         "{adjustment:?}"
@@ -516,7 +516,7 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
     .unwrap();
     assert!(
         forward_response.contains(r#""form":"moot""#)
-            && forward_response.contains("handed to cairn://p/cairn/harness by a move"),
+            && forward_response.contains("handed to cairn://p/cairn/t/harness by a move"),
         "{forward_response}"
     );
     assert_eq!(text(orch, answered_response.clone()).await, history);
@@ -525,7 +525,7 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
         told(
             orch,
             &tree.parent_id,
-            "moved to cairn://p/cairn/harness/latency"
+            "moved to cairn://p/cairn/t/harness/latency"
         )
         .await,
         1
@@ -605,14 +605,14 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
     );
     assert_eq!(int(orch, entry.clone()).await, Some(1));
     assert_eq!(
-        told(orch, &harness_id, "moved to cairn://p/cairn/latency").await,
+        told(orch, &harness_id, "moved to cairn://p/cairn/t/latency").await,
         1
     );
     assert_eq!(told(orch, child, "## Reporting to the operator").await, 1);
 
     as_operator(
         orch,
-        &patch("cairn://p/cairn/latency", json!({"parent": PARENT})),
+        &patch("cairn://p/cairn/t/latency", json!({"parent": PARENT})),
     )
     .await
     .unwrap();
@@ -683,7 +683,7 @@ async fn an_interrupted_move_changes_nothing_and_a_cut_off_one_is_told_once() {
     }
     assert_eq!(told(orch, &child, "You were moved by").await, 1);
     assert_eq!(
-        told(orch, &tree.parent_id, "moved to cairn://p/cairn/latency").await,
+        told(orch, &tree.parent_id, "moved to cairn://p/cairn/t/latency").await,
         1
     );
     assert_eq!(
@@ -723,7 +723,7 @@ async fn headlines_are_attributed_to_their_reader_at_publication_across_moves() 
         .unwrap();
     as_operator(
         orch,
-        &patch("cairn://p/cairn/latency", json!({"parent": PARENT})),
+        &patch("cairn://p/cairn/t/latency", json!({"parent": PARENT})),
     )
     .await
     .unwrap();
@@ -764,7 +764,7 @@ async fn a_moved_thread_and_the_parent_it_joined_can_be_deleted() {
         .unwrap();
     as_operator(
         orch,
-        &patch("cairn://p/cairn/probe", json!({"parent": PARENT})),
+        &patch("cairn://p/cairn/t/probe", json!({"parent": PARENT})),
     )
     .await
     .unwrap();

@@ -156,7 +156,7 @@ pub(crate) fn check_holder(actor: &BucketActor, lease: &Lease) -> Result<(), Buc
         actor.run().map(|run| run.run_id.as_str()) == multipart.run_id.as_deref()
     });
     if run_matches
-        && actor.principal_json() == lease.principal_json
+        && actor.is_principal(&lease.principal_json)
         && actor.job_id() == lease.job_id.as_deref()
     {
         return Ok(());

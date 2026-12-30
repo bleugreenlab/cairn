@@ -2664,7 +2664,7 @@ mod tests {
 
         let tsv = format!("id\treport_json\n26\t{report}");
         let mut segment = record_seg(
-            &format!("cairn://p/proj/notes/db?sql={sql}"),
+            &format!("cairn://p/proj/t/notes/db?sql={sql}"),
             &tsv,
             Some(1),
             1,
@@ -2679,7 +2679,7 @@ mod tests {
             .find(|line| line.starts_with("record 1 is "))
             .unwrap_or_else(|| panic!("{}", out.text));
         assert!(line.contains("`report_json`"), "{line}");
-        assert!(line.contains("db(\"cairn://p/proj/notes\")"), "{line}");
+        assert!(line.contains("db(\"cairn://p/proj/t/notes\")"), "{line}");
     }
 
     #[test]

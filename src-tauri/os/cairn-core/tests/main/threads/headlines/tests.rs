@@ -257,7 +257,7 @@ async fn only_the_operator_moves_the_cursor() {
     let thread = "hl-agent-a";
     lines(&db, thread, &[("2026-11-10T01:00:00Z", "One.", FAR)]).await;
     let agent = PrincipalRef::Agent {
-        node: "cairn://p/hl/alpha".into(),
+        node: "cairn://p/hl/t/alpha".into(),
         run_id: Some("run-1".into()),
     };
     assert_eq!(

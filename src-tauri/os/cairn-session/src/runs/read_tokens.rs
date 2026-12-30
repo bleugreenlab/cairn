@@ -306,7 +306,7 @@ mod tests {
     fn each_image_in_a_batch_keeps_its_own_reference() {
         let stored = [
             "cairn://p/cairn/7/images/1",
-            "cairn://p/cairn/ui/images/2",
+            "cairn://p/cairn/t/ui/images/2",
             "cairn://p/cairn/images/3",
         ];
         let paths = ["cairn:~/scratch/a.png", "file:shot[1].png", "file:c.png"].map(String::from);

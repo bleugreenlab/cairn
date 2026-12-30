@@ -154,7 +154,7 @@ async fn a_post_naming_the_thread_wakes_it_by_mention_and_asks_no_decision() {
     let published = publish(
         &orch,
         Some("p"),
-        &format!("{UNADDRESSED} cairn://p/cairn/devops"),
+        &format!("{UNADDRESSED} cairn://p/cairn/t/devops"),
         human(),
     )
     .await;
@@ -229,7 +229,7 @@ async fn dispatch(
 async fn a_clients_message_wakes_the_thread_as_a_client_and_a_stray_item_fails_alone() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     install(&orch, false).await;
-    let thread = "cairn://p/cairn/devops/messages";
+    let thread = "cairn://p/cairn/t/devops/messages";
     let (request, uri) = client_request(
         &orch,
         "operator",
@@ -314,7 +314,7 @@ async fn a_reply_to_a_client_is_read_and_watched_from_its_inbox() {
     };
     let output = dispatch(
         &orch,
-        &reply(json!({"content": "x", "cc": ["cairn://p/cairn/devops"]})),
+        &reply(json!({"content": "x", "cc": ["cairn://p/cairn/t/devops"]})),
     )
     .await;
     assert!(
@@ -419,7 +419,7 @@ async fn issue_parent_facts_route_without_deciding_and_other_parents_classify() 
             0,
             "an ownership fact must never invoke the decider"
         );
-        assert_eq!(published.fields()["owningThread"], "cairn://p/cairn/docs");
+        assert_eq!(published.fields()["owningThread"], "cairn://p/cairn/t/docs");
         assert_eq!(published.fields()["authorIssue"], "cairn://p/cairn/42");
         let messages = thread_messages(&orch).await;
         assert!(messages
@@ -477,13 +477,13 @@ async fn issue_parent_facts_route_without_deciding_and_other_parents_classify() 
 async fn no_spelling_of_a_forbidden_message_key_reaches_delivery() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     install(&orch, false).await;
-    let thread = "cairn://p/cairn/devops/messages";
+    let thread = "cairn://p/cairn/t/devops/messages";
     let variants = [
         ("URGENCY", json!("interrupt")),
         ("Urgency", json!("interrupt")),
         ("urgancy", json!("interrupt")),
-        ("CC", json!(["cairn://p/cairn/general"])),
-        ("Cc", json!(["cairn://p/cairn/general"])),
+        ("CC", json!(["cairn://p/cairn/t/general"])),
+        ("Cc", json!(["cairn://p/cairn/t/general"])),
         ("ESCALATE", json!(true)),
         ("escalat", json!(true)),
     ];
@@ -511,7 +511,7 @@ async fn no_spelling_of_a_forbidden_message_key_reaches_delivery() {
 async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
     let orch = cairn_core::internal::orchestrator::models::testing::bare_orchestrator().await;
     install(&orch, false).await;
-    let thread = "cairn://p/cairn/devops/messages";
+    let thread = "cairn://p/cairn/t/devops/messages";
 
     let (request, uri) = client_request(
         &orch,
@@ -559,7 +559,7 @@ async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
         "claimer",
         true,
         "read_batch",
-        json!({"paths": ["cairn://p/cairn/devops"]}),
+        json!({"paths": ["cairn://p/cairn/t/devops"]}),
     )
     .await;
     claim.run_id = Some("r-devops".into());
@@ -736,7 +736,7 @@ async fn a_delivery_a_restart_interrupts_stays_labelable_and_is_never_resent() {
     assert!(
         label_as_devops(
             &orch,
-            json!({"event": event, "verdict": "reroute", "to": "cairn://p/cairn/ui"})
+            json!({"event": event, "verdict": "reroute", "to": "cairn://p/cairn/t/ui"})
         )
         .await
         .is_ok(),

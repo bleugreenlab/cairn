@@ -999,7 +999,7 @@ mod tests {
             (
                 "telegram",
                 "telegram:20",
-                "cairn://p/cairn/general",
+                "cairn://p/cairn/t/general",
                 MESSAGE_CLASS_NOTIFY,
             ),
             (
@@ -1011,7 +1011,7 @@ mod tests {
             (
                 "imessage",
                 "imessage:b@example.com",
-                "cairn://p/cairn/general",
+                "cairn://p/cairn/t/general",
                 0,
             ),
         ] {
@@ -1031,7 +1031,7 @@ mod tests {
         db.execute_script(
             "INSERT INTO channel_conversation_binding
                (provider, conversation, target_uri, binding_kind, message_classes, bound_at)
-             VALUES ('discord', 'discord:1/2', 'cairn://p/cairn/general', 'structural', 7, 1);",
+             VALUES ('discord', 'discord:1/2', 'cairn://p/cairn/t/general', 'structural', 7, 1);",
         )
         .await
         .unwrap();
@@ -1049,7 +1049,7 @@ mod tests {
                 ActiveBinding {
                     provider: "telegram".into(),
                     conversation: "telegram:20".into(),
-                    target_uri: "cairn://p/cairn/general".into(),
+                    target_uri: "cairn://p/cairn/t/general".into(),
                     message_classes: 4,
                     binding_kind: "structural".into(),
                 },
@@ -1067,7 +1067,7 @@ mod tests {
             &db,
             "telegram",
             "telegram:19",
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
             BindingKind::Ambient,
             MESSAGE_CLASS_AGENT_TEXT,
             1,
@@ -1101,7 +1101,7 @@ mod tests {
             &db,
             "telegram",
             "telegram:18",
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
             BindingKind::Structural,
             MESSAGE_CLASSES_ALL,
             2,

@@ -162,7 +162,7 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
     for (word, expected) in [
         ("Optionword", "cairn://p/proj/7/1/builder/questions/q-1"),
         ("Answerword", "cairn://p/proj/7/1/builder/questions/q-1"),
-        ("Charterword", "cairn://p/proj/alpha"),
+        ("Charterword", "cairn://p/proj/t/alpha"),
         ("Commandword", "cairn://requests/1"),
         ("Noticeword", "cairn://p/proj/notices"),
         ("Erratumword", "cairn://p/proj/tenets/3"),

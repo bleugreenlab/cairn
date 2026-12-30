@@ -596,14 +596,14 @@ async fn live_tool_maintenance_records_what_a_failure_said() {
     let other_refusal = r#"`journal.refs` holds a JSON array; got the plain string "cairn://p/cairn/8576, cairn://p/cairn/check-observations/291319"…, which is not JSON; send `refs: ["…", "…"]`"#;
     let report = serde_json::json!({
         "applied": [{ "index": 0, "target": "cairn://p/rs/1/messages", "mode": "append", "kind": "resource", "summary": "Sent" }],
-        "failures": [{ "index": 1, "target": "cairn://p/rs/ironman/db/journal", "mode": "append", "kind": "resource", "error": other_refusal }],
+        "failures": [{ "index": 1, "target": "cairn://p/rs/t/ironman/db/journal", "mode": "append", "kind": "resource", "error": other_refusal }],
         "partial_success": true
     });
     let batch = format!(
-        "1 of 2 changes failed: [1] cairn://p/rs/ironman/db/journal append: {other_refusal}\n\n{report}"
+        "1 of 2 changes failed: [1] cairn://p/rs/t/ironman/db/journal append: {other_refusal}\n\n{report}"
     );
     let alone = format!(
-        "1 of 1 changes failed: [0] cairn://p/rs/ironman/db/journal append: {JOURNAL_REFUSAL}"
+        "1 of 1 changes failed: [0] cairn://p/rs/t/ironman/db/journal append: {JOURNAL_REFUSAL}"
     );
     let results = [
         ("ok-tu", "applied".to_string(), false),
@@ -619,7 +619,7 @@ async fn live_tool_maintenance_records_what_a_failure_said() {
                     serde_json::json!({
                         "id": id,
                         "name": "mcp__cairn__write",
-                        "input": { "changes": [{ "target": "cairn://p/rs/ironman/db/journal", "mode": "append" }] }
+                        "input": { "changes": [{ "target": "cairn://p/rs/t/ironman/db/journal", "mode": "append" }] }
                     })
                 })
                 .collect();
@@ -680,7 +680,7 @@ async fn startup_records_the_text_of_recent_failures_indexed_without_it() {
         let assistant = serde_json::json!({
             "eventType": "assistant",
             "isError": false,
-            "toolUses": [{ "id": tool_use, "name": "write", "input": { "changes": [{ "target": "cairn://p/a/db/journal" }] } }]
+            "toolUses": [{ "id": tool_use, "name": "write", "input": { "changes": [{ "target": "cairn://p/a/t/db/journal" }] } }]
         })
         .to_string();
         db.execute_script(format!(
@@ -689,7 +689,7 @@ async fn startup_records_the_text_of_recent_failures_indexed_without_it() {
              INSERT INTO tool_invocations(id, event_id, tool_use_id, run_id, ts, verb, tool_name,
                  target_scheme, target_kind, target_path, is_error, result_ts)
               VALUES ('{run}-a:{tool_use}', '{run}-a', '{tool_use}', '{run}', {at},
-                 'write', 'write', 'cairn', 'db', 'cairn://p/a/db/journal', 1, {at});"
+                 'write', 'write', 'cairn', 'db', 'cairn://p/a/t/db/journal', 1, {at});"
         ))
         .await
         .unwrap();
@@ -3068,10 +3068,10 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
             .unwrap_or_else(|| panic!("no root {id}: {:#?}", spend.roots))
     };
 
-    let models = root("cairn://p/prj/models");
+    let models = root("cairn://p/prj/t/models");
     assert_eq!(models.kind, SpendNodeKind::Thread);
 
-    let own = spend_child(models, "cairn://p/prj/models#own");
+    let own = spend_child(models, "cairn://p/prj/t/models#own");
     assert_eq!(own.kind, SpendNodeKind::Own);
     assert_eq!(own.models[0].model, "opus");
     let child = spend_child(models, "cairn://p/PRJ/1");
@@ -3132,7 +3132,7 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
     let child = nested
         .roots
         .iter()
-        .find(|root| root.id == "cairn://p/prj/infra/models")
+        .find(|root| root.id == "cairn://p/prj/t/infra/models")
         .unwrap_or_else(|| panic!("{:#?}", nested.roots));
     assert_eq!(child.label, "infra/models");
 }

@@ -207,7 +207,7 @@ mod tests {
         for uri in [
             "cairn://p/cairn/6110/attachments/1",
             "cairn://p/cairn/6110/images/1",
-            "cairn://p/cairn/ui/attachments/2",
+            "cairn://p/cairn/t/ui/attachments/2",
         ] {
             let scope = AuthorityScope::new(
                 AuthorityPlace::Resource {
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(classify(&read, false), AuthorityPolicy::Direct);
         let other = AuthorityScope::new(
             AuthorityPlace::Resource {
-                canonical_uri: "cairn://p/cairn/db/issues".to_string(),
+                canonical_uri: "cairn://p/cairn/t/db/issues".to_string(),
             },
             AuthorityAction::Write,
         );

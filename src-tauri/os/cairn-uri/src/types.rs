@@ -148,8 +148,8 @@ pub enum AttachmentScopeRef {
 /// Where a thread lives in the address space: the home its URI, its
 /// attachments, and every resource it owns hang beneath.
 ///
-/// A home is a top-level thread (`cairn://p/P/{name}`) or a child thread one
-/// level beneath one (`cairn://p/P/{name}/{child}`, tenet 1510). It is carried
+/// A home is a top-level thread (`cairn://p/P/t/{name}`) or a child thread one
+/// level beneath one (`cairn://p/P/t/{name}/{child}`, tenet 1510). It is carried
 /// as this typed value, never as a slash-joined string, so every constructor of
 /// a thread-scoped address states which thread it means.
 ///

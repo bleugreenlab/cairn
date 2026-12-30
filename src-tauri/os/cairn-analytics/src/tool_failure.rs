@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn particulars_normalise_and_names_stay() {
         assert_eq!(
-            error_shape("no such column: i.done_at (`cairn:~/wakes` resolved to `cairn://p/cairn/harness/wakes`)"),
+            error_shape("no such column: i.done_at (`cairn:~/wakes` resolved to `cairn://p/cairn/t/harness/wakes`)"),
             "no such column: i.done_at (`cairn:~/wakes` resolved to `<uri>`)"
         );
         assert_eq!(
@@ -269,11 +269,11 @@ mod tests {
     fn a_batch_reply_records_its_first_refused_items_own_message() {
         let report = serde_json::json!({
             "applied": [{ "index": 0, "target": "cairn://p/rs/1/messages", "mode": "append", "kind": "resource", "summary": "Sent" }],
-            "failures": [{ "index": 1, "target": "cairn://p/rs/ironman/db/journal", "mode": "append", "kind": "resource", "error": REFS_B }],
+            "failures": [{ "index": 1, "target": "cairn://p/rs/t/ironman/db/journal", "mode": "append", "kind": "resource", "error": REFS_B }],
             "partial_success": true
         });
         let batch = format!(
-            "1 of 2 changes failed: [1] cairn://p/rs/ironman/db/journal append: {REFS_B}\n\n{report}"
+            "1 of 2 changes failed: [1] cairn://p/rs/t/ironman/db/journal append: {REFS_B}\n\n{report}"
         );
         let failure = ToolFailure::of(&batch);
         assert_eq!(failure.excerpt, REFS_B);

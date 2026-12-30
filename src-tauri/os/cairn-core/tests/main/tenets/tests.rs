@@ -500,7 +500,7 @@ async fn a_proposer_needs_thread_lineage_which_a_delegated_task_inherits() {
 
     let thread = Proposer::for_agent(
         &db,
-        &agent("j-design", "cairn://p/prj/design"),
+        &agent("j-design", "cairn://p/prj/t/design"),
         principal.clone(),
     )
     .await
@@ -512,7 +512,7 @@ async fn a_proposer_needs_thread_lineage_which_a_delegated_task_inherits() {
 
     let task = Proposer::for_agent(
         &db,
-        &agent("j-design-task", "cairn://p/prj/design/task/explore"),
+        &agent("j-design-task", "cairn://p/prj/t/design/task/explore"),
         principal.clone(),
     )
     .await

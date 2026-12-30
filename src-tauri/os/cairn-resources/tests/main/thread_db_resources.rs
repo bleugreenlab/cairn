@@ -24,7 +24,7 @@ async fn fixture() -> (
 
 fn patch_with_params(sql: &str, params: serde_json::Value) -> serde_json::Value {
     json!([{
-        "target": format!("cairn://p/{PROJECT}/{THREAD}/db"),
+        "target": format!("cairn://p/{PROJECT}/t/{THREAD}/db"),
         "mode": "patch",
         "payload": { "sql": sql, "params": params }
     }])
@@ -33,7 +33,7 @@ fn patch_with_params(sql: &str, params: serde_json::Value) -> serde_json::Value 
 #[tokio::test]
 async fn parameterized_batches_are_atomic_and_single_statement_params_still_work() {
     let (_temp, _db, orch, run) = fixture().await;
-    let uri = format!("cairn://p/{PROJECT}/{THREAD}/db");
+    let uri = format!("cairn://p/{PROJECT}/t/{THREAD}/db");
 
     crate::callback_fixtures::change_resource_as_run(
         &orch,
@@ -76,7 +76,7 @@ async fn parameterized_batches_are_atomic_and_single_statement_params_still_work
 #[tokio::test]
 async fn placeholder_and_value_counts_must_match() {
     let (_temp, _db, orch, run) = fixture().await;
-    let uri = format!("cairn://p/{PROJECT}/{THREAD}/db");
+    let uri = format!("cairn://p/{PROJECT}/t/{THREAD}/db");
 
     crate::callback_fixtures::change_resource_as_run(
         &orch,
@@ -124,7 +124,7 @@ async fn placeholder_and_value_counts_must_match() {
 
 fn patch(sql: &str) -> serde_json::Value {
     json!([{
-        "target": format!("cairn://p/{PROJECT}/{THREAD}/db"),
+        "target": format!("cairn://p/{PROJECT}/t/{THREAD}/db"),
         "mode": "patch",
         "payload": { "sql": sql }
     }])
@@ -132,7 +132,7 @@ fn patch(sql: &str) -> serde_json::Value {
 
 fn patch_thread(thread: &str, sql: &str) -> serde_json::Value {
     json!([{
-        "target": format!("cairn://p/{PROJECT}/{thread}/db"),
+        "target": format!("cairn://p/{PROJECT}/t/{thread}/db"),
         "mode": "patch",
         "payload": { "sql": sql }
     }])
@@ -197,7 +197,7 @@ async fn await_condition_push(db: &cairn_core_base::storage::LocalDb, run: &str,
 #[tokio::test]
 async fn first_write_creates_thread_database_and_preserves_transaction_policy() {
     let (_temp, _db, orch, run) = fixture().await;
-    let uri = format!("cairn://p/{PROJECT}/{THREAD}/db");
+    let uri = format!("cairn://p/{PROJECT}/t/{THREAD}/db");
 
     crate::callback_fixtures::change_resource_as_run(
         &orch,
@@ -327,14 +327,14 @@ async fn a_fired_condition_names_the_row_a_structured_write_touched() {
     crate::callback_fixtures::change_resource_as_run(
         orch,
         json!([{
-            "target": format!("cairn://p/{PROJECT}/{ROWS_THREAD}/db/hits"),
+            "target": format!("cairn://p/{PROJECT}/t/{ROWS_THREAD}/db/hits"),
             "mode": "append",
             "payload": { "ready": 1 }
         }]),
         Some(ROWS_RUN),
     )
     .await;
-    let row_uri = format!("cairn://p/{PROJECT}/{ROWS_THREAD}/db/hits/1");
+    let row_uri = format!("cairn://p/{PROJECT}/t/{ROWS_THREAD}/db/hits/1");
 
     await_condition_push(db, ROWS_RUN, "structured row").await;
     let content = db
@@ -355,7 +355,7 @@ async fn a_fired_condition_names_the_row_a_structured_write_touched() {
 #[tokio::test]
 async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
     let (_temp, db, orch, run) = fixture().await;
-    let canonical = format!("cairn://p/{PROJECT}/{THREAD}/db");
+    let canonical = format!("cairn://p/{PROJECT}/t/{THREAD}/db");
 
     common::seed_authenticated_thread_run(
         &db,

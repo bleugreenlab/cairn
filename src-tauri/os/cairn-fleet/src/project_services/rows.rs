@@ -174,7 +174,7 @@ mod tests {
             cairn_db::lineage::home_uri_for_job(&db, &thread)
                 .await
                 .unwrap(),
-            Some("cairn://p/cairn/spanish/services/tutor".to_string())
+            Some("cairn://p/cairn/t/spanish/services/tutor".to_string())
         );
         assert_eq!(
             cairn_db::lineage::home_uri_for_job(&db, &project)

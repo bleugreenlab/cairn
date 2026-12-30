@@ -161,7 +161,7 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
     assert!(list.contains("last read failed"), "{list}");
     let own = orch
         .resources()
-        .read_resource(&orch, &request, "cairn://p/p/execution/metrics")
+        .read_resource(&orch, &request, "cairn://p/p/t/execution/metrics")
         .await;
     assert!(own.contains("samples.count"), "{own}");
     let item = orch
@@ -236,7 +236,7 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
     assert_eq!(page["after"], "beta");
     let alpha = &page["metrics"][0];
     let trend = alpha["trend"].as_array().unwrap();
-    assert_eq!(alpha["ownerUri"], "cairn://p/p/execution");
+    assert_eq!(alpha["ownerUri"], "cairn://p/p/t/execution");
     assert_eq!(trend.len(), 24);
     assert_eq!(trend[0]["status"], "failed");
     assert_eq!(trend[1]["n"], 0);
@@ -402,7 +402,7 @@ async fn only_the_desktop_operator_writes_without_a_run() {
         target: "cairn://p/p/metrics".into(),
         mode: ChangeMode::Append,
         payload: Some(serde_json::json!({
-            "name": "operator.defined", "push": true, "owner": "cairn://p/p/execution"
+            "name": "operator.defined", "push": true, "owner": "cairn://p/p/t/execution"
         })),
     };
     let push = ChangeItem {

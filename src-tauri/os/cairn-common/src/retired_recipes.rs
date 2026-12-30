@@ -137,8 +137,8 @@ mod tests {
     fn only_recipe_addresses_are_answered_as_retired() {
         for uri in [
             "cairn://inference/recipes",
-            "cairn://p/cairn/ui/pages/recipes",
-            "cairn://p/cairn/ui/buckets/recipes/a.txt",
+            "cairn://p/cairn/t/ui/pages/recipes",
+            "cairn://p/cairn/t/ui/buckets/recipes/a.txt",
             "cairn://recipesx",
             "cairn://p/recipes",
             "cairn:~/recipes",

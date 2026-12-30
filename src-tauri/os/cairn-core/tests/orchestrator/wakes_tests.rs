@@ -281,7 +281,7 @@ async fn a_targeted_wake_to_a_closed_thread_is_dropped_and_spends_nothing() {
         &db,
         &job_id,
         "process",
-        Some("cairn://p/p/general/terminal/build"),
+        Some("cairn://p/p/t/general/terminal/build"),
         None,
         "agent",
     )
@@ -296,7 +296,7 @@ async fn a_targeted_wake_to_a_closed_thread_is_dropped_and_spends_nothing() {
     );
     let exit_wake = || WakeEvent {
         source: WakeSource::Process {
-            reference: "cairn://p/p/general/terminal/build".into(),
+            reference: "cairn://p/p/t/general/terminal/build".into(),
         },
         fact_kind: "exit".into(),
         detail_uri: None,

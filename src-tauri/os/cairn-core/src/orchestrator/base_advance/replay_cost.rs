@@ -808,7 +808,7 @@ pub(crate) fn timeout_guidance(blocker: Option<&TimeoutBlocker>) -> String {
     match blocker {
         Some(blocker) => format!(
             "{}\n\n{}\n\nIf this needs diagnosis rather than a different attempt, report it on \
-             cairn://p/cairn/execution with the phases above.",
+             cairn://p/cairn/t/execution with the phases above.",
             blocked_guidance(blocker),
             merge_catch_up_exit()
         ),

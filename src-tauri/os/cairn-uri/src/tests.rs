@@ -19,11 +19,11 @@ fn uri_identity_canonicalization_preserves_non_project_segments() {
 #[test]
 fn thread_db_classifies_reserved_table_after_decoding() {
     let resolve = |uri: &str| delegate_thread_descendant(parse_uri(uri).unwrap());
-    let root = "cairn://p/cairn/general/db";
+    let root = "cairn://p/cairn/t/general/db";
     let canonical = format!("{root}/schema");
     for prefix in [
         root.to_owned(),
-        "cairn://p/cairn/general/task/example/db".into(),
+        "cairn://p/cairn/t/general/task/example/db".into(),
     ] {
         for table in ["schema", "%73chema"] {
             let parsed = resolve(&format!("{prefix}/{table}")).unwrap();
@@ -201,19 +201,19 @@ fn parses_and_roundtrips_project_event_feedback() {
 fn the_thread_coordinate_renders_as_a_thread_address() {
     assert_eq!(
         build_node_uri("cairn", 0, 0, "thread-ux"),
-        "cairn://p/cairn/thread-ux"
+        "cairn://p/cairn/t/thread-ux"
     );
     assert_eq!(
         build_node_artifact_uri_named("cairn", 0, 0, "thread-ux", Some("plan")),
-        "cairn://p/cairn/thread-ux/plan"
+        "cairn://p/cairn/t/thread-ux/plan"
     );
     assert_eq!(
         build_node_terminal_uri("cairn", 0, 0, "thread-ux", "smoke"),
-        "cairn://p/cairn/thread-ux/terminal/smoke"
+        "cairn://p/cairn/t/thread-ux/terminal/smoke"
     );
     assert_eq!(
         build_task_chat_uri("cairn", 0, 0, "thread-ux", "probe"),
-        "cairn://p/cairn/thread-ux/task/probe/chat"
+        "cairn://p/cairn/t/thread-ux/task/probe/chat"
     );
     assert_eq!(
         build_job_base_uri("cairn", 0, 0, "probe", Some("thread-ux")),
@@ -420,7 +420,7 @@ fn parses_and_builds_the_home_feed() {
 
     assert!(is_reserved_node_segment("feed"));
     assert_eq!(
-        parse_uri("cairn://p/cairn/design-review/feed"),
+        parse_uri("cairn://p/cairn/t/design-review/feed"),
         Some(CairnResource::Thread {
             project: "cairn".into(),
             home: ThreadHome::top("design-review"),
@@ -436,7 +436,7 @@ fn parses_and_builds_the_home_feed() {
             task_name: None,
         }
         .to_uri(),
-        "cairn://p/cairn/design-review/feed"
+        "cairn://p/cairn/t/design-review/feed"
     );
 }
 
@@ -912,7 +912,7 @@ fn a_task_delegates_and_its_task_nests_beneath_it() {
         assert_eq!(parsed.to_uri(), uri);
     }
 
-    let thread = parse_uri("cairn://p/cairn/design-review/task/review/task/probe/tasks")
+    let thread = parse_uri("cairn://p/cairn/t/design-review/task/review/task/probe/tasks")
         .map(|resource| delegate_thread_descendant(resource).unwrap());
     assert_eq!(
         thread,
@@ -926,7 +926,7 @@ fn a_task_delegates_and_its_task_nests_beneath_it() {
     );
     assert_eq!(
         thread.unwrap().to_uri(),
-        "cairn://p/cairn/design-review/task/review/task/probe/tasks"
+        "cairn://p/cairn/t/design-review/task/review/task/probe/tasks"
     );
 }
 
@@ -1092,28 +1092,28 @@ fn parses_first_class_thread_resources() {
     assert_eq!(collection.to_uri(), "cairn://p/cairn/threads");
 
     for (uri, path) in [
-        ("cairn://p/cairn/design-review", vec![]),
-        ("cairn://p/cairn/design-review/chat", vec!["chat"]),
+        ("cairn://p/cairn/t/design-review", vec![]),
+        ("cairn://p/cairn/t/design-review/chat", vec!["chat"]),
         (
-            "cairn://p/cairn/design-review/chat/raw",
+            "cairn://p/cairn/t/design-review/chat/raw",
             vec!["chat", "raw"],
         ),
         (
-            "cairn://p/cairn/design-review/chat/turn/2",
+            "cairn://p/cairn/t/design-review/chat/turn/2",
             vec!["chat", "turn", "2"],
         ),
-        ("cairn://p/cairn/design-review/messages", vec!["messages"]),
+        ("cairn://p/cairn/t/design-review/messages", vec!["messages"]),
         (
-            "cairn://p/cairn/design-review/terminal/dev",
+            "cairn://p/cairn/t/design-review/terminal/dev",
             vec!["terminal", "dev"],
         ),
         (
-            "cairn://p/cairn/design-review/repl/analysis",
+            "cairn://p/cairn/t/design-review/repl/analysis",
             vec!["repl", "analysis"],
         ),
-        ("cairn://p/cairn/design-review/wakes", vec!["wakes"]),
-        ("cairn://p/cairn/design-review/eras", vec!["eras"]),
-        ("cairn://p/cairn/design-review/plan", vec!["plan"]),
+        ("cairn://p/cairn/t/design-review/wakes", vec!["wakes"]),
+        ("cairn://p/cairn/t/design-review/eras", vec!["eras"]),
+        ("cairn://p/cairn/t/design-review/plan", vec!["plan"]),
     ] {
         let resource = parse_uri(uri).unwrap();
         assert_eq!(
@@ -1159,7 +1159,7 @@ fn numeric_and_reserved_segments_do_not_parse_as_thread_names() {
         parse_uri("cairn://p/cairn/3404"),
         Some(CairnResource::Issue { number: 3404, .. })
     ));
-    for reserved in crate::thread_name::RESERVED_PROJECT_SEGMENTS {
+    for reserved in crate::thread_name::NAMES_NEVER_FLAT_THREADS {
         let uri = format!("cairn://p/cairn/{reserved}");
         assert!(
             !matches!(parse_uri(&uri), Some(CairnResource::Thread { .. })),
@@ -1193,8 +1193,8 @@ fn every_thread_address_reads_the_same_in_both_spellings() {
             .chain(crate::samples::execution_output_variants())
             .filter_map(|sample| {
                 let uri = sample.resource.to_uri();
-                uri.strip_prefix(TOP)
-                    .or_else(|| uri.strip_prefix("cairn://p/cairn/uri-parity"))
+                uri.strip_prefix(MARKED)
+                    .or_else(|| uri.strip_prefix("cairn://p/cairn/t/uri-parity"))
                     .map(str::to_string)
             }),
     );
@@ -1210,7 +1210,8 @@ fn every_thread_address_reads_the_same_in_both_spellings() {
             let marked = format!("{MARKED}{child}{tail}");
             let parsed = parse_uri(&flat);
             assert_eq!(parse_uri(&marked), parsed, "{marked}");
-            assert_eq!(canonicalize_uri_identity(&marked), flat);
+            assert_eq!(canonicalize_uri_identity(&flat), marked);
+            assert_eq!(canonicalize_uri_identity(&marked), marked);
             assert_eq!(owning_home(&marked), owning_home(&flat), "{marked}");
             assert_eq!(ancestors(&marked), ancestors(&flat), "{marked}");
             let Some(parsed) = parsed else { continue };
@@ -1219,14 +1220,16 @@ fn every_thread_address_reads_the_same_in_both_spellings() {
                 Some(delegate_thread_descendant(parsed.clone())),
                 "{marked}"
             );
-            assert_eq!(parse_uri(&marked).unwrap().to_uri(), parsed.to_uri());
+            let written = parsed.to_uri();
+            assert_eq!(parse_uri(&marked).unwrap().to_uri(), written);
+            assert!(written.starts_with(MARKED), "{written}");
         }
     }
 }
 
 #[test]
 fn a_reserved_name_is_a_thread_only_behind_the_marker() {
-    for name in crate::thread_name::RESERVED_PROJECT_SEGMENTS {
+    for name in crate::thread_name::NAMES_NEVER_FLAT_THREADS {
         for tail in ["", "/latency", "/chat", "/attachments/3", "/latency/images"] {
             let uri = format!("cairn://p/cairn/t/{name}{tail}");
             let resolved = delegate_thread_descendant(parse_uri(&uri).expect(&uri)).expect(&uri);
@@ -1248,8 +1251,8 @@ fn a_reserved_name_is_a_thread_only_behind_the_marker() {
     }
     assert_eq!(parse_uri("cairn://p/cairn/t"), None);
     assert_eq!(
-        canonicalize_uri_identity("review:cairn://p/CAIRN/t/general/task/x?View=Raw#A"),
-        "review:cairn://p/cairn/general/task/x?View=Raw#A"
+        canonicalize_uri_identity("review:cairn://p/CAIRN/general/task/x?View=Raw#A"),
+        "review:cairn://p/cairn/t/general/task/x?View=Raw#A"
     );
 }
 
@@ -1519,14 +1522,14 @@ fn execution_output_samples_match_their_canonical_paths() {
         "cairn://p/cairn/42/1/builder/task/review/terminal/build/output",
         "cairn://p/cairn/42/1/builder/batches/run-123/items/0/output",
         "cairn://p/cairn/42/1/builder/task/review/batches/run-123/items/0/output",
-        "cairn://p/cairn/uri-parity/terminal/build/output",
-        "cairn://p/cairn/uri-parity/task/review/terminal/build/output",
-        "cairn://p/cairn/uri-parity/batches/run-123/items/0/output",
-        "cairn://p/cairn/uri-parity/task/review/batches/run-123/items/0/output",
+        "cairn://p/cairn/t/uri-parity/terminal/build/output",
+        "cairn://p/cairn/t/uri-parity/task/review/terminal/build/output",
+        "cairn://p/cairn/t/uri-parity/batches/run-123/items/0/output",
+        "cairn://p/cairn/t/uri-parity/task/review/batches/run-123/items/0/output",
         "cairn://p/cairn/42/1/builder/calls/12/items/0/output",
         "cairn://p/cairn/42/1/builder/task/review/calls/12/items/0/output",
-        "cairn://p/cairn/uri-parity/calls/12/items/0/output",
-        "cairn://p/cairn/uri-parity/task/review/calls/12/items/0/output",
+        "cairn://p/cairn/t/uri-parity/calls/12/items/0/output",
+        "cairn://p/cairn/t/uri-parity/task/review/calls/12/items/0/output",
     ];
     let samples = samples::execution_output_variants();
     assert_eq!(samples.len(), expected.len());
@@ -1544,8 +1547,8 @@ fn execution_output_item_index_is_canonical_and_not_a_query() {
     for home in [
         "42/1/builder",
         "42/1/builder/task/review/task/probe",
-        "uri-parity",
-        "uri-parity/task/review/task/probe",
+        "t/uri-parity",
+        "t/uri-parity/task/review/task/probe",
     ] {
         let home_uri = format!("cairn://p/cairn/{home}");
         let home = parse_uri(&home_uri).unwrap();
@@ -2174,11 +2177,11 @@ fn attachment_addresses_round_trip_at_every_scope() {
             ResourceKind::ProjectAttachment,
         ),
         (
-            "cairn://p/cairn/harness/attachments",
+            "cairn://p/cairn/t/harness/attachments",
             ResourceKind::ProjectAttachments,
         ),
         (
-            "cairn://p/cairn/harness/attachments/3",
+            "cairn://p/cairn/t/harness/attachments/3",
             ResourceKind::ProjectAttachment,
         ),
         (
@@ -2192,11 +2195,11 @@ fn attachment_addresses_round_trip_at_every_scope() {
         ("cairn://p/cairn/4647/images", ResourceKind::ProjectImages),
         ("cairn://p/cairn/4647/images/3", ResourceKind::ProjectImage),
         (
-            "cairn://p/cairn/harness/images",
+            "cairn://p/cairn/t/harness/images",
             ResourceKind::ProjectImages,
         ),
         (
-            "cairn://p/cairn/harness/images/3",
+            "cairn://p/cairn/t/harness/images/3",
             ResourceKind::ProjectImage,
         ),
         ("cairn://p/cairn/images", ResourceKind::ProjectImages),
@@ -2209,7 +2212,7 @@ fn attachment_addresses_round_trip_at_every_scope() {
     }
 
     assert_eq!(
-        parse_uri("cairn://p/cairn/roadmap-2/attachments/1").unwrap(),
+        parse_uri("cairn://p/cairn/t/roadmap-2/attachments/1").unwrap(),
         CairnResource::ProjectAttachment {
             project: "cairn".into(),
             reference: AttachmentRef::Scoped {
@@ -2331,36 +2334,39 @@ fn route_uri_family_round_trips() {
 }
 
 #[test]
-fn project_parser_literals_are_reserved_thread_names() {
-    for literal in [
-        "actions",
-        "agents",
-        "browser",
-        "codemap",
-        "map",
-        "queue",
-        "images",
-        "issues",
-        "messages",
-        "metrics",
-        "publish",
-        "pull-requests",
-        "references",
-        "responses",
-        "roadmaps",
-        "routes",
-        "services",
-        "settings",
-        "skills",
-        "symbols",
-        "tenets",
-        "threads",
-        "workflows",
-    ] {
-        assert!(
-            crate::thread_name::RESERVED_PROJECT_SEGMENTS.contains(&literal),
-            "project parser literal must be reserved for thread names: {literal}"
+fn the_names_never_read_as_flat_threads_are_closed() {
+    let joined = crate::thread_name::NAMES_NEVER_FLAT_THREADS.join(" ");
+    assert_eq!(
+        joined,
+        "actions addons agents all attachments browser camps chat check-observations \
+         check-requests check-results codemap comments events headlines notices images impact \
+         issues map messages metrics pages posts previews publish pull-requests queue recipes \
+         references repl requests home responses roadmaps routes search services settings \
+         merge-queue skills symbols t tenets terminal threads vcs wakes workflows",
+        "this list is closed: give a new project noun exact parser arms instead"
+    );
+}
+
+#[test]
+fn a_noun_added_later_owns_its_exact_address_and_leaves_the_rest_to_the_thread() {
+    let noun = "cairn://p/cairn/example-noun";
+    let thread = "cairn://p/cairn/t/example-noun";
+    assert!(!crate::thread_name::NAMES_NEVER_FLAT_THREADS.contains(&"example-noun"));
+    assert_eq!(parse_uri(noun).unwrap().kind(), ResourceKind::ProjectMap);
+    assert_eq!(parse_uri(thread).unwrap().to_uri(), thread);
+    for tail in ["/chat", "/latency", "/db/journal/3", "/images/2"] {
+        assert_eq!(
+            parse_uri(&format!("{noun}{tail}")),
+            parse_uri(&format!("{thread}{tail}")),
+            "{tail}"
         );
+        assert_eq!(
+            canonicalize_uri_identity(&format!("{noun}{tail}")),
+            format!("{thread}{tail}")
+        );
+    }
+    for uri in [noun.to_string(), format!("{noun}?limit=2")] {
+        assert_eq!(canonicalize_uri_identity(&uri), uri);
     }
 }
 
@@ -2382,8 +2388,8 @@ fn metrics_addresses_parse_at_project_thread_and_node_level() {
     );
 
     for uri in [
-        "cairn://p/cairn/harness/metrics",
-        "cairn://p/cairn/harness/task/x/metrics",
+        "cairn://p/cairn/t/harness/metrics",
+        "cairn://p/cairn/t/harness/task/x/metrics",
     ] {
         let thread = crate::delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
         assert_eq!(
@@ -2532,7 +2538,7 @@ fn page_uris_parse_build_and_reserve_their_segment() {
     };
     assert_eq!(
         thread_page.to_uri(),
-        "cairn://p/cairn/devops/pages/release-board"
+        "cairn://p/cairn/t/devops/pages/release-board"
     );
 
     assert!(crate::is_reserved_node_segment("pages"));
@@ -2619,12 +2625,12 @@ fn write_outcome_uris_take_one_opaque_id_and_never_an_artifact() {
             "{uri}"
         );
     }
-    let thread = parse_uri("cairn://p/cairn/design-review/writes/toolu_01AbC").unwrap();
+    let thread = parse_uri("cairn://p/cairn/t/design-review/writes/toolu_01AbC").unwrap();
     assert_eq!(
         crate::delegate_thread_descendant(thread).unwrap().kind(),
         ResourceKind::NodeWrite
     );
-    let thread = parse_uri("cairn://p/cairn/design-review/task/probe/writes/call_abc").unwrap();
+    let thread = parse_uri("cairn://p/cairn/t/design-review/task/probe/writes/call_abc").unwrap();
     assert_eq!(
         crate::delegate_thread_descendant(thread).unwrap().kind(),
         ResourceKind::TaskWrite
@@ -2779,9 +2785,9 @@ fn transcript_event_addresses_round_trip_across_job_homes() {
     for home in [
         "cairn://p/cairn/42/1/builder",
         "cairn://p/cairn/42/1/builder/task/check",
-        "cairn://p/cairn/research",
-        "cairn://p/cairn/research/task/check",
-        "cairn://p/cairn/research/task/check/task/nested",
+        "cairn://p/cairn/t/research",
+        "cairn://p/cairn/t/research/task/check",
+        "cairn://p/cairn/t/research/task/check/task/nested",
     ] {
         assert!(build_transcript_event_uri(home, 0, 14).is_none());
         assert!(build_transcript_event_uri(home, 2, -1).is_none());
@@ -2811,8 +2817,8 @@ fn transcript_event_addresses_round_trip_across_job_homes() {
         }
     }
     assert!(build_transcript_event_uri("cairn://p/cairn", 1, 14).is_none());
-    assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat").is_none());
-    assert!(parse_transcript_event_uri("cairn://p/cairn/research/chat/turn/14").is_none());
+    assert!(parse_transcript_event_uri("cairn://p/cairn/t/research/chat").is_none());
+    assert!(parse_transcript_event_uri("cairn://p/cairn/t/research/chat/turn/14").is_none());
 }
 
 #[test]
@@ -2831,12 +2837,12 @@ fn settings_section_addresses_reject_non_sections() {
 fn scoped_tools_round_trip_at_their_owner() {
     for (home, collection, item) in [
         (
-            "cairn://p/cairn/harness",
+            "cairn://p/cairn/t/harness",
             ResourceKind::ThreadTools,
             ResourceKind::ThreadTool,
         ),
         (
-            "cairn://p/cairn/harness/refusals",
+            "cairn://p/cairn/t/harness/refusals",
             ResourceKind::ThreadTools,
             ResourceKind::ThreadTool,
         ),
@@ -2944,9 +2950,9 @@ fn a_call_is_addressed_by_a_positive_number_only() {
 #[test]
 fn scratch_addresses_round_trip_only_at_their_owner() {
     for (owner, kind) in [
-        ("cairn://p/cairn/harness", ResourceKind::ThreadScratch),
+        ("cairn://p/cairn/t/harness", ResourceKind::ThreadScratch),
         (
-            "cairn://p/cairn/harness/child-x",
+            "cairn://p/cairn/t/harness/child-x",
             ResourceKind::ThreadScratch,
         ),
         ("cairn://p/cairn/42/1/builder", ResourceKind::NodeScratch),

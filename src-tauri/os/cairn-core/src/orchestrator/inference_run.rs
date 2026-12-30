@@ -63,7 +63,7 @@ fn row_of(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<RunR
         model: row.text(1)?,
         pool: row.text(2)?,
         project_id: row.opt_text(3)?,
-        requested_by: row.text(4)?,
+        requested_by: cairn_uri::canonical_home(&row.text(4)?),
         generation_id: row.opt_text(5)?,
         profile_id: row.opt_text(6)?,
         deployment_id: row.opt_text(7)?,

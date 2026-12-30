@@ -160,7 +160,7 @@ mod tests {
         let rendered = render("hl", &merged);
         assert!(
             rendered.contains(
-                "- [alpha #3](cairn://p/hl/alpha/db/headlines/3) — Decided alpha 3. (cairn://p/hl/1) · 2026-11-10T06:00:00Z\n"
+                "- [alpha #3](cairn://p/hl/t/alpha/db/headlines/3) — Decided alpha 3. (cairn://p/hl/1) · 2026-11-10T06:00:00Z\n"
             ),
             "{rendered}"
         );
@@ -181,7 +181,7 @@ mod tests {
         let query = parse_params(
             "hl",
             &params(&[
-                ("thread", "cairn://p/hl/alpha"),
+                ("thread", "cairn://p/hl/t/alpha"),
                 ("seen", "false"),
                 ("limit", "5"),
             ]),
@@ -194,7 +194,7 @@ mod tests {
         assert!(parse_params("hl", &params(&[("seen", "true")]), ReadLimits::Paged).is_err());
         assert!(parse_params(
             "hl",
-            &params(&[("thread", "cairn://p/other/alpha")]),
+            &params(&[("thread", "cairn://p/other/t/alpha")]),
             ReadLimits::Paged
         )
         .is_err());

@@ -44,7 +44,7 @@ fn segments_a_task_has_and_other_shapes_are_left_alone() {
     for uri in [
         "cairn://p/cairn/1/1/builder/task/a/todos",
         "cairn://p/cairn/1/1/builder/wakes",
-        "cairn://p/cairn/design-review/task/a/wakes",
+        "cairn://p/cairn/t/design-review/task/a/wakes",
         "cairn://p/cairn/0/1/builder/task/a/wakes",
         "cairn://p/cairn/1/1/builder/task/a",
     ] {

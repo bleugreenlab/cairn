@@ -48,7 +48,7 @@ async fn a_browser_read_answers_database_uris_exactly_as_the_read_verb_does() {
 
     let targets = [
         format!("{ATTEMPTS}?format=json"),
-        "cairn://p/prj/roadmap/db?table=attempts&format=json".to_string(),
+        "cairn://p/prj/t/roadmap/db?table=attempts&format=json".to_string(),
         "cairn://db/projects?format=json&limit=1".to_string(),
     ];
     let response = read_db(&orch, "p", &targets, DispatchOrigin::DesktopOperator)
@@ -80,7 +80,7 @@ async fn a_browser_read_admits_only_database_uris_in_its_own_project() {
     for target in [
         "cairn://p/prj/tenets/1",
         "cairn:~/db/attempts",
-        "cairn://p/elsewhere/roadmap/db/attempts",
+        "cairn://p/elsewhere/t/roadmap/db/attempts",
     ] {
         let refused = read_db(
             &orch,
@@ -258,7 +258,7 @@ async fn a_browser_write_round_trips_rows_and_is_journaled_through_the_browser()
     for principal in &principals {
         assert_eq!(
             principal["instrument"],
-            json!({"kind": "db_browser", "owner": "cairn://p/prj/roadmap"})
+            json!({"kind": "db_browser", "owner": "cairn://p/prj/t/roadmap"})
         );
         assert_eq!(
             principal["actor"],
@@ -278,7 +278,7 @@ async fn a_browser_write_reaches_only_one_threads_rows_in_its_own_project() {
             "read-only",
         ),
         (
-            "cairn://p/prj/roadmap/db",
+            "cairn://p/prj/t/roadmap/db",
             "patch",
             json!({"sql": "DELETE FROM attempts"}),
             "writes only rows",
@@ -296,7 +296,7 @@ async fn a_browser_write_reaches_only_one_threads_rows_in_its_own_project() {
             "mode `patch` is refused",
         ),
         (
-            "cairn://p/elsewhere/roadmap/db/attempts",
+            "cairn://p/elsewhere/t/roadmap/db/attempts",
             "append",
             json!({"problem": "p"}),
             "own project",
@@ -316,7 +316,7 @@ async fn a_browser_write_reaches_only_one_threads_rows_in_its_own_project() {
         vec![
             change(ATTEMPTS, "append", json!({"problem": "p"})),
             change(
-                "cairn://p/prj/devops/db/attempts",
+                "cairn://p/prj/t/devops/db/attempts",
                 "append",
                 json!({"problem": "p"}),
             ),
@@ -337,7 +337,7 @@ async fn a_browser_write_cannot_name_its_own_instrument() {
     for input in [
         json!({"changes": [change(ATTEMPTS, "append", json!({"problem": "p"}))], "instrument": "page"}),
         json!({"changes": [{"target": ATTEMPTS, "mode": "append", "payload": {"problem": "p"},
-                             "instrument": {"Page": {"page": "cairn://p/prj/roadmap/pages/board"}}}]}),
+                             "instrument": {"Page": {"page": "cairn://p/prj/t/roadmap/pages/board"}}}]}),
     ] {
         let refused = write_db_rows(&orch, "p", &input, &operator())
             .await

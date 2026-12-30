@@ -84,8 +84,8 @@ async fn active(orch: &Orchestrator) -> i64 {
 async fn callers_use_authenticated_thread_budget_and_canonical_actor() {
     let (_temp, orch) = fixture().await;
     for (job, home) in [
-        ("session", "cairn://p/cairn/harness"),
-        ("tt", "cairn://p/cairn/harness/task/explore"),
+        ("session", "cairn://p/cairn/t/harness"),
+        ("tt", "cairn://p/cairn/t/harness/task/explore"),
         ("node", "cairn://p/cairn/2/1/builder"),
         ("task", "cairn://p/cairn/2/1/builder/task/child"),
         ("deep", "cairn://p/cairn/2/1/builder/task/child/task/deep"),
@@ -164,7 +164,7 @@ async fn callers_use_authenticated_thread_budget_and_canonical_actor() {
         .unwrap_err()
         .contains("belongs to no thread"));
     let (_, appearance) = run_context::AuthenticatedAgent {
-        home: "cairn://p/cairn/harness".into(),
+        home: "cairn://p/cairn/t/harness".into(),
         run_id: "r-session".into(),
         job_id: "session".into(),
     }
@@ -324,7 +324,7 @@ async fn stamp_reuse_withdrawal_failed_retention_and_live_dilution_agree() {
         .unwrap();
     assert_eq!(endorsing_thread(&orch, &req).await.unwrap(), "t");
     let endorsers = endorsement::support_for(&dbs, "a").await.unwrap();
-    assert_eq!(endorsers[0].thread_uri, "cairn://p/cairn/renamed");
+    assert_eq!(endorsers[0].thread_uri, "cairn://p/cairn/t/renamed");
     assert_eq!(endorsers[0].share, Support::share(3));
     assert_eq!(active(&orch).await, 3);
 }

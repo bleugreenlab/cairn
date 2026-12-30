@@ -143,7 +143,7 @@ async fn fixture_over(s3: Option<&url::Url>) -> Fixture {
 }
 
 fn bucket(path: &str) -> String {
-    format!("cairn://p/{PROJECT}/devops/buckets/{path}")
+    format!("cairn://p/{PROJECT}/t/devops/buckets/{path}")
 }
 
 async fn write(fixture: &Fixture, run: &str, target: &str, mode: &str, payload: Value) -> Value {
@@ -516,7 +516,7 @@ async fn image_reads_become_durable_references_in_the_readers_scope() {
         .await,
     );
 
-    for (run, scope) in [(CHILD, "1"), (OWNER, "devops")] {
+    for (run, scope) in [(CHILD, "1"), (OWNER, "t/devops")] {
         let mut paths = Vec::new();
         for (name, bytes) in formats {
             let path = format!("cairn:~/scratch/{name}");

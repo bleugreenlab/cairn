@@ -426,7 +426,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const URI: &str = "cairn://p/cairn/spanish/services/tutor";
+    const URI: &str = "cairn://p/cairn/t/spanish/services/tutor";
 
     #[test]
     fn a_payload_builds_the_package_a_repository_directory_would() {

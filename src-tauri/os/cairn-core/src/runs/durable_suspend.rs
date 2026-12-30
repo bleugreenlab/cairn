@@ -694,7 +694,10 @@ impl CyclingTerminal<'_> {
         else {
             return false;
         };
-        if self.uri.is_some_and(|cycling| cycling == uri) {
+        if self
+            .uri
+            .is_some_and(|cycling| cairn_uri::same_address(cycling, uri))
+        {
             return true;
         }
         slug == self.slug
@@ -703,6 +706,29 @@ impl CyclingTerminal<'_> {
                 Some(terminal_ref::TerminalOwner::Project { .. }) => false,
                 None => waiting_job == self.job_id,
             }
+    }
+}
+
+#[cfg(test)]
+mod cycling_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_stored_under_the_flat_spelling_is_on_the_same_terminal() {
+        let waiting = Condition::Terminal {
+            uri: "cairn://p/cairn/general/terminal/dev".into(),
+            slug: "dev".into(),
+            owner: None,
+            on: TerminalWaitEvent::Exit,
+            phrase: None,
+        };
+        let cycling = |uri| CyclingTerminal {
+            uri: Some(uri),
+            job_id: "another-job",
+            slug: "dev",
+        };
+        assert!(cycling("cairn://p/cairn/t/general/terminal/dev").is_waited_on_by("job", &waiting));
+        assert!(!cycling("cairn://p/cairn/t/other/terminal/dev").is_waited_on_by("job", &waiting));
     }
 }
 

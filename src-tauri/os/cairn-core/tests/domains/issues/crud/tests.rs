@@ -427,7 +427,7 @@ async fn canonical_create_retains_the_authenticated_filer_on_thread_children() {
                     label_ids: None,
                 },
                 authorship(PrincipalRef::Agent {
-                    node: "cairn://p/prj/topic".into(),
+                    node: "cairn://p/prj/t/topic".into(),
                     run_id: Some("run-1".into()),
                 }),
                 context,
@@ -447,7 +447,7 @@ async fn canonical_create_retains_the_authenticated_filer_on_thread_children() {
     let some = |value: &str| Some(value.to_string());
 
     assert_eq!(
-        file(&db, Some("cairn://p/prj/topic"), None).await,
+        file(&db, Some("cairn://p/prj/t/topic"), None).await,
         (None, some("t"), some("session")),
         "an explicitly thread-parented child keeps its filer"
     );

@@ -505,7 +505,7 @@ async fn request_watch_follows_thread_session_rotation() {
     };
     add_session("session-a", 2).await.unwrap();
     let filed = file_unrelated_run_request(&orch).await;
-    let target = "cairn://p/cairn/checks-home/wakes";
+    let target = "cairn://p/cairn/t/checks-home/wakes";
     let filter = json!({"kind": "requests", "ref": filed.uri});
     let subscribe = change_item(
         target,
@@ -2168,7 +2168,7 @@ async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
         &change_item(
             &format!("cairn://p/cairn/{child_num}"),
             ChangeMode::Patch,
-            Some(serde_json::json!({"parent": "cairn://p/cairn/thread-ux"})),
+            Some(serde_json::json!({"parent": "cairn://p/cairn/t/thread-ux"})),
         ),
     )
     .await
@@ -2232,7 +2232,7 @@ async fn an_issue_filed_from_a_thread_defaults_to_that_thread() {
     );
 
     let overview =
-        crate::read::produce_cairn_resource(&orch, &request(), "cairn://p/cairn/thread-ux").await;
+        crate::read::produce_cairn_resource(&orch, &request(), "cairn://p/cairn/t/thread-ux").await;
     assert!(
         overview
             .content
@@ -2331,7 +2331,7 @@ async fn only_the_parent_thread_creates_its_child_threads() {
     .await;
     let create = |name: &str| {
         change_item(
-            "cairn://p/cairn/execution/threads",
+            "cairn://p/cairn/t/execution/threads",
             ChangeMode::Append,
             Some(serde_json::json!({"name": name, "jurisdiction": "A narrow watch"})),
         )
@@ -2360,7 +2360,8 @@ async fn only_the_parent_thread_creates_its_child_threads() {
         .unwrap_err()
         .error;
         assert!(
-            refused.contains("only cairn://p/cairn/execution itself") && refused.contains(acts_for),
+            refused.contains("only cairn://p/cairn/t/execution itself")
+                && refused.contains(acts_for),
             "{name}: {refused}"
         );
     }
@@ -2394,7 +2395,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     let created = apply_as_run(
         &orch,
         &change_item(
-            "cairn://p/cairn/execution/threads",
+            "cairn://p/cairn/t/execution/threads",
             ChangeMode::Append,
             Some(serde_json::json!({"name": "latency", "charter": "Latency metrics"})),
         ),
@@ -2477,15 +2478,15 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     for (run, home) in [
         (
             "run-latency",
-            "cairn://p/cairn/execution/latency".to_string(),
+            "cairn://p/cairn/t/execution/latency".to_string(),
         ),
         (
             "run-latency-task",
-            "cairn://p/cairn/execution/latency/task/explore".to_string(),
+            "cairn://p/cairn/t/execution/latency/task/explore".to_string(),
         ),
         (
             service_run.as_str(),
-            "cairn://p/cairn/execution/latency/services/probe".to_string(),
+            "cairn://p/cairn/t/execution/latency/services/probe".to_string(),
         ),
     ] {
         let request = McpCallbackRequest {
@@ -2571,7 +2572,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
         assert!(
             claimed.starts_with("The operator was not told.")
                 && claimed.contains(
-                    "went to your parent cairn://p/cairn/execution as cairn://p/cairn/messages/"
+                    "went to your parent cairn://p/cairn/t/execution as cairn://p/cairn/messages/"
                 ),
             "{target}: {claimed}"
         );
@@ -2612,7 +2613,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     assert!(
         delivered.iter().any(
             |message| message.contains("p99 regressed 40% on the merge route")
-                && message.contains("cairn://p/cairn/execution/latency")
+                && message.contains("cairn://p/cairn/t/execution/latency")
         ),
         "{delivered:?}"
     );
@@ -2662,7 +2663,7 @@ async fn an_explicit_parent_beats_the_creating_thread() {
         &orch,
         &run_id,
         "Handed to another thread",
-        Some("cairn://p/cairn/thread-ops"),
+        Some("cairn://p/cairn/t/thread-ops"),
     )
     .await;
     assert_eq!(
@@ -2798,7 +2799,7 @@ async fn adopting_under_a_thread_drops_the_inherited_branch() {
         &change_item(
             &format!("cairn://p/cairn/{child_num}"),
             ChangeMode::Patch,
-            Some(serde_json::json!({"parent": "cairn://p/cairn/thread-ux"})),
+            Some(serde_json::json!({"parent": "cairn://p/cairn/t/thread-ux"})),
         ),
     )
     .await
@@ -2818,7 +2819,7 @@ async fn parent_round_trips_between_thread_issue_and_none() {
     let thread_id = add_thread(&orch, &project_id, "thread-ux", None).await;
     let (parent_id, parent_num) = add_issue(&orch, &project_id, "Parent").await;
     let child_uri = format!("cairn://p/cairn/{child_num}");
-    let thread = serde_json::json!("cairn://p/cairn/thread-ux");
+    let thread = serde_json::json!("cairn://p/cairn/t/thread-ux");
     let issue = serde_json::json!(format!("cairn://p/cairn/{parent_num}"));
     let none = serde_json::Value::Null;
 
@@ -2859,7 +2860,7 @@ async fn patch_parent_unknown_thread_rejected() {
     let item = change_item(
         &format!("cairn://p/cairn/{child_num}"),
         ChangeMode::Patch,
-        Some(serde_json::json!({"parent": "cairn://p/cairn/thread-nobody"})),
+        Some(serde_json::json!({"parent": "cairn://p/cairn/t/thread-nobody"})),
     );
     apply(&orch, &item).await.unwrap_err();
 }
@@ -2892,7 +2893,7 @@ async fn patch_parent_cross_project_thread_rejected() {
     let item = change_item(
         &format!("cairn://p/cairn/{child_num}"),
         ChangeMode::Patch,
-        Some(serde_json::json!({"parent": "cairn://p/AGG/thread-elsewhere"})),
+        Some(serde_json::json!({"parent": "cairn://p/AGG/t/thread-elsewhere"})),
     );
     apply(&orch, &item).await.unwrap_err();
 }
@@ -2909,7 +2910,7 @@ async fn patch_parent_rejects_descendant_and_home_relative_uris() {
         &change_item(
             &format!("cairn://p/cairn/{child_num}"),
             ChangeMode::Patch,
-            Some(serde_json::json!({"parent": "cairn://p/cairn/thread-ux/chat"})),
+            Some(serde_json::json!({"parent": "cairn://p/cairn/t/thread-ux/chat"})),
         ),
     )
     .await
@@ -3250,7 +3251,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::Operator => "cairn://operator",
         K::OperatorTransport => "cairn://operator/imessage",
         K::ProjectThreads => "cairn://p/cairn/threads",
-        K::Thread => "cairn://p/cairn/design-review",
+        K::Thread => "cairn://p/cairn/t/design-review",
         K::ProjectMessages => "cairn://p/cairn/messages",
         K::ProjectTerminal => "cairn://p/cairn/terminal/dev",
         K::ProjectBrowser => "cairn://p/cairn/browser/main",
@@ -3368,22 +3369,22 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ProjectRequest => "cairn://p/cairn/requests/req-1",
         K::NodeChecks => "cairn://p/cairn/1/1/builder/checks",
         K::TaskChecks => "cairn://p/cairn/1/1/builder/task/sub/checks",
-        K::ThreadChildren => "cairn://p/cairn/harness/threads",
-        K::ThreadQueue => "cairn://p/cairn/harness/queue",
+        K::ThreadChildren => "cairn://p/cairn/t/harness/threads",
+        K::ThreadQueue => "cairn://p/cairn/t/harness/queue",
         K::ProjectQueue => "cairn://p/cairn/queue",
-        K::ThreadDb => "cairn://p/cairn/harness/db",
-        K::ThreadDbSchema => "cairn://p/cairn/harness/db/schema",
-        K::ThreadDbTable => "cairn://p/cairn/harness/db/attempts",
-        K::ThreadDbRow => "cairn://p/cairn/harness/db/attempts/1",
-        K::ThreadService => "cairn://p/cairn/harness/services/tutor",
-        K::ThreadTool => "cairn://p/cairn/harness/tools/probe",
+        K::ThreadDb => "cairn://p/cairn/t/harness/db",
+        K::ThreadDbSchema => "cairn://p/cairn/t/harness/db/schema",
+        K::ThreadDbTable => "cairn://p/cairn/t/harness/db/attempts",
+        K::ThreadDbRow => "cairn://p/cairn/t/harness/db/attempts/1",
+        K::ThreadService => "cairn://p/cairn/t/harness/services/tutor",
+        K::ThreadTool => "cairn://p/cairn/t/harness/tools/probe",
         K::NodeTool => "cairn://p/cairn/1/1/builder/tools/probe",
-        K::ThreadQuestions => "cairn://p/cairn/harness/questions",
-        K::ThreadQuestion => "cairn://p/cairn/harness/questions/q-1",
-        K::ThreadBuckets => "cairn://p/cairn/harness/buckets",
-        K::ThreadBucket => "cairn://p/cairn/harness/buckets/data/runs/a.json",
+        K::ThreadQuestions => "cairn://p/cairn/t/harness/questions",
+        K::ThreadQuestion => "cairn://p/cairn/t/harness/questions/q-1",
+        K::ThreadBuckets => "cairn://p/cairn/t/harness/buckets",
+        K::ThreadBucket => "cairn://p/cairn/t/harness/buckets/data/runs/a.json",
         K::NodeScratch => "cairn://p/cairn/1/1/builder/scratch/log.txt",
-        K::ThreadScratch => "cairn://p/cairn/harness/child-x/scratch/log.txt",
+        K::ThreadScratch => "cairn://p/cairn/t/harness/child-x/scratch/log.txt",
         other => {
             panic!("sample_resource: {other:?} carries a mutation but has no sample URI; add one")
         }
@@ -3624,7 +3625,7 @@ async fn thread_subtree_mutations_all_have_dispatch_arms() {
         "task/probe/terminal/build",
         "task/probe/browser",
     ] {
-        let uri = format!("cairn://p/cairn/design-review/{path}");
+        let uri = format!("cairn://p/cairn/t/design-review/{path}");
         let delegated = cairn_uri::delegate_thread_descendant(
             cairn_uri::parse_uri(&uri).expect("a thread path parses"),
         )
@@ -3701,7 +3702,7 @@ async fn thread_subtree_mutations_resolve_their_owning_job() {
             Some(serde_json::json!({"todos": []})),
         ),
     ] {
-        let uri = format!("cairn://p/cairn/design-review/{path}");
+        let uri = format!("cairn://p/cairn/t/design-review/{path}");
         let item = change_item(&uri, mode, payload);
         if let Err(failure) = dispatch_resource_change(&orch, &request(), 0, &item, false).await {
             assert!(
@@ -4637,7 +4638,7 @@ async fn a_thread_proposes_and_withdraws_tenets_but_never_answers_or_edits_them(
     assert_eq!(
         tenet.row.proposer,
         cairn_common::identity::PrincipalRef::Agent {
-            node: "cairn://p/cairn/design".into(),
+            node: "cairn://p/cairn/t/design".into(),
             run_id: Some(run.clone()),
         }
     );
@@ -5054,7 +5055,7 @@ async fn question_resource_patch_names_the_actual_answering_node() {
             .await
             .unwrap();
     assert!(
-        rendered.contains("Resolved resource_patch by cairn://p/cairn/answerer"),
+        rendered.contains("Resolved resource_patch by cairn://p/cairn/t/answerer"),
         "the receipt must name the answering node rather than the asker: {rendered}"
     );
     assert!(reply.contains("Adjusted: `payload.note`"), "{reply}");
@@ -5137,7 +5138,7 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     let (_, cc_job, _) = seed_thread_session_run(&orch, &project_id, "hillclimbing").await;
     let (_, other_job, _) = seed_thread_session_run(&orch, &project_id, "other").await;
     let target = format!("cairn://p/cairn/{number}/messages");
-    let cc = serde_json::json!(["cairn://p/cairn/hillclimbing", "cairn://p/cairn/other"]);
+    let cc = serde_json::json!(["cairn://p/cairn/t/hillclimbing", "cairn://p/cairn/t/other"]);
     apply(
         &orch,
         &change_item(
@@ -5241,8 +5242,8 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     expected_cc.sort();
     assert_eq!(cc_recipients, expected_cc);
     for (reader, other) in [
-        (&cc_job, "cairn://p/cairn/other"),
-        (&other_job, "cairn://p/cairn/hillclimbing"),
+        (&cc_job, "cairn://p/cairn/t/other"),
+        (&other_job, "cairn://p/cairn/t/hillclimbing"),
     ] {
         let rendered = cairn_attention::message_render::render_direct_message(&message, reader);
         assert!(
@@ -5389,11 +5390,11 @@ async fn desktop_thread_append_records_the_prompt_and_cc_copy_separately() {
         ..request()
     };
     let item = change_item(
-        "cairn://p/cairn/dispatch-attribution",
+        "cairn://p/cairn/t/dispatch-attribution",
         ChangeMode::Append,
         Some(serde_json::json!({
             "content": "desktop prompt",
-            "cc": ["cairn://p/cairn/dispatch-copy"],
+            "cc": ["cairn://p/cairn/t/dispatch-copy"],
         })),
     );
     dispatch_resource_change(&orch, &req, 0, &item, false)
@@ -5440,8 +5441,8 @@ async fn thread_message_addresses_store_the_same_urgency_and_recipients() {
         .await
         .unwrap();
 
-    let parent = "cairn://p/cairn/dispatch-parent";
-    let child = "cairn://p/cairn/dispatch-parent/dispatch-child";
+    let parent = "cairn://p/cairn/t/dispatch-parent";
+    let child = "cairn://p/cairn/t/dispatch-parent/dispatch-child";
     let (_, _, thread_sender) =
         seed_thread_session_run(&orch, &project_id, "dispatch-sender").await;
     for (home, thread_id) in [(parent, parent_id), (child, child_id)] {
@@ -6105,7 +6106,7 @@ async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
         .content;
     assert!(secret.contains("access refused"), "{secret}");
 
-    let thread_file = "cairn://p/cairn/reader/scratch/notes/log";
+    let thread_file = "cairn://p/cairn/t/reader/scratch/notes/log";
     let thread_create = change_item(
         thread_file,
         ChangeMode::Create,
@@ -6152,8 +6153,8 @@ async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
         "after after"
     );
     for path in [
-        "cairn://p/cairn/reader/scratch",
-        "cairn://p/cairn/reader/scratch/notes",
+        "cairn://p/cairn/t/reader/scratch",
+        "cairn://p/cairn/t/reader/scratch/notes",
     ] {
         apply_as_run(
             &orch,
@@ -6183,7 +6184,7 @@ async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
     )
     .await
     .unwrap();
-    let other = read_as("cairn://p/other/thread/scratch".into(), peer_run.clone())
+    let other = read_as("cairn://p/other/t/thread/scratch".into(), peer_run.clone())
         .await
         .content;
     assert!(

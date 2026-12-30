@@ -652,7 +652,7 @@ async fn grant_events_carry_the_bucket_scope() {
         scope,
         serde_json::json!({
             "bucketId": "b1",
-            "bucketUri": "cairn://p/project/devops/buckets/data",
+            "bucketUri": "cairn://p/project/t/devops/buckets/data",
             "path": "dir/a.bin",
             "method": "PUT",
             "sha256": sha(b"abc"),
@@ -771,7 +771,7 @@ async fn a_short_download_grant_and_a_use_are_journaled_with_their_scope() {
         serde_json::from_str::<serde_json::Value>(&scope).unwrap(),
         serde_json::json!({
             "bucketId": "b1",
-            "bucketUri": "cairn://p/project/devops/buckets/data/gate",
+            "bucketUri": "cairn://p/project/t/devops/buckets/data/gate",
             "path": "gate",
             "method": "USE",
             "sha256": digest,
@@ -1445,7 +1445,7 @@ async fn blob_cache_eviction_never_touches_bucket_bytes() {
 
 fn owner_agent() -> cairn_core_base::run_context::AuthenticatedAgent {
     cairn_core_base::run_context::AuthenticatedAgent {
-        home: "cairn://p/project/devops".into(),
+        home: "cairn://p/project/t/devops".into(),
         run_id: "thread-run".into(),
         job_id: "thread-job".into(),
     }
@@ -1513,7 +1513,7 @@ async fn projection_snapshot_requires_read_on_the_requested_prefix() {
     let service = orch.buckets().unwrap();
     let expires = now_ms() + DAY_MS;
     let request = |suffix: &str| RunBucketProjection {
-        uri: format!("cairn://p/project/devops/buckets/data{suffix}"),
+        uri: format!("cairn://p/project/t/devops/buckets/data{suffix}"),
         r#as: None,
     };
     attach(&orch, "b1", &["train"], BucketMode::ReadOnly).await;
@@ -1842,19 +1842,19 @@ async fn a_filing_attaches_every_bucket_or_files_nothing() {
     let grants = || count(&orch, "SELECT count(*) FROM authority_grants");
     let (issues_before, grants_before) = (issues().await, grants().await);
     for (bad, why) in [
-        ("cairn://p/project/devops/buckets/nope", "no live bucket"),
+        ("cairn://p/project/t/devops/buckets/nope", "no live bucket"),
         (
-            "cairn://p/project/other/buckets/theirs",
+            "cairn://p/project/t/other/buckets/theirs",
             "can hand on no more",
         ),
-        ("cairn://p/elsewhere/devops/buckets/data", "cairn/9186"),
+        ("cairn://p/elsewhere/t/devops/buckets/data", "cairn/9186"),
     ] {
         let refused = file_with(
             &orch,
             "refused",
             vec![
                 (
-                    "cairn://p/project/devops/buckets/data",
+                    "cairn://p/project/t/devops/buckets/data",
                     BucketMode::ReadOnly,
                 ),
                 (bad, BucketMode::ReadOnly),
@@ -1872,11 +1872,11 @@ async fn a_filing_attaches_every_bucket_or_files_nothing() {
         "child",
         vec![
             (
-                "cairn://p/project/devops/buckets/data",
+                "cairn://p/project/t/devops/buckets/data",
                 BucketMode::ReadOnly,
             ),
             (
-                "cairn://p/project/devops/buckets/mirror/runs",
+                "cairn://p/project/t/devops/buckets/mirror/runs",
                 BucketMode::Append,
             ),
         ],
@@ -1887,7 +1887,7 @@ async fn a_filing_attaches_every_bucket_or_files_nothing() {
     assert!(
         filed
             .summary
-            .contains("Attached cairn://p/project/devops/buckets/mirror/runs (append)"),
+            .contains("Attached cairn://p/project/t/devops/buckets/mirror/runs (append)"),
         "{}",
         filed.summary
     );
@@ -1908,11 +1908,11 @@ async fn a_filing_attaches_every_bucket_or_files_nothing() {
         rows,
         [
             (
-                "cairn://p/project/devops/buckets/data".to_string(),
+                "cairn://p/project/t/devops/buckets/data".to_string(),
                 "ro".to_string()
             ),
             (
-                "cairn://p/project/devops/buckets/mirror/runs".to_string(),
+                "cairn://p/project/t/devops/buckets/mirror/runs".to_string(),
                 "append".to_string()
             ),
         ]
@@ -1924,7 +1924,7 @@ async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
     let (orch, _) = fixture().await;
     let service = orch.buckets().unwrap();
     let owner = actor(&orch, "thread-run").await;
-    let address = "cairn://p/project/devops/buckets/data/t.bin";
+    let address = "cairn://p/project/t/devops/buckets/data/t.bin";
     let grant = begin(&orch, "thread-run", "b1", "t.bin", Create, b"ticket")
         .await
         .unwrap();
@@ -2035,7 +2035,7 @@ async fn presigned_ticket(service: &BucketService<'_>, minter: &BucketActor) -> 
                 upload_id: "u-1".into(),
             },
             testing::presigned("PUT", "staging/u-1"),
-            "cairn://p/project/devops/buckets/data/t.bin",
+            "cairn://p/project/t/devops/buckets/data/t.bin",
         )
         .await
         .unwrap()
@@ -2122,7 +2122,7 @@ async fn a_ticket_presented_at_the_other_kinds_door_is_spent_and_refused() {
                 upload_id: "u-1".into(),
             },
             Transfer::Local,
-            "cairn://p/project/devops/buckets/data/t.bin",
+            "cairn://p/project/t/devops/buckets/data/t.bin",
         )
         .await
         .unwrap();
@@ -2140,7 +2140,7 @@ async fn a_ticket_presented_at_the_other_kinds_door_is_spent_and_refused() {
                 path: p("t.bin"),
             },
             testing::presigned("PUT", "staging/u-1"),
-            "cairn://p/project/devops/buckets/data/t.bin",
+            "cairn://p/project/t/devops/buckets/data/t.bin",
         )
         .await;
     assert!(matches!(mismatched, Err(BucketError::Invalid(_))));

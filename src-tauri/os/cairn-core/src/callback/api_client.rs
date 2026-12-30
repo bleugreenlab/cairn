@@ -349,12 +349,12 @@ mod tests {
             "cairn://db?sql=SELECT 1",
             "cairn://db/messages",
             "cairn://dev/db",
-            "cairn://p/cairn/general/db",
-            "cairn://p/cairn/general/db/journal?sql=SELECT 1",
+            "cairn://p/cairn/t/general/db",
+            "cairn://p/cairn/t/general/db/journal?sql=SELECT 1",
         ] {
             assert!(is_database_read(storage), "{storage}");
         }
-        for rendered in ["cairn://p/cairn/8011", "cairn://p/cairn/general/messages"] {
+        for rendered in ["cairn://p/cairn/8011", "cairn://p/cairn/t/general/messages"] {
             assert!(!is_database_read(rendered), "{rendered}");
         }
     }

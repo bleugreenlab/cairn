@@ -100,9 +100,9 @@ async fn both_spellings_of_a_thread_address_name_one_notice() {
     let env = env("resource-notices-thread.db").await;
     let orch = &env.orch;
     crate::common::unit_test_defaults(orch);
-    let flat = "cairn://p/prj/devops/latency";
     let marked = "cairn://p/prj/t/devops/latency";
-    for (resource, text) in [(flat, "First"), (marked, "Second")] {
+    let flat = "cairn://p/prj/devops/latency";
+    for (resource, text) in [(marked, "First"), (flat, "Second")] {
         set(
             orch,
             "prj",
@@ -115,10 +115,10 @@ async fn both_spellings_of_a_thread_address_name_one_notice() {
         .unwrap();
         let rows = load(&orch.db.local, None).await.unwrap();
         assert_eq!(rows.len(), 1, "{resource}");
-        assert_eq!(rows[0].resource, flat);
-        assert!(render_for(orch, flat).await.contains(text));
+        assert_eq!(rows[0].resource, marked);
+        assert!(render_for(orch, marked).await.contains(text));
     }
-    set(orch, "prj", marked, "bob", &json!({"text":null}), false)
+    set(orch, "prj", flat, "bob", &json!({"text":null}), false)
         .await
         .unwrap();
     assert!(load(&orch.db.local, None).await.unwrap().is_empty());

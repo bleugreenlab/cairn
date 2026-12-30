@@ -73,12 +73,12 @@ async fn thread_sql_and_page_calls_are_confined_but_app_joins_cross_threads() {
             (
                 "A".to_string(),
                 "Issue A".to_string(),
-                "cairn://p/alpha/probe/db".to_string()
+                "cairn://p/alpha/t/probe/db".to_string()
             ),
             (
                 "B".to_string(),
                 "Issue B".to_string(),
-                "cairn://p/beta/probe/db".to_string()
+                "cairn://p/beta/t/probe/db".to_string()
             ),
         ]
     );

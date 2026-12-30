@@ -1471,6 +1471,98 @@ mod tests {
             .unwrap()
     }
 
+    fn thread_addresses_migration() -> super::Migration {
+        TURSO_MIGRATIONS[migration_position("thread_addresses_under_t")]
+    }
+
+    #[test]
+    fn the_thread_address_migration_spells_out_the_closed_name_list() {
+        let sql = thread_addresses_migration().sql();
+        let (_, list) = sql.split_once("(name) VALUES").unwrap();
+        let (list, _) = list.split_once(';').unwrap();
+        let listed: BTreeSet<&str> = list.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(
+            listed,
+            cairn_uri::thread_name::NAMES_NEVER_FLAT_THREADS
+                .iter()
+                .copied()
+                .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_thread_address_migration_marks_threads_and_nothing_else() {
+        let db = crate::storage::migrated_test_db("thread-address-rule.db").await;
+        let rewritten = [
+            ("cairn://p/cairn/general", "cairn://p/cairn/t/general"),
+            (
+                "cairn://p/CAIRN/general/latency/chat?offset=1",
+                "cairn://p/cairn/t/general/latency/chat?offset=1",
+            ),
+            ("cairn://p/cairn/root", "cairn://p/cairn/t/root"),
+            (
+                "message:9f:cairn://p/cairn/channels",
+                "message:9f:cairn://p/cairn/t/channels",
+            ),
+            (
+                "cairn://p/cairn/channels:event:12",
+                "cairn://p/cairn/t/channels:event:12",
+            ),
+        ];
+        let kept = [
+            "cairn://p/cairn",
+            "cairn://p/cairn/42/1/builder/task/x",
+            "cairn://p/cairn/issues",
+            "cairn://p/cairn/camps/base",
+            "cairn://p/cairn/check-requests/7",
+            "cairn://p/cairn/t/issues",
+            "cairn://p/cairn/t/general/pages/board",
+            "cairn://p/cairn/Not_A_Name",
+            "cairn://p/cairn?next=a/b",
+            "cairn://posts/3",
+        ];
+        // WHY: a twin already under `t` keeps its row, and the flat one stays readable.
+        let twin = ["cairn://p/cairn/twin", "cairn://p/cairn/t/twin"];
+        for uri in rewritten
+            .iter()
+            .map(|(old, _)| *old)
+            .chain(kept)
+            .chain(twin)
+        {
+            db.execute(
+                "INSERT INTO resource_embeddings(uri, embedding, model, dims, created_at, updated_at)
+                 VALUES (?1, x'00', 'm', 1, 1, 1)",
+                (uri,),
+            )
+            .await
+            .unwrap();
+            assert!(
+                rewritten
+                    .iter()
+                    .all(|(old, new)| *old != uri
+                        || cairn_uri::canonicalize_uri_identity(old) == *new),
+                "the migration and the grammar disagree on {uri}"
+            );
+        }
+        db.execute_batch(thread_addresses_migration().sql())
+            .await
+            .unwrap();
+        let stored: BTreeSet<String> = db
+            .query_all("SELECT uri FROM resource_embeddings", (), |row| row.text(0))
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: BTreeSet<String> = rewritten
+            .iter()
+            .map(|(_, new)| *new)
+            .chain(kept)
+            .chain(twin)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(stored, expected);
+    }
+
     #[tokio::test]
     async fn clears_only_proven_stale_job_selections() {
         let temp = tempdir().unwrap();
@@ -2563,7 +2655,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(actual.as_deref(), Some(expected.as_str()));
+            // WHY: this migration predates the `t` segment; a later one redefines the view.
+            assert_eq!(actual, Some(expected.replace("/t/", "/")));
         }
 
         let tables = [

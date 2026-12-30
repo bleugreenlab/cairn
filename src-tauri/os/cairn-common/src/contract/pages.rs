@@ -17,7 +17,7 @@ const PAGE_ENTRY: KeySpec = KeySpec::new(
 const PAGE_MANIFEST: KeySpec = KeySpec::new(
     "manifest",
     KeyType::Object,
-    "{writes:[\"cairn:~/db/attempts\"], services:[\"judge\", \"cairn://p/P/THREAD/services/NAME\"]}: the owning thread's tables the page may write rows to, and the services it may call (a project service by id or its own thread's service by canonical URI); none by default. A patch replaces the whole manifest",
+    "{writes:[\"cairn:~/db/attempts\"], services:[\"judge\", \"cairn://p/P/t/THREAD/services/NAME\"]}: the owning thread's tables the page may write rows to, and the services it may call (a project service by id or its own thread's service by canonical URI); none by default. A patch replaces the whole manifest",
 );
 const PAGE_BADGE: KeySpec = KeySpec::new(
     "badge",

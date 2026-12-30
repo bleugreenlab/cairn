@@ -371,7 +371,7 @@ fn chartered_options_are_active_threads_with_a_jurisdiction_carrying_a_digest() 
     assert_eq!(options[0].description.as_deref(), Some("How it ships."));
     assert_eq!(
         options[0].address.as_deref(),
-        Some("cairn://p/cairn/devops")
+        Some("cairn://p/cairn/t/devops")
     );
     assert_eq!(
         options[0].revision.as_deref(),

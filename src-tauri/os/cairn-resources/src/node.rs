@@ -5864,7 +5864,7 @@ mod gated_artifact_tests {
     #[test]
     fn the_review_line_sits_below_the_title_and_says_where_the_review_stands() {
         let deferred = ReviewState::Deferred {
-            by: Some("cairn://p/cairn/harness".into()),
+            by: Some("cairn://p/cairn/t/harness".into()),
             until: "issue cairn://p/cairn/8027 merged".into(),
             since: 1_786_000_000,
             version: 13,
@@ -5874,7 +5874,7 @@ mod gated_artifact_tests {
         assert_eq!(title, "# Plan");
         assert!(
             rest.starts_with(
-                "Review: deferred by cairn://p/cairn/harness until issue cairn://p/cairn/8027 merged (since "
+                "Review: deferred by cairn://p/cairn/t/harness until issue cairn://p/cairn/8027 merged (since "
             ) && rest.contains("; v13). Already handled: no verdict is owed until then.\n\nBody."),
             "{output}"
         );
@@ -5895,7 +5895,7 @@ mod gated_artifact_tests {
         );
 
         let superseding = ReviewState::Awaiting {
-            approver: "cairn://p/cairn/harness".into(),
+            approver: "cairn://p/cairn/t/harness".into(),
             version: 14,
             since: 1_786_000_000,
             cleared: Some(ClearedDeferral {
@@ -5905,7 +5905,7 @@ mod gated_artifact_tests {
         }
         .line();
         assert!(
-            superseding.starts_with("Review: awaiting cairn://p/cairn/harness (v14, published ")
+            superseding.starts_with("Review: awaiting cairn://p/cairn/t/harness (v14, published ")
         );
         assert!(superseding.ends_with(
             "; the deferral on v13 (until issue cairn://p/cairn/8027 merged) was cleared when a newer version was published"

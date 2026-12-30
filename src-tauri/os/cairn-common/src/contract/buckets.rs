@@ -62,7 +62,7 @@ const OBJECT_PARTS: KeySpec = KeySpec::new(
 
 pub(crate) const THREAD_BUCKETS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadBuckets,
-    uri_template: "cairn://p/{project}/{thread}/buckets",
+    uri_template: "cairn://p/{project}/t/{thread}/buckets",
     name: "Thread buckets",
     description: "The thread's live buckets: durable, quota'd file storage it owns, each with its quota used and allowed, sensitivity, retention and age. The owning thread and the operator see every one; another run sees the buckets it holds a read in. Read a bucket at .../buckets/<name>; a thread hands one to a child issue with the `buckets` key when it files the issue",
     read_projections: NO_PROJECTIONS,
@@ -80,7 +80,7 @@ pub(crate) const THREAD_BUCKETS_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadBucket,
-    uri_template: "cairn://p/{project}/{thread}/buckets/{name}/{path}",
+    uri_template: "cairn://p/{project}/t/{thread}/buckets/{name}/{path}",
     name: "Bucket path",
     description: "A bucket, a folder in it, or one object. A folder (the bucket root, or any path with nothing bound at it) lists the live objects beneath it with size, sha and the issue that bound each. An object of UTF-8 text up to 4 MiB reads inline, so grep, offset and limit work on it; a PNG, JPEG, GIF or WebP up to 4 MiB reads as an image; any other object reads as a card naming `cairn bucket get`. Writes are authorized at the path: the owning thread writes directly, and a run holding no grant there raises the operator's card",
     read_projections: &[
@@ -101,7 +101,7 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
                 after: " unless you own the bucket or hold a grant at this path",
             },
             label: "write a new object at a path that holds none (inline content, direct upload, or scratch source)",
-            example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/metrics.json\",mode:\"create\",payload:{content:\"{\\\"loss\\\":0.12}\"}}]})",
+            example: "write({changes:[{target:\"cairn://p/P/t/THREAD/buckets/results/run-7/metrics.json\",mode:\"create\",payload:{content:\"{\\\"loss\\\":0.12}\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Replace,
@@ -112,7 +112,7 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
                 after: " unless you own the bucket or hold read and write at this path",
             },
             label: "overwrite the object at a path (its earlier version stays in ?history)",
-            example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/metrics.json\",mode:\"replace\",payload:{from:\"cairn:~/scratch/metrics.json\"}}]})",
+            example: "write({changes:[{target:\"cairn://p/P/t/THREAD/buckets/results/run-7/metrics.json\",mode:\"replace\",payload:{from:\"cairn:~/scratch/metrics.json\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Patch,
@@ -120,7 +120,7 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
             optional: &[OBJECT_PARTS],
             authority: Authority::Anyone,
             label: "commit a direct upload whose bytes were sent",
-            example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/big.parquet\",mode:\"patch\",payload:{commit:\"UPLOAD_ID\"}}]})",
+            example: "write({changes:[{target:\"cairn://p/P/t/THREAD/buckets/results/run-7/big.parquet\",mode:\"patch\",payload:{commit:\"UPLOAD_ID\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Delete,
@@ -131,7 +131,7 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
                 after: " unless you own the bucket or hold read and write at this path; deleting the bucket root deletes the bucket, which only its thread or the operator does",
             },
             label: "delete the object at a path (a tombstone; ?history keeps it), or at the bucket root delete the bucket (its rows stay in the index as history, no longer readable at its address)",
-            example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/metrics.json\",mode:\"delete\"}]})",
+            example: "write({changes:[{target:\"cairn://p/P/t/THREAD/buckets/results/run-7/metrics.json\",mode:\"delete\"}]})",
         },
     ],
 };

@@ -63,10 +63,10 @@ fn naming_a_started_job_carries_its_contents_across() {
 #[test]
 fn a_named_job_keeps_its_directory_when_its_address_moves() {
     let job_id = format!("test-{}", uuid::Uuid::new_v4());
-    let first = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/bug-monitor"));
+    let first = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/t/bug-monitor"));
     std::fs::write(first.join("notes.md"), b"kept").unwrap();
 
-    let after = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/general/bug-monitor"));
+    let after = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/t/general/bug-monitor"));
 
     assert_eq!(after, first);
     assert_eq!(std::fs::read(after.join("notes.md")).unwrap(), b"kept");

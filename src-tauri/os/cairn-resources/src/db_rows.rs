@@ -1724,10 +1724,10 @@ pub(crate) fn table_affordance(
     let (template_root, example_root) = match kind {
         ResourceKind::ThreadDbTable | ResourceKind::ThreadDbRow => (
             cairn_common::contract::contract_for(ResourceKind::ThreadDb)
-                .map_or("cairn://p/{project}/{name}/db", |contract| {
+                .map_or("cairn://p/{project}/t/{name}/db", |contract| {
                     contract.uri_template
                 }),
-            "cairn://p/PROJECT/NAME/db",
+            "cairn://p/PROJECT/t/NAME/db",
         ),
         _ => (store.root.as_str(), store.root.as_str()),
     };

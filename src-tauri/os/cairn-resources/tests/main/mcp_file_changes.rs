@@ -2566,7 +2566,7 @@ async fn a_preview_beside_a_completed_read_round_trips_for_every_home() {
                 ).await.unwrap();
             }
             let mut home = if thread {
-                "cairn://p/mcp/change-thread".to_string()
+                "cairn://p/mcp/t/change-thread".to_string()
             } else {
                 "cairn://p/mcp/1/1/builder".to_string()
             };

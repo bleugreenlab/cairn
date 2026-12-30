@@ -5050,7 +5050,7 @@ async fn a_restarted_operator_request_wait_answers_its_withdrawal_once() {
             .execute_script(
                 "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,normalized_target_json,filing_key,active,created_at,answered_by_call,withdrawal_json)
                  VALUES
-                     ('withdrawn','request-wait','issue-a','run-1','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/1/1/builder\"}','home-a','a','{}','{}','a',0,1,1,'{\"withdrawer_uri\":\"cairn://p/cairn/t-parent\",\"reason\":\"obsolete\",\"at\":2}'),
+                     ('withdrawn','request-wait','issue-a','run-1','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/1/1/builder\"}','home-a','a','{}','{}','a',0,1,1,'{\"withdrawer_uri\":\"cairn://p/cairn/t/t-parent\",\"reason\":\"obsolete\",\"at\":2}'),
                      ('active','request-wait','issue-b','run-b','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/2/1/builder\"}','home-b','b','{}','{}','b',1,1,1,NULL);
                  INSERT INTO request_outbox(id,request_id,kind,payload_json,created_at)
                  VALUES('changed-wait','request-wait','changed','{}',1);",
@@ -5116,7 +5116,7 @@ async fn a_restarted_operator_request_wait_answers_its_withdrawal_once() {
         )
         .await
         .unwrap();
-    assert!(answer.contains("cairn://p/cairn/t-parent"), "{answer}");
+    assert!(answer.contains("cairn://p/cairn/t/t-parent"), "{answer}");
     assert!(answer.contains("obsolete"), "{answer}");
 }
 

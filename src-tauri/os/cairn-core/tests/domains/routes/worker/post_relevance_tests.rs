@@ -322,14 +322,14 @@ async fn publish_minted(orch: &Orchestrator, author: &str) -> Published {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_authors_own_thread_is_dropped_as_actor_and_the_other_pick_delivered() {
     let tie = [("devops", 0.48), ("docs", 0.47)];
-    for author in ["cairn://p/cairn/devops", "cairn://p/CAIRN/devops"] {
+    for author in ["cairn://p/cairn/t/devops", "cairn://p/CAIRN/t/devops"] {
         let (orch, server) = workspace(vec![
             choice_reply("devops", &tie),
             choice_reply("devops", &tie),
         ])
         .await;
         crate::common::unit_test_defaults(&orch);
-        let published = if author == "cairn://p/cairn/devops" {
+        let published = if author == "cairn://p/cairn/t/devops" {
             publish(&orch, Some("p"), UNADDRESSED, agent(author)).await
         } else {
             publish_minted(&orch, author).await

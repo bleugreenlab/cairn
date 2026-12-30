@@ -139,7 +139,7 @@ pub mod testing {
     }
 
     pub fn thread_page() -> PageAddress {
-        PageAddress::parse("cairn://p/prj/roadmap/pages/board").unwrap()
+        PageAddress::parse("cairn://p/prj/t/roadmap/pages/board").unwrap()
     }
 }
 

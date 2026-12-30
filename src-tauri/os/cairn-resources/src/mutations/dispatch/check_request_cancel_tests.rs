@@ -4,7 +4,7 @@ use super::issue_mutation_tests::{
 use super::*;
 use cairn_core_base::storage::RowExt;
 
-const PARENT: &str = "cairn://p/cairn/harness";
+const PARENT: &str = "cairn://p/cairn/t/harness";
 
 async fn texts(orch: &Orchestrator, sql: &str, param: &str) -> Vec<Vec<Option<String>>> {
     orch.db

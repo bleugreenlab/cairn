@@ -182,6 +182,32 @@ async fn seed_scratch() -> SeededScratch {
 }
 
 async fn queued() -> Queued {
+    let q = queued_from(seed_scratch().await, NODE).await;
+    let inputs = store::held_run_inputs(&q.orch.db.local, &q.attempt.id)
+        .await
+        .unwrap()
+        .expect("acceptance holds the act's inputs");
+    let held = inputs.scratch.as_ref().expect("the node had a scratch");
+    assert_eq!(held.id, q.scratch_id);
+    assert_eq!(held.head.as_deref(), Some(q.head.as_str()));
+    assert_eq!(held.sequence, q.head_seq);
+    assert_eq!(inputs.commit, q.commit);
+    assert_eq!(
+        git_stdout(
+            &q.repo,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/cairn/operator-requests/"
+            ]
+        ),
+        q.commit,
+        "acceptance staged a private root for the exact commit"
+    );
+    q
+}
+
+async fn queued_from(seed: SeededScratch, node: &str) -> Queued {
     let SeededScratch {
         orch,
         temp,
@@ -190,14 +216,14 @@ async fn queued() -> Queued {
         scratch,
         executor,
         ..
-    } = seed_scratch().await;
+    } = seed;
     let head = scratch
         .head_commit
         .clone()
         .expect("the write-back set a head");
 
     let mut filed = act();
-    filed.node = NODE.into();
+    filed.node = node.into();
     filed.branch = BRANCH.into();
     filed.commit = commit.clone();
     filed.command = COMMAND.into();
@@ -220,28 +246,6 @@ async fn queued() -> Queued {
     .await
     .unwrap();
     let attempt = request.attempts[0].clone();
-
-    let inputs = store::held_run_inputs(&orch.db.local, &attempt.id)
-        .await
-        .unwrap()
-        .expect("acceptance holds the act's inputs");
-    let held = inputs.scratch.as_ref().expect("the node had a scratch");
-    assert_eq!(held.id, scratch.id);
-    assert_eq!(held.head.as_deref(), Some(head.as_str()));
-    assert_eq!(held.sequence, scratch.head_seq);
-    assert_eq!(inputs.commit, commit);
-    assert_eq!(
-        git_stdout(
-            &repo,
-            &[
-                "for-each-ref",
-                "--format=%(objectname)",
-                "refs/cairn/operator-requests/"
-            ]
-        ),
-        commit,
-        "acceptance staged a private root for the exact commit"
-    );
 
     dispatch_accepted(&orch, &attempt.authorization_event_id)
         .await
@@ -397,6 +401,67 @@ impl Queued {
         fenced_command::consumer::node_scratch(&self.orch, accepted, &self.attempt.id).await
     }
 
+    async fn run_frozen(&self, grant: &NodeScratchGrant) {
+        let checkout = self.temp.path().join("exec-1-checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "-q", "-b", "main"]);
+        git(
+            &checkout,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                self.repo.to_str().unwrap(),
+                &self.commit,
+            ],
+        );
+        git(&checkout, &["switch", "-q", "--detach", &self.commit]);
+        assert_eq!(git_stdout(&checkout, &["rev-parse", "HEAD"]), self.commit);
+        let supplied = replica::prepare(
+            &self.executor.replicas,
+            Some(&self.executor.transport),
+            grant,
+            self.executor.writer,
+        )
+        .await
+        .expect("the executor is supplied the accepted head");
+        assert_eq!(
+            std::fs::read_to_string(supplied.tree.join(INPUT)).unwrap(),
+            VECTORS
+        );
+        let runs = self.temp.path().join("runs");
+        let frozen = &self
+            .attempt
+            .acceptance
+            .fenced_command
+            .as_ref()
+            .unwrap()
+            .act
+            .command;
+        assert_eq!(frozen, COMMAND);
+        let ran = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(frozen)
+            .current_dir(&checkout)
+            .env("TMPDIR", &supplied.tree)
+            .env("RUNS", &runs)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(
+            String::from_utf8(ran.stdout).unwrap(),
+            format!("vectors: {VECTORS}")
+        );
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n");
+        replica::finish(
+            &self.executor.replicas,
+            Some(&self.executor.transport),
+            supplied,
+            self.executor.writer,
+        )
+        .await;
+    }
+
     async fn assert_still_owed(&self) {
         let current = get(&self.orch, &self.request.id).await.unwrap().unwrap();
         assert!(
@@ -493,64 +558,7 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
     assert_eq!(grant.head_commit.as_deref(), Some(q.head.as_str()));
     assert_eq!(grant.head_seq, q.head_seq);
 
-    let checkout = q.temp.path().join("exec-1-checkout");
-    std::fs::create_dir_all(&checkout).unwrap();
-    git(&checkout, &["init", "-q", "-b", "main"]);
-    git(
-        &checkout,
-        &[
-            "fetch",
-            "-q",
-            "--no-tags",
-            q.repo.to_str().unwrap(),
-            &q.commit,
-        ],
-    );
-    git(&checkout, &["switch", "-q", "--detach", &q.commit]);
-    assert_eq!(git_stdout(&checkout, &["rev-parse", "HEAD"]), q.commit);
-    let supplied = replica::prepare(
-        &q.executor.replicas,
-        Some(&q.executor.transport),
-        &grant,
-        q.executor.writer,
-    )
-    .await
-    .expect("the executor is supplied the accepted head");
-    assert_eq!(
-        std::fs::read_to_string(supplied.tree.join(INPUT)).unwrap(),
-        VECTORS
-    );
-    let runs = q.temp.path().join("runs");
-    let frozen = &q
-        .attempt
-        .acceptance
-        .fenced_command
-        .as_ref()
-        .unwrap()
-        .act
-        .command;
-    assert_eq!(frozen, COMMAND);
-    let ran = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(frozen)
-        .current_dir(&checkout)
-        .env("TMPDIR", &supplied.tree)
-        .env("RUNS", &runs)
-        .output()
-        .unwrap();
-    assert!(ran.status.success(), "{ran:?}");
-    assert_eq!(
-        String::from_utf8(ran.stdout).unwrap(),
-        format!("vectors: {VECTORS}")
-    );
-    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n");
-    replica::finish(
-        &q.executor.replicas,
-        Some(&q.executor.transport),
-        supplied,
-        q.executor.writer,
-    )
-    .await;
+    q.run_frozen(&grant).await;
 
     q.consumer
         .context()
@@ -585,6 +593,35 @@ async fn a_merged_issues_queued_act_runs_on_its_exact_commit_and_scratch_then_re
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_command_filed_under_a_flat_thread_home_runs_on_its_migrated_scratch() {
+    const FLAT: &str = "cairn://p/project/general";
+    let seed = seed_scratch().await;
+    let db = seed.orch.db.local.clone();
+    db.execute(
+        "UPDATE node_scratches SET owner_uri=?1 WHERE id=?2",
+        (FLAT.to_string(), seed.scratch.id.clone()),
+    )
+    .await
+    .unwrap();
+    let migration = cairn_core_base::storage::TURSO_MIGRATIONS
+        .iter()
+        .find(|migration| migration.name() == "thread_addresses_under_t")
+        .unwrap();
+    db.execute_batch(migration.sql()).await.unwrap();
+
+    let q = queued_from(seed, FLAT).await;
+    assert_eq!(
+        q.scratch_row().await.unwrap().owner_uri,
+        "cairn://p/project/t/general"
+    );
+    let act = &q.attempt.acceptance.fenced_command.as_ref().unwrap().act;
+    assert_eq!(act.node, FLAT, "the accepted act keeps its bytes");
+    let (_, grant) = q.consumer_grant().await.unwrap().unwrap();
+    assert_eq!(grant.scratch_id, q.scratch_id);
+    q.run_frozen(&grant).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn owning_thread_withdraws_a_retained_unsent_act_as_its_own_run() {
     let q = queued().await;
     let db = &q.orch.db.local;
@@ -597,7 +634,7 @@ async fn owning_thread_withdraws_a_retained_unsent_act_as_its_own_run() {
     );
 
     let issue = "cairn://p/project/1";
-    let thread = "cairn://p/project/devops";
+    let thread = "cairn://p/project/t/devops";
     let reason = "the evaluation is no longer needed";
     let input =
         WithdrawalInput::parse(&json!({"withdraw":true, "origin":issue, "reason":reason})).unwrap();

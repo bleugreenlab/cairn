@@ -99,12 +99,12 @@ async fn stored_text_search_hits_open_their_resources() {
            INSERT INTO request_requesters(id, request_id, origin_uri, run_id, principal_json, wake_destination,
                                           rationale, requirements_json, normalized_target_json, filing_key, active,
                                           created_at, owner_uri)
-             VALUES ('search-requester', 'search-request', 'cairn://p/tqt/design', 'run-t1',
-                     '{"kind":"agent","node":"cairn://p/tqt/design","run_id":"run-t1"}',
-                     'cairn://p/tqt/design', 'Rationaleword', '{"commits":[]}', 'null',
-                     'fixture', 1, 2, 'cairn://p/tqt/design');
+             VALUES ('search-requester', 'search-request', 'cairn://p/tqt/t/design', 'run-t1',
+                     '{"kind":"agent","node":"cairn://p/tqt/t/design","run_id":"run-t1"}',
+                     'cairn://p/tqt/t/design', 'Rationaleword', '{"commits":[]}', 'null',
+                     'fixture', 1, 2, 'cairn://p/tqt/t/design');
            INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
-             SELECT 'search-notice', id, 'cairn://p/tqt/design', 'operator', 'Noticeword', 2
+             SELECT 'search-notice', id, 'cairn://p/tqt/t/design', 'operator', 'Noticeword', 2
                FROM projects WHERE key = 'tqt';
            INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
              SELECT 'search-pattern', id, 'cairn://p/tqt/*/*/*/rebase', 'operator', 'Patternword', 2
@@ -121,13 +121,13 @@ async fn stored_text_search_hits_open_their_resources() {
         (
             "Resolventword",
             "question",
-            "cairn://p/tqt/design/questions/q-1",
+            "cairn://p/tqt/t/design/questions/q-1",
             "Resolventword",
         ),
         (
             "Jurisdictionword",
             "thread",
-            "cairn://p/tqt/design",
+            "cairn://p/tqt/t/design",
             "Jurisdictionword",
         ),
         (
@@ -191,7 +191,7 @@ async fn a_thread_answering_its_question_records_the_canonical_thread_actor() {
             run_id: Some("run-t1".to_string()),
             ..change_request(json!({
                 "changes": [{
-                    "target": "cairn://p/tqt/design/questions/q-1",
+                    "target": "cairn://p/tqt/t/design/questions/q-1",
                     "mode": "patch",
                     "payload": {"answer": "Yes"}
                 }]
@@ -216,7 +216,7 @@ async fn a_thread_answering_its_question_records_the_canonical_thread_actor() {
         .unwrap();
     assert_eq!(
         actor.as_deref(),
-        Some("cairn://p/tqt/design"),
+        Some("cairn://p/tqt/t/design"),
         "the receipt must name the thread's canonical home, not a 0/0 sentinel"
     );
 }
@@ -234,7 +234,7 @@ async fn answering_a_threads_question_clears_its_attention() {
             run_id: Some("run-t1".to_string()),
             ..change_request(json!({
                 "changes": [{
-                    "target": "cairn://p/tqt/design/questions/q-1",
+                    "target": "cairn://p/tqt/t/design/questions/q-1",
                     "mode": "patch",
                     "payload": {"answer": "Yes"}
                 }]

@@ -183,10 +183,10 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
     .await
     .unwrap();
     let owner = request(&cwd, Some("roadmap-run"), json!({}));
-    let heavy = "cairn://p/rhg/roadmap/tools/heavy";
-    let placed = "cairn://p/rhg/roadmap/tools/placed";
-    let other = "cairn://p/rhg/roadmap/tools/other";
-    let granted = "cairn://p/rhg/roadmap/tools/granted";
+    let heavy = "cairn://p/rhg/t/roadmap/tools/heavy";
+    let placed = "cairn://p/rhg/t/roadmap/tools/placed";
+    let other = "cairn://p/rhg/t/roadmap/tools/other";
+    let granted = "cairn://p/rhg/t/roadmap/tools/granted";
     for (target, defaults) in [
         (heavy, json!({"admission": {"memory": "8GiB"}})),
         (placed, json!({"executor": {"os": "linux"}})),

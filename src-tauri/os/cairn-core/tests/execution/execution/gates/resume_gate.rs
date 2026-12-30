@@ -369,7 +369,7 @@ mod tests {
                     &db,
                     "job-1",
                     &MessageRef {
-                        from: "cairn://p/prj/lead".into(),
+                        from: "cairn://p/prj/t/lead".into(),
                         message_id: "msg-1".into(),
                     },
                 )

@@ -91,7 +91,7 @@ mod tests {
             lookup_home_uri_by_run_id(&dbs.local, "r-thread")
                 .await
                 .unwrap(),
-            "cairn://p/prj/design"
+            "cairn://p/prj/t/design"
         );
         assert_eq!(
             lookup_run_by_id(&dbs.local, "r-thread")
@@ -124,7 +124,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(target, "cairn://p/prj/channels/tasks");
+        assert_eq!(target, "cairn://p/prj/t/channels/tasks");
         assert!(
             crate::resource_support::blocking::blocking_append_kind(
                 &crate::callback::types::ChangeItem {

@@ -109,14 +109,14 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         };
     let run_id = register(delegated(
         protocol::CallerKind::Page,
-        "cairn://p/cairn/prep",
+        "cairn://p/cairn/t/prep",
     ))
     .await;
 
     change(
         &orch,
         &run_id,
-        "cairn://p/cairn/prep/db",
+        "cairn://p/cairn/t/prep/db",
         ChangeMode::Patch,
         json!({"sql": "CREATE TABLE attempts (id INTEGER PRIMARY KEY, passed INTEGER)"}),
     )
@@ -125,7 +125,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     change(
         &orch,
         &run_id,
-        "cairn://p/cairn/prep/db/attempts",
+        "cairn://p/cairn/t/prep/db/attempts",
         ChangeMode::Append,
         json!({"passed": 1}),
     )
@@ -135,7 +135,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     change(
         &orch,
         &run_id,
-        "cairn://p/cairn/other/db",
+        "cairn://p/cairn/t/other/db",
         ChangeMode::Patch,
         json!({"sql": "CREATE TABLE stolen (id INTEGER PRIMARY KEY)"}),
     )
@@ -146,7 +146,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     assert!(change(
         &orch,
         &run_id,
-        "cairn://p/cairn/prep/db/attempts",
+        "cairn://p/cairn/t/prep/db/attempts",
         ChangeMode::Append,
         json!({"passed": 0}),
     )
@@ -155,13 +155,13 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
 
     let agent = register(delegated(
         protocol::CallerKind::Agent,
-        "cairn://p/cairn/prep/task/scout",
+        "cairn://p/cairn/t/prep/task/scout",
     ))
     .await;
     change(
         &orch,
         &agent,
-        "cairn://p/cairn/prep/db/attempts",
+        "cairn://p/cairn/t/prep/db/attempts",
         ChangeMode::Append,
         json!({"passed": 0}),
     )
@@ -170,7 +170,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     assert!(change(
         &orch,
         &agent,
-        "cairn://p/cairn/other/db",
+        "cairn://p/cairn/t/other/db",
         ChangeMode::Patch,
         json!({"sql": "CREATE TABLE x (id INTEGER PRIMARY KEY)"}),
     )
@@ -187,7 +187,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
             change(
                 &orch,
                 &shut,
-                "cairn://p/cairn/prep/db/attempts",
+                "cairn://p/cairn/t/prep/db/attempts",
                 ChangeMode::Append,
                 json!({"passed": 0}),
             )
@@ -198,7 +198,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         let refused = change(
             &orch,
             &shut,
-            "cairn://p/cairn/prep/threads",
+            "cairn://p/cairn/t/prep/threads",
             ChangeMode::Append,
             json!({"name": "planted", "jurisdiction": "x"}),
         )
@@ -213,7 +213,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     let refused = change(
         &orch,
         &agent,
-        "cairn://p/cairn/prep/threads",
+        "cairn://p/cairn/t/prep/threads",
         ChangeMode::Append,
         json!({"name": "scout", "jurisdiction": "A narrow watch"}),
     )

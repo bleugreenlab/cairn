@@ -14,7 +14,7 @@ const NAVIGATION_METADATA_SQL: &str = "WITH metadata AS (
                 UNION ALL
                 SELECT 'thread', t.id, p.id, p.key, t.name,
                        NULL, t.name, t.updated_at,
-                       'p/' || p.key || '/' || t.name
+                       'p/' || p.key || '/t/' || t.name
                   FROM threads t JOIN projects p ON p.id = t.project_id
                  WHERE p.id IN (SELECT value FROM json_each(?1))
                    -- Top-level threads: a child thread is reached through its
@@ -27,12 +27,12 @@ const NAVIGATION_METADATA_SQL: &str = "WITH metadata AS (
                     WHEN substr(lower(title), 1, length(?2)) = ?2
                       OR substr(lower(name), 1, length(?2)) = ?2 THEN 2
                     WHEN instr(lower(title), ?2) > 0 OR instr(lower(name), ?2) > 0 OR instr(replace(lower(name), '-', ' '), ?2) > 0
-                      OR (?5 AND instr(lower(uri), ?6) > 0)
+                      OR (?5 AND (instr(lower(uri), ?6) > 0 OR instr(lower(project_key || '/' || COALESCE(name, number)), ?6) > 0))
                       OR (kind = 'issue' AND id IN (SELECT value FROM json_each(?3))) THEN 1
                     ELSE 0 END AS match_rank
                   FROM metadata
                  WHERE instr(lower(title), ?2) > 0 OR instr(lower(name), ?2) > 0 OR instr(replace(lower(name), '-', ' '), ?2) > 0
-                    OR (?5 AND instr(lower(uri), ?6) > 0)
+                    OR (?5 AND (instr(lower(uri), ?6) > 0 OR instr(lower(project_key || '/' || COALESCE(name, number)), ?6) > 0))
                     OR (kind = 'issue' AND id IN (SELECT value FROM json_each(?3)))
             )
             SELECT kind, id, project_id, project_key, title, number, name, updated_at, match_rank
@@ -91,7 +91,9 @@ pub async fn search_navigation_metadata(
             .map_err(|e| e.to_string())?;
         let projects_json = serde_json::to_string(&projects).map_err(|e| e.to_string())?;
         let needle = query.to_lowercase();
-        let address = needle.strip_prefix("cairn://").unwrap_or(&needle);
+        let bare = needle.strip_prefix("cairn://").unwrap_or(&needle);
+        let address = cairn_uri::canonicalize_uri_identity(&format!("cairn://{bare}"));
+        let address = address.strip_prefix("cairn://").unwrap_or(bare);
         let address_query = needle.contains('/') || needle.chars().all(|c| c.is_ascii_digit());
         let rows = db
             .query_all(
@@ -195,7 +197,13 @@ mod tests {
                 "missing old issue for {query}"
             );
         }
-        for query in ["stable name", "stable-na", "alpha/stable"] {
+        for query in [
+            "stable name",
+            "stable-na",
+            "alpha/stable",
+            "p/alpha/stable-name",
+            "cairn://p/alpha/t/stable-name",
+        ] {
             let results = search_navigation_metadata(&dbs, query, None).await.unwrap();
             assert!(
                 results.iter().any(|r| r.id == "th"

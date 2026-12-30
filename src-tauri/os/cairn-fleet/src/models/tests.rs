@@ -741,7 +741,7 @@ fn placement_starting_on_a_pinned_model_whose_engine_died_starts_it_again() {
     h.pins.insert(
         d("dsv4f-tp2"),
         Pin {
-            holder: "cairn://p/cairn/models".into(),
+            holder: "cairn://p/cairn/t/models".into(),
             at: 0,
         },
     );

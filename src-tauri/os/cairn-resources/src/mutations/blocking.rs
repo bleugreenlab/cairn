@@ -1154,7 +1154,7 @@ mod non_blocking_question_tests {
         serde_json::from_str(&result).unwrap()
     }
 
-    const THREAD_QUESTIONS: &str = "cairn://p/prj/platform/questions";
+    const THREAD_QUESTIONS: &str = "cairn://p/prj/t/platform/questions";
 
     async fn thread_ask(
         orch: &Orchestrator,
@@ -1207,7 +1207,7 @@ mod non_blocking_question_tests {
             thread_question(Some("  About cairn://p/prj/10, green since noon. "), None),
         )
         .await;
-        let uri = "cairn://p/prj/platform/questions/q-1";
+        let uri = "cairn://p/prj/t/platform/questions/q-1";
         assert_eq!(
             report["blocking"]["artifact_uri"].as_str(),
             Some(uri),
@@ -1239,7 +1239,7 @@ mod non_blocking_question_tests {
             .unwrap();
         for expected in [
             "Status: open · non-blocking",
-            "URI: cairn://p/prj/platform/questions/q-1",
+            "URI: cairn://p/prj/t/platform/questions/q-1",
             "## Context\n\nAbout cairn://p/prj/10",
             "(awaiting answer)",
         ] {
@@ -1585,7 +1585,7 @@ mod non_blocking_question_tests {
         assert!(
             report
                 .to_string()
-                .contains("\"question\":\"cairn://p/prj/platform/questions/q-1\""),
+                .contains("\"question\":\"cairn://p/prj/t/platform/questions/q-1\""),
             "a blocking ask's report names the question too: {report}"
         );
     }
@@ -2758,7 +2758,7 @@ mod blocking_group_tests {
         ] {
             for prefix in [
                 "cairn://p/cairn/1/1/builder",
-                "cairn://p/cairn/design-review",
+                "cairn://p/cairn/t/design-review",
             ] {
                 let target = format!("{prefix}/{segment}");
                 assert_eq!(
@@ -2773,7 +2773,7 @@ mod blocking_group_tests {
             None
         );
         assert_eq!(
-            blocking_append_kind(&append("cairn://p/cairn/design-review/messages")),
+            blocking_append_kind(&append("cairn://p/cairn/t/design-review/messages")),
             None
         );
         let mut create = append("cairn://p/cairn/1/1/builder/tasks");
@@ -3032,7 +3032,7 @@ mod blocking_group_tests {
         ] {
             exec(&db, sql).await;
         }
-        let renamed = node_tasks_coords("cairn://p/mcp/channels/tasks").unwrap();
+        let renamed = node_tasks_coords("cairn://p/mcp/t/channels/tasks").unwrap();
         let renamed_route = resolve_task_routing(&db, "run-thread", &[renamed])
             .await
             .unwrap();

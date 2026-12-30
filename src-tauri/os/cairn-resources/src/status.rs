@@ -1720,7 +1720,7 @@ mod tests {
             .unwrap();
         let rows = [1, 9].map(|id| {
             normalize(
-                &format!("cairn://p/records/secret/db/journal/{id}"),
+                &format!("cairn://p/records/t/secret/db/journal/{id}"),
                 &Ok(String::new()),
             )
         });
@@ -1826,7 +1826,7 @@ mod tests {
             found.collect_refs(refs);
             found
         };
-        let home = "cairn://p/prj/topic";
+        let home = "cairn://p/prj/t/topic";
         let bogus = seed_pointer_section(
             &orch.db.local,
             "not-needed",

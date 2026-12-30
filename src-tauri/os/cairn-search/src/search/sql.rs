@@ -1243,7 +1243,7 @@ mod tests {
         assert_eq!(parse_offset(&overflow, None, "why"), Ok(usize::MAX));
 
         let row_key = "thread_row:th:journal:1";
-        let row_uri = "cairn://p/p/thread/db/journal/1";
+        let row_uri = "cairn://p/p/t/thread/db/journal/1";
         let mut row = index
             .document_metadata(&[row_key.to_owned()])
             .await

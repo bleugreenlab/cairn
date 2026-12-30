@@ -2640,7 +2640,8 @@ mod project_issues_query_tests {
         .build();
         let overview = read_project(&orch, "lbl").await.unwrap();
         assert!(
-            overview.contains("[design](cairn://p/lbl/design), [general](cairn://p/lbl/general)"),
+            overview
+                .contains("[design](cairn://p/lbl/t/design), [general](cairn://p/lbl/t/general)"),
             "{overview}"
         );
         assert!(

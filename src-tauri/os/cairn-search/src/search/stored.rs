@@ -1203,14 +1203,14 @@ mod tests {
         let top = cairn_uri::ThreadHome::top("general");
         let child = cairn_uri::ThreadHome::nested("general", "latency");
         for (uri, homes) in [
-            ("cairn://p/a/general/db/notes/1?x=1", vec![top.clone()]),
-            ("cairn://p/a/t/general/chat", vec![top.clone()]),
-            ("cairn://p/a/general/Unparsed", vec![top.clone()]),
+            ("cairn://p/a/t/general/db/notes/1?x=1", vec![top.clone()]),
+            ("cairn://p/a/general/chat", vec![top.clone()]),
+            ("cairn://p/a/t/general/Unparsed", vec![top.clone()]),
             (
-                "cairn://p/a/general/latency/chat",
+                "cairn://p/a/t/general/latency/chat",
                 vec![child.clone(), top.clone()],
             ),
-            ("cairn://p/a/t/general/latency", vec![child, top]),
+            ("cairn://p/a/general/latency", vec![child, top]),
             ("cairn://p/a/7/1/builder/chat", Vec::new()),
             ("cairn://p/a/issues", Vec::new()),
         ] {
@@ -1532,7 +1532,7 @@ mod tests {
         )
         .build();
         let (_, appearance) = cairn_core_base::run_context::AuthenticatedAgent {
-            home: "cairn://p/cairn/harness".into(),
+            home: "cairn://p/cairn/t/harness".into(),
             run_id: "r".into(),
             job_id: "j".into(),
         }
@@ -1596,7 +1596,7 @@ mod tests {
                background_in_flight, hits, job_id, project_id, scope_uri, query, query_key, \
                filters, stored)
              VALUES (1, 1, 'thread', 'lexical', 1, 0, 0, 0, 'job', 'pa', \
-                     'cairn://p/a/topic/search', 'quill', 'quill', '', 0);",
+                     'cairn://p/a/t/topic/search', 'quill', 'quill', '', 0);",
         )
         .await
         .unwrap();
@@ -1612,7 +1612,7 @@ mod tests {
             &orch,
             &request("run-1"),
             &CairnResource::Searches,
-            &params("node=cairn://p/a/topic"),
+            &params("node=cairn://p/a/t/topic"),
         )
         .await
         .unwrap()
@@ -1628,7 +1628,7 @@ mod tests {
         .unwrap()
         .body;
         assert!(
-            kept.contains(r#"search {"items":[{"query":"quill","scope":"cairn://p/a/topic"}]}"#),
+            kept.contains(r#"search {"items":[{"query":"quill","scope":"cairn://p/a/t/topic"}]}"#),
             "{kept}"
         );
     }
@@ -1824,7 +1824,7 @@ mod tests {
     fn a_kind_the_reader_cannot_search_keeps_its_rank_as_hidden() {
         let row = Row {
             rank: 4,
-            uri: "cairn://p/a/harness/db/notes/1".to_string(),
+            uri: "cairn://p/a/t/harness/db/notes/1".to_string(),
             kind: "thread_row".to_string(),
             opened: false,
         };

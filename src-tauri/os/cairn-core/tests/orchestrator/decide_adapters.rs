@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
-const URI: &str = "cairn://p/project/devops/buckets/data/gate";
+const URI: &str = "cairn://p/project/t/devops/buckets/data/gate";
 const CONFIG: &[u8] =
     br#"{"base_model_name_or_path":"/Users/dev/models/Inkling-2-Mini-oQ4e-mtp/"}"#;
 
@@ -189,7 +189,7 @@ fn reserved_names_and_malformed_uris_are_refused_where_they_are_written() {
         &[
             question("a", Some("bucket-anything")),
             question("b", Some("dinkling-gate25")),
-            question("c", Some("cairn://p/project/devops/buckets/data")),
+            question("c", Some("cairn://p/project/t/devops/buckets/data")),
             question("d", Some(URI)),
         ],
     );
@@ -219,7 +219,7 @@ async fn a_uri_needs_a_calling_run_in_its_own_project() {
         refused,
         DecisionFailure::Unanswerable("bucket adapters need a calling run".into())
     );
-    let elsewhere = "cairn://p/other/devops/buckets/data/gate";
+    let elsewhere = "cairn://p/other/t/devops/buckets/data/gate";
     let text = refusal(resolved(&orch, "thread-run", elsewhere).await);
     assert!(
         text.contains("only from its own project (project)"),

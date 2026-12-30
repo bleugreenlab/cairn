@@ -397,6 +397,8 @@ async fn notify_owner(
     content: &str,
     urgency: DeliveryUrgency,
 ) -> Result<(), String> {
+    let owner = cairn_uri::canonical_home(owner);
+    let owner = owner.as_str();
     let parsed = parse_uri(owner);
     if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
         let (db, thread_id) = thread_target(orch, &project, &home).await?;

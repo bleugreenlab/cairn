@@ -49,7 +49,7 @@ async fn a_thread_session_resolves_its_own_terminal_target() {
         .await
         .unwrap();
 
-    let resource = cairn_uri::parse_uri("cairn://p/thr/thread-ux/terminal/smoke")
+    let resource = cairn_uri::parse_uri("cairn://p/thr/t/thread-ux/terminal/smoke")
         .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
         .expect("a thread terminal path normalizes");
     assert!(matches!(resource, CairnResource::NodeTerminal { .. }));
@@ -85,7 +85,7 @@ async fn a_dormant_threads_terminal_target_names_the_thread() {
     )
     .await
     .unwrap();
-    let resource = cairn_uri::parse_uri("cairn://p/thr/thread-ux/terminal/smoke")
+    let resource = cairn_uri::parse_uri("cairn://p/thr/t/thread-ux/terminal/smoke")
         .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
         .unwrap();
     resolve_terminal_resource_target(&db, &resource)
@@ -168,7 +168,7 @@ async fn every_owner_of_a_pane_resolves_its_terminal_resource() {
     );
     assert_eq!(
         thread.to_uri(),
-        "cairn://p/thr/thread-ux/terminal/smoke",
+        "cairn://p/thr/t/thread-ux/terminal/smoke",
         "the UI path lands on the address the agent writes"
     );
     let target = resolve_terminal_resource_target(&db, &thread)

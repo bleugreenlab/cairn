@@ -321,10 +321,10 @@ mod tests {
         let sent = |index| {
             serde_json::json!({
                 "index": index,
-                "target": "cairn://p/cairn/harness/messages",
+                "target": "cairn://p/cairn/t/harness/messages",
                 "mode": "append",
                 "kind": "resource",
-                "summary": "Sent direct message to cairn://p/cairn/harness"
+                "summary": "Sent direct message to cairn://p/cairn/t/harness"
             })
         };
         let report = serde_json::json!({

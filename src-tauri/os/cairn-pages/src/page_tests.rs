@@ -109,7 +109,7 @@ fn row_targets_expand_against_the_owner_and_carry_the_row_cap_and_json() {
             "cairn:~/db/attempts?where=problem=two-sum&order=-created_at".into(),
             "cairn:~/db/attempts/7".into(),
             "cairn://db/issues?limit=5000".into(),
-            "cairn://p/prj/devops/db/notes?limit=12&format=json".into(),
+            "cairn://p/prj/t/devops/db/notes?limit=12&format=json".into(),
             "cairn:~/db?sql=SELECT * FROM attempts WHERE code LIKE '%x%'".into(),
         ],
     )
@@ -120,11 +120,11 @@ fn row_targets_expand_against_the_owner_and_carry_the_row_cap_and_json() {
     assert_eq!(
         targets,
         vec![
-            "cairn://p/prj/roadmap/db/attempts?where=problem%3Dtwo-sum&order=-created_at&format=json",
-            "cairn://p/prj/roadmap/db/attempts/7?format=json",
+            "cairn://p/prj/t/roadmap/db/attempts?where=problem%3Dtwo-sum&order=-created_at&format=json",
+            "cairn://p/prj/t/roadmap/db/attempts/7?format=json",
             "cairn://db/issues?limit=5000&format=json",
-            "cairn://p/prj/devops/db/notes?limit=12&format=json",
-            "cairn://p/prj/roadmap/db?format=json&sql=SELECT * FROM attempts WHERE code LIKE '%x%'",
+            "cairn://p/prj/t/devops/db/notes?limit=12&format=json",
+            "cairn://p/prj/t/roadmap/db?format=json&sql=SELECT * FROM attempts WHERE code LIKE '%x%'",
         ]
     );
     let draft = PageAddress::parse("cairn://p/prj/7/1/builder/pages/draft").unwrap();
@@ -145,7 +145,7 @@ fn the_gate_admits_only_rows_and_names_the_service_pattern() {
         gate_targets(&thread_page(), &[catalog.to_string()]).unwrap_err();
     }
     gate_targets(&thread_page(), &["cairn://db/page_calls".into()]).unwrap_err();
-    gate_targets(&thread_page(), &["cairn://p/other/roadmap/db/x".into()]).unwrap_err();
+    gate_targets(&thread_page(), &["cairn://p/other/t/roadmap/db/x".into()]).unwrap_err();
     assert!(gate_targets(
         &thread_page(),
         &["cairn:~/db/attempts".into(), "cairn:~/pages".into()]
@@ -165,8 +165,8 @@ async fn the_log_keeps_the_newest_rows_per_page_and_truncates_detail() {
     let actor = json!({"kind": "anonymous"});
     for n in 0..5 {
         for uri in [
-            "cairn://p/prj/roadmap/pages/a",
-            "cairn://p/prj/roadmap/pages/b",
+            "cairn://p/prj/t/roadmap/pages/a",
+            "cairn://p/prj/t/roadmap/pages/b",
         ] {
             let detail = format!("call {n}");
             record_retaining(
@@ -189,8 +189,8 @@ async fn the_log_keeps_the_newest_rows_per_page_and_truncates_detail() {
         }
     }
     for uri in [
-        "cairn://p/prj/roadmap/pages/a",
-        "cairn://p/prj/roadmap/pages/b",
+        "cairn://p/prj/t/roadmap/pages/a",
+        "cairn://p/prj/t/roadmap/pages/b",
     ] {
         let rows = list(&orch.db.local, uri, Some(50), None, None)
             .await
@@ -216,16 +216,16 @@ fn manifest_services_are_ids_or_thread_service_uris_declared_once() {
 
     assert!(validate(&with(json!([
         "echo",
-        "cairn://p/prj/roadmap/services/tutor"
+        "cairn://p/prj/t/roadmap/services/tutor"
     ])))
     .is_ok());
     for bad in [
-        json!(["cairn://p/prj/roadmap/pages/tutor"]),
+        json!(["cairn://p/prj/t/roadmap/pages/tutor"]),
         json!(["cairn://p/prj/services/echo"]),
-        json!(["cairn://p/prj/roadmap/services/Tutor"]),
+        json!(["cairn://p/prj/t/roadmap/services/Tutor"]),
         json!([
-            "cairn://p/prj/roadmap/services/tutor",
-            "cairn://p/PRJ/roadmap/services/tutor"
+            "cairn://p/prj/t/roadmap/services/tutor",
+            "cairn://p/PRJ/t/roadmap/services/tutor"
         ]),
     ] {
         assert!(validate(&with(bad.clone())).is_err(), "{bad}");
@@ -245,7 +245,7 @@ fn a_badge_counts_one_own_thread_table_under_the_sdk_row_filter() {
     }
     for (bad, names) in [
         (
-            json!({"table": "cairn://p/prj/roadmap/db/asks"}),
+            json!({"table": "cairn://p/prj/t/roadmap/db/asks"}),
             "cairn:~/db/<table>",
         ),
         (json!({"table": "cairn://db/issues"}), "cairn:~/db/<table>"),

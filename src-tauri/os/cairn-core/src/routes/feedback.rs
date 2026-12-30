@@ -1226,7 +1226,7 @@ async fn reroute_target(
                 format!("payload.to must name a thread itself, not one of its tasks; got {to}.")
             } else {
                 format!(
-                    "payload.to must be a thread URI such as cairn://p/{project_key}/THREAD; got {to}."
+                    "payload.to must be a thread URI such as cairn://p/{project_key}/t/THREAD; got {to}."
                 )
             },
         );
@@ -1468,9 +1468,9 @@ pub mod testing {
 
     pub const CONVERSATION: &str = "telegram:42";
 
-    pub const DEVOPS: &str = "cairn://p/cairn/devops";
+    pub const DEVOPS: &str = "cairn://p/cairn/t/devops";
 
-    pub const DOCS: &str = "cairn://p/cairn/docs";
+    pub const DOCS: &str = "cairn://p/cairn/t/docs";
 
     pub async fn fact(
         orch: &Orchestrator,
@@ -1553,7 +1553,7 @@ pub mod testing {
         if admitted {
             answer["addresses"] = json!(picks
                 .iter()
-                .map(|(name, _)| format!("cairn://p/cairn/{name}"))
+                .map(|(name, _)| format!("cairn://p/cairn/t/{name}"))
                 .collect::<Vec<_>>());
         }
         if let Some(closest) = picks.first().filter(|_| !admitted) {

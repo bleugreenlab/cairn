@@ -1518,7 +1518,7 @@ mod tests {
             deliver_notice(
                 &orch,
                 "p",
-                "cairn://p/cairn/devops",
+                "cairn://p/cairn/t/devops",
                 "Cairn 1.2.3 release: aarch64-apple-darwin sign failed",
                 DeliveryUrgency::Queue,
                 key,
@@ -1578,7 +1578,7 @@ mod tests {
     #[test]
     fn a_notify_only_publish_desktop_gives_a_rehearsal_its_recipient_and_no_release() {
         let (settings, _) = cairn_core::config::project_settings::parse_project_settings(
-            "publish:\n  desktop:\n    notify: cairn://p/cairn/devops\n",
+            "publish:\n  desktop:\n    notify: cairn://p/cairn/t/devops\n",
         )
         .unwrap();
         let desktop = settings.publish.and_then(|publish| publish.desktop);
@@ -1586,7 +1586,7 @@ mod tests {
         assert!(refusal.contains("no desktop targets declared"), "{refusal}");
         assert_eq!(
             notify_of(desktop.as_ref()).as_deref(),
-            Some("cairn://p/cairn/devops")
+            Some("cairn://p/cairn/t/devops")
         );
         assert_eq!(notify_of(None), None);
     }

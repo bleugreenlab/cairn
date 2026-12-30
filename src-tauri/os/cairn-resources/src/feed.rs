@@ -412,7 +412,7 @@ mod tests {
         post(&db, None, "first").await;
         post(&db, None, "second").await;
         let thread = home(&db, "design-review", None).await;
-        let uri = "cairn://p/fed/design-review/feed";
+        let uri = "cairn://p/fed/t/design-review/feed";
 
         let page = db.issue_feed_page(&thread, Some(1)).await.unwrap();
         let token = page.token.clone().unwrap();

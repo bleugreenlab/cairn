@@ -189,9 +189,20 @@ impl UriGrammar {
             });
         }
 
-        if let [crate::PROJECT_SCOPE, _, crate::thread_name::THREAD_MARKER, thread @ ..] =
-            segments.as_slice()
-        {
+        let thread = match segments.as_slice() {
+            [crate::PROJECT_SCOPE, _, crate::thread_name::THREAD_MARKER, thread @ ..] => {
+                Some(thread)
+            }
+            [crate::PROJECT_SCOPE, _, thread @ ..]
+                if thread
+                    .first()
+                    .is_some_and(|name| crate::thread_name::is_flat_thread_name(name)) =>
+            {
+                Some(thread)
+            }
+            _ => None,
+        };
+        if let Some(thread) = thread {
             let Some(name) = thread.first() else {
                 return UriRefusal::Malformed(MalformedUri::Incomplete { next: Vec::new() });
             };

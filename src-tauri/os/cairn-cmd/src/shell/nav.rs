@@ -1,5 +1,7 @@
 use cairn_common::read::AffordanceSpec;
-use cairn_uri::{build_issue_uri, parse_uri, resolve_relative, ROOT_URI};
+use cairn_uri::{
+    build_issue_uri, canonicalize_uri_identity, parse_uri, resolve_relative, ROOT_URI,
+};
 use serde_json::Value;
 
 use super::actions;
@@ -124,7 +126,7 @@ impl Shell {
 
         match resolve_relative(&self.cwd, line) {
             Ok(target) => Intent::Navigate {
-                target,
+                target: canonicalize_uri_identity(&target),
                 remember: true,
             },
             Err(message) => Intent::Print(message),
@@ -433,7 +435,7 @@ mod tests {
         assert_eq!(
             shell.dispatch("general"),
             Intent::Navigate {
-                target: "cairn://p/cairn/general".to_string(),
+                target: "cairn://p/cairn/t/general".to_string(),
                 remember: true,
             }
         );

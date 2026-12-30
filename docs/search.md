@@ -101,8 +101,8 @@ Indexed content, by public kind:
 | Resource notices | `notice`, the annotated executor or rebase page, else `cairn://p/P/notices` | Authored standing notice text. The address is always a page that renders it. |
 | Operator run requests | `request`, `cairn://requests/N` | Titled by the first line of its first rationale; the body is the kind, the command and every rationale, without command output. |
 | Questions to the operator and answers | `question`, `.../NODE/questions/SEG` | Question text, option labels and answers for answered or withdrawn questions. |
-| Threads | `thread`, `cairn://p/P/THREAD` | Name, jurisdiction and definition. |
-| Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
+| Threads | `thread`, `cairn://p/P/t/THREAD` | Name, jurisdiction and definition. |
+| Thread database rows | `thread_row`, `cairn://p/P/t/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
 | Project files | `file`, `file:PATH?branch=main` | Each project's default-branch tree, read from its object store at a commit: the files `read` shows (no symlinks, nothing git ignores), less any path under a read refusal or a sandbox deny entry, less binaries (a NUL byte in the first 8 KiB, or not UTF-8), less data and generated files (lockfiles, minified bundles, source maps, test snapshots, JSON/JSONL/CSV/TSV over 64 KiB, anything over 1 MiB) and whatever the project's own `.cairn/searchignore` (gitignore syntax, read from the indexed commit) lists. At most the first 512 KiB of a file; a cut file's title says so. The title is the path, so `in=title` finds a file by name. Found only by a caller whose run is in that project. |
 | Library definitions | `skill`, `agent`, `addon`, `workflow`, `response`, `route`; `cairn://skills/ID` and the like | The definitions in force in each scope (every project, and the workspace as the empty scope): rows `LibraryRoots::list` marks Active, so an untrusted project layer, a shadowed definition, a pack collision and an item a pack offers but nobody installed never enter. The body is the definition file (`SKILL.md`, the agent, addon, response or route file, a workflow's `workflow.yaml`), capped like a file. A search finds one scope's definitions: the project it names, else the caller's run project, else (for a caller with no run) the workspace's. A project's hit addresses `cairn://p/KEY/skills/ID` (and the like), which opens that project's definition whoever reads it; a workspace hit keeps the bare `cairn://skills/ID`, which means the workspace's for the run-less caller it is shown to. A project skill can be both a `file` hit (the default branch's text) and a `skill` hit (the text in force). |
 | Help pages | `help`, `cairn://help?kind=SLUG` and `cairn://help` | One page per resource kind, generated from its contract: name, address, description, its own read keys, its mutations and their keys, its related links. The read filters every affordance repeats (grep, context, paging, output mode) are on the general page only, with the read catalog and mutation reference, so a search for them does not return a page per kind. Workspace-scoped, so every caller finds them. |
@@ -568,7 +568,7 @@ local ranking stays intact. Kept web results render as URLs marked external. `sq
 not kept, nor is the desktop palette's search-as-you-type.
 
 `cairn:~/searches` (canonically `cairn://p/P/N/E/NODE/searches`, or a
-thread's `cairn://p/P/THREAD/searches`) lists a home's searches newest first;
+thread's `cairn://p/P/t/THREAD/searches`) lists a home's searches newest first;
 `cairn://searches` lists every one, narrowed by `project=KEY`, `node=URI`, or
 `contains=` (a substring of the query).
 

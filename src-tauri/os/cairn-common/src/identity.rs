@@ -1,8 +1,9 @@
 pub mod display;
 
-use cairn_uri::{parse_uri, CairnResource};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use thiserror::Error;
 
 const MAX_TEXT_LEN: usize = 512;
@@ -235,7 +236,9 @@ pub enum PrincipalPosition {
     DelegationAsserting,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+// WHY: equality and hashing read an agent's node as a home, so a principal stored under
+// a thread's flat address equals the same thread now. The stored bytes never change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -276,24 +279,66 @@ pub fn service_principal_ids(node: &str) -> Option<(&str, &str)> {
         .then_some((thread, service))
 }
 
-fn is_canonical_agent_home(node: &str) -> bool {
-    let Some(resource) = parse_uri(node) else {
-        return false;
-    };
-    if let Some((_, _, path)) = cairn_uri::thread_home_path(&resource) {
-        return path.is_empty()
-            || matches!(path.as_slice(), [task, name] if task == "task" && !name.is_empty())
-            || matches!(path.as_slice(), [services, name] if services == "services" && !name.is_empty());
+type PrincipalKey<'a> = (u8, Cow<'a, str>, Option<&'a str>, Option<&'a str>);
+
+impl PartialEq for PrincipalRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
     }
-    matches!(
-        resource,
-        CairnResource::Node { .. }
-            | CairnResource::Task { .. }
-            | CairnResource::ProjectService { .. }
-    )
+}
+
+impl Eq for PrincipalRef {}
+
+impl Hash for PrincipalRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 impl PrincipalRef {
+    fn key(&self) -> PrincipalKey<'_> {
+        match self {
+            Self::Human {
+                issuer,
+                subject,
+                organization,
+            } => (
+                0,
+                issuer.as_str().into(),
+                Some(subject),
+                organization.as_deref(),
+            ),
+            Self::Agent { node, run_id } => (
+                1,
+                cairn_uri::canonical_home(node).into(),
+                run_id.as_deref(),
+                None,
+            ),
+            Self::Machine { device_id } => (2, device_id.as_str().into(), None, None),
+            Self::External {
+                provider,
+                namespace,
+                id,
+            } => (3, provider.as_str().into(), Some(namespace), Some(id)),
+        }
+    }
+
+    // WHY: a lookup by serialized principal must also find rows written under the flat
+    // spelling, whose bytes are provenance and stay as they were.
+    pub fn stored_spellings(&self) -> serde_json::Result<[String; 2]> {
+        let Self::Agent { node, run_id } = self else {
+            let only = serde_json::to_string(self)?;
+            return Ok([only.clone(), only]);
+        };
+        let [canonical, flat] = cairn_uri::home_spellings(node).map(|node| {
+            serde_json::to_string(&Self::Agent {
+                node,
+                run_id: run_id.clone(),
+            })
+        });
+        Ok([canonical?, flat?])
+    }
+
     pub fn validate_at(&self, position: PrincipalPosition) -> Result<(), IdentityValidationError> {
         match self {
             Self::Human {
@@ -309,7 +354,7 @@ impl PrincipalRef {
             }
             Self::Agent { node, run_id } => {
                 metadata(node, "node")?;
-                if !is_canonical_agent_home(node) && !is_service_principal(node) {
+                if !cairn_uri::is_agent_home(node) && !is_service_principal(node) {
                     return Err(IdentityValidationError::InvalidNodeUri);
                 }
                 if let Some(v) = run_id {
@@ -356,7 +401,7 @@ pub enum AppearanceTransport {
     StandingServiceRelay,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -396,7 +441,60 @@ pub enum Address {
     None,
 }
 
+type AddressKey<'a> = (
+    u8,
+    Cow<'a, str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+impl PartialEq for Address {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Address {}
+
 impl Address {
+    fn key(&self) -> AddressKey<'_> {
+        match self {
+            Self::Channel {
+                provider,
+                conversation,
+                sender,
+                observed_alias,
+            } => (
+                0,
+                provider.as_str().into(),
+                Some(conversation),
+                Some(sender),
+                observed_alias.as_deref(),
+            ),
+            Self::Companion {
+                service,
+                installation_id,
+                app_instance_id,
+            } => (
+                1,
+                service.as_str().into(),
+                Some(installation_id),
+                Some(app_instance_id),
+                None,
+            ),
+            Self::Desktop { device_id } => (2, device_id.as_str().into(), None, None, None),
+            Self::Device { enrollment_id } => (3, enrollment_id.as_str().into(), None, None, None),
+            Self::Resource { node } => {
+                (4, cairn_uri::canonical_home(node).into(), None, None, None)
+            }
+            Self::Invoke { origin } => (5, "".into(), origin.as_deref(), None, None),
+            Self::Ingress { source_id } => (6, source_id.as_str().into(), None, None, None),
+            Self::ServedApi { service } => (7, service.as_str().into(), None, None, None),
+            Self::None => (8, "".into(), None, None, None),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), IdentityValidationError> {
         match self {
             Self::Channel {
@@ -425,7 +523,7 @@ impl Address {
             Self::Device { enrollment_id } => metadata(enrollment_id, "enrollment_id")?,
             Self::Resource { node } => {
                 metadata(node, "node")?;
-                if !is_canonical_agent_home(node) {
+                if !cairn_uri::is_agent_home(node) {
                     return Err(IdentityValidationError::InvalidNodeUri);
                 }
             }
@@ -1686,6 +1784,39 @@ mod tests {
     }
 
     #[test]
+    fn a_principal_stored_under_the_flat_spelling_is_the_same_principal() {
+        let at = |node: &str| PrincipalRef::Agent {
+            node: node.into(),
+            run_id: Some("r".into()),
+        };
+        let flat = at("cairn://p/cairn/general");
+        let marked = at("cairn://p/cairn/t/general");
+        assert_eq!(flat, marked);
+        assert_eq!(HashSet::from([flat.clone(), marked.clone()]).len(), 1);
+        assert_ne!(marked, at("cairn://p/cairn/t/general/latency"));
+        assert_ne!(
+            at("cairn://service-principals/a/b"),
+            at("cairn://service-principals/a/c")
+        );
+
+        let stored = r#"{"kind":"agent","node":"cairn://p/cairn/general","run_id":"r"}"#;
+        let read: PrincipalRef = serde_json::from_str(stored).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), stored);
+        assert_eq!(
+            marked.stored_spellings().unwrap(),
+            [serde_json::to_string(&marked).unwrap(), stored.to_string()]
+        );
+        assert_eq!(
+            Address::Resource {
+                node: "cairn://p/cairn/general".into()
+            },
+            Address::Resource {
+                node: "cairn://p/cairn/t/general".into()
+            }
+        );
+    }
+
+    #[test]
     fn principal_variants_round_trip() {
         for value in [
             human("u"),
@@ -2334,8 +2465,8 @@ mod tests {
         for home in [
             "cairn://p/demo/1/1/builder",
             "cairn://p/demo/1/1/builder/task/explore",
-            "cairn://p/demo/general",
-            "cairn://p/demo/general/task/explore",
+            "cairn://p/demo/t/general",
+            "cairn://p/demo/t/general/task/explore",
         ] {
             assert!(
                 PrincipalRef::Agent {
@@ -2350,7 +2481,7 @@ mod tests {
         }
         for not_home in [
             "cairn://p/demo/1/1/builder/chat",
-            "cairn://p/demo/general/chat",
+            "cairn://p/demo/t/general/chat",
             "cairn://p/demo/1",
             "not-a-uri",
         ] {
@@ -2786,11 +2917,11 @@ mod service_home_tests {
 
     #[test]
     fn a_project_service_is_a_canonical_agent_home() {
-        assert!(is_canonical_agent_home("cairn://p/cairn/services/echo"));
-        assert!(!is_canonical_agent_home(
+        assert!(cairn_uri::is_agent_home("cairn://p/cairn/services/echo"));
+        assert!(!cairn_uri::is_agent_home(
             "cairn://p/cairn/services/echo/log"
         ));
-        assert!(!is_canonical_agent_home("cairn://p/cairn/services"));
+        assert!(!cairn_uri::is_agent_home("cairn://p/cairn/services"));
         assert!(PrincipalRef::Agent {
             node: "cairn://p/cairn/services/echo".into(),
             run_id: Some("run-1".into()),
@@ -2801,15 +2932,17 @@ mod service_home_tests {
 
     #[test]
     fn a_thread_owned_service_is_a_canonical_agent_home() {
-        assert!(is_canonical_agent_home(
-            "cairn://p/cairn/spanish/services/tutor"
+        assert!(cairn_uri::is_agent_home(
+            "cairn://p/cairn/t/spanish/services/tutor"
         ));
-        assert!(!is_canonical_agent_home(
-            "cairn://p/cairn/spanish/services/tutor/status"
+        assert!(!cairn_uri::is_agent_home(
+            "cairn://p/cairn/t/spanish/services/tutor/status"
         ));
-        assert!(!is_canonical_agent_home("cairn://p/cairn/spanish/services"));
+        assert!(!cairn_uri::is_agent_home(
+            "cairn://p/cairn/t/spanish/services"
+        ));
         assert!(PrincipalRef::Agent {
-            node: "cairn://p/cairn/spanish/services/tutor".into(),
+            node: "cairn://p/cairn/t/spanish/services/tutor".into(),
             run_id: Some("run-1".into()),
         }
         .validate_at(PrincipalPosition::AppearancePrincipal)
@@ -2819,17 +2952,17 @@ mod service_home_tests {
     #[test]
     fn a_child_thread_is_a_canonical_agent_home() {
         for home in [
-            "cairn://p/cairn/execution/latency",
-            "cairn://p/cairn/execution/latency/task/explore",
-            "cairn://p/cairn/execution/latency/services/probe",
+            "cairn://p/cairn/t/execution/latency",
+            "cairn://p/cairn/t/execution/latency/task/explore",
+            "cairn://p/cairn/t/execution/latency/services/probe",
         ] {
-            assert!(is_canonical_agent_home(home), "{home}");
+            assert!(cairn_uri::is_agent_home(home), "{home}");
         }
         for not_home in [
-            "cairn://p/cairn/execution/latency/db",
-            "cairn://p/cairn/execution/latency/grandchild",
+            "cairn://p/cairn/t/execution/latency/db",
+            "cairn://p/cairn/t/execution/latency/grandchild",
         ] {
-            assert!(!is_canonical_agent_home(not_home), "{not_home}");
+            assert!(!cairn_uri::is_agent_home(not_home), "{not_home}");
         }
     }
 }

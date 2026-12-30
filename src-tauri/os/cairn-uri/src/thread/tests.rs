@@ -3,7 +3,7 @@ use crate::ResourceKind;
 use crate::{parse_uri, CairnResource};
 
 fn delegate(path: &str) -> Result<CairnResource, String> {
-    let uri = format!("cairn://p/cairn/design-review/{path}");
+    let uri = format!("cairn://p/cairn/t/design-review/{path}");
     delegate_thread_descendant(parse_uri(&uri).expect("a thread path always parses"))
 }
 
@@ -25,7 +25,7 @@ fn every_resource_variant_survives_its_own_uri() {
 fn a_thread_database_delegates_to_its_first_class_resource() {
     let resource = delegate("db").expect("a thread owns its database");
     assert_eq!(resource.kind(), ResourceKind::ThreadDb);
-    assert_eq!(resource.to_uri(), "cairn://p/cairn/design-review/db");
+    assert_eq!(resource.to_uri(), "cairn://p/cairn/t/design-review/db");
     assert_eq!(resource.project(), Some("cairn"));
 }
 
@@ -33,7 +33,10 @@ fn a_thread_database_delegates_to_its_first_class_resource() {
 fn a_thread_database_schema_delegates_to_its_read_only_resource() {
     let resource = delegate("db/schema").expect("a thread database exposes its schema");
     assert_eq!(resource.kind(), ResourceKind::ThreadDbSchema);
-    assert_eq!(resource.to_uri(), "cairn://p/cairn/design-review/db/schema");
+    assert_eq!(
+        resource.to_uri(),
+        "cairn://p/cairn/t/design-review/db/schema"
+    );
     assert_eq!(resource.project(), Some("cairn"));
 }
 
@@ -41,7 +44,7 @@ fn a_thread_database_schema_delegates_to_its_read_only_resource() {
 fn a_task_database_resolves_to_the_owning_thread_store() {
     let resource = delegate("task/probe/db").expect("a task uses its owning thread database");
     assert_eq!(resource.kind(), ResourceKind::ThreadDb);
-    assert_eq!(resource.to_uri(), "cairn://p/cairn/design-review/db");
+    assert_eq!(resource.to_uri(), "cairn://p/cairn/t/design-review/db");
 }
 
 #[test]
@@ -60,7 +63,7 @@ fn procedures_and_automations_are_refused_with_the_service_shape() {
         assert!(refusal.contains("serve({methods"), "{path}: {refusal}");
         assert!(refusal.contains("schedule"), "{path}: {refusal}");
         assert!(
-            refusal.contains("cairn://p/cairn/design-review/services"),
+            refusal.contains("cairn://p/cairn/t/design-review/services"),
             "{path}: {refusal}"
         );
     }
@@ -95,7 +98,7 @@ fn delegation_carries_the_reserved_thread_coordinate() {
             if node_id == "design-review" && slug == "smoke"
     ));
     assert_eq!(
-        delegate_thread_descendant(parse_uri("cairn://p/cairn/design-review").unwrap())
+        delegate_thread_descendant(parse_uri("cairn://p/cairn/t/design-review").unwrap())
             .unwrap()
             .kind(),
         ResourceKind::Thread
@@ -118,7 +121,7 @@ fn branch_shaped_segments_are_refused_with_a_reason() {
         assert!(error.contains("no branch"), "{path}: {error}");
         assert!(error.contains("design-review"), "{path}: {error}");
         assert!(
-            error.contains("cairn://p/cairn/design-review/checks"),
+            error.contains("cairn://p/cairn/t/design-review/checks"),
             "the refusal names the door that does judge a revision from a thread: {error}"
         );
     }
@@ -157,7 +160,7 @@ fn a_thread_addresses_every_resource_a_node_does() {
     for (node_prefix, thread_prefix, level, refused) in [
         (
             "cairn://p/cairn/1/1/builder",
-            "cairn://p/cairn/design-review",
+            "cairn://p/cairn/t/design-review",
             "node",
             &[
                 "diff",
@@ -170,7 +173,7 @@ fn a_thread_addresses_every_resource_a_node_does() {
         ),
         (
             "cairn://p/cairn/1/1/builder/task/probe",
-            "cairn://p/cairn/design-review/task/probe",
+            "cairn://p/cairn/t/design-review/task/probe",
             "task",
             &[
                 "diff",
@@ -183,7 +186,7 @@ fn a_thread_addresses_every_resource_a_node_does() {
         ),
         (
             "cairn://p/cairn/1/1/builder",
-            "cairn://p/cairn/design-review/latency",
+            "cairn://p/cairn/t/design-review/latency",
             "node",
             &[
                 "diff",
@@ -196,7 +199,7 @@ fn a_thread_addresses_every_resource_a_node_does() {
         ),
         (
             "cairn://p/cairn/1/1/builder/task/probe",
-            "cairn://p/cairn/design-review/latency/task/probe",
+            "cairn://p/cairn/t/design-review/latency/task/probe",
             "task",
             &[
                 "diff",
@@ -290,7 +293,7 @@ fn multi_segment_thread_paths_address_what_a_node_does() {
         let delegated = delegate(thread_path)
             .unwrap_or_else(|error| panic!("{thread_path} must delegate: {error}"));
         assert_eq!(delegated.kind(), node.kind(), "{thread_path}");
-        let child_uri = format!("cairn://p/cairn/design-review/latency/{thread_path}");
+        let child_uri = format!("cairn://p/cairn/t/design-review/latency/{thread_path}");
         let child = delegate_thread_descendant(parse_uri(&child_uri).unwrap())
             .unwrap_or_else(|error| panic!("{child_uri} must delegate: {error}"));
         assert_eq!(child.kind(), node.kind(), "{child_uri}");
@@ -341,8 +344,8 @@ fn the_one_normalizer_answers_what_each_side_used_to_know_alone() {
 #[test]
 fn a_threads_questions_are_the_threads_own_kind() {
     for (home, coordinate) in [
-        ("design-review", "design-review"),
-        ("design-review/latency", "design-review:latency"),
+        ("t/design-review", "design-review"),
+        ("t/design-review/latency", "design-review:latency"),
     ] {
         let collection_uri = format!("cairn://p/cairn/{home}/questions");
         let collection = delegate_thread_descendant(parse_uri(&collection_uri).unwrap()).unwrap();
@@ -424,7 +427,7 @@ fn child_thread_grammar() {
     for path in ["Latency", "7", "-x"] {
         assert!(delegate(path).is_err(), "{path}");
     }
-    let uri = "cairn://p/cairn/design-review/latency/chat";
+    let uri = "cairn://p/cairn/t/design-review/latency/chat";
     let resolved = delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
     assert_eq!(resolved.to_uri(), uri);
     let label = resolved.label(&crate::LabelContext::default());
@@ -453,7 +456,7 @@ fn reserved_thread_segments_cover_every_sub_path() {
     }
     for sample in crate::samples::every_resource_variant() {
         let uri = sample.resource.to_uri();
-        let Some(rest) = uri.strip_prefix("cairn://p/cairn/design-review/") else {
+        let Some(rest) = uri.strip_prefix("cairn://p/cairn/t/design-review/") else {
             continue;
         };
         let first = rest.split(['/', '?']).next().unwrap();
@@ -464,10 +467,10 @@ fn reserved_thread_segments_cover_every_sub_path() {
     }
     for sample in crate::samples::every_resource_variant() {
         let uri = sample.resource.to_uri();
-        let Some(rest) = uri.strip_prefix("cairn://p/cairn/design-review/") else {
+        let Some(rest) = uri.strip_prefix("cairn://p/cairn/t/design-review/") else {
             continue;
         };
-        let child_uri = format!("cairn://p/cairn/design-review/latency/{rest}");
+        let child_uri = format!("cairn://p/cairn/t/design-review/latency/{rest}");
         let resolved = delegate_thread_descendant(parse_uri(&child_uri).unwrap());
         if sample.resource.kind() == ResourceKind::ThreadChildren {
             assert!(resolved.unwrap_err().contains("one level deep"));
@@ -496,7 +499,7 @@ fn reserved_thread_segments_cover_every_sub_path() {
             sample
                 .resource
                 .to_uri()
-                .strip_prefix("cairn://p/cairn/design-review/")
+                .strip_prefix("cairn://p/cairn/t/design-review/")
                 .and_then(|rest| rest.split(['/', '?']).next())
                 .map(str::to_string)
         })
@@ -570,16 +573,16 @@ fn bucket_addresses_round_trip_and_refuse_ambiguous_paths() {
     };
     assert_eq!(
         encoded.to_uri(),
-        "cairn://p/cairn/experiments/buckets/exp%201/a%25b"
+        "cairn://p/cairn/t/experiments/buckets/exp%201/a%25b"
     );
     assert_eq!(
         encoded.label(&crate::LabelContext::default()),
         "cairn/experiments / bucket exp 1/a%b"
     );
     for bad in [
-        "cairn://p/cairn/experiments/buckets/runs/a%2Fb",
-        "cairn://p/cairn/experiments/buckets/runs/%2e%2e",
-        "cairn://p/cairn/experiments/buckets/%2e%2e",
+        "cairn://p/cairn/t/experiments/buckets/runs/a%2Fb",
+        "cairn://p/cairn/t/experiments/buckets/runs/%2e%2e",
+        "cairn://p/cairn/t/experiments/buckets/%2e%2e",
     ] {
         assert!(
             delegate_thread_descendant(parse_uri(bad).unwrap()).is_err(),

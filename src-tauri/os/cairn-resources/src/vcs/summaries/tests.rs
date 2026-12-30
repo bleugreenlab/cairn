@@ -160,17 +160,17 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         origin: None,
         callback_id: None,
     };
-    let default_root = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/topic")
+    let default_root = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/t/topic")
         .await
         .content;
     assert!(
         default_root.contains(
-            "1 resolved child (merged, closed or done) → `cairn://p/p/topic?children=resolved`"
+            "1 resolved child (merged, closed or done) → `cairn://p/p/t/topic?children=resolved`"
         ) && !default_root.contains("`agent/nested`"),
         "{default_root}"
     );
     let resolved_root =
-        crate::produce_cairn_resource(&orch, &request, "cairn://p/p/topic?children=resolved")
+        crate::produce_cairn_resource(&orch, &request, "cairn://p/p/t/topic?children=resolved")
             .await
             .content;
     assert!(
@@ -201,7 +201,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         "{}",
         issue_page.content
     );
-    let thread_page = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/topic").await;
+    let thread_page = crate::produce_cairn_resource(&orch, &request, "cairn://p/p/t/topic").await;
     assert!(
         thread_page.content.contains("`agent/nested`"),
         "{}",

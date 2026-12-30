@@ -72,11 +72,11 @@ fn agent() -> CallerFrame {
 fn page() -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Page,
-        acting_for: "cairn://p/cairn/prep".into(),
+        acting_for: "cairn://p/cairn/t/prep".into(),
         agent: None,
         viewer: Some(json!({"kind": "desktop_operator"})),
         instrument: Some(Instrument {
-            page: "cairn://p/cairn/prep/pages/ide".into(),
+            page: "cairn://p/cairn/t/prep/pages/ide".into(),
             version: 3,
         }),
     }
@@ -1010,7 +1010,7 @@ async fn a_launch_service_starts_with_its_declaration_and_stops_with_its_removal
     assert_eq!(status(&h, "watcher").state, ServiceState::Stopped);
     assert_eq!(h.host.frames_of("drain").len(), 1);
 }
-const TUTOR: &str = "cairn://p/cairn/spanish/services/tutor";
+const TUTOR: &str = "cairn://p/cairn/t/spanish/services/tutor";
 fn spanish() -> ServiceOwner {
     ServiceOwner::Thread {
         id: "t-1".into(),
@@ -1066,7 +1066,7 @@ async fn write_tutor(
         false,
     )
     .await?;
-    Ok(deploy(&h.orch, &tutor(), "cairn://p/cairn/spanish").await)
+    Ok(deploy(&h.orch, &tutor(), "cairn://p/cairn/t/spanish").await)
 }
 fn main_ts(body: &str) -> Value {
     json!({"title": "Spanish tutor", "files": {"main.ts": body}})
@@ -1086,11 +1086,11 @@ fn thread_agent(acting_for: &str) -> CallerFrame {
 fn thread_page() -> CallerFrame {
     CallerFrame {
         kind: CallerKind::Page,
-        acting_for: "cairn://p/cairn/spanish".into(),
+        acting_for: "cairn://p/cairn/t/spanish".into(),
         agent: None,
         viewer: Some(json!({"kind": "desktop_operator"})),
         instrument: Some(Instrument {
-            page: "cairn://p/cairn/spanish/pages/lesson".into(),
+            page: "cairn://p/cairn/t/spanish/pages/lesson".into(),
             version: 1,
         }),
     }
@@ -1148,7 +1148,7 @@ async fn a_thread_writes_a_service_and_the_write_starts_it() {
 
     let value = call(
         &h.orch,
-        tutor_request("echo", thread_agent("cairn://p/cairn/spanish")),
+        tutor_request("echo", thread_agent("cairn://p/cairn/t/spanish")),
     )
     .await
     .unwrap();
@@ -1175,7 +1175,7 @@ async fn a_boot_error_keeps_the_previous_generation_serving() {
     assert!(status.last_error.unwrap().contains("failed to start"));
     let value = call(
         &h.orch,
-        tutor_request("echo", thread_agent("cairn://p/cairn/spanish")),
+        tutor_request("echo", thread_agent("cairn://p/cairn/t/spanish")),
     )
     .await
     .unwrap();
@@ -1215,7 +1215,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     .await
     .unwrap();
 
-    for outsider in ["cairn://p/cairn/french", "cairn://p/cairn/12/1/builder"] {
+    for outsider in ["cairn://p/cairn/t/french", "cairn://p/cairn/12/1/builder"] {
         let refused = call(&h.orch, tutor_request("echo", thread_agent(outsider)))
             .await
             .unwrap_err();
@@ -1261,7 +1261,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
         &h.orch,
         &attempt(
             "write",
-            json!({"changes": [{"target": "cairn://p/cairn/french/db/notes", "mode": "create"}]})
+            json!({"changes": [{"target": "cairn://p/cairn/t/french/db/notes", "mode": "create"}]})
         )
     )
     .await
@@ -1270,7 +1270,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
         &h.orch,
         &attempt(
             "write",
-            json!({"changes": [{"target": "cairn://p/cairn/spanish/db/notes", "mode": "create"}]})
+            json!({"changes": [{"target": "cairn://p/cairn/t/spanish/db/notes", "mode": "create"}]})
         )
     )
     .await
@@ -1282,7 +1282,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     let in_flight = cairn_common::task::spawn(async move {
         call(
             &orch,
-            tutor_request("slow", thread_agent("cairn://p/cairn/spanish/task/drill")),
+            tutor_request("slow", thread_agent("cairn://p/cairn/t/spanish/task/drill")),
         )
         .await
     });
@@ -1304,7 +1304,7 @@ async fn a_write_does_not_undo_an_explicit_stop() {
     write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
         .await
         .unwrap();
-    stop(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+    stop(&h.orch, &tutor(), "cairn://p/cairn/t/spanish")
         .await
         .unwrap();
     let status = write_tutor(
@@ -1319,12 +1319,12 @@ async fn a_write_does_not_undo_an_explicit_stop() {
     assert!(status.sticky_stop);
     assert_eq!(status.state, ServiceState::Stopped);
     assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
-    start(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+    start(&h.orch, &tutor(), "cairn://p/cairn/t/spanish")
         .await
         .unwrap();
     let value = call(
         &h.orch,
-        tutor_request("echo", thread_agent("cairn://p/cairn/spanish")),
+        tutor_request("echo", thread_agent("cairn://p/cairn/t/spanish")),
     )
     .await
     .unwrap();
@@ -1373,7 +1373,7 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
     let frame = h.host.frames_of("call")[0].clone();
     assert_eq!(frame["method"], "slow");
     assert_eq!(frame["caller"]["kind"], "schedule");
-    assert_eq!(frame["caller"]["actingFor"], "cairn://p/cairn/spanish");
+    assert_eq!(frame["caller"]["actingFor"], "cairn://p/cairn/t/spanish");
 
     let (run_id, _) = authority_of(&frame);
     assert!(matches!(
@@ -1390,13 +1390,13 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
         ..Default::default()
     };
     assert!(
-        authority::refuse(&h.orch, &write_to("cairn://p/cairn/spanish/db/releases"))
+        authority::refuse(&h.orch, &write_to("cairn://p/cairn/t/spanish/db/releases"))
             .await
             .is_none(),
         "a scheduled method writes its owner's table"
     );
     assert!(
-        authority::refuse(&h.orch, &write_to("cairn://p/cairn/french/db/releases"))
+        authority::refuse(&h.orch, &write_to("cairn://p/cairn/t/french/db/releases"))
             .await
             .is_some(),
         "and not another thread's"
@@ -1588,7 +1588,7 @@ async fn an_owner_restart_or_rewrite_makes_the_next_streak_news() {
 
     run_occurrences(&h, first, 0, 2).await;
     assert_eq!(streak_notices(&h).await.len(), 1);
-    restart(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+    restart(&h.orch, &tutor(), "cairn://p/cairn/t/spanish")
         .await
         .unwrap();
     run_occurrences(&h, first, 2, 4).await;
@@ -1612,7 +1612,7 @@ async fn a_stopped_service_skips_its_schedule() {
     write_tutor(&h, "spanish-session", scheduled("echo"), false)
         .await
         .unwrap();
-    stop(&h.orch, &tutor(), "cairn://p/cairn/spanish")
+    stop(&h.orch, &tutor(), "cairn://p/cairn/t/spanish")
         .await
         .unwrap();
     let due = schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
@@ -2064,7 +2064,7 @@ async fn a_held_owner_at_boot_holds_neither_another_owners_schedule_nor_its_serv
     .await;
     let frame = h.host.frames_of("call").remove(0);
     assert_eq!(frame["caller"]["kind"], "schedule");
-    assert_eq!(frame["caller"]["actingFor"], "cairn://p/cairn/spanish");
+    assert_eq!(frame["caller"]["actingFor"], "cairn://p/cairn/t/spanish");
     assert_eq!(
         settled(&h, &spanish(), "tutor")
             .await

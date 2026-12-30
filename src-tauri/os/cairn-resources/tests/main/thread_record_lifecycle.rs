@@ -139,9 +139,11 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
         "a refused write stores nothing"
     );
 
-    let read =
-        crate::callback_fixtures::read_resource(&orch, format!("cairn://p/{PROJECT}/{THREAD}/arc"))
-            .await;
+    let read = crate::callback_fixtures::read_resource(
+        &orch,
+        format!("cairn://p/{PROJECT}/t/{THREAD}/arc"),
+    )
+    .await;
     assert!(read.contains("The old direction"), "{read}");
 }
 
@@ -171,12 +173,12 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
         origin: TenetOrigin::MigratedRuling,
         legacy: Some(json!({
             "rationale": rationale,
-            "provenance": [format!("cairn://p/{PROJECT}/{THREAD}")],
+            "provenance": [format!("cairn://p/{PROJECT}/t/{THREAD}")],
             "legacy_key": format!("{}:retry-needs-a-representable-failure", thread_id(run)),
             "original_slug": "retry-needs-a-representable-failure",
         })),
         proposer: cairn_common::identity::PrincipalRef::Agent {
-            node: format!("cairn://p/{PROJECT}/{THREAD}"),
+            node: format!("cairn://p/{PROJECT}/t/{THREAD}"),
             run_id: None,
         },
         now: 100,

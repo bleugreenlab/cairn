@@ -156,7 +156,7 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
     assert_eq!(
         accepted.proposer,
         PrincipalRef::Agent {
-            node: "cairn://p/imp/thread-a".into(),
+            node: "cairn://p/imp/t/thread-a".into(),
             run_id: None
         }
     );

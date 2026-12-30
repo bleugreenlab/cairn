@@ -141,7 +141,7 @@ async fn a_notice_reaches_the_other_top_level_threads_passively() {
         .db
         .local
         .query_opt_text(
-            "SELECT content FROM messages WHERE sender_name = 'cairn://p/prj/alpha' LIMIT 1",
+            "SELECT content FROM messages WHERE sender_name = 'cairn://p/prj/t/alpha' LIMIT 1",
             (),
         )
         .await

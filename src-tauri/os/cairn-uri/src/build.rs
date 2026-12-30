@@ -35,21 +35,23 @@ pub fn canonicalize_uri_identity(value: &str) -> String {
 
 fn respell_thread(below: &str) -> Option<String> {
     let path = below.strip_prefix('/')?;
-    let marked = path
-        .strip_prefix(crate::thread_name::THREAD_MARKER)
-        .and_then(|rest| rest.strip_prefix('/'));
-    let path = marked.unwrap_or(path);
-    let (name, rest) = path.split_at(path.find(['/', '?', '#', ':']).unwrap_or(path.len()));
-    if marked.is_some() {
-        crate::thread_name::check_name(name).ok()?;
-    } else {
-        crate::thread_name::validate_thread_name(name).ok()?;
+    let name = &path[..path.find(['/', '?', '#', ':']).unwrap_or(path.len())];
+    if !crate::thread_name::is_flat_thread_name(name) {
+        return None;
     }
-    Some(format!(
-        "/{}{rest}",
-        crate::thread_name::address_segment(name)
-    ))
+    let address = &path[..path.find(['?', '#', ':']).unwrap_or(path.len())];
+    let flat = format!("{}/{address}", build_project_uri(PROBE_PROJECT));
+    let thread_prefix = format!(
+        "{}/{}/",
+        build_project_uri(PROBE_PROJECT),
+        crate::thread_name::THREAD_MARKER
+    );
+    let project_owns_it = crate::parse_uri(&flat)
+        .is_some_and(|resource| !resource.to_uri().starts_with(&thread_prefix));
+    (!project_owns_it).then(|| format!("/{}/{path}", crate::thread_name::THREAD_MARKER))
 }
+
+const PROBE_PROJECT: &str = "p";
 
 pub fn encode_path_segment(segment: &str) -> String {
     crate::percent::encode_component(segment)
@@ -209,12 +211,7 @@ pub fn build_project_threads_uri(project: &str) -> String {
 }
 
 pub fn thread_address_tail(home: &ThreadHome) -> String {
-    let (name, child) = home.parts();
-    let root = crate::thread_name::address_segment(name);
-    match child {
-        Some(child) => format!("/{root}/{child}"),
-        None => format!("/{root}"),
-    }
+    format!("/{}/{}", crate::thread_name::THREAD_MARKER, home.path())
 }
 
 pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {

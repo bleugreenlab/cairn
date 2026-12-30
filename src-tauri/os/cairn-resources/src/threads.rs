@@ -441,7 +441,7 @@ mod tests {
                 }
                 assert!(
                     issue.contains(&format!(
-                        "## endorsed by\n\n- cairn://p/thr/{name} · {share}\n"
+                        "## endorsed by\n\n- cairn://p/thr/t/{name} · {share}\n"
                     )),
                     "{issue}"
                 );
@@ -529,7 +529,7 @@ mod tests {
         .unwrap();
 
         let collection = read_project_threads(&db, "thr").await.unwrap();
-        assert!(collection.contains("[design-review](cairn://p/thr/design-review)"));
+        assert!(collection.contains("[design-review](cairn://p/thr/t/design-review)"));
         assert!(
             !collection.contains("retired-topic"),
             "a closed thread is not offered as somewhere to address: {collection}"
@@ -585,7 +585,7 @@ mod tests {
         let marker = "3 resolved children are not listed; they no longer wake you. All of them: `";
         let start = wakes.find(marker).expect("one count line") + marker.len();
         let address = &wakes[start..start + wakes[start..].find('`').unwrap()];
-        assert_eq!(address, "cairn://p/thr/design-review?children=resolved");
+        assert_eq!(address, "cairn://p/thr/t/design-review?children=resolved");
 
         let overview = read_root(&db, address).await;
         for listed in ["cairn://p/thr/14", "cairn://p/thr/15", "cairn://p/thr/16"] {
@@ -640,7 +640,7 @@ mod tests {
         .await
         .unwrap();
 
-        let root = read_root(&db, "cairn://p/thr/design-review").await;
+        let root = read_root(&db, "cairn://p/thr/t/design-review").await;
         let children = &root[root.find("## Children").expect("a children section")..];
         for live in [
             "`cairn://p/thr/12` **backlog**",
@@ -658,7 +658,7 @@ mod tests {
         let marker = "_12 resolved children (merged, closed or done) → `";
         let start = children.find(marker).expect("one count line") + marker.len();
         let address = &children[start..start + children[start..].find('`').unwrap()];
-        assert_eq!(address, "cairn://p/thr/design-review?children=resolved");
+        assert_eq!(address, "cairn://p/thr/t/design-review?children=resolved");
         assert!(
             children.find("cairn://p/thr/14").unwrap() < children.find(marker).unwrap(),
             "live children come before the count: {root}"
@@ -689,8 +689,8 @@ mod tests {
                 .await
                 .unwrap(),
             Some((
-                "cairn://p/thr/design-review".into(),
-                "cairn://p/thr/design-review".into()
+                "cairn://p/thr/t/design-review".into(),
+                "cairn://p/thr/t/design-review".into()
             ))
         );
         assert_eq!(
@@ -698,8 +698,8 @@ mod tests {
                 .await
                 .unwrap(),
             Some((
-                "cairn://p/thr/design-review/chat".into(),
-                "cairn://p/thr/design-review".into()
+                "cairn://p/thr/t/design-review/chat".into(),
+                "cairn://p/thr/t/design-review".into()
             ))
         );
 
@@ -728,7 +728,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let child = "cairn://p/thr/architecture/design-review";
+        let child = "cairn://p/thr/t/architecture/design-review";
         for (address, mapped) in [
             ("cairn://p/thr/3404", child.to_string()),
             ("cairn://p/thr/3404/1/thread/chat", format!("{child}/chat")),
@@ -814,7 +814,7 @@ mod tests {
             .unwrap(),
         ] {
             assert!(body.contains("has no session yet"), "{body}");
-            assert!(body.contains("cairn://p/thr/design-review"), "{body}");
+            assert!(body.contains("cairn://p/thr/t/design-review"), "{body}");
         }
 
         assert_eq!(
@@ -850,8 +850,8 @@ mod tests {
         let collection = super::super::eras::render_node_eras(
             &db,
             "design-review",
-            "cairn://p/thr/design-review/eras",
-            "cairn://p/thr/design-review/chat",
+            "cairn://p/thr/t/design-review/eras",
+            "cairn://p/thr/t/design-review/chat",
             &job_id,
             Some(50),
             0,
@@ -859,15 +859,15 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            collection.contains("cairn://p/thr/design-review/chat?offset=0&limit=3"),
+            collection.contains("cairn://p/thr/t/design-review/chat?offset=0&limit=3"),
             "the range is derived from the thread's live chat URI, not persisted: {collection}"
         );
 
         let member = super::super::eras::render_node_era(
             &db,
             "design-review",
-            "cairn://p/thr/design-review/eras/1",
-            "cairn://p/thr/design-review/chat",
+            "cairn://p/thr/t/design-review/eras/1",
+            "cairn://p/thr/t/design-review/chat",
             &job_id,
             1,
         )
@@ -879,7 +879,7 @@ mod tests {
         );
         assert!(member.contains("Child issue"), "{member}");
         assert!(
-            member.contains("cairn://p/thr/design-review/chat?offset=0&limit=3"),
+            member.contains("cairn://p/thr/t/design-review/chat?offset=0&limit=3"),
             "{member}"
         );
     }

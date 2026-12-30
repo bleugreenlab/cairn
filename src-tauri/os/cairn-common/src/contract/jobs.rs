@@ -434,7 +434,7 @@ pub(crate) const NODE_QUESTION_CONTRACT: ResourceContract =
 pub(crate) const THREAD_QUESTIONS_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::ThreadQuestions,
-        uri_template: "cairn://p/{project}/{name}/questions",
+        uri_template: "cairn://p/{project}/t/{name}/questions",
         name: "Thread questions",
         description: "Questions asked by this thread's session, newest first, with state (open, lapsed, answered, handled, moot, withdrawn), age, and the condition that closes each (read; ask via change append). {name} is the thread's path: a child thread's is parent/child. A top-level thread's questions are asked of the operator; a child thread's are asked of its parent thread (tenet 1510), which answers them or forwards one to the operator with `source`",
         read_projections: QUESTIONS_PROJECTIONS,
@@ -446,7 +446,7 @@ pub(crate) const THREAD_QUESTIONS_CONTRACT: ResourceContract =
 pub(crate) const THREAD_QUESTION_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::ThreadQuestion,
-        uri_template: "cairn://p/{project}/{name}/questions/{segment}",
+        uri_template: "cairn://p/{project}/t/{name}/questions/{segment}",
         name: "Thread question",
         description: QUESTION_DESCRIPTION,
         read_projections: NO_PROJECTIONS,
@@ -459,7 +459,7 @@ pub(crate) const THREAD_QUESTION_CONTRACT: ResourceContract =
                 optional: ANSWER_QUESTION_KEYS,
                 authority: Authority::Anyone,
                 label: ANSWER_QUESTION_LABEL,
-                example: "write({changes:[{target:\"cairn://p/PROJ/topic/latency/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})",
+                example: "write({changes:[{target:\"cairn://p/PROJ/t/topic/latency/questions/q-1\",mode:\"patch\",payload:{answers:[{index:0,selection:\"Option A\"},{index:1,text:\"free-form answer\"}]}}]})",
             },
             MutationSpec {
                 mode: ChangeMode::Append,
@@ -467,7 +467,7 @@ pub(crate) const THREAD_QUESTION_CONTRACT: ResourceContract =
                 optional: ANSWER_QUESTION_COMPAT_KEYS,
                 authority: Authority::Anyone,
                 label: ANSWER_QUESTION_COMPAT_LABEL,
-                example: "write({changes:[{target:\"cairn://p/PROJ/topic/latency/questions/q-1\",mode:\"append\",payload:{answer:\"Option 1\"}}]})",
+                example: "write({changes:[{target:\"cairn://p/PROJ/t/topic/latency/questions/q-1\",mode:\"append\",payload:{answer:\"Option 1\"}}]})",
             },
         ],
     };

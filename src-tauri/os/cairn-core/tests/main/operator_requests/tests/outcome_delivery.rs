@@ -32,7 +32,7 @@ async fn told(orch: &Orchestrator) -> Vec<(String, String)> {
         .unwrap()
 }
 
-const THREAD: &str = "cairn://p/project/devops";
+const THREAD: &str = "cairn://p/project/t/devops";
 
 fn ask(rationale: &str) -> FileOperatorRequest {
     input(RequestKind::Rebuild, None, rationale)

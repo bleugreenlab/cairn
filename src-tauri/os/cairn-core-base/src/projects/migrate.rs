@@ -666,7 +666,7 @@ pub(super) mod tests {
             INSERT INTO discord_surface(id, guild_id, surface_kind, project_key, updated_at)
               VALUES (101, '1', 'project_category', '{project_key}', 1);
             INSERT INTO discord_surface(id, guild_id, surface_kind, project_key, target_uri, parent_surface_id, updated_at)
-              VALUES (102, '1', 'thread_channel', '{project_key}', 'cairn://p/{project_key}/general', 101, 1);
+              VALUES (102, '1', 'thread_channel', '{project_key}', 'cairn://p/{project_key}/t/general', 101, 1);
             INSERT INTO discord_surface(id, guild_id, surface_kind, project_key, target_uri, parent_surface_id, updated_at)
               VALUES (103, '1', 'issue_thread', '{project_key}', 'cairn://p/{project_key}/1', 102, 1);
             INSERT INTO channel_state_card(provider, conversation, subject_uri, target_uri, project_key, job_id, created_at, updated_at)
@@ -679,9 +679,9 @@ pub(super) mod tests {
               VALUES ('discord', 'discord:1/104', 'cairn://p/{project_key}', 'ambient', 8, 1);
             INSERT INTO channel_inbound(id, channel, sender, text, received_at, conversation, target_uri, binding_kind)
               VALUES ('inbound-ambient-{project_key}', 'discord', 'operator', 'who owns this?', 1, 'discord:1/104', 'cairn://p/{project_key}', 'ambient'),
-                     ('inbound-thread-{project_key}', 'discord', 'operator', 'hello', 1, 'discord:1/102', 'cairn://p/{project_key}/general', 'structural');
+                     ('inbound-thread-{project_key}', 'discord', 'operator', 'hello', 1, 'discord:1/102', 'cairn://p/{project_key}/t/general', 'structural');
             INSERT INTO route_decision_feedback(project_key, event_id, route_id, decision_node, question, source, recipient_thread, outcome, addresses_from, event_at, swept_at)
-              VALUES ('{project_key}', 1, 'ambient-channel', 'pick', 'thread', 'channel_message', 'cairn://p/{project_key}/general', 'admitted', 'firings', 1, 1),
+              VALUES ('{project_key}', 1, 'ambient-channel', 'pick', 'thread', 'channel_message', 'cairn://p/{project_key}/t/general', 'admitted', 'firings', 1, 1),
                      ('{project_key}', 2, 'ambient-channel', 'pick', 'thread', 'channel_message', NULL, 'refused', 'firings', 1, 1);
             "#
         ))
@@ -801,9 +801,9 @@ pub(super) mod tests {
             INSERT INTO thread_read_positions(thread_id, acknowledged_event_rowid, updated_at)
               VALUES ('thread-delete', 0, 1);
             INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement, status, origin, proposer_principal_json, created_at, updated_at)
-              VALUES ('tenet-delete', 'project-delete', 1, 'thread-delete', 'q', 'proposed', 'standing', '{"kind":"agent","node":"cairn://p/delete/thread-delete","run_id":null}', 1, 1);
+              VALUES ('tenet-delete', 'project-delete', 1, 'thread-delete', 'q', 'proposed', 'standing', '{"kind":"agent","node":"cairn://p/delete/t/thread-delete","run_id":null}', 1, 1);
             INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement, status, origin, proposer_principal_json, created_at, updated_at, parent_tenet_id, placed_at, placed_by_thread_id, needs_subtree_review_at, subtree_review_cause_tenet_id)
-              VALUES ('tenet-delete-child', 'project-delete', 2, 'thread-delete', 'c', 'proposed', 'standing', '{"kind":"agent","node":"cairn://p/delete/thread-delete","run_id":null}', 1, 1, 'tenet-delete', 1, 'thread-delete', 1, 'tenet-delete');
+              VALUES ('tenet-delete-child', 'project-delete', 2, 'thread-delete', 'c', 'proposed', 'standing', '{"kind":"agent","node":"cairn://p/delete/t/thread-delete","run_id":null}', 1, 1, 'tenet-delete', 1, 'thread-delete', 1, 'tenet-delete');
             UPDATE tenets SET parent_tenet_id = 'tenet-delete-child' WHERE id = 'tenet-delete';
             INSERT INTO tenet_governs(tenet_id, project_id, kind, target, position)
               VALUES ('tenet-delete', 'project-delete', 'crate', 'cairn-core', 0);
@@ -964,8 +964,8 @@ pub(super) mod tests {
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
               VALUES ('project-kept', 'ws-delete', 'Kept', 'KEPT', '/tmp/kept', 1, 1);
             INSERT INTO operator_messages(id, project_id, sender_home, sender_job_id, via, content, created_at)
-              VALUES ('m-delete', 'project-delete', 'cairn://p/delete/thread', 'job-elsewhere', 'imessage', 'Ship it?', 1),
-                     ('m-kept', 'project-kept', 'cairn://p/kept/thread', 'job-elsewhere', 'imessage', 'Ship it?', 1);
+              VALUES ('m-delete', 'project-delete', 'cairn://p/delete/t/thread', 'job-elsewhere', 'imessage', 'Ship it?', 1),
+                     ('m-kept', 'project-kept', 'cairn://p/kept/t/thread', 'job-elsewhere', 'imessage', 'Ship it?', 1);
             INSERT INTO channel_outbound(id, channel, kind, binding_ref, conversation, job_id, rendered_text, rendering, status, created_at)
               VALUES ('m-delete', 'imessage', 'operator', 'operator:m-delete', 'operator', 'job-elsewhere', 'Ship it?', 'text', 'pending', 1),
                      ('m-kept', 'imessage', 'operator', 'operator:m-kept', 'operator', 'job-elsewhere', 'Ship it?', 'text', 'pending', 1);

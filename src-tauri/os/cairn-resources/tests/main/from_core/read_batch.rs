@@ -23,7 +23,7 @@ async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
     .await;
     exec(
         &orch,
-        "INSERT INTO pointer_replay VALUES (1, 'cairn://p/RB/2 cairn://p/RB/holder/db/journal/1')",
+        "INSERT INTO pointer_replay VALUES (1, 'cairn://p/RB/2 cairn://p/RB/t/holder/db/journal/1')",
     )
     .await;
     for sql in [
@@ -109,9 +109,9 @@ async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
     let mixed = read_batch_envelope_for_run(
         &orch,
         json!([
-            "cairn://p/RB/holder/db/intent/1?status",
+            "cairn://p/RB/t/holder/db/intent/1?status",
             "cairn://p/RB/2?status",
-            "cairn://p/RB/holder/db/journal/1?status"
+            "cairn://p/RB/t/holder/db/journal/1?status"
         ]),
         Some("run-rb"),
     )
@@ -500,10 +500,10 @@ async fn a_failed_read_is_its_error_whole_under_any_projection_with_its_affordan
 
     let failing = [
         ("vcs", "cairn://p/rb/vcs/diff?commit=nope"),
-        ("thread", "cairn://p/rb/nosuch-thread"),
+        ("thread", "cairn://p/rb/t/nosuch-thread"),
         ("task", "cairn://p/rb/99/1/builder/task/ghost"),
         ("db", "cairn://db?sql=SELEC 1"),
-        ("thread db", "cairn://p/rb/nosuch-thread/db"),
+        ("thread db", "cairn://p/rb/t/nosuch-thread/db"),
         ("message", "cairn://p/rb/messages/999"),
         ("inference", "cairn://inference/profiles/no-such-profile"),
         ("usage", "cairn://models/usage?view=bogus"),
@@ -1175,10 +1175,10 @@ async fn a_read_at_a_former_thread_address_is_read_at_the_current_one() {
     .await
     .unwrap();
 
-    let text = read_batch_text(&orch, serde_json::json!(["cairn://p/rb/alpha"])).await;
-    assert!(text.contains("=== cairn://p/rb/beta"), "{text}");
+    let text = read_batch_text(&orch, serde_json::json!(["cairn://p/rb/t/alpha"])).await;
+    assert!(text.contains("=== cairn://p/rb/t/beta"), "{text}");
     assert!(
-        text.contains("Adjusted: `target` `cairn://p/rb/alpha` \u{2192} `cairn://p/rb/beta`"),
+        text.contains("Adjusted: `target` `cairn://p/rb/t/alpha` \u{2192} `cairn://p/rb/t/beta`"),
         "{text}"
     );
     assert!(!text.contains("[error]"), "{text}");
@@ -1307,36 +1307,36 @@ async fn a_scoped_search_holds_only_its_scope_and_names_it() {
     let words = ["firstward", "secondward", "topward", "childward"];
     for (run, scope, place, held) in [
         ("run-rb", "here", "cairn://p/rb/1/1/builder", &words[..1]),
-        ("run-top", "here", "cairn://p/rb/harness", &words[2..3]),
+        ("run-top", "here", "cairn://p/rb/t/harness", &words[2..3]),
         (
             "run-child",
             "here",
-            "cairn://p/rb/harness/refusals",
+            "cairn://p/rb/t/harness/refusals",
             &words[3..],
         ),
         (
             "run-top-task",
             "here",
-            "cairn://p/rb/harness/task/scan",
+            "cairn://p/rb/t/harness/task/scan",
             &words[2..3],
         ),
         (
             "run-child-task",
             "here",
-            "cairn://p/rb/harness/refusals/task/scan",
+            "cairn://p/rb/t/harness/refusals/task/scan",
             &words[3..],
         ),
         ("run-rb", "cairn://p/rb/2", "cairn://p/rb/2", &words[1..2]),
         (
             "run-rb",
-            "cairn://p/rb/harness",
-            "cairn://p/rb/harness",
+            "cairn://p/rb/t/harness",
+            "cairn://p/rb/t/harness",
             &words[2..3],
         ),
         (
             "run-rb",
-            "cairn://p/rb/harness/refusals",
-            "cairn://p/rb/harness/refusals",
+            "cairn://p/rb/t/harness/refusals",
+            "cairn://p/rb/t/harness/refusals",
             &words[3..],
         ),
         ("run-rb", "cairn://p/rb", "cairn://p/rb", &words[..]),

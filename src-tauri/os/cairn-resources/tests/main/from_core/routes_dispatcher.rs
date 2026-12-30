@@ -75,8 +75,8 @@ async fn fixture_b_fans_out_to_each_admitted_thread_without_channel_delivery() {
     assert_eq!(
         delivered,
         [
-            ("fired", "cairn://p/cairn/devops"),
-            ("fired", "cairn://p/cairn/docs")
+            ("fired", "cairn://p/cairn/t/devops"),
+            ("fired", "cairn://p/cairn/t/docs")
         ],
         "{firings:?}"
     );
@@ -169,7 +169,7 @@ async fn a_fan_out_carries_one_event_to_every_address() {
     addresses.sort();
     assert_eq!(
         addresses,
-        ["cairn://p/cairn/devops", "cairn://p/cairn/docs"]
+        ["cairn://p/cairn/t/devops", "cairn://p/cairn/t/docs"]
     );
 }
 

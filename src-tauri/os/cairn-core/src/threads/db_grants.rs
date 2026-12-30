@@ -434,7 +434,7 @@ mod tests {
 
     fn owner() -> (PrincipalRef, AppearanceSnapshot) {
         AuthenticatedAgent {
-            home: "cairn://p/grant/owner".into(),
+            home: "cairn://p/grant/t/owner".into(),
             run_id: "r-owner".into(),
             job_id: "j-owner".into(),
         }

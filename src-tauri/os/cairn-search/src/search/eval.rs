@@ -1562,7 +1562,7 @@ async fn specimen_index(
             body,
         )
     };
-    let note = "cairn://p/cairn/hillclimbing/db/journal/50";
+    let note = "cairn://p/cairn/t/hillclimbing/db/journal/50";
     let mut fixture = vec![
         doc(
             "thread_row:hillclimbing:journal:50",
@@ -1576,14 +1576,14 @@ async fn specimen_index(
         doc(
             "event:yardstick-turn",
             "chat_turn",
-            "cairn://p/cairn/general/chat",
+            "cairn://p/cairn/t/general/chat",
             "assistant",
             "the yardstick ".repeat(8),
         ),
         doc(
             "event:terms-turn",
             "chat_turn",
-            "cairn://p/cairn/providers/chat",
+            "cairn://p/cairn/t/providers/chat",
             "assistant",
             "Antigravity terms ".repeat(8),
         ),
@@ -1612,7 +1612,7 @@ async fn specimen_index(
 }
 
 async fn assert_the_note_ranks_first(index: &SearchIndex) {
-    let note = "cairn://p/cairn/hillclimbing/db/journal/50";
+    let note = "cairn://p/cairn/t/hillclimbing/db/journal/50";
     let names = Names::default();
     let ranked = lexical(
         index,

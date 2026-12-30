@@ -210,6 +210,11 @@ impl BucketActor {
         serde_json::to_string(&self.principal).unwrap_or_default()
     }
 
+    pub(crate) fn is_principal(&self, stored: &str) -> bool {
+        serde_json::from_str::<PrincipalRef>(stored)
+            .is_ok_and(|principal| principal == self.principal)
+    }
+
     pub(crate) fn appearance_json(&self) -> String {
         serde_json::to_string(&self.appearance).unwrap_or_default()
     }

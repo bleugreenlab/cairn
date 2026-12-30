@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::execution::gates::vocabulary::{GateFact, GateVocabulary};
@@ -701,14 +701,22 @@ fn clause_matches(clause: &BTreeMap<String, Value>, fact: &Fact<'_>) -> bool {
         }
         key if key.ends_with("Prefix") => {
             let field = key.trim_end_matches("Prefix");
+            let spell = if HOME_FIELDS.contains(&field) {
+                cairn_uri::home_spellings
+            } else {
+                cairn_uri::address_spellings
+            };
             fact.fields
                 .get(field)
                 .and_then(Value::as_str)
                 .zip(expected.as_str())
-                .is_some_and(|(actual, prefix)| actual.starts_with(prefix))
+                .is_some_and(|(actual, prefix)| starts_with_address(actual, prefix, spell))
         }
         field => fact.fields.get(field).is_some_and(|actual| match expected {
             Value::Object(operators) => compares(actual, operators),
+            expected if HOME_FIELDS.contains(&field) => {
+                value_matches_by(actual, expected, cairn_uri::same_home)
+            }
             expected => value_matches(actual, expected),
         }),
     })
@@ -809,13 +817,38 @@ fn describe_comparison(operators: &serde_json::Map<String, Value>) -> String {
 
 #[doc(hidden)]
 pub fn value_matches(actual: &Value, expected: &Value) -> bool {
+    value_matches_by(actual, expected, cairn_uri::same_address)
+}
+
+// WHY: these fields hold only an agent's home, so a definition naming a thread by its
+// flat address still means that thread after a project noun claims the address.
+const HOME_FIELDS: &[&str] = &["author", "postAuthor", "owningThread"];
+
+fn value_matches_by(actual: &Value, expected: &Value, same: fn(&str, &str) -> bool) -> bool {
+    let equal = |actual: &Value, expected: &Value| match (actual, expected) {
+        (Value::String(actual), Value::String(expected)) => same(actual, expected),
+        _ => actual == expected,
+    };
     match (actual, expected) {
-        (Value::Array(actual), Value::Array(expected)) => {
-            let set: HashSet<_> = actual.iter().collect();
-            expected.iter().any(|value| set.contains(value))
-        }
-        (Value::Array(actual), expected) => actual.contains(expected),
-        (actual, Value::Array(expected)) => expected.contains(actual),
-        (actual, expected) => actual == expected,
+        (Value::Array(actual), Value::Array(expected)) => expected
+            .iter()
+            .any(|value| actual.iter().any(|actual| equal(actual, value))),
+        (Value::Array(actual), expected) => actual.iter().any(|actual| equal(actual, expected)),
+        (actual, Value::Array(expected)) => expected.iter().any(|expected| equal(actual, expected)),
+        (actual, expected) => equal(actual, expected),
     }
+}
+
+// WHY: a prefix may stop inside a thread's name, so it has no canonical form of its own.
+// Ending at `/t`, it begins a name rather than naming every thread.
+fn starts_with_address(actual: &str, prefix: &str, spell: fn(&str) -> [String; 2]) -> bool {
+    let [canonical, flat] = spell(actual);
+    if canonical == flat {
+        return actual.starts_with(prefix) || canonical.starts_with(prefix);
+    }
+    let ends_at_marker = prefix
+        .strip_prefix("cairn://p/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, path)| path == "t");
+    flat.starts_with(prefix) || (!ends_at_marker && canonical.starts_with(prefix))
 }

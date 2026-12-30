@@ -1138,13 +1138,13 @@ mod tests {
         let option = DecisionOption {
             value: "devops".into(),
             description: None,
-            address: Some("cairn://p/cairn/devops".into()),
+            address: Some("cairn://p/cairn/t/devops".into()),
             revision: Some("0123456789ab".into()),
         };
         let value = serde_json::to_value(&option).unwrap();
         assert_eq!(
             value,
-            json!({"value": "devops", "address": "cairn://p/cairn/devops", "revision": "0123456789ab"})
+            json!({"value": "devops", "address": "cairn://p/cairn/t/devops", "revision": "0123456789ab"})
         );
         assert_eq!(
             serde_json::from_value::<DecisionOption>(value).unwrap(),

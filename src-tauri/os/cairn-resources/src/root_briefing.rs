@@ -636,7 +636,10 @@ mod tests {
         }
         let text = section(&db, &id, &job, NOW).await;
         assert!(text.contains("30 open"), "{text}");
-        assert!(text.contains("cairn://p/proj/topic-00: 1 tenet"), "{text}");
+        assert!(
+            text.contains("cairn://p/proj/t/topic-00: 1 tenet"),
+            "{text}"
+        );
         assert!(
             text.contains("and 18 more threads: cairn://p/proj/threads"),
             "{text}"

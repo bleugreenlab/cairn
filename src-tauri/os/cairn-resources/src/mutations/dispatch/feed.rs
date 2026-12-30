@@ -259,7 +259,7 @@ mod tests {
         let foreign = send(
             &env,
             request(Some("run-alpha")),
-            skip("cairn://p/prj/beta/feed"),
+            skip("cairn://p/prj/t/beta/feed"),
         )
         .await
         .unwrap_err();
@@ -284,22 +284,24 @@ mod tests {
         send(
             &env,
             request(Some("run-alpha")),
-            skip("cairn://p/prj/alpha/feed"),
+            skip("cairn://p/prj/t/alpha/feed"),
         )
         .await
         .unwrap();
-        assert!(send(&env, request(None), skip("cairn://p/prj/alpha/feed"))
-            .await
-            .is_err());
+        assert!(
+            send(&env, request(None), skip("cairn://p/prj/t/alpha/feed"))
+                .await
+                .is_err()
+        );
 
         let mut operator = request(None);
         operator.origin = Some(DispatchOrigin::DesktopOperator);
-        send(&env, operator, skip("cairn://p/prj/beta/feed"))
+        send(&env, operator, skip("cairn://p/prj/t/beta/feed"))
             .await
             .unwrap();
 
         let ack = ChangeItem {
-            target: "cairn://p/prj/beta/feed".to_string(),
+            target: "cairn://p/prj/t/beta/feed".to_string(),
             mode: ChangeMode::Patch,
             payload: Some(json!({"ack": "river token music access"})),
         };

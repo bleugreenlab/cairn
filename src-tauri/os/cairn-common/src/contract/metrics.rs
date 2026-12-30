@@ -183,14 +183,14 @@ pub(crate) const PROJECT_METRIC_CONTRACT: ResourceContract = ResourceContract {
             optional: &[SQL, EVERY, UNIT, DESCRIPTION, ISSUE, ALERT, OWNER, RETIRE],
             authority: Authority::Anyone,
             label: "change, transfer or retire it (its owner or the operator); name and source never change",
-            example: "write({changes:[{target:\"cairn:@/metrics/NAME\",mode:\"patch\",payload:{alert:{comparison:\">\",threshold:900}}}]}) | transfer: payload:{owner:\"cairn://p/PROJECT/THREAD\"} | retire: payload:{retire:true}",
+            example: "write({changes:[{target:\"cairn:@/metrics/NAME\",mode:\"patch\",payload:{alert:{comparison:\">\",threshold:900}}}]}) | transfer: payload:{owner:\"cairn://p/PROJECT/t/THREAD\"} | retire: payload:{retire:true}",
         },
     ],
 };
 
 pub(crate) const THREAD_METRICS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadMetrics,
-    uri_template: "cairn://p/{project}/{thread}/metrics",
+    uri_template: "cairn://p/{project}/t/{thread}/metrics",
     name: "Thread metrics",
     description: "The metrics this thread owns: the project collection (cairn:@/metrics) filtered to its owner, not a second store. Define one by appending to cairn:@/metrics.",
     read_projections: LIST_PROJECTIONS,
@@ -203,7 +203,7 @@ pub(crate) const NODE_METRICS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodeMetrics,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/metrics",
     name: "Node metrics",
-    description: "An issue's node owns no metrics: a metric is owned by a thread. Read cairn:@/metrics for the project's, or a thread's cairn://p/{project}/{thread}/metrics.",
+    description: "An issue's node owns no metrics: a metric is owned by a thread. Read cairn:@/metrics for the project's, or a thread's cairn://p/{project}/t/{thread}/metrics.",
     read_projections: NO_PROJECTIONS,
     related: COLLECTION_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

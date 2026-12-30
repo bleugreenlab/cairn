@@ -47,7 +47,7 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     );
 
     let second = ChangeItem {
-        target: "cairn://p/prj/north-star".into(),
+        target: "cairn://p/prj/t/north-star".into(),
         mode: ChangeMode::Patch,
         payload: Some(serde_json::json!({ "name": "planning-board" })),
     };
@@ -71,7 +71,7 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     .unwrap();
 
     let delete = ChangeItem {
-        target: "cairn://p/prj/planning".into(),
+        target: "cairn://p/prj/t/planning".into(),
         mode: ChangeMode::Delete,
         payload: None,
     };
@@ -167,7 +167,7 @@ async fn a_parent_rename_announces_each_childs_moved_address() {
 
     let before = emitter.events_named("db-change").len();
     let jurisdiction = ChangeItem {
-        target: "cairn://p/prj/north-star".into(),
+        target: "cairn://p/prj/t/north-star".into(),
         mode: ChangeMode::Patch,
         payload: Some(serde_json::json!({ "jurisdiction": "the plan" })),
     };
@@ -315,7 +315,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
     assert_eq!(backend, "agy");
 
     let edit = |model| ChangeItem {
-        target: "cairn://p/prj/neon".into(),
+        target: "cairn://p/prj/t/neon".into(),
         mode: ChangeMode::Patch,
         payload: Some(serde_json::json!({"model": model})),
     };
@@ -455,7 +455,7 @@ fn request() -> McpCallbackRequest {
 
 fn patch(payload: serde_json::Value) -> ChangeItem {
     ChangeItem {
-        target: "cairn://p/prj/roadmap".to_string(),
+        target: "cairn://p/prj/t/roadmap".to_string(),
         mode: ChangeMode::Patch,
         payload: Some(payload),
     }
@@ -1101,7 +1101,7 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
     .await
     .unwrap();
     let back = ChangeItem {
-        target: "cairn://p/prj/north-star".into(),
+        target: "cairn://p/prj/t/north-star".into(),
         mode: ChangeMode::Patch,
         payload: Some(serde_json::json!({ "name": "roadmap" })),
     };
@@ -1312,7 +1312,7 @@ async fn a_thread_tasks_placement_default_is_its_own() {
     .await
     .unwrap();
     let task = ChangeItem {
-        target: "cairn://p/prj/roadmap/task/probe".into(),
+        target: "cairn://p/prj/t/roadmap/task/probe".into(),
         mode: ChangeMode::Patch,
         payload: Some(serde_json::json!({ "executor": { "os": "macos" } })),
     };

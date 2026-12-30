@@ -102,7 +102,7 @@ async fn addressed_is_true_exactly_when_a_post_names_a_home() {
         ("Nothing named here.", false),
         ("See cairn://posts/1 for context.", false),
         ("Please look at cairn://p/cairn/42 before Friday.", false),
-        ("For cairn://p/cairn/ui to decide.", true),
+        ("For cairn://p/cairn/t/ui to decide.", true),
         ("For cairn://p/cairn/42/1/builder to decide.", true),
         ("Ask cairn/other about it.", true),
         ("For cairn://p/cairn/all to hear.", false),
@@ -124,7 +124,7 @@ async fn a_project_post_stays_in_its_project_and_a_workspace_post_reaches_all() 
     watch_posts(&db, "reader").await;
     watch_posts(&db, "outsider").await;
 
-    let text = "For cairn://p/other/ui as well.";
+    let text = "For cairn://p/other/t/ui as well.";
     let scoped = post(&orch, Some("p"), "Scoped", text, human(), None).await;
     let workspace = post(&orch, None, "Workspace", text, human(), None).await;
     drain_fact_log(&orch).await;
@@ -275,7 +275,7 @@ async fn a_mention_wakes_a_home_whose_posts_watch_is_muted() {
         &orch,
         Some("p"),
         "Direct",
-        "cairn://p/cairn/feed, look",
+        "cairn://p/cairn/t/feed, look",
         human(),
         None,
     )
@@ -299,7 +299,7 @@ async fn a_mention_wakes_a_home_whose_posts_watch_is_muted() {
         &orch,
         Some("p"),
         "Named",
-        "cairn://p/cairn/feed again",
+        "cairn://p/cairn/t/feed again",
         human(),
         None,
     )
@@ -369,14 +369,14 @@ async fn a_reference_past_the_list_bound_still_addresses_and_matches() {
     standing_triggers(
         &db,
         "watcher2",
-        r#"[{"fact":"post_created","mentions":"cairn://p/cairn/ui"}]"#,
+        r#"[{"fact":"post_created","mentions":"cairn://p/cairn/t/ui"}]"#,
     )
     .await;
     drain_fact_log(&orch).await;
 
     let mentions = fields(&row_of(&db, &post_uri(&long)).await)["mentions"].clone();
     assert_eq!(mentions.as_array().unwrap().len(), 71);
-    assert_eq!(mentions[70], "cairn://p/cairn/ui");
+    assert_eq!(mentions[70], "cairn://p/cairn/t/ui");
     assert_eq!(
         woke(&db, &post_uri(&long)).await,
         vec![job("watcher", Some("mentions")), job("watcher2", None)]
@@ -448,7 +448,7 @@ async fn a_rotated_author_home_is_not_woken_by_its_own_post() {
         Some("p"),
         "Note to self",
         "cairn/ui should remember this",
-        agent("cairn://p/cairn/ui"),
+        agent("cairn://p/cairn/t/ui"),
         Some("watcher"),
     )
     .await;
@@ -464,7 +464,7 @@ async fn a_rotated_author_home_is_not_woken_by_its_own_post() {
 
     assert_eq!(
         fields(&row_of(&db, &post_uri(&own)).await)["author"],
-        "cairn://p/cairn/ui"
+        "cairn://p/cairn/t/ui"
     );
     assert_eq!(woke(&db, &post_uri(&own)).await, vec![job("reader", None)]);
     assert!(events_received(&db, "watcher-b-run").await.is_empty());
@@ -479,7 +479,7 @@ async fn a_post_naming_the_project_audience_reaches_only_whom_it_names() {
         &orch,
         Some("p"),
         "Rebuild interface",
-        "For cairn://p/cairn/all, and cairn://p/cairn/ui specifically.",
+        "For cairn://p/cairn/all, and cairn://p/cairn/t/ui specifically.",
         agent(WRITER_HOME),
         Some("writer"),
     )

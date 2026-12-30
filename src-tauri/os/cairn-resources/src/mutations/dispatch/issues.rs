@@ -1345,8 +1345,8 @@ mod tests {
             callback_id: None,
         };
         for (number, parent) in [
-            (1, Some("cairn://p/proj/general")),
-            (2, Some("cairn://p/proj/other")),
+            (1, Some("cairn://p/proj/t/general")),
+            (2, Some("cairn://p/proj/t/other")),
         ] {
             let mut payload = serde_json::json!({"title":"Target","endorse":true});
             if let Some(parent) = parent {
@@ -1486,7 +1486,7 @@ mod tests {
         };
 
         for (title, parent) in [
-            ("Name child", "cairn://p/proj/general"),
+            ("Name child", "cairn://p/proj/t/general"),
             ("Alias child", "cairn://p/proj/3404"),
         ] {
             let item = ChangeItem {

@@ -66,8 +66,12 @@ pub struct TocEntry {
 }
 
 impl TocEntry {
-    pub fn dedupe_key(&self) -> (&str, i64, i64) {
-        (&self.content_uri, self.start_block, self.end_block)
+    pub fn dedupe_key(&self) -> (String, i64, i64) {
+        (
+            cairn_uri::canonicalize_uri_identity(&self.content_uri),
+            self.start_block,
+            self.end_block,
+        )
     }
 }
 

@@ -276,7 +276,7 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("4096-character"), "{error}");
         let address = cairn_core::channels::ConversationAddress::imessage("+15551234567").unwrap();
-        let other = "cairn://p/prj/other";
+        let other = "cairn://p/prj/t/other";
         agent_message::enqueue(
             &orch.db.local,
             &address,
@@ -287,7 +287,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let general = "cairn://p/prj/general";
+        let general = "cairn://p/prj/t/general";
         let typed_body = "addressed directly to general";
         for (id, home, text, addressed_by) in [
             (

@@ -170,7 +170,7 @@ fn lease(row: &turso::Row) -> DbResult<ExecutorLease> {
                     cores,
                     memory_bytes,
                 },
-                owner_principal,
+                owner_principal: cairn_uri::canonical_home(&owner_principal),
             }
         }
         _ => return Err(DbError::Row("invalid capacity lease scope".into())),
@@ -189,14 +189,14 @@ fn lease(row: &turso::Row) -> DbResult<ExecutorLease> {
         executor_id: row.text(1)?,
         executor_name: row.text(2)?,
         holder_job_id: row.text(3)?,
-        holder_node_uri: row.text(4)?,
+        holder_node_uri: cairn_uri::canonical_home(&row.text(4)?),
         holder_project_id: row.text(5)?,
         holder_issue_number: row.opt_i64(6)?,
         holder_thread_id: row.opt_text(7)?,
         reason: row.text(8)?,
         state: LeaseState::parse(&row.text(9)?)?,
         authorized_by_grant_id: row.opt_text(10)?,
-        acquired_by_principal: row.text(11)?,
+        acquired_by_principal: cairn_uri::canonical_home(&row.text(11)?),
         acquired_at_ms: row.i64(12)?,
         quiesced_at_ms: row.opt_i64(13)?,
         renewed_at_ms: row.i64(14)?,
@@ -547,7 +547,10 @@ pub async fn update_capacity(
     db.exclusive(move |conn| {
         let expected = expected.clone();
         let grant = grant.clone();
-        let owner = owner.clone();
+        let [owner, flat_owner] = owner
+            .as_deref()
+            .map(cairn_uri::home_spellings)
+            .map_or([None, None], |spellings| spellings.map(Some));
         let appearance = appearance.clone();
         Box::pin(async move {
             check_live_service(conn, &expected, appearance.as_ref()).await?;
@@ -557,7 +560,7 @@ pub async fn update_capacity(
          renewed_at_ms = ?3, expires_at_ms = ?4, capacity_appearance_json = COALESCE(?13, capacity_appearance_json),
          authorized_by_grant_id = COALESCE(?14, authorized_by_grant_id) WHERE id = ?5 AND released_at_ms IS NULL \
          AND expires_at_ms > ?6 AND expires_at_ms = ?7 AND renewed_at_ms = ?8 \
-         AND capacity_owner_principal = ?9 AND reserved_cores IS ?10 \
+         AND capacity_owner_principal IN (?9, ?15) AND reserved_cores IS ?10 \
          AND reserved_memory_bytes IS ?11 AND expires_at_ms > ?12",
                     params![
                         cores,
@@ -573,7 +576,8 @@ pub async fn update_capacity(
                         old_memory,
                         chrono::Utc::now().timestamp_millis(),
                         appearance_json(appearance.as_ref())?,
-                        grant.as_ref().map(|grant| grant.grant_id.clone())
+                        grant.as_ref().map(|grant| grant.grant_id.clone()),
+                        flat_owner
                     ],
                 )
                 .await?;

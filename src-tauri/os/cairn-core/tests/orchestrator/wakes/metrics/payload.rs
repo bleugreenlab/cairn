@@ -12,7 +12,7 @@ fn the_acceptance_definition_parses() {
         "unit": "seconds",
         "sql": "SELECT 1.0, 0",
         "alert": {"comparison": ">", "threshold": 600, "consecutive": 2,
-                  "recipients": ["cairn://p/cairn/execution"]}
+                  "recipients": ["cairn://p/cairn/t/execution"]}
     }))
     .unwrap();
     assert!(parsed.adjusted.is_empty());
@@ -35,7 +35,7 @@ fn the_acceptance_definition_parses() {
 fn one_meaning_spellings_are_adjusted_and_conflicts_refused() {
     let parsed = parse_definition(&json!({
         "name": "m", "push": true,
-        "alert": {"op": "<", "threshold": 1, "for": 3, "tell": "cairn://p/cairn/storage"}
+        "alert": {"op": "<", "threshold": 1, "for": 3, "tell": "cairn://p/cairn/t/storage"}
     }))
     .unwrap();
     assert_eq!(parsed.adjusted.len(), 4, "{:?}", parsed.adjusted);
@@ -49,7 +49,7 @@ fn one_meaning_spellings_are_adjusted_and_conflicts_refused() {
     let alert = parsed.value.alert.unwrap();
     assert_eq!(
         alert.recipients,
-        Some(vec!["cairn://p/cairn/storage".into()])
+        Some(vec!["cairn://p/cairn/t/storage".into()])
     );
     assert_eq!(alert.consecutive, 3);
     let conflict = parse_definition(&json!({

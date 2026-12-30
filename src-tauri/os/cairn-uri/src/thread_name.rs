@@ -1,4 +1,8 @@
-pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
+// WHY: closed. These are the project names reserved when threads moved under `t`, so no
+// flat address to one can have meant a thread. A project noun added since must stay off
+// this list, because flat links to a thread of that name exist: give the noun exact
+// parser arms ahead of the flat thread arm, which leaves deeper flat paths to the thread.
+pub const NAMES_NEVER_FLAT_THREADS: &[&str] = &[
     "actions",
     "addons",
     "agents",
@@ -104,7 +108,7 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "writes",
 ];
 
-// WHY: absent from RESERVED_PROJECT_SEGMENTS because the parser refuses those as
+// WHY: absent from NAMES_NEVER_FLAT_THREADS because the parser refuses those as
 // threads, and `cairn://p/<P>/root` is a thread. The thread lifecycle reserves it.
 pub const ROOT_THREAD_NAME: &str = "root";
 
@@ -112,12 +116,8 @@ pub const ROOT_THREAD_NAME: &str = "root";
 // names so a flat address can never mean a thread called `t`.
 pub(crate) const THREAD_MARKER: &str = "t";
 
-pub(crate) fn address_segment(name: &str) -> String {
-    if RESERVED_PROJECT_SEGMENTS.contains(&name) {
-        format!("{THREAD_MARKER}/{name}")
-    } else {
-        name.to_string()
-    }
+pub(crate) fn is_flat_thread_name(name: &str) -> bool {
+    check_name(name).is_ok() && !NAMES_NEVER_FLAT_THREADS.contains(&name)
 }
 
 pub fn validate_child_thread_name(name: &str) -> Result<(), String> {
@@ -137,7 +137,7 @@ pub(crate) fn check_child_name(name: &str) -> Result<(), String> {
 
 pub fn validate_thread_name(name: &str) -> Result<(), String> {
     check_name(name)?;
-    if RESERVED_PROJECT_SEGMENTS.contains(&name) {
+    if NAMES_NEVER_FLAT_THREADS.contains(&name) {
         return Err(format!("thread name is reserved: {name}"));
     }
     Ok(())

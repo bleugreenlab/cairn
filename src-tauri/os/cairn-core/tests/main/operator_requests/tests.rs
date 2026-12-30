@@ -96,7 +96,10 @@ async fn a_request_carries_the_headline_written_about_it() {
     }
     register(&orch, RequestKind::Rebuild);
     let request = file_rebuild(&orch, "hl-run", "ship the fix").await;
-    assert_eq!(request.requesters[0].origin_uri, "cairn://p/project/writer");
+    assert_eq!(
+        request.requesters[0].origin_uri,
+        "cairn://p/project/t/writer"
+    );
     let read = |id: String| {
         let orch = &orch;
         async move { get(orch, &id).await.unwrap().unwrap().headline }
@@ -123,7 +126,7 @@ async fn a_request_carries_the_headline_written_about_it() {
     }
     let expected = Some(headlines::HeadlineAbout {
         line: "Rebuilding lands the drain fix.".into(),
-        uri: "cairn://p/project/writer/db/headlines/2".into(),
+        uri: "cairn://p/project/t/writer/db/headlines/2".into(),
     });
     assert_eq!(read(request.id.clone()).await, expected);
     let listed = list(&orch, RequestFilter::default(), None).await.unwrap();
@@ -269,7 +272,10 @@ async fn a_withdrawal_says_whether_the_request_stays_open_or_is_withdrawn() {
         ["created", "kind", "state", "uri", "withdrawals"]
     );
     assert_eq!(data["state"], "open");
-    assert_eq!(data["withdrawals"][0]["origin"], "cairn://p/project/devops");
+    assert_eq!(
+        data["withdrawals"][0]["origin"],
+        "cairn://p/project/t/devops"
+    );
     small(&text, &data);
 
     let withdrawn = withdraw_with(&orch, &callback("run"), &card.id, input())

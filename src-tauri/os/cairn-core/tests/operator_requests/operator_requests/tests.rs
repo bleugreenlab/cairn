@@ -176,7 +176,7 @@ async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_own
         assert_eq!(contribution.origin_uri, "cairn://p/project/1");
         assert_eq!(contribution.wake_destination, home(&orch, run).await);
         assert_ne!(contribution.wake_destination, contribution.origin_uri);
-        assert_eq!(contribution.owner_uri, "cairn://p/project/devops");
+        assert_eq!(contribution.owner_uri, "cairn://p/project/t/devops");
         assert!(!contribution.answered_by_call);
         assert!(
             matches!(&contribution.principal, PrincipalRef::Agent { run_id: Some(id), .. } if id == run)
@@ -188,7 +188,7 @@ async fn origins_are_authenticated_and_the_outcome_wakes_the_filer_while_its_own
         .iter()
         .find(|r| r.run_id == "thread-run")
         .unwrap();
-    assert_eq!(contribution.origin_uri, "cairn://p/project/devops");
+    assert_eq!(contribution.origin_uri, "cairn://p/project/t/devops");
     assert_eq!(contribution.wake_destination, contribution.origin_uri);
     assert_eq!(contribution.owner_uri, contribution.origin_uri);
     sql(
@@ -239,8 +239,8 @@ async fn a_child_threads_request_is_owned_by_the_child() {
     .await;
     let mut filing = input(RequestKind::Rebuild, None, "child origin");
     filing.waiting = vec![
-        "cairn://p/project/devops/latency".into(),
-        "cairn://p/project/devops".into(),
+        "cairn://p/project/t/devops/latency".into(),
+        "cairn://p/project/t/devops".into(),
     ];
     let card = file(&orch, &callback("latency-run"), filing)
         .await
@@ -251,7 +251,10 @@ async fn a_child_threads_request_is_owned_by_the_child() {
         .iter()
         .find(|r| r.run_id == "latency-run")
         .unwrap();
-    assert_eq!(contribution.origin_uri, "cairn://p/project/devops/latency");
+    assert_eq!(
+        contribution.origin_uri,
+        "cairn://p/project/t/devops/latency"
+    );
     assert_eq!(contribution.wake_destination, contribution.origin_uri);
     assert_eq!(contribution.owner_uri, contribution.origin_uri);
 }
@@ -704,8 +707,8 @@ async fn parent_withdrawal_uses_current_issue_lineage_and_selects_only_one_origi
 
     let issue = "cairn://p/project/1";
     let nested = "cairn://p/project/2";
-    let parent = "cairn://p/project/devops";
-    let unrelated = "cairn://p/project/devops/child-thread";
+    let parent = "cairn://p/project/t/devops";
+    let unrelated = "cairn://p/project/t/devops/child-thread";
     let card = file_rebuild(&orch, "run", "issue node").await;
     for (run, rationale) in [
         ("deep-run", "nested issue task"),
@@ -772,7 +775,7 @@ async fn parent_withdrawal_uses_current_issue_lineage_and_selects_only_one_origi
     .await;
     let refusal = call("thread-run", Some(issue), None).await.err().unwrap();
     assert!(
-        refusal.contains("cairn://p/project/other") && refusal.contains("nothing was withdrawn"),
+        refusal.contains("cairn://p/project/t/other") && refusal.contains("nothing was withdrawn"),
         "{refusal}"
     );
     assert_eq!(
@@ -857,20 +860,21 @@ async fn withdrawal_and_decline_do_not_grant_or_cancel_an_accepted_act() {
 }
 
 #[test]
-fn waiting_uris_reject_resources_and_noncanonical_addresses_and_deduplicate() {
+fn waiting_uris_reject_resources_and_deduplicate_either_spelling() {
     assert_eq!(
         waiting_uris(vec![
             "cairn://p/project/1".into(),
-            "cairn://p/project/1".into()
+            "cairn://p/PROJECT/1".into(),
+            "cairn://p/project/devops".into(),
+            "cairn://p/project/t/devops".into()
         ])
         .unwrap(),
-        vec!["cairn://p/project/1"]
+        vec!["cairn://p/project/1", "cairn://p/project/t/devops"]
     );
     for bad in [
         "cairn://requests/id",
-        "cairn://p/PROJECT/1",
         "cairn://p/project/1/1/builder",
-        "cairn://p/project/devops/messages",
+        "cairn://p/project/t/devops/messages",
     ] {
         assert!(waiting_uris(vec![bad.into()]).is_err(), "{bad}");
     }
@@ -3506,7 +3510,7 @@ mod fenced_command_acceptance {
             cwd: String::new(),
             command: "touch ~/probe".into(),
             timeout_ms: 60_000,
-            node: "cairn://p/project/devops".into(),
+            node: "cairn://p/project/t/devops".into(),
             sandbox: None,
             declaration: None,
         }
@@ -8128,7 +8132,7 @@ mod secret_slot_supply {
                     upload_id: grant.upload_id.clone(),
                 },
                 grant.transfer,
-                "cairn://p/project/devops/buckets/data/a.bin",
+                "cairn://p/project/t/devops/buckets/data/a.bin",
             )
             .await
             .unwrap();
@@ -10116,7 +10120,7 @@ mod outcome_delivery {
             .unwrap()
     }
 
-    const THREAD: &str = "cairn://p/project/devops";
+    const THREAD: &str = "cairn://p/project/t/devops";
 
     fn ask(rationale: &str) -> FileOperatorRequest {
         input(RequestKind::Rebuild, None, rationale)

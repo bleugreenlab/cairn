@@ -307,7 +307,7 @@ mod tests {
             "cairn://p/proj/@thread-1/buckets/bkt-1/%61",
             "cairn://p/proj/@thread-1/buckets/bkt-1/",
             "cairn://p/proj/@thread-1/buckets/bkt-1/..",
-            "cairn://p/proj/thread-1/buckets/bkt-1",
+            "cairn://p/proj/t/thread-1/buckets/bkt-1",
             "cairn://p/cairn/6110/attachments/1",
             "cairn://dev/launch-ticket",
         ] {

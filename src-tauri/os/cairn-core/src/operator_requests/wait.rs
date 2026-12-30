@@ -1527,7 +1527,7 @@ mod tests {
         orch.db.local.execute_script(
             "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,normalized_target_json,filing_key,active,created_at,withdrawal_json)
              VALUES
-                 ('withdrawn','wait-request','issue-a','run-a','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/1/1/builder\"}','home-a','a','{}','{}','a',0,1,'{\"withdrawer_uri\":\"cairn://p/cairn/t-parent\",\"reason\":\"obsolete\",\"at\":2}'),
+                 ('withdrawn','wait-request','issue-a','run-a','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/1/1/builder\"}','home-a','a','{}','{}','a',0,1,'{\"withdrawer_uri\":\"cairn://p/cairn/t/t-parent\",\"reason\":\"obsolete\",\"at\":2}'),
                  ('active','wait-request','issue-b','run-b','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/2/1/builder\"}','home-b','b','{}','{}','b',1,1,NULL);",
         ).await.unwrap();
         let outcome = hold_inline(
@@ -1542,7 +1542,7 @@ mod tests {
         .expect("withdrawal answers without settling the card");
         assert_eq!(outcome.state, RequestState::Open);
         let answer = scrubbed_outcome(&outcome, Some("withdrawn"));
-        assert!(answer.contains("cairn://p/cairn/t-parent"), "{answer}");
+        assert!(answer.contains("cairn://p/cairn/t/t-parent"), "{answer}");
         assert!(answer.contains("obsolete"), "{answer}");
         assert!(!reached(&outcome, Some("active"), &[]));
         assert!(

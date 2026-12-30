@@ -69,7 +69,7 @@ async fn owner_with_a_terminal(
 async fn park(db: &cairn_core_base::storage::LocalDb, id: &str, batch: Option<&str>) {
     use cairn_core::runs::durable_suspend::Condition;
     let condition = Condition::Terminal {
-        uri: "cairn://p/proj/thread/terminal/lab".into(),
+        uri: "cairn://p/proj/t/thread/terminal/lab".into(),
         slug: "lab".into(),
         owner: Some(cairn_core::execution::terminal_refs::TerminalOwner::Job {
             job_id: "job-thread".into(),

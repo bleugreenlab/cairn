@@ -765,8 +765,8 @@ mod tests {
     fn home_queue_always_names_the_runner_queue() {
         for home in [
             "cairn://p/cairn",
-            "cairn://p/cairn/execution",
-            "cairn://p/cairn/execution/task/t1",
+            "cairn://p/cairn/t/execution",
+            "cairn://p/cairn/t/execution/task/t1",
             "cairn://p/cairn/7546/1/builder",
             "cairn://p/cairn/7546/1/builder/task/t1",
         ] {
@@ -785,8 +785,8 @@ mod tests {
                 "cairn://p/cairn/4647/attachments",
             ),
             (
-                "cairn://p/cairn/harness",
-                "cairn://p/cairn/harness/attachments",
+                "cairn://p/cairn/t/harness",
+                "cairn://p/cairn/t/harness/attachments",
             ),
             ("cairn://p/cairn", "cairn://p/cairn/attachments"),
         ] {

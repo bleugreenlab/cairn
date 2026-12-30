@@ -80,7 +80,7 @@ async fn fixture() -> Fixture {
 }
 
 fn root() -> String {
-    format!("cairn://p/{PROJECT}/{THREAD}/db")
+    format!("cairn://p/{PROJECT}/t/{THREAD}/db")
 }
 
 async fn write(fixture: &Fixture, target: &str, mode: &str, payload: Option<Value>) -> String {
@@ -994,16 +994,16 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
 #[tokio::test]
 async fn either_spelling_of_a_thread_gives_its_database_the_same_owner() {
     let fixture = fixture().await;
-    let flat = commits_table(&fixture).await;
-    let marked = format!("cairn://p/{PROJECT}/t/{THREAD}/db/commits");
+    let marked = commits_table(&fixture).await;
+    let flat = format!("cairn://p/{PROJECT}/{THREAD}/db/commits");
     let row = |sha: &str| Some(json!({ "sha": sha, "subject": sha }));
-    let owned = write(&fixture, &marked, "append", row("owned")).await;
+    let owned = write(&fixture, &flat, "append", row("owned")).await;
     assert_eq!(
         report(&owned)["applied"][0]["data"]["uri"],
-        format!("{flat}/owned"),
+        format!("{marked}/owned"),
         "{owned}"
     );
-    for target in [&flat, &marked] {
+    for target in [&marked, &flat] {
         let refused = crate::callback_fixtures::change_resource_as_run(
             &fixture.orch,
             json!([{ "target": target, "mode": "append", "payload": row("stolen") }]),
@@ -1049,7 +1049,7 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     let roots = [
         (root(), fixture.run.as_str()),
         (
-            format!("cairn://p/{PROJECT}/{INTRUDER}/db"),
+            format!("cairn://p/{PROJECT}/t/{INTRUDER}/db"),
             fixture.intruder_run.as_str(),
         ),
     ];
@@ -1105,7 +1105,7 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     assert!(
         first
             .block
-            .contains("cairn://p/{project}/{name}/db/journal/{pk}"),
+            .contains("cairn://p/{project}/t/{name}/db/journal/{pk}"),
         "{}",
         first.block
     );

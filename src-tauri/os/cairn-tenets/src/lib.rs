@@ -53,7 +53,7 @@ pub mod testing {
             project_id: PROJECT.into(),
             thread_id: thread_id.into(),
             principal: PrincipalRef::Agent {
-                node: format!("cairn://p/prj/{name}"),
+                node: format!("cairn://p/prj/t/{name}"),
                 run_id: Some("run-1".into()),
             },
         }

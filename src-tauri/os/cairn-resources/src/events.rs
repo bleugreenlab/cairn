@@ -822,7 +822,7 @@ pub(crate) fn feedback_query(
                 Some(_) => filter.thread = Some(cairn_uri::canonicalize_uri_identity(value)),
                 None => {
                     return Err(format!(
-                        "thread must be a thread URI such as cairn://p/PROJECT/THREAD for {FEEDBACK_URI}; got '{value}'"
+                        "thread must be a thread URI such as cairn://p/PROJECT/t/THREAD for {FEEDBACK_URI}; got '{value}'"
                     ))
                 }
             },
@@ -1190,7 +1190,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
-        let identity = "cairn://p/cairn/ui:event:7";
+        let identity = "cairn://p/cairn/t/ui:event:7";
         let id = cairn_core_base::storage::insert_fact(
             &db,
             cairn_core_base::storage::NewFact {
@@ -1199,7 +1199,7 @@ mod tests {
                 identity: identity.into(),
                 record_ref: identity.into(),
                 record_id: Some("7".into()),
-                fields_json: r#"{"project":"cairn","threadUri":"cairn://p/cairn/ui"}"#.into(),
+                fields_json: r#"{"project":"cairn","threadUri":"cairn://p/cairn/t/ui"}"#.into(),
                 summary: Some("a followed turn".into()),
                 presence: "away".into(),
                 actor_job_id: None,

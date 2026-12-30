@@ -3386,13 +3386,13 @@ mod bucket_tests {
         );
         let other = AuthorityScope::new(
             AuthorityPlace::Resource {
-                canonical_uri: "cairn://p/cairn/db/issues".into(),
+                canonical_uri: "cairn://p/cairn/t/db/issues".into(),
             },
             AuthorityAction::Write,
         );
         let child = AuthorityScope::new(
             AuthorityPlace::Resource {
-                canonical_uri: "cairn://p/cairn/db/issues/1".into(),
+                canonical_uri: "cairn://p/cairn/t/db/issues/1".into(),
             },
             AuthorityAction::Write,
         );

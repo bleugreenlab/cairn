@@ -92,7 +92,7 @@ fn a_project_notice_in_a_transcript_is_never_the_operator_s() {
     let broadcast = cairn_attention::message_render::render_project_line(
         "cairn",
         "broadcast",
-        Some("cairn://p/cairn/harness"),
+        Some("cairn://p/cairn/t/harness"),
         "Main is red.",
         "cairn://p/cairn/events/8",
     );
@@ -140,7 +140,7 @@ async fn a_delivered_message_is_attributed_to_its_sender_and_a_launch_to_the_age
         &[
             &[(
                 "user",
-                "[Direct message from cairn://p/proj/execution] Take the lane.\nTo reply, use the message tool with to: \"cairn://p/proj/execution/messages\"",
+                "[Direct message from cairn://p/proj/t/execution] Take the lane.\nTo reply, use the message tool with to: \"cairn://p/proj/t/execution/messages\"",
             )],
             &[
                 ("user:launch", "Composed from the issue, typed by nobody."),
@@ -153,7 +153,7 @@ async fn a_delivered_message_is_attributed_to_its_sender_and_a_launch_to_the_age
     let (_, author, _, text, _) = quotation(&first);
     assert_eq!(
         (author, text),
-        ("cairn://p/proj/execution", "Take the lane.")
+        ("cairn://p/proj/t/execution", "Take the lane.")
     );
 
     let second = resolve_reference(&orch, &format!("{NODE}/chat/turn/2"))
@@ -191,7 +191,7 @@ async fn a_long_turn_is_elided_and_its_own_references_are_not_expanded() {
 async fn previews_name_the_issue_node_thread_and_comment_and_leave_files_out() {
     let orch = fixture("references-previews.db", &[]).await;
     let text = format!(
-        "cairn://p/proj/2, {NODE}, file:src/lib.rs:12, cairn://p/proj/execution, \
+        "cairn://p/proj/2, {NODE}, file:src/lib.rs:12, cairn://p/proj/t/execution, \
          cairn://p/proj/2/comments/1 and cairn://p/proj/2 again."
     );
     let references = agent_references(&orch, &text).await;
@@ -215,7 +215,7 @@ async fn previews_name_the_issue_node_thread_and_comment_and_leave_files_out() {
                 at: Some(60),
             },
             ReferenceEntry::Preview {
-                uri: "cairn://p/proj/execution".into(),
+                uri: "cairn://p/proj/t/execution".into(),
                 resource: "thread".into(),
                 title: "proj/execution".into(),
                 status: Some("active".into()),
@@ -241,7 +241,7 @@ async fn previews_name_the_issue_node_thread_and_comment_and_leave_files_out() {
             "## References\n\n\
              - [Issue details](cairn://p/proj/2): Child · active\n\
              - [Node summary](cairn://p/proj/2/1/builder): Child · running\n\
-             - [Thread](cairn://p/proj/execution): proj/execution · active\n\
+             - [Thread](cairn://p/proj/t/execution): proj/execution · active\n\
              - [Issue comment](cairn://p/proj/2/comments/1): quoted from an agent, {}\n\
              \x20 > Looks right to me.",
             cairn_core::internal::clock::stamp(70).unwrap()
@@ -440,7 +440,7 @@ async fn an_untitled_artifact_previews_under_its_label() {
 #[tokio::test]
 async fn a_messages_channel_previews_as_its_owner() {
     let orch = fixture("references-channels.db", &[]).await;
-    let thread = "cairn://p/proj/execution/messages";
+    let thread = "cairn://p/proj/t/execution/messages";
     let Some(ReferenceEntry::Preview {
         uri,
         title,
@@ -538,14 +538,14 @@ async fn a_review_push_names_the_artifact_title_and_one_line_not_its_body() {
                (id, ask_kind, ask_id, job_id, issue_id, effect, until_json, created_by, created_at)
              VALUES ('d', 'artifact', 'plan-v1', 'child-job', 'issue-1', 'resurface',
                      '[{\"fact\":\"issue_resolution\",\"issue\":\"cairn://p/proj/9\",\"resolution\":\"merged\"}]',
-                     'cairn://p/proj/coordinator', 35)",
+                     'cairn://p/proj/t/coordinator', 35)",
             (),
         )
         .await
         .unwrap();
     let late = render_push_resolved(&orch, &push(&format!("review:{plan}"), &plan)).await;
     assert!(
-        late.contains("\nReview: deferred by cairn://p/proj/coordinator until ")
+        late.contains("\nReview: deferred by cairn://p/proj/t/coordinator until ")
             && late.contains("; v1). Already handled: no verdict is owed until then.\n"),
         "{late}"
     );
@@ -578,7 +578,7 @@ async fn a_direct_message_citing_a_turn_delivers_the_quoted_words_after_the_repl
         .local
         .execute(
             "INSERT INTO messages(id,channel_type,channel_id,sender_run_id,sender_name,content,created_at)
-             VALUES('m-1','direct',NULL,NULL,'cairn://p/proj/execution',?1,5)",
+             VALUES('m-1','direct',NULL,NULL,'cairn://p/proj/t/execution',?1,5)",
             params![format!(
                 "The operator ruled in {TURN} on cairn://p/proj/2; see file:src/lib.rs:12."
             )],
@@ -597,10 +597,10 @@ async fn a_direct_message_citing_a_turn_delivers_the_quoted_words_after_the_repl
 
     let rendered = render_push_resolved(&orch, &push("direct:m-1", NODE)).await;
 
-    let reply = "(Reply to cairn://p/proj/execution/messages.)";
+    let reply = "(Reply to cairn://p/proj/t/execution/messages.)";
     let stamp = cairn_core::internal::clock::stamp(100).unwrap();
     let expected_tail = format!(
-        "[Direct message from cairn://p/proj/execution] The operator ruled in {TURN} on cairn://p/proj/2; see file:src/lib.rs:12.\n\
+        "[Direct message from cairn://p/proj/t/execution] The operator ruled in {TURN} on cairn://p/proj/2; see file:src/lib.rs:12.\n\
          {reply}\n\n\
          ## References\n\n\
          - [Transcript turn]({TURN}): quoted from the operator, {stamp}\n\

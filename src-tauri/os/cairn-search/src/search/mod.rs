@@ -1335,7 +1335,7 @@ mod tests {
         };
         assert_eq!(
             build_uri("test", &SearchContentType::Event, Some(&nav), None, Some(3)),
-            "cairn://p/test/general/chat/turn/3"
+            "cairn://p/test/t/general/chat/turn/3"
         );
 
         let task = JobNav {
@@ -1344,7 +1344,7 @@ mod tests {
         };
         assert_eq!(
             build_uri("test", &SearchContentType::Event, Some(&task), None, None),
-            "cairn://p/test/general/task/map-settings/chat"
+            "cairn://p/test/t/general/task/map-settings/chat"
         );
     }
 

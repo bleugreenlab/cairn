@@ -746,7 +746,7 @@ pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
             Ok(cairn_uri::build_issue_uri(&project, number))
         }
         _ => Err(format!(
-            "payload.parent must be a canonical issue URI like cairn://p/CAIRN/123 or a canonical thread URI like cairn://p/CAIRN/thread-name: {trimmed}"
+            "payload.parent must be a canonical issue URI like cairn://p/CAIRN/123 or a canonical thread URI like cairn://p/CAIRN/t/thread-name: {trimmed}"
         )),
     }
 }

@@ -609,16 +609,22 @@ pub async fn grants_by_actor(
     actor
         .validate_at(PrincipalPosition::DecisionActor)
         .map_err(|e| DbError::internal(format!("invalid authority decision actor: {e}")))?;
-    let actor_json = serde_json::to_string(actor)
+    let [actor_json, flat_json] = actor
+        .stored_spellings()
         .map_err(|e| DbError::internal(format!("decision actor is not serializable: {e}")))?;
     let grants = db
         .query_all(
             format!(
                 "SELECT {GRANT_COLUMNS} FROM authority_grants \
-                 WHERE workspace_id=?1 AND actor_principal_json=?2 \
+                 WHERE workspace_id=?1 AND actor_principal_json IN (?2, ?4) \
                  ORDER BY created_at DESC, rowid DESC LIMIT ?3"
             ),
-            (workspace_id.to_string(), actor_json, limit.clamp(1, 500)),
+            (
+                workspace_id.to_string(),
+                actor_json,
+                limit.clamp(1, 500),
+                flat_json,
+            ),
             grant_from_row,
         )
         .await?;
@@ -1108,16 +1114,22 @@ pub async fn events_by_actor(
     actor
         .validate_at(PrincipalPosition::DecisionActor)
         .map_err(|e| DbError::internal(format!("invalid authority decision actor: {e}")))?;
-    let actor_json = serde_json::to_string(actor)
+    let [actor_json, flat_json] = actor
+        .stored_spellings()
         .map_err(|e| DbError::internal(format!("decision actor is not serializable: {e}")))?;
     let events = db
         .query_all(
             format!(
                 "SELECT {EVENT_COLUMNS} FROM authorization_events \
-                 WHERE workspace_id=?1 AND actor_principal_json=?2 \
+                 WHERE workspace_id=?1 AND actor_principal_json IN (?2, ?4) \
                  ORDER BY decided_at DESC, rowid DESC LIMIT ?3"
             ),
-            (workspace_id.to_string(), actor_json, limit.clamp(1, 500)),
+            (
+                workspace_id.to_string(),
+                actor_json,
+                limit.clamp(1, 500),
+                flat_json,
+            ),
             event_from_row,
         )
         .await?;
@@ -1676,6 +1688,54 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_grant_decided_under_the_flat_spelling_is_found_by_the_same_thread() {
+        let db = db().await;
+        let attributed = |node: &str| {
+            let actor = PrincipalRef::Agent {
+                node: node.into(),
+                run_id: Some("run".into()),
+            };
+            let verification = VerificationRecord::new(
+                VerificationMethod::NodeSession,
+                VerificationStatus::Verified,
+                None,
+                None,
+                Some("run".into()),
+                None,
+                VerificationStrength::new("session-bound").unwrap(),
+                900,
+                vec![],
+            )
+            .unwrap();
+            let evidence = AppearanceEvidence::new(
+                AppearanceTransport::ResourcePatch,
+                Address::Resource { node: node.into() },
+                verification,
+                900,
+                None,
+            )
+            .unwrap();
+            let snapshot = AppearanceSnapshot::new(actor.clone(), evidence, vec![], None).unwrap();
+            (actor, snapshot)
+        };
+        let (flat, snapshot) = attributed("cairn://p/cairn/general");
+        let mut stored = grant("flat", tool_scope("linear"), AuthorityLifetime::Standing);
+        stored.provenance.decision_actor = Some(flat);
+        stored.provenance.appearance_snapshot = Some(snapshot);
+        insert_grant(&db, &stored).await.unwrap();
+
+        for (node, held) in [
+            ("cairn://p/cairn/t/general", 1),
+            ("cairn://p/cairn/general", 1),
+            ("cairn://p/cairn/t/general/latency", 0),
+        ] {
+            let (actor, _) = attributed(node);
+            let found = grants_by_actor(&db, "default", &actor, 10).await.unwrap();
+            assert_eq!(found.len(), held, "{node}");
+        }
     }
 
     #[tokio::test]

@@ -649,7 +649,10 @@ pub(super) async fn check_filing_scratch(
         return Ok(None);
     };
     if scratch.project_id != act.project_id
-        || scratch.owner_uri != crate::node_scratch::owner::node_uri(&act.node)
+        || !cairn_uri::same_home(
+            &scratch.owner_uri,
+            crate::node_scratch::owner::node_uri(&act.node),
+        )
     {
         return Err("the filing node's scratch is outside the command's project scope".into());
     }
@@ -747,7 +750,7 @@ pub(super) async fn recover_legacy_inputs(
          WHERE owner_uri=?1 AND project_id=?2 AND (head_commit=?3 OR manifest_digest=?3)
            AND created_at<?4 AND closed_at IS NULL LIMIT 2",
             params![
-                crate::node_scratch::owner::node_uri(&accepted.act.node),
+                cairn_uri::canonical_home(crate::node_scratch::owner::node_uri(&accepted.act.node)),
                 accepted.act.project_id.as_str(),
                 head,
                 acceptance.accepted_at.saturating_mul(1000)

@@ -5,8 +5,8 @@ use super::issue_mutation_tests::{
 use super::*;
 use serde_json::json;
 
-const PARENT: &str = "cairn://p/cairn/execution";
-const CHILD: &str = "cairn://p/cairn/execution/latency";
+const PARENT: &str = "cairn://p/cairn/t/execution";
+const CHILD: &str = "cairn://p/cairn/t/execution/latency";
 const CHILD_RUN: &str = "run-latency";
 
 struct Family {
@@ -120,7 +120,7 @@ async fn a_marked_address_reaches_the_same_threads() {
         &f.orch,
         &append(
             "cairn://p/cairn/t/execution/latency/messages",
-            json!({"content": "marked", "cc": ["cairn://p/cairn/t/execution"]}),
+            json!({"content": "marked", "cc": ["cairn://p/cairn/execution"]}),
         ),
     )
     .await

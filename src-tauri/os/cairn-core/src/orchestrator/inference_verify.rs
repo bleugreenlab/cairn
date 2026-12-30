@@ -277,7 +277,7 @@ fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::stora
         pool: row.text(3)?,
         deployment: row.text(4)?,
         machines: serde_json::from_str(&row.text(5)?).unwrap_or_default(),
-        requested_by: row.text(6)?,
+        requested_by: cairn_uri::canonical_home(&row.text(6)?),
         started_at: row.i64(7)?,
         finished_at: row.opt_i64(8)?,
         outcome: row.text(9)?,

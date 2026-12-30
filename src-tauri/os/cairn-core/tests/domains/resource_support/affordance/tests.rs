@@ -15,14 +15,14 @@ fn rendered(uri: &str) -> (String, AffordanceSpec) {
 #[test]
 fn a_threads_questions_advertise_the_threads_address() {
     for thread in [
-        "cairn://p/cairn/harness",
-        "cairn://p/cairn/harness/refusals",
+        "cairn://p/cairn/t/harness",
+        "cairn://p/cairn/t/harness/refusals",
     ] {
         let collection = format!("{thread}/questions");
         let (block, spec) = rendered(&collection);
         assert!(block.starts_with("## Thread questions\n"), "{block}");
         assert!(
-            block.contains("- [ask question](cairn://p/{project}/{name}/questions): "),
+            block.contains("- [ask question](cairn://p/{project}/t/{name}/questions): "),
             "{block}"
         );
         assert!(!block.contains("{number}"), "{block}");
@@ -32,7 +32,9 @@ fn a_threads_questions_advertise_the_threads_address() {
         let (block, spec) = rendered(&question);
         assert!(block.starts_with("## Thread question\n"), "{block}");
         assert!(
-            block.contains("- [answer question](cairn://p/{project}/{name}/questions/{segment}): "),
+            block.contains(
+                "- [answer question](cairn://p/{project}/t/{name}/questions/{segment}): "
+            ),
             "{block}"
         );
         assert!(!block.contains("{number}"), "{block}");
@@ -214,8 +216,8 @@ fn a_self_reference_names_the_same_resource() {
             "cairn://p/cairn/42/1/builder/board?affordance=full",
         ),
         (
-            "cairn://p/cairn/harness/db/journal/7?offset=2&affordance=short",
-            "cairn://p/cairn/harness/db/journal/7?affordance=full",
+            "cairn://p/cairn/t/harness/db/journal/7?offset=2&affordance=short",
+            "cairn://p/cairn/t/harness/db/journal/7?affordance=full",
         ),
         (
             "cairn://help?kind=issue",
@@ -306,8 +308,8 @@ fn delegated_resources_advertise_addresses_under_their_own_thread() {
     }
 
     for root in [
-        "cairn://p/cairn/design-review",
-        "cairn://p/cairn/design-review/latency",
+        "cairn://p/cairn/t/design-review",
+        "cairn://p/cairn/t/design-review/latency",
     ] {
         let expected_home = owning_thread_home(&parse_uri(root).unwrap()).unwrap();
         for path in &paths {
@@ -383,8 +385,8 @@ fn delegated_resources_advertise_addresses_under_their_own_thread() {
                         "{address}: repeated {{{key}}} in {template}"
                     );
                 }
-                if !template.starts_with("cairn://p/{project}/{name}")
-                    && !template.starts_with("cairn://p/{project}/{thread}")
+                if !template.starts_with("cairn://p/{project}/t/{name}")
+                    && !template.starts_with("cairn://p/{project}/t/{thread}")
                 {
                     continue;
                 }
@@ -426,7 +428,7 @@ fn delegated_resources_advertise_addresses_under_their_own_thread() {
 
         let (_, child_tasks) = rendered(&format!("{root}/task/probe/tasks"));
         assert!(child_tasks.actions.iter().any(|action| {
-            action.uri_template == "cairn://p/{project}/{name}/task/{task}/task/{child_task}"
+            action.uri_template == "cairn://p/{project}/t/{name}/task/{task}/task/{child_task}"
                 && action.uri.is_none()
         }));
 
@@ -552,7 +554,7 @@ fn thread_contract_links_skip_refusals_but_keep_issue_targets() {
         ..*contract_for(ResourceKind::NodeMessages).unwrap()
     };
     let thread = cairn_uri::delegate_thread_descendant(
-        cairn_uri::parse_uri("cairn://p/cairn/design-review/latency/messages").unwrap(),
+        cairn_uri::parse_uri("cairn://p/cairn/t/design-review/latency/messages").unwrap(),
     )
     .unwrap();
     let links = link_specs(&contract, Some(&thread));
@@ -567,7 +569,7 @@ fn a_thread_example_binds_each_change_but_not_payload_targets() {
     use cairn_core::internal::resource_support::affordance::mutation_example;
     use cairn_uri::{delegate_thread_descendant, parse_uri, ResourceKind};
 
-    let uri = "cairn://p/cairn/design-review/latency/task/probe/result";
+    let uri = "cairn://p/cairn/t/design-review/latency/task/probe/result";
     let resource = delegate_thread_descendant(parse_uri(uri).unwrap()).unwrap();
     let contract = cairn_common::contract::contract_for(ResourceKind::TaskArtifact).unwrap();
     let patch = contract

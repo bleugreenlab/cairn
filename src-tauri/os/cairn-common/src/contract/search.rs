@@ -220,7 +220,7 @@ pub(crate) const NODE_SEARCHES_CONTRACT: ResourceContract = ResourceContract {
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/searches",
     name: "Home searches",
     description: "The searches this home's run made (cairn:~/searches, on a thread too: \
-         cairn://p/{project}/{thread}/searches), newest first, each at \
+         cairn://p/{project}/t/{thread}/searches), newest first, each at \
          its kept address cairn://searches/N: a list to come back to after a rebuilt session or to \
          hand to a sub-agent.",
     read_projections: NODE_SEARCHES_PROJECTIONS,

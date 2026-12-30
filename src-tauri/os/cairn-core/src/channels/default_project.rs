@@ -110,7 +110,7 @@ mod tests {
         let orch = orchestrator("channels: {}\n").await;
         assert_eq!(
             fallback(&orch, "Young").await,
-            Some(("t-roadmap".into(), "cairn://p/young/roadmap".into())),
+            Some(("t-roadmap".into(), "cairn://p/young/t/roadmap".into())),
             "the older top-level thread, never the even older child"
         );
 
@@ -121,7 +121,7 @@ mod tests {
         .await;
         assert_eq!(
             fallback(&orch, "young").await,
-            Some(("t-roadmap".into(), "cairn://p/young/launch".into())),
+            Some(("t-roadmap".into(), "cairn://p/young/t/launch".into())),
             "a renamed thread keeps its place"
         );
 
@@ -132,7 +132,7 @@ mod tests {
         .await;
         assert_eq!(
             fallback(&orch, "young").await,
-            Some(("t-release".into(), "cairn://p/young/release".into())),
+            Some(("t-release".into(), "cairn://p/young/t/release".into())),
             "closing the oldest moves the fallback to the next oldest"
         );
     }

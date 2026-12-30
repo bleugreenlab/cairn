@@ -45,7 +45,10 @@ pub async fn prepare_grant(
     let mut scratch = owner::load(&orch.db.local, &grant.scratch_id)
         .await
         .map_err(|error| temporary(error.to_string()))?
-        .filter(|scratch| scratch.closed_at.is_none() && scratch.owner_uri == grant.owner_uri)
+        .filter(|scratch| {
+            scratch.closed_at.is_none()
+                && cairn_uri::same_home(&scratch.owner_uri, &grant.owner_uri)
+        })
         .ok_or_else(|| {
             (
                 HeldScratchFailure::Missing,

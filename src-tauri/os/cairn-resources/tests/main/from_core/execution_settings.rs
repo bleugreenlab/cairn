@@ -462,7 +462,7 @@ mod doors {
                 "INSERT INTO recipe_resolutions(id, project_id, issue_id, execution_id, created_at,
                         created_by, created_by_kind, source, resolved_recipe, measured_by, reason,
                         candidates_hash, preview)
-                   SELECT 'r1', 'p', issue_id, id, 1, 'cairn://p/prj/planning', 'thread', 'named',
+                   SELECT 'r1', 'p', issue_id, id, 1, 'cairn://p/prj/t/planning', 'thread', 'named',
                           'chore', 'named by creator', 'named', 'h',
                           '[{\"node\":\"gone\",\"model\":\"claude/sonnet\"}]'
                      FROM executions WHERE issue_id = 'i3';",
@@ -471,7 +471,7 @@ mod doors {
             .unwrap();
         let read = read_as_run(&env, "cairn://p/prj/3/executions/1").await;
         assert!(
-            read.contains("recipe: chore · named · filed by thread cairn://p/prj/planning"),
+            read.contains("recipe: chore · named · filed by thread cairn://p/prj/t/planning"),
             "{read}"
         );
         assert!(read.contains("gone at filing: claude/sonnet"), "{read}");

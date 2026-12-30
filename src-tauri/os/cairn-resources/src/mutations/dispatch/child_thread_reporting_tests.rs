@@ -6,8 +6,8 @@ use super::*;
 use cairn_core::threads::headlines::{reporting_cursor, HeadlineReader};
 use cairn_core_base::storage::RowExt;
 
-pub(super) const PARENT: &str = "cairn://p/cairn/execution";
-pub(super) const CHILD: &str = "cairn://p/cairn/execution/latency";
+pub(super) const PARENT: &str = "cairn://p/cairn/t/execution";
+pub(super) const CHILD: &str = "cairn://p/cairn/t/execution/latency";
 
 pub(super) struct Tree {
     pub(super) orch: Orchestrator,
@@ -425,7 +425,7 @@ async fn a_direct_answer_to_the_child_moots_the_parents_forward() {
     let stranger = ask(
         orch,
         &harness_run,
-        "cairn://p/cairn/harness",
+        "cairn://p/cairn/t/harness",
         question("Mine?", Some(&child_q)),
     )
     .await;

@@ -65,8 +65,8 @@ fn a_label_context_takes_the_frontend_option_names() {
 #[test]
 fn a_refused_thread_path_resolves_to_nothing() {
     for uri in [
-        "cairn://p/cairn/design-review/procedures",
-        "cairn://p/cairn/design-review/diff",
+        "cairn://p/cairn/t/design-review/procedures",
+        "cairn://p/cairn/t/design-review/diff",
         "https://example.com",
     ] {
         assert_eq!(parse(uri), None);
@@ -122,11 +122,11 @@ fn as_pre_child_wire(json: Option<String>) -> serde_json::Value {
 }
 
 const CHILD_GRAMMAR_CHANGED: &[&str] = &[
-    "cairn://p/cairn/design-review/plan",
-    "cairn://p/cairn/design-review/questions",
-    "cairn://p/cairn/design-review/questions/q-1",
-    "cairn://p/cairn/design-review/unknown/deeper/path",
-    "cairn://p/cairn/design-review/plan/extra",
+    "cairn://p/cairn/t/design-review/plan",
+    "cairn://p/cairn/t/design-review/questions",
+    "cairn://p/cairn/t/design-review/questions/q-1",
+    "cairn://p/cairn/t/design-review/unknown/deeper/path",
+    "cairn://p/cairn/t/design-review/plan/extra",
 ];
 
 fn observe(uri: &str) -> serde_json::Value {
@@ -304,11 +304,11 @@ fn child_addresses_never_show_the_session_coordinate() {
     let child = cairn_uri::ThreadHome::nested("design-review", "child-x");
     let mut uris: Vec<String> = golden_uris()
         .iter()
-        .filter_map(|uri| uri.strip_prefix("cairn://p/cairn/design-review/"))
+        .filter_map(|uri| uri.strip_prefix("cairn://p/cairn/t/design-review/"))
         .filter(|rest| !rest.starts_with("threads"))
-        .map(|rest| format!("cairn://p/cairn/design-review/child-x/{rest}"))
+        .map(|rest| format!("cairn://p/cairn/t/design-review/child-x/{rest}"))
         .collect();
-    uris.push("cairn://p/cairn/design-review/child-x".into());
+    uris.push("cairn://p/cairn/t/design-review/child-x".into());
     let mut resolved = 0;
     for uri in &uris {
         for output in [
@@ -337,20 +337,20 @@ fn child_addresses_never_show_the_session_coordinate() {
     }
     assert!(resolved > 60, "only {resolved} child addresses resolved");
     for (uri, kind) in [
-        ("cairn://p/cairn/design-review/plan", "thread"),
-        ("cairn://p/cairn/design-review/child-x/chat", "node-chat"),
-        ("cairn://p/cairn/design-review/child-x/task/probe", "task"),
+        ("cairn://p/cairn/t/design-review/plan", "thread"),
+        ("cairn://p/cairn/t/design-review/child-x/chat", "node-chat"),
+        ("cairn://p/cairn/t/design-review/child-x/task/probe", "task"),
     ] {
         let json: serde_json::Value = serde_json::from_str(&parse(uri).unwrap()).unwrap();
         assert_eq!(json["kind"], kind, "{uri}");
     }
     for uri in [
-        "cairn://p/cairn/design-review/unknown/deeper/path",
-        "cairn://p/cairn/design-review/plan/extra",
+        "cairn://p/cairn/t/design-review/unknown/deeper/path",
+        "cairn://p/cairn/t/design-review/plan/extra",
     ] {
         assert_eq!(parse(uri), None, "{uri}");
     }
-    let base = "cairn://p/cairn/design-review/child-x";
+    let base = "cairn://p/cairn/t/design-review/child-x";
     for (suffix, kind) in [
         ("", "thread-chat"),
         ("/chat", "thread-chat"),
@@ -377,10 +377,10 @@ fn child_addresses_never_show_the_session_coordinate() {
         assert_eq!(actual, expected, "{uri}");
     }
     for uri in [
-        "cairn://p/cairn/design-review/child-x",
-        "cairn://p/cairn/design-review/child-x/chat/turn/3",
-        "cairn://p/cairn/design-review/child-x/task/probe/terminal/dev",
-        "cairn://p/cairn/design-review/child-x/db/journal",
+        "cairn://p/cairn/t/design-review/child-x",
+        "cairn://p/cairn/t/design-review/child-x/chat/turn/3",
+        "cairn://p/cairn/t/design-review/child-x/task/probe/terminal/dev",
+        "cairn://p/cairn/t/design-review/child-x/db/journal",
     ] {
         assert_eq!(
             thread_home(uri).as_deref(),
@@ -389,7 +389,7 @@ fn child_addresses_never_show_the_session_coordinate() {
         );
     }
     assert_eq!(
-        thread_home("cairn://p/cairn/design-review/chat").as_deref(),
+        thread_home("cairn://p/cairn/t/design-review/chat").as_deref(),
         Some(r#"{"name":"design-review","child":null}"#)
     );
     assert_eq!(thread_home("cairn://p/cairn/42/1/builder/chat"), None);
@@ -411,7 +411,7 @@ fn thread_uri_is_the_inverse_of_thread_home() {
             r#"["CAIRN",{"name":"design-review","child":"child-x"}]"#
         )
         .unwrap(),
-        "cairn://p/cairn/design-review/child-x"
+        "cairn://p/cairn/t/design-review/child-x"
     );
     for refused in [
         "not json",
@@ -472,27 +472,27 @@ fn built_resources_match_the_grammar_after_normalization() {
         (
             "thread",
             r#"["CAIRN",{"name":"design-review","child":null}]"#,
-            Some("cairn://p/cairn/design-review"),
+            Some("cairn://p/cairn/t/design-review"),
         ),
         (
             "task",
-            r#"["cairn://p/CAIRN/design-review/child-x","probe"]"#,
-            Some("cairn://p/cairn/design-review/child-x/task/probe"),
+            r#"["cairn://p/CAIRN/t/design-review/child-x","probe"]"#,
+            Some("cairn://p/cairn/t/design-review/child-x/task/probe"),
         ),
         (
             "task",
-            r#"["cairn://p/CAIRN/design-review/child-x","probe/task/check"]"#,
-            Some("cairn://p/cairn/design-review/child-x/task/probe/task/check"),
+            r#"["cairn://p/CAIRN/t/design-review/child-x","probe/task/check"]"#,
+            Some("cairn://p/cairn/t/design-review/child-x/task/probe/task/check"),
         ),
         (
             "task",
-            r#"["cairn://p/CAIRN/design-review/child-x","probe/chat"]"#,
+            r#"["cairn://p/CAIRN/t/design-review/child-x","probe/chat"]"#,
             None,
         ),
         (
             "family-chat",
-            r#"["cairn://p/CAIRN/design-review/child-x/task/probe"]"#,
-            Some("cairn://p/cairn/design-review/child-x/task/probe/chat"),
+            r#"["cairn://p/CAIRN/t/design-review/child-x/task/probe"]"#,
+            Some("cairn://p/cairn/t/design-review/child-x/task/probe/chat"),
         ),
         ("node", r#"["CAIRN",42,2,"builder/chat"]"#, None),
         (

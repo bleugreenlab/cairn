@@ -19,7 +19,7 @@ use crate::cli::{
 pub(crate) enum BucketCommand {
     /// List the objects in a bucket or a folder of one.
     Ls {
-        /// cairn://p/PROJECT/THREAD/buckets/NAME[/FOLDER]
+        /// cairn://p/PROJECT/t/THREAD/buckets/NAME[/FOLDER]
         uri: String,
         /// List after this path (the `next:` cursor of the page before).
         #[arg(long)]
@@ -30,7 +30,7 @@ pub(crate) enum BucketCommand {
     },
     /// Fetch one object to DEST, verified against its sha256 and size.
     Get {
-        /// cairn://p/PROJECT/THREAD/buckets/NAME/PATH
+        /// cairn://p/PROJECT/t/THREAD/buckets/NAME/PATH
         uri: String,
         dest: PathBuf,
     },
@@ -39,7 +39,7 @@ pub(crate) enum BucketCommand {
     /// Upload SRC to a bucket path.
     Put {
         src: PathBuf,
-        /// cairn://p/PROJECT/THREAD/buckets/NAME/PATH
+        /// cairn://p/PROJECT/t/THREAD/buckets/NAME/PATH
         uri: String,
         /// Replace an object already at the path (needs read and write there).
         #[arg(long)]
@@ -1214,7 +1214,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let resume = CommitResume {
-            uri: "cairn://p/project/thread/buckets/data/a.bin".into(),
+            uri: "cairn://p/project/t/thread/buckets/data/a.bin".into(),
             upload_id: "u-1".into(),
             parts: vec![BucketCompletedPart {
                 part_number: 1,

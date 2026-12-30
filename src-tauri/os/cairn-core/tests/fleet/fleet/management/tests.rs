@@ -683,7 +683,7 @@ async fn trusted_drains_service_run_cannot_borrow_its_callers_thread() {
             default_branch: "main".into(),
             role: ServiceRunRole::Delegated {
                 caller_kind: cairn_fleet::project_services::protocol::CallerKind::Agent,
-                acting_for: "cairn://p/drains/alpha".into(),
+                acting_for: "cairn://p/drains/t/alpha".into(),
                 scope: DelegatedScope::Owner {
                     thread: cairn_uri::ThreadHome::top("alpha"),
                 },

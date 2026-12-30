@@ -560,7 +560,7 @@ async fn request_reference_owner_thread_receipt_stays_on_committed_run_after_rot
              VALUES('request-1','default','rebuild','install','owner-card','open',1,1);"
         ).await.unwrap();
     let mut reference = intent("reference");
-    reference.destination = Some("cairn://p/proj/owner".into());
+    reference.destination = Some("cairn://p/proj/t/owner".into());
     reference.payload =
         json!({"run_id":"filing-run","origin_uri":"cairn://p/proj/1/1/builder/task/child"});
     let orch = orchestrator_for_delivery(db.clone());

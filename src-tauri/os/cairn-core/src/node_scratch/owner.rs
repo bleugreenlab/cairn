@@ -200,7 +200,7 @@ pub async fn open_by_uri(local: &LocalDb, uri: &str) -> DbResult<Option<NodeScra
                 "SELECT {COLUMNS} FROM node_scratches
                  WHERE owner_uri = ?1 AND closed_at IS NULL AND retired_at IS NULL LIMIT 1"
             ),
-            (node_uri(uri).to_owned(),),
+            (cairn_uri::canonical_home(node_uri(uri)),),
             from_row,
         )
         .await
@@ -727,10 +727,10 @@ mod tests {
         );
         assert_eq!(
             uri(owner_for_job(&db, "session").await.unwrap()),
-            "cairn://p/nsc/document"
+            "cairn://p/nsc/t/document"
         );
         let thread_task = owner_for_job(&db, "thread-task").await.unwrap().unwrap();
-        assert_eq!(thread_task.uri, "cairn://p/nsc/document");
+        assert_eq!(thread_task.uri, "cairn://p/nsc/t/document");
         assert_eq!(thread_task.thread_id.as_deref(), Some("t"));
 
         let builder = open_for_owner(&db, &owner_for_job(&db, "builder").await.unwrap().unwrap())

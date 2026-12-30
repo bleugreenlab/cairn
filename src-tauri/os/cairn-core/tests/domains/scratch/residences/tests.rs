@@ -475,7 +475,7 @@ async fn a_critical_pass_reclaims_everything_ended_and_unowned_and_keeps_the_liv
     let shut_scratch = world
         .scratch(
             "closed-session",
-            "cairn://p/nsc/shut",
+            "cairn://p/nsc/t/shut",
             None,
             Some("closed-thread"),
         )
@@ -698,7 +698,7 @@ async fn closing_a_thread_removes_its_residences_and_closes_its_scratch() {
         ))
         .await
         .unwrap();
-    let uri = format!("cairn://p/nsc/closing-{suffix}");
+    let uri = format!("cairn://p/nsc/t/closing-{suffix}");
     let session_dir = cairn_core::scratch::ensure_job_scratch_dir(&session, Some(&uri));
     let held_dir =
         cairn_core::scratch::ensure_job_scratch_dir(&held, Some(&format!("{uri}/task/task")));

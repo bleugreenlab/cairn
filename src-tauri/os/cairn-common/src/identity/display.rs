@@ -198,7 +198,8 @@ fn observed_alias(
 
 fn agent_label(node: &str) -> Option<String> {
     // WHY: Use the shared URI grammar so attribution and resource labels identify the same thread.
-    match cairn_uri::delegate_thread_descendant(parse_uri(node)?).ok()? {
+    let home = cairn_uri::canonical_home(node);
+    match cairn_uri::delegate_thread_descendant(parse_uri(&home)?).ok()? {
         CairnResource::Task {
             project,
             number,

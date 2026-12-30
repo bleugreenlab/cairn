@@ -1056,7 +1056,7 @@ mod tests {
                 drop_reason: None,
                 transforms_json: Some("[]".into()),
                 sink_kind: "message".into(),
-                sink_ref: Some("cairn://p/x/devops".into()),
+                sink_ref: Some("cairn://p/x/t/devops".into()),
                 payload_text: None,
                 error: None,
                 created_at: 100,

@@ -118,7 +118,7 @@ async fn creation_wakes_other_owners_of_ready_slices_and_not_the_creator() {
         &thread("a"),
         json!([
             {"slug": "mine", "title": "Mine", "owner": "a"},
-            {"slug": "theirs", "title": "Theirs", "owner": "cairn://p/p/b",
+            {"slug": "theirs", "title": "Theirs", "owner": "cairn://p/p/t/b",
              "description": "Do the boot half", "issues": ["cairn://p/p/1"]},
             {"slug": "later", "title": "Later", "owner": "b", "after": ["mine"]},
         ]),
@@ -293,7 +293,7 @@ async fn a_closed_owner_is_not_woken_and_does_not_keep_the_lead_from_hearing() {
     sweep_at(&orch, start + 2 * IDLE).await;
     sweep_at(&orch, start + 3 * IDLE).await;
     assert_eq!(told(&db).await, ["lead escalation steer"]);
-    assert!(last_text(&db).await.contains("cairn://p/p/a is closed"));
+    assert!(last_text(&db).await.contains("cairn://p/p/t/a is closed"));
     let slice = roadmap(&db).await.slices[1].clone();
     assert_eq!(slice.owner_stalled_at, Some(start + IDLE));
     assert_eq!(slice.lead_escalated_at, Some(start + 2 * IDLE));
@@ -338,7 +338,7 @@ async fn pausing_silences_tells_the_lead_and_resuming_starts_again() {
     .unwrap();
     let notice = last_text(&db).await;
     assert!(
-        notice.contains("cairn://p/p/b paused") && notice.contains("hardware is late"),
+        notice.contains("cairn://p/p/t/b paused") && notice.contains("hardware is late"),
         "{notice}"
     );
     assert_eq!(told(&db).await.last().unwrap(), "lead paused passive");
@@ -559,7 +559,7 @@ async fn a_refused_write_leaves_nothing_behind() {
         (slice(json!({"owner": "nobody"})), "names no thread"),
         (slice(json!({"owner": "shut"})), "is closed"),
         (
-            slice(json!({"owner": "cairn://p/q/far"})),
+            slice(json!({"owner": "cairn://p/q/t/far"})),
             "another project",
         ),
         (

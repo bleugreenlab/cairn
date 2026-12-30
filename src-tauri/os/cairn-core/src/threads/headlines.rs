@@ -521,7 +521,7 @@ pub fn about(
     uris: &[&str],
 ) -> Option<HeadlineAbout> {
     uris.iter()
-        .find_map(|uri| index.get(*uri))
+        .find_map(|uri| index.get(&cairn_uri::canonicalize_uri_identity(uri)))
         .or_else(|| {
             uris.iter().find_map(|uri| {
                 let number = cairn_uri::parse_uri(uri)?.issue_number()?;
@@ -541,7 +541,8 @@ pub async fn by_ref(
         log::warn!("headlines for {project_key} missing a thread: {error}");
     }
     let mut newest: HashMap<String, (String, HeadlineAbout)> = HashMap::new();
-    for line in merged.lines {
+    for mut line in merged.lines {
+        line.link = cairn_uri::canonicalize_uri_identity(&line.link);
         if newest.get(&line.link).is_some_and(|(ts, _)| *ts >= line.ts) {
             continue;
         }

@@ -79,7 +79,7 @@ fn commit(repo: &std::path::Path, files: &[(&str, &str)], message: &str) -> Stri
 
 const THREAD: &str = "design-review";
 const THREAD_RUN: &str = "run-thread";
-const THREAD_HOME: &str = "cairn://p/proj/design-review";
+const THREAD_HOME: &str = "cairn://p/proj/t/design-review";
 
 fn thread_rows_sql() -> String {
     format!(

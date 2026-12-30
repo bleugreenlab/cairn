@@ -1069,7 +1069,7 @@ mod tests {
         let db = migrated_db().await;
         let provenance = crate::turns::queries::ResolutionProvenance::new(
             cairn_common::identity::AppearanceTransport::ResourcePatch,
-            Some("cairn://p/demo/execution".to_string()),
+            Some("cairn://p/demo/t/execution".to_string()),
         );
         let expected = provenance.clone();
         db.write(|conn| {

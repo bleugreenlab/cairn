@@ -457,7 +457,7 @@ pub fn action_summary_from_spec(spec: &ActionSpec) -> String {
 }
 
 const NODE_TEMPLATE_ROOT: &str = "cairn://p/{project}/{number}/{exec}/{node}";
-const THREAD_TEMPLATE_ROOT: &str = "cairn://p/{project}/{name}";
+const THREAD_TEMPLATE_ROOT: &str = "cairn://p/{project}/t/{name}";
 
 struct AffordanceAddress {
     template: String,
@@ -586,7 +586,7 @@ fn affordance_address(
     let source = source
         .strip_prefix(NODE_TEMPLATE_ROOT)
         .or_else(|| source.strip_prefix(THREAD_TEMPLATE_ROOT))
-        .or_else(|| source.strip_prefix("cairn://p/{project}/{thread}"))
+        .or_else(|| source.strip_prefix("cairn://p/{project}/t/{thread}"))
         .unwrap_or_default();
     let source = thread_suffix(source);
     let source = source.strip_prefix("/task/{task}").unwrap_or(&source);

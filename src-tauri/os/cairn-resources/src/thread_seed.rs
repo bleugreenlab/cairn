@@ -232,16 +232,10 @@ pub(crate) async fn compose_thread_seed_with_policy(
         .into_iter()
         .filter(|entry| entry.content_uri != "era:covered")
         .collect();
-    let mut carried: HashSet<(String, i64, i64)> = entries
-        .iter()
-        .map(|entry| {
-            let (uri, start, end) = entry.dedupe_key();
-            (uri.to_string(), start, end)
-        })
-        .collect();
+    let mut carried: HashSet<(String, i64, i64)> =
+        entries.iter().map(TocEntry::dedupe_key).collect();
     for entry in new_entries.iter() {
-        let (uri, start, end) = entry.dedupe_key();
-        if carried.insert((uri.to_string(), start, end)) {
+        if carried.insert(entry.dedupe_key()) {
             entries.push(entry.clone());
         }
     }
@@ -3822,7 +3816,7 @@ mod tests {
     fn an_indexed_mention_answers_as_the_search_does() {
         let payloads = [
             "see cairn://p/prj/33 and cairn://p/prj/3/1/builder",
-            "cairn://p/prj/31x cairn://p/other/7",
+            "cairn://p/prj/t/31x cairn://p/other/7",
             "cairn://p/prj/ cairn://p//4 cairn://p/averyveryverylongprojectkey/9",
             "cairn://p/prj/5",
         ];
@@ -3854,7 +3848,7 @@ mod tests {
             "cairn://p/averyveryverylongprojectkey/9",
             "cairn://p/prj/4",
             "cairn://p/prj",
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
         ];
         let mentions = Mentions::index(
             &blocks,
@@ -3921,7 +3915,7 @@ mod tests {
             legacy: None,
             contradiction_alerted_at: None,
             proposer: cairn_common::identity::PrincipalRef::Agent {
-                node: "cairn://p/prj/topic".into(),
+                node: "cairn://p/prj/t/topic".into(),
                 run_id: None,
             },
             created_at: 1_699_000_000,
@@ -4487,7 +4481,7 @@ mod tests {
                 "INSERT INTO journal(kind, note, refs) VALUES ('watch', ?1, ?2)",
                 params![
                     clipped.as_str(),
-                    r#"["cairn://p/prj/998","cairn://p/prj/20","cairn://p/prj/platform"]"#
+                    r#"["cairn://p/prj/998","cairn://p/prj/20","cairn://p/prj/t/platform"]"#
                 ],
             )
             .await
@@ -4604,10 +4598,10 @@ mod tests {
             .unwrap();
         write_intent(
             &db,
-            "Waiting on cairn://p/prj/other/db/intent/1 and cairn://p/prj/other/db/board/1.",
+            "Waiting on cairn://p/prj/t/other/db/intent/1 and cairn://p/prj/t/other/db/board/1.",
         )
         .await;
-        append_journal(&db, "watch", "See cairn://p/prj/other/db/board/2 later.").await;
+        append_journal(&db, "watch", "See cairn://p/prj/t/other/db/board/2 later.").await;
 
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
         let section = pointer_section(&seed.content).unwrap();
@@ -4642,7 +4636,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            working.push_str(&format!("cairn://p/prj/other/db/journal/{id} "));
+            working.push_str(&format!("cairn://p/prj/t/other/db/journal/{id} "));
         }
         write_working(&db, &working).await;
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
@@ -5153,7 +5147,7 @@ mod tests {
         let content = render_root_children(
             &db,
             &db.thread_id,
-            "cairn://p/prj/platform",
+            "cairn://p/prj/t/platform",
             ChildSelection::All,
             &WorkObserver::nothing(),
             now,
@@ -5364,7 +5358,7 @@ mod tests {
         let children = load_children(&db, Some(&db.thread_id), &WorkObserver::nothing())
             .await
             .unwrap();
-        let collapsed = collapsed_census(&children, "cairn://p/prj/platform", usize::MAX);
+        let collapsed = collapsed_census(&children, "cairn://p/prj/t/platform", usize::MAX);
         assert!(
             collapsed.contains("review Failed: Review backend refused the session"),
             "{collapsed}"
@@ -5671,7 +5665,7 @@ mod tests {
         assert!(
             rebuilt
                 .content
-                .contains("- cairn://p/prj/platform/questions/q-1 · Merge #4382 now?"),
+                .contains("- cairn://p/prj/t/platform/questions/q-1 · Merge #4382 now?"),
             "{}",
             rebuilt.content
         );
@@ -5768,7 +5762,7 @@ mod tests {
         TocEntry {
             source: EntrySource::Interstitial,
             overview: overview.into(),
-            content_uri: format!("cairn://p/prj/platform/chat?offset={start}"),
+            content_uri: format!("cairn://p/prj/t/platform/chat?offset={start}"),
             child_issue_id: None,
             start_block: start,
             end_block: end,
@@ -6431,7 +6425,7 @@ mod tests {
                  status, verdict, answer_source, answered_at, origin,
                  proposer_principal_json, created_at, updated_at)
              VALUES (?1, 'p', ?2, 't-other', ?3, 'approved', 'yes', 'device',
-                 10, 'standing', '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/other\",\"run_id\":null}', 1, 1)",
+                 10, 'standing', '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/t/other\",\"run_id\":null}', 1, 1)",
             params![format!("other-{number}"), number, text],
         )
         .await

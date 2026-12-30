@@ -88,7 +88,7 @@ async fn routed(orch: &Orchestrator, n: i64, at: i64, outcome: &str, picks: &[(&
                 id,
                 &journal,
                 "message",
-                &format!("cairn://p/cairn/{name}"),
+                &format!("cairn://p/cairn/t/{name}"),
             )
             .await;
         }
@@ -384,7 +384,7 @@ async fn a_recipients_not_mine_and_reroute_label_its_own_row_and_deliver_once() 
     .await
     .unwrap();
     assert!(
-        applied.contains("Delivered the original message to cairn://p/cairn/docs"),
+        applied.contains("Delivered the original message to cairn://p/cairn/t/docs"),
         "{applied}"
     );
     let second = row(&orch, id, Some(DEVOPS)).await;
@@ -500,10 +500,10 @@ async fn reroute_to_a_closed_thread_names_the_reason_and_remedy() {
     let error = refusal(
         &orch,
         Some("r-devops"),
-        json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/old"}),
+        json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/t/old"}),
     )
     .await;
-    assert_eq!(error, "cairn://p/cairn/old is closed, so it cannot own a routed message; reopen it or name an active thread.");
+    assert_eq!(error, "cairn://p/cairn/t/old is closed, so it cannot own a routed message; reopen it or name an active thread.");
 }
 
 #[tokio::test]
@@ -522,10 +522,10 @@ async fn reroute_to_an_unchartered_active_thread_explains_learning_and_the_remed
         let error = refusal(
             &orch,
             Some("r-devops"),
-            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/scratch"}),
+            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/t/scratch"}),
         )
         .await;
-        assert_eq!(error, "cairn://p/cairn/scratch is active but has no jurisdiction, so the router can never choose it and a reroute to it cannot be learned. Its session can set one with write {target:\"cairn://p/cairn/scratch\", mode:\"patch\", payload:{jurisdiction:\"...\"}}; until then answer not_mine, or message cairn://p/cairn/scratch directly.");
+        assert_eq!(error, "cairn://p/cairn/t/scratch is active but has no jurisdiction, so the router can never choose it and a reroute to it cannot be learned. Its session can set one with write {target:\"cairn://p/cairn/t/scratch\", mode:\"patch\", payload:{jurisdiction:\"...\"}}; until then answer not_mine, or message cairn://p/cairn/t/scratch directly.");
     }
 }
 
@@ -568,7 +568,7 @@ async fn every_malformed_label_is_refused_by_name() {
             "payload.event must be an event URI",
         ),
         (
-            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/nobody"}),
+            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/t/nobody"}),
             "is not a thread of project cairn",
         ),
         (
@@ -773,7 +773,7 @@ async fn the_read_filters_and_refuses_unknown_values() {
     );
     let docs = read(vec![param("thread", DOCS)]).await.unwrap();
     assert!(
-        docs.contains("1 rows") && docs.contains("→ cairn://p/cairn/docs"),
+        docs.contains("1 rows") && docs.contains("→ cairn://p/cairn/t/docs"),
         "{docs}"
     );
     let refused = read(vec![

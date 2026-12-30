@@ -27,7 +27,7 @@ async fn recoverable_terminal_owner(
     seed_node_with_live_turn(orch).await;
     let (job_id, resource) = if on_thread {
         let job_id = seed_live_thread(&orch.db.local).await;
-        let resource = cairn_uri::parse_uri("cairn://p/p/thread-ux/terminal/watch")
+        let resource = cairn_uri::parse_uri("cairn://p/p/t/thread-ux/terminal/watch")
             .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
             .unwrap();
         (job_id, resource)

@@ -2058,8 +2058,8 @@ mod tests {
 
         for uri in [
             "cairn://p/prj/1/1/builder/task/install-managed/terminal/install",
-            "cairn://p/prj/design/terminal/install",
-            "cairn://p/prj/design/task/probe/terminal/install",
+            "cairn://p/prj/t/design/terminal/install",
+            "cairn://p/prj/t/design/task/probe/terminal/install",
         ] {
             let request = McpCallbackRequest {
                 run_id: Some("run-1".into()),

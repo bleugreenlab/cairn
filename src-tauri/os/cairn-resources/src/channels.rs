@@ -1256,7 +1256,7 @@ mod tests {
     ) -> ConversationRow {
         row_for_status(
             address,
-            "cairn://p/cairn/general".into(),
+            "cairn://p/cairn/t/general".into(),
             classes,
             "structural",
             state,
@@ -1306,7 +1306,7 @@ mod tests {
                 "binding": "structural",
                 "provider": "telegram",
                 "deliverability": "ready",
-                "target": "cairn://p/cairn/general",
+                "target": "cairn://p/cairn/t/general",
                 "classes": ["question", "notify"],
                 "capabilities": {
                     "append_to_conversation": true,
@@ -1433,7 +1433,7 @@ mod tests {
             cairn_core::channels::ledger::outbound_status(&db, "telegram").await;
         let rendered = serde_json::to_value(row_for_status(
             ConversationAddress::telegram("-100102").unwrap(),
-            "cairn://p/cairn/general".into(),
+            "cairn://p/cairn/t/general".into(),
             MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             "structural",
             RUNTIME_UP,
@@ -1494,7 +1494,7 @@ mod tests {
             &db,
             "telegram",
             "telegram:-100102",
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
             BindingKind::Structural,
             MESSAGE_CLASSES_ALL,
             1,
@@ -1513,23 +1513,23 @@ mod tests {
             }
         };
 
-        set_agent_text(&db, "telegram:-100102", "cairn://p/cairn/general", true)
+        set_agent_text(&db, "telegram:-100102", "cairn://p/cairn/t/general", true)
             .await
             .unwrap();
         assert_eq!(
             classes("telegram:-100102").await,
             Some(MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT)
         );
-        set_agent_text(&db, "telegram:-100102", "cairn://p/cairn/general", false)
+        set_agent_text(&db, "telegram:-100102", "cairn://p/cairn/t/general", false)
             .await
             .unwrap();
         assert_eq!(classes("telegram:-100102").await, Some(MESSAGE_CLASSES_ALL));
 
-        set_agent_text(&db, "telegram:-100109", "cairn://p/cairn/general", true)
+        set_agent_text(&db, "telegram:-100109", "cairn://p/cairn/t/general", true)
             .await
             .unwrap_err();
         assert!(
-            set_agent_text(&db, "Telegram:-100102", "cairn://p/cairn/general", true)
+            set_agent_text(&db, "Telegram:-100102", "cairn://p/cairn/t/general", true)
                 .await
                 .is_err()
         );
@@ -1554,7 +1554,7 @@ mod tests {
             &db,
             "telegram",
             "telegram:-100102",
-            "cairn://p/cairn/general",
+            "cairn://p/cairn/t/general",
             BindingKind::Structural,
             MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT,
             1,
@@ -1625,13 +1625,13 @@ mod tests {
         let agent = MESSAGES_ALL_AGENT;
         let own = bound_row(
             "telegram:-100102",
-            "cairn://p/prj/general",
+            "cairn://p/prj/t/general",
             "structural",
             agent,
         );
         let other = bound_row(
             "telegram:-100103",
-            "cairn://p/prj/other",
+            "cairn://p/prj/t/other",
             "structural",
             agent,
         );
@@ -1656,9 +1656,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let thread = ChannelReader::from_home("cairn://p/PRJ/general", "job").unwrap();
+        let thread = ChannelReader::from_home("cairn://p/PRJ/t/general", "job").unwrap();
         assert_eq!(reached(&thread), ["telegram:-100102", "telegram:-100109"]);
-        let task = ChannelReader::from_home("cairn://p/prj/general/task/scan", "job").unwrap();
+        let task = ChannelReader::from_home("cairn://p/prj/t/general/task/scan", "job").unwrap();
         assert_eq!(reached(&task), reached(&thread));
         let node = ChannelReader::from_home("cairn://p/prj/42/1/builder", "job").unwrap();
         assert_eq!(reached(&node), ["telegram:-100104", "telegram:-100109"]);
@@ -1699,7 +1699,7 @@ mod tests {
             ),
             (
                 "telegram:-100102",
-                "cairn://p/prj/channels",
+                "cairn://p/prj/t/channels",
                 BindingKind::Structural,
                 MESSAGES_ALL_AGENT,
             ),
@@ -1750,7 +1750,7 @@ mod tests {
     }
 
     fn channels_thread() -> ChannelReader {
-        ChannelReader::from_home("cairn://p/prj/channels", "job").unwrap()
+        ChannelReader::from_home("cairn://p/prj/t/channels", "job").unwrap()
     }
 
     async fn view(orch: &Orchestrator, path: &[&str], params: &[(&str, &str)]) -> String {
@@ -1899,7 +1899,7 @@ mod tests {
         inbound(db, "in-1", "yo", "cairn://p/prj", None, 1).await;
         for (id, guid) in [("out-native", Some("-100109:50")), ("out-plain", None)] {
             let binding_ref =
-                cairn_core::channels::agent_message::binding_ref(id, "cairn://p/prj/channels");
+                cairn_core::channels::agent_message::binding_ref(id, "cairn://p/prj/t/channels");
             assert!(ledger::insert_reply_intent(
                 db,
                 &ledger::NewOutbound {
@@ -1984,13 +1984,13 @@ mod tests {
             db,
             "in-2",
             "yo",
-            "cairn://p/prj/channels",
+            "cairn://p/prj/t/channels",
             Some("@channels"),
             created + 200_000,
         )
         .await;
         let message_ref =
-            cairn_core::channels::agent_message::binding_ref("out-f", "cairn://p/prj/channels");
+            cairn_core::channels::agent_message::binding_ref("out-f", "cairn://p/prj/t/channels");
         let message_ref: &'static str = Box::leak(message_ref.into_boxed_str());
         assert!(ledger::insert_intent(
             db,
@@ -2037,7 +2037,7 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         let operator_ref =
-            cairn_core::channels::agent_message::binding_ref("out-op", "cairn://p/prj/channels");
+            cairn_core::channels::agent_message::binding_ref("out-op", "cairn://p/prj/t/channels");
         assert!(ledger::insert_intent(
             db,
             &ledger::NewOutbound {
@@ -2078,7 +2078,7 @@ mod tests {
                     conversation: Some("telegram:-100109".into()),
                     target_uri: rejection
                         .is_none()
-                        .then(|| "cairn://p/prj/channels".to_string()),
+                        .then(|| "cairn://p/prj/t/channels".to_string()),
                     binding_kind: Some("none".into()),
                     addressed_by: addressed_by.map(str::to_string),
                     message_guid: None,
@@ -2090,9 +2090,9 @@ mod tests {
 
         let rendered = view(&orch, &["-100109"], &[]).await;
         for expected in [
-            "delivered to cairn://p/prj/channels, as your reply to out out-op (sent 2026-11-12 05:29:18.189Z)",
-            "delivered to cairn://p/prj/channels: no reply-to, and cairn://p/prj/channels sent you the latest message on telegram (out out-op, sent 2026-11-12 05:29:18.189Z)",
-            "delivered to cairn://p/prj/channels, as your reply to out out-gone\n",
+            "delivered to cairn://p/prj/t/channels, as your reply to out out-op (sent 2026-11-12 05:29:18.189Z)",
+            "delivered to cairn://p/prj/t/channels: no reply-to, and cairn://p/prj/t/channels sent you the latest message on telegram (out out-op, sent 2026-11-12 05:29:18.189Z)",
+            "delivered to cairn://p/prj/t/channels, as your reply to out out-gone\n",
             "rejected: no_default_thread (no default project is set)",
         ] {
             assert!(rendered.contains(expected), "{expected}\n{rendered}");

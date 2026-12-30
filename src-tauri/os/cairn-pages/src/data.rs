@@ -103,7 +103,7 @@ impl DeclaredService {
             format!(
                 "manifest.services entry `{entry}` is neither a project service id (the directory \
                  name under .cairn/services/, a lowercase letter then lowercase letters, digits, \
-                 or '-') nor a thread service's URI (cairn://p/PROJECT/THREAD/services/NAME)"
+                 or '-') nor a thread service's URI (cairn://p/PROJECT/t/THREAD/services/NAME)"
             )
         };
         let resource = cairn_uri::parse_uri(entry).ok_or_else(refusal)?;

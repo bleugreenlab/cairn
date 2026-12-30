@@ -44,8 +44,9 @@ impl PageAddress {
     }
 
     pub fn parse(uri: &str) -> Result<Self, String> {
-        let refusal =
-            || format!("`{uri}` is not a canonical page URI (cairn://p/PROJECT/THREAD/pages/NAME)");
+        let refusal = || {
+            format!("`{uri}` is not a canonical page URI (cairn://p/PROJECT/t/THREAD/pages/NAME)")
+        };
         let resource = cairn_uri::parse_uri(uri.trim()).ok_or_else(refusal)?;
         let resource = cairn_uri::delegate_thread_descendant(resource)?;
         match resource {

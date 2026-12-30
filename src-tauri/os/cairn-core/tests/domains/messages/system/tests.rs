@@ -172,7 +172,7 @@ async fn thread_jobs_resolve_thread_channel_and_canonical_uris() {
     assert_eq!(session.channel_id, fixture.thread_id);
     assert_eq!(
         session.uri.as_deref(),
-        Some("cairn://p/thread-project/design")
+        Some("cairn://p/thread-project/t/design")
     );
 
     let task = lookup_job_context_async(&db, fixture.task_job_id)
@@ -183,7 +183,7 @@ async fn thread_jobs_resolve_thread_channel_and_canonical_uris() {
     assert_eq!(task.channel_id, fixture.thread_id);
     assert_eq!(
         task.uri.as_deref(),
-        Some("cairn://p/thread-project/design/task/task")
+        Some("cairn://p/thread-project/t/design/task/task")
     );
 }
 

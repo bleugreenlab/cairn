@@ -73,7 +73,7 @@ async fn fixture() -> Fixture {
 }
 
 fn root() -> String {
-    format!("cairn://p/{PROJECT}/{THREAD}/db")
+    format!("cairn://p/{PROJECT}/t/{THREAD}/db")
 }
 
 fn table(name: &str) -> String {
@@ -567,7 +567,7 @@ async fn assert_grant_lapsed(fixture: &Fixture, id: &str, reason: &str) {
 async fn moving_back_or_reopening_the_owner_does_not_revive_a_lapsed_table_grant() {
     let fixture = fixture().await;
     let children = table("coord_children");
-    let owner = format!("cairn://p/{PROJECT}/{THREAD}");
+    let owner = format!("cairn://p/{PROJECT}/t/{THREAD}");
 
     for (target, transition, undo, reason) in [
         (

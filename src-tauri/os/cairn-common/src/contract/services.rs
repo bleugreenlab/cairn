@@ -141,7 +141,7 @@ const THREAD_SERVICE_MEMBER_RELATED: &[RelatedSpec] = &[RelatedSpec {
 
 pub(crate) const THREAD_SERVICES_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadServices,
-    uri_template: "cairn://p/{project}/{name}/services",
+    uri_template: "cairn://p/{project}/t/{name}/services",
     name: "Thread services",
     description: "The services this thread owns: processes the runner supervises from packages the thread wrote, each with its state, version, generation, uptime, restarts, and last error. Write one at .../services/<name>",
     read_projections: NO_PROJECTIONS,
@@ -152,7 +152,7 @@ pub(crate) const THREAD_SERVICES_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_SERVICE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadService,
-    uri_template: "cairn://p/{project}/{name}/services/{service}",
+    uri_template: "cairn://p/{project}/t/{name}/services/{service}",
     name: "Thread service",
     description: "One thread-owned service: the package its thread wrote, its status, and its most recent calls. Every create or patch appends a version and deploys it: the first starts the service, and each later one is a rolling replace in which the old generation serves until the new one is ready (a boot failure leaves it serving, state update_failed). Only the owning thread writes it, and only that thread, its tasks, and its pages call it. Patch an action to start, stop, or restart it; append a method call to call it",
     read_projections: &[ProjectionSpec { key: "format", values: "json for the exact stored package" }],
@@ -196,7 +196,7 @@ pub(crate) const THREAD_SERVICE_CONTRACT: ResourceContract = ResourceContract {
 
 pub(crate) const THREAD_SERVICE_STATUS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadServiceStatus,
-    uri_template: "cairn://p/{project}/{name}/services/{service}/status",
+    uri_template: "cairn://p/{project}/t/{name}/services/{service}/status",
     name: "Thread service status",
     description: "A thread-owned service's compact live status: state, the version it serves, generation, run, executor, pending calls, any backoff deadline, and the last error",
     read_projections: NO_PROJECTIONS,
@@ -207,7 +207,7 @@ pub(crate) const THREAD_SERVICE_STATUS_CONTRACT: ResourceContract = ResourceCont
 
 pub(crate) const THREAD_SERVICE_LOG_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadServiceLog,
-    uri_template: "cairn://p/{project}/{name}/services/{service}/log",
+    uri_template: "cairn://p/{project}/t/{name}/services/{service}/log",
     name: "Thread service log",
     description: "A thread-owned service's log, newest last: lifecycle transitions (boot errors among them), protocol violations, the process's stderr, and every call with its caller and outcome. A read shows the newest `limit` rows and where they sit among every row kept (the newest 5,000); `offset` pages from the oldest",
     read_projections: &[

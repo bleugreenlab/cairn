@@ -174,83 +174,6 @@ pub(crate) async fn record_conn(
     Ok(())
 }
 
-pub async fn thread_addresses(db: &cairn_core_base::storage::LocalDb, target: &str) -> Vec<String> {
-    let mut addresses = vec![target.to_string()];
-    let Some((project, home)) = cairn_uri::parse_uri(target)
-        .as_ref()
-        .and_then(cairn_uri::thread_root)
-    else {
-        return addresses;
-    };
-    let found = db
-        .read(move |conn| {
-            let project = project.clone();
-            let home = home.clone();
-            Box::pin(async move { addresses_conn(conn, &project, &home).await })
-        })
-        .await
-        .unwrap_or_default();
-    for address in found {
-        if !addresses
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(&address))
-        {
-            addresses.push(address);
-        }
-    }
-    addresses
-}
-
-async fn addresses_conn(
-    conn: &TrackedConnection,
-    project: &str,
-    home: &ThreadHome,
-) -> DbResult<Vec<String>> {
-    let Some(resolved) = cairn_db::lineage::resolve_thread_home_conn(conn, project, home).await?
-    else {
-        return Ok(Vec::new());
-    };
-    let Some((key, current)) =
-        cairn_db::lineage::home_for_thread_conn(conn, &resolved.thread_id).await?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut homes = vec![current.clone()];
-    let mut rows = conn
-        .query(
-            "SELECT a.name, par.name FROM thread_address_aliases a
-               LEFT JOIN threads par ON par.id = a.parent_thread_id
-              WHERE a.thread_id = ?1 AND a.kind != 'migrated_number'",
-            params![resolved.thread_id.as_str()],
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        homes.push(cairn_db::lineage::thread_home(
-            row.text(0)?,
-            row.opt_text(1)?,
-        ));
-    }
-    drop(rows);
-    if let (_, Some(leaf)) = current.parts() {
-        let mut rows = conn
-            .query(
-                "SELECT a.name FROM thread_address_aliases a
-                   JOIN threads c ON c.parent_thread_id = a.thread_id
-                  WHERE c.id = ?1 AND a.parent_thread_id IS NULL
-                    AND a.kind != 'migrated_number'",
-                params![resolved.thread_id.as_str()],
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            homes.push(ThreadHome::nested(row.text(0)?, leaf.to_string()));
-        }
-    }
-    Ok(homes
-        .iter()
-        .map(|home| cairn_uri::build_thread_uri(&key, home))
-        .collect())
-}
-
 pub async fn former_holder(
     db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
@@ -366,8 +289,10 @@ mod tests {
         LEFT JOIN threads par ON par.id = a.parent_thread_id
         JOIN tool_invocations ti
           ON ti.target_scheme = 'cairn' AND ti.ts >= a.created_at AND ti.is_error = 0
-         AND (ti.target_path = 'cairn://p/' || p.key || '/' || coalesce(par.name || '/', '') || a.name
-           OR ti.target_path LIKE 'cairn://p/' || p.key || '/' || coalesce(par.name || '/', '') || a.name || '/%')
+         AND (ti.target_path IN ('cairn://p/' || p.key || '/' || coalesce(par.name || '/', '') || a.name,
+                              'cairn://p/' || p.key || '/t/' || coalesce(par.name || '/', '') || a.name)
+           OR ti.target_path LIKE 'cairn://p/' || p.key || '/' || coalesce(par.name || '/', '') || a.name || '/%'
+           OR ti.target_path LIKE 'cairn://p/' || p.key || '/t/' || coalesce(par.name || '/', '') || a.name || '/%')
         WHERE ti.ts >= ?1 AND ti.ts < ?1 + 14*86400
         GROUP BY 1,2 ORDER BY 1";
     const NOT_FOUND: &str = "SELECT date(ts,'unixepoch') day, count(*) n FROM tool_invocations
@@ -413,11 +338,11 @@ mod tests {
         db.execute_script(format!(
             "INSERT INTO tool_invocations
                (id, event_id, run_id, ts, verb, tool_name, target_scheme, target_kind, target_path, is_error, error_excerpt)
-             VALUES ('hit', 'e1', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/alpha', 0, NULL),
-                    ('beneath', 'e2', 'r', {at}, 'write', 'write', 'cairn', 'thread', 'cairn://p/proj/alpha/messages', 0, NULL),
-                    ('lookalike', 'e3', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/alphabet', 0, NULL),
-                    ('current', 'e4', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/beta', 0, NULL),
-                    ('failed', 'e5', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/security', 1,
+             VALUES ('hit', 'e1', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/t/alpha', 0, NULL),
+                    ('beneath', 'e2', 'r', {at}, 'write', 'write', 'cairn', 'thread', 'cairn://p/proj/t/alpha/messages', 0, NULL),
+                    ('lookalike', 'e3', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/t/alphabet', 0, NULL),
+                    ('current', 'e4', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/t/beta', 0, NULL),
+                    ('failed', 'e5', 'r', {at}, 'read', 'read', 'cairn', 'thread', 'cairn://p/proj/t/security', 1,
                      'Thread ''security'' not found in proj');"
         ))
         .await

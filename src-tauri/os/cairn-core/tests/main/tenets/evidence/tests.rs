@@ -68,7 +68,7 @@ async fn approve(db: &LocalDb, number: i64, thread: &str, statement: &str) -> St
              status, verdict, answer_source, answered_at, origin,
              proposer_principal_json, created_at, updated_at)
          VALUES (?1, 'p', ?2, ?3, ?4, 'approved', 'yes', 'device', ?5, 'standing',
-             '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/design\",\"run_id\":null}', 1, 1)",
+             '{\"kind\":\"agent\",\"node\":\"cairn://p/prj/t/design\",\"run_id\":null}', 1, 1)",
         cairn_db::turso::params![id.as_str(), number, thread, statement, number - 1_000],
     )
     .await
@@ -565,13 +565,13 @@ async fn a_generated_era_summary_snapshots_one_event_and_a_lost_upgrade_none() {
         )
         .await
         .unwrap();
-    assert_eq!(uri, "cairn://p/prj/design/eras/1");
+    assert_eq!(uri, "cairn://p/prj/t/design/eras/1");
     assert_eq!(kind, "era");
     assert_eq!(key, "era:j-design:1");
     assert_eq!(owner, A);
     assert_eq!(
         text,
-        "Thread era cairn://p/prj/design/eras/1\nSummary: Settled on direct uploads.\nChildren:\n- Move uploads (merged) cairn://p/prj/7"
+        "Thread era cairn://p/prj/t/design/eras/1\nSummary: Settled on direct uploads.\nChildren:\n- Move uploads (merged) cairn://p/prj/7"
     );
 
     let again = cairn_core::threads::era_worker::record_generated_summary(
@@ -2008,7 +2008,7 @@ async fn retires_is_floored_and_offered_only_beside_a_merged_commit() {
         &db,
         NewEvent {
             project_id: "p".into(),
-            source_uri: "cairn://p/prj/design/eras/1".into(),
+            source_uri: "cairn://p/prj/t/design/eras/1".into(),
             source_kind: events::KIND_ERA,
             dedupe_key: "era:j-design:1".into(),
             issue_id: None,
@@ -2351,7 +2351,7 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
         organization: None,
     };
     let agent = cairn_common::identity::PrincipalRef::Agent {
-        node: "cairn://p/prj/design".into(),
+        node: "cairn://p/prj/t/design".into(),
         run_id: None,
     };
     cairn_tenets::propose(

@@ -135,7 +135,7 @@ async fn a_closed_threads_list_returns_when_it_reopens() {
     attention_push::push(
         &db,
         "job-thread",
-        "cairn://p/proj/topic",
+        "cairn://p/proj/t/topic",
         attention_push::Wake::Wake,
         attention_push::Boundary::Event,
         &attention_push::direct_push_key("msg-gone", None),

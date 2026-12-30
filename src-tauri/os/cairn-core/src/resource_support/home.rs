@@ -113,12 +113,12 @@ mod tests {
     fn scoped_tools_resolve_against_the_task_owner() {
         for (owner, collection, item) in [
             (
-                "cairn://p/cairn/harness",
+                "cairn://p/cairn/t/harness",
                 ResourceKind::ThreadTools,
                 ResourceKind::ThreadTool,
             ),
             (
-                "cairn://p/cairn/harness/refusals",
+                "cairn://p/cairn/t/harness/refusals",
                 ResourceKind::ThreadTools,
                 ResourceKind::ThreadTool,
             ),
@@ -144,14 +144,14 @@ mod tests {
     #[test]
     fn attachments_resolve_to_the_scope_that_owns_the_home() {
         for (home, scope) in [
-            ("cairn://p/cairn/harness", "cairn://p/cairn/harness"),
+            ("cairn://p/cairn/t/harness", "cairn://p/cairn/t/harness"),
             (
-                "cairn://p/cairn/harness/refusals/task/probe",
-                "cairn://p/cairn/harness/refusals",
+                "cairn://p/cairn/t/harness/refusals/task/probe",
+                "cairn://p/cairn/t/harness/refusals",
             ),
             (
                 "cairn://p/cairn/t/harness/refusals",
-                "cairn://p/cairn/harness/refusals",
+                "cairn://p/cairn/t/harness/refusals",
             ),
             ("cairn://p/cairn/t/issues", "cairn://p/cairn/t/issues"),
             ("cairn://p/cairn/42/1/builder", "cairn://p/cairn/42"),
@@ -169,8 +169,8 @@ mod tests {
     fn a_tasks_scratch_resolves_to_its_owner() {
         for owner in [
             "cairn://p/cairn/42/1/builder",
-            "cairn://p/cairn/harness",
-            "cairn://p/cairn/harness/child-x",
+            "cairn://p/cairn/t/harness",
+            "cairn://p/cairn/t/harness/child-x",
         ] {
             let home = format!("{owner}/task/probe/task/inner");
             for suffix in ["scratch", "scratch?limit=5", "scratch/logs/run%201.txt"] {

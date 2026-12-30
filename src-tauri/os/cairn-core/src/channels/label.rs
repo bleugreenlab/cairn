@@ -131,7 +131,7 @@ mod tests {
     #[tokio::test]
     async fn a_conversation_uri_resolves_its_canonical_address_and_bindings() {
         let db = cairn_core_base::storage::migrated_test_db("channels-label-resolve.db").await;
-        let target = "cairn://p/cairn/general";
+        let target = "cairn://p/cairn/t/general";
         assert!(ledger::bind_target(
             &db,
             "telegram",

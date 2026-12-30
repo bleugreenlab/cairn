@@ -409,8 +409,8 @@ mod excerpt_tests {
 
     #[test]
     fn an_address_or_identifier_is_dropped_whole_never_split() {
-        let body = "see cairn://p/cairn/library/chat/turn/138 for more context here";
-        let cut = excerpt(body, "p/cairn/library/chat/turn/138 for more", &["more"]);
+        let body = "see cairn://p/cairn/t/library/chat/turn/138 for more context here";
+        let cut = excerpt(body, "p/cairn/t/library/chat/turn/138 for more", &["more"]);
         assert_eq!(cut.text, "\u{2026} for more \u{2026}");
         assert_eq!(highlighted(&cut), ["more"]);
         let snake = excerpt(

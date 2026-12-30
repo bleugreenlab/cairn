@@ -220,7 +220,7 @@ async fn proposed_tenet(env: &Env, rationale: Option<&str>) -> i64 {
             project_id: "p".into(),
             thread_id: "t-plan".into(),
             principal: PrincipalRef::Agent {
-                node: "cairn://p/prj/plan".into(),
+                node: "cairn://p/prj/t/plan".into(),
                 run_id: Some(THREAD_RUN.into()),
             },
         },
@@ -595,7 +595,7 @@ async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
         tenet,
         "t-plan",
         &PrincipalRef::Agent {
-            node: "cairn://p/prj/plan".into(),
+            node: "cairn://p/prj/t/plan".into(),
             run_id: Some(THREAD_RUN.into()),
         },
         cairn_tenets::Amendment {

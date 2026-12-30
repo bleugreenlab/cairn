@@ -1003,7 +1003,9 @@ async fn pending_requests_by_owner(
                     .await?;
                 let mut counts = HashMap::new();
                 while let Some(row) = rows.next().await? {
-                    counts.insert(row.text(0)?, row.i64(1)?);
+                    *counts
+                        .entry(cairn_uri::canonical_home(&row.text(0)?))
+                        .or_default() += row.i64(1)?;
                 }
                 Ok::<_, DbError>(counts)
             })
@@ -2633,10 +2635,10 @@ mod tests {
         assert_eq!(
             uris,
             vec![
-                ("cairn://p/cairn/run", "awaitingInput"),
-                ("cairn://p/cairn/run", "awaitingInput"),
-                ("cairn://p/cairn/run", "running"),
-                ("cairn://p/cairn/run/task/scout", "running"),
+                ("cairn://p/cairn/t/run", "awaitingInput"),
+                ("cairn://p/cairn/t/run", "awaitingInput"),
+                ("cairn://p/cairn/t/run", "running"),
+                ("cairn://p/cairn/t/run/task/scout", "running"),
             ],
             "{live_only:#?}"
         );

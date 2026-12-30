@@ -355,8 +355,8 @@ fn the_machine_credential_writes_only_a_message() {
         "cairn://p/cairn/5949/messages",
         "cairn://p/cairn/5949/1/builder/messages",
         "cairn://p/cairn/5949/1/builder/task/review/messages",
-        "cairn://p/cairn/security/messages",
-        "cairn://p/cairn/security/task/review/messages",
+        "cairn://p/cairn/t/security/messages",
+        "cairn://p/cairn/t/security/task/review/messages",
     ] {
         hold_to_machine_credential(&mut write_request(target, content()))
             .unwrap_or_else(|refusal| panic!("{target}: {refusal}"));
@@ -364,8 +364,8 @@ fn the_machine_credential_writes_only_a_message() {
     for target in [
         "cairn://self-rebuild",
         "cairn://p/cairn/messages",
-        "cairn://p/cairn/security",
-        "cairn://p/cairn/security/db/messages",
+        "cairn://p/cairn/t/security",
+        "cairn://p/cairn/t/security/db/messages",
         "file:src/lib.rs",
     ] {
         assert!(

@@ -42,8 +42,8 @@ fn a_handle_is_relative_only_beneath_a_home_with_batches() {
     for home in [
         "cairn://p/prj/2/1/builder",
         "cairn://p/prj/2/1/builder/task/explore",
-        "cairn://p/prj/devops",
-        "cairn://p/prj/devops/task/explore",
+        "cairn://p/prj/t/devops",
+        "cairn://p/prj/t/devops/task/explore",
     ] {
         assert!(home_has_batches(home), "{home}");
         assert_eq!(
@@ -58,7 +58,7 @@ fn a_handle_is_relative_only_beneath_a_home_with_batches() {
     }
     for home in [
         "cairn://p/prj/services/svc-1",
-        "cairn://p/prj/devops/services/monitor",
+        "cairn://p/prj/t/devops/services/monitor",
     ] {
         assert!(!home_has_batches(home), "{home}");
         assert_eq!(
@@ -159,7 +159,7 @@ async fn cancellation_request_survives_until_report_without_relabelling_success(
     ));
     insert(db, &row).await.unwrap();
     insert(db, &running("captured")).await.unwrap();
-    let by = "cairn://p/cairn/execution (reason: stuck placement)";
+    let by = "cairn://p/cairn/t/execution (reason: stuck placement)";
     let first = cairn_core::runs::batches::DurableCancel {
         by: by.into(),
         at_ms: 0,

@@ -14,8 +14,8 @@ use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::authority::{self as store, GrantEndReason, GrantEnding};
 use std::sync::Arc;
 
-const OWNER_HOME: &str = "cairn://p/pk/owner";
-const OTHER_HOME: &str = "cairn://p/pk/other";
+const OWNER_HOME: &str = "cairn://p/pk/t/owner";
+const OTHER_HOME: &str = "cairn://p/pk/t/other";
 
 async fn fixture(name: &str) -> Arc<LocalDb> {
     let db = cairn_core_base::storage::migrated_test_db(name).await;

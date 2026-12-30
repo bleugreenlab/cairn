@@ -441,13 +441,7 @@ pub fn waiting_uris(waiting: Vec<String>) -> Result<Vec<String>, String> {
                 "Waiting URI {uri} must name a canonical issue or thread"
             ));
         }
-        if resource.to_uri() != uri {
-            return Err(format!(
-                "Waiting URI must be canonical: {}",
-                resource.to_uri()
-            ));
-        }
-        canonical.push(uri);
+        canonical.push(resource.to_uri());
     }
     canonical.sort();
     canonical.dedup();
@@ -561,7 +555,7 @@ async fn identical_open_filing(
                     && contribution.wake_destination == home
                     && card.member_request_ids.contains(&contribution.request_id)
                     && contribution.rationale == rationale
-                    && contribution.waiting.as_slice() == waiting
+                    && same_addresses(&contribution.waiting, waiting)
                     && contribution.normalized_target.get("filing") == Some(filing)
                 {
                     return Ok(Some((contribution.request_id, contribution.id)));
@@ -573,6 +567,15 @@ async fn identical_open_filing(
         }
         offset += 200;
     }
+}
+
+fn same_addresses(stored: &[String], asked: &[String]) -> bool {
+    let canonical = |uris: &[String]| {
+        uris.iter()
+            .map(|uri| cairn_uri::canonicalize_uri_identity(uri))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    canonical(stored) == canonical(asked)
 }
 
 fn text_target(kind: RequestKind, target: Option<Value>) -> Result<Option<String>, String> {

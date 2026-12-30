@@ -76,7 +76,7 @@ async fn seed_messages(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO messages(id, channel_type, channel_id, sender_run_id, sender_name, content,
                               created_at)
-           VALUES ('m-direct', 'direct', NULL, 'run-a', 'cairn://p/proj/alpha',
+           VALUES ('m-direct', 'direct', NULL, 'run-a', 'cairn://p/proj/t/alpha',
                    'the quokkarine plan', 1796000000);
          INSERT INTO message_recipients(message_id, position, recipient_job_id, created_at)
            VALUES ('m-direct', 0, 'job-b', 1796000000), ('m-direct', 1, 'job-c', 1796000000);
@@ -84,7 +84,7 @@ async fn seed_messages(db: &LocalDb) {
                               created_at)
            VALUES ('m-issue', 'issue', 'proj/7', NULL, 'system', 'quokkarine started working',
                    1796000001),
-                  ('m-thread', 'thread', 'th-b', 'run-a', 'cairn://p/proj/alpha',
+                  ('m-thread', 'thread', 'th-b', 'run-a', 'cairn://p/proj/t/alpha',
                    'quokkarine thread note', 1796000002),
                   ('m-cadence', 'thread', 'th-d', NULL, 'main cadence',
                    'quokkarine cadence notice', 1796000003);",
@@ -207,7 +207,7 @@ async fn messages_are_found_from_every_party_and_address_themselves() {
     );
     assert_eq!(
         direct.title,
-        "from cairn://p/proj/alpha to cairn://p/proj/beta, cairn://p/proj/7/1/builder"
+        "from cairn://p/proj/t/alpha to cairn://p/proj/t/beta, cairn://p/proj/7/1/builder"
     );
     assert_eq!(direct.thread_id.as_deref(), Some("th-b"));
     let issue_notice = meta(index, "message:m-issue").await;

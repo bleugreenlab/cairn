@@ -448,7 +448,7 @@ async fn a_thread_or_its_task_cancels_another_threads_child_batch_across_project
         cancel_through_write_with_reason(&orch, Some(caller), &target, false, reason)
             .await
             .unwrap_or_else(|refusal| panic!("{refusal}"));
-        let principal = "cairn://p/other/execution";
+        let principal = "cairn://p/other/t/execution";
         let expected_by = match reason {
             Some(reason) => format!("{principal} (reason: {reason})"),
             None => principal.to_owned(),

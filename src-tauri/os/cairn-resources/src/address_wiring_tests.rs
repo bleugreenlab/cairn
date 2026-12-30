@@ -137,25 +137,25 @@ async fn record_reads_issue_their_declared_key_steps() {
         ),
         (
             ResourceKind::Thread,
-            "cairn://p/proj/harness",
+            "cairn://p/proj/t/harness",
             vec![&THREAD_TOP_LEVEL_BY_NAME],
             None,
         ),
         (
             ResourceKind::Thread,
-            "cairn://p/proj/harness/refusals",
+            "cairn://p/proj/t/harness/refusals",
             vec![&THREAD_TOP_LEVEL_BY_NAME, &THREAD_CHILD_BY_NAME],
             None,
         ),
         (
             ResourceKind::Thread,
-            "cairn://p/proj/formerly",
+            "cairn://p/proj/t/formerly",
             vec![&THREAD_TOP_LEVEL_BY_NAME, &THREAD_TOP_LEVEL_ALIAS],
             None,
         ),
         (
             ResourceKind::ThreadQuestion,
-            "cairn://p/proj/harness/questions/q-1",
+            "cairn://p/proj/t/harness/questions/q-1",
             vec![
                 &THREAD_TOP_LEVEL_BY_NAME,
                 &THREAD_SESSION_JOB,
@@ -165,13 +165,13 @@ async fn record_reads_issue_their_declared_key_steps() {
         ),
         (
             ResourceKind::ThreadService,
-            "cairn://p/proj/harness/services/tutor?format=json",
+            "cairn://p/proj/t/harness/services/tutor?format=json",
             vec![&THREAD_TOP_LEVEL_BY_NAME, &THREAD_SERVICE_HEAD],
             Some("\"v\": 2"),
         ),
         (
             ResourceKind::ThreadService,
-            "cairn://p/proj/harness/services/tutor?version=1&format=json",
+            "cairn://p/proj/t/harness/services/tutor?version=1&format=json",
             vec![&THREAD_TOP_LEVEL_BY_NAME, &THREAD_SERVICE_BY_VERSION],
             Some("\"v\": 1"),
         ),
@@ -298,7 +298,7 @@ async fn status_providers_use_current_versions_generations_and_event_dates() {
 
     let orch = seeded().await;
     let proposer = serde_json::to_string(&PrincipalRef::Agent {
-        node: "cairn://p/proj/harness".into(),
+        node: "cairn://p/proj/t/harness".into(),
         run_id: None,
     })
     .unwrap();
@@ -342,8 +342,8 @@ async fn status_providers_use_current_versions_generations_and_event_dates() {
         "cairn://requests/18?status",
         "cairn://requests/legacy-command?status",
         "cairn://p/proj/7?status",
-        "cairn://p/proj/harness/artifact?status",
-        "cairn://p/proj/formerly/artifact?status"
+        "cairn://p/proj/t/harness/artifact?status",
+        "cairn://p/proj/t/formerly/artifact?status"
     ], "include_bodies": true });
     let result = handle_read_batch(&orch, &request).await;
     let reply: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
@@ -470,8 +470,8 @@ async fn status_reads_stored_provenance_without_rendering_bodies() {
     let mut request = request();
     request.tool = "read_batch".into();
     request.payload = serde_json::json!({"include_bodies":true,"paths":[
-        "cairn://p/proj/performance/batches/159?status",
-        "cairn://p/proj/formerly/batches/specimen?status",
+        "cairn://p/proj/t/performance/batches/159?status",
+        "cairn://p/proj/t/formerly/batches/specimen?status",
         "cairn://p/proj/7/1/builder/batches/specimen?status",
         "cairn://p/proj/7/1/builder/batches/2?status",
         "cairn://p/proj/7/1/builder/task/outer/task/inner/calls/4?status",
@@ -490,9 +490,9 @@ async fn status_reads_stored_provenance_without_rendering_bodies() {
         "cairn://posts/71/comments/80?status",
         "cairn://p/proj/7/1/builder/task/outer/task/inner/calls/6?status",
         "cairn://p/proj/7/1/builder/batches/3?status",
-        "cairn://p/proj/performance/batches/legacy-detached?status",
+        "cairn://p/proj/t/performance/batches/legacy-detached?status",
         "cairn://p/proj/7/1/builder/batches/legacy-detached?status",
-        "cairn://p/proj/performance/batches/unpublished?status",
+        "cairn://p/proj/t/performance/batches/unpublished?status",
         "cairn://p/proj/messages/18?status",
         "cairn://p/proj/messages/20?status"
     ]});
