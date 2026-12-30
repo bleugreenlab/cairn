@@ -22,6 +22,9 @@ pub struct AccountManager {
     org_token_cache: Mutex<OrgTokenCache>,
     api_config: crate::api::ApiConfig,
     tokens: Arc<dyn AccountTokens>,
+    // WHY: held while the row and its token change together, so a renewal answered late
+    // cannot undo a sign-out or a sign-in. Taken before `refresh_handle`, never after it.
+    changing: Arc<Mutex<()>>,
 }
 
 struct RefreshHandle {
@@ -43,6 +46,7 @@ impl AccountManager {
             org_token_cache: Mutex::new(OrgTokenCache::new()),
             api_config: crate::api::ApiConfig::default(),
             tokens: Arc::new(NoTokens),
+            changing: Arc::new(Mutex::new(())),
         }
     }
 
@@ -60,6 +64,7 @@ impl AccountManager {
         user_email: &str,
         orgs_json: Option<&str>,
     ) -> Result<AccountConnection, String> {
+        let _changing = self.changing.lock().await;
         self.org_token_cache.lock().await.clear();
 
         let claims = super::jwt::decode_jwt_claims(jwt).or_else(|_| {
@@ -125,6 +130,7 @@ impl AccountManager {
     }
 
     pub async fn disconnect(&self) -> Result<(), String> {
+        let _changing = self.changing.lock().await;
         // WHY: with the store unreadable the token can be neither revoked on the server nor deleted
         // here, so signing out would only look done.
         let jwt = current_jwt(&self.db, &*self.tokens)
@@ -210,7 +216,10 @@ impl AccountManager {
         let emitter = self.emitter.clone();
         let api_config = self.api_config.clone();
         let tokens = self.tokens.clone();
-        cairn_common::task::spawn(refresh_loop(db, tokens, emitter, cancel_rx, api_config));
+        let changing = self.changing.clone();
+        cairn_common::task::spawn(refresh_loop(
+            db, tokens, emitter, changing, cancel_rx, api_config,
+        ));
     }
 
     pub async fn start_refresh_if_connected(&self) {
@@ -243,20 +252,14 @@ fn announce_change(emitter: &dyn EventEmitter, action: &str) {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Renewal {
-    Renewed,
+    Renewed(StoredToken),
     Refused,
     Failed,
 }
 
-async fn renew(
-    client: &reqwest::Client,
-    api_config: &crate::api::ApiConfig,
-    tokens: &dyn AccountTokens,
-    device_id: &str,
-    jwt: &str,
-) -> Renewal {
+async fn renew(client: &reqwest::Client, api_config: &crate::api::ApiConfig, jwt: &str) -> Renewal {
     let failed = |reason: String| {
         log::warn!("Account JWT refresh failed: {reason}");
         Renewal::Failed
@@ -291,17 +294,10 @@ async fn renew(
     let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at)
         .map(|at| at.timestamp())
         .unwrap_or_else(|_| chrono::Utc::now().timestamp() + 3600);
-    let renewed = StoredToken {
+    Renewal::Renewed(StoredToken {
         token: token.to_string(),
         expires_at: Some(expires_at),
-    };
-    match tokens.save(TokenKind::Account, device_id, &renewed) {
-        Ok(()) => {
-            log::info!("Account JWT refreshed successfully");
-            Renewal::Renewed
-        }
-        Err(e) => failed(format!("the new JWT was not saved: {e}")),
-    }
+    })
 }
 
 // WHY: a proxy or a half-finished deployment can answer 404 too, so only the API's own words say
@@ -317,18 +313,39 @@ fn refuses_renewal(status: reqwest::StatusCode, body: &str) -> bool {
 
 async fn settle_renewal(
     db: &DbState,
+    tokens: &dyn AccountTokens,
     emitter: &dyn EventEmitter,
-    device_id: &str,
+    changing: &Mutex<()>,
+    (device_id, jwt): (&str, &str),
     refusals: &mut u32,
     renewal: Renewal,
 ) {
+    let _changing = changing.lock().await;
+    if renewal != Renewal::Failed {
+        match account_token(db, tokens).await {
+            Ok(Some((device, held))) if device == device_id && held.token == jwt => {}
+            Ok(_) => {
+                *refusals = 0;
+                return;
+            }
+            Err(e) => {
+                log::warn!("Account refresh: the JWT cannot be read yet: {e}");
+                return;
+            }
+        }
+    }
     let required = match renewal {
         Renewal::Failed => {
             *refusals = 0;
             return;
         }
-        Renewal::Renewed => {
+        Renewal::Renewed(renewed) => {
             *refusals = 0;
+            if let Err(e) = tokens.save(TokenKind::Account, device_id, &renewed) {
+                log::warn!("Account JWT refresh failed: the new JWT was not saved: {e}");
+                return;
+            }
+            log::info!("Account JWT refreshed successfully");
             false
         }
         Renewal::Refused => {
@@ -381,6 +398,7 @@ async fn refresh_loop(
     db: Arc<DbState>,
     tokens: Arc<dyn AccountTokens>,
     emitter: Arc<dyn EventEmitter>,
+    changing: Arc<Mutex<()>>,
     mut cancel_rx: watch::Receiver<bool>,
     api_config: crate::api::ApiConfig,
 ) {
@@ -444,8 +462,17 @@ async fn refresh_loop(
             time_until_expiry / 60
         );
 
-        let renewal = renew(&client, &api_config, &*tokens, &device_id, &jwt).await;
-        settle_renewal(&db, &*emitter, &device_id, &mut refusals, renewal).await;
+        let renewal = renew(&client, &api_config, &jwt).await;
+        settle_renewal(
+            &db,
+            &*tokens,
+            &*emitter,
+            &changing,
+            (&device_id, &jwt),
+            &mut refusals,
+            renewal,
+        )
+        .await;
     }
 }
 
@@ -828,6 +855,7 @@ mod tests {
             db.clone(),
             tokens.clone(),
             emitter,
+            Arc::default(),
             cancelled,
             api,
         ));
@@ -883,8 +911,21 @@ mod tests {
         }
 
         async fn attempt(&mut self, api: &crate::api::ApiConfig) {
-            let renewal = renew(cairn_tls::client(), api, &self.tokens, "d", "held").await;
-            settle_renewal(&self.db, &self.emitter, "d", &mut self.refusals, renewal).await;
+            let renewal = renew(cairn_tls::client(), api, "held").await;
+            self.settle(renewal).await;
+        }
+
+        async fn settle(&mut self, renewal: Renewal) {
+            settle_renewal(
+                &self.db,
+                &self.tokens,
+                &self.emitter,
+                &Mutex::new(()),
+                ("d", "held"),
+                &mut self.refusals,
+                renewal,
+            )
+            .await;
         }
 
         async fn asked_at(&self) -> Option<i64> {
@@ -968,6 +1009,51 @@ mod tests {
         assert!(asked.is_some());
         renewing.attempt(&unavailable).await;
         assert_eq!(renewing.asked_at().await, asked);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_answered_after_the_account_changed_changes_nothing() {
+        let answers = [
+            (401, "{}"),
+            (
+                200,
+                r#"{"token":"renewed-late","expires_at":"2099-01-01T00:00:00Z"}"#,
+            ),
+        ];
+        for (status, body) in answers {
+            for signed_out in [false, true] {
+                let mut renewing =
+                    Renewing::start(&format!("account-overtaken-{status}-{signed_out}.db")).await;
+                renewing.refusals = MAX_REFUSALS - 1;
+                let api = answering(status, body).await;
+                let late = renew(cairn_tls::client(), &api, "held").await;
+                assert!(late != Renewal::Failed);
+                if signed_out {
+                    renewing
+                        .tokens
+                        .forget_except(TokenKind::Account, None)
+                        .unwrap();
+                    delete_account(&renewing.db).await.unwrap();
+                } else {
+                    renewing
+                        .tokens
+                        .save(TokenKind::Account, "d", &stored("signed-in-again", 3600))
+                        .unwrap();
+                }
+                renewing.settle(late).await;
+                let held = renewing.tokens.load(TokenKind::Account, "d").unwrap();
+                assert_eq!(
+                    held.map(|held| held.token).as_deref(),
+                    (!signed_out).then_some("signed-in-again"),
+                    "{status}"
+                );
+                if !signed_out {
+                    assert_eq!(renewing.asked_at().await, None);
+                }
+                assert_eq!(renewing.refusals, 0);
+                assert!(renewing.events().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

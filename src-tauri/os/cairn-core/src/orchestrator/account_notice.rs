@@ -20,7 +20,7 @@ impl HoldSource for AccountSignInNotice {
             .map(|asked_at| Hold {
                 id: format!("sign-in:{asked_at}"),
                 project_id: None,
-                reason: "Your Cairn account needs signing in again".into(),
+                reason: "Your Cairn account's sign-in expired".into(),
                 expected_release: None,
                 override_label: Some("Open account".into()),
                 source_uri: None,
