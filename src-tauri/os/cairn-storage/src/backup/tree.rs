@@ -117,6 +117,7 @@ pub struct TreeOptions {
     pub large_threshold: u64,
     pub segment_target: u64,
     pub hash_threads: usize,
+    pub caller_verifies_moved_mtimes: bool,
 }
 
 impl Default for TreeOptions {
@@ -125,6 +126,7 @@ impl Default for TreeOptions {
             large_threshold: 8 * 1024 * 1024,
             segment_target: 64 * 1024 * 1024,
             hash_threads: 2,
+            caller_verifies_moved_mtimes: false,
         }
     }
 }
@@ -148,9 +150,10 @@ fn changed(file: &ListedFile, why: &str) -> BackupError {
     BackupError::SourceChanged(format!("{} {why}", file.path))
 }
 
-fn still_listed(file: &ListedFile) -> Result<(), BackupError> {
+fn still_listed(file: &ListedFile, options: TreeOptions) -> Result<(), BackupError> {
     let metadata = std::fs::metadata(&file.abs).map_err(|_| changed(file, "vanished"))?;
-    if metadata.len() != file.size || mtime_ns(&metadata) != file.mtime_ns {
+    let moved = mtime_ns(&metadata) != file.mtime_ns;
+    if metadata.len() != file.size || (moved && !options.caller_verifies_moved_mtimes) {
         return Err(changed(file, "changed after it was listed"));
     }
     Ok(())
@@ -160,8 +163,8 @@ fn cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
     cancel.as_ref().is_some_and(|cancel| *cancel.borrow())
 }
 
-fn hash_file(file: &ListedFile) -> Result<String, BackupError> {
-    still_listed(file)?;
+fn hash_file(file: &ListedFile, options: TreeOptions) -> Result<String, BackupError> {
+    still_listed(file, options)?;
     let mut input = std::fs::File::open(&file.abs).map_err(|_| changed(file, "vanished"))?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
@@ -177,7 +180,7 @@ fn hash_file(file: &ListedFile) -> Result<String, BackupError> {
     if read_total != file.size {
         return Err(changed(file, "changed size while it was read"));
     }
-    still_listed(file)?;
+    still_listed(file, options)?;
     Ok(format!("{:x}", digest.finalize()))
 }
 
@@ -318,7 +321,7 @@ fn small_pass(
         if cancelled(cancel) {
             return Err(BackupError::Interrupted);
         }
-        still_listed(&file)?;
+        still_listed(&file, options)?;
         let content = std::fs::read(&file.abs).map_err(|_| changed(&file, "vanished"))?;
         if content.len() as u64 != file.size {
             return Err(changed(&file, "changed size while it was read"));
@@ -389,7 +392,7 @@ pub async fn upload_tree(
 
     let hashed: Vec<Result<(ListedFile, String), BackupError>> =
         futures_util::stream::iter(large.into_iter().map(|file| async move {
-            tokio::task::spawn_blocking(move || hash_file(&file).map(|sha| (file, sha)))
+            tokio::task::spawn_blocking(move || hash_file(&file, options).map(|sha| (file, sha)))
                 .await
                 .map_err(|panic| BackupError::Io(format!("hashing panicked: {panic}")))?
         }))

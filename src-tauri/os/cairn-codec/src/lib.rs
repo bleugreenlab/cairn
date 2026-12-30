@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod diff;
+pub mod object_file;
 pub mod objects;
 mod pack_index;
 pub mod packfile;

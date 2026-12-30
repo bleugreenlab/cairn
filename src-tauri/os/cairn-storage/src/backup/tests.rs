@@ -207,7 +207,91 @@ fn options() -> TreeOptions {
         large_threshold: 64 * 1024,
         segment_target: 16 * 1024,
         hash_threads: 2,
+        caller_verifies_moved_mtimes: false,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_mtime_is_refused_unless_the_caller_verifies_it() {
+    let s3 = MockS3::start().await;
+    let backend = s3.backend(MockS3::small_part_options());
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let staging = temp.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    write(&source, "small", &noise(3000, 1));
+    write(&source, "large", &noise(200 * 1024, 2));
+    let keys = TreeKeys::new("root/");
+    let verified = TreeOptions {
+        caller_verifies_moved_mtimes: true,
+        ..options()
+    };
+    let upload = |files: Vec<ListedFile>, previous: Option<Index>, options: TreeOptions| {
+        let (backend, keys, staging) = (&backend, &keys, &staging);
+        async move {
+            tree::upload_tree(
+                backend,
+                keys,
+                files,
+                previous.as_ref(),
+                staging,
+                options,
+                None,
+            )
+            .await
+        }
+    };
+    let first = upload(listed(&source), None, options()).await.unwrap();
+
+    for path in ["small", "large"] {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(source.join(path))
+            .unwrap();
+        let mut touched = file.metadata().unwrap().modified().unwrap();
+        let mut touch = || {
+            touched += std::time::Duration::from_secs(60);
+            file.set_times(std::fs::FileTimes::new().set_modified(touched))
+                .unwrap();
+        };
+        touch();
+        let files = listed(&source);
+        touch();
+
+        let error = upload(files.clone(), Some(first.index.clone()), options())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BackupError::SourceChanged(_)),
+            "{path}: {error}"
+        );
+
+        s3.clear_requests();
+        let report = upload(files.clone(), Some(first.index.clone()), verified)
+            .await
+            .unwrap();
+        assert_eq!(report.new_files, 0, "{path}");
+        assert!(s3.written_keys().is_empty(), "{:?}", s3.requests());
+        let (entry, before) = (&report.index.entries[path], &first.index.entries[path]);
+        assert_eq!(
+            (&entry.sha256, &entry.location),
+            (&before.sha256, &before.location)
+        );
+        let listing = files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(entry.mtime_ns, listing.mtime_ns, "{path}");
+    }
+
+    let files = listed(&source);
+    write(&source, "small", &noise(2000, 1));
+    let error = upload(files.clone(), Some(Index::default()), verified)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BackupError::SourceChanged(_)), "{error}");
+    std::fs::remove_file(source.join("small")).unwrap();
+    let error = upload(files, Some(Index::default()), verified)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BackupError::SourceChanged(_)), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

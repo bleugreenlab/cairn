@@ -407,15 +407,98 @@ fn pack_inventory(layout: &StoreLayout) -> Result<Vec<ListedFile>, BackupError> 
     stat_immutable(files)
 }
 
-fn check_scan(files: &[ListedFile]) -> Result<(), BackupError> {
-    for file in files {
-        let metadata = std::fs::metadata(&file.abs)
-            .map_err(|_| BackupError::SourceChanged(format!("{} vanished", file.path)))?;
-        if metadata.len() != file.size || tree::mtime_ns(&metadata) != file.mtime_ns {
-            return Err(BackupError::SourceChanged(format!("{} changed", file.path)));
+// WHY: Git moves the mtime of an object file it would otherwise rewrite, so a moved
+// mtime alone is not a change. Keeping the earliest listed mtime leaves the move
+// visible to `check_scan`, which reads the bytes.
+fn keep_first_listing(earlier: &[ListedFile], later: &mut [ListedFile]) -> Result<(), BackupError> {
+    for first in earlier {
+        let Ok(index) = later.binary_search_by(|file| file.path.cmp(&first.path)) else {
+            return Err(BackupError::SourceChanged(format!(
+                "Git pack entry {} vanished during the scan",
+                first.path
+            )));
+        };
+        if later[index].size != first.size {
+            return Err(BackupError::SourceChanged(format!(
+                "Git pack entry {} changed size during the scan",
+                first.path
+            )));
         }
+        later[index].mtime_ns = first.mtime_ns;
     }
     Ok(())
+}
+
+fn check_present(file: &ListedFile) -> Result<std::fs::Metadata, BackupError> {
+    let metadata = std::fs::metadata(&file.abs)
+        .map_err(|_| BackupError::SourceChanged(format!("{} vanished", file.path)))?;
+    if metadata.len() != file.size {
+        return Err(BackupError::SourceChanged(format!(
+            "{} changed size",
+            file.path
+        )));
+    }
+    Ok(metadata)
+}
+
+struct HashingReader<R> {
+    inner: R,
+    digest: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.digest.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Freshened {
+    files: u64,
+    bytes: u64,
+}
+
+fn check_scan(files: &[ListedFile], index: &Index) -> Result<Freshened, BackupError> {
+    let mut freshened = Freshened::default();
+    for file in files {
+        let metadata = check_present(file)?;
+        if tree::mtime_ns(&metadata) == file.mtime_ns {
+            continue;
+        }
+        if !holds_indexed_git_bytes(file, index)? {
+            return Err(BackupError::SourceChanged(format!("{} changed", file.path)));
+        }
+        freshened.files += 1;
+        freshened.bytes += file.size;
+    }
+    Ok(freshened)
+}
+
+// WHY: the index hash alone would accept bytes altered between the listing and the
+// upload's read, because the upload hashed the altered bytes. The checksum in the file's
+// name rejects them.
+fn holds_indexed_git_bytes(file: &ListedFile, index: &Index) -> Result<bool, BackupError> {
+    let (Some(objects_path), Some(entry)) = (
+        file.path.strip_prefix("git/objects/"),
+        index.entries.get(&file.path),
+    ) else {
+        return Ok(false);
+    };
+    let input = std::fs::File::open(&file.abs)
+        .map_err(|_| BackupError::SourceChanged(format!("{} vanished", file.path)))?;
+    let mut reader = std::io::BufReader::with_capacity(
+        1024 * 1024,
+        HashingReader {
+            inner: input,
+            digest: Sha256::new(),
+        },
+    );
+    let intact =
+        cairn_codec::object_file::matches_named_checksum(objects_path, file.size, &mut reader)?;
+    let sha256 = format!("{:x}", reader.into_inner().digest.finalize());
+    Ok(intact && sha256 == entry.sha256)
 }
 
 fn captured_op_heads(state: &[(String, PathBuf)]) -> Vec<String> {
@@ -567,8 +650,8 @@ async fn capture(
     let (state, immutable) = tokio::task::spawn_blocking(move || {
         let _reader = scan_reader;
         let state = stage_state(&state_dir, state)?;
-        let packs_before = pack_inventory(&layout_for)?;
-        check_scan(&initial_packs)?;
+        let mut packs_before = pack_inventory(&layout_for)?;
+        keep_first_listing(&initial_packs, &mut packs_before)?;
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(hook) = &hook {
             hook("scan", &layout_for.store);
@@ -578,21 +661,8 @@ async fn capture(
             #[cfg(any(test, feature = "test-utils"))]
             hook.as_ref(),
         )?;
-        let packs_after = pack_inventory(&layout_for)?;
-        for before in &packs_before {
-            let after = packs_after
-                .binary_search_by(|file| file.path.cmp(&before.path))
-                .ok()
-                .map(|index| &packs_after[index]);
-            if !after
-                .is_some_and(|file| file.size == before.size && file.mtime_ns == before.mtime_ns)
-            {
-                return Err(BackupError::SourceChanged(format!(
-                    "Git pack entry {} changed or vanished during loose object enumeration",
-                    before.path
-                )));
-            }
-        }
+        let mut packs_after = pack_inventory(&layout_for)?;
+        keep_first_listing(&packs_before, &mut packs_after)?;
         let additions = packs_after.len() - packs_before.len();
         let mut included = 0;
         for entry in &packs_after {
@@ -627,7 +697,7 @@ async fn capture(
         }
         files.extend(packs_before);
         files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        Ok((state, files))
+        Ok::<_, BackupError>((state, files))
     })
     .await
     .map_err(join_error)??;
@@ -928,8 +998,7 @@ impl JjJob {
                 let previous = previous.clone();
                 let cancel = ctx.cancel.clone();
                 let segments = segments.clone();
-                #[cfg(any(test, feature = "test-utils"))]
-                let layout = layout.clone();
+                let store = layout.store.clone();
                 let reader = captured.reader.clone();
                 #[cfg(any(test, feature = "test-utils"))]
                 let hook = CAPTURE_HOOK.try_with(Clone::clone).ok();
@@ -942,7 +1011,10 @@ impl JjJob {
                         files.clone(),
                         previous.as_ref(),
                         &segments,
-                        TreeOptions::default(),
+                        TreeOptions {
+                            caller_verifies_moved_mtimes: true,
+                            ..TreeOptions::default()
+                        },
                         Some(cancel),
                     )
                     .await;
@@ -950,10 +1022,27 @@ impl JjJob {
                         let _reader = reader;
                         #[cfg(any(test, feature = "test-utils"))]
                         if let Some(hook) = hook {
-                            hook("uploaded", &layout.store);
+                            hook("uploaded", &store);
                         }
-                        check_scan(&files)?;
-                        uploaded
+                        let uploaded = match uploaded {
+                            Ok(uploaded) => uploaded,
+                            Err(error) => {
+                                for file in &files {
+                                    check_present(file)?;
+                                }
+                                return Err(error);
+                            }
+                        };
+                        let freshened = check_scan(&files, &uploaded.index)?;
+                        if freshened.files > 0 {
+                            log::info!(
+                                "backup: jj validation for {} re-read {} freshened Git files ({} bytes) and found them unchanged",
+                                store.display(),
+                                freshened.files,
+                                freshened.bytes
+                            );
+                        }
+                        Ok(uploaded)
                     })
                     .await
                     .map_err(|error| BackupError::Io(format!("checking jj scan: {error}")))?
@@ -1491,6 +1580,84 @@ fn jj_mutable_walk_keeps_heads_and_stops_at_deadline() {
         capture_state(&layout, Instant::now() + CUT_BUDGET, None),
         Err(BackupError::Io(message)) if message.contains("byte limit")
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn a_moved_mtime_passes_only_on_intact_git_bytes_the_index_records() {
+    let temp = tempfile::tempdir().unwrap();
+    cairn_vcs::jj::testing::git(temp.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(temp.path().join("file"), "content").unwrap();
+    cairn_vcs::jj::testing::git(temp.path(), &["hash-object", "-w", "file"]);
+    let objects = temp.path().join(".git/objects");
+    let mut loose = Vec::new();
+    walk_filtered(&objects, "git/objects", &mut loose, None, &|path, dir| {
+        dir || classify(path) == FileClass::Immutable
+    })
+    .unwrap();
+    assert_eq!(loose.len(), 1);
+    let (git_path, source) = loose.remove(0);
+    let original = std::fs::read(&source).unwrap();
+    let mut altered = original.clone();
+    let last = altered.len() - 1;
+    altered[last] = altered[last].wrapping_add(1);
+    let abs = temp.path().join("probe");
+
+    let check = |path: &str, bytes: &[u8], indexed: &[u8], moved: bool| {
+        std::fs::write(&abs, bytes).unwrap();
+        let mtime_ns = tree::mtime_ns(&std::fs::metadata(&abs).unwrap());
+        let file = ListedFile {
+            path: path.into(),
+            abs: abs.clone(),
+            size: original.len() as u64,
+            mtime_ns: mtime_ns - i64::from(moved),
+        };
+        let entry = tree::IndexEntry {
+            size: file.size,
+            mtime_ns: file.mtime_ns,
+            sha256: sha256_hex(indexed),
+            location: tree::Location::Blob { key: "key".into() },
+        };
+        let index = Index {
+            entries: BTreeMap::from([(file.path.clone(), entry)]),
+        };
+        check_scan(&[file], &index)
+    };
+    assert_eq!(
+        check(&git_path, &original, &original, false).unwrap(),
+        Freshened::default()
+    );
+    assert_eq!(
+        check(&git_path, &original, &original, true).unwrap(),
+        Freshened {
+            files: 1,
+            bytes: original.len() as u64
+        }
+    );
+    for (case, result) in [
+        (
+            "altered after the upload",
+            check(&git_path, &altered, &original, true),
+        ),
+        (
+            "altered before the upload",
+            check(&git_path, &altered, &altered, true),
+        ),
+        (
+            "uploaded altered, then put back",
+            check(&git_path, &original, &altered, true),
+        ),
+        (
+            "not a Git object",
+            check("jj/repo/op_store/views/aa", &original, &original, true),
+        ),
+        ("resized", check(&git_path, b"short", &original, false)),
+    ] {
+        assert!(
+            matches!(result, Err(BackupError::SourceChanged(_))),
+            "{case}: {result:?}"
+        );
+    }
 }
 
 #[cfg(test)]
