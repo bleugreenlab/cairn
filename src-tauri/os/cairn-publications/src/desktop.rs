@@ -6,8 +6,8 @@ use cairn_db::storage::publications::{
 use futures_util::{FutureExt as _, StreamExt as _};
 use std::collections::BTreeSet;
 
-use crate::config::project_settings::{DesktopBuilder, DesktopPublishSettings};
-use crate::messages::queued::DeliveryUrgency;
+use cairn_core::config::project_settings::{DesktopBuilder, DesktopPublishSettings};
+use cairn_core::messages::queued::DeliveryUrgency;
 
 const LEG_SCRIPT: &str = "scripts/desktop-release-leg.ts";
 
@@ -261,18 +261,18 @@ pub(super) async fn deliver_notice(
     let found = db
         .write(move |conn| {
             let uri = uri.clone();
-            Box::pin(
-                async move { crate::threads::resolve_parent_thread_uri_conn(conn, &uri).await },
-            )
+            Box::pin(async move {
+                cairn_core::threads::resolve_parent_thread_uri_conn(conn, &uri).await
+            })
         })
         .await
         .map_err(|error| error.to_string())?;
     let (thread_id, _, _) =
         found.ok_or_else(|| format!("publish.desktop.notify names no thread: {thread}"))?;
-    let job = crate::threads::ensure_thread_session(&db, &thread_id).await?;
+    let job = cairn_core::threads::ensure_thread_session(&db, &thread_id).await?;
     let (orch, content, key) = (orch.clone(), content.to_string(), key.to_string());
     tokio::task::spawn_blocking(move || {
-        crate::messages::delivery::queue_system_direct_once_to_job(
+        cairn_core::messages::delivery::queue_system_direct_once_to_job(
             &orch, &job, &content, urgency, &key,
         )
     })
@@ -1511,7 +1511,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let orch = crate::orchestrator::attention_delivery::testing::test_orchestrator(db);
+        let orch =
+            cairn_core::internal::orchestrator::attention_delivery::testing::test_orchestrator(db);
         let key = "desktop-release:act-1:aarch64-apple-darwin:sign:failed";
         for _ in 0..2 {
             deliver_notice(
@@ -1530,9 +1531,7 @@ mod tests {
             .local
             .query_opt(
                 "SELECT COUNT(*) FROM messages WHERE id = ?1",
-                (crate::messages::delivery::system_direct_once_message_id(
-                    key,
-                ),),
+                (cairn_core::messages::delivery::system_direct_once_message_id(key),),
                 |row| row.i64(0),
             )
             .await
@@ -1578,7 +1577,7 @@ mod tests {
 
     #[test]
     fn a_notify_only_publish_desktop_gives_a_rehearsal_its_recipient_and_no_release() {
-        let (settings, _) = crate::config::project_settings::parse_project_settings(
+        let (settings, _) = cairn_core::config::project_settings::parse_project_settings(
             "publish:\n  desktop:\n    notify: cairn://p/cairn/devops\n",
         )
         .unwrap();

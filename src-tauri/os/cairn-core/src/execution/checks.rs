@@ -51,7 +51,7 @@ pub mod requests;
 pub mod write_wave;
 
 use board::{wave_status_notify, WaveProgress, WaveStage};
-pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
+pub(crate) use board::{CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
 use cairn_checks::check_placement::{
     configuration_error, unknown_executor_name_warning, unmet_placement,
 };
@@ -101,7 +101,6 @@ pub(crate) use planning::record_suppressed_check;
 pub(crate) use planning::review_placement_occupancy;
 pub(crate) use planning::run_planned_checks_selected;
 pub(crate) use planning::run_planned_checks_with_board;
-pub(crate) use planning::submit_planned_check;
 pub(crate) use planning::submit_regeneration_lease;
 pub(crate) use planning::submit_turn_end_check_with_compile_gate;
 pub use planning::BranchAdvance;

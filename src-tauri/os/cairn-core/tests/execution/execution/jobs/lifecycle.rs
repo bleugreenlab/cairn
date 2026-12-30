@@ -4901,7 +4901,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_resolution_during_preparation_leaves_no_run_it_did_not_see() {
+        use cairn_core::execution::jobs::persistence::{insert_launch_run, RunInsert};
         use cairn_core::execution::jobs::JobPreparation;
+        use cairn_core::internal::orchestrator::OpeningVerdict;
 
         let Some((_project, orch)) = job_about_to_prepare("prepare-resolved").await else {
             return;
@@ -4933,6 +4935,55 @@ mod tests {
             assert_eq!(
                 count("SELECT COUNT(*) FROM turns WHERE job_id='j'").await,
                 0
+            );
+            reset().await;
+        }
+
+        for status in ["running", "complete"] {
+            db.execute("UPDATE jobs SET status = ?1 WHERE id = 'j'", (status,))
+                .await
+                .unwrap();
+            let resolver = orch.clone();
+            let resolved = std::sync::atomic::AtomicBool::new(false);
+            let resolves_once_wanted = move || {
+                if resolved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return OpeningVerdict::Withdrawn;
+                }
+                let orch = resolver.clone();
+                std::thread::spawn(move || {
+                    cairn_core::internal::orchestrator::lifecycle::stop_job_for_resolution(
+                        &orch,
+                        "j",
+                        cairn_core::transitions::Resolution::Closed,
+                    )
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+                OpeningVerdict::Wanted
+            };
+            let inserted = insert_launch_run(
+                db.clone(),
+                RunInsert {
+                    run_id: format!("resolved-while-{status}"),
+                    issue_id: Some("i".into()),
+                    project_id: Some("p".into()),
+                    job_id: Some("j".into()),
+                    status: "starting".into(),
+                    session_id: None,
+                    started_at: None,
+                    created_at: 1,
+                    updated_at: 1,
+                    start_mode: None,
+                    warn_existing_active: true,
+                },
+                Arc::new(resolves_once_wanted),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                inserted, None,
+                "resolved between the verdict and the insert while {status}"
             );
             reset().await;
         }

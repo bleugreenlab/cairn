@@ -2348,6 +2348,10 @@ impl Orchestrator {
         self.surfaces.pr.as_ref()
     }
 
+    pub fn publications(&self) -> &dyn crate::publication_port::PublicationPort {
+        self.surfaces.publications.as_ref()
+    }
+
     pub fn upstream(&self) -> &dyn crate::upstream::UpstreamPort {
         self.surfaces.upstream.as_ref()
     }
@@ -3849,7 +3853,7 @@ impl Orchestrator {
     pub fn spawn_publications_boot(&self) {
         let orch = self.clone();
         cairn_common::task::spawn(async move {
-            crate::publications::boot(&orch).await;
+            orch.publications().boot(&orch).await;
         });
     }
 

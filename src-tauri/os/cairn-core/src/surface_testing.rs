@@ -17,6 +17,7 @@ use crate::merge_requests::{
 use crate::models::{ActionRun, PrCache};
 use crate::models::{BranchTarget, Continuity};
 use crate::orchestrator::Orchestrator;
+use crate::publication_port::{PublicationPort, StartRequest};
 use crate::resource_support::testing::ResourceTripwire;
 use crate::routes::TriggerClause;
 use crate::search_port::{IssueMatches, SearchPort};
@@ -53,6 +54,7 @@ pub fn tripwires() -> SurfacePorts {
         resources: Arc::new(ResourceTripwire),
         callbacks: Arc::new(CallbackTripwire),
         pr: Arc::new(PrTripwire),
+        publications: Arc::new(PublicationTripwire),
         search: Arc::new(SearchTripwire),
         upstream: Arc::new(UpstreamTripwire),
     }
@@ -84,6 +86,7 @@ pub(crate) fn tripped(surface: &str, method: &str) -> ! {
 
 struct CallbackTripwire;
 struct PrTripwire;
+struct PublicationTripwire;
 struct SearchTripwire;
 struct UpstreamTripwire;
 
@@ -209,6 +212,31 @@ impl UpstreamPort for UpstreamTripwire {
         _: Option<&'a ConfigRevision>,
     ) -> BoxFuture<'a, Result<(String, ConfigRevision), String>> {
         tripped("upstream", "requested_check")
+    }
+}
+
+impl PublicationPort for PublicationTripwire {
+    fn boot<'a>(&'a self, _: &'a Orchestrator) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn note_base_advance(&self, _: &Orchestrator, _: &str) {}
+
+    fn start<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: StartRequest,
+    ) -> BoxFuture<'a, Result<cairn_db::storage::publications::Started, String>> {
+        tripped("publication", "start")
+    }
+
+    fn started_by<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<cairn_db::storage::publications::Started>, String>> {
+        tripped("publication", "started_by")
     }
 }
 

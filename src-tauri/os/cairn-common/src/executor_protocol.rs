@@ -12403,6 +12403,11 @@ pub struct LearnedResourceEstimate {
 /// colocated executor it refuses a repository setting that could start a program.
 /// An executor never turns that on, so its git commands and every message keep
 /// the form they had, and an older executor gets nothing wrong.
+///
+/// The runner's fleet selection trait is visible to the crate that places
+/// publication legs. Those legs are submitted through the same check batch path
+/// with the same fields, and no message is built or read differently, so an
+/// older executor receives the publication batches it always did.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

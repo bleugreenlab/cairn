@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: f499abd4037f819ca2b64cfea42d456e5027c643eb03060b54dbcee2c6c95fda
+# inputs-fingerprint: 3b69f4a6bf8ace64ffb5b3cb8d83593d68357cd57f1c95eba8701f8031b916d9
 
 [package]
 name = "cairn-workspace-hack"
@@ -48,6 +48,7 @@ ws-cairn-pages = ["dep:cairn-pages", "cairn-pages/test-utils"]
 ws-cairn-platform = ["dep:cairn-platform", "cairn-platform/test-utils"]
 ws-cairn-pr = ["dep:cairn-pr", "cairn-pr/test-utils"]
 ws-cairn-procmem = ["dep:cairn-procmem", "cairn-procmem/test-utils"]
+ws-cairn-publications = ["dep:cairn-publications", "cairn-publications/test-utils"]
 ws-cairn-resources = ["dep:cairn-resources", "cairn-resources/test-utils"]
 ws-cairn-search = ["dep:cairn-search", "cairn-search/test-utils"]
 ws-cairn-secret-store = ["dep:cairn-secret-store", "cairn-secret-store/test-utils"]
@@ -83,6 +84,7 @@ cairn-pages = { path = "../cairn-pages", optional = true, default-features = fal
 cairn-platform = { path = "../cairn-platform", optional = true, default-features = false }
 cairn-pr = { path = "../cairn-pr", optional = true, default-features = false }
 cairn-procmem = { path = "../cairn-procmem", optional = true, default-features = false }
+cairn-publications = { path = "../cairn-publications", optional = true, default-features = false }
 cairn-resources = { path = "../cairn-resources", optional = true, default-features = false }
 cairn-search = { path = "../cairn-search", optional = true, default-features = false }
 cairn-secret-store = { path = "../cairn-secret-store", optional = true, default-features = false }

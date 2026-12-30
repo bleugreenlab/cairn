@@ -116,7 +116,7 @@ pub trait ActionEffects: Send + Sync {
         &self,
         orch: &Orchestrator,
         project_id: &str,
-        request: crate::publications::StartRequest,
+        request: crate::publication_port::StartRequest,
     ) -> Result<String, String>;
     async fn started_by(
         &self,
@@ -164,7 +164,7 @@ impl ActionEffects for LiveAction {
         &self,
         orch: &Orchestrator,
         project_id: &str,
-        request: crate::publications::StartRequest,
+        request: crate::publication_port::StartRequest,
     ) -> Result<String, String> {
         operator_requests::chain::start_publication(orch, project_id, request).await
     }
@@ -226,7 +226,7 @@ pub async fn perform_action(
                 .await?;
             (commit, action.version.clone())
         };
-        let request = crate::publications::StartRequest {
+        let request = crate::publication_port::StartRequest {
             kind: Some(action.kind.clone()),
             commit: Some(commit),
             version: Some(version),

@@ -2017,6 +2017,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-publications"
+version = "0.14.15"
+dependencies = [
+ "base64 0.22.1",
+ "cairn-checkenv",
+ "cairn-checks",
+ "cairn-common",
+ "cairn-core",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-fleet",
+ "cairn-platform",
+ "cairn-uri",
+ "cairn-vcs",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-resources"
 version = "0.14.15"
 dependencies = [
@@ -2048,6 +2074,7 @@ dependencies = [
  "cairn-platform",
  "cairn-pr",
  "cairn-procmem",
+ "cairn-publications",
  "cairn-sandbox",
  "cairn-search",
  "cairn-session",
@@ -2532,6 +2559,7 @@ dependencies = [
  "cairn-platform",
  "cairn-pr",
  "cairn-procmem",
+ "cairn-publications",
  "cairn-resources",
  "cairn-search",
  "cairn-secret-store",

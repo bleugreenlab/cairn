@@ -616,11 +616,8 @@ pub use residency_routes::ResidencyRoutesFleetInternal;
 #[doc(hidden)]
 pub use residency_routes::ResidencyRoutesFleetInternal2;
 pub use selection::SelectionFleetExt;
-#[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use selection::SelectionFleetInternal;
-#[cfg(not(any(test, feature = "test-utils")))]
-pub(crate) use selection::SelectionFleetInternal;
 #[cfg(any(test, feature = "test-utils"))]
 pub use testing::TestingFleetExt;
 #[cfg(any(test, feature = "test-utils"))]

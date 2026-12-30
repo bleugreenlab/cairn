@@ -24,7 +24,8 @@ private design reference is `docs/uri-scheme.md`.
 Runtime: `cairn-analytics`, `cairn-attention`, `cairn-channels`, `cairn-checkenv`,
 `cairn-codec`, `cairn-common`, `cairn-config`, `cairn-core`, `cairn-core-base`,
 `cairn-db`, `cairn-fleet`, `cairn-impact`, `cairn-inference`, `cairn-mcp`,
-`cairn-models`, `cairn-packs`, `cairn-platform`, `cairn-pr`, `cairn-symbols`,
+`cairn-models`, `cairn-packs`, `cairn-platform`, `cairn-pr`,
+`cairn-publications`, `cairn-search`, `cairn-symbols`,
 `cairn-tls`, `cairn-tokenize`, `cairn-uri`, `cairn-vcs`, `cairn-web`, and
 `cairn-workflow`.
 Tests additionally use `cairn-exec`, `cairn-object-serve`, `cairn-procmem`,

@@ -648,7 +648,8 @@ enum LaunchInsert {
     Undecided,
 }
 
-pub(super) async fn insert_launch_run(
+#[doc(hidden)]
+pub async fn insert_launch_run(
     db: Arc<LocalDb>,
     input: RunInsert,
     verdict: Arc<dyn Fn() -> OpeningVerdict + Send + Sync>,
@@ -658,6 +659,17 @@ pub(super) async fn insert_launch_run(
             .write(|conn| {
                 let (input, verdict) = (input.clone(), verdict.clone());
                 Box::pin(async move {
+                    // WHY: `BEGIN CONCURRENT` takes its snapshot at the first statement. Read before
+                    // it, the verdict could miss a resolution whose commit the snapshot includes, and
+                    // the shared job row would not conflict.
+                    let mut rows = conn
+                        .query(
+                            "SELECT status FROM jobs WHERE id = ?1",
+                            params![input.job_id.as_deref()],
+                        )
+                        .await?;
+                    rows.next().await?;
+                    drop(rows);
                     // WHY: an undecided attempt writes nothing, or its retries could keep aborting
                     // the resolution it waits for.
                     match verdict() {

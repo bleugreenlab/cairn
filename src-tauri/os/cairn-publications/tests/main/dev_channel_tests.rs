@@ -1,6 +1,5 @@
-use cairn_core::publications::{
-    dev_version, validate_desktop_release, StartRequest, DESKTOP_RELEASE,
-};
+use cairn_core::internal::publication_port::{dev_version, StartRequest};
+use cairn_publications::{validate_desktop_release, DESKTOP_RELEASE};
 
 #[test]
 fn the_dev_version_is_the_next_patch_numbered_by_first_parent_count() {

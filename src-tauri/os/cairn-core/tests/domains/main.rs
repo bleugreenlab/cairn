@@ -46,7 +46,6 @@ mod notifications;
 mod notify;
 mod project_services;
 mod projects;
-mod publications;
 #[cfg(target_os = "macos")]
 mod rebuilds;
 mod resource_notices;

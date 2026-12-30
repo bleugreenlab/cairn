@@ -1,7 +1,8 @@
 use cairn_core::internal::env;
-use cairn_core::publications::{
+use cairn_core::internal::publication_port::StartRequest;
+use cairn_publications::{
     desktop, live_targets_at, merge_starts_a_publication, new_publication, requeue_request,
-    require_on_default_branch, validate, Publication, StartRequest, DESKTOP_RELEASE,
+    require_on_default_branch, validate, Publication, DESKTOP_RELEASE,
 };
 
 #[test]

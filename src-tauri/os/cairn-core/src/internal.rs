@@ -36,6 +36,14 @@ pub mod authorization {
 
 pub mod operator_requests {
     pub use crate::operator_requests::*;
+
+    pub async fn default_version_landed(
+        orch: &crate::orchestrator::Orchestrator,
+        project_id: &str,
+    ) -> Result<(String, Option<i64>), String> {
+        crate::operator_requests::fenced_command::declared::default_version_landed(orch, project_id)
+            .await
+    }
 }
 
 pub mod build_center {
@@ -81,6 +89,23 @@ pub mod env {
 
 pub mod execution {
     pub use crate::execution::*;
+
+    pub async fn seal_workspace_command(
+        orch: &crate::orchestrator::Orchestrator,
+        db: &cairn_core_base::storage::LocalDb,
+        project_id: &str,
+        object_repository: &std::path::Path,
+        commit: &str,
+    ) -> Result<Option<cairn_common::executor_protocol::WorkspaceCheckConfig>, String> {
+        crate::execution::checks::seal_workspace_command(
+            orch,
+            db,
+            project_id,
+            object_repository,
+            commit,
+        )
+        .await
+    }
 
     pub async fn observed_lint_verdict_conn(
         conn: &cairn_core_base::storage::TrackedConnection,
@@ -143,6 +168,14 @@ pub mod notify {
 pub mod orchestrator {
     pub use crate::orchestrator::settings::sandbox_deny_read_paths;
     pub use crate::orchestrator::*;
+
+    pub fn announce_stored_status(projection: &str, project_id: &str) {
+        crate::orchestrator::stored_status_announcements::announce(projection, project_id);
+    }
+}
+
+pub mod publication_port {
+    pub use crate::publication_port::*;
 }
 
 pub mod search_port {

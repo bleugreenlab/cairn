@@ -60,6 +60,7 @@ cairn-db = { path = "../cairn-db" }
 cairn-mcp = { path = "../cairn-mcp" }
 cairn-pages = { path = "../cairn-pages" }
 cairn-pr = { path = "../cairn-pr" }
+cairn-publications = { path = "../cairn-publications" }
 cairn-search = { path = "../cairn-search" }
 cairn-upstream = { path = "../cairn-upstream" }
 

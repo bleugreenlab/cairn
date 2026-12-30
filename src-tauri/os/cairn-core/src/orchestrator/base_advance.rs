@@ -2903,7 +2903,7 @@ pub(crate) async fn follow_base_advance(
             base_branch.to_string(),
             cairn_checks::main_cadence::Trigger::Merge,
         );
-        crate::publications::note_base_advance(orch, project_id);
+        orch.publications().note_base_advance(orch, project_id);
         crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(orch, db, project_id, repo_path, base_branch)
             .await;
@@ -3236,7 +3236,7 @@ pub async fn reconcile_default_advance_with_budget(
         .await;
         // WHY: Publication resolves the default bookmark immediately, so notifying before the
         // import and reconcile races it against the previous commit.
-        crate::publications::note_base_advance(orch, project_id);
+        orch.publications().note_base_advance(orch, project_id);
         crate::projects::impact::note_base_advance(orch, project_id, &repo_path, &effective_branch);
         let search = orch.search();
         search.note_base_advance(orch, project_id, &repo_path, &effective_branch);

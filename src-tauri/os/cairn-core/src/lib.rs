@@ -34,7 +34,6 @@ pub mod pressure;
 pub mod previews;
 pub mod project_notice;
 pub mod projects;
-pub mod publications;
 pub mod storage_settings;
 // WHY: the detached rebuild consumer and its kernel trust checks are macOS-only;
 // Linux keeps the reader only for fixture tests and never dispatches it.
@@ -125,6 +124,7 @@ mod node_segments;
 mod notify;
 mod orchestrator;
 mod project_services;
+mod publication_port;
 #[doc(hidden)]
 pub mod resource_notices;
 mod resource_support;

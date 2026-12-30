@@ -981,7 +981,7 @@ fn dev_version_in(store: &Path, commit: &str) -> Result<String, String> {
         .trim()
         .parse()
         .map_err(|error| format!("git rev-list --count at {}: {error}", short(commit)))?;
-    crate::publications::dev_version(&base, count)
+    crate::publication_port::dev_version(&base, count)
         .map_err(|error| format!("package.json at {}: {error}", short(commit)))
 }
 

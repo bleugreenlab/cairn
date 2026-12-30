@@ -5703,7 +5703,7 @@ mod chain_processor {
     use cairn_common::requests::{
         DeclaredAct, DeclaredLands, DeclaredPublish, DeclaredThen, FencedCommandAct, ThenList,
     };
-    use cairn_core::publications::StartRequest;
+    use cairn_core::internal::publication_port::StartRequest;
 
     fn bump() -> FencedCommandAct {
         bump_then(ThenList(vec![DeclaredThen::Rebuild]))

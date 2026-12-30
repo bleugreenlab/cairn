@@ -1,7 +1,7 @@
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::publications::{
+use cairn_publications::{
     leg_log_path, platform_status, Publication, PublicationLeg, RELEASE_PLATFORMS,
 };
 use cairn_uri::{

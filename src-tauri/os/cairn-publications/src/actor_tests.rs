@@ -1,4 +1,10 @@
 mod actor {
+    use crate::testing::{plan, *};
+    use crate::{
+        desktop, new_publication, now_ms, now_unix_ms, requeue_request, Actor, LegPlacer,
+        ProjectContext, SettleWatch, DESKTOP_RELEASE, PUBLISHER_SETTLE, PUBLISH_DID_NOT_SUCCEED,
+        PUBLISH_RECORDED_NO_DIGEST,
+    };
     use cairn_checks::failure::CheckExecutionFailure;
     use cairn_common::executor_protocol::PublicationCustody;
     use cairn_common::executor_protocol::{
@@ -8,8 +14,7 @@ mod actor {
     use cairn_core::execution::checks::{PlannedCheckBatchOutcome, PlannedCheckRequest};
     use cairn_core::execution::wire::CheckResourceIdentityInput;
     use cairn_core::internal::fleet::KnownMachinePlatform;
-    use cairn_core::publications::testing::{plan, *};
-    use cairn_core::publications::*;
+    use cairn_core::internal::publication_port::StartRequest;
     use cairn_core::runs::batches::checks::CheckExecResult;
     use cairn_core_base::storage::LocalDb;
     use cairn_db::storage::publications::{self as ledger, LegAsset, LegUpdate, NewPublication};

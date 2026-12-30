@@ -7,8 +7,8 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::execution::checks::{BatchProgress, CheckPhaseStatus};
-use crate::security::{RedactionPolicy, Sanitizer};
+use cairn_checks::board::{BatchProgress, CheckPhaseStatus};
+use cairn_core::security::{RedactionPolicy, Sanitizer};
 use cairn_core_base::storage::LocalDb;
 
 use super::plan::LEG_RESULT_MARKER;

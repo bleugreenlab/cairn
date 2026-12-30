@@ -1,9 +1,12 @@
 #[doc(hidden)]
 pub mod desktop;
+mod host;
 pub mod plan;
 mod progress;
 
-use crate::fleet::SelectionFleetInternal as _;
+pub use host::PublicationsHost;
+
+use cairn_core::internal::fleet::SelectionFleetInternal as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,17 +17,21 @@ use cairn_common::executor_protocol::{CellOwnerRef, ExecutorSelector, Publicatio
 use cairn_db::storage::publications::{self as ledger, LegAsset, LegUpdate, NewPublication};
 use serde_json::Value;
 
-use crate::config::project_settings::CheckResourceClass;
-use crate::execution::cache::InfraScopes;
-use crate::execution::checks::{
-    seal_workspace_command, submit_planned_check, CheckExecutionFailure, PlannedCheckBatchItem,
-    PlannedCheckBatchOutcome, PlannedCheckRequest,
+use cairn_checks::failure::CheckExecutionFailure;
+use cairn_common::wire_vocabulary::CellPriority;
+use cairn_core::config::project_settings::CheckResourceClass;
+use cairn_core::execution::cache::InfraScopes;
+use cairn_core::execution::checks::planning::submit_planned_check;
+use cairn_core::execution::checks::{
+    PlannedCheckBatchItem, PlannedCheckBatchOutcome, PlannedCheckRequest,
 };
-use crate::execution::wire::CheckResourceIdentityInput;
-use crate::fleet::{CellPriority, KnownMachinePlatform};
-use crate::orchestrator::Orchestrator;
-use crate::runs::batches::checks::CheckExecResult;
-use crate::security::RedactionPolicy;
+use cairn_core::execution::wire::CheckResourceIdentityInput;
+use cairn_core::internal::execution::seal_workspace_command;
+use cairn_core::internal::fleet::KnownMachinePlatform;
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::publication_port::{is_release_version, StartRequest};
+use cairn_core::runs::batches::checks::CheckExecResult;
+use cairn_core::security::RedactionPolicy;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use plan::{LegVerdict, TargetSpec, ALL_TARGETS};
 
@@ -46,37 +53,6 @@ const BUILD_TIMEOUT_MS: u64 = 4 * 60 * 60 * 1000;
 const SHORT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 const LEG_SCRIPT: &str = "scripts/publish-leg.ts";
 const PINNED_TOOLS: &[&str] = &["codex", "claude"];
-
-#[derive(Debug, Clone, Default)]
-pub struct StartRequest {
-    pub kind: Option<String>,
-    pub commit: Option<String>,
-    pub force: Vec<String>,
-    pub tool: Option<String>,
-    pub requested_by: Option<String>,
-    pub trigger: String,
-    pub version: Option<String>,
-    pub act_id: Option<String>,
-    pub rehearsal: bool,
-    pub start_key: Option<String>,
-    pub channel: Option<String>,
-}
-
-pub fn dev_version(base: &str, first_parent_count: u64) -> Result<String, String> {
-    if !is_release_version(base) {
-        return Err(format!("the base version must be X.Y.Z, not `{base}`"));
-    }
-    let mut parts = base.split('.').map(|part| part.parse::<u64>());
-    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(format!("the base version `{base}` does not parse"));
-    };
-    Ok(format!(
-        "{major}.{minor}.{}-dev.{first_parent_count}",
-        patch + 1
-    ))
-}
 
 pub fn is_dev_version(version: &str) -> bool {
     version.split_once("-dev.").is_some_and(|(core, number)| {
@@ -200,16 +176,6 @@ pub fn validate_desktop_release(request: &StartRequest) -> Result<(), String> {
     Ok(())
 }
 
-pub fn is_release_version(version: &str) -> bool {
-    let parts: Vec<&str> = version.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && (part.len() == 1 || !part.starts_with('0'))
-        })
-}
-
 pub async fn start(
     orch: &Orchestrator,
     project_id: &str,
@@ -325,8 +291,8 @@ async fn record_start(
 
 fn announce_settled(kind: &str, project_id: &str) {
     if kind == DESKTOP_RELEASE {
-        crate::orchestrator::stored_status_announcements::announce(
-            crate::notifications::PROJECTION,
+        cairn_core::internal::orchestrator::announce_stored_status(
+            cairn_core::notifications::PROJECTION,
             project_id,
         );
     }
@@ -404,11 +370,11 @@ pub fn require_on_default_branch(
 async fn config_source(
     orch: &Orchestrator,
     project_id: &str,
-) -> Result<crate::config::project_source_context::ProjectSourceContext, String> {
+) -> Result<cairn_core::config::project_source_context::ProjectSourceContext, String> {
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    crate::config::project_source_context::ProjectSourceContext::load_in(
+    cairn_core::config::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         project_id,
@@ -419,7 +385,7 @@ async fn config_source(
 
 #[doc(hidden)]
 pub async fn live_targets_at(
-    config: crate::config::project_source_context::ProjectSourceContext,
+    config: cairn_core::config::project_source_context::ProjectSourceContext,
     store_dir: &std::path::Path,
     commit: &str,
 ) -> Result<Vec<String>, String> {
@@ -432,17 +398,17 @@ pub async fn live_targets_at(
 }
 
 async fn publish_settings_at(
-    config: crate::config::project_source_context::ProjectSourceContext,
+    config: cairn_core::config::project_source_context::ProjectSourceContext,
     store_dir: &std::path::Path,
     commit: &str,
-) -> Result<Option<crate::config::project_settings::PublishSettings>, String> {
+) -> Result<Option<cairn_core::config::project_settings::PublishSettings>, String> {
     let (store_dir, commit) = (store_dir.to_path_buf(), commit.to_string());
     let bytes = tokio::task::spawn_blocking(move || {
-        crate::config::project_source::resolve(
+        cairn_core::config::project_source::resolve(
             &config.source(),
-            crate::config::project_source::Revision::At {
+            cairn_core::config::project_source::Revision::At {
                 commit: &commit,
-                reader: &crate::config::tree_readers::ObjectRepoTree {
+                reader: &cairn_core::config::tree_readers::ObjectRepoTree {
                     repo: store_dir.clone(),
                 },
             },
@@ -457,7 +423,7 @@ async fn publish_settings_at(
     };
     let content = String::from_utf8(bytes)
         .map_err(|error| format!("the commit's .cairn/config.yaml is not UTF-8: {error}"))?;
-    let (settings, _) = crate::config::project_settings::parse_project_settings(&content)
+    let (settings, _) = cairn_core::config::project_settings::parse_project_settings(&content)
         .map_err(|error| format!("the commit's .cairn/config.yaml does not load: {error}"))?;
     Ok(settings.publish)
 }
@@ -481,7 +447,7 @@ async fn start_on_merge(orch: &Orchestrator, project_id: &str) -> Result<(), Str
         return Ok(());
     }
     let config = config_source(orch, project_id).await?;
-    if crate::config::project_settings::untrusted_checkout(&config.source()).is_some() {
+    if cairn_core::config::project_settings::untrusted_checkout(&config.source()).is_some() {
         return Ok(());
     }
     let commit = resolve_commit(&context, None).await?;
@@ -611,10 +577,7 @@ async fn watch_release_lag(orch: &Orchestrator, project_id: &str) -> Result<(), 
         return Ok(());
     };
     let (version, landed_ms) =
-        crate::operator_requests::fenced_command::declared::default_version_landed(
-            orch, project_id,
-        )
-        .await?;
+        cairn_core::internal::operator_requests::default_version_landed(orch, project_id).await?;
     let (released, in_flight) = ledger::version_release_state(&orch.db.local, project_id, &version)
         .await
         .map_err(|error| error.to_string())?;
@@ -631,7 +594,7 @@ async fn watch_release_lag(orch: &Orchestrator, project_id: &str) -> Result<(), 
         project_id,
         &thread,
         &notice,
-        crate::messages::queued::DeliveryUrgency::Queue,
+        cairn_core::messages::queued::DeliveryUrgency::Queue,
         &format!("desktop-release-lag:{project_id}:{version}"),
     )
     .await
@@ -1667,7 +1630,7 @@ async fn place_leg(
         received,
         done,
     ));
-    let board = crate::execution::checks::CheckStatusBoard::observed(
+    let board = cairn_checks::board::CheckStatusBoard::observed(
         &name,
         Arc::new(move |event| {
             let _ = events.send(event);
@@ -1677,8 +1640,8 @@ async fn place_leg(
     let outcome = actor
         .placer
         .place(PlannedCheckRequest {
-            producer: crate::execution::checks::CheckProducer::new(
-                crate::execution::checks::CheckConsumer::Requested,
+            producer: cairn_core::execution::checks::CheckProducer::new(
+                cairn_core::execution::checks::CheckConsumer::Requested,
                 &owner_key,
             ),
             project_id: context.project_id.clone(),
@@ -1806,7 +1769,7 @@ async fn place_leg(
         text.push('\n');
     }
     let mut body = output;
-    crate::security::Sanitizer::structural(&actor.policy).text_in_place(&mut body);
+    cairn_core::security::Sanitizer::structural(&actor.policy).text_in_place(&mut body);
     text.push_str(&body);
     if !text.ends_with('\n') {
         text.push('\n');
@@ -1991,9 +1954,8 @@ async fn publication_project_key(orch: &Orchestrator, publication: &Publication)
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub mod testing {
+#[cfg(test)]
+mod testing {
     use super::*;
 
     pub async fn finish(
@@ -2101,5 +2063,17 @@ pub mod testing {
         }
         .run()
         .await
+    }
+}
+
+#[cfg(test)]
+mod actor_tests;
+
+#[cfg(test)]
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn seal_test_process() {
+        cairn_common::test_seal::seal_process();
+        cairn_checkenv::install_test_identity();
     }
 }

@@ -10,7 +10,7 @@ use super::fenced_command::declared;
 use super::registry::{self, ActorFacts, RequestConsumer};
 use super::{consumer, now, publish};
 use crate::orchestrator::Orchestrator;
-use crate::publications::StartRequest;
+use crate::publication_port::StartRequest;
 
 #[doc(hidden)]
 pub const WINDOW_CLOSED: &str = "the acceptance's chain window closed; accept the rebuild card";
@@ -81,7 +81,7 @@ pub(crate) async fn start_publication(
     project_id: &str,
     request: StartRequest,
 ) -> Result<String, String> {
-    let started = crate::publications::start(orch, project_id, request).await?;
+    let started = orch.publications().start(orch, project_id, request).await?;
     publication_uri(orch, &started.publication).await
 }
 
@@ -89,7 +89,7 @@ pub(crate) async fn started_by(
     orch: &Orchestrator,
     start_key: &str,
 ) -> Result<Option<String>, String> {
-    match crate::publications::started_by(orch, start_key).await? {
+    match orch.publications().started_by(orch, start_key).await? {
         Some(started) => publication_uri(orch, &started.publication).await.map(Some),
         None => Ok(None),
     }

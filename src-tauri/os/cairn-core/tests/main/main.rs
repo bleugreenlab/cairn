@@ -88,6 +88,5 @@ mod web_providers;
 mod authorization;
 mod embeddings;
 mod messages;
-mod publications;
 
 mod backends;

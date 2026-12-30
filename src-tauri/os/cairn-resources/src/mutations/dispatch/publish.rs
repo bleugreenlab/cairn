@@ -1,8 +1,9 @@
 use super::super::{build_failure, payload_str};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::publication_port::StartRequest;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::publications::{self, StartRequest, DESKTOP_RELEASE};
+use cairn_publications::DESKTOP_RELEASE;
 use cairn_uri::{build_project_publication_uri, CairnResource};
 
 const KEYS: &[&str] = &["action", "kind", "commit", "force", "tool"];
@@ -58,7 +59,7 @@ fn start_request(payload: &serde_json::Value) -> Result<StartRequest, String> {
         trigger: "manual".into(),
         ..Default::default()
     };
-    publications::validate(&request)?;
+    cairn_publications::validate(&request)?;
     Ok(request)
 }
 
@@ -126,7 +127,7 @@ pub(super) async fn dispatch(
             "Would start a publication in {project_key} (live for the targets its commit lists in publish.liveTargets, shadow for the rest)"
         )));
     }
-    let started = publications::start(orch, &project_id, start)
+    let started = cairn_publications::start(orch, &project_id, start)
         .await
         .map_err(|error| build_failure(index, item, error))?;
     let uri = build_project_publication_uri(&project_key, &started.publication.id);

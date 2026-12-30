@@ -47,6 +47,7 @@ the dependency versions Cairn ships.
 | [`cairn-export-project`](src-tauri/os/cairn-export-project/README.md) | Standalone offline project history exporter |
 | [`cairn-mcp-server`](src-tauri/os/cairn-mcp-server/README.md) | The tool schema and MCP protocol server over stdio and streamable HTTP |
 | [`cairn-pr`](src-tauri/os/cairn-pr/README.md) | The pull-request host: serves the engine's PR port and starts forge reconciliation |
+| [`cairn-publications`](src-tauri/os/cairn-publications/README.md) | The publication actor for desktop releases, executor builds and tool pins, above the engine; implements its publication port |
 | [`cairn-cmd`](src-tauri/os/cairn-cmd/README.md) | The `cairn` command-line helper agents and scripts use |
 | [`cairn-common`](src-tauri/os/cairn-common/README.md) | Shared contracts and host utilities for resources, authentication, callback and executor protocols, and processes |
 | [`cairn-box-setup`](src-tauri/os/cairn-box-setup/README.md) | Installer-linkable TLS pairing, signed image staging and box approval verification |

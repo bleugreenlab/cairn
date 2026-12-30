@@ -1,8 +1,9 @@
-use crate::execution::checks::CheckExecutionFailure;
-use crate::execution::checks::SubstrateFailureShape;
-use crate::fleet::{KnownMachinePlatform, MachineRole, PlacementWorkClass, PublicationCustody};
-use crate::runs::batches::checks::CheckExecResult;
-use cairn_common::executor_protocol::{PublicationKind, PublishIsolationVerdict};
+use cairn_checks::failure::{CheckExecutionFailure, SubstrateFailureShape};
+use cairn_common::executor_protocol::{
+    MachineRole, PlacementWorkClass, PublicationCustody, PublicationKind, PublishIsolationVerdict,
+};
+use cairn_core::internal::fleet::KnownMachinePlatform;
+use cairn_core::runs::batches::checks::CheckExecResult;
 use serde_json::Value;
 
 // WHY: `scripts/publish-leg.ts` emits this stdout marker.
@@ -487,7 +488,7 @@ mod tests {
             os: os.into(),
             arch: arch.into(),
             toolchains: toolchains.map(|t| t.iter().map(|s| s.to_string()).collect()),
-            role: crate::fleet::MachineRole::General,
+            role: MachineRole::General,
             publish_isolation: None,
             effective_isolation: None,
             publish_kinds: PublicationKind::PUBLISHER_DEFAULT.to_vec(),
@@ -548,7 +549,7 @@ mod tests {
         use cairn_common::executor_protocol::{PublishIsolationEvidence, PublishIsolationVerdict};
         let now = 10_000_000_000;
         let mut publisher = machine("cairn-publish", "linux", "x86_64", Some(&["rust"]));
-        publisher.role = crate::fleet::MachineRole::PublishOnly;
+        publisher.role = MachineRole::PublishOnly;
         let fleet = [
             machine("fedora", "linux", "x86_64", Some(&["rust"])),
             publisher.clone(),
