@@ -56,7 +56,7 @@ pub struct AskExtras {
 async fn forward_source_prompt(orch: &Orchestrator, uri: &str) -> Result<String, String> {
     let not_a_question = || {
         format!(
-            "source takes the canonical URI of a question a child thread of yours asked (cairn://p/PROJECT/YOU/CHILD/questions/q-N, as your Child threads section lists it); {uri} is not one"
+            "source takes the canonical URI of a question a child thread of yours asked (cairn://p/PROJECT/t/YOU/CHILD/questions/q-N, as your Child threads section lists it); {uri} is not one"
         )
     };
     let resource = cairn_uri::parse_uri(uri)

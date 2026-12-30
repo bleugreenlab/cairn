@@ -145,7 +145,7 @@ impl BucketService<'_> {
     ) -> Result<(cairn_common::bucket_place::BucketPlace, String), BucketError> {
         let not_bucket = || {
             BucketError::Invalid(format!(
-                "`{uri}` is not a bucket address: attach cairn://p/<project>/<thread>/buckets/<name>[/<path>]"
+                "`{uri}` is not a bucket address: attach cairn://p/<project>/t/<thread>/buckets/<name>[/<path>]"
             ))
         };
         let resource = cairn_uri::parse_uri(uri).ok_or_else(not_bucket)?;

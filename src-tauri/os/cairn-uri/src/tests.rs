@@ -1150,7 +1150,6 @@ fn retired_camp_addresses_parse_as_nothing_and_never_as_a_thread() {
         );
     }
     assert_eq!(parse_uri("cairn://p/cairn/camps/base"), None);
-    assert!(crate::thread_name::validate_thread_name("camps").is_err());
 }
 
 #[test]
@@ -1452,7 +1451,6 @@ fn project_vcs_family_parses_each_operation_and_rejects_others() {
         assert_eq!(resource.issue_number(), None);
     }
     assert_eq!(parse_uri("cairn://p/cairn/vcs/tree"), None);
-    assert!(crate::thread_name::validate_thread_name("vcs").is_err());
 }
 
 #[test]
@@ -2054,7 +2052,6 @@ fn round_trips_publish_resources_and_refuses_other_shapes() {
     ] {
         assert_eq!(parse_uri(refused), None, "{refused}");
     }
-    assert!(crate::thread_name::validate_thread_name("publish").is_err());
 }
 
 #[test]
@@ -2252,7 +2249,6 @@ fn an_issue_attachment_collection_is_never_read_as_a_node() {
         ResourceKind::ProjectAttachments
     );
     assert!(crate::is_reserved_node_segment("attachments"));
-    assert!(crate::thread_name::validate_thread_name("attachments").is_err());
 }
 
 #[cfg(test)]
@@ -2415,8 +2411,6 @@ fn metrics_addresses_parse_at_project_thread_and_node_level() {
         assert_eq!(parse_uri(uri).unwrap(), node, "{uri}");
     }
     assert_eq!(node.to_uri(), "cairn://p/cairn/1/1/builder/metrics");
-
-    assert!(crate::thread_name::validate_thread_name("metrics").is_err());
 }
 
 #[test]
@@ -2445,10 +2439,6 @@ fn tenet_uris_parse_build_and_keep_a_slug_alias_as_written() {
         assert_eq!(entity.kind(), ResourceKind::ProjectTenet);
         assert_eq!(entity.project_key(), Some("cairn"));
     }
-    assert!(
-        crate::thread_name::validate_thread_name("tenets").is_err(),
-        "a thread named `tenets` would shadow the collection"
-    );
 }
 
 #[test]
@@ -2465,12 +2455,6 @@ fn the_project_audience_parses_builds_routes_by_project_and_reserves_its_segment
     assert_eq!(all.kind(), ResourceKind::ProjectAll);
     assert_eq!(all.project_key(), Some("cairn"));
     assert_eq!(all.issue_number(), None);
-    for name in ["all", "posts", "camps"] {
-        assert!(
-            crate::thread_name::validate_thread_name(name).is_err(),
-            "a thread named `{name}` would shadow a project segment"
-        );
-    }
 }
 
 #[test]
@@ -2485,10 +2469,6 @@ fn the_headlines_uri_parses_builds_and_reserves_its_segment() {
     assert_eq!(headlines.to_uri(), "cairn://p/cairn/headlines");
     assert_eq!(headlines.kind(), ResourceKind::ProjectHeadlines);
     assert_eq!(headlines.project_key(), Some("cairn"));
-    assert!(
-        crate::thread_name::validate_thread_name("headlines").is_err(),
-        "a thread named `headlines` would shadow the project's merged headlines"
-    );
 }
 
 #[test]
@@ -2502,10 +2482,6 @@ fn page_uris_parse_build_and_reserve_their_segment() {
     );
     assert_eq!(index.to_uri(), "cairn://p/cairn/pages");
     assert_eq!(index.kind(), ResourceKind::ProjectPages);
-    assert!(
-        crate::thread_name::validate_thread_name("pages").is_err(),
-        "a thread named `pages` would shadow the project's page index"
-    );
 
     let draft = parse_uri("cairn://p/cairn/12/1/builder/pages/smoke").unwrap();
     assert_eq!(
@@ -2737,7 +2713,6 @@ fn project_notices_uri_has_project_collection_semantics() {
         nearest_ancestor(&notices.to_uri()),
         Some("cairn://p/cairn".into())
     );
-    assert!(crate::thread_name::validate_thread_name("notices").is_err());
     assert!(parse_uri("cairn://p/cairn/notices/extra").is_none());
 }
 
@@ -2904,7 +2879,6 @@ fn retired_merge_queue_address_does_not_parse_as_a_thread() {
     assert!(parse_uri(&format!("{uri}?format=json")).is_none());
     assert!(parse_uri(&format!("{uri}/chat")).is_none());
     assert!(parse_uri("cairn://p/cairn/threads/merge-queue").is_none());
-    assert!(crate::thread_name::validate_thread_name("merge-queue").is_err());
 }
 
 #[test]
@@ -2922,7 +2896,6 @@ fn retired_recipe_addresses_do_not_parse() {
     ] {
         assert_eq!(parse_uri(&retired), None, "{retired}");
     }
-    assert!(crate::thread_name::validate_thread_name("recipes").is_err());
 }
 
 #[test]

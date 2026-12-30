@@ -29,7 +29,7 @@ Readable Markdown surfaces render `$…$` as inline math and `$$…$$` as displa
 
 ## Addresses
 
-Resources live under `cairn://p/{project}`: `/issues`, `/threads`, `/messages`, `/posts`, an issue at `/{number}`, and a node at `/{number}/{exec}/{node}` with `/chat`, `/diff`, `/todos`, `/tasks`, and its artifacts beneath it. `cairn:~/...` resolves against your node, `cairn:@/...` against its project, and `cairn://...` is the workspace. Every resource read returns a short affordance block listing its filters, links, and actions, with the address of its full contract, and `cairn://help` is the complete reference.
+Resources live under `cairn://p/{project}`: `/issues`, `/threads`, `/messages`, `/posts`, a thread at `/t/{thread}` (its child thread at `/t/{thread}/{child}`), an issue at `/{number}`, and a node at `/{number}/{exec}/{node}` with `/chat`, `/diff`, `/todos`, `/tasks`, and its artifacts beneath it. `cairn:~/...` resolves against your node, `cairn:@/...` against its project (`cairn:@/t/{thread}`), and `cairn://...` is the workspace. Every resource read returns a short affordance block listing its filters, links, and actions, with the address of its full contract, and `cairn://help` is the complete reference.
 
 - `cairn://searches/<id>`: a search you ran, kept with its results to page or hand on; `cairn:~/searches` lists yours.
 - `cairn:~/search?sql=`, `cairn:@/search?sql=`, `cairn://search?sql=`: read-only SQL over what search indexes, for your thread or issue, the project, or the workspace (`cairn://help?kind=workspace-search`).

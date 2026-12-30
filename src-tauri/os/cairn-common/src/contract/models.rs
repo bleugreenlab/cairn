@@ -145,7 +145,7 @@ const MODELS_DECIDE_IMAGES: KeySpec = KeySpec::new(
 const MODELS_DECIDE_ADAPTER: KeySpec = KeySpec::new(
     "adapter",
     KeyType::Str,
-    "NAME, or a thread bucket prefix URI `cairn://p/<project>/<thread>/buckets/<bucket>/<prefix>` holding adapter_config.json + adapter_model.safetensors (+ instinct_manifest.json) — the post-context adapter every question is answered under unless it names its own. A URI must be in the calling run's project and a bucket that is not restricted; Cairn stages it on the deployment as `bucket-<sha256[:16]>`, so `bucket-*` names are reserved. Needs an offer declaring supportsPostContextAdapters",
+    "NAME, or a thread bucket prefix URI `cairn://p/<project>/t/<thread>/buckets/<bucket>/<prefix>` holding adapter_config.json + adapter_model.safetensors (+ instinct_manifest.json) — the post-context adapter every question is answered under unless it names its own. A URI must be in the calling run's project and a bucket that is not restricted; Cairn stages it on the deployment as `bucket-<sha256[:16]>`, so `bucket-*` names are reserved. Needs an offer declaring supportsPostContextAdapters",
 );
 
 const MODELS_DECIDE_PROVIDER: KeySpec = KeySpec::new(

@@ -1824,8 +1824,12 @@ checks:
     - src-tauri/source-audits/**
     - src-tauri/verification-specs/**
     - src-tauri/workflow-specs/**
-    # The core-pack portability audit reads every bundled skill file.
-    - src-tauri/packs/core/skills/**
+    # The core-pack portability audit reads every bundled skill file, and the
+    # thread-address audit reads all the text agents are given.
+    - src-tauri/packs/core/**
+    - src-tauri/resources/schemas/**
+    - src-tauri/os/cairn-core/src/agent_process/*.md
+    - .cairn/skills/**
     - src/lib/tauri/**
     - src/**/*.css
     - src/**/*.json

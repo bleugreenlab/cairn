@@ -36,17 +36,16 @@ fn refused<T>(why: impl Into<String>) -> DbResult<T> {
 
 impl Scope<'_> {
     async fn active_thread(&self, raw: &str, role: &str) -> DbResult<String> {
-        let uri = if raw.contains("://") {
-            raw.to_string()
+        let named = if raw.contains("://") {
+            cairn_uri::parse_uri(raw)
+                .as_ref()
+                .and_then(cairn_uri::thread_root)
         } else {
-            format!("cairn://p/{}/{raw}", self.project_key)
+            cairn_uri::parse_thread_mention(&format!("{}/{raw}", self.project_key))
         };
-        let Some((project, home)) = cairn_uri::parse_uri(&uri)
-            .as_ref()
-            .and_then(cairn_uri::thread_root)
-        else {
+        let Some((project, home)) = named else {
             return refused(format!(
-                "{role} `{raw}` is not a thread address; write cairn://p/{}/<thread>",
+                "{role} `{raw}` is not a thread address; write cairn://p/{}/t/<thread>",
                 self.project_key
             ));
         };
@@ -281,7 +280,7 @@ impl Scope<'_> {
             }
             (None, Actor::Operator) => {
                 return refused(format!(
-                    "name the lead thread: lead:\"cairn://p/{}/<thread>\"",
+                    "name the lead thread: lead:\"cairn://p/{}/t/<thread>\"",
                     self.project_key
                 ))
             }

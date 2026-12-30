@@ -416,7 +416,7 @@ pub(crate) async fn read_thread_metrics(
 
 pub(crate) fn read_node_metrics(project: &str) -> String {
     format!(
-        "# Metrics\n\nAn issue's node owns no metrics: a metric is owned by a thread, which reads and is told by it. Read the project's at cairn://p/{project}/metrics, or one thread's at cairn://p/{project}/<thread>/metrics.\n"
+        "# Metrics\n\nAn issue's node owns no metrics: a metric is owned by a thread, which reads and is told by it. Read the project's at cairn://p/{project}/metrics, or one thread's at cairn://p/{project}/t/<thread>/metrics.\n"
     )
 }
 

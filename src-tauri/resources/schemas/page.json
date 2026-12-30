@@ -33,7 +33,7 @@
           "type": "array",
           "items": { "type": "string" },
           "maxItems": 16,
-          "description": "Services the page may call through the bridge's service verb: a project service by its id under .cairn/services/, or its own thread's service by canonical URI (cairn://p/PROJECT/THREAD/services/NAME); none by default"
+          "description": "Services the page may call through the bridge's service verb: a project service by its id under .cairn/services/, or its own thread's service by canonical URI (cairn://p/PROJECT/t/THREAD/services/NAME); none by default"
         }
       },
       "additionalProperties": false,

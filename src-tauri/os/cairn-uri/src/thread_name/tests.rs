@@ -10,9 +10,53 @@ fn validates_thread_names() {
     ] {
         assert!(validate_thread_name(invalid).is_err(), "{invalid}");
     }
-    for reserved in NAMES_NEVER_FLAT_THREADS {
-        assert!(validate_thread_name(reserved).is_err(), "{reserved}");
+    let refused = validate_thread_name("t").unwrap_err();
+    assert!(refused.contains("marks a thread address"), "{refused}");
+    for name in NAMES_NEVER_FLAT_THREADS.iter().filter(|name| **name != "t") {
+        assert_eq!(validate_thread_name(name), Ok(()), "{name}");
+        assert_eq!(
+            validate_child_thread_name(name).is_err(),
+            RESERVED_THREAD_SEGMENTS.contains(name),
+            "{name}"
+        );
     }
+}
+
+#[test]
+fn a_thread_may_share_a_project_resources_name_without_sharing_its_address() {
+    use crate::{is_agent_home, parse_uri, same_home, CairnResource, ThreadHome};
+    for name in ["issues", "metrics", "services", "roadmaps", "pages"] {
+        assert_eq!(validate_thread_name(name), Ok(()), "{name}");
+        let flat = format!("cairn://p/cairn/{name}");
+        let thread = format!("cairn://p/cairn/t/{name}");
+        assert!(!same_home(&flat, &thread), "{name}");
+        assert!(!is_agent_home(&flat) && is_agent_home(&thread), "{name}");
+        assert_eq!(
+            flat_address_notice("CAIRN", &ThreadHome::top(name)),
+            Some(format!(
+                "The thread's address is {thread}; the flat form {flat} resolves to the project resource instead"
+            ))
+        );
+    }
+    assert!(matches!(
+        parse_uri("cairn://p/cairn/issues"),
+        Some(CairnResource::ProjectIssues { .. })
+    ));
+}
+
+#[test]
+fn the_flat_address_notice_follows_the_parser() {
+    use crate::ThreadHome;
+    let notice = |home: ThreadHome| flat_address_notice("cairn", &home);
+    assert_eq!(notice(ThreadHome::top("general")), None);
+    assert_eq!(notice(ThreadHome::nested("general", "issues")), None);
+    let later_noun = notice(ThreadHome::top("example-noun")).unwrap();
+    assert!(later_noun.ends_with("resolves to the project resource instead"));
+    let retired = notice(ThreadHome::top("camps")).unwrap();
+    assert!(
+        retired.ends_with("cairn://p/cairn/camps does not reach it"),
+        "{retired}"
+    );
 }
 
 #[test]

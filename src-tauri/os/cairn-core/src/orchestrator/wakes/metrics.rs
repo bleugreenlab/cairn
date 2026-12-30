@@ -190,7 +190,7 @@ async fn resolve_thread(
         }
         _ => {
             return Err(format!(
-                "`{uri}` is not a thread address; write cairn://p/{project_key}/<thread>"
+                "`{uri}` is not a thread address; write cairn://p/{project_key}/t/<thread>"
             ))
         }
     };
@@ -556,7 +556,7 @@ pub async fn define_metric(
         }
         (Actor::Operator, None) => {
             return Err(
-                "name the owning thread: owner:\"cairn://p/<project>/<thread>\"".to_string(),
+                "name the owning thread: owner:\"cairn://p/<project>/t/<thread>\"".to_string(),
             )
         }
     };

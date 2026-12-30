@@ -645,7 +645,7 @@ async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<St
     }
     let Some((project_id, key)) = &scope.project else {
         return Err(format!(
-            "thread={raw} needs one project in scope; give the thread's URI (cairn://p/PROJECT/{raw})"
+            "thread={raw} needs one project in scope; give the thread's URI (cairn://p/PROJECT/t/{raw})"
         ));
     };
     thread_by_home(db, project_id, key, &cairn_uri::ThreadHome::top(raw)).await
