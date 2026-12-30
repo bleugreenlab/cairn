@@ -594,6 +594,10 @@ async fn repl_funnel_records_history_and_emits_events() {
     use cairn_mcp::repl::send::send_recorded;
     use cairn_mcp::repl_host;
 
+    if cairn_sandbox::skip_without_nested_sandbox("repl_funnel_records_history_and_emits_events") {
+        return;
+    }
+
     let run_id = "run-repl-funnel";
     let emitter = Arc::new(CapturingEmitter::new());
     let (_temp, _db, orch, cwd) = setup_with_emitter(run_id, emitter.clone()).await;
@@ -1034,6 +1038,12 @@ async fn repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace() {
     use cairn_core::internal::execution::repl::{ReplExchangeStatus, ReplOrigin};
     use cairn_mcp::repl::send::send_recorded;
     use cairn_mcp::repl_host::{self, ReplOpenKind};
+
+    if cairn_sandbox::skip_without_nested_sandbox(
+        "repl_stop_keeps_the_transcript_and_resume_starts_an_empty_namespace",
+    ) {
+        return;
+    }
 
     let run_id = "run-repl-resume";
     let (_temp, _db, orch, cwd) = setup(run_id).await;
@@ -1826,6 +1836,12 @@ mod callback_surface {
         use cairn_common::js_call::CellEnvelope;
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
 
+        if cairn_sandbox::skip_without_nested_sandbox(
+            "javascript_run_keeps_numbered_output_whole_and_reports_capture_overflow",
+        ) {
+            return;
+        }
+
         let run_id = "run-javascript-whole-output";
         let (_temp, _db, orch, cwd) = setup(run_id).await;
         let numbered = r#"awk 'BEGIN { for (i=1; i<=100000; i++) printf "row-%06d: data\n", i }'; printf 'test-stderr\n' >&2; exit 7"#;
@@ -1899,6 +1915,12 @@ mod callback_surface {
 
     #[tokio::test]
     async fn javascript_full_seals_a_write_then_admits_independent_branch_and_main_runs() {
+        if cairn_sandbox::skip_without_nested_sandbox(
+            "javascript_full_seals_a_write_then_admits_independent_branch_and_main_runs",
+        ) {
+            return;
+        }
+
         let run_id = "run-javascript-full";
         let (_temp, db, orch, cwd) = setup(run_id).await;
         let source = r#"
