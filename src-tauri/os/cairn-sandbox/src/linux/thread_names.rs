@@ -79,7 +79,6 @@ const _: () = assert!(std::mem::size_of::<AddDescriptor>() == 24);
 pub(super) struct Host {
     pub(super) nvidia: bool,
     pub(super) executor_unit: bool,
-    pub(super) kernel_shortfall: fn() -> Option<&'static str>,
 }
 
 impl Host {
@@ -89,7 +88,6 @@ impl Host {
             nvidia: Path::new(NVIDIA_CONTROL).exists(),
             executor_unit: *EXECUTOR_UNIT
                 .get_or_init(cairn_common::service::this_process_is_the_executor_unit),
-            kernel_shortfall,
         }
     }
 }
@@ -106,7 +104,7 @@ pub(super) fn withheld(policy: &SandboxPolicy, host: Host) -> Option<String> {
     if !host.executor_unit {
         return Some("this process is not the executor's systemd unit".to_string());
     }
-    (host.kernel_shortfall)().map(str::to_string)
+    kernel_shortfall().clone()
 }
 
 pub(super) fn describe(policy: &SandboxPolicy, host: Host) -> String {
@@ -116,53 +114,37 @@ pub(super) fn describe(policy: &SandboxPolicy, host: Host) -> String {
     }
 }
 
-pub(super) const LAUNCHER_UNSUPERVISED: &str =
-    "the command launcher does not carry the thread-name supervisor";
-
-pub(super) fn launcher_loses_supervision(policy: &SandboxPolicy, host: Host) -> bool {
-    withheld(policy, host).is_none()
-}
-
-pub(super) fn describe_launcher(policy: &SandboxPolicy, host: Host) -> String {
-    let reason = withheld(policy, host).unwrap_or_else(|| LAUNCHER_UNSUPERVISED.to_string());
-    format!("refused ({reason})")
-}
-
 // WHY: a filter cannot be removed once installed, so support is learned on a thread that exits, not
 // on the spawn itself. A seccomp filter and no-new-privs both bind only the calling thread.
-fn kernel_shortfall() -> Option<&'static str> {
+fn kernel_shortfall() -> &'static Option<String> {
     static SHORTFALL: OnceLock<Option<String>> = OnceLock::new();
-    SHORTFALL
-        .get_or_init(|| {
-            let probe = std::thread::Builder::new()
-                .name("fence-name-probe".to_string())
-                .spawn(|| {
-                    let filter = naming_filter();
-                    // SAFETY: prctl and seccomp act on this thread only, with a live program.
-                    unsafe {
-                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                            return Err(last_errno());
-                        }
-                        let listener = OwnedFd::from_raw_fd(listen(&filter)?);
-                        wake_on_the_callers_cpu(listener.as_raw_fd())
+    SHORTFALL.get_or_init(|| {
+        let probe = std::thread::Builder::new()
+            .name("fence-name-probe".to_string())
+            .spawn(|| {
+                let filter = naming_filter();
+                // SAFETY: prctl and seccomp act on this thread only, with a live program.
+                unsafe {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(last_errno());
                     }
-                });
-            let measured = match probe {
-                Ok(probe) => probe.join().unwrap_or(Err(libc::EINVAL)),
-                Err(error) => Err(error.raw_os_error().unwrap_or(libc::EAGAIN)),
-            };
-            match measured {
-                Ok(()) => None,
-                Err(libc::EBUSY) => {
-                    Some("an outer fence already supervises this process".to_string())
+                    let listener = OwnedFd::from_raw_fd(listen(&filter)?);
+                    wake_on_the_callers_cpu(listener.as_raw_fd())
                 }
-                Err(errno) => Some(format!(
-                    "the kernel offers no killable, same-CPU seccomp notification (Linux 6.6): {}",
-                    io::Error::from_raw_os_error(errno)
-                )),
-            }
-        })
-        .as_deref()
+            });
+        let measured = match probe {
+            Ok(probe) => probe.join().unwrap_or(Err(libc::EINVAL)),
+            Err(error) => Err(error.raw_os_error().unwrap_or(libc::EAGAIN)),
+        };
+        match measured {
+            Ok(()) => None,
+            Err(libc::EBUSY) => Some("an outer fence already supervises this process".to_string()),
+            Err(errno) => Some(format!(
+                "the kernel offers no killable, same-CPU seccomp notification (Linux 6.6): {}",
+                io::Error::from_raw_os_error(errno)
+            )),
+        }
+    })
 }
 
 fn naming_filter() -> Vec<libc::sock_filter> {

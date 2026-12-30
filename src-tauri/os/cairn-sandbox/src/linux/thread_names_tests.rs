@@ -10,12 +10,11 @@ const REPORT: &str = "report:";
 const EQUIPPED: Host = Host {
     nvidia: true,
     executor_unit: true,
-    kernel_shortfall,
 };
 
 fn skip_without_thread_name_broker(test: &str) -> bool {
     let why = match kernel_shortfall() {
-        Some(reason) => reason.to_string(),
+        Some(reason) => reason.clone(),
         None => match std::fs::OpenOptions::new()
             .write(true)
             .open("/proc/self/comm")

@@ -4,9 +4,6 @@ use std::collections::{HashMap, HashSet};
 const INSTALL: &str = "cairn_build_id::install();";
 const EXAMPLE_INSTALL: &str = "cairn_checkenv::install_checkout_identity(";
 
-// WHY: The setuid launcher shares a package with the executor but does not run checks.
-const NO_IDENTITY_BINARIES: [(&str, &str); 1] = [("cairn-exec-bin", "cairn-command-launcher")];
-
 // WHY: Frozen-input replay must not hash the live checkout.
 const NO_IDENTITY_EXAMPLES: [(&str, &str); 3] = [
     ("cairn-fleet", "execution_placement"),
@@ -104,12 +101,7 @@ fn every_binary_that_reaches_the_identity_installs_it() {
                 package["name"].as_str().unwrap(),
                 target["name"].as_str().unwrap(),
             );
-            let exemptions = if example {
-                NO_IDENTITY_EXAMPLES.as_slice()
-            } else {
-                NO_IDENTITY_BINARIES.as_slice()
-            };
-            if exemptions.contains(&identity) {
+            if example && NO_IDENTITY_EXAMPLES.contains(&identity) {
                 assert!(
                     !source.contains(EXAMPLE_INSTALL) && !source.contains(INSTALL),
                     "{name} must not install an implementation identity"
@@ -129,10 +121,10 @@ fn every_binary_that_reaches_the_identity_installs_it() {
          (a binary calls `{INSTALL}`, an example `{EXAMPLE_INSTALL}env!(\"CARGO_MANIFEST_DIR\"))`): \
          {missing:?}"
     );
-    for expected in NO_IDENTITY_EXAMPLES.into_iter().chain(NO_IDENTITY_BINARIES) {
+    for expected in NO_IDENTITY_EXAMPLES {
         assert!(
             exempted.contains(&expected),
-            "{expected:?} was not visited as a target reaching cairn-checkenv"
+            "{expected:?} was not visited as an example reaching cairn-checkenv"
         );
     }
     for expected in [

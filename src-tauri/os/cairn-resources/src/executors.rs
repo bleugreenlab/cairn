@@ -8515,8 +8515,6 @@ fn render_node_profile(capabilities: &ExecutorCapabilities) -> String {
             profile.command.uid,
             if active {
                 "active"
-            } else if profile.command_launcher {
-                "unverified: dedicated workloads are refused"
             } else {
                 "provisioned but NOT active: agent commands still run as the executor account"
             }

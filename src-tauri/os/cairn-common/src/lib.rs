@@ -19,8 +19,6 @@ pub mod check_slice;
 pub mod child_test;
 pub mod claude_stores;
 pub mod colocated_executor;
-#[cfg(target_os = "linux")]
-pub mod command_launcher;
 pub mod companion_protocol;
 pub mod conflict_scaffolding;
 pub mod contract;

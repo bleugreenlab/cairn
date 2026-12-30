@@ -14,7 +14,6 @@ const RUN_USER: &str = "/run/user";
 #[derive(Debug, Clone)]
 pub(crate) enum RuntimeMask {
     NotNeeded,
-    NothingToHide,
     Masked(Mask),
     Unavailable(String),
 }
@@ -23,7 +22,6 @@ impl RuntimeMask {
     pub(crate) fn summary(&self) -> String {
         match self {
             Self::NotNeeded => "not-needed".to_string(),
-            Self::NothingToHide => "nothing-to-hide".to_string(),
             Self::Masked(mask) => format!(
                 "masked=[{}]",
                 mask.roots
@@ -35,37 +33,16 @@ impl RuntimeMask {
             Self::Unavailable(reason) => format!("unavailable ({reason})"),
         }
     }
-
-    pub(super) fn into_required_roots(self) -> io::Result<Vec<PathBuf>> {
-        match self {
-            Self::NotNeeded | Self::NothingToHide => Ok(Vec::new()),
-            Self::Masked(mask) => Ok(mask.roots),
-            Self::Unavailable(reason) => Err(io::Error::other(format!(
-                "the user runtime directory cannot be hidden from this command: {reason}"
-            ))),
-        }
-    }
 }
 
 pub(crate) fn host() -> &'static RuntimeMask {
     static HOST: OnceLock<RuntimeMask> = OnceLock::new();
-    HOST.get_or_init(measure_host)
-}
-
-fn measure_host() -> RuntimeMask {
-    detect(
-        super::kernel_abi(),
-        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
-    )
-}
-
-// WHY: the first login creates /run/user, and a probe can fail for a passing reason, so neither
-// answer outlives the launch that asked.
-pub(super) fn at_launch() -> RuntimeMask {
-    match host() {
-        RuntimeMask::NothingToHide | RuntimeMask::Unavailable(_) => measure_host(),
-        settled => settled.clone(),
-    }
+    HOST.get_or_init(|| {
+        detect(
+            super::kernel_abi(),
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        )
+    })
 }
 
 pub(crate) fn runtime_dir() -> Option<PathBuf> {
@@ -91,10 +68,6 @@ pub(super) fn bucket_runtime_mask() -> io::Result<Option<Mask>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    bucket_mask_for_roots(roots)
-}
-
-fn bucket_mask_for_roots(roots: Vec<PathBuf>) -> io::Result<Option<Mask>> {
     if roots
         .iter()
         .any(|root| Path::new("/run/systemd/resolve").starts_with(root))
@@ -148,10 +121,9 @@ fn detect(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeMask {
     if abi.is_some_and(|abi| abi >= super::RESOLVE_UNIX_ABI) {
         return RuntimeMask::NotNeeded;
     }
-    let runtime = runtime.map(Path::new);
-    let roots = runtime_roots(runtime);
+    let roots = runtime_roots(runtime.map(Path::new));
     if roots.is_empty() {
-        return without_roots(std::iter::once(Path::new(RUN_USER)).chain(runtime));
+        return RuntimeMask::Unavailable(format!("no {RUN_USER} directory exists to hide"));
     }
     let mask = match Mask::new(roots) {
         Ok(mask) => mask,
@@ -160,19 +132,6 @@ fn detect(abi: Option<i32>, runtime: Option<&OsStr>) -> RuntimeMask {
     match mask.probe() {
         Ok(()) => RuntimeMask::Masked(mask),
         Err(reason) => RuntimeMask::Unavailable(reason),
-    }
-}
-
-fn without_roots<'a>(candidates: impl IntoIterator<Item = &'a Path>) -> RuntimeMask {
-    let absent = |path: &Path| {
-        std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    };
-    match candidates.into_iter().find(|path| !absent(path)) {
-        None => RuntimeMask::NothingToHide,
-        Some(path) => RuntimeMask::Unavailable(format!(
-            "{} could not be resolved to a directory",
-            path.display()
-        )),
     }
 }
 
@@ -217,19 +176,10 @@ enum Step {
     NoNewPrivileges,
     CheckIdentity,
     SetDumpable,
-    OpenProjectionDirectory,
-    OpenProjectionFilesystem,
-    SetProjectionMode,
-    CreateProjectionFilesystem,
-    MountProjectionFilesystem,
-    AttachProjectionMount,
-    CloneProjectionTree,
-    SetProjectionAttributes,
-    EnterScratch,
 }
 
 impl Step {
-    const ALL: [Step; 22] = [
+    const ALL: [Step; 13] = [
         Step::ReadCwd,
         Step::Unshare,
         Step::UidMap,
@@ -243,15 +193,6 @@ impl Step {
         Step::NoNewPrivileges,
         Step::CheckIdentity,
         Step::SetDumpable,
-        Step::OpenProjectionDirectory,
-        Step::OpenProjectionFilesystem,
-        Step::SetProjectionMode,
-        Step::CreateProjectionFilesystem,
-        Step::MountProjectionFilesystem,
-        Step::AttachProjectionMount,
-        Step::CloneProjectionTree,
-        Step::SetProjectionAttributes,
-        Step::EnterScratch,
     ];
 
     fn describe(self) -> &'static str {
@@ -269,15 +210,6 @@ impl Step {
             Step::NoNewPrivileges => "set no-new-privileges",
             Step::CheckIdentity => "confirm the workload credentials",
             Step::SetDumpable => "set proc ownership for namespace mapping",
-            Step::OpenProjectionDirectory => "open the projection directory",
-            Step::OpenProjectionFilesystem => "open the projection filesystem context",
-            Step::SetProjectionMode => "configure the projection filesystem mode",
-            Step::CreateProjectionFilesystem => "create the projection filesystem",
-            Step::MountProjectionFilesystem => "create the detached projection mount",
-            Step::AttachProjectionMount => "attach the projection mount",
-            Step::CloneProjectionTree => "clone the projection tree",
-            Step::SetProjectionAttributes => "set the projection mount attributes",
-            Step::EnterScratch => "enter the pinned scratch directory",
         }
     }
 }
@@ -376,20 +308,14 @@ impl Mask {
     }
 
     pub(super) fn install(&self) -> Result<(), Failure> {
-        self.install_view(Some(self), None, None, false)
+        self.install_view(Some(self), None)
     }
 
-    pub(super) fn roots(&self) -> &[PathBuf] {
-        &self.roots
-    }
-
-    // WHY: pre-exec callers use the prepared view without allocating.
+    // WHY: this runs between fork and exec, so it allocates nothing.
     fn install_view(
         &self,
         runtime: Option<&Mask>,
         projection: Option<&ProjectionMask>,
-        scratch: Option<&NodeScratchMount<'_>>,
-        from_command_launcher: bool,
     ) -> Result<(), Failure> {
         let mut cwd = [0 as libc::c_char; libc::PATH_MAX as usize];
         // SAFETY: syscalls on stack data and on C strings this mask owns.
@@ -401,17 +327,9 @@ impl Mask {
             }
             if let Some(projection) = projection {
                 projection.check_identity()?;
-            }
-            let reset_dumpability = projection.is_some() || from_command_launcher;
-            if reset_dumpability {
                 // WHY: changing UID/GID resets dumpability, which controls ownership of the
                 // proc map files. Make the files writable by the child only for map setup.
                 set_dumpable(1)?;
-            }
-            if let Some(scratch) = scratch {
-                // WHY: Linux rehomes cwd into the new mount namespace, but a received
-                // directory descriptor still names the old mount and cannot be cloned there.
-                check(Step::EnterScratch, libc::fchdir(scratch.pin.as_raw_fd()))?;
             }
             check(
                 Step::Unshare,
@@ -420,7 +338,7 @@ impl Mask {
             write_proc(Step::UidMap, c"/proc/self/uid_map", &self.uid_map)?;
             write_proc(Step::Setgroups, c"/proc/self/setgroups", c"deny")?;
             write_proc(Step::GidMap, c"/proc/self/gid_map", &self.gid_map)?;
-            if reset_dumpability {
+            if projection.is_some() {
                 set_dumpable(0)?;
             }
             check(
@@ -463,19 +381,7 @@ impl Mask {
                     )?;
                 }
             }
-            if let Some(scratch) = scratch {
-                scratch.mount()?;
-            }
             check(Step::EnterCwd, libc::chdir(cwd.as_ptr()))?;
-            if from_command_launcher {
-                // WHY: CLONE_NEWUSER starts with a fresh bounding set in the new namespace.
-                cairn_common::command_launcher::clear_capability_bounds().map_err(|error| {
-                    Failure {
-                        step: Step::DropCapabilities,
-                        errno: error.raw_os_error().unwrap_or(libc::EPERM),
-                    }
-                })?;
-            }
             drop_capabilities()?;
         }
         Ok(())
@@ -621,8 +527,7 @@ impl ProjectionMask {
     }
 
     pub(super) fn install(&self, runtime: Option<&Mask>) -> io::Result<()> {
-        self.namespace
-            .install_view(runtime, Some(self), None, false)?;
+        self.namespace.install_view(runtime, Some(self))?;
         Ok(())
     }
 
@@ -660,129 +565,6 @@ impl ProjectionMask {
     }
 }
 
-pub(super) fn install_launcher_view(
-    view: Option<&cairn_common::command_launcher::ProjectionView>,
-    pins: Vec<OwnedFd>,
-    runtime_roots: &[PathBuf],
-    scratch: Option<(&cairn_common::command_launcher::NodeScratchView, OwnedFd)>,
-) -> io::Result<Option<File>> {
-    let pins: Vec<_> = pins.into_iter().map(File::from).collect();
-    let projection = if let Some(view) = view {
-        if view.roots.len() != pins.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "projection pin count does not match roots",
-            ));
-        }
-        let roots = view
-            .roots
-            .iter()
-            .zip(&pins)
-            .map(|(path, pin)| LinuxBucketRoot::from_directory(path, pin))
-            .collect::<io::Result<Vec<_>>>()?;
-        Some(ProjectionMask::prepare(
-            &roots,
-            view.payload.as_deref(),
-            unsafe { libc::getuid() },
-            unsafe { libc::getgid() },
-        )?)
-    } else if pins.is_empty() {
-        None
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unexpected projection pins",
-        ));
-    };
-    let scratch = scratch
-        .map(|(view, pin)| NodeScratchMount::new(view, pin))
-        .transpose()?;
-    let runtime = if projection.is_some() {
-        bucket_mask_for_roots(runtime_roots.to_vec())?
-    } else if !runtime_roots.is_empty() {
-        Some(Mask::new(runtime_roots.to_vec()).map_err(io::Error::other)?)
-    } else {
-        None
-    };
-    let installed = if let Some(projection) = &projection {
-        projection.namespace.install_view(
-            runtime.as_ref(),
-            Some(projection),
-            scratch.as_ref(),
-            true,
-        )
-    } else if let Some(runtime) = &runtime {
-        runtime.install_view(Some(runtime), None, scratch.as_ref(), true)
-    } else if let Some(scratch) = &scratch {
-        Mask::new(Vec::new())
-            .map_err(io::Error::other)?
-            .install_view(None, None, Some(scratch), true)
-    } else {
-        Ok(())
-    };
-    installed.map_err(|failure| {
-        io::Error::other(format!(
-            "could not {}: {}",
-            failure.step.describe(),
-            io::Error::from(failure)
-        ))
-    })?;
-    scratch
-        .as_ref()
-        .map(NodeScratchMount::verified_mount)
-        .transpose()
-}
-
-struct NodeScratchMount<'a> {
-    view: &'a cairn_common::command_launcher::NodeScratchView,
-    target: CString,
-    pin: File,
-}
-
-impl<'a> NodeScratchMount<'a> {
-    fn new(
-        view: &'a cairn_common::command_launcher::NodeScratchView,
-        pin: OwnedFd,
-    ) -> io::Result<Self> {
-        let pin = File::from(pin);
-        view.verify_directory(&pin)?;
-        Ok(Self {
-            view,
-            target: CString::new(view.target().as_os_str().as_bytes())?,
-            pin,
-        })
-    }
-
-    unsafe fn mount(&self) -> Result<(), Failure> {
-        let target = open_directory(libc::AT_FDCWD, &self.target, 0)?;
-        let source = open_directory(libc::AT_FDCWD, c".", 0)?;
-        let detached = clone_tree(source.as_raw_fd())?;
-        set_mount_attributes(
-            detached.as_raw_fd(),
-            libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV,
-        )?;
-        attach_mount(detached.as_raw_fd(), target.as_raw_fd())
-    }
-
-    fn verified_mount(&self) -> io::Result<File> {
-        let target = File::from(unsafe { open_directory(libc::AT_FDCWD, &self.target, 0)? });
-        self.view.verify_directory(&target)?;
-        unsafe {
-            check(
-                Step::ProjectionMount,
-                libc::syscall(
-                    libc::SYS_faccessat2,
-                    target.as_raw_fd(),
-                    c"".as_ptr(),
-                    libc::R_OK | libc::W_OK | libc::X_OK,
-                    libc::AT_EMPTY_PATH,
-                ) as libc::c_int,
-            )?;
-        }
-        Ok(target)
-    }
-}
-
 unsafe fn open_directory(
     parent: libc::c_int,
     path: &CStr,
@@ -791,25 +573,22 @@ unsafe fn open_directory(
     let mut how: libc::open_how = std::mem::zeroed();
     how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
     how.resolve = resolve | libc::RESOLVE_NO_SYMLINKS;
-    projection_fd(
-        Step::OpenProjectionDirectory,
-        libc::syscall(
-            libc::SYS_openat2,
-            parent,
-            path.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of_val(&how),
-        ),
-    )
+    projection_fd(libc::syscall(
+        libc::SYS_openat2,
+        parent,
+        path.as_ptr(),
+        &how as *const libc::open_how,
+        std::mem::size_of_val(&how),
+    ))
 }
 
 unsafe fn open_child(parent: libc::c_int, name: &CStr) -> Result<OwnedFd, Failure> {
     open_directory(parent, name, libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV)
 }
 
-unsafe fn projection_fd(step: Step, result: libc::c_long) -> Result<OwnedFd, Failure> {
+unsafe fn projection_fd(result: libc::c_long) -> Result<OwnedFd, Failure> {
     let fd = result as libc::c_int;
-    check(step, fd)?;
+    check(Step::ProjectionMount, fd)?;
     Ok(OwnedFd::from_raw_fd(fd))
 }
 
@@ -818,13 +597,14 @@ unsafe fn new_tmpfs(mode: &CStr) -> Result<OwnedFd, Failure> {
     const FSMOUNT_CLOEXEC: u32 = 1;
     const FSCONFIG_SET_STRING: u32 = 1;
     const FSCONFIG_CMD_CREATE: u32 = 6;
-    let context = projection_fd(
-        Step::OpenProjectionFilesystem,
-        libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC),
-    )?;
+    let context = projection_fd(libc::syscall(
+        libc::SYS_fsopen,
+        c"tmpfs".as_ptr(),
+        FSOPEN_CLOEXEC,
+    ))?;
     let fd = context.as_raw_fd();
     check(
-        Step::SetProjectionMode,
+        Step::ProjectionMount,
         libc::syscall(
             libc::SYS_fsconfig,
             fd,
@@ -835,7 +615,7 @@ unsafe fn new_tmpfs(mode: &CStr) -> Result<OwnedFd, Failure> {
         ) as libc::c_int,
     )?;
     check(
-        Step::CreateProjectionFilesystem,
+        Step::ProjectionMount,
         libc::syscall(
             libc::SYS_fsconfig,
             fd,
@@ -845,15 +625,12 @@ unsafe fn new_tmpfs(mode: &CStr) -> Result<OwnedFd, Failure> {
             0u32,
         ) as libc::c_int,
     )?;
-    projection_fd(
-        Step::MountProjectionFilesystem,
-        libc::syscall(libc::SYS_fsmount, fd, FSMOUNT_CLOEXEC, 0u32),
-    )
+    projection_fd(libc::syscall(libc::SYS_fsmount, fd, FSMOUNT_CLOEXEC, 0u32))
 }
 
 unsafe fn attach_mount(mount: libc::c_int, target: libc::c_int) -> Result<(), Failure> {
     check(
-        Step::AttachProjectionMount,
+        Step::ProjectionMount,
         libc::syscall(
             libc::SYS_move_mount,
             mount,
@@ -875,7 +652,14 @@ unsafe fn mount_payload_view(target: libc::c_int, payload: &Payload) -> Result<(
         batch.as_ref().map_or(target, AsRawFd::as_raw_fd),
         &payload.name,
     )?;
-    let detached = clone_tree(source.as_raw_fd())?;
+    // WHY: clone only this directory, without importing nested mounts, and make it
+    // read-only before attaching it anywhere in the namespace.
+    let detached = projection_fd(libc::syscall(
+        libc::SYS_open_tree,
+        source.as_raw_fd(),
+        c"".as_ptr(),
+        libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | libc::AT_EMPTY_PATH as libc::c_uint,
+    ))?;
     readonly(detached.as_raw_fd())?;
 
     let mask = new_tmpfs(c"0755")?;
@@ -939,41 +723,21 @@ unsafe fn mount_mask(root: &CStr, readonly: bool, mode: &CStr, step: Step) -> Re
     )
 }
 
-unsafe fn clone_tree(fd: libc::c_int) -> Result<OwnedFd, Failure> {
-    // WHY: a recursive clone would import nested mounts from outside the pinned tree.
-    projection_fd(
-        Step::CloneProjectionTree,
-        libc::syscall(
-            libc::SYS_open_tree,
-            fd,
-            c"".as_ptr(),
-            libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | libc::AT_EMPTY_PATH as libc::c_uint,
-        ),
-    )
-}
-
 unsafe fn readonly(fd: libc::c_int) -> Result<(), Failure> {
     // WHY: set flags before exec without clearing existing mount restrictions. A descendant
     // can regain mount capability only in a less-privileged namespace, where Linux locks the
     // inherited overmounts together and locks their read-only flags.
-    set_mount_attributes(
-        fd,
-        libc::MOUNT_ATTR_RDONLY
+    let attr = libc::mount_attr {
+        attr_set: libc::MOUNT_ATTR_RDONLY
             | libc::MOUNT_ATTR_NOSUID
             | libc::MOUNT_ATTR_NODEV
             | libc::MOUNT_ATTR_NOEXEC,
-    )
-}
-
-unsafe fn set_mount_attributes(fd: libc::c_int, attr_set: u64) -> Result<(), Failure> {
-    let attr = libc::mount_attr {
-        attr_set,
         attr_clr: 0,
         propagation: 0,
         userns_fd: 0,
     };
     check(
-        Step::SetProjectionAttributes,
+        Step::ProjectionMount,
         libc::syscall(
             libc::SYS_mount_setattr,
             fd,
@@ -1268,42 +1032,6 @@ fi
             detect(Some(super::super::RESOLVE_UNIX_ABI), None),
             RuntimeMask::NotNeeded
         ));
-    }
-
-    #[test]
-    fn only_an_absent_runtime_directory_leaves_nothing_to_hide() {
-        let fixture = tempfile::tempdir().unwrap();
-        let missing = fixture.path().join("missing");
-        let dangling = fixture.path().join("dangling");
-        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
-        assert!(matches!(
-            without_roots([missing.as_path()]),
-            RuntimeMask::NothingToHide
-        ));
-        assert!(matches!(
-            without_roots([missing.as_path(), dangling.as_path()]),
-            RuntimeMask::Unavailable(_)
-        ));
-    }
-
-    #[test]
-    fn a_launch_refuses_a_failed_mask_and_accepts_having_nothing_to_hide() {
-        for unmasked in [RuntimeMask::NotNeeded, RuntimeMask::NothingToHide] {
-            assert!(unmasked.into_required_roots().unwrap().is_empty());
-        }
-        let root = PathBuf::from("/run/user");
-        let mask = Mask::with_identity(vec![root.clone()], 1000, 1000).unwrap();
-        assert_eq!(
-            RuntimeMask::Masked(mask).into_required_roots().unwrap(),
-            [root]
-        );
-        let refused = RuntimeMask::Unavailable("could not unshare".to_string())
-            .into_required_roots()
-            .unwrap_err();
-        assert!(
-            refused.to_string().contains("could not unshare"),
-            "{refused}"
-        );
     }
 
     #[test]

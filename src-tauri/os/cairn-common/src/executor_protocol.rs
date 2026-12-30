@@ -12290,14 +12290,6 @@ pub struct LearnedResourceEstimate {
 /// as unmeasured, and its stops and reports always name a sampled victim. No
 /// request changes and no runner decision depends on the new fields being present.
 ///
-/// Dedicated command admission and teardown are executor-local. The installed
-/// profile's optional launcher flag is ignored by older readers and defaults
-/// to false when omitted. A node that refuses to activate the installed profile
-/// reports the existing profile error without a profile, so an older runner
-/// does not report that its workloads are running as the executor account.
-/// The existing active identity state still means the dedicated boundary was
-/// verified. No workload request or ownership message changes.
-///
 /// A Linux executor ties a process it cannot inspect to the cell whose command
 /// cgroup holds it, so it can withhold a reclaim, a release or a certified
 /// quiescence it used to grant. It says so with the existing occupancy rules,
