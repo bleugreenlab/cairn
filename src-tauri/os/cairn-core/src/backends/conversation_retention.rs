@@ -1,11 +1,50 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Display;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::Value;
-use cairn_domain::conversation_retention::SessionFacts;
+use cairn_domain::conversation_retention::{SessionFacts, Tally};
 
 use crate::sessions::queries::reopenable_close_reason;
+
+const BACKLOG_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+const STEADY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+pub(crate) fn repeat<F>(pass: impl Fn() -> F + Send + 'static)
+where
+    F: Future<Output = bool> + Send,
+{
+    cairn_common::task::spawn(async move {
+        loop {
+            let backlog = pass().await;
+            tokio::time::sleep(if backlog {
+                BACKLOG_INTERVAL
+            } else {
+                STEADY_INTERVAL
+            })
+            .await;
+        }
+    });
+}
+
+pub(crate) fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+pub(crate) fn by_reason<K: Display>(tallies: &BTreeMap<K, Tally>) -> String {
+    if tallies.is_empty() {
+        return "none".to_string();
+    }
+    tallies
+        .iter()
+        .map(|(why, tally)| format!("{why} {} ({})", tally.count, mib(tally.bytes)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 const LOOKUP_BATCH: usize = 200;
 

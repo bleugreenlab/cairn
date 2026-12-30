@@ -832,6 +832,78 @@ fn open_then_change_instructions(
 }
 
 #[test]
+fn a_fork_outlives_its_cleaned_source() {
+    run(|contract| {
+        let secret = format!("PARENT_{}", nonce());
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut source = contract.open(&residence, AgyStart::New)?;
+        let source_id = source.conversation_id.clone();
+        source
+            .turn(
+                &format!(
+                    "Remember this token for later turns: {secret}. Reply OK. Do not use tools."
+                ),
+                TURN,
+            )?
+            .response()?;
+        source.close();
+
+        let mut forked = contract.open(
+            &residence,
+            AgyStart::Fork {
+                source_conversation_id: source_id.clone(),
+            },
+        )?;
+        let fork_id = forked.conversation_id.clone();
+        forked
+            .turn("Reply OK. Do not use tools.", TURN)?
+            .response()?;
+        forked.close();
+
+        expect(contract.holds_conversation(&source_id), || {
+            format!("agy kept no database for {source_id} where Cairn looks for it")
+        })?;
+        let cleaned = contract.clean_conversation(&source_id)?;
+        expect(!contract.holds_conversation(&source_id), || {
+            format!("clean left the closed conversation {source_id}: {cleaned}")
+        })?;
+        contract.remove_brain(&source_id)?;
+        let mut resumed = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: fork_id.clone(),
+            },
+        )?;
+        let turn = resumed.turn(
+            "Quote the token from the first turn exactly. Do not use tools.",
+            TURN,
+        )?;
+        let answer = turn.response()?.to_string();
+        expect(answer.contains(&secret), || {
+            format!("the fork lost its history with its source: {answer:?}")
+        })?;
+        let while_open = contract.clean_conversation(&fork_id)?;
+        eprintln!(
+            "clean while a live agy has the conversation open: kept={}; {while_open}",
+            contract.holds_conversation(&fork_id)
+        );
+        resumed.close();
+
+        let missing = contract
+            .open(
+                &residence,
+                AgyStart::Fork {
+                    source_conversation_id: source_id,
+                },
+            )
+            .err();
+        expect(missing.is_some(), || {
+            "agy forked a conversation it had deleted".to_string()
+        })
+    });
+}
+
+#[test]
 fn a_resumed_conversation_keeps_the_instructions_it_opened_with() {
     run(|contract| {
         let v1 = format!("MARKER_V1_{}", nonce());

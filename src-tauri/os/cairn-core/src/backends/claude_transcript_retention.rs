@@ -4,10 +4,6 @@ pub(crate) use cairn_session::backends::claude_transcript_retention::*;
 
 pub(crate) const PASS_BUDGET: Duration = Duration::from_secs(5 * 60);
 
-pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_secs(30 * 60);
-
-pub(crate) const STEADY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-
 fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }

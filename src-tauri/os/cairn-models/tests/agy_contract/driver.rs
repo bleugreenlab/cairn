@@ -509,6 +509,33 @@ impl Contract {
             .map_err(|error| format!("{} {args:?} did not run: {error}", self.binary.display()))
     }
 
+    pub fn holds_conversation(&self, id: &str) -> bool {
+        Path::new(&self.home.private)
+            .join(".gemini/antigravity-cli/conversations")
+            .join(format!("{id}.db"))
+            .exists()
+    }
+
+    // WHY: clean leaves this folder and Cairn's retention removes it, so a case about a deleted
+    // conversation must remove it too.
+    pub fn remove_brain(&self, id: &str) -> Result<(), String> {
+        let id = uuid::Uuid::parse_str(id).map_err(|error| error.to_string())?;
+        let brain = Path::new(&self.home.private)
+            .join(".gemini/antigravity-cli/brain")
+            .join(id.to_string());
+        std::fs::remove_dir_all(&brain).map_err(|error| format!("{}: {error}", brain.display()))
+    }
+
+    pub fn clean_conversation(&self, id: &str) -> Result<String, String> {
+        let output = self.command_output(&["conversations", "clean", "--yes", id])?;
+        Ok(format!(
+            "{}; {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+
     pub fn installed_version(&self) -> Result<String, String> {
         let output = self.command_output(&["--version"])?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())

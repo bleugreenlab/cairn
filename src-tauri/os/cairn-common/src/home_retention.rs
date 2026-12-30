@@ -247,13 +247,26 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         },
     ),
     dir(
+        crate::paths::AGY_HOME_DIR,
+        "the Antigravity CLI, for conversations with no account",
+        "providers",
+        Lifecycle {
+            keyed_on: "the Cairn session whose backend_id names the conversation",
+            enforcer: "cairn-core backends::agy::retention: rotation closures at once, \
+                       resolution closures after REOPEN_GRACE (24 h), conversations no session \
+                       names after 7 d; never an open session; log/ after logRetentionDays",
+        },
+    ),
+    dir(
         crate::paths::AGY_PROFILES_DIR,
         "cairn-models session::agy::launch::create_isolated_home",
-        "models",
+        "providers",
         Lifecycle {
-            keyed_on: "the isolated Antigravity account or staged sign-in",
+            keyed_on: "the isolated Antigravity account or staged sign-in, and inside a live \
+                       account's home the Cairn session whose backend_id names the conversation",
             enforcer: "cairn-core orchestrator::agy_profiles journals and retries cleanup of \
-                       abandoned staging homes and removed accounts",
+                       abandoned staging homes and removed accounts; backends::agy::retention \
+                       prunes conversations and logs in a live account's home as in agy-home",
         },
     ),
     HomeEntry {

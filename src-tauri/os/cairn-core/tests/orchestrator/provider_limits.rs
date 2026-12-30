@@ -247,6 +247,15 @@ fn this_machine() -> String {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn conversation_held_in(home: &std::path::Path) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let database = cairn_core::internal::backends::agy::retention::conversation_database(home, &id);
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    std::fs::write(database, "").unwrap();
+    id
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_quota_hold_recovers_on_newer_positive_pinned_usage() {
     use cairn_core::execution::queue::testing::{seed_project, seed_turn_job};
@@ -294,8 +303,12 @@ async fn agy_quota_hold_recovers_on_newer_positive_pinned_usage() {
     publish(NOW, 50.0);
     orch.recover_agy_profiles().await.unwrap();
     db.execute(
-        "UPDATE sessions SET backend='agy', account_id=?1, host_id=?2 WHERE id='s-j1'",
-        (source.clone(), this_machine()),
+        "UPDATE sessions SET backend='agy', account_id=?1, host_id=?2, backend_id=?3 WHERE id='s-j1'",
+        (
+            source.clone(),
+            this_machine(),
+            conversation_held_in(&cairn_common::paths::agy_profile_home(uuid)),
+        ),
     )
     .await
     .unwrap();
@@ -369,9 +382,10 @@ async fn holds_on_legacy_agy_conversations_release_by_residence() {
     orch.record_agy_quota_block(&account, NOW + 3600, NOW)
         .unwrap();
     let here = this_machine();
+    let [first, second] = [(); 2].map(|()| conversation_held_in(&cairn_common::paths::agy_home()));
     db.execute_script(format!(
-            "UPDATE sessions SET backend='agy', backend_id='legacy-1', host_id='{here}' WHERE id='s-j1';
-             UPDATE sessions SET backend='agy', backend_id='legacy-2', account_id='{account}', host_id='{here}' WHERE id='s-j2';
+            "UPDATE sessions SET backend='agy', backend_id='{first}', host_id='{here}' WHERE id='s-j1';
+             UPDATE sessions SET backend='agy', backend_id='{second}', account_id='{account}', host_id='{here}' WHERE id='s-j2';
              UPDATE jobs SET current_session_id='s-' || id WHERE id IN ('j1','j2');"
         ))
         .await

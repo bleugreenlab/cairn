@@ -2209,6 +2209,7 @@ pub async fn hold_can_launch(
             });
             use crate::orchestrator::session::{agy_residence, AgyConversation, AgyResidence};
             let lives_here = crate::backends::agy::agy_conversation_is_here(
+                orch,
                 db,
                 "",
                 conversation.as_deref(),

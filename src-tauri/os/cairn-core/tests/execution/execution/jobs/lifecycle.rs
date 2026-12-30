@@ -3,14 +3,14 @@ use cairn_core::execution::jobs::lifecycle::{
     closed_work_boundary, compose_launch_inputs, continue_automatic_retry, continue_job_impl,
     continue_job_launch_locked_for_recovery, deliver_prepared_warm_continuation,
     empty_digest_refusal, enqueue_continuation_message, ensure_reused_process_account,
-    ensure_reused_process_model, fork_source_present, import_project_store_locked, inherited_head,
+    ensure_reused_process_model, fork_source_state, import_project_store_locked, inherited_head,
     job_event_rows_exist, launch_account_for_continuation, prepare_job, prepare_store_coordinate,
     prepared_launch_author, prepared_launch_reports_refusal, previous_turn_end_for_resume,
     push_job_coordinate, rebuild_cause_line, resolve_continuation, resolve_resume_trigger,
     restart_head_turn, restart_note_turn_id, restart_resume_note, restart_resume_note_for_turn,
     rotate_job_onto_successor, select_job_coordinate, thread_seed_refusal,
     warn_native_thread_compaction, ComposeRefusal, ContinuationIntent, CoordinateRefusal,
-    CoordinateRequest, GoalReactivation, HeldContinuation, ParentCoordinate,
+    CoordinateRequest, ForkSource, GoalReactivation, HeldContinuation, ParentCoordinate,
     PendingLaunchTurnGuard, PushJobCoordinate, RebuildCause, RecoveryContinuation, ReseedOutcome,
     ResumeContext, ReuseDecision, Rotation, SessionBoundary, CONTINUATION_LOG_TARGET,
     PROCESS_LOST_RESUME_NOTE, SYNTHETIC_CONTINUATION_PROMPT,
@@ -334,29 +334,29 @@ mod tests {
         let job = super::load_job(db.clone(), "j".into(), "the job")
             .await
             .unwrap();
-        assert!(!super::fork_source_present(
-            &orch, &db, &job, &claude, SOURCE
-        ));
-        assert!(super::fork_source_present(&orch, &db, &job, &codex, SOURCE));
+        use super::ForkSource;
+        let state = |parent: &_| super::fork_source_state(&orch, &db, &job, parent, SOURCE);
+        assert_eq!(state(&claude), ForkSource::Missing);
+        assert_eq!(state(&codex), ForkSource::Present);
 
         let root = orch.credential_store_handle().config_dir().to_path_buf();
         assert!(!root.as_os_str().is_empty());
         let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(format!("{SOURCE}.jsonl")), "{}\n").unwrap();
-        assert!(super::fork_source_present(
-            &orch, &db, &job, &claude, SOURCE
-        ));
+        assert_eq!(state(&claude), ForkSource::Present);
 
         let outcome = super::ReseedOutcome {
             new_session_id: "successor".into(),
             seed_content: "seed".into(),
             handoff: None,
         };
-        let missing = super::closed_work_boundary("claude".into(), &outcome, true).raw();
+        let missing =
+            super::closed_work_boundary("claude".into(), &outcome, ForkSource::Missing).raw();
         assert_eq!(missing["kind"], "digest_reseed");
         assert_eq!(missing["reason"], "transcript_missing");
-        let plain = super::closed_work_boundary("claude".into(), &outcome, false).raw();
+        let plain =
+            super::closed_work_boundary("claude".into(), &outcome, ForkSource::Present).raw();
         assert!(plain.get("reason").is_none());
     }
     #[test]
