@@ -1060,22 +1060,36 @@ fn every_detached_ending_releases_its_branch_hold_through_end() {
         "`finish` is called only by `end`"
     );
     assert!(body(&own, "async fn end(").contains("finish(db,"));
-    for (name, other) in [
-        (
-            "run/mod.rs",
-            production(include_str!(
-                "../../../../../../cairn-mcp/src/handlers/run/mod.rs"
-            )),
-        ),
-        (
-            "durable_suspend.rs",
-            production(include_str!("../../../../../src/runs/durable_suspend.rs")),
-        ),
-        (
-            "run/adopted.rs",
-            production(include_str!("../../../../../src/runs/batches/adopted.rs")),
-        ),
-    ] {
+    let handlers = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("cairn-mcp/src/handlers/run");
+    let mut others: Vec<(String, String)> = std::fs::read_dir(&handlers)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            (name.ends_with(".rs") && !name.ends_with("_tests.rs")).then(|| {
+                let source = std::fs::read_to_string(&path).unwrap();
+                (format!("run/{name}"), production(&source))
+            })
+        })
+        .collect();
+    assert!(
+        others
+            .iter()
+            .any(|(name, source)| name == "run/durable.rs" && source.contains("record_detached(")),
+        "the scan reaches the handler that detaches a batch"
+    );
+    others.push((
+        "durable_suspend.rs".into(),
+        production(include_str!("../../../../../src/runs/durable_suspend.rs")),
+    ));
+    others.push((
+        "batches/adopted.rs".into(),
+        production(include_str!("../../../../../src/runs/batches/adopted.rs")),
+    ));
+    for (name, other) in others {
         for update in other.split("UPDATE run_batch_detached SET ").skip(1) {
             let assignments = update.split(" WHERE ").next().unwrap();
             assert!(

@@ -2192,7 +2192,7 @@ extraInputs:
   # Handoff audits compare the stored projections with the engine's transition sites.
   - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   - src-tauri/os/cairn-fleet/src/project_services/rows.rs
-  # The settled-resource audit walks workspace Rust sources; detached.rs also reads run/mod.rs.
+  # The settled-resource audit walks workspace Rust sources; detached/tests.rs also reads handlers/run.
   - src-tauri/os/cairn-mcp/src/**/*.rs
   - src-tauri/os/cairn-pr/src/action_node.rs
   - scripts/executor-wire-paths.json

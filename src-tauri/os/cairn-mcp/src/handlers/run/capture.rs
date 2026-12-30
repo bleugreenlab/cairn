@@ -66,7 +66,7 @@ pub(super) async fn register(
     let receipt_id = receipt.to_owned();
     let claimed_id = tool_use_id.map(str::to_owned);
     let inferred_input = inferred_tool_use
-        .then(|| super::batch_identity(sent_payload))
+        .then(|| super::correlation::batch_identity(sent_payload))
         .flatten();
     let result = db
         .exclusive(move |conn| {
@@ -143,7 +143,7 @@ pub(super) async fn register(
                     drop(claimed);
                     let event_data: Vec<_> = events.iter().map(|(_, data)| data.clone()).collect();
                     if claim_from_events(&event_data, &spoken_for, |name, input| {
-                        super::is_this_batchs_call(name, input, &expected)
+                        super::correlation::is_this_batchs_call(name, input, &expected)
                     }) != Claim::One(tool_use_id.clone()) {
                         return Ok(None);
                     }
