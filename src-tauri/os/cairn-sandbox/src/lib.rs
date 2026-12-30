@@ -1,5 +1,8 @@
 mod approved_crossing;
 pub mod containment;
+#[cfg(all(test, target_os = "macos"))]
+mod credential_spelling_tests;
+mod disk_names;
 mod executor_private;
 mod here;
 #[cfg(all(test, target_os = "linux"))]

@@ -6,6 +6,9 @@ use cairn_common::auth::{
 };
 use cairn_common::auth::{CREDENTIAL_FILES, HOME_FAMILY_PREFIX};
 
+#[cfg(test)]
+use crate::disk_names::case_insensitive_platform;
+use crate::disk_names::{has_prefix_spelling, same_spelling};
 use crate::SandboxPolicy;
 
 pub(crate) const ENROLLED_CLIENT_DIR: &str = "clients";
@@ -182,7 +185,7 @@ impl OperatorCredentialFloor {
             .into_iter()
             .filter_map(|member| {
                 let target = member.canonicalize().ok()?;
-                (!same_path(&target, &member) && target.is_dir()).then_some(target)
+                (target != member && target.is_dir()).then_some(target)
             })
             .collect()
     }
@@ -198,7 +201,7 @@ impl OperatorCredentialFloor {
             .map(|member| resolve(&member))
             .collect();
         for home in self.homes.iter().chain(self.named.iter()) {
-            if !homes.iter().any(|known| same_path(known, home)) {
+            if !homes.contains(home) {
                 homes.push(home.clone());
             }
         }
@@ -253,15 +256,26 @@ impl OperatorCredentialFloor {
         self
     }
 
+    // WHY: on a case-sensitive volume two spellings are two homes, so a home is dropped or left to
+    // the family rules only on its exact path.
     pub fn with_home(mut self, home: impl AsRef<Path>) -> Self {
         let home = resolve(home.as_ref());
-        if !self.named.iter().any(|known| same_path(known, &home)) {
+        if !self.named.contains(&home) {
             self.named.push(home.clone());
         }
-        if !self.in_home_family(&home) && !self.homes.iter().any(|known| same_path(known, &home)) {
+        if !self.family_rules_name(&home) && !self.homes.contains(&home) {
             self.homes.push(home);
         }
         self
+    }
+
+    fn family_rules_name(&self, home: &Path) -> bool {
+        self.os_home.is_some()
+            && home.parent() == self.os_home.as_deref()
+            && home
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(HOME_FAMILY_PREFIX))
     }
 
     pub fn names_credential(&self, path: &Path) -> bool {
@@ -462,20 +476,16 @@ impl OperatorCredentialFloor {
         .collect()
     }
 
-    // WHY: Seatbelt regexes are case-sensitive, so a case variant of a family root keeps its own
-    // literal rule.
+    // WHY: how Seatbelt regexes treat letter case was measured only on macOS 26.4, so a differently
+    // spelled family root keeps its own literal rule instead of relying on it.
     #[cfg(any(test, target_os = "macos"))]
     fn family_regex_covers_subtree(&self, root: &Path, subtree: &str) -> bool {
         let (Some(os_home), Some(member)) = (self.os_home.as_deref(), root.parent()) else {
             return false;
         };
         os_home.to_str().is_some()
-            && member.parent() == Some(os_home)
             && root.file_name() == Some(OsStr::new(subtree))
-            && member
-                .file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| name.starts_with(HOME_FAMILY_PREFIX))
+            && self.family_rules_name(member)
     }
 
     // WHY: Seatbelt applies the last matching rule, so these rules must follow every allow.
@@ -666,7 +676,7 @@ impl HeldCredentials {
             let known = self
                 .files
                 .iter()
-                .any(|(seen, name)| *name == file && same_path(seen, &resolved));
+                .any(|(seen, name)| *name == file && *seen == resolved);
             if !known && home.join(file).exists() {
                 self.files.push((resolved.clone(), file));
             }
@@ -681,7 +691,7 @@ impl HeldCredentials {
         let mut parts = Vec::new();
         let mut homes: Vec<&Path> = Vec::new();
         for (home, _) in &self.files {
-            if !homes.iter().any(|seen| same_path(seen, home)) {
+            if !homes.contains(&home.as_path()) {
                 homes.push(home);
             }
         }
@@ -691,7 +701,7 @@ impl HeldCredentials {
                 let files: Vec<&str> = self
                     .files
                     .iter()
-                    .filter(|(seen, _)| same_path(seen, home))
+                    .filter(|(seen, _)| seen == home)
                     .map(|(_, file)| credential_label(file))
                     .collect();
                 format!("{} in {}", files.join(" and "), home.display())
@@ -1163,30 +1173,14 @@ fn regex_literal(text: &str) -> String {
     out
 }
 
-fn case_insensitive_platform() -> bool {
-    cfg!(target_os = "macos") || cfg!(target_os = "windows")
-}
-
 fn same_name(name: &OsStr, expected: &str) -> bool {
-    match name.to_str() {
-        Some(name) if case_insensitive_platform() => name.eq_ignore_ascii_case(expected),
-        Some(name) => name == expected,
-        None => false,
-    }
+    name.to_str()
+        .is_some_and(|name| same_spelling(name, expected))
 }
 
 fn name_has_prefix(name: &OsStr, prefix: &str) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let Some(head) = name.get(..prefix.len()) else {
-        return false;
-    };
-    if case_insensitive_platform() {
-        head.eq_ignore_ascii_case(prefix)
-    } else {
-        head == prefix
-    }
+    name.to_str()
+        .is_some_and(|name| has_prefix_spelling(name, prefix))
 }
 
 pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
@@ -1194,9 +1188,7 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
         return true;
     }
     match (left.to_str(), right.to_str()) {
-        (Some(left), Some(right)) if case_insensitive_platform() => {
-            left.eq_ignore_ascii_case(right)
-        }
+        (Some(left), Some(right)) => same_spelling(left, right),
         _ => false,
     }
 }
@@ -1491,6 +1483,21 @@ mod tests {
         }
         if case_insensitive_platform() {
             assert!(floor.names_rebuild_state(&os_home.join(".CAIRN/REBUILDS/spec.json")));
+            assert!(floor.names_rebuild_state(&os_home.join(".cairn/rebuild\u{17f}/spec.json")));
+            assert!(floor.names_start_state(&os_home.join(".cairn/\u{fb06}ate/move.json")));
+            for typed in [
+                "AGY-SESSIONS",
+                "agy-se\u{df}ions",
+                "agy-\u{17f}essions",
+                "Agy-Home",
+                "AGY-PROFILES",
+                "agy-pro\u{fb01}les",
+            ] {
+                for home in [os_home.join(".cairn"), dir.path().join("override-home")] {
+                    let path = home.join(typed).join("job/.agents/mcp_config.json");
+                    assert!(floor.names_agy_state(&path), "{}", path.display());
+                }
+            }
         }
     }
 
@@ -1571,6 +1578,14 @@ mod tests {
         }
         if case_insensitive_platform() {
             assert!(floor.names_credential(&home.join("OPERATOR_AUTH_SECRET")));
+            let absent = os_home.path().join(".cairn");
+            for typed in [
+                "operator_auth_\u{17f}ecret",
+                "\u{17f}ecrets.sealed",
+                "client\u{17f}",
+            ] {
+                assert!(floor.names_credential(&absent.join(typed)), "{typed}");
+            }
         }
     }
 
@@ -1644,6 +1659,33 @@ mod tests {
             !rules.contains("(literal \"/\")"),
             "the root is never named"
         );
+    }
+
+    #[test]
+    fn homes_that_differ_only_in_spelling_each_get_their_own_rules() {
+        let homes = [
+            "/opt/mason/peer",
+            "/opt/ma\u{17f}on/peer",
+            "/opt/MASON/peer",
+            "/Users/ma\u{17f}on/.cairn",
+        ]
+        .map(PathBuf::from);
+        let floor =
+            OperatorCredentialFloor::new(Some(PathBuf::from("/Users/mason")), homes.clone());
+        let rules = floor.sbpl_rules();
+        for home in &homes {
+            for file in CREDENTIAL_FILES {
+                let rule = literal_rule(&home.join(file));
+                assert!(rules.contains(&rule), "{rule}");
+            }
+            for folder in [ENROLLED_CLIENT_DIR, REBUILD_STATE_DIR, START_STATE_DIR]
+                .into_iter()
+                .chain(AGY_STATE_DIRS)
+            {
+                let rule = format!("(subpath \"{}\")", home.join(folder).display());
+                assert!(rules.contains(&rule), "{rule}");
+            }
+        }
     }
 
     #[test]
