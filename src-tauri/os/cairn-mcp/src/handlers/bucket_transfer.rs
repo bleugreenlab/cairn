@@ -73,6 +73,7 @@ async fn delivered(
             return Ok(ObservedSafe::observe(
                 DispatchOutput {
                     content: serde_json::json!({"method": method, "status": "retry", "nextTicket": next_ticket}).to_string(),
+                    reminder_images: Vec::new(),
                     reminders: Vec::new(),
                     refusal: None,
                 },
@@ -95,6 +96,7 @@ async fn delivered(
     ObservedSafe::observe_delivering(
         DispatchOutput {
             content: content.to_string(),
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             refusal: None,
         },

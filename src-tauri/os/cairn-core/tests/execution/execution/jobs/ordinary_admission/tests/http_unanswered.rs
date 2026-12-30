@@ -403,3 +403,117 @@ async fn a_wake_with_a_stored_partial_reply_is_heard_once_before_that_reply() {
     provider.answers.send(Ok(chat_text("done"))).unwrap();
     settled(&orch).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_only_model_opens_its_turn_without_the_picture_and_is_told_so() {
+    use cairn_core_base::attachments::{
+        store_attachment_bytes, AttachmentProvenance, AttachmentScope,
+    };
+    for (inputs, shown) in [(json!(["text", "image"]), true), (json!(["text"]), false)] {
+        let (orch, provider) = http_job(&format!("http-opening-picture-{shown}.db")).await;
+        orch.seed_model_catalog_for_test(
+            serde_json::from_value(json!({
+                "backend": "openrouter",
+                "models": [{
+                    "id": "openrouter/auto", "model": "openrouter/auto", "displayName": "Auto",
+                    "modalities": {"input": inputs, "output": ["text"]},
+                }],
+                "options": [],
+                "refreshedAt": 1,
+                "error": null,
+            }))
+            .unwrap(),
+        );
+        let project = |column: &str| {
+            format!(
+                "SELECT p.{column} FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id='j'"
+            )
+        };
+        let scope = AttachmentScope::new(
+            text(&orch, &project("id")).await,
+            text(&orch, &project("key")).await,
+        );
+        let image = store_attachment_bytes(
+            &orch.db.local,
+            &scope,
+            b"\x89PNG\r\n\x1a\nlocal".to_vec(),
+            "shot.png",
+            None,
+            &AttachmentProvenance::default(),
+        )
+        .await
+        .unwrap();
+        cairn_core::messages::queued::enqueue_async(
+            &orch.db.local,
+            "j",
+            &format!("look ![Pasted image]({})", image.uri),
+            cairn_core::messages::queued::Delivery::Queue,
+        )
+        .await
+        .unwrap();
+
+        try_wake(&orch).await.unwrap();
+        let wire = provider.request()["messages"].to_string();
+
+        assert!(wire.contains(&image.uri), "{wire}");
+        assert_eq!(wire.contains("base64,"), shown, "{wire}");
+        assert_eq!(wire.contains("does not take images"), !shown, "{wire}");
+        provider.answers.send(Ok(chat_text("done"))).unwrap();
+        settled(&orch).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_declares_nothing_and_refuses_images_keeps_its_conversation() {
+    use cairn_core::messages::queued::{enqueue_async, Delivery};
+    use cairn_core_base::attachments::{
+        store_attachment_bytes, AttachmentProvenance, AttachmentScope,
+    };
+    let (orch, provider) = http_job("http-undeclared-refuses-images.db").await;
+    let project = |column: &str| {
+        format!("SELECT p.{column} FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id='j'")
+    };
+    let scope = AttachmentScope::new(
+        text(&orch, &project("id")).await,
+        text(&orch, &project("key")).await,
+    );
+    let image = store_attachment_bytes(
+        &orch.db.local,
+        &scope,
+        b"\x89PNG\r\n\x1a\nlocal".to_vec(),
+        "shot.png",
+        None,
+        &AttachmentProvenance::default(),
+    )
+    .await
+    .unwrap();
+    for words in [
+        format!("look ![Pasted image]({})", image.uri),
+        "and now something else".to_string(),
+    ] {
+        enqueue_async(&orch.db.local, "j", &words, Delivery::Queue)
+            .await
+            .unwrap();
+        try_wake(&orch).await.unwrap();
+        let wire = provider.request()["messages"].to_string();
+        assert!(wire.contains("base64,"), "the picture is tried: {wire}");
+        provider
+            .answers
+            .send(Err(CompletionError::Http {
+                status: 400,
+                message: "scripted refusal".into(),
+                retry_after: None,
+            }))
+            .unwrap();
+        let wire = provider.request()["messages"].to_string();
+        assert!(!wire.contains("base64,"), "{wire}");
+        assert!(
+            wire.contains("You have not seen this image") && wire.contains(&image.uri),
+            "{wire}"
+        );
+        assert!(wire.contains(&words), "{wire}");
+        provider.answers.send(Ok(chat_text("done"))).unwrap();
+        settled(&orch).await;
+        assert_eq!(head(&orch, "t.state").await, "complete");
+    }
+}

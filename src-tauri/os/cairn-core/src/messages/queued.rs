@@ -25,6 +25,50 @@ pub struct QueuedMessage {
     pub(crate) resolution: Option<cairn_db::models::ResolutionReceipt>,
     #[serde(skip)]
     verified_operator: bool,
+    #[serde(skip)]
+    attached_images: Vec<String>,
+    #[serde(skip)]
+    stored_source: Option<String>,
+    #[serde(skip)]
+    stored_author: Option<String>,
+}
+
+fn attachment_uris(source_payload: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(source_payload)
+        .ok()
+        .and_then(|source| serde_json::from_value(source.get("attachmentUris")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn linked_attachments(source_payload: &str, content: &str) -> Vec<String> {
+    let mut linked = attachment_uris(source_payload);
+    linked.retain(|uri| content.contains(uri.as_str()));
+    linked
+}
+
+// WHY: an address in the text may only be quoted, so an image counts as attached when the
+// operator's own client recorded it and the text still links it.
+fn attached_images(source_payload: &str, content: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    attachment_uris(source_payload)
+        .into_iter()
+        .filter(|uri| {
+            content.contains(&format!("]({uri})"))
+                && matches!(
+                    cairn_uri::parse_uri(uri),
+                    Some(cairn_uri::CairnResource::ProjectImage { .. })
+                )
+                && seen.insert(uri.clone())
+        })
+        .collect()
+}
+
+fn edited_source(source_payload: Option<&str>, content: &str) -> String {
+    let kept = linked_attachments(source_payload.unwrap_or_default(), content);
+    if kept.is_empty() {
+        return "{}".into();
+    }
+    serde_json::json!({ "attachmentUris": kept }).to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +87,14 @@ impl QueuedMessage {
     // kind does not say who wrote it; only a stored principal does.
     pub(crate) fn speaks_for_operator(&self) -> bool {
         self.is_operator_message() && self.verified_operator
+    }
+
+    pub(crate) fn attached_images(&self) -> &[String] {
+        if self.speaks_for_operator() {
+            &self.attached_images
+        } else {
+            &[]
+        }
     }
 
     pub(crate) fn render(&self) -> String {
@@ -105,10 +157,14 @@ impl ClaimFilter {
 fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
     let delivery =
         Delivery::parse(&row.text(3)?).map_err(cairn_core_base::storage::DbError::Row)?;
+    let content = row.text(2)?;
+    let stored_author = row.opt_text(8)?;
+    let stored_source = row.opt_text(9)?;
     Ok(QueuedMessage {
         id: row.text(0)?,
         job_id: row.text(1)?,
-        content: row.text(2)?,
+        attached_images: attached_images(stored_source.as_deref().unwrap_or_default(), &content),
+        content,
         delivery,
         created_at: row.i64(4)?,
         delivered_at: row.opt_i64(5)?,
@@ -128,16 +184,17 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
                     .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))
             })
             .transpose()?,
-        verified_operator: row
-            .opt_text(8)?
+        verified_operator: stored_author
             .as_deref()
             .and_then(cairn_db::operator_deliveries::author_principal)
             .is_some(),
+        stored_source,
+        stored_author,
     })
 }
 
 const SELECT_COLUMNS: &str =
-    "id, job_id, content, delivery, created_at, delivered_at, kind, resolution, operator_author_provenance";
+    "id, job_id, content, delivery, created_at, delivered_at, kind, resolution, operator_author_provenance, operator_source_payload";
 
 pub fn enqueue(
     db: &LocalDb,
@@ -365,6 +422,10 @@ async fn record_operator_message(
                     QueuedMessage {
                         id,
                         job_id,
+                        attached_images: attached_images(
+                            source_payload.as_deref().unwrap_or_default(),
+                            &content,
+                        ),
                         content,
                         delivery,
                         created_at: now,
@@ -372,6 +433,8 @@ async fn record_operator_message(
                         kind: QueuedMessageKind::Operator,
                         resolution: None,
                         verified_operator,
+                        stored_source: source_payload,
+                        stored_author: author_provenance,
                     },
                     true,
                 ))
@@ -529,19 +592,44 @@ pub async fn find_for_job_async(
     .map_err(|error| format!("Failed to read queued message: {error}"))
 }
 
+async fn source_payload_conn(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    id: &str,
+) -> DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT operator_source_payload FROM queued_messages WHERE id = ?1",
+            params![id],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => row.opt_text(0),
+        None => Ok(None),
+    }
+}
+
 pub fn update_content(db: &LocalDb, id: &str, content: &str) -> Result<bool, String> {
     let id = id.to_string();
     let content = content.to_string();
     run_db_blocking(move || async move {
-        db.execute(
-            "UPDATE queued_messages SET content = ?1,
-                 operator_source_payload = CASE WHEN operator_author_provenance IS NOT NULL
-                     THEN '{}' ELSE NULL END
-             WHERE id = ?2 AND delivered_at IS NULL AND kind = 'operator'",
-            params![content.as_str(), id.as_str()],
-        )
+        db.write(|conn| {
+            let (id, content) = (id.clone(), content.clone());
+            Box::pin(async move {
+                let source =
+                    edited_source(source_payload_conn(conn, &id).await?.as_deref(), &content);
+                conn.execute(
+                    "UPDATE queued_messages SET content = ?1,
+                         operator_source_payload = CASE WHEN operator_author_provenance IS NOT NULL
+                             THEN ?3 ELSE NULL END
+                     WHERE id = ?2 AND delivered_at IS NULL AND kind = 'operator'",
+                    params![content.as_str(), id.as_str(), source.as_str()],
+                )
+                .await
+                .map_err(Into::into)
+            })
+        })
         .await
-        .map(|affected| affected == 1)
+        .map(|affected: u64| affected == 1)
         .map_err(|error| format!("Failed to update queued message: {error}"))
     })
 }
@@ -659,11 +747,18 @@ pub async fn mutate_as_remote_operator(
             match mutation {
                 RemoteQueueMutation::Edit(content) => {
                     let editor = operator_provenance(actor.appearance.principal(), Some(&actor));
+                    let source =
+                        edited_source(source_payload_conn(conn, &id).await?.as_deref(), &content);
                     conn.execute(
-                        "UPDATE queued_messages SET content = ?1, operator_source_payload = '{}',
+                        "UPDATE queued_messages SET content = ?1, operator_source_payload = ?4,
                             operator_author_provenance = ?2
                          WHERE id = ?3",
-                        params![content.as_str(), editor.as_str(), id.as_str()],
+                        params![
+                            content.as_str(),
+                            editor.as_str(),
+                            id.as_str(),
+                            source.as_str()
+                        ],
                     )
                     .await?;
                 }
@@ -729,7 +824,7 @@ pub(crate) async fn peek_tool_boundary_for_job_async(
     .map_err(|error| format!("Failed to inspect queued messages: {error}"))
 }
 
-// WHY: The caller fits the peeked content to its budget before claiming; an edit can invalidate that fit.
+// WHY: The caller fits the peeked content to its budget, and prepares the images its author attached, before claiming; an edit can invalidate either.
 pub(crate) async fn claim_tool_boundary_by_id_async(
     db: &LocalDb,
     message: &QueuedMessage,
@@ -737,17 +832,28 @@ pub(crate) async fn claim_tool_boundary_by_id_async(
     let id = message.id.clone();
     let job_id = message.job_id.clone();
     let content = message.content.clone();
+    let source = message.stored_source.clone();
+    let author = message.stored_author.clone();
     let now = chrono::Utc::now().timestamp();
     db.write(|conn| {
         let (id, job_id, content) = (id.clone(), job_id.clone(), content.clone());
+        let (source, author) = (source.clone(), author.clone());
         Box::pin(async move {
             let claimed = conn
                 .execute(
                     "UPDATE queued_messages SET delivered_at = ?1
                      WHERE id = ?2 AND job_id = ?3 AND content = ?4
+                       AND operator_source_payload IS ?5 AND operator_author_provenance IS ?6
                        AND delivered_at IS NULL
                        AND delivery IN ('passive', 'steer', 'interrupt')",
-                    params![now, id.as_str(), job_id.as_str(), content.as_str()],
+                    params![
+                        now,
+                        id.as_str(),
+                        job_id.as_str(),
+                        content.as_str(),
+                        source.as_deref(),
+                        author.as_deref()
+                    ],
                 )
                 .await?;
             Ok(claimed == 1)

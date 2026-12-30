@@ -100,6 +100,7 @@ fn collapse_envelope_text_passes_through_non_envelope() {
 fn tool_result_renders_reminders_after_content() {
     let rendered = render_tool_result(DispatchOutput {
         content: "ok".into(),
+        reminder_images: Vec::new(),
         reminders: vec!["note".into()],
         refusal: None,
     });
@@ -414,6 +415,7 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
         "call-read-1",
         &DispatchOutput {
             content: "file body".to_string(),
+            reminder_images: Vec::new(),
             reminders: vec![],
             refusal: None,
         },

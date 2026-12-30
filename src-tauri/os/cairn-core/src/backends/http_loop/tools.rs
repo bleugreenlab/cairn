@@ -2,7 +2,9 @@ use super::repair;
 use super::TurnToolCall;
 use crate::callback::dispatch_types::DispatchOutput;
 use crate::orchestrator::Orchestrator;
+use base64::Engine;
 use cairn_core_base::storage::run_db_blocking;
+use cairn_models::wire::MessageImage;
 use serde_json::Value;
 
 #[doc(hidden)]
@@ -23,6 +25,7 @@ fn truncated_args_message(verb: &str) -> DispatchOutput {
              Re-emit the call with complete, well-formed JSON. If the payload is large (for example \
              a big write), split it into several smaller calls so each fits in the output budget."
         ),
+        reminder_images: Vec::new(),
         reminders: Vec::new(),
         refusal: None,
     }
@@ -36,6 +39,7 @@ pub fn prepare_tool_call(tool_call: &TurnToolCall, suspected_truncated: bool) ->
             content: format!(
                 "Unsupported OpenRouter tool: {raw_name:?}. Valid tools are: read, search, write, run."
             ),
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             refusal: None,
         });
@@ -66,6 +70,7 @@ pub fn prepare_tool_call(tool_call: &TurnToolCall, suspected_truncated: bool) ->
                      Re-emit the call with a single well-formed JSON object as the arguments. \
                      If the payload is very large (for example a big write), split it into smaller calls."
                 ),
+                reminder_images: Vec::new(),
                 reminders: Vec::new(),
                 refusal: None,
             });
@@ -197,6 +202,21 @@ pub fn collapse_envelope_text(content: String) -> String {
         return envelope.text;
     }
     content
+}
+
+pub(super) fn delivered_images(output: &DispatchOutput) -> Vec<MessageImage> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    output
+        .reminder_images
+        .iter()
+        .filter_map(|image| {
+            Some(MessageImage {
+                mime_type: image.mime_type.clone(),
+                bytes: engine.decode(&image.data).ok()?,
+                stored_uri: image.uri.clone(),
+            })
+        })
+        .collect()
 }
 
 #[doc(hidden)]

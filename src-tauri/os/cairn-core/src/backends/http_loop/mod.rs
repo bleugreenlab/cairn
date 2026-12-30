@@ -18,7 +18,7 @@ pub(in crate::backends) use tools::render_tool_result;
 use persist::{
     store_assistant_message, store_assistant_tool_call, store_success_result, store_tool_result,
 };
-use tools::execute_tool_call;
+use tools::{delivered_images, execute_tool_call};
 
 use crate::agent_process::completion::OwnedTurnOutcome;
 use crate::agent_process::process::{
@@ -52,7 +52,7 @@ pub fn serve_provider_tool_call_for_test(
     orch: &Orchestrator,
     (working_dir, run_id, session_id): (&str, &str, &str),
     (id, name, arguments): (&str, &str, &str),
-) -> Result<(), String> {
+) -> Result<Vec<cairn_models::wire::MessageImage>, String> {
     let call = TurnToolCall {
         id: id.into(),
         name: name.into(),
@@ -72,7 +72,12 @@ pub fn serve_provider_tool_call_for_test(
         turn_id: None,
         backend_key: "test",
     };
-    place.execute_tool(&call, false).map(|_| ())
+    place
+        .execute_tool(&call, false)
+        .map(|dispatch| match dispatch {
+            cairn_models::turn::ToolDispatch::Result { images, .. } => images,
+            cairn_models::turn::ToolDispatch::Suspend(_) => Vec::new(),
+        })
 }
 
 #[doc(hidden)]
@@ -355,7 +360,7 @@ pub fn await_prepared_turn(
 fn run_http_turn<A: WireAdapter>(
     orch: &Orchestrator,
     run_db: Arc<LocalDb>,
-    config: SessionConfig,
+    mut config: SessionConfig,
     connection: Connection,
     session_id: String,
     turn_id: Option<String>,
@@ -380,6 +385,14 @@ fn run_http_turn<A: WireAdapter>(
         .map(ToString::to_string)
         .unwrap_or_else(|| adapter.default_model().to_string());
     let wire_model = adapter.wire_model(&model);
+    if !config.message_content.images.is_empty()
+        && crate::backends::run_refuses_images(orch, &config.run_id)
+    {
+        let withheld =
+            crate::agent_process::stdin::withheld_from_text_model(config.message_content);
+        withheld.record_note(orch, &config.run_id, Some(&session_id), turn_id.as_deref());
+        config.message_content = withheld.content;
+    }
     let conversation = adapter.build_conversation(orch, &config, &session_id, &system_prompt)?;
     let context_window = adapter.context_window(orch, &model);
     if let Some(window) = context_window {
@@ -396,6 +409,7 @@ fn run_http_turn<A: WireAdapter>(
         config: generation_config,
         context_window,
         conversation,
+        delivered_images: Vec::new(),
         effects: host::CairnEffects {
             orch,
             run_db,

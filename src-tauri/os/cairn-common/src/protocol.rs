@@ -195,6 +195,8 @@ pub struct CallbackResponse {
     pub artifact_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminder_images: Vec<crate::read::ImageBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<RefusalClass>,
 }

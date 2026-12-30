@@ -14,6 +14,7 @@ fn go_html_safe_json_secret_cannot_cross_the_final_response_guard() {
     let output = ObservedSafe::observe(
         cairn_core::internal::callback::dispatch_types::DispatchOutput {
             content: serialized.to_string(),
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             refusal: None,
         },
@@ -33,6 +34,7 @@ fn json_stringified_secret_cannot_cross_the_final_response_guard() {
     let output = ObservedSafe::observe(
         cairn_core::internal::callback::dispatch_types::DispatchOutput {
             content: serialized.clone(),
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             refusal: None,
         },
@@ -50,6 +52,7 @@ async fn reminders_cross_the_final_response_guard_too() {
     let output = ObservedSafe::observe(
         cairn_core::internal::callback::dispatch_types::DispatchOutput {
             content: "ok".to_string(),
+            reminder_images: Vec::new(),
             reminders: vec![format!("a queued message mentioning {SECRET}")],
             refusal: None,
         },

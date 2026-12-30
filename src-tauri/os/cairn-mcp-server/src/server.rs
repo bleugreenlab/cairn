@@ -271,21 +271,26 @@ Every `read`, `search`, `write` and `run` reply ends with that call's address (`
             return Ok(crate::output::js_cell_result(
                 &outcome.result,
                 &outcome.reminders,
+                &outcome.reminder_images,
             ));
         }
 
         let envelope = match serde_json::from_str::<ReadBatchEnvelope>(&outcome.result) {
             Ok(envelope) => envelope,
             Err(_) => {
-                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                return Ok(CallToolResult::success(tool_result_blocks(
                     outcome.result,
-                )]));
+                    Vec::new(),
+                    &outcome.reminders,
+                    &outcome.reminder_images,
+                )));
             }
         };
         Ok(CallToolResult::success(tool_result_blocks(
             envelope.text,
             envelope.images,
             &outcome.reminders,
+            &outcome.reminder_images,
         )))
     }
 
@@ -394,8 +399,14 @@ Example: `{"items":[{"query":"merge queue ejection"},{"pattern":"fn eject","path
                     envelope.text,
                     envelope.images,
                     &outcome.reminders,
+                    &outcome.reminder_images,
                 )),
-                Err(_) => CallToolResult::error(vec![ContentBlock::text(outcome.result)]),
+                Err(_) => CallToolResult::error(tool_result_blocks(
+                    outcome.result,
+                    Vec::new(),
+                    &outcome.reminders,
+                    &outcome.reminder_images,
+                )),
             },
         )
     }
@@ -481,6 +492,7 @@ A wait on your own lanes with no wave in flight is refused, because their next w
             return Ok(crate::output::js_cell_result(
                 &outcome.result,
                 &outcome.reminders,
+                &outcome.reminder_images,
             ));
         }
         let envelope = match serde_json::from_str::<RunBatchEnvelope>(&outcome.result) {
@@ -501,7 +513,11 @@ A wait on your own lanes with no wave in flight is refused, because their next w
             }
             Err(_) => RunBatchEnvelope::text(outcome.result.clone()),
         };
-        Ok(run_tool_result(envelope, &outcome.reminders))
+        Ok(run_tool_result(
+            envelope,
+            &outcome.reminders,
+            &outcome.reminder_images,
+        ))
     }
 }
 
@@ -513,10 +529,14 @@ fn is_cell(result: &str) -> bool {
     serde_json::from_str::<cairn_common::js_call::CellEnvelope>(result).is_ok()
 }
 
-fn run_tool_result(envelope: RunBatchEnvelope, reminders: &[String]) -> CallToolResult {
+fn run_tool_result(
+    envelope: RunBatchEnvelope,
+    reminders: &[String],
+    reminder_images: &[cairn_common::read::ImageBlock],
+) -> CallToolResult {
     let is_error = envelope.is_error();
     let (text, images) = envelope.presented();
-    let blocks = tool_result_blocks(text, images, reminders);
+    let blocks = tool_result_blocks(text, images, reminders, reminder_images);
     if is_error {
         CallToolResult::error(blocks)
     } else {
@@ -554,7 +574,7 @@ mod run_result_tests {
             ],
             ..RunBatchEnvelope::text(text.into())
         };
-        let result = run_tool_result(envelope, &[]);
+        let result = run_tool_result(envelope, &[], &[]);
         assert_eq!(result.is_error, Some(true));
         assert_text_only(&result, text);
     }
@@ -569,7 +589,7 @@ mod run_result_tests {
             ],
             ..RunBatchEnvelope::text(text.into())
         };
-        let result = run_tool_result(envelope, &[]);
+        let result = run_tool_result(envelope, &[], &[]);
         assert_eq!(result.is_error, Some(true));
         assert_text_only(&result, text);
     }
@@ -580,14 +600,14 @@ mod run_result_tests {
             items: vec![status(None, RunItemEnd::TimedOut)],
             ..RunBatchEnvelope::text("timed out".into())
         };
-        let result = run_tool_result(timed_out, &[]);
+        let result = run_tool_result(timed_out, &[], &[]);
         assert_eq!(result.is_error, Some(true));
         assert_text_only(&result, "timed out");
         let lost = RunBatchEnvelope {
             batch: Some(RunItemStatus::failed(RunItemEnd::Lost)),
             ..RunBatchEnvelope::text("lost".into())
         };
-        let result = run_tool_result(lost, &[]);
+        let result = run_tool_result(lost, &[], &[]);
         assert_eq!(result.is_error, Some(true));
         assert_text_only(&result, "lost");
     }
@@ -598,17 +618,17 @@ mod run_result_tests {
             items: vec![status(Some(0), RunItemEnd::Exited)],
             ..RunBatchEnvelope::text("ok".into())
         };
-        let result = run_tool_result(ok, &[]);
+        let result = run_tool_result(ok, &[], &[]);
         assert_eq!(result.is_error, Some(false));
         assert_text_only(&result, "ok");
-        let refusal = run_tool_result(RunBatchEnvelope::text("no items".into()), &[]);
+        let refusal = run_tool_result(RunBatchEnvelope::text("no items".into()), &[], &[]);
         assert_eq!(refusal.is_error, Some(false));
         assert_text_only(&refusal, "no items");
         let malformed = RunBatchEnvelope {
             invalid_input: true,
             ..RunBatchEnvelope::text("bad shape".into())
         };
-        assert_eq!(run_tool_result(malformed, &[]).is_error, Some(true));
+        assert_eq!(run_tool_result(malformed, &[], &[]).is_error, Some(true));
     }
 }
 
@@ -702,7 +722,11 @@ impl CairnMcpServer {
             .map(|envelope| envelope.text)
             .unwrap_or(response.result);
         let rendered = assemble_reminders(content, &response.reminders);
-        let contents = vec![ResourceContents::text(rendered, uri)];
+        let mut contents = vec![ResourceContents::text(rendered, uri)];
+        contents.extend(response.reminder_images.iter().map(|image| {
+            ResourceContents::blob(image.data.clone(), image.uri.as_deref().unwrap_or(uri))
+                .with_mime_type(image.mime_type.clone())
+        }));
         Ok(ReadResourceResult::new(contents).into())
     }
 
@@ -1266,6 +1290,7 @@ mod tests {
         .to_string();
         let sink = RecordingSink::answering(CallbackOutcome {
             result: envelope,
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             transport_ok: true,
             failure: None,
@@ -1300,6 +1325,7 @@ mod tests {
         let envelope = serde_json::json!({"text": "body", "images": [], "segments": []});
         let sink = RecordingSink::answering(CallbackOutcome {
             result: envelope.to_string(),
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             transport_ok: true,
             failure: None,

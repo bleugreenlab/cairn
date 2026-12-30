@@ -1,7 +1,8 @@
 use cairn_core::internal::callback::calls;
 use cairn_core::internal::callback::delivery::Delivery;
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
-use cairn_core::internal::callback::reminders::FinalDelivery;
+use cairn_core::internal::callback::final_delivery::FinalDelivery;
+use cairn_core::internal::callback::pictures::drop_images_beyond_the_relay;
 use cairn_core::internal::security::{CheckedInvocation, Crossing, ObservedSafe};
 use cairn_platform::stack::off_frame;
 
@@ -703,21 +704,23 @@ async fn serve_tool(
             ),
         )
     });
-    let ((content, refusal), reminders) = match &final_delivery {
+    let ((content, refusal), (reminders, reminder_images)) = match &final_delivery {
         Some(slot) => {
             let mut answer = slot.scope(execute).await;
             if fits_images_here {
                 let text_bytes = slot
                     .limit()
                     .saturating_sub(line.as_ref().map_or(0, |line| line.len() + 2));
-                answer.0 =
-                    crate::image_delivery::fit_result(orch, request, answer.0, text_bytes).await;
+                let fitted = crate::image_delivery::fit_result(orch, request, answer.0, text_bytes);
+                answer.0 = slot.scope(fitted).await;
             }
-            slot.claim(orch, final_structure_bytes(&request.tool, &answer.0))
+            slot.claim(orch, final_structure_bytes(&request.tool, &answer.0), false)
                 .await;
-            (answer, slot.take_reminders().await)
+            let (mut reminders, mut images) = slot.take_reminders().await;
+            drop_images_beyond_the_relay(&answer.0, &mut reminders, &mut images);
+            (answer, (reminders, images))
         }
-        None => (execute.await, Vec::new()),
+        None => (execute.await, (Vec::new(), Vec::new())),
     };
     let suspended_write = request.tool == "write" && calls::is_suspended_write(&content);
     let suspended = suspended_write || is_suspended_run(&request.tool, &content);
@@ -731,6 +734,7 @@ async fn serve_tool(
         DispatchOutput {
             content,
             reminders,
+            reminder_images,
             refusal,
         },
         Crossing::FinalResponse,
@@ -1312,6 +1316,7 @@ mod placed_image_redaction_tests {
         };
         let mut output = DispatchOutput {
             content: serde_json::to_string(&envelope).unwrap(),
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             refusal: None,
         };
@@ -1372,6 +1377,7 @@ mod placed_image_redaction_tests {
                 .text_in_place(&mut expected);
             let mut output = DispatchOutput {
                 content,
+                reminder_images: Vec::new(),
                 reminders: Vec::new(),
                 refusal: None,
             };

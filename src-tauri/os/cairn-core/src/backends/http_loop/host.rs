@@ -49,7 +49,11 @@ impl CallPlace<'_> {
             is_error,
             self.backend_key,
         )?;
-        Ok(ToolDispatch::Result(render_tool_result(result)))
+        let images = delivered_images(&result);
+        Ok(ToolDispatch::Result {
+            content: render_tool_result(result),
+            images,
+        })
     }
 }
 
@@ -164,6 +168,7 @@ impl<A: WireAdapter> TurnEffects for CairnEffects<'_, A> {
             call_id,
             &DispatchOutput {
                 content: SKIPPED_TOOL_RESULT.into(),
+                reminder_images: Vec::new(),
                 reminders: Vec::new(),
                 refusal: None,
             },

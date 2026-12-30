@@ -173,40 +173,53 @@ pub fn post_response_streaming(
     body: Value,
     cancel: &Arc<AtomicBool>,
     sink: &mut dyn StreamSink,
-) -> Result<ResponsesResponse, String> {
+) -> Result<ResponsesResponse, crate::CompletionError> {
+    use crate::CompletionError;
     let client = cairn_tls::blocking_client_builder()
         .timeout(STREAM_REQUEST_TIMEOUT)
         .build()
         .map_err(|error| {
-            format!(
+            CompletionError::Stream(format!(
                 "Failed to build {} streaming client: {error}",
                 endpoint.provider_name
-            )
+            ))
         })?;
     let response = client
         .post(&endpoint.url)
-        .headers(endpoint.header_map()?)
+        .headers(endpoint.header_map().map_err(CompletionError::Stream)?)
         .json(&OrderedSchemaAt::new(&body, OUTPUT_SCHEMA_PATH))
         .send()
         .map_err(|error| {
-            format!(
+            CompletionError::Stream(format!(
                 "{} streaming request failed: {error}",
                 endpoint.provider_name
-            )
+            ))
         })?;
     let status = response.status();
     if !status.is_success() {
         let text = response
             .text()
             .unwrap_or_else(|error| format!("<failed to read error body: {error}>"));
-        return Err(format!(
-            "{} responses returned HTTP {}: {}",
-            endpoint.provider_name,
-            status.as_u16(),
-            upstream_error_detail(&text)
-        ));
+        return Err(CompletionError::Http {
+            status: status.as_u16(),
+            message: format!(
+                "{} responses returned HTTP {}: {}",
+                endpoint.provider_name,
+                status.as_u16(),
+                upstream_error_detail(&text)
+            ),
+            retry_after: None,
+        });
     }
+    read_stream(endpoint, response, cancel, sink).map_err(CompletionError::Stream)
+}
 
+fn read_stream(
+    endpoint: &ResponsesEndpoint,
+    response: reqwest::blocking::Response,
+    cancel: &Arc<AtomicBool>,
+    sink: &mut dyn StreamSink,
+) -> Result<ResponsesResponse, String> {
     let mut aggregate = StreamingResponse::default();
     let mut streamed_text = false;
     let reader = BufReader::new(response);

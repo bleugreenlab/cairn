@@ -4,6 +4,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 pub struct CallbackOutcome {
     pub result: String,
     pub reminders: Vec<String>,
+    pub reminder_images: Vec<cairn_common::read::ImageBlock>,
     pub transport_ok: bool,
     pub failure: Option<CallbackFailure>,
     pub refusal: Option<cairn_common::protocol::RefusalClass>,
@@ -168,7 +169,21 @@ pub fn tool_result_blocks(
     text: String,
     images: Vec<cairn_common::read::ImageBlock>,
     reminders: &[String],
+    reminder_images: &[cairn_common::read::ImageBlock],
 ) -> Vec<ContentBlock> {
+    let mut images = images;
+    if !reminder_images.is_empty() {
+        // WHY: the tool's own images stay before the message, so the ones after it are the message's.
+        for image in &mut images {
+            image.at.get_or_insert(text.len());
+        }
+        images.extend(
+            reminder_images
+                .iter()
+                .cloned()
+                .map(|image| cairn_common::read::ImageBlock { at: None, ..image }),
+        );
+    }
     let text = cairn_common::read::AnchoredText::new(assemble_reminders(text, reminders), images);
     text.blocks()
         .into_iter()
@@ -181,10 +196,15 @@ pub fn tool_result_blocks(
         .collect()
 }
 
-pub fn js_cell_result(content: &str, reminders: &[String]) -> CallToolResult {
+pub fn js_cell_result(
+    content: &str,
+    reminders: &[String],
+    reminder_images: &[cairn_common::read::ImageBlock],
+) -> CallToolResult {
     match serde_json::from_str::<cairn_common::js_call::CellEnvelope>(content) {
         Ok(envelope) => {
-            let blocks = tool_result_blocks(envelope.text, envelope.images, reminders);
+            let blocks =
+                tool_result_blocks(envelope.text, envelope.images, reminders, reminder_images);
             if envelope.js_failed {
                 CallToolResult::error(blocks)
             } else {
@@ -195,6 +215,7 @@ pub fn js_cell_result(content: &str, reminders: &[String]) -> CallToolResult {
             content.to_owned(),
             Vec::new(),
             reminders,
+            reminder_images,
         )),
     }
 }
@@ -518,8 +539,12 @@ pub fn refused_callback_result(
     outcome: CallbackOutcome,
     class: cairn_common::protocol::RefusalClass,
 ) -> CallToolResult {
-    let body = assemble_reminders(outcome.result, &outcome.reminders);
-    let mut result = CallToolResult::error(vec![ContentBlock::text(body)]);
+    let mut result = CallToolResult::error(tool_result_blocks(
+        outcome.result,
+        Vec::new(),
+        &outcome.reminders,
+        &outcome.reminder_images,
+    ));
     let mut meta = serde_json::Map::new();
     meta.insert(REFUSAL_META_KEY.into(), class.word().into());
     result.meta = Some(rmcp::model::MetaObject(meta));
@@ -547,10 +572,12 @@ pub fn change_callback_result(
 
     // WHY: never re-cut: a footer inviting another call would invite the write to run again.
     let report = cairn_common::delivery::change_result_text(&outcome.result);
-    let body = vec![ContentBlock::text(assemble_reminders(
+    let body = tool_result_blocks(
         report.text,
+        Vec::new(),
         &outcome.reminders,
-    ))];
+        &outcome.reminder_images,
+    );
     if report.is_error {
         CallToolResult::error(body)
     } else {
@@ -1377,6 +1404,7 @@ mod tests {
         let response = CallbackResponse {
             result: serde_json::to_string(&envelope).unwrap(),
             artifact_uri: None,
+            reminder_images: Vec::new(),
             reminders: vec![
                 "[Direct message from planner] hello mid-turn".to_string(),
                 "The worktree has uncommitted changes. Commit them.".to_string(),
@@ -1410,7 +1438,7 @@ mod tests {
         let serialized = serde_json::to_string(&envelope).unwrap();
         let parsed: RunBatchEnvelope = serde_json::from_str(&serialized).unwrap();
 
-        let blocks = tool_result_blocks(parsed.text, parsed.images, &["r".to_string()]);
+        let blocks = tool_result_blocks(parsed.text, parsed.images, &["r".to_string()], &[]);
         assert_eq!(blocks.len(), 2);
         let text = blocks[0].as_text().expect("first block is text");
         assert!(text.text.starts_with("=== look ===\nAX tree"));
@@ -1443,9 +1471,61 @@ mod tests {
             js_failed: true,
         };
         let raw = serde_json::to_string(&cell).unwrap();
-        let result = js_cell_result(&raw, &[]);
+        let result = js_cell_result(&raw, &[], &[]);
         assert_eq!(result.is_error, Some(true));
         assert_eq!(shape(&result.content), ["T:before", "I:a", "T:after"]);
+    }
+
+    #[test]
+    fn a_messages_images_follow_its_text_and_the_tools_own_images_stay_before_it() {
+        let sent = |at: Option<usize>| cairn_common::read::ImageBlock {
+            at,
+            ..image("tool")
+        };
+        for at in [None, Some(4)] {
+            let blocks = tool_result_blocks(
+                "body".to_string(),
+                vec![sent(at)],
+                &["note".to_string()],
+                &[image("pasted")],
+            );
+            let shape = shape(&blocks);
+            assert_eq!(shape[..2], ["T:body", "I:tool"]);
+            assert!(shape[2].contains("note"), "{shape:?}");
+            assert_eq!(shape[3..], ["I:pasted"]);
+        }
+    }
+
+    #[test]
+    fn a_write_and_a_refusal_carry_the_message_and_its_image() {
+        let outcome = |refusal| CallbackOutcome {
+            result: r#"{"applied":[],"failures":[]}"#.into(),
+            reminders: vec!["note".into()],
+            reminder_images: vec![image("pasted")],
+            transport_ok: true,
+            failure: None,
+            refusal,
+        };
+        for refusal in [None, Some(cairn_common::protocol::RefusalClass::OutOfScope)] {
+            let result = change_callback_result(
+                outcome(refusal),
+                "http://127.0.0.1",
+                "write",
+                &serde_json::json!({}),
+                None,
+            );
+            let shape = shape(&result.content);
+            assert!(shape[0].contains("note"), "{shape:?}");
+            assert_eq!(shape[1..], ["I:pasted"]);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_images_reads_and_writes_as_it_did_before_they_existed() {
+        let older = r#"{"result":"ok","reminders":["note"]}"#;
+        let read: CallbackResponse = serde_json::from_str(older).unwrap();
+        assert!(read.reminder_images.is_empty());
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
     }
 
     #[test]
@@ -1455,6 +1535,7 @@ mod tests {
             text,
             vec![image("a").placed_at("=== look ===\n".len())],
             &["note".to_string()],
+            &[],
         );
         assert_eq!(
             shape(&blocks),
@@ -1474,6 +1555,7 @@ mod tests {
             text,
             vec![image("shot").placed_at(first.len())],
             &["note".to_string()],
+            &[],
         );
         let shape = shape(&blocks);
         assert_eq!(shape[0], format!("T:{first}"));

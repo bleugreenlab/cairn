@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::callback::dispatch_types::ReminderBudget;
+use cairn_core::internal::callback::pictures::Pictures;
 use cairn_core::internal::callback::reminders::deliver_at_tool_boundary;
 use cairn_core::internal::execution::operator_compact::{
     compact_job, test_hooks, ColdCompact, CompactResult, OperatorCompactOutcome,
@@ -747,7 +748,13 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_an
     let lock = orch.job_launch_lock("job-1");
     let held = lock.lock().unwrap();
     let mut unbounded = ReminderBudget::UNBOUNDED;
-    let during_launch = deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut unbounded);
+    let during_launch = deliver_at_tool_boundary(
+        &orch,
+        "run-1",
+        "job-1",
+        &mut unbounded,
+        &mut Pictures::default(),
+    );
     drop(held);
     assert!(
         during_launch.is_empty(),
@@ -764,7 +771,13 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_an
         limit: 10_000,
         inline_ceiling: 10_000,
     };
-    let delivered = deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut budget);
+    let delivered = deliver_at_tool_boundary(
+        &orch,
+        "run-1",
+        "job-1",
+        &mut budget,
+        &mut Pictures::default(),
+    );
     assert_eq!(
         delivered,
         [first],
@@ -790,7 +803,13 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_an
         limit: 500,
         inline_ceiling: 500,
     };
-    let delivered = deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut budget);
+    let delivered = deliver_at_tool_boundary(
+        &orch,
+        "run-1",
+        "job-1",
+        &mut budget,
+        &mut Pictures::default(),
+    );
     assert_eq!(delivered.len(), 2, "{delivered:?}");
     assert_eq!(
         delivered[0],
@@ -816,7 +835,14 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_an
     .unwrap();
     enqueue_steer(&db, "qm-late", "too late for this run").await;
     assert!(
-        deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut unbounded).is_empty(),
+        deliver_at_tool_boundary(
+            &orch,
+            "run-1",
+            "job-1",
+            &mut unbounded,
+            &mut Pictures::default()
+        )
+        .is_empty(),
         "a run with no running turn claims nothing"
     );
     assert!(pending(&db, "qm-late").await);
@@ -847,6 +873,7 @@ async fn cold_compact_carries_steers_raised_at_old_tool_boundaries() {
                 "run-1",
                 "job-1",
                 &mut unbounded,
+                &mut Pictures::default(),
             ));
         }
     })));
@@ -879,7 +906,14 @@ async fn cold_compact_carries_steers_raised_at_old_tool_boundaries() {
     enqueue_steer(&db, "qm-after", "raised after the Compact").await;
     let mut unbounded = ReminderBudget::UNBOUNDED;
     assert!(
-        deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut unbounded).is_empty(),
+        deliver_at_tool_boundary(
+            &orch,
+            "run-1",
+            "job-1",
+            &mut unbounded,
+            &mut Pictures::default()
+        )
+        .is_empty(),
         "a tool call that outlived the Compact claims nothing"
     );
     assert!(pending(&db, "qm-after").await, "it waits for the successor");

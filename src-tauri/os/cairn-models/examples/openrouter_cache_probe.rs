@@ -122,6 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for turn in 1..=3 {
         conversation.push(ChatMessage::user(format!("Turn {turn}: Reply OK.")));
         let mut host = FamilyTurn {
+            delivered_images: Vec::new(),
             family: family.clone(),
             model: MODEL.into(),
             config: config.clone(),

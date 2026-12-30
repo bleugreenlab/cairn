@@ -1594,6 +1594,7 @@ mod tests {
                 cairn_mcp_server::CallbackOutcome {
                     result,
                     transport_ok,
+                    reminder_images: Vec::new(),
                     reminders: Vec::new(),
                     failure: None,
                     refusal: None,
@@ -1658,6 +1659,7 @@ mod tests {
                     cairn_mcp_server::CallbackOutcome {
                         result,
                         transport_ok: true,
+                        reminder_images: Vec::new(),
                         reminders: Vec::new(),
                         failure: None,
                         refusal: None,

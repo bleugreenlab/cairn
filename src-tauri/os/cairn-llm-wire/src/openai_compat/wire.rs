@@ -131,6 +131,29 @@ impl ChatMessage {
         }
     }
 
+    // WHY: joined back into plain text, because a server without image support can refuse a list of
+    // parts as well.
+    pub fn withhold_images(&mut self, note: &str) -> bool {
+        let Some(ChatContent::Parts(parts)) = &self.content else {
+            return false;
+        };
+        if !parts
+            .iter()
+            .any(|part| matches!(part, ChatContentPart::ImageUrl { .. }))
+        {
+            return false;
+        }
+        let texts: Vec<&str> = parts
+            .iter()
+            .map(|part| match part {
+                ChatContentPart::Text { text } => text.as_str(),
+                ChatContentPart::ImageUrl { .. } => note,
+            })
+            .collect();
+        self.content = Some(ChatContent::Text(texts.join("\n\n")));
+        true
+    }
+
     pub fn tool(tool_call_id: String, content: String) -> Self {
         Self {
             role: "tool".to_string(),

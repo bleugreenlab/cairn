@@ -279,9 +279,10 @@ pub(crate) async fn framed_budget(
         view::ReadBudget::Whole => return budget,
     };
     let structure = view::context_structure_bytes(segments, meter);
-    let framing = cairn_core::internal::callback::reminders::claim_final_reminders(
+    let framing = cairn_core::internal::callback::final_delivery::claim_final_reminders(
         orch,
         structure + frame_bytes,
+        segments.iter().any(|segment| !segment.images.is_empty()),
     )
     .await;
     view::ReadBudget::FramedContext {

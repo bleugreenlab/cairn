@@ -1324,7 +1324,12 @@ pub async fn settle_run_batch(
             outcome.put_anchored(body);
         }
     }
-    crate::callback::reminders::claim_final_reminders(orch, run_structure_bytes(&outcomes)).await;
+    crate::callback::final_delivery::claim_final_reminders(
+        orch,
+        run_structure_bytes(&outcomes),
+        outcomes.iter().any(|outcome| !outcome.images.is_empty()),
+    )
+    .await;
     let composed = compose_run_output(&outcomes, run_budget_for(orch, &s.request));
     let mut result = composed.output();
     let over_ceiling = composed.over_ceiling;

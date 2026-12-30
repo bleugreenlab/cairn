@@ -86,7 +86,8 @@ impl Protocol {
                 &cancel,
                 sink,
             )
-            .map(|response| response.streamed_text),
+            .map(|response| response.streamed_text)
+            .map_err(cairn_llm_wire::CompletionError::into_stream_text),
             Self::Responses => openai_responses::http::post_response_streaming(
                 &openai_responses::http::ResponsesEndpoint {
                     provider_name: "test".into(),
@@ -98,7 +99,8 @@ impl Protocol {
                 &cancel,
                 sink,
             )
-            .map(|response| response.streamed_text),
+            .map(|response| response.streamed_text)
+            .map_err(cairn_llm_wire::CompletionError::into_stream_text),
         };
         server.join().unwrap();
         result

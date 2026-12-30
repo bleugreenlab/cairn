@@ -8,13 +8,19 @@ use super::{
     run_turn, GenerationMeta, HttpTurnConfig, HttpTurnHost, ProtocolFamily, SuspendKind, TurnExit,
 };
 use crate::interface::complete::{Complete, CompletionCall, CompletionError};
+use crate::interface::session::InputAuthor;
 use crate::wire::replay::SKIPPED_TOOL_RESULT;
-use crate::wire::stream::StreamSink;
-use crate::wire::{Generation, GenerationConfig, MessageContent, TurnToolCall, TurnUsage};
+use crate::wire::stream::{StreamSink, StreamSummary};
+use crate::wire::{
+    Generation, GenerationConfig, MessageContent, MessageImage, TurnToolCall, TurnUsage,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolDispatch {
-    Result(String),
+    Result {
+        content: String,
+        images: Vec<MessageImage>,
+    },
     Suspend(SuspendKind),
 }
 
@@ -59,6 +65,66 @@ const MAX_REROUTES: usize = 3;
 
 const MALFORMED_TOOL_CALL_NOTE: &str = "Your last tool call was malformed, so it was ignored and nothing ran. Continue with a valid tool call, or answer if you are done.";
 
+const DELIVERED_IMAGES_NOTE: &str =
+    "These images were attached to the message delivered with the tool results above.";
+
+const REFUSED_IMAGE_NOTE: &str = "[Image not shown: the model's provider refused a request that carried it. You have not seen this image. The text it came with names its address.]";
+
+fn delivered_images_text(images: &[MessageImage]) -> String {
+    let addresses: Vec<&str> = images
+        .iter()
+        .filter_map(|image| image.stored_uri.as_deref())
+        .collect();
+    let mut text = DELIVERED_IMAGES_NOTE.to_string();
+    if !addresses.is_empty() {
+        text.push_str(&format!(" In order: {}.", addresses.join(", ")));
+    }
+    InputAuthor::Cairn.label_text(text)
+}
+
+// WHY: published text cannot be taken back, so a reply that has begun is never asked for again
+// because of an image.
+struct PublishedSink<'a> {
+    inner: Box<dyn StreamSink + 'a>,
+    published: bool,
+}
+
+impl StreamSink for PublishedSink<'_> {
+    fn append(&mut self, text: &str) -> Result<(), String> {
+        self.published = true;
+        self.inner.append(text)
+    }
+
+    fn append_thinking(&mut self, text: &str) -> Result<(), String> {
+        self.published = true;
+        self.inner.append_thinking(text)
+    }
+
+    fn finalize(&mut self, summary: StreamSummary) -> Result<(), String> {
+        self.inner.finalize(summary)
+    }
+}
+
+// WHY: servers disagree on how they refuse an image. OpenRouter answers 404, and llama.cpp a 500
+// that says so, while a bare 500 is more likely an outage.
+fn may_refuse_images(error: &CompletionError) -> bool {
+    let names_images = |message: &str| {
+        let message = message.to_ascii_lowercase();
+        message.contains("image") || message.contains("multimodal")
+    };
+    match error {
+        CompletionError::Http {
+            status, message, ..
+        } => match status {
+            400 | 404 | 413 | 415 | 422 => true,
+            500 | 501 => names_images(message),
+            _ => false,
+        },
+        CompletionError::Stream(message) => names_images(message),
+        _ => false,
+    }
+}
+
 fn awaits_capacity(error: &CompletionError) -> bool {
     match error {
         CompletionError::Withdrawn(_) => true,
@@ -73,6 +139,9 @@ pub struct FamilyTurn<'a, F: ProtocolFamily, E: TurnEffects> {
     pub config: GenerationConfig,
     pub context_window: Option<i64>,
     pub conversation: Vec<F::Message>,
+    // WHY: every call of a generation must be answered before a user message may follow, so images
+    // wait here until the next request.
+    pub delivered_images: Vec<MessageImage>,
     pub effects: E,
     pub complete: &'a dyn Complete,
     pub cancel: Arc<AtomicBool>,
@@ -80,6 +149,14 @@ pub struct FamilyTurn<'a, F: ProtocolFamily, E: TurnEffects> {
 }
 
 impl<F: ProtocolFamily, E: TurnEffects> FamilyTurn<'_, F, E> {
+    fn withhold_images(&mut self) -> bool {
+        let mut withheld = false;
+        for message in &mut self.conversation {
+            withheld |= F::withhold_images(message, REFUSED_IMAGE_NOTE);
+        }
+        withheld
+    }
+
     pub fn run(&mut self) -> Result<TurnExit, String> {
         let cancel = self.cancel.clone();
         let provider_name = self.family.provider_name().to_string();
@@ -99,6 +176,13 @@ impl<F: ProtocolFamily, E: TurnEffects> FamilyTurn<'_, F, E> {
 
 impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
     fn post_generation(&mut self) -> Result<Generation<()>, String> {
+        if !self.delivered_images.is_empty() {
+            let content = MessageContent {
+                text: delivered_images_text(&self.delivered_images),
+                images: std::mem::take(&mut self.delivered_images),
+            };
+            self.family.push_user(&mut self.conversation, &content);
+        }
         let mut rerouted = 0;
         let reply = loop {
             let outgoing = self.family.fit(&self.conversation, self.context_window);
@@ -111,15 +195,30 @@ impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
             }
             let body = self.family.body(&self.model, &outgoing, &self.config);
             drop(outgoing);
-            let reply = {
-                let mut sink = self.effects.stream_sink();
-                self.complete.complete(CompletionCall::stream(
+            let (reply, published) = {
+                let mut sink = PublishedSink {
+                    inner: self.effects.stream_sink(),
+                    published: false,
+                };
+                let reply = self.complete.complete(CompletionCall::stream(
                     self.family.wire(),
                     body,
-                    &mut *sink,
+                    &mut sink,
                     &self.cancel,
-                ))
+                ));
+                (reply, sink.published)
             };
+            // WHY: replay rebuilds these images from the transcript, so a refusal left to end the turn
+            // would end every later one too.
+            if let Err(error) = &reply {
+                if !published && may_refuse_images(error) && self.withhold_images() {
+                    log::warn!(
+                        "{error}; asking {} again without the conversation's images",
+                        self.model
+                    );
+                    continue;
+                }
+            }
             match (reply, self.reroute.as_mut()) {
                 (Err(error), Some(reroute))
                     if rerouted < MAX_REROUTES && awaits_capacity(&error) =>
@@ -147,10 +246,10 @@ impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
         } = self.family.read(reply, &self.config.tools)?;
         self.conversation.push(assistant_message);
         if malformed_tool_call.is_some() && tool_calls.is_empty() {
-            self.conversation.extend(self.family.start_conversation(
-                "",
+            self.family.push_user(
+                &mut self.conversation,
                 &MessageContent::text(MALFORMED_TOOL_CALL_NOTE.to_string()),
-            ));
+            );
         }
         Ok(Generation {
             assistant_message: (),
@@ -195,7 +294,8 @@ impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
         truncated: bool,
     ) -> Result<Option<SuspendKind>, String> {
         match self.effects.execute_tool(call, truncated)? {
-            ToolDispatch::Result(content) => {
+            ToolDispatch::Result { content, images } => {
+                self.delivered_images.extend(images);
                 self.family
                     .push_tool_result(&mut self.conversation, &call.id, content);
                 Ok(None)
@@ -236,7 +336,6 @@ mod tests {
     use crate::wire::openai_compat::wire::ChatResponse;
     use crate::wire::openai_responses::http::ResponsesEndpoint;
     use crate::wire::openai_responses::wire::{ResponseEnvelope, ResponsesItem, ResponsesResponse};
-    use crate::wire::stream::StreamSummary;
     use crate::wire::ToolDefinition;
     use serde_json::{json, Map};
     use std::collections::VecDeque;
@@ -284,9 +383,12 @@ mod tests {
         }
     }
 
+    const PASTED: &str = "cairn://p/x/1/images/3";
+
     #[derive(Default)]
     struct Effects {
         suspend_on: Option<&'static str>,
+        image_on: Option<&'static str>,
         skipped: Vec<String>,
         ran: Vec<String>,
     }
@@ -300,7 +402,15 @@ mod tests {
             Ok(if self.suspend_on == Some(call.id.as_str()) {
                 ToolDispatch::Suspend(SuspendKind::Prompt)
             } else {
-                ToolDispatch::Result(format!("ran {}", call.id))
+                let images = (self.image_on == Some(call.id.as_str())).then(|| MessageImage {
+                    mime_type: "image/png".into(),
+                    bytes: b"pixels".to_vec(),
+                    stored_uri: Some(PASTED.into()),
+                });
+                ToolDispatch::Result {
+                    content: format!("ran {}", call.id),
+                    images: images.into_iter().collect(),
+                }
             })
         }
         fn explain_error(&self, error: CompletionError) -> String {
@@ -336,6 +446,7 @@ mod tests {
             },
             context_window: None,
             conversation,
+            delivered_images: Vec::new(),
             effects,
             complete,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -484,6 +595,165 @@ mod tests {
                 json!({"type": "function_call_output", "call_id": id, "output": format!("ran {id}")})
             );
         }
+    }
+
+    fn request_after_an_image<F: ProtocolFamily>(
+        family: F,
+        reply: fn(&[&str]) -> CompletionReply,
+    ) -> Value {
+        let complete = Scripted::new(vec![
+            Ok(reply(&["a", "b"])),
+            Ok(reply(&["c"])),
+            Ok(reply(&[])),
+        ]);
+        let effects = Effects {
+            image_on: Some("a"),
+            ..Effects::default()
+        };
+        let exit = turn(family, &complete, effects).run();
+        assert_eq!(exit, Ok(TurnExit::Completed));
+        let bodies = complete.bodies.into_inner().unwrap();
+        let sent = bodies[2].to_string();
+        assert_eq!(sent.matches("cGl4ZWxz").count(), 1, "sent once: {sent}");
+        bodies[1].clone()
+    }
+
+    #[test]
+    fn images_delivered_with_a_tool_result_follow_all_of_the_steps_results() {
+        let body = request_after_an_image(chat(), chat_reply);
+        let sent = body["messages"].as_array().unwrap();
+        let roles: Vec<_> = sent[3..]
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["tool", "tool", "user"]);
+        assert_eq!(sent[5]["content"][1]["type"], "image_url");
+
+        let body = request_after_an_image(messages(), messages_reply);
+        let turns = body["messages"].as_array().unwrap();
+        assert_eq!(turns.len(), 3, "one user message holds results and image");
+        let kinds: Vec<_> = turns[2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["tool_result", "tool_result", "text", "image"]);
+
+        let body = request_after_an_image(responses(), responses_reply);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[4]["type"], "function_call_output");
+        assert_eq!(input[5]["content"][1]["type"], "input_image");
+    }
+
+    fn refused(status: u16, message: &str) -> Result<CompletionReply, CompletionError> {
+        Err(CompletionError::Http {
+            status,
+            message: message.into(),
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn a_refused_image_is_withheld_and_named_and_the_turn_goes_on() {
+        fn bodies<F: ProtocolFamily>(
+            family: F,
+            reply: fn(&[&str]) -> CompletionReply,
+            refusal: Result<CompletionReply, CompletionError>,
+        ) -> (Result<TurnExit, String>, Vec<String>) {
+            let complete = Scripted::new(vec![Ok(reply(&["a"])), refusal, Ok(reply(&[]))]);
+            let effects = Effects {
+                image_on: Some("a"),
+                ..Effects::default()
+            };
+            let exit = turn(family, &complete, effects).run();
+            let bodies = complete.bodies.into_inner().unwrap();
+            (exit, bodies.iter().map(Value::to_string).collect())
+        }
+        for (exit, sent) in [
+            bodies(chat(), chat_reply, refused(400, "bad request")),
+            bodies(
+                chat(),
+                chat_reply,
+                refused(500, "image input is not supported"),
+            ),
+            bodies(messages(), messages_reply, refused(400, "bad request")),
+            bodies(responses(), responses_reply, refused(422, "bad request")),
+        ] {
+            assert_eq!(exit, Ok(TurnExit::Completed));
+            assert_eq!(sent.len(), 3);
+            assert!(sent[1].contains("cGl4ZWxz"), "{}", sent[1]);
+            assert!(!sent[2].contains("cGl4ZWxz"), "{}", sent[2]);
+            assert!(
+                sent[2].contains("You have not seen this image") && sent[2].contains(PASTED),
+                "{}",
+                sent[2]
+            );
+        }
+        for error in [refused(500, "overloaded"), refused(401, "image key")] {
+            let (exit, sent) = bodies(chat(), chat_reply, error);
+            assert!(exit.is_err());
+            assert_eq!(sent.len(), 2, "the image is not blamed");
+        }
+    }
+
+    type Streams = fn(&mut dyn StreamSink);
+
+    struct FailsMidStream {
+        first: Streams,
+        requests: Mutex<usize>,
+    }
+
+    impl Complete for FailsMidStream {
+        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let mut requests = self.requests.lock().unwrap();
+            *requests += 1;
+            if *requests > 1 {
+                return Ok(chat_reply(&[]));
+            }
+            let crate::interface::complete::Delivery::Stream { sink, .. } = call.delivery else {
+                panic!("a turn streams");
+            };
+            (self.first)(sink);
+            Err(CompletionError::Stream("image could not be read".into()))
+        }
+    }
+
+    #[test]
+    fn a_reply_that_has_begun_is_not_restarted_over_an_image() {
+        let started: [(Streams, usize); 3] = [
+            (|_| {}, 2),
+            (|sink| sink.append("I can see").unwrap(), 1),
+            (|sink| sink.append_thinking("Looking").unwrap(), 1),
+        ];
+        for (first, expected) in started {
+            let complete = FailsMidStream {
+                first,
+                requests: Mutex::new(0),
+            };
+            let mut turn = turn(chat(), &complete, Effects::default());
+            turn.conversation = turn.family.start_conversation(
+                "SYSTEM",
+                &MessageContent {
+                    text: "look".into(),
+                    images: vec![MessageImage {
+                        mime_type: "image/png".into(),
+                        bytes: b"pixels".to_vec(),
+                        stored_uri: None,
+                    }],
+                },
+            );
+            assert_eq!(turn.run().is_ok(), expected == 2);
+            assert_eq!(*complete.requests.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_refusal_without_images_is_not_sent_again() {
+        let complete = Scripted::new(vec![refused(400, "bad request")]);
+        let exit = turn(chat(), &complete, Effects::default()).run();
+        assert_eq!(exit, Err("explained: bad request".to_string()));
+        assert_eq!(complete.bodies.into_inner().unwrap().len(), 1);
     }
 
     fn suspended<'a, F: ProtocolFamily>(

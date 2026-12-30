@@ -6,6 +6,15 @@ pub(crate) struct UnattachedImage {
     pub reason: String,
 }
 
+impl UnattachedImage {
+    pub fn for_text_model(uri: String) -> Self {
+        Self {
+            uri,
+            reason: "was not shown, because this model does not take images".to_string(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ResolvedMessage {
     pub content: MessageContent,
@@ -44,7 +53,7 @@ impl ResolvedMessage {
     }
 }
 
-fn unattached_note(unattached: &[UnattachedImage]) -> Option<String> {
+pub(crate) fn unattached_note(unattached: &[UnattachedImage]) -> Option<String> {
     if unattached.is_empty() {
         return None;
     }
@@ -63,16 +72,58 @@ pub(crate) async fn resolve_stable_images(
     text: impl Into<String>,
 ) -> Result<ResolvedMessage, String> {
     let mut text = text.into();
+    let linked = cairn_uri::scan_markdown_stored_images(&text)
+        .into_iter()
+        .map(|found| found.uri)
+        .collect();
+    let (images, unattached) =
+        fetch_project_images(db, authorized_project_id, authorized_project_key, linked).await?;
+    if let Some(note) = unattached_note(&unattached) {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    Ok(ResolvedMessage {
+        content: MessageContent { text, images },
+        unattached,
+    })
+}
+
+pub(crate) fn withheld_from_text_model(content: MessageContent) -> ResolvedMessage {
+    let unattached: Vec<_> = content
+        .images
+        .into_iter()
+        .map(|image| {
+            UnattachedImage::for_text_model(image.stored_uri.unwrap_or_else(|| "an image".into()))
+        })
+        .collect();
+    let mut text = content.text;
+    if let Some(note) = unattached_note(&unattached) {
+        text.push_str("\n\n");
+        text.push_str(&note);
+    }
+    ResolvedMessage {
+        content: MessageContent::text(text),
+        unattached,
+    }
+}
+
+pub(crate) async fn fetch_project_images(
+    db: &cairn_core_base::db::DbState,
+    authorized_project_id: &str,
+    authorized_project_key: &str,
+    uris: Vec<String>,
+) -> Result<(Vec<MessageImage>, Vec<UnattachedImage>), String> {
     let mut seen = std::collections::HashSet::new();
     let mut images = Vec::new();
     let mut unattached = Vec::new();
     let mut owning_db = None;
-    for found in cairn_uri::scan_markdown_stored_images(&text) {
-        let uri = found.uri;
+    for uri in uris {
         if !seen.insert(uri.clone()) {
             continue;
         }
-        let cairn_uri::CairnResource::ProjectImage { project, reference } = found.resource else {
+        let Some(cairn_uri::CairnResource::ProjectImage { project, reference }) =
+            cairn_uri::parse_uri(&uri)
+        else {
             continue;
         };
         // WHY: Reject foreign project references before any attachment lookup.
@@ -111,14 +162,7 @@ pub(crate) async fn resolve_stable_images(
             }
         }
     }
-    if let Some(note) = unattached_note(&unattached) {
-        text.push_str("\n\n");
-        text.push_str(&note);
-    }
-    Ok(ResolvedMessage {
-        content: MessageContent { text, images },
-        unattached,
-    })
+    Ok((images, unattached))
 }
 
 async fn authorized_owning_db(

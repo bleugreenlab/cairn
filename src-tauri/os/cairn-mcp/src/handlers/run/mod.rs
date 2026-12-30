@@ -3301,9 +3301,10 @@ async fn prepare_and_run_batch(
         .await
         {
             read_equivalent::BatchRoute::Served(outcomes) => {
-                cairn_core::internal::callback::reminders::claim_final_reminders(
+                cairn_core::internal::callback::final_delivery::claim_final_reminders(
                     orch,
                     run_structure_bytes(&outcomes),
+                    outcomes.iter().any(|outcome| !outcome.images.is_empty()),
                 )
                 .await;
                 let composed = compose_run_output(&outcomes, run_budget_for(orch, request));
@@ -13798,6 +13799,7 @@ pub(crate) mod host_batch_tests {
             "run-1",
             "job-1",
             &mut budget,
+            &mut cairn_core::internal::callback::pictures::Pictures::default(),
         )
         .iter()
         .filter(|body| body.contains("stop waiting, the plan changed"))

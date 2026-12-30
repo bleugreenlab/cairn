@@ -1,114 +1,10 @@
-use super::delivery::{current_delivery, ReplyOwner};
 use super::dispatch_types::{ReminderBudget, ReminderFit};
+use super::pictures::Pictures;
 use super::types::McpCallbackRequest;
-
-pub struct FinalDelivery {
-    limit: usize,
-    reserved: usize,
-    request: McpCallbackRequest,
-    reminders: tokio::sync::Mutex<Option<Vec<String>>>,
-    framing: std::sync::atomic::AtomicUsize,
-}
-
-tokio::task_local! {
-    static FINAL_DELIVERY: std::sync::Arc<FinalDelivery>;
-}
-
-impl FinalDelivery {
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-
-    pub async fn scope<T>(
-        self: &std::sync::Arc<Self>,
-        work: impl std::future::Future<Output = T>,
-    ) -> T {
-        FINAL_DELIVERY
-            .scope(std::sync::Arc::clone(self), work)
-            .await
-    }
-
-    pub fn new(limit: usize, request: McpCallbackRequest) -> Self {
-        Self {
-            limit,
-            reserved: 0,
-            request,
-            reminders: tokio::sync::Mutex::new(None),
-            framing: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    pub fn reserving(mut self, bytes: usize) -> Self {
-        self.reserved = bytes;
-        self
-    }
-
-    pub async fn claim(
-        &self,
-        orch: &crate::orchestrator::Orchestrator,
-        structure_bytes: usize,
-    ) -> usize {
-        use std::sync::atomic::Ordering;
-        let mut slot = self.reminders.lock().await;
-        let answered_elsewhere = current_delivery()
-            .is_some_and(|delivery| delivery.reply_owner() != ReplyOwner::Pending);
-        if slot.is_none() && answered_elsewhere {
-            *slot = Some(Vec::new());
-        }
-        if slot.is_none() {
-            let mut budget = ReminderBudget {
-                available: self
-                    .limit
-                    .saturating_sub(self.reserved)
-                    .saturating_sub(structure_bytes),
-                limit: self.limit,
-                inline_ceiling: self.limit,
-            };
-            let mut reminders = Vec::new();
-            augment_with_queued_dms(orch, &self.request, &mut reminders, &mut budget).await;
-            let mut nudges = Vec::new();
-            augment_with_poll_nudge(orch, &self.request, &mut nudges).await;
-            for nudge in nudges {
-                let bytes = cairn_common::delivery::framed_reminder_bytes(&nudge);
-                if bytes > budget.available {
-                    break;
-                }
-                budget.available -= bytes;
-                reminders.push(nudge);
-            }
-            self.framing.store(
-                self.reserved + cairn_common::delivery::reminder_framing_bytes(&reminders),
-                Ordering::Release,
-            );
-            *slot = Some(reminders);
-        }
-        self.framing.load(Ordering::Acquire)
-    }
-
-    pub async fn take_reminders(&self) -> Vec<String> {
-        self.reminders.lock().await.take().unwrap_or_default()
-    }
-}
-
-pub async fn claim_final_reminders(
-    orch: &crate::orchestrator::Orchestrator,
-    structure_bytes: usize,
-) -> usize {
-    let Ok(slot) = FINAL_DELIVERY.try_with(std::sync::Arc::clone) else {
-        return 0;
-    };
-    slot.claim(orch, structure_bytes).await
-}
-
-pub(crate) fn claimed_final_framing() -> usize {
-    FINAL_DELIVERY
-        .try_with(|slot| slot.framing.load(std::sync::atomic::Ordering::Acquire))
-        .unwrap_or(0)
-}
 
 const TERMINAL_POLL_NUDGE_COUNT: u32 = 3;
 
-async fn augment_with_poll_nudge(
+pub(super) async fn augment_with_poll_nudge(
     orch: &crate::orchestrator::Orchestrator,
     request: &McpCallbackRequest,
     reminders: &mut Vec<String>,
@@ -377,21 +273,25 @@ fn claimed_reminder(
     home: &EventHome<'_>,
     fit: ReminderFit,
     body: String,
+    notes: &str,
     event: Option<&crate::messages::transcript::RecordedEvent>,
 ) -> Option<String> {
-    let reminder = match fit {
+    let mut reminder = match fit {
         ReminderFit::Inline => body,
         ReminderFit::Reference => budget.reference(&body, &home.at(event?.sequence)?),
     };
+    reminder.push_str(notes);
     budget.spend(&reminder);
     Some(reminder)
 }
 
-async fn augment_with_queued_dms(
+pub(super) async fn augment_with_queued_dms(
     orch: &crate::orchestrator::Orchestrator,
     request: &McpCallbackRequest,
     reminders: &mut Vec<String>,
     budget: &mut ReminderBudget,
+    pictures: &mut Pictures,
+    beside_tool_images: bool,
 ) {
     if !request.is_model_facing() {
         return;
@@ -407,7 +307,13 @@ async fn augment_with_queued_dms(
     if !tool_boundary_has_pending(orch, &job_id).await {
         return;
     }
-    reminders.extend(deliver_at_tool_boundary(orch, run_id, &job_id, budget));
+    // WHY: fetching and fitting can take seconds, so it is done before the launch lock is taken.
+    pictures
+        .prepare(orch, run_id, &job_id, beside_tool_images)
+        .await;
+    reminders.extend(deliver_at_tool_boundary(
+        orch, run_id, &job_id, budget, pictures,
+    ));
 }
 
 async fn tool_boundary_has_pending(orch: &crate::orchestrator::Orchestrator, job_id: &str) -> bool {
@@ -432,6 +338,7 @@ pub fn deliver_at_tool_boundary(
     run_id: &str,
     job_id: &str,
     budget: &mut ReminderBudget,
+    pictures: &mut Pictures,
 ) -> Vec<String> {
     let lock = orch.job_launch_lock(job_id);
     let _launch = match lock.try_lock() {
@@ -443,7 +350,7 @@ pub fn deliver_at_tool_boundary(
         if !run_has_running_turn(orch, run_id).await? {
             return Ok(Vec::new());
         }
-        Ok(drain_tool_boundary(orch, run_id, job_id, budget).await)
+        Ok(drain_tool_boundary(orch, run_id, job_id, budget, pictures).await)
     })
     .unwrap_or_else(|error| {
         log::warn!("Tool-boundary delivery for run {run_id} was skipped: {error}");
@@ -474,6 +381,7 @@ async fn drain_tool_boundary(
     run_id: &str,
     job_id: &str,
     budget: &mut ReminderBudget,
+    pictures: &mut Pictures,
 ) -> Vec<String> {
     let short_job = &job_id[..job_id.len().min(8)];
     let db = &orch.db.local;
@@ -516,9 +424,19 @@ async fn drain_tool_boundary(
     let mut steered = false;
     'claims: {
         for msg in &steers {
+            // WHY: a message that arrived or changed after the images were prepared waits for the
+            // next call, rather than arriving without its images.
+            let Some(notes) = pictures.notes_for(msg).map(str::to_string) else {
+                break 'claims;
+            };
             let body = msg.render();
-            let bound = home.reference_bound(budget, &body).await;
-            let Some(fit) = budget.fit(&body, bound.as_deref()) else {
+            let noted = format!("{body}{notes}");
+            let bound = home.reference_bound(budget, &noted).await;
+            let mut trial = *budget;
+            if trial.is_oversized(&noted) {
+                trial.available = trial.available.saturating_sub(notes.len());
+            }
+            let Some(fit) = trial.fit(&noted, bound.as_deref()) else {
                 break 'claims;
             };
             match crate::messages::queued::claim_tool_boundary_by_id_async(db, msg).await {
@@ -538,7 +456,8 @@ async fn drain_tool_boundary(
                 fit == ReminderFit::Reference,
             )
             .await;
-            let Some(reminder) = claimed_reminder(budget, &home, fit, body, event.as_ref()) else {
+            let Some(reminder) = claimed_reminder(budget, &home, fit, body, &notes, event.as_ref())
+            else {
                 if let Err(e) = crate::messages::queued::restore_claimed_async(
                     db,
                     std::slice::from_ref(&msg.id),
@@ -549,6 +468,7 @@ async fn drain_tool_boundary(
                 }
                 break 'claims;
             };
+            pictures.deliver(msg);
             reminders.push(reminder);
         }
 
@@ -579,7 +499,8 @@ async fn drain_tool_boundary(
                 fit == ReminderFit::Reference,
             )
             .await;
-            let Some(reminder) = claimed_reminder(budget, &home, fit, body, event.as_ref()) else {
+            let Some(reminder) = claimed_reminder(budget, &home, fit, body, "", event.as_ref())
+            else {
                 if let Err(e) = crate::orchestrator::wakes::unclaim_live_side_channel_by_id_async(
                     db, &notice.id,
                 )
@@ -670,9 +591,14 @@ async fn claim_pushes(
         {
             PushCarry::Carried(event) => {
                 for (_, resolved, fit) in claim {
-                    if let Some(reminder) =
-                        claimed_reminder(budget, home, fit, resolved.into_content(), Some(&event))
-                    {
+                    if let Some(reminder) = claimed_reminder(
+                        budget,
+                        home,
+                        fit,
+                        resolved.into_content(),
+                        "",
+                        Some(&event),
+                    ) {
                         reminders.push(reminder);
                     }
                 }

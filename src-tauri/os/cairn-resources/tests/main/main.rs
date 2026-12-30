@@ -72,6 +72,7 @@ mod node_scratch_acceptance_fixtures;
 mod node_scratch_write;
 mod operator_compact;
 #[cfg(unix)]
+mod pictures_mid_turn;
 mod placed_mcp_stdio;
 mod pr_actions;
 #[path = "../../../cairn-pr/tests/main/pr_actions_fixtures.rs"]

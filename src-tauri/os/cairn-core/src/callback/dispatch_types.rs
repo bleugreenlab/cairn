@@ -4,6 +4,7 @@ use crate::security::Sanitize;
 pub struct DispatchOutput {
     pub content: String,
     pub reminders: Vec<String>,
+    pub reminder_images: Vec<cairn_common::read::ImageBlock>,
     pub refusal: Option<cairn_common::protocol::RefusalClass>,
 }
 
@@ -11,6 +12,7 @@ impl DispatchOutput {
     pub fn refused(content: String, class: cairn_common::protocol::RefusalClass) -> Self {
         Self {
             content,
+            reminder_images: Vec::new(),
             reminders: Vec::new(),
             refusal: Some(class),
         }

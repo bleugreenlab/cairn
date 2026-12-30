@@ -285,16 +285,22 @@ fn input_author(event_type: &str, event: &TranscriptEvent) -> Option<InputAuthor
     }
 }
 
-async fn resolve_user(
-    orch: &Orchestrator,
-    project_id: &str,
-    project_key: &str,
-    text: String,
-) -> Result<ReplayRow, String> {
+struct ReplayImages<'a> {
+    orch: &'a Orchestrator,
+    project_id: &'a str,
+    project_key: &'a str,
+    refused: bool,
+}
+
+async fn resolve_user(images: &ReplayImages<'_>, text: String) -> Result<ReplayRow, String> {
+    use crate::agent_process::stdin::{resolve_stable_images, withheld_from_text_model};
     let resolved =
-        crate::agent_process::stdin::resolve_stable_images(&orch.db, project_id, project_key, text)
-            .await?;
-    Ok(ReplayRow::User(resolved.content))
+        resolve_stable_images(&images.orch.db, images.project_id, images.project_key, text).await?;
+    Ok(ReplayRow::User(if images.refused {
+        withheld_from_text_model(resolved.content).content
+    } else {
+        resolved.content
+    }))
 }
 
 #[doc(hidden)]
@@ -319,6 +325,12 @@ pub fn load_prior_rows(
     let project_id = project_id.to_string();
     let project_key = project_key.to_string();
     run_db_blocking(|| async move {
+        let images = ReplayImages {
+            orch,
+            project_id: &project_id,
+            project_key: &project_key,
+            refused: crate::backends::run_refuses_images(orch, &current_run_id),
+        };
         let session_db = cairn_core_base::projects::crud::owning_db(&orch.db, &project_id).await?;
         let rows = HistoryReader::new(&session_db)
             .session_events(
@@ -351,7 +363,7 @@ pub fn load_prior_rows(
         let mut opening = None::<SeededOpening>;
         for (index, row) in rows.into_iter().enumerate().skip(start) {
             for text in deliveries.end_turns_before(index, &mut opening) {
-                out.push(resolve_user(orch, &project_id, &project_key, text).await?);
+                out.push(resolve_user(&images, text).await?);
             }
             let stored = row.event;
             let event_type = stored.event_type;
@@ -402,7 +414,7 @@ pub fn load_prior_rows(
                         seed.append_deliveries(delivery);
                     }
                 }
-                out.push(resolve_user(orch, &project_id, &project_key, seed.render()).await?);
+                out.push(resolve_user(&images, seed.render()).await?);
             }
             if matches!(event_type.as_str(), "assistant" | SUCCESS) {
                 if let Some(turn_id) = stored.turn_id {
@@ -411,7 +423,7 @@ pub fn load_prior_rows(
                         .remove(&(stored.run_id, turn_id))
                         .and_then(Delivery::speak);
                     if let Some(text) = spoken {
-                        out.push(resolve_user(orch, &project_id, &project_key, text).await?);
+                        out.push(resolve_user(&images, text).await?);
                     }
                 }
                 if event_type == SUCCESS {
@@ -424,10 +436,7 @@ pub fn load_prior_rows(
                         InputAuthor::Operator => text,
                         InputAuthor::Cairn => OperatorQuote::guard(&text),
                     };
-                    out.push(
-                        resolve_user(orch, &project_id, &project_key, author.label_text(text))
-                            .await?,
-                    );
+                    out.push(resolve_user(&images, author.label_text(text)).await?);
                 }
             } else {
                 out.push(ReplayRow::Event {
@@ -437,10 +446,10 @@ pub fn load_prior_rows(
             }
         }
         for text in deliveries.end_turns_before(usize::MAX, &mut opening) {
-            out.push(resolve_user(orch, &project_id, &project_key, text).await?);
+            out.push(resolve_user(&images, text).await?);
         }
         if let Some(seed) = opening {
-            out.push(resolve_user(orch, &project_id, &project_key, seed.render()).await?);
+            out.push(resolve_user(&images, seed.render()).await?);
         }
         Ok::<_, String>(out)
     })

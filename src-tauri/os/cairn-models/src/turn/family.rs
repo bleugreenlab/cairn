@@ -32,6 +32,10 @@ pub trait ProtocolFamily {
         content: String,
     );
     fn start_conversation(&self, system: &str, user: &MessageContent) -> Vec<Self::Message>;
+    fn withhold_images(message: &mut Self::Message, note: &str) -> bool;
+    fn push_user(&self, conversation: &mut Vec<Self::Message>, user: &MessageContent) {
+        conversation.extend(self.start_conversation("", user));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +65,10 @@ impl ChatFamily {
 
 impl ProtocolFamily for ChatFamily {
     type Message = chat::wire::ChatMessage;
+
+    fn withhold_images(message: &mut Self::Message, note: &str) -> bool {
+        message.withhold_images(note)
+    }
 
     fn provider_name(&self) -> &str {
         &self.endpoint.provider_name
@@ -126,6 +134,10 @@ pub struct MessagesFamily {
 impl ProtocolFamily for MessagesFamily {
     type Message = messages::wire::MessagesMessage;
 
+    fn withhold_images(message: &mut Self::Message, note: &str) -> bool {
+        message.withhold_images(note)
+    }
+
     fn provider_name(&self) -> &str {
         &self.endpoint.provider_name
     }
@@ -186,6 +198,11 @@ impl ProtocolFamily for MessagesFamily {
         conversation.push(messages::wire::MessagesMessage::user_content(user));
         conversation
     }
+
+    fn push_user(&self, conversation: &mut Vec<Self::Message>, user: &MessageContent) {
+        conversation.push(messages::wire::MessagesMessage::user_content(user));
+        *conversation = messages::conversation::coalesce_roles(std::mem::take(conversation));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +213,10 @@ pub struct ResponsesFamily {
 
 impl ProtocolFamily for ResponsesFamily {
     type Message = responses::wire::ResponsesTurn;
+
+    fn withhold_images(message: &mut Self::Message, note: &str) -> bool {
+        message.withhold_images(note)
+    }
 
     fn provider_name(&self) -> &str {
         &self.endpoint.provider_name

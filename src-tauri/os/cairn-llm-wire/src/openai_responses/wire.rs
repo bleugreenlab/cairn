@@ -12,6 +12,22 @@ impl ResponsesTurn {
         Self { items: vec![item] }
     }
 
+    pub fn withhold_images(&mut self, note: &str) -> bool {
+        let mut withheld = false;
+        for item in &mut self.items {
+            let ResponsesItem::Message { content, .. } = item else {
+                continue;
+            };
+            for part in content {
+                if matches!(part, ContentPart::InputImage { .. }) {
+                    *part = ContentPart::InputText { text: note.into() };
+                    withheld = true;
+                }
+            }
+        }
+        withheld
+    }
+
     pub fn estimated_chars(&self) -> usize {
         self.items.iter().map(ResponsesItem::estimated_chars).sum()
     }

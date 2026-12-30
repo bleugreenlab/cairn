@@ -728,3 +728,88 @@ async fn a_replay_reads_the_same_through_a_pack() {
     evict_all(&local).await;
     assert_eq!(hot, replay("run-9"), "only the pack can answer now");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_only_model_replays_a_picture_as_words() {
+    use cairn_core_base::attachments::{
+        store_attachment_bytes, AttachmentProvenance, AttachmentScope,
+    };
+    let db = cairn_core_base::storage::migrated_test_db("http-replay-text-only.db").await;
+    db.execute_script(
+        "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+         INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES('p','w','Project','proj','/tmp/repo',1,1);
+         INSERT INTO jobs(id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES('job-1','p','running','sess-1',1,1);
+         INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+           VALUES('sess-1','job-1','active',1,1);
+         INSERT INTO runs(id, project_id, job_id, session_id, status, created_at, updated_at)
+           VALUES('run-1','p','job-1','sess-1','exited',1,1);",
+    )
+    .await
+    .unwrap();
+    let image = store_attachment_bytes(
+        &db,
+        &AttachmentScope::new("p", "proj"),
+        b"\x89PNG\r\n\x1a\nlocal".to_vec(),
+        "shot.png",
+        None,
+        &AttachmentProvenance::default(),
+    )
+    .await
+    .unwrap();
+    let words = format!("look ![Pasted image]({})", image.uri);
+    db.execute(
+        "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at)
+         VALUES('e1','run-1','sess-1',1,1,'user',?1,1)",
+        params![event_json("user", Some(&words), None)],
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+    let mut handle = cairn_core::internal::agent_process::process::RunHandle::test_handle(
+        Some("sess-1"),
+        Some("job-1"),
+    );
+    handle.facts = Some(cairn_models::interface::session::SessionFacts {
+        provider: "openrouter".into(),
+        backend_session_id: None,
+        account_id: None,
+        host: cairn_models::interface::LOCAL_HOST.to_string(),
+        model: Some("maker/model".into()),
+    });
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("run-2".to_string(), handle);
+    let replayed = |inputs: serde_json::Value| {
+        orch.seed_model_catalog_for_test(
+            serde_json::from_value(serde_json::json!({
+                "backend": "openrouter",
+                "models": [{
+                    "id": "maker/model", "model": "maker/model", "displayName": "Model",
+                    "modalities": {"input": inputs, "output": ["text"]},
+                }],
+                "options": [],
+                "refreshedAt": 1,
+                "error": null,
+            }))
+            .unwrap(),
+        );
+        let mut rows = load_prior_rows(&orch, "sess-1", "run-2", "p", "proj").unwrap();
+        let ReplayRow::User(content) = rows.remove(0) else {
+            panic!("expected the user row");
+        };
+        content
+    };
+    let seen = replayed(serde_json::json!(["text", "image"]));
+    assert_eq!((seen.images.len(), seen.text.as_str()), (1, words.as_str()));
+    let told = replayed(serde_json::json!(["text"]));
+    assert!(told.images.is_empty());
+    assert!(
+        told.text.starts_with(&words) && told.text.contains("does not take images"),
+        "{}",
+        told.text
+    );
+}

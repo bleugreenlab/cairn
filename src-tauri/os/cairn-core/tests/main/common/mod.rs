@@ -573,6 +573,7 @@ async fn answer_resident(
     }
     let DispatchOutput {
         content,
+        reminder_images,
         reminders,
         refusal,
     } = relay
@@ -584,6 +585,7 @@ async fn answer_resident(
     Json(McpCallbackResponse {
         result: content,
         artifact_uri: None,
+        reminder_images,
         reminders,
         refusal,
     })
@@ -629,6 +631,7 @@ async fn answer_batch(
     }
     let DispatchOutput {
         content,
+        reminder_images,
         reminders,
         refusal,
     } = relay
@@ -640,6 +643,7 @@ async fn answer_batch(
     Json(McpCallbackResponse {
         result: content,
         artifact_uri: None,
+        reminder_images,
         reminders,
         refusal,
     })

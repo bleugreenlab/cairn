@@ -289,6 +289,7 @@ impl CallbackSink for HttpCallbackSink {
                         Ok(text) => match serde_json::from_str::<CallbackResponse>(&text) {
                             Ok(r) => CallbackOutcome {
                                 result: r.result,
+                                reminder_images: r.reminder_images,
                                 reminders: r.reminders,
                                 transport_ok: http_ok,
                                 failure: None,

@@ -30,7 +30,7 @@ pub fn run_budget_for(orch: &Orchestrator, request: &McpCallbackRequest) -> RunO
                 orch,
                 request.run_id.as_deref(),
             )
-            .saturating_sub(crate::callback::reminders::claimed_final_framing()),
+            .saturating_sub(crate::callback::final_delivery::claimed_final_framing()),
         }
     } else {
         RunOutputBudget::Whole {

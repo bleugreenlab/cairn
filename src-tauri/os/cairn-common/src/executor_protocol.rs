@@ -12426,6 +12426,11 @@ pub struct LearnedResourceEstimate {
 /// one. The code that prices a reservation and learns from a finished run moved
 /// unchanged, so the runner sends the same reservations and reads the same result
 /// metadata, and an older executor gets nothing wrong.
+///
+/// A relayed callback answer can carry the images attached to a message delivered
+/// with it, in an optional `reminder_images` list that is left out when empty. An
+/// older executor ignores the list and hands on the message's text, which still
+/// links each image, as it does today.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 226;
 
 #[cfg(test)]

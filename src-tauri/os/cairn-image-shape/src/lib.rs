@@ -49,9 +49,13 @@ impl Limits {
     }
 
     pub fn after(&self, sent: &Shaped) -> Self {
+        self.without(sent.bytes(), sent.pieces.len())
+    }
+
+    pub fn without(&self, bytes: usize, images: usize) -> Self {
         Self {
-            result_bytes: self.result_bytes.saturating_sub(sent.bytes()),
-            images: self.images.saturating_sub(sent.pieces.len()),
+            result_bytes: self.result_bytes.saturating_sub(bytes),
+            images: self.images.saturating_sub(images),
             ..*self
         }
     }

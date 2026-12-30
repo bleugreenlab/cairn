@@ -46,7 +46,6 @@ fn send(call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
             (CompletionWire::Messages(endpoint), Delivery::Stream { sink, cancel }) => {
                 anthropic_messages::http::post_message_streaming(endpoint, body, cancel, sink)
                     .map(CompletionReply::Messages)
-                    .map_err(CompletionError::Stream)
             }
             (CompletionWire::Messages(endpoint), Delivery::Whole { timeout }) => {
                 anthropic_messages::http::post_message(endpoint, body, timeout)
@@ -55,7 +54,6 @@ fn send(call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
             (CompletionWire::Responses(endpoint), Delivery::Stream { sink, cancel }) => {
                 openai_responses::http::post_response_streaming(endpoint, body, cancel, sink)
                     .map(CompletionReply::Responses)
-                    .map_err(CompletionError::Stream)
             }
             (CompletionWire::Responses(endpoint), Delivery::Whole { timeout }) => {
                 openai_responses::http::post_response(endpoint, body, timeout)
@@ -288,6 +286,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, expected);
         assert_eq!(error.into_stream_text(), expected.into_stream_text());
+    }
+
+    #[test]
+    fn every_streaming_wire_reports_a_refusals_status() {
+        let headers = vec![("content-type".to_string(), "application/json".to_string())];
+        let messages = anthropic_messages::http::MessagesEndpoint {
+            provider_name: "Local".into(),
+            backend_key: "local".into(),
+            url: refusing_server(),
+            headers: headers.clone(),
+            max_output_tokens: 10,
+        };
+        let responses = openai_responses::http::ResponsesEndpoint {
+            provider_name: "Local".into(),
+            backend_key: "local".into(),
+            url: refusing_server(),
+            headers,
+        };
+        let chat = endpoint(refusing_server());
+        let cancel = Arc::new(AtomicBool::new(false));
+        for wire in [
+            CompletionWire::Chat(&chat),
+            CompletionWire::Messages(&messages),
+            CompletionWire::Responses(&responses),
+        ] {
+            let mut sink = Discard;
+            let error = HttpComplete
+                .complete(CompletionCall::stream(
+                    wire,
+                    serde_json::json!({"model": "m"}),
+                    &mut sink,
+                    &cancel,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(&error, CompletionError::Http { status: 503, message, .. }
+                    if message.contains("model is overloaded")),
+                "{error:?}"
+            );
+        }
     }
 
     use crate::interface::relay::{RelayDoor, RelayRoute};

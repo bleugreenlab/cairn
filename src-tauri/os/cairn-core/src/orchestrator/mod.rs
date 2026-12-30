@@ -4532,6 +4532,28 @@ impl Orchestrator {
         cairn_models::types::catalog::context_window(backend, model, discovered)
     }
 
+    // WHY: only a listing that names its input types and leaves images out counts; many list none.
+    pub(crate) fn model_refuses_images(&self, backend: &str, model: &str) -> bool {
+        let Ok(catalog) = self.model_catalog.read() else {
+            return false;
+        };
+        catalog
+            .get(&backend.to_lowercase())
+            .and_then(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .find(|listed| listed.model == model || listed.id == model)
+            })
+            .and_then(|listed| listed.modalities.as_ref())
+            .is_some_and(|modalities| {
+                !modalities.input.is_empty()
+                    && !modalities
+                        .input
+                        .contains(&cairn_models::types::catalog::Modality::Image)
+            })
+    }
+
     pub(crate) fn raw_inference_models(
         &self,
     ) -> Result<Vec<cairn_models::types::catalog::DiscoveredModel>, String> {

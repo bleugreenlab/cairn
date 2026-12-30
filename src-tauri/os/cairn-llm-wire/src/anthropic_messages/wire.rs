@@ -50,6 +50,17 @@ impl MessagesMessage {
         }
     }
 
+    pub fn withhold_images(&mut self, note: &str) -> bool {
+        let mut withheld = false;
+        for block in &mut self.content {
+            if matches!(block, ContentBlock::Image { .. }) {
+                *block = ContentBlock::Text { text: note.into() };
+                withheld = true;
+            }
+        }
+        withheld
+    }
+
     pub fn tool_result(tool_use_id: String, content: String) -> Self {
         Self {
             role: USER_ROLE.to_string(),

@@ -119,6 +119,7 @@ fn host_answer() -> CallbackOutcome {
             bodies: None,
         })
         .unwrap(),
+        reminder_images: Vec::new(),
         reminders: vec![
             "[Direct message from planner] hello".to_string(),
             "The worktree has uncommitted changes.".to_string(),

@@ -1504,9 +1504,12 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
                 std::slice::from_ref(&segment),
                 meter,
             );
-            let framing =
-                cairn_core::internal::callback::reminders::claim_final_reminders(orch, structure)
-                    .await;
+            let framing = cairn_core::internal::callback::final_delivery::claim_final_reminders(
+                orch,
+                structure,
+                !segment.images.is_empty(),
+            )
+            .await;
             let byte_ceiling = cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
                 orch,
                 request.run_id.as_deref(),

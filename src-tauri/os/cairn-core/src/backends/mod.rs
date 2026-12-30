@@ -448,6 +448,21 @@ pub fn tool_result_image_limits_for_run(
     known_backend(&provider)?.tool_result_image_limits()
 }
 
+pub(crate) fn run_refuses_images(orch: &Orchestrator, run_id: &str) -> bool {
+    let served = orch
+        .process_state
+        .processes
+        .lock()
+        .ok()
+        .and_then(|processes| {
+            let process = processes.get(run_id)?;
+            let facts = process.facts.as_ref()?;
+            let model = facts.model.clone().or_else(|| process.model.clone())?;
+            Some((facts.provider.clone(), model))
+        });
+    served.is_some_and(|(provider, model)| orch.model_refuses_images(&provider, &model))
+}
+
 pub fn run_takes_input_only_between_turns(
     process_state: &crate::agent_process::process::AgentProcessState,
     run_id: &str,
