@@ -225,13 +225,20 @@ async fn publish_and_seal_slot_delta_inner(
         }
     }
     if let Some(admits) = admits {
-        let refused = match delta_paths_outside(&target.repository, publishing, admits) {
-            Ok(outside) if outside.is_empty() => None,
-            Ok(outside) => Some(format!(
-                "the command changed paths outside its declared globs: {}; nothing was \
-                 published",
-                outside.join(", ")
-            )),
+        let refused = match delta_paths_outside(&target.repository, publishing, &|_| false) {
+            Ok(changed) if changed.is_empty() && cairn_core_base::jj::is_request_branch(branch) => {
+                Some("the command changed nothing, so there is nothing to seal".to_string())
+            }
+            Ok(mut changed) => {
+                changed.retain(|path| !admits(path));
+                (!changed.is_empty()).then(|| {
+                    format!(
+                        "the command changed paths outside its declared globs: {}; nothing was \
+                         published",
+                        changed.join(", ")
+                    )
+                })
+            }
             Err(error) => Some(format!(
                 "the delta's changed paths could not be read ({error}); nothing was published"
             )),
@@ -1098,20 +1105,6 @@ pub async fn seal_request_delta(
             "`{branch}` is not a request branch; a request delta is sealed only under `{}`",
             cairn_core_base::jj::REQUEST_BRANCH_PREFIX
         )));
-    }
-    let repository = request.repository.colocated_path().ok_or_else(|| {
-        SealRefusal::Refused("a request seal requires a colocated repository".to_string())
-    })?;
-    let changed =
-        delta_paths_outside(Path::new(repository), delta, &|_| false).map_err(|error| {
-            SealRefusal::Refused(format!(
-                "the delta's changed paths could not be read: {error}"
-            ))
-        })?;
-    if changed.is_empty() {
-        return Err(SealRefusal::Refused(
-            "the command changed nothing, so there is nothing to seal".to_string(),
-        ));
     }
     let author = cairn_vcs::PublicationIdentity::new(
         cairn_vcs::MANAGED_IDENTITY_NAME,

@@ -2082,3 +2082,135 @@ async fn an_unresolvable_check_branch_still_finalizes_its_upload() {
         .unwrap()
         .is_empty());
 }
+
+struct RemoteSeal {
+    outcome: Result<SealedRequestCommit, SealRefusal>,
+    bookmark: Option<String>,
+}
+
+async fn seal_from_remote_upload(
+    orch: &Orchestrator,
+    fx: &Straddle,
+    case: &str,
+    files: &[(&str, &str)],
+) -> RemoteSeal {
+    let remote = tempfile::tempdir().unwrap();
+    let source = fx.repository.to_string_lossy().into_owned();
+    git(
+        remote.path(),
+        &["clone", "-q", "--no-hardlinks", &source, "."],
+    );
+    git(remote.path(), &["config", "user.email", "p@e.com"]);
+    git(remote.path(), &["config", "user.name", "p"]);
+    git(remote.path(), &["checkout", "-q", "--detach", &fx.base]);
+    for (name, content) in files {
+        std::fs::write(remote.path().join(name), content).unwrap();
+    }
+    git(remote.path(), &["add", "-A"]);
+    git(
+        remote.path(),
+        &["commit", "-q", "--allow-empty", "-m", "command output"],
+    );
+    let delta_commit = git_stdout(remote.path(), &["rev-parse", "HEAD"]);
+    let request = CellRequest {
+        request_id: format!("request-{case}"),
+        attempt_id: format!("attempt-{case}"),
+        requesting_job_id: None,
+        ..fx.request.clone()
+    };
+    let staging = tempfile::tempdir().unwrap();
+    let receipt = stage_upload_from(
+        orch,
+        remote.path(),
+        &request,
+        (&fx.base, &delta_commit),
+        "executor",
+        1,
+        staging.path(),
+    );
+    let staged_path = orch.object_plane.staged_delta(&receipt).unwrap().path;
+    assert!(staged_path.exists());
+    let local = std::process::Command::new("git")
+        .args(["cat-file", "-e", &delta_commit])
+        .current_dir(&fx.repository)
+        .output()
+        .unwrap();
+    assert!(
+        !local.status.success(),
+        "{case}: only the staged upload holds the delta before the seal"
+    );
+
+    let branch = cairn_core_base::jj::request_branch(&request.attempt_id);
+    let outcome = seal_request_delta(
+        orch,
+        fx.store(),
+        &request,
+        &MutationDelta {
+            base_commit: fx.base.clone(),
+            delta_commit,
+            upload_receipt: Some(receipt.clone()),
+        },
+        &branch,
+        "Bump version",
+        &|path| path == "mine.rs",
+    )
+    .await;
+    assert!(
+        orch.object_plane.staged_delta(&receipt).is_none() && !staged_path.exists(),
+        "{case}: the upload is consumed, not left staged: {outcome:?}"
+    );
+    RemoteSeal {
+        outcome,
+        bookmark: cairn_core_base::jj::bookmark_commit(&fx.jj, fx.store(), &branch),
+    }
+}
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_request_delta_held_only_by_a_remote_upload_seals() {
+    let fx = straddle(None, &[("mine.rs", "unrelated\n")])
+        .await
+        .expect("jj is required for the request seal regression");
+    let orch = orchestrator(&fx).await;
+
+    let seal = seal_from_remote_upload(&orch, &fx, "declared", &[("mine.rs", "bumped\n")]).await;
+
+    let sealed = seal.outcome.expect("a declared remote change seals");
+    assert_eq!(sealed.base, fx.base);
+    assert_eq!(seal.bookmark.as_deref(), Some(sealed.commit.as_str()));
+    assert_eq!(
+        git_stdout(
+            &fx.repository,
+            &["rev-parse", &format!("{}^", sealed.commit)]
+        ),
+        fx.base
+    );
+    assert_eq!(fx.blob(&sealed.commit, "mine.rs"), "bumped");
+}
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_refused_remote_request_delta_keeps_no_branch_and_no_upload() {
+    let fx = straddle(None, &[("mine.rs", "unrelated\n")])
+        .await
+        .expect("jj is required for the request seal regression");
+    let orch = orchestrator(&fx).await;
+
+    for (case, files, expected) in [
+        (
+            "outside",
+            &[("mine.rs", "bumped\n"), ("other.rs", "stray\n")][..],
+            "outside its declared globs: other.rs;",
+        ),
+        ("empty", &[][..], "the command changed nothing"),
+    ] {
+        let seal = seal_from_remote_upload(&orch, &fx, case, files).await;
+        let refusal = match seal.outcome {
+            Err(SealRefusal::Refused(refusal)) => refusal,
+            other => panic!("{case}: expected a refusal, got {other:?}"),
+        };
+        assert!(refusal.contains(expected), "{case}: {refusal}");
+        assert_eq!(
+            seal.bookmark, None,
+            "{case}: a refused seal keeps no branch"
+        );
+    }
+}

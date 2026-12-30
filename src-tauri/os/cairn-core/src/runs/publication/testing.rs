@@ -447,10 +447,29 @@ pub fn stage_upload(
     generation: u64,
     staging: &std::path::Path,
 ) -> cairn_common::executor_protocol::DeltaUploadReceipt {
-    let (pack, index) =
-        cairn_codec::transfer::build_delta_pack(&fx.repository, &fx.delta.delta_commit, &fx.base)
-            .unwrap()
-            .expect("the delta is packable");
+    stage_upload_from(
+        orch,
+        &fx.repository,
+        request,
+        (&fx.base, &fx.delta.delta_commit),
+        executor_id,
+        generation,
+        staging,
+    )
+}
+
+pub fn stage_upload_from(
+    orch: &Orchestrator,
+    source: &std::path::Path,
+    request: &CellRequest,
+    (base_commit, delta_commit): (&str, &str),
+    executor_id: &str,
+    generation: u64,
+    staging: &std::path::Path,
+) -> cairn_common::executor_protocol::DeltaUploadReceipt {
+    let (pack, index) = cairn_codec::transfer::build_delta_pack(source, delta_commit, base_commit)
+        .unwrap()
+        .expect("the delta is packable");
     let validated = cairn_codec::transfer::validate_pack(
         &pack,
         cairn_codec::transfer::PackLimits::default(),
@@ -470,8 +489,8 @@ pub fn stage_upload(
             executor_id: executor_id.into(),
             connection_generation: generation,
         },
-        base_commit: fx.base.clone(),
-        delta_commit: fx.delta.delta_commit.clone(),
+        base_commit: base_commit.into(),
+        delta_commit: delta_commit.into(),
         content_hash: cairn_codec::transfer::content_sha256(&pack),
         pack_checksum: validated.manifest.pack_checksum.clone(),
     };
