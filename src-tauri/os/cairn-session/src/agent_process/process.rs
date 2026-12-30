@@ -259,6 +259,8 @@ pub struct RunHandle {
     input_unconfirmed: bool,
     unconfirmed_watched: bool,
     retiring: bool,
+    recorded_prompt: Option<u64>,
+    stops_requested: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +335,8 @@ impl RunHandle {
             input_unconfirmed: false,
             unconfirmed_watched: false,
             retiring: false,
+            recorded_prompt: None,
+            stops_requested: 0,
         }
     }
 
@@ -1769,6 +1773,38 @@ impl AgentProcessState {
                 .get(run_id)
                 .is_some_and(|process| process.retiring)
         })
+    }
+
+    pub fn note_prompt_recorded(&self, run_id: &str, prompt_id: u64) {
+        if let Ok(mut processes) = self.processes.lock() {
+            if let Some(process) = processes.get_mut(run_id) {
+                process.recorded_prompt = Some(prompt_id);
+            }
+        }
+    }
+
+    pub fn owes_prompt_output(&self, run_id: &str, prompt_id: u64) -> bool {
+        self.processes.lock().is_ok_and(|processes| {
+            processes
+                .get(run_id)
+                .is_some_and(|process| process.recorded_prompt != Some(prompt_id))
+        })
+    }
+
+    pub fn note_stop_requested(&self, run_id: &str) {
+        if let Ok(mut processes) = self.processes.lock() {
+            if let Some(process) = processes.get_mut(run_id) {
+                process.stops_requested += 1;
+            }
+        }
+    }
+
+    pub fn stops_requested(&self, run_id: &str) -> u64 {
+        self.processes
+            .lock()
+            .ok()
+            .and_then(|processes| processes.get(run_id).map(|process| process.stops_requested))
+            .unwrap_or_default()
     }
 
     pub fn mark_input_unconfirmed(&self, run_id: &str) {

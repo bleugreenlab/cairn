@@ -77,7 +77,18 @@ const UNCONFIRMED_TURN_RECHECK: std::time::Duration = std::time::Duration::from_
 
 const UNCONFIRMED_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+const STOPPED_BEFORE_SEND: &str = "stopped by the operator before the message was sent";
+
 fn unconfirmed_run_of_job(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<String>, String> {
+    Ok(process_run_of_job(orch, db, job_id)?
+        .filter(|run_id| orch.process_state.input_unconfirmed(run_id)))
+}
+
+fn process_run_of_job(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     job_id: &str,
@@ -93,9 +104,28 @@ fn unconfirmed_run_of_job(
             .map_err(|error| error.to_string())
         }
     })?;
-    Ok(session
-        .and_then(|session| orch.process_state.find_process_by_session(&session))
-        .filter(|run_id| orch.process_state.input_unconfirmed(run_id)))
+    Ok(session.and_then(|session| orch.process_state.find_process_by_session(&session)))
+}
+
+// WHY: agy still streams for a stopped prompt until it answers it, and the chat orders rows by when
+// they were stored. Waiting before the queue claim keeps the message undelivered if Cairn exits.
+fn await_prior_agy_prompt(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<crate::backends::stdin::PriorAgyPrompt>, String> {
+    let Some(mut prior) = process_run_of_job(orch, db, job_id)?.and_then(|run_id| {
+        crate::backends::stdin::PriorAgyPrompt::of(&orch.process_state, &run_id)
+    }) else {
+        return Ok(None);
+    };
+    #[cfg(any(test, feature = "test-utils"))]
+    crate::orchestrator::lifecycle::test_hooks::reach(
+        &orch.db.local,
+        crate::orchestrator::lifecycle::test_hooks::Seam::BeforePriorPromptWait,
+    );
+    prior.wait(&orch.process_state);
+    Ok(Some(prior))
 }
 
 // WHY: Codex announces a turn before it answers this question, so a turn it reports is about to be
@@ -567,6 +597,8 @@ pub struct PendingLaunchTurnGuard<'a> {
     pub refusal: Option<CommittedRefusal>,
     #[doc(hidden)]
     pub kept: Option<crate::runs::durable_suspend::KeptResults>,
+    #[doc(hidden)]
+    pub unattached_run_id: Option<String>,
     pub launch_guard: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
@@ -589,6 +621,7 @@ impl<'a> PendingLaunchTurnGuard<'a> {
             unwind_preclaimed: None,
             refusal: None,
             kept: None,
+            unattached_run_id: None,
             launch_guard: None,
         }
     }
@@ -682,13 +715,19 @@ impl<'a> PendingLaunchTurnGuard<'a> {
         reason: &str,
         kept: Option<&crate::runs::durable_suspend::KeptResults>,
     ) -> bool {
-        let (Some(turn_id), Some(owner)) = (self.turn_id.as_deref(), self.run_id.as_ref()) else {
+        let Some(turn_id) = self.turn_id.as_deref() else {
             return false;
         };
-        if turn_id != owner.turn_id() || !self.orch.process_state.is_turn_owner_current(owner) {
-            return false;
-        }
-        let run_id = owner.run_id().to_string();
+        let run_id = match (&self.run_id, &self.unattached_run_id) {
+            (Some(owner), _)
+                if turn_id == owner.turn_id()
+                    && self.orch.process_state.is_turn_owner_current(owner) =>
+            {
+                owner.run_id().to_string()
+            }
+            (None, Some(run_id)) => run_id.clone(),
+            _ => return false,
+        };
         let event = crate::orchestrator::session::turn_error_event(
             &run_id,
             Some(session_id),
@@ -4269,6 +4308,7 @@ fn continue_job_launch_locked_inner(
             }
         };
 
+    let prior_prompt = await_prior_agy_prompt(orch, &owning_db, job_id)?;
     let queued_messages = match crate::messages::queued::claim_all_for_job(&owning_db, job_id) {
         Ok(messages) => messages,
         Err(error) => {
@@ -4478,6 +4518,7 @@ fn continue_job_launch_locked_inner(
         unwind_preclaimed: None,
         refusal: None,
         kept: None,
+        unattached_run_id: None,
         launch_guard: launch_guard.take(),
     };
 
@@ -5802,15 +5843,23 @@ fn continue_job_launch_locked_inner(
         } else {
             start_turn(orch, &turn_id, &run_id)?;
         }
-        pending_launch_turn.run_id = Some(
-            orch.process_state
-                .begin_turn_if_identity(process_identity, &turn_id)
-                .ok_or_else(|| {
-                    format!(
+        let prior_prompt = prior_prompt.filter(|prior| prior.run_id() == run_id);
+        let output_still_owed = prior_prompt
+            .as_ref()
+            .is_some_and(|prior| prior.expired(&orch.process_state));
+        if output_still_owed {
+            pending_launch_turn.unattached_run_id = Some(run_id.clone());
+        } else {
+            pending_launch_turn.run_id = Some(
+                orch.process_state
+                    .begin_turn_if_identity(process_identity, &turn_id)
+                    .ok_or_else(|| {
+                        format!(
                         "warm process {run_id} disappeared or was replaced during turn attachment"
                     )
-                })?,
-        );
+                    })?,
+            );
+        }
 
         let warm_prompt_started = std::time::Instant::now();
         let message_text = prompt.clone();
@@ -5864,7 +5913,28 @@ fn continue_job_launch_locked_inner(
             continuation_origin(has_operator_queued, prompt_resume.as_ref(), drained_pushes),
             (!trigger.synthetic).then_some(&trigger.message),
         );
-        let delivered = if leave_goal_untouched {
+        if prior_prompt
+            .as_ref()
+            .is_some_and(|prior| prior.stopped_since(&orch.process_state))
+        {
+            pending_delivery.turn_id = None;
+            pending_launch_turn.kept = Some(results_to_keep(
+                orch,
+                &owning_db,
+                &turn_id,
+                STOPPED_BEFORE_SEND,
+                crate::runs::durable_suspend::LostInput::Refused,
+            ));
+            crate::orchestrator::lifecycle::stop_unsent_turn(orch, &turn_id)?;
+            pending_launch_turn.unwind_preclaimed = None;
+            pending_launch_turn.turn_id = None;
+            return Err(STOPPED_BEFORE_SEND.to_string());
+        }
+        let delivered = if output_still_owed {
+            Err(crate::backends::stdin::InputDeliveryError::Refused(
+                cairn_models::session::agy::CANCEL_UNANSWERED.to_string(),
+            ))
+        } else if leave_goal_untouched {
             crate::backends::stdin::send_user_message(
                 &orch.process_state,
                 &run_id,

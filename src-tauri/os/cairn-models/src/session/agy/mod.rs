@@ -62,7 +62,9 @@ const WARMUP_SETTLE_DELAY: Duration = Duration::from_millis(200);
 const WARMUP_CEILING: Duration = Duration::from_secs(10);
 const TOOLS_LISTED_POLL: Duration = Duration::from_millis(20);
 const WARMUP_CANCEL_GRACE: Duration = Duration::from_millis(250);
-const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(5);
+pub const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(5);
+pub const CANCEL_UNANSWERED: &str =
+    "Timed out waiting for the previous cancelled Antigravity turn to settle";
 const FAILED_HANDSHAKE_REAP_BOUND: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -475,6 +477,14 @@ impl AgyControl {
             .last_prompt_id
     }
 
+    pub fn stopped_or_answered_prompt(&self) -> Option<u64> {
+        let state = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.in_flight && state.interrupt_cause.is_none() {
+            return None;
+        }
+        state.last_prompt_id
+    }
+
     pub fn prompt_images(&self) -> bool {
         self.prompt_images
     }
@@ -637,10 +647,7 @@ impl AgyControl {
                     *cancel_deadline.get_or_insert_with(|| Instant::now() + CANCEL_SETTLE_WAIT);
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(
-                        "Timed out waiting for the previous cancelled Antigravity turn to settle"
-                            .to_string(),
-                    );
+                    return Err(CANCEL_UNANSWERED.to_string());
                 }
                 let (next, timeout) = self
                     .turn_settle_cv
@@ -648,10 +655,7 @@ impl AgyControl {
                     .unwrap_or_else(|e| e.into_inner());
                 state = next;
                 if timeout.timed_out() && state.in_flight && state.interrupt_cause.is_some() {
-                    return Err(
-                        "Timed out waiting for the previous cancelled Antigravity turn to settle"
-                            .to_string(),
-                    );
+                    return Err(CANCEL_UNANSWERED.to_string());
                 }
             } else {
                 state = self

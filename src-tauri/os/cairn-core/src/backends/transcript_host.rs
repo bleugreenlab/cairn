@@ -42,6 +42,11 @@ pub(super) fn attach_read_sections(orch: &Orchestrator, event: &mut EventInsert)
 
 impl TranscriptHost for SessionTranscriptHost {
     fn insert_event(&self, mut event: EventInsert) -> Result<bool, String> {
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::orchestrator::lifecycle::test_hooks::reach(
+            &self.orch.db.local,
+            crate::orchestrator::lifecycle::test_hooks::Seam::BeforeReaderStoresRow,
+        );
         attach_read_sections(&self.orch, &mut event);
         let reports_init = event.event_type == "system:init"
             && event.parent_tool_use_id.is_none()

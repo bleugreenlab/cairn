@@ -996,15 +996,10 @@ async fn until_result_rows(orch: &Orchestrator, expected: &[(&str, Option<i64>)]
 
 const CORRECTED: &str = "CORRECTED_AFTER_STOP_CANARY";
 
-async fn corrected_before_the_stopped_prompt_is_answered(
+async fn stopped_before_agy_answers(
     name: &str,
     after_a_terminal_tool: bool,
-) -> (
-    Orchestrator,
-    Arc<AcpPipeHost>,
-    Value,
-    tokio::task::JoinHandle<Result<(), String>>,
-) {
+) -> (Orchestrator, Arc<AcpPipeHost>, Value) {
     let (orch, host) = agy_job(name).await;
     on_legacy_login(&orch).await;
     send(&orch, "begin").await;
@@ -1020,10 +1015,252 @@ async fn corrected_before_the_stopped_prompt_is_answered(
     })
     .await
     .unwrap();
-    let sending = operator_send(&orch, CORRECTED);
-    until_turns(&orch, &["interrupted:user_stop", "running:"]).await;
+    (orch, host, stopped)
+}
+
+async fn while_it_waits<T>(orch: &Orchestrator, start: impl FnOnce() -> T) -> T {
+    let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached = waiting.clone();
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforePriorPromptWait,
+        Arc::new(move || reached.store(true, std::sync::atomic::Ordering::Release)),
+    );
+    let started = start();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !waiting.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "nothing waits for agy's answer");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    started
+}
+
+async fn corrected_before_the_stopped_prompt_is_answered(
+    name: &str,
+    after_a_terminal_tool: bool,
+) -> (
+    Orchestrator,
+    Arc<AcpPipeHost>,
+    Value,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
+    let (orch, host, stopped) = stopped_before_agy_answers(name, after_a_terminal_tool).await;
+    let sending = while_it_waits(&orch, || operator_send(&orch, CORRECTED)).await;
+    assert_eq!(turn_ends(&orch).await, ["interrupted:user_stop"]);
     assert_eq!(until_prompted(&orch, &host, 1).await.len(), 1);
     (orch, host, stopped, sending)
+}
+
+async fn chat_rows(orch: &Orchestrator) -> Vec<(Option<i64>, String)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT t.sequence, e.data FROM events e LEFT JOIN turns t ON t.id=e.turn_id
+              WHERE e.run_id<>'run-0' ORDER BY e.sequence",
+            (),
+            |row| Ok((row.opt_i64(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap()
+}
+
+async fn undelivered(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT content FROM queued_messages WHERE delivered_at IS NULL ORDER BY created_at, rowid",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+fn deliver_queue(orch: &Orchestrator) -> tokio::task::JoinHandle<()> {
+    let nudger = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = crate::messages::delivery::nudge_job_for_urgency(
+            &nudger,
+            "j",
+            crate::messages::queued::Delivery::Queue,
+        );
+    })
+}
+
+fn cancelled() -> Value {
+    serde_json::json!({"result": {"stopReason": "cancelled"}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_agy_streams_for_a_stopped_prompt_stays_above_the_next_message() {
+    let (orch, host, stopped, sending) =
+        corrected_before_the_stopped_prompt_is_answered("agy-late-stream.db", false).await;
+    host.stream_text("LATE_TEXT");
+    host.stream(late_tool("LATE_TOOL"));
+    host.stream(serde_json::json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "late_tool", "status": "completed",
+        "content": [{"type": "content", "content": {"type": "text", "text": "LATE_RESULT"}}]
+    }));
+    host.stream_text("LATE_CLOSING");
+    host.answer(&stopped, cancelled());
+    sending.await.unwrap().unwrap();
+    let corrected = until_prompted(&orch, &host, 2).await.remove(1);
+    host.reply(&corrected, "ANSWER");
+    until_turns(&orch, &["interrupted:user_stop", "complete:"]).await;
+
+    let rows = chat_rows(&orch).await;
+    let at = |text: &str| {
+        let found: Vec<_> = (0..rows.len())
+            .filter(|index| rows[*index].1.contains(text))
+            .collect();
+        assert_eq!(found.len(), 1, "{text} in {rows:#?}");
+        found[0]
+    };
+    let next_message = at(CORRECTED);
+    assert_eq!(rows[next_message].0, Some(3));
+    for late in ["LATE_TEXT", "LATE_TOOL", "LATE_RESULT", "LATE_CLOSING"] {
+        assert!(at(late) < next_message, "{late} is below the next message");
+        assert_ne!(rows[at(late)].0, Some(3), "{late} is on the next turn");
+    }
+    assert!(at("ANSWER") > next_message);
+    assert_eq!(rows[at("ANSWER")].0, Some(3));
+}
+
+fn late_tool(title: &str) -> Value {
+    serde_json::json!({
+        "sessionUpdate": "tool_call", "toolCallId": title.to_lowercase(), "title": title,
+        "kind": "other", "status": "in_progress", "rawInput": {}
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_whose_output_is_not_yet_stored_lets_no_message_through() {
+    let (orch, host, stopped, sending) =
+        corrected_before_the_stopped_prompt_is_answered("agy-wait-drain.db", false).await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let _hook = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeReaderStoresRow,
+        Arc::new(move || {
+            let _ = held.lock().unwrap().recv();
+        }),
+    );
+    host.stream(late_tool("HELD_TOOL"));
+    host.stream_text("HELD_TEXT");
+    host.stream(late_tool("HELD_LAST_TOOL"));
+    host.answer(&stopped, cancelled());
+    let refused = sending.await.unwrap().unwrap_err();
+    assert!(refused.contains("previous cancelled"), "{refused}");
+    let run = orch.process_state.run_ids().remove(0);
+    assert_eq!(orch.process_state.get_current_turn_id(&run), None);
+    let ends = turn_ends(&orch).await;
+    assert!(ends[1].starts_with("failed"), "{ends:?}");
+
+    drop(release);
+    until_result_rows(&orch, &[("result:interrupted", None)]).await;
+    let rows = chat_rows(&orch).await;
+    for late in ["HELD_TOOL", "HELD_TEXT", "HELD_LAST_TOOL"] {
+        let turns: Vec<_> = rows
+            .iter()
+            .filter(|(_, data)| data.contains(late))
+            .map(|(turn, _)| *turn)
+            .collect();
+        assert_eq!(turns, [None], "{late}");
+    }
+    assert_eq!(until_prompted(&orch, &host, 1).await.len(), 1);
+
+    operator_send(&orch, "again").await.unwrap().unwrap();
+    let again = until_prompted(&orch, &host, 2).await.remove(1);
+    host.reply(&again, "Done.");
+    until_turns(&orch, &[&ends[0], &ends[1], "complete:"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_waiting_behind_a_stopped_prompt_stay_queued_then_go_once_in_order() {
+    let (orch, host, stopped) = stopped_before_agy_answers("agy-wait-queued.db", false).await;
+    queue(&orch, "FIRST_WAITING").await;
+    let first = while_it_waits(&orch, || deliver_queue(&orch)).await;
+    queue(&orch, "SECOND_WAITING").await;
+    let second = deliver_queue(&orch);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        undelivered(&orch).await,
+        ["FIRST_WAITING", "SECOND_WAITING"],
+        "a restart here still owes both"
+    );
+    assert_eq!(turn_ends(&orch).await, ["interrupted:user_stop"]);
+    assert!(!chat_rows(&orch)
+        .await
+        .iter()
+        .any(|(_, data)| data.contains("_WAITING")));
+
+    host.answer(&stopped, cancelled());
+    let next = until_prompted(&orch, &host, 2).await.remove(1);
+    let text = next.to_string();
+    let (one, two) = (text.find("FIRST_WAITING"), text.find("SECOND_WAITING"));
+    assert!(one.is_some() && one < two, "{text}");
+    first.await.unwrap();
+    second.await.unwrap();
+    host.reply(&next, "Done.");
+    until_turns(&orch, &["interrupted:user_stop", "complete:"]).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(until_prompted(&orch, &host, 2).await.len(), 2);
+    assert!(undelivered(&orch).await.is_empty());
+    for waited in ["FIRST_WAITING", "SECOND_WAITING"] {
+        let shown = chat_rows(&orch).await;
+        let shown = shown.iter().filter(|(_, data)| data.contains(waited));
+        assert_eq!(shown.count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_dying_ends_the_wait_behind_its_stopped_prompt() {
+    let (orch, host, _stopped, sending) =
+        corrected_before_the_stopped_prompt_is_answered("agy-wait-dies.db", false).await;
+    let died = Instant::now();
+    host.exit();
+    let refused = sending.await.unwrap().unwrap_err();
+    assert!(refused.contains("takes no more messages"), "{refused}");
+    assert!(died.elapsed() < Duration::from_secs(4));
+    let shown = chat_rows(&orch).await;
+    let shown = shown
+        .iter()
+        .filter(|(_, data)| data.contains("CORRECTED_AFTER_STOP"));
+    assert_eq!(shown.count(), 1);
+    let ends = turn_ends(&orch).await;
+    assert!(ends[1].starts_with("failed"), "{ends:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_the_wait_keeps_the_message_from_agy() {
+    let (orch, host, stopped, sending) =
+        corrected_before_the_stopped_prompt_is_answered("agy-wait-stopped.db", false).await;
+    let run = orch.process_state.run_ids().remove(0);
+    let before = orch.process_state.stops_requested(&run);
+    let stopper = orch.clone();
+    let stopping = tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::stop_job(&stopper, "j")
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while orch.process_state.stops_requested(&run) == before {
+        assert!(Instant::now() < deadline, "the stop waited for the send");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    host.answer(&stopped, cancelled());
+    let refused = sending.await.unwrap().unwrap_err();
+    assert!(refused.contains("stopped by the operator"), "{refused}");
+    stopping.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let ends = ["interrupted:user_stop", "interrupted:user_stop"];
+    assert_eq!(turn_ends(&orch).await, ends);
+    assert_eq!(until_prompted(&orch, &host, 1).await.len(), 1);
+
+    operator_send(&orch, "again").await.unwrap().unwrap();
+    let again = until_prompted(&orch, &host, 2).await.remove(1);
+    host.reply(&again, "Done.");
+    until_turns(&orch, &[ends[0], ends[1], "complete:"]).await;
+    assert_eq!(host.spawned_homes().len(), 1);
 }
 
 async fn a_late_answer_leaves_the_next_turn_alone(
@@ -1108,8 +1345,14 @@ async fn a_late_answer_after_a_refused_message_settles_nothing() {
             let run = watched.process_state.run_ids().remove(0);
             watched.process_state.get_current_turn_id(&run)
         });
+        let waiting = Instant::now();
         let refused = sending.await.unwrap().unwrap_err();
         assert!(refused.contains("previous cancelled"), "{refused}");
+        assert!(
+            waiting.elapsed() < Duration::from_secs(8),
+            "one wait, not two: {:?}",
+            waiting.elapsed()
+        );
         assert_eq!(
             served_once_unlocked.join().unwrap(),
             None,

@@ -503,6 +503,13 @@ fn settle_live_turn_outcome(
     }
 }
 
+pub(crate) fn stop_unsent_turn(orch: &Orchestrator, turn_id: &str) -> Result<(), String> {
+    if let Some(change) = settle_live_turn_outcome(orch, turn_id, TurnSettlement::UserStop)? {
+        let _ = orch.services.emitter.emit("db-change", change);
+    }
+    Ok(())
+}
+
 fn running_terminals_for_job(orch: &Orchestrator, job_id: &str) -> Vec<(String, String)> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -2002,6 +2009,10 @@ fn stop_session_with_pause_intent(
     require_call_settlement: bool,
     expected_turn_id: Option<&str>,
 ) -> Result<(), String> {
+    // WHY: a send waiting for agy holds the launch lock this stop needs, so the stop is raised first.
+    if reason == StopReason::OperatorStop {
+        orch.process_state.note_stop_requested(run_id);
+    }
     let job_id = job_id_for_run(orch, run_id);
     let launch_lock = job_id.as_deref().map(|id| orch.job_launch_lock(id));
     let (identity, owner, turn_id) = {

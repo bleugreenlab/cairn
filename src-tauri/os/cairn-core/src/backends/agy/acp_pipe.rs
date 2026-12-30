@@ -167,13 +167,21 @@ impl AcpPipeHost {
         send(self.agy.lock().unwrap().as_mut().unwrap(), answer);
     }
 
-    pub fn reply(&self, prompt: &Value, text: &str) {
+    pub fn stream(&self, update: Value) {
         send(
             self.agy.lock().unwrap().as_mut().unwrap(),
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {
-                "sessionId": "conv-successor", "update": text_chunk(text)
+                "sessionId": "conv-successor", "update": update
             }}),
         );
+    }
+
+    pub fn stream_text(&self, text: &str) {
+        self.stream(text_chunk(text));
+    }
+
+    pub fn reply(&self, prompt: &Value, text: &str) {
+        self.stream_text(text);
         self.answer(prompt, json!({"result": {"stopReason": "end_turn"}}));
     }
 

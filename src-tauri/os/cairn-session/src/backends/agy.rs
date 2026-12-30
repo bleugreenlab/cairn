@@ -303,6 +303,11 @@ impl AgyRuntime {
                     ..
                 } => {
                     self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
+                    // WHY: the next send waits for this while it holds the launch lock that
+                    // `answered_turn` takes.
+                    if let Some(prompt_id) = prompt_id {
+                        self.process_state.note_prompt_recorded(run_id, prompt_id);
+                    }
                     let answered = self.host.answered_turn(prompt_id);
                     let turn_id = match &answered {
                         AnsweredTurn::Current(answer) => answer
@@ -1135,6 +1140,18 @@ mod tests {
         context_usages: Mutex<Vec<(u64, Option<u64>)>>,
         last_prompt: Option<u64>,
         serving: PromptAnswer,
+        process_state: Arc<AgentProcessState>,
+        owed_at: Mutex<Vec<(&'static str, bool)>>,
+    }
+
+    impl RecordingHost {
+        fn note_owed(&self, at: &'static str) {
+            let Some(prompt) = self.last_prompt else {
+                return;
+            };
+            let owed = self.process_state.owes_prompt_output("run-1", prompt);
+            self.owed_at.lock().unwrap().push((at, owed));
+        }
     }
 
     impl Default for RecordingHost {
@@ -1153,6 +1170,8 @@ mod tests {
                 context_usages: Mutex::new(Vec::new()),
                 last_prompt: None,
                 serving: PromptAnswer::default(),
+                process_state: Arc::default(),
+                owed_at: Mutex::default(),
             }
         }
     }
@@ -1169,6 +1188,7 @@ mod tests {
             event: Option<TranscriptEvent>,
             _counts: TokenCounts,
         ) -> Result<FinalizedStream, String> {
+            self.note_owed("text stored");
             let ev = event.expect("finalized assistant event");
             let data_json = ev.clone().observed().to_event_json();
             self.finalized.lock().unwrap().push(ev);
@@ -1202,6 +1222,7 @@ mod tests {
         fn first_output(&self) {}
         fn subscription_tier(&self, _id: Option<&str>, _name: Option<&str>) {}
         fn answered_turn(&self, prompt_id: Option<u64>) -> AnsweredTurn {
+            self.note_owed("launch lock taken");
             if prompt_id != self.last_prompt {
                 return AnsweredTurn::Earlier;
             }
@@ -1519,6 +1540,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_earlier_prompts_answer_leaves_the_served_turn_to_its_own() {
         let db = Arc::new(cairn_db::storage::migrated_test_db("agy-acp-earlier.db").await);
+        db.execute_batch(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w1', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p1', 'w1', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES ('job-1', 'p1', 'running', 1, 1);
+             INSERT INTO runs (id, job_id, status, created_at, updated_at)
+             VALUES ('run-1', 'job-1', 'live', 1, 1);
+             INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
+             VALUES ('turn-new', 'sess-1', 'run-1', 'job-1', 1, 'running', 1, 1);",
+        )
+        .await
+        .unwrap();
         let process_state = Arc::new(AgentProcessState::default());
         process_state
             .register_process(
@@ -1539,6 +1573,7 @@ mod tests {
                 process: process_state.capture_process_identity("run-1"),
                 turn: process_state.capture_turn_owner("run-1", "turn-new"),
             },
+            process_state: process_state.clone(),
             ..Default::default()
         });
         let runtime = AgyRuntime {
@@ -1574,6 +1609,15 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(
+            *host.owed_at.lock().unwrap(),
+            [
+                ("launch lock taken", true),
+                ("text stored", true),
+                ("launch lock taken", false),
+            ],
+            "a prompt's output is owed until its last text is stored, and no longer than that"
+        );
         assert_eq!(*host.ends.lock().unwrap(), vec![AgyTurnEnd::Completed]);
         let results: Vec<_> = host
             .rows

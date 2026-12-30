@@ -112,6 +112,7 @@ pub use stop::resolution_kill_gate;
 pub use stop::revoke_descendants_for_test;
 #[doc(hidden)]
 pub use stop::stop_session_with_confirmed_call_settlement;
+pub(crate) use stop::stop_unsent_turn;
 pub(crate) use stop::suspend_owned_run_after_handoff_then;
 #[doc(hidden)]
 pub use stop::WATCHDOG_ARM_FAILED_EXIT_REASON;

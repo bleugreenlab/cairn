@@ -263,15 +263,75 @@ fn with_codex<T>(
     })
 }
 
-pub(crate) fn last_agy_prompt(process_state: &AgentProcessState, run_id: &str) -> Option<u64> {
+fn with_agy<T>(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    ask: impl FnOnce(&cairn_models::session::agy::AgyControl) -> T,
+) -> Option<T> {
     with_session_control(process_state, run_id, |control, _claim| {
         Ok(control
             .as_any_mut()
             .downcast_mut::<cairn_models::session::agy::AgyControl>()
-            .and_then(|agy| agy.last_prompt_id()))
+            .map(|agy| ask(agy)))
     })
     .ok()
     .flatten()
+}
+
+pub(crate) fn last_agy_prompt(process_state: &AgentProcessState, run_id: &str) -> Option<u64> {
+    with_agy(process_state, run_id, |agy| agy.last_prompt_id()).flatten()
+}
+
+const PRIOR_PROMPT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+pub(crate) struct PriorAgyPrompt {
+    run_id: String,
+    prompt_id: u64,
+    stops_before: u64,
+    timed_out: bool,
+}
+
+impl PriorAgyPrompt {
+    pub(crate) fn of(process_state: &AgentProcessState, run_id: &str) -> Option<Self> {
+        if process_state.input_unconfirmed(run_id) {
+            return None;
+        }
+        let prompt_id = with_agy(process_state, run_id, |agy| {
+            agy.stopped_or_answered_prompt()
+        })
+        .flatten()?;
+        Some(Self {
+            run_id: run_id.to_string(),
+            prompt_id,
+            stops_before: process_state.stops_requested(run_id),
+            timed_out: false,
+        })
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub(crate) fn wait(&mut self, process_state: &AgentProcessState) {
+        let deadline = std::time::Instant::now() + cairn_models::session::agy::CANCEL_SETTLE_WAIT;
+        while process_state.owes_prompt_output(&self.run_id, self.prompt_id) {
+            if std::time::Instant::now() >= deadline {
+                self.timed_out = true;
+                return;
+            }
+            std::thread::sleep(PRIOR_PROMPT_POLL);
+        }
+    }
+
+    pub(crate) fn stopped_since(&self, process_state: &AgentProcessState) -> bool {
+        process_state.stops_requested(&self.run_id) != self.stops_before
+    }
+
+    // WHY: agy's answer is not enough: rows queued before it may still wait for the reader, and a
+    // turn attached now would take them.
+    pub(crate) fn expired(&self, process_state: &AgentProcessState) -> bool {
+        self.timed_out && process_state.owes_prompt_output(&self.run_id, self.prompt_id)
+    }
 }
 
 pub(crate) fn serves_a_turn(

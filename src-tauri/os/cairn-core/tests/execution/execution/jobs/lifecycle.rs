@@ -684,6 +684,7 @@ mod tests {
                 unwind_preclaimed: None,
                 refusal: None,
                 kept: None,
+                unattached_run_id: None,
                 launch_guard: None,
             };
             guard.started("r");
@@ -2594,6 +2595,7 @@ mod tests {
                 unwind_preclaimed: None,
                 refusal: None,
                 kept: None,
+                unattached_run_id: None,
                 launch_guard: None,
             };
             if replacement {
@@ -2634,6 +2636,7 @@ mod tests {
                 unwind_preclaimed: None,
                 refusal: None,
                 kept: None,
+                unattached_run_id: None,
                 launch_guard: None,
             };
             guard.started("r");
@@ -2736,6 +2739,7 @@ mod tests {
                 unwind_preclaimed: None,
                 refusal: None,
                 kept: None,
+                unattached_run_id: None,
                 launch_guard: None,
             };
             guard.inserted_run("r");

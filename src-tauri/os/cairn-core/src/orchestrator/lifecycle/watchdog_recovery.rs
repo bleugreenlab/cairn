@@ -50,6 +50,8 @@ pub mod test_hooks {
         BeforeFailedTurnSettles,
         BeforeIdleProcessStops,
         BeforeOpeningTurnBinds,
+        BeforePriorPromptWait,
+        BeforeReaderStoresRow,
     }
 
     #[doc(hidden)]
