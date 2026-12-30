@@ -12413,7 +12413,15 @@ pub struct LearnedResourceEstimate {
 /// before it relies on that tree's fingerprint. Fingerprints are compared inside
 /// the executor that took them and are never sent, so an older executor exchanges
 /// the same messages and only keeps its narrower check for a write in between.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
+///
+/// Version 226 (cairn/11484) adds [`StorageWithheldReason::LeasedCells`]: a
+/// pressure pass that falls short names the cells it left because work was using
+/// them. An older runner cannot decode the value and would lose the whole report
+/// carrying it, so the number moves. The executor also runs its next pass early
+/// once those cells go idle, which is local to it.
+/// Older executors: compatible after a staged rollout, because they never send
+/// the reason. Their reports decode as before and leave cells in use unnamed.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 226;
 
 #[cfg(test)]
 #[test]
@@ -22977,6 +22985,7 @@ pub struct StorageWithheld {
 pub enum StorageWithheldReason {
     ForensicWindow,
     FencedCells,
+    LeasedCells,
     CachesInUse,
     CachesKept,
     CachesOwnerRetained,

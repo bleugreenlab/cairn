@@ -4652,9 +4652,14 @@ fn render_storage_pressure(executor: &ExecutorInspection) -> String {
                 pressure
                     .rearm_below_free_bytes
                     .map(|rearm| format!(
-                        "; {} held by policy; next pressure pass when free < {} or after the housekeeping interval",
+                        "; {} held by policy; next pressure pass when free < {}{} or after the housekeeping interval",
                         bytes(pressure.held_bytes),
-                        bytes(rearm)
+                        bytes(rearm),
+                        if leased_cells(pressure).is_some() {
+                            ", when enough of the space in cells in use goes idle,"
+                        } else {
+                            ""
+                        }
                     ))
                     .unwrap_or_default()
             ));
@@ -4688,7 +4693,7 @@ fn render_storage_pressure(executor: &ExecutorInspection) -> String {
             for withheld in &pressure.withheld {
                 out.push_str(&format!("- Not reclaimed: {}\n", withheld_line(withheld)));
             }
-            if let Some(lever) = external_cache_lever(pressure) {
+            if let Some(lever) = next_action_line(pressure) {
                 out.push_str(&lever);
             }
             for skip in &pressure.occupied_skips {
@@ -4722,22 +4727,52 @@ fn render_storage_pressure(executor: &ExecutorInspection) -> String {
     out
 }
 
-fn external_cache_lever(pressure: &StoragePressureReport) -> Option<String> {
+fn withheld_bytes(
+    pressure: &StoragePressureReport,
+    reason: StorageWithheldReason,
+) -> Option<&StorageWithheld> {
+    pressure
+        .withheld
+        .iter()
+        .find(|withheld| withheld.reason == reason && (withheld.bytes > 0 || withheld.unmeasured))
+}
+
+fn leased_cells(pressure: &StoragePressureReport) -> Option<&StorageWithheld> {
+    withheld_bytes(pressure, StorageWithheldReason::LeasedCells)
+}
+
+fn lower_bound(withheld: &StorageWithheld) -> String {
+    if withheld.unmeasured {
+        format!("at least {}", bytes(withheld.bytes))
+    } else {
+        bytes(withheld.bytes)
+    }
+}
+
+fn next_action_line(pressure: &StoragePressureReport) -> Option<String> {
     if pressure.outcome != StoragePressureOutcome::Unrelieved {
         return None;
     }
-    let caches = pressure.withheld.iter().find(|withheld| {
-        withheld.reason == StorageWithheldReason::CachesOwnerRetained
-            && (withheld.bytes > 0 || withheld.unmeasured)
-    })?;
-    let size = if caches.unmeasured {
-        format!("at least {}", bytes(caches.bytes))
-    } else {
-        bytes(caches.bytes)
-    };
-    Some(format!(
-        "- Next action: {size} in external caches (CI targets, the asset cache, the sccache store) is the lever left; the executor never deletes them, so trimming them is the operator's\n"
-    ))
+    let caches =
+        withheld_bytes(pressure, StorageWithheldReason::CachesOwnerRetained).map(|caches| {
+            format!(
+                "{} in external caches (CI targets, the asset cache, the sccache store)",
+                lower_bound(caches)
+            )
+        });
+    match (leased_cells(pressure), caches) {
+        (Some(_), Some(caches)) => Some(format!(
+            "- Next action: the operator can trim {caches}, which the executor never deletes; the executor also runs another pass early if enough of the space in cells in use goes idle\n"
+        )),
+        (Some(_), None) => Some(
+            "- Next action: none for the operator here; the executor also runs another pass early if enough of the space in cells in use goes idle\n"
+                .to_string(),
+        ),
+        (None, Some(caches)) => Some(format!(
+            "- Next action: {caches} is the lever left; the executor never deletes them, so trimming them is the operator's\n"
+        )),
+        (None, None) => None,
+    }
 }
 
 fn withheld_line(withheld: &StorageWithheld) -> String {
@@ -4760,6 +4795,11 @@ fn withheld_line(withheld: &StorageWithheld) -> String {
         ),
         StorageWithheldReason::FencedCells => format!(
             "{size} in {} fenced behind processes from an ended epoch, which the executor will not signal because nothing proves it launched them; released when they exit, so ending them is the operator's (each cell's Quarantine line under Pool slots names them)",
+            count("cell", "cells")
+        ),
+        StorageWithheldReason::LeasedCells => format!(
+            "{} in {} in use when the pass reached build output; released when their work ends",
+            lower_bound(withheld),
             count("cell", "cells")
         ),
         StorageWithheldReason::CachesInUse => format!(
@@ -9541,6 +9581,76 @@ mod storage_section_tests {
                 "missing {expected:?} in {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn external_caches_are_the_lever_left_only_when_no_cell_in_use_holds_space() {
+        use cairn_common::executor_protocol::{StorageWithheld, StorageWithheldReason};
+        let mut executor = tight_local();
+        let at = executor.captured_at_unix_ms;
+        let withheld = |reason, bytes, unmeasured| StorageWithheld {
+            reason,
+            bytes,
+            count: 1,
+            unmeasured,
+        };
+        let caches = withheld(StorageWithheldReason::CachesOwnerRetained, 3 * GIB, false);
+        let cell =
+            |bytes, unmeasured| withheld(StorageWithheldReason::LeasedCells, bytes, unmeasured);
+        let mut render = |withheld: Vec<StorageWithheld>| {
+            executor.health.disk.pressure = Some(StoragePressureReport {
+                cause: Default::default(),
+                at_unix_ms: at - 60_000,
+                band: StoragePressureBand::Pressure,
+                target_bytes: 10 * GIB,
+                free_bytes_before: 38 * GIB,
+                free_bytes_after: 38 * GIB,
+                reclaimed_by_rung: Vec::new(),
+                outcome: StoragePressureOutcome::Unrelieved,
+                rearm_below_free_bytes: Some(30 * GIB),
+                held_bytes: withheld.iter().map(|held| held.bytes).sum(),
+                withheld,
+                occupied_skips: Vec::new(),
+            });
+            render_executor(&executor)
+        };
+
+        let idle = render(vec![caches]);
+        assert!(
+            idle.contains("- Next action: 3.0 GiB in external caches"),
+            "{idle}"
+        );
+        assert!(idle.contains("is the lever left"), "{idle}");
+
+        let measured = render(vec![cell(163 * GIB, false), caches]);
+        assert!(!measured.contains("is the lever left"), "{measured}");
+        for expected in [
+            "- Not reclaimed: 163.0 GiB in 1 cell in use",
+            "- Next action: the operator can trim 3.0 GiB in external caches",
+            "another pass early if enough of the space in cells in use goes idle",
+            "when enough of the space in cells in use goes idle",
+        ] {
+            assert!(
+                measured.contains(expected),
+                "missing {expected:?}:\n{measured}"
+            );
+        }
+
+        let small = render(vec![cell(GIB, false), caches]);
+        assert!(
+            small.contains("- Next action: the operator can trim 3.0 GiB"),
+            "a cell too small to re-arm the pass is not worth waiting for:\n{small}"
+        );
+
+        let unmeasured = render(vec![cell(0, true)]);
+        assert!(
+            unmeasured.contains("- Not reclaimed: at least 0 B in 1 cell in use"),
+            "{unmeasured}"
+        );
+        assert!(
+            !unmeasured.contains("the operator can trim"),
+            "{unmeasured}"
+        );
     }
 
     #[test]
