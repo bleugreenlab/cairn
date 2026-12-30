@@ -549,6 +549,14 @@ checks:
     - src-tauri/os/cairn-fleet/src/dispatcher.rs
     - src-tauri/os/cairn-fleet/src/eligibility.rs
     - src-tauri/os/cairn-fleet/src/resource_profiles.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/charge.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/duration.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/identity.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/observation.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/process_demand.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/process_peak.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/reservation.rs
+    - src-tauri/os/cairn-fleet/src/resource_profiles/stated_admission.rs
     - src-tauri/os/cairn-fleet/src/reservation_plan.rs
     - src-tauri/os/cairn-fleet/src/preparation.rs
     - src-tauri/os/cairn-fleet/src/candidate.rs

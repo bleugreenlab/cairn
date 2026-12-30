@@ -12421,6 +12421,11 @@ pub struct LearnedResourceEstimate {
 /// once those cells go idle, which is local to it.
 /// Older executors: compatible after a staged rollout, because they never send
 /// the reason. Their reports decode as before and leave cells in use unnamed.
+///
+/// The runner's learned resource profiles compile from several files instead of
+/// one. The code that prices a reservation and learns from a finished run moved
+/// unchanged, so the runner sends the same reservations and reads the same result
+/// metadata, and an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 226;
 
 #[cfg(test)]
