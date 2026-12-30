@@ -140,7 +140,8 @@ pub async fn settle_github_after_landing(
     let Some(number) = context.github_pr_number else {
         return Ok(GitHubSettlement::NoPullRequest);
     };
-    let Some(_settling) = InFlight::try_enter(&format!("github-settle:{}", context.mr_id)) else {
+    let Some(_settling) = InFlight::try_enter(&db, &format!("github-settle:{}", context.mr_id))
+    else {
         return Ok(GitHubSettlement::Busy);
     };
     let (owner, repo) = get_owner_repo_for_pr(&context.pr_url, &context.repo_path)?;
@@ -399,7 +400,7 @@ async fn settle_publication(
     db: &LocalDb,
     pending: &PendingPublication,
 ) -> Result<LandingRecovery, String> {
-    let Some(_driving) = InFlight::try_enter(&pending.attempt_id) else {
+    let Some(_driving) = InFlight::try_enter(db, &pending.attempt_id) else {
         return Ok(LandingRecovery::Busy);
     };
     let Some(merge_request_id) = pending.merge_request_id.as_deref() else {
@@ -566,7 +567,7 @@ async fn settle_request_publication(
     pending: &PendingPublication,
     request: &OperatorRequestSubject,
 ) -> Result<LandingRecovery, String> {
-    let Some(_driving) = InFlight::try_enter(&pending.attempt_id) else {
+    let Some(_driving) = InFlight::try_enter(db, &pending.attempt_id) else {
         return Ok(LandingRecovery::Busy);
     };
     settle_ownerless_publication(orch, db, pending, request).await
@@ -578,7 +579,7 @@ async fn settle_sync_publication(
     pending: &PendingPublication,
     sync: &OperatorRequestSubject,
 ) -> Result<LandingRecovery, String> {
-    let Some(driving) = InFlight::try_enter(&pending.attempt_id) else {
+    let Some(driving) = InFlight::try_enter(db, &pending.attempt_id) else {
         return Ok(LandingRecovery::Busy);
     };
     let outcome = settle_ownerless_publication(orch, db, pending, sync).await?;
@@ -630,7 +631,7 @@ async fn settle_batch_publication(
     pending: &PendingPublication,
     batch: &OperatorRequestSubject,
 ) -> Result<LandingRecovery, String> {
-    let Some(_driving) = InFlight::try_enter(&pending.attempt_id) else {
+    let Some(_driving) = InFlight::try_enter(db, &pending.attempt_id) else {
         return Ok(LandingRecovery::Busy);
     };
     if pending.publication.shape != PublicationShape::Chain {
@@ -1508,8 +1509,6 @@ mod tests {
             self.journal_intent_as("attempt-1", publication).await;
         }
 
-        // WHY: the in-flight set is process-wide, so a test holding an attempt in flight uses an
-        // id no other test uses.
         async fn journal_intent_as(&self, attempt_id: &str, publication: &Publication) {
             let attempt = MergeAttemptJournal {
                 attempt_id,
@@ -2349,7 +2348,7 @@ mod tests {
         .github();
         let orch = fx.orch(&github);
 
-        let driving = PublicationInFlight::enter(attempt).unwrap();
+        let driving = PublicationInFlight::enter(&fx.db, attempt).unwrap();
         assert_eq!(
             reconcile_pending_landings(&orch).await,
             [LandingRecovery::Busy]
@@ -2358,7 +2357,7 @@ mod tests {
         assert_eq!(fx.mr().await, ("open".to_string(), None));
         assert_eq!(fx.close_attributions().await, "0");
         assert!(
-            PublicationInFlight::enter(attempt).is_err(),
+            PublicationInFlight::enter(&fx.db, attempt).is_err(),
             "a second driver of the same publication is refused"
         );
 
@@ -2370,6 +2369,29 @@ mod tests {
             ),
             "released, the attempt is recovery's again"
         );
+    }
+
+    #[tokio::test]
+    async fn an_attempt_is_driven_once_per_database() {
+        let db = cairn_core_base::storage::migrated_test_db("in-flight-scope.db").await;
+        let reopened = LocalDb::open_migrated_for_test(db.path()).await.unwrap();
+        let other = cairn_core_base::storage::migrated_test_db("in-flight-scope.db").await;
+
+        let driving = PublicationInFlight::enter(&db, "attempt-1").unwrap();
+        assert!(
+            PublicationInFlight::enter(&reopened, "attempt-1").is_err(),
+            "a second handle on the same database is refused"
+        );
+        assert!(
+            PublicationInFlight::enter(&other, "attempt-1").is_ok(),
+            "another database's attempt of the same id is its own"
+        );
+        assert!(
+            PublicationInFlight::enter(&db, "attempt-1").is_err(),
+            "releasing the other database's attempt leaves this one driven"
+        );
+        drop(driving);
+        assert!(PublicationInFlight::enter(&reopened, "attempt-1").is_ok());
     }
 
     #[tokio::test]

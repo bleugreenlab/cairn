@@ -486,7 +486,7 @@ impl Ceremony<'_> {
         &self,
         world: &mut W,
     ) -> Result<ApprovedLanding<W::Landing>, String> {
-        let _in_flight = InFlight::enter(self.attempt_id);
+        let _in_flight = InFlight::enter(self.journal.db, self.attempt_id);
         let empty = JournalEntry::default;
 
         let installation_id = match self.client.enrollment(self.enrollment_id).await {
@@ -1500,7 +1500,7 @@ pub(super) async fn settle_attempt(
     attempt: &UnsettledAttempt,
     evidence: &LandingEvidence,
 ) -> Result<Option<ApprovalOutcome>, String> {
-    if is_in_flight(&attempt.attempt_id) {
+    if is_in_flight(db, &attempt.attempt_id) {
         return Ok(None);
     }
     let Reconciliation::Report(outcomes) = reconcile(

@@ -1329,8 +1329,11 @@ mod tests {
         .unwrap();
         let published = PublishedLanding {
             publication,
-            _driving: super::super::default_landing::PublicationInFlight::enter(&publication_id)
-                .unwrap(),
+            _driving: super::super::default_landing::PublicationInFlight::enter(
+                db,
+                &publication_id,
+            )
+            .unwrap(),
             attempt_id: publication_id,
             recording_pending: None,
         };
@@ -1395,7 +1398,7 @@ mod tests {
             [(0, "policy_disabled"), (1, "succeeded")]
         );
         assert!(
-            super::super::default_landing::PublicationInFlight::enter(&publication_id).is_ok(),
+            super::super::default_landing::PublicationInFlight::enter(&db, &publication_id).is_ok(),
             "the publication is no longer driven once its outcome is journaled"
         );
     }
@@ -1426,7 +1429,9 @@ mod tests {
             states(&journal_rows(&db, &attempt_id).await),
             [(0, "policy_disabled"), (1, "succeeded")]
         );
-        assert!(super::super::default_landing::PublicationInFlight::enter(&publication_id).is_ok());
+        assert!(
+            super::super::default_landing::PublicationInFlight::enter(&db, &publication_id).is_ok()
+        );
     }
 
     #[tokio::test]

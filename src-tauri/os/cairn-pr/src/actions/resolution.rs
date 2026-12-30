@@ -3009,7 +3009,7 @@ mod tests {
         seed_pr_node_merge_request_for_artifact_job(&db).await;
         seed_parent_coordinator(&db, false).await;
         let orch = test_orchestrator(db, MockGitClient::new());
-        cairn_core::issues::status::tail_cut::arm("issue-pr-node");
+        cairn_core::issues::status::tail_cut::arm(&orch.db.local, "issue-pr-node");
         resolve_pr_node(
             &orch,
             "builder-job",

@@ -2129,7 +2129,7 @@ pub async fn publish_pinned_settled(
             format!("the project's database is unavailable: {error}")
         })?;
     // WHY: Recovery must see the attempt as in flight before its intent becomes visible.
-    let driving = PublicationInFlight::enter(journal.attempt_id).map_err(|error| {
+    let driving = PublicationInFlight::enter(&db, journal.attempt_id).map_err(|error| {
         unpin_landing(repo_path, journal.attempt_id);
         format!("Refusing to merge `{source}`: {error}. Nothing was pushed.")
     })?;

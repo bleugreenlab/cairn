@@ -222,7 +222,7 @@ async fn a_repeat_resolution_with_owed_cleanup_settles_only_that() {
 async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
     let orch = settled_issue("tail-cut").await;
     let residence = cairn_core::scratch::ensure_job_scratch_dir("tail-cut-job", None);
-    cairn_core::issues::status::tail_cut::arm("issue-1");
+    cairn_core::issues::status::tail_cut::arm(&orch.db.local, "issue-1");
     let db = orch.db.local.clone();
     cairn_core::issues::status::resolve_terminal(
         &orch,
@@ -285,7 +285,7 @@ async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tail_step_that_fails_leaves_the_tail_and_teardown_owed() {
     let orch = settled_issue("tail-fault").await;
-    cairn_core::issues::status::tail_cut::arm("issue-1");
+    cairn_core::issues::status::tail_cut::arm(&orch.db.local, "issue-1");
     let db = orch.db.local.clone();
     cairn_core::issues::status::resolve_terminal(
         &orch,

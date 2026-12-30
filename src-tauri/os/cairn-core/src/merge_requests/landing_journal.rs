@@ -348,25 +348,32 @@ pub fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
-fn in_flight() -> &'static Mutex<HashSet<String>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+type InFlightKey = (std::path::PathBuf, String);
+
+fn in_flight() -> &'static Mutex<HashSet<InFlightKey>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<InFlightKey>>> = OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-pub struct InFlight(String);
+fn in_flight_key(db: &LocalDb, attempt_id: &str) -> InFlightKey {
+    (db.path().to_path_buf(), attempt_id.to_string())
+}
+
+pub struct InFlight(InFlightKey);
 
 impl InFlight {
-    pub fn enter(attempt_id: &str) -> Self {
+    pub fn enter(db: &LocalDb, attempt_id: &str) -> Self {
+        let key = in_flight_key(db, attempt_id);
         if let Ok(mut set) = in_flight().lock() {
-            set.insert(attempt_id.to_string());
+            set.insert(key.clone());
         }
-        Self(attempt_id.to_string())
+        Self(key)
     }
 
-    pub fn try_enter(attempt_id: &str) -> Option<Self> {
+    pub fn try_enter(db: &LocalDb, attempt_id: &str) -> Option<Self> {
+        let key = in_flight_key(db, attempt_id);
         let mut set = in_flight().lock().ok()?;
-        set.insert(attempt_id.to_string())
-            .then(|| Self(attempt_id.to_string()))
+        set.insert(key.clone()).then(|| Self(key))
     }
 }
 
@@ -378,10 +385,10 @@ impl Drop for InFlight {
     }
 }
 
-pub fn is_in_flight(attempt_id: &str) -> bool {
+pub fn is_in_flight(db: &LocalDb, attempt_id: &str) -> bool {
     in_flight()
         .lock()
-        .map(|set| set.contains(attempt_id))
+        .map(|set| set.contains(&in_flight_key(db, attempt_id)))
         .unwrap_or(true)
 }
 
@@ -401,8 +408,8 @@ pub struct PublicationInFlight {
 }
 
 impl PublicationInFlight {
-    pub fn enter(attempt_id: &str) -> Result<Self, String> {
-        InFlight::try_enter(attempt_id)
+    pub fn enter(db: &LocalDb, attempt_id: &str) -> Result<Self, String> {
+        InFlight::try_enter(db, attempt_id)
             .map(|driving| Self {
                 _held: Arc::new(driving),
             })
@@ -507,7 +514,7 @@ pub async fn begin_landing_publication(
     local: bool,
     preview_relevant: Option<bool>,
 ) -> Result<PublishedLanding, String> {
-    let driving = PublicationInFlight::enter(attempt.attempt_id)?;
+    let driving = PublicationInFlight::enter(db, attempt.attempt_id)?;
     journal_publication_intent_at(db, attempt, &publication, local, preview_relevant).await?;
     Ok(PublishedLanding {
         publication,

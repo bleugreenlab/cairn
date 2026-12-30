@@ -867,7 +867,7 @@ fn resolve_terminal_locked_recording<'a>(
             }
         };
         #[cfg(any(test, feature = "test-utils"))]
-        if tail_cut::take(issue_id) {
+        if tail_cut::take(owning_db, issue_id) {
             return Ok(report);
         }
 
@@ -1362,15 +1362,25 @@ impl SettlementTimings {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod tail_cut {
-    static ARMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    use cairn_core_base::storage::LocalDb;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
 
-    pub fn arm(issue_id: &str) {
-        ARMED.lock().unwrap().push(issue_id.to_string());
+    static ARMED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+    pub fn arm(db: &LocalDb, issue_id: &str) {
+        ARMED
+            .lock()
+            .unwrap()
+            .push((db.path().to_path_buf(), issue_id.to_string()));
     }
 
-    pub(super) fn take(issue_id: &str) -> bool {
+    pub(super) fn take(db: &LocalDb, issue_id: &str) -> bool {
         let mut armed = ARMED.lock().unwrap();
-        match armed.iter().position(|armed| armed == issue_id) {
+        match armed
+            .iter()
+            .position(|(path, issue)| path == db.path() && issue == issue_id)
+        {
             Some(at) => {
                 armed.remove(at);
                 true
