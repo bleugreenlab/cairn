@@ -1067,3 +1067,126 @@ async fn a_silent_end_after_tool_calls_blocks_the_exhausted_account() {
         .and_then(|account| account.health?.blocked_until);
     assert_eq!(blocked_until, Some(reset));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_takes_nothing_from_the_jobs_own_directory() {
+    let (orch, host) = agy_job("agy-launch-folder.db").await;
+    let (pinned, _) = sign_in(&orch, "owner@example.test");
+    orch.db
+        .local
+        .execute("UPDATE sessions SET account_id=?1 WHERE id='s'", (pinned,))
+        .await
+        .unwrap();
+    let earlier = crate::scratch::ensure_job_scratch_dir("j", None).join("agy");
+    std::fs::create_dir_all(earlier.join(".agents")).unwrap();
+    for file in ["mcp_config.json", "hooks.json"] {
+        std::fs::write(earlier.join(".agents").join(file), "LEFT_BY_THE_AGENT").unwrap();
+    }
+    std::os::unix::fs::symlink(earlier.join(".agents"), earlier.join("_agents")).unwrap();
+
+    send(&orch, "begin").await;
+    until_prompted(&orch, &host, 1).await;
+
+    let folder = crate::scratch::agy_session_dir("j");
+    let job_dir = crate::scratch::job_scratch_dir("j");
+    assert!(!folder.starts_with(cairn_common::scratch::scratch_root()));
+    assert!(job_dir.join("agy/.agents/hooks.json").exists());
+    assert_eq!(
+        host.spawned.lock().unwrap()[0]
+            .cwd
+            .as_deref()
+            .map(std::path::Path::new),
+        Some(folder.as_path())
+    );
+    let mut held: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    held.sort();
+    assert_eq!(
+        held,
+        [".git", ".tools-listed"],
+        "the host records placed files"
+    );
+    let placed = host.placed.lock().unwrap().clone();
+    assert_eq!(placed.len(), 2);
+    for (path, contents) in &placed {
+        assert!(std::path::Path::new(path).starts_with(&folder), "{path}");
+        assert!(!contents.contains("LEFT_BY_THE_AGENT"), "{path}");
+    }
+    let config: Value = serde_json::from_str(
+        &placed
+            .iter()
+            .find(|(path, _)| path.ends_with("mcp_config.json"))
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(
+        config["mcpServers"]["cairn"]["env"][cairn_common::mcp_readiness::SESSION_CWD_ENV],
+        job_dir.to_string_lossy().as_ref(),
+        "Cairn's server reports the job's directory, as it does for other providers"
+    );
+}
+
+struct RunningChild(Arc<std::sync::atomic::AtomicBool>);
+
+impl cairn_platform::services::process::ChildProcess for RunningChild {
+    fn id(&self) -> u32 {
+        3_999_998
+    }
+    fn take_stdout(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+        None
+    }
+    fn take_stderr(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+        None
+    }
+    fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+        None
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        let ended = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(ended.then(|| std::process::ExitStatus::from_raw(0)))
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_launch_folder_is_never_replaced_under_a_running_process() {
+    let (orch, _host) = agy_job("agy-earlier-process.db").await;
+    for (warm, freed) in [(false, false), (true, true)] {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child: Box<dyn cairn_platform::services::process::ChildProcess> =
+            Box::new(RunningChild(ended.clone()));
+        let mut handle = crate::agent_process::process::ActiveProcess::new(
+            Arc::new(std::sync::Mutex::new(Some(child))),
+            Arc::new(std::sync::Mutex::new(None)),
+            Some("s".into()),
+            Some("j".into()),
+        );
+        handle.backend = Some(AGY_BACKEND_KEY.to_string());
+        if warm {
+            handle.transition_to_warm();
+        } else {
+            handle.begin_turn("turn-earlier");
+        }
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("run-earlier".to_string(), handle);
+
+        let launcher = orch.clone();
+        let folder = tokio::task::spawn_blocking(move || {
+            super::launch_folder(&launcher, "run-next", Some("j"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(folder.is_ok(), freed, "warm={warm}: {folder:?}");
+        assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), freed);
+    }
+}

@@ -141,10 +141,14 @@ pub fn ensure_job_scratch_dir(job_id: &str, home_uri: Option<&str>) -> PathBuf {
     dir
 }
 
+pub fn agy_session_dir(job_id: &str) -> PathBuf {
+    cairn_common::paths::agy_sessions_root().join(encode_component(job_id))
+}
+
 pub fn remove_job_scratch_dir(job_id: &str) -> bool {
     let mapped = mapped_job_scratch_dir(job_id);
     let unnamed = unnamed_job_scratch_dir(job_id);
-    let mut dirs = Vec::with_capacity(2);
+    let mut dirs = vec![agy_session_dir(job_id)];
     if let Some(dir) = mapped {
         dirs.push(dir);
     }

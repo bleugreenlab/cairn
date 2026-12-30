@@ -8,7 +8,6 @@ pub const AGENT_NAME: &str = "cairn-session";
 pub const MCP_CONFIG_DIR: &str = ".agents";
 pub const MCP_CONFIG_FILE: &str = "mcp_config.json";
 pub const AGENTS_DIR: &str = "agents";
-pub const RETIRED_RULES_FILE: &str = "AGENTS.md";
 pub const TOOLS_LISTED_DIR: &str = ".tools-listed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +222,7 @@ pub fn residence_files(
     servers: &McpServers,
     launch_env: &BTreeMap<String, String>,
     home: &AgyHome,
+    working_dir: &str,
     tools_listed: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<PlacedFile>, SessionError> {
     if instructions.trim().is_empty() {
@@ -233,6 +233,10 @@ pub fn residence_files(
     let restored = BTreeMap::from([
         ("HOME".to_string(), home.runner_home.clone()),
         ("CAIRN_HOME".to_string(), home.cairn_home.clone()),
+        (
+            cairn_common::mcp_readiness::SESSION_CWD_ENV.to_string(),
+            working_dir.to_string(),
+        ),
     ]);
     let tools_listed = tools_listed
         .iter()
@@ -368,23 +372,59 @@ pub fn prepare_legacy_dirs(
     prepare_residence(residence)
 }
 
+// WHY: agy reads rules, hooks, plugins, skills and servers under several names, so the folder is
+// replaced whole rather than cleared of the ones Cairn knows. Its .git makes it a repository root,
+// where agy stops looking in parent folders.
 pub fn prepare_residence(residence: &Path) -> Result<(), String> {
+    let root = residence
+        .parent()
+        .ok_or_else(|| format!("{residence:?} has no parent folder"))?;
+    create_private_dir(root)?;
+    remove_entry(residence)?;
+    create_private_dir(residence)?;
     prepare_tools_listed_dir(residence)?;
     let git = residence.join(".git");
-    if !git.exists() {
-        for dir in [git.join("objects"), git.join("refs").join("heads")] {
-            std::fs::create_dir_all(&dir)
-                .map_err(|error| format!("Could not create {dir:?}: {error}"))?;
+    for dir in [git.join("objects"), git.join("refs").join("heads")] {
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("Could not create {dir:?}: {error}"))?;
+    }
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")
+        .map_err(|error| format!("Could not write {git:?}/HEAD: {error}"))
+}
+
+fn remove_entry(path: &Path) -> Result<(), String> {
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) => Err(error),
+    };
+    match removed {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Could not replace {path:?}: {error}"))
         }
-        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")
-            .map_err(|error| format!("Could not write {git:?}/HEAD: {error}"))?;
+        _ => Ok(()),
     }
-    let retired = residence.join(RETIRED_RULES_FILE);
-    match std::fs::remove_file(&retired) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Could not remove {retired:?}: {error}")),
+}
+
+fn create_private_dir(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{path:?} must be a folder and not a link, because Antigravity starts there"
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(path)
+            .map_err(|error| format!("Could not create {path:?}: {error}"))?,
+        Err(error) => return Err(format!("Could not inspect {path:?}: {error}")),
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not secure {path:?}: {error}"))?;
+    }
+    Ok(())
 }
 
 pub fn prepare_tools_listed_dir(residence: &Path) -> Result<(), String> {
@@ -542,11 +582,12 @@ mod tests {
             &cairn(),
             &launch_env(),
             &home(),
+            "/scratch/job",
             &tools_listed,
         )
         .unwrap();
         assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|file| file.name != RETIRED_RULES_FILE));
+        assert!(files.iter().all(|file| file.name != "AGENTS.md"));
 
         assert_eq!(files[0].dir, "/scratch/run/.agents/agents");
         assert_eq!(files[0].name, "cairn-session.md");
@@ -577,6 +618,10 @@ mod tests {
         assert_eq!(cairn["env"]["HOME"], "/Users/o");
         assert_eq!(cairn["env"]["CAIRN_HOME"], "/Users/o/.cairn");
         assert_eq!(
+            cairn["env"][cairn_common::mcp_readiness::SESSION_CWD_ENV],
+            "/scratch/job"
+        );
+        assert_eq!(
             cairn["env"][cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV],
             "/scratch/run/.tools-listed/L-cairn"
         );
@@ -602,6 +647,7 @@ mod tests {
             &cairn(),
             &launch_env(),
             &home(),
+            "/scratch/job",
             &BTreeMap::new()
         )
         .is_err());
@@ -645,40 +691,75 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn prepared_dirs_are_private_bounded_and_idempotent() {
+    fn prepared_dirs_are_private_bounded_and_replaced_whole() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("cairn home").join("agy-home");
-        let residence = root.path().join("run").join("agy");
-        std::fs::create_dir_all(&residence).unwrap();
-        std::fs::write(residence.join(RETIRED_RULES_FILE), "old prompt").unwrap();
-        std::fs::write(residence.join("notes.md"), "kept").unwrap();
+        let sessions = root.path().join("sessions");
+        let residence = sessions.join("job");
         let tools_listed = residence.join(TOOLS_LISTED_DIR);
-        std::fs::create_dir_all(&tools_listed).unwrap();
-        std::fs::write(tools_listed.join("earlier-cairn"), "").unwrap();
 
         for _ in 0..2 {
+            for leftover in [
+                "AGENTS.md",
+                ".agents/mcp_config.json",
+                ".agents/hooks.json",
+                "_agents/rules/old.md",
+                ".gemini/config.json",
+                ".tools-listed/earlier-cairn",
+            ] {
+                let path = residence.join(leftover);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "left over").unwrap();
+            }
+
             prepare_legacy_dirs(&home, &residence, Some(root.path())).unwrap();
-            let mode = std::fs::metadata(&home).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
-            let mode = std::fs::metadata(&tools_listed)
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o700);
+            for dir in [&home, &sessions, &residence, &tools_listed] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+            }
             assert_eq!(std::fs::read_dir(&tools_listed).unwrap().count(), 0);
-            assert!(!residence.join(RETIRED_RULES_FILE).exists());
+            let mut held: Vec<_> = std::fs::read_dir(&residence)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            held.sort();
+            assert_eq!(held, [".git", TOOLS_LISTED_DIR]);
             assert_eq!(
                 std::fs::read_to_string(residence.join(".git/HEAD")).unwrap(),
                 "ref: refs/heads/main\n"
             );
             assert!(residence.join(".git/objects").is_dir());
             assert!(residence.join(".git/refs/heads").is_dir());
-            assert_eq!(
-                std::fs::read_to_string(residence.join("notes.md")).unwrap(),
-                "kept"
-            );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_never_stands_in_for_the_launch_folder() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("job")).unwrap();
+        std::fs::write(elsewhere.join("job/kept"), "kept").unwrap();
+
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        symlink(elsewhere.join("job"), sessions.join("job")).unwrap();
+        prepare_residence(&sessions.join("job")).unwrap();
+        assert!(std::fs::symlink_metadata(sessions.join("job"))
+            .unwrap()
+            .is_dir());
+        assert!(
+            elsewhere.join("job/kept").exists(),
+            "the target is untouched"
+        );
+
+        let linked_root = root.path().join("linked");
+        symlink(&elsewhere, &linked_root).unwrap();
+        let refused = prepare_residence(&linked_root.join("job")).unwrap_err();
+        assert!(refused.contains("not a link"), "{refused}");
+        assert!(elsewhere.join("job/kept").exists());
     }
 
     #[cfg(target_os = "macos")]

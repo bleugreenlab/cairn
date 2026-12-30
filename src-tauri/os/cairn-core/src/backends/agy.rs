@@ -194,6 +194,11 @@ impl AgentBackend for AgyBackend {
         );
 
         let scope = crate::callback::run_bearer::BearerScope::Run(run_id.clone());
+        let job_id = run_job_id(AGY_BACKEND_NAME, &run_db, &run_id);
+        let launch_folder =
+            launch_folder(orch, &run_id, job_id.as_deref()).inspect_err(|message| {
+                insert_error_event(orch, &run_id, session_id.as_deref(), message)
+            })?;
 
         let spec = SessionSpec {
             start: config.session_start.clone(),
@@ -201,7 +206,7 @@ impl AgentBackend for AgyBackend {
             effort: config.reasoning_effort.clone(),
             approval: super::approval_mode(config.permissions.fence),
             output_schema: config.output_schema.clone(),
-            cwd: agy_residence(&config.working_dir),
+            cwd: launch_folder,
             env: launch_env(
                 &run_id,
                 config
@@ -218,6 +223,7 @@ impl AgentBackend for AgyBackend {
                 home: agy_home(config.account_id.as_deref()).inspect_err(|message| {
                     insert_error_event(orch, &run_id, session_id.as_deref(), message)
                 })?,
+                working_dir: config.working_dir.clone(),
             }),
         };
 
@@ -512,12 +518,63 @@ pub fn agy_home(account_id: Option<&str>) -> Result<AgyHome, String> {
     })
 }
 
-// WHY: agy resolves .agents from its process directory; keep its files apart from the rest of the residence.
-fn agy_residence(working_dir: &str) -> String {
-    std::path::Path::new(working_dir)
-        .join("agy")
-        .to_string_lossy()
-        .into_owned()
+const EARLIER_PROCESS_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn launch_folder(
+    orch: &Orchestrator,
+    run_id: &str,
+    job_id: Option<&str>,
+) -> Result<String, String> {
+    let job_id = job_id
+        .filter(|job| !job.is_empty())
+        .ok_or_else(|| format!("run {run_id} has no job to start Antigravity for"))?;
+    end_earlier_process(orch, run_id, job_id)?;
+    crate::scratch::agy_session_dir(job_id)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Antigravity requires a UTF-8 launch folder".to_string())
+}
+
+// WHY: preparing the launch folder replaces it whole, which must not happen under a running agy.
+fn end_earlier_process(orch: &Orchestrator, run_id: &str, job_id: &str) -> Result<(), String> {
+    let earlier: Vec<_> = orch
+        .process_state
+        .processes
+        .lock()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .filter(|(id, process)| {
+            id.as_str() != run_id
+                && process.job_id.as_deref() == Some(job_id)
+                && process.backend.as_deref() == Some(AGY_BACKEND_KEY)
+        })
+        .map(|(id, process)| (id.clone(), process.is_warm(), process.child.clone()))
+        .collect();
+    for (earlier_run, warm, child) in earlier {
+        let running = || {
+            child.lock().is_ok_and(|mut child| {
+                child
+                    .as_mut()
+                    .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
+            })
+        };
+        if !running() {
+            continue;
+        }
+        if warm {
+            crate::orchestrator::lifecycle::release_and_stop_process(orch, &earlier_run);
+            let deadline = std::time::Instant::now() + EARLIER_PROCESS_EXIT_BOUND;
+            while running() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        if running() {
+            return Err(format!(
+                "Antigravity is still running for this work (run {earlier_run}), so a new session cannot start yet"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn launch_env(

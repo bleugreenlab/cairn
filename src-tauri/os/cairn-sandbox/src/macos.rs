@@ -2987,7 +2987,13 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         ) {
             return;
         }
-        for subtree in ["rebuilds", "state"] {
+        for subtree in [
+            "rebuilds",
+            "state",
+            "agy-sessions",
+            "agy-home",
+            "agy-profiles",
+        ] {
             floor_refuses_child_writes_under(subtree);
         }
     }

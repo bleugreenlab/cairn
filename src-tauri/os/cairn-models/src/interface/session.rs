@@ -188,12 +188,13 @@ pub enum ProviderSpec {
     Agy(AgySpec),
 }
 
-// WHY: agy writes its rules file and MCP config into the session's cwd, so an agy
-// session's cwd is never a checkout.
+// WHY: agy starts the servers its cwd lists and Cairn replaces that folder at each launch, so an
+// agy session's cwd is never a checkout or the job's own directory, which `working_dir` names.
 #[derive(Debug, Clone)]
 pub struct AgySpec {
     pub instructions: String,
     pub home: AgyHome,
+    pub working_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

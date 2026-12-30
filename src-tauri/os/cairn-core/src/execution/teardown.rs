@@ -1148,7 +1148,8 @@ async fn scratch_owed(
     let (job_ids, _) = issue_targets(db, issue_id).await?;
     if !remove_issue_scratch(orch, issue_id, &job_ids).await {
         return Err(
-            "scratch is not yet removed (a terminal still runs, or a deletion failed)".to_string(),
+            "scratch is not yet removed (a terminal or agent still runs, or a deletion failed)"
+                .to_string(),
         );
     }
     crate::execution::resolution_cleanups::mark_scratch_settled(db, issue_id, generation)
@@ -1174,10 +1175,7 @@ async fn remove_issue_scratch(orch: &Orchestrator, issue_id: &str, job_ids: &[St
     if has_terminals {
         return false;
     }
-    let mut removed = true;
-    for job_id in job_ids {
-        removed &= crate::scratch::remove_job_scratch_dir(job_id);
-    }
+    let removed = crate::scratch::residences::remove_for_jobs(orch, job_ids.to_vec()).await;
     crate::node_scratch::lifecycle::close_for_issue(orch, issue_id).await;
     removed
 }
@@ -1945,9 +1943,7 @@ pub async fn cleanup_project_jobs(orch: &Orchestrator, project_id: &str) -> Resu
         }
     }
     kill_repls_for_jobs(orch, &job_ids).await;
-    for job_id in &job_ids {
-        crate::scratch::remove_job_scratch_dir(job_id);
-    }
+    crate::scratch::residences::remove_for_jobs(orch, job_ids).await;
     crate::node_scratch::lifecycle::close_for_project(orch, project_id).await;
     Ok(())
 }

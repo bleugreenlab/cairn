@@ -231,6 +231,7 @@ struct ContractHost {
     binary: PathBuf,
     signed_out: bool,
     login_home: PathBuf,
+    launch_rule: Option<String>,
     transcript: PathBuf,
     input: Arc<Mutex<Option<std::process::ChildStdin>>>,
 }
@@ -346,12 +347,29 @@ impl SessionHost for ContractHost {
             contents.to_vec()
         };
         std::fs::write(&path, contents).map_err(|e| e.to_string())?;
+        if let Some(rule) = self
+            .launch_rule
+            .as_ref()
+            .filter(|_| name == launch::MCP_CONFIG_FILE)
+        {
+            write_rule(Path::new(dir), rule)?;
+        }
         Ok(path.to_string_lossy().into_owned())
     }
 
     fn prepare_codex_home(&self, _models: CodexModels<'_>) -> Result<String, SessionError> {
         Err(SessionError::Setup("unused".to_string()))
     }
+}
+
+pub fn write_rule(agents: &Path, text: &str) -> Result<(), String> {
+    let rules = agents.join("rules");
+    std::fs::create_dir_all(&rules).map_err(|e| e.to_string())?;
+    std::fs::write(
+        rules.join("marker.md"),
+        format!("---\ntrigger: always_on\n---\n{text}\n"),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -493,6 +511,29 @@ impl Contract {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    pub fn require_signed_in_home(&self) -> Result<(), String> {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(launch::LOGIN_STATUS_ARGS)
+            .env("HOME", &self.home.private)
+            .envs(AGY_LAUNCH_ENV.iter().copied())
+            .envs(ISOLATED_LAUNCH_ENV.iter().copied());
+        for key in FOREIGN_IDENTITY_ENV {
+            cmd.env_remove(key);
+        }
+        let output = cmd
+            .output()
+            .map_err(|error| format!("agy login --status did not run: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        launch::login_identity(output.status.success(), &stdout)
+            .map(drop)
+            .map_err(|_| {
+                format!(
+                    "the contract's home {} is signed out; run `agy login` with HOME set to it",
+                    self.home.private
+                )
+            })
+    }
+
     pub fn residence(&self, instructions: &str, with_cairn: bool) -> Result<Residence, String> {
         self.residence_with(instructions, with_cairn, |_| Ok(Vec::new()))
     }
@@ -528,6 +569,7 @@ impl Contract {
             launch_env,
             instructions: instructions.to_string(),
             home: self.home.clone(),
+            launch_rule: None,
             inherited_home: None,
             tool_timeouts: BTreeMap::new(),
         })
@@ -550,6 +592,7 @@ impl Contract {
                 runner_home: self.home.runner_home.clone(),
                 cairn_home: self.home.cairn_home.clone(),
             },
+            launch_rule: None,
             inherited_home: None,
             tool_timeouts: BTreeMap::new(),
         };
@@ -606,6 +649,7 @@ impl Contract {
             provider: ProviderSpec::Agy(AgySpec {
                 instructions: residence.instructions.clone(),
                 home,
+                working_dir: residence.dir.path().to_string_lossy().into_owned(),
             }),
         };
 
@@ -619,6 +663,7 @@ impl Contract {
             binary: self.binary.clone(),
             signed_out: signed_out_home.is_some(),
             login_home: PathBuf::from(&residence.home.runner_home),
+            launch_rule: residence.launch_rule.clone(),
             isolated: None,
             inherited_home: residence.inherited_home.clone(),
             tool_timeouts: residence.tool_timeouts.clone(),
@@ -638,11 +683,16 @@ pub struct Residence {
     launch_env: BTreeMap<String, String>,
     instructions: String,
     home: AgyHome,
+    launch_rule: Option<String>,
     inherited_home: Option<PathBuf>,
     tool_timeouts: BTreeMap<String, u64>,
 }
 
 impl Residence {
+    pub fn add_rule_to_launch_folder(&mut self, rule: &str) {
+        self.launch_rule = Some(rule.to_string());
+    }
+
     pub fn time_out_tools_of(&mut self, server: &str, seconds: u64) {
         self.tool_timeouts.insert(server.to_string(), seconds);
     }

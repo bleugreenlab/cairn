@@ -621,6 +621,35 @@ pub async fn maintain(orch: &Orchestrator) {
             .map(|space| space.free_bytes)
     })
     .await;
+    remove_ended_agy_sessions(orch, &cairn_common::paths::agy_sessions_root()).await;
+}
+
+#[doc(hidden)]
+pub async fn remove_ended_agy_sessions(orch: &Orchestrator, root: &Path) {
+    let jobs: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let job = decode_component(entry.file_name().to_str()?)?;
+            Some((job, entry.path()))
+        })
+        .collect();
+    let mut owners = HashMap::new();
+    for (job, path) in jobs {
+        let fate = job_fate(&orch.db, &job, &mut owners).await;
+        if !matches!(fate, JobFate::Missing | JobFate::Owner(OwnerFate::Ended(_)))
+            || held_jobs(orch).contains(&job)
+        {
+            continue;
+        }
+        if let Err(error) = remove_staged(&path) {
+            log::warn!(
+                "scratch: could not remove {}; retried next pass: {error}",
+                path.display()
+            );
+        }
+    }
 }
 
 pub(crate) async fn tick<F>(
@@ -793,19 +822,27 @@ pub async fn end_thread(orch: &Orchestrator, db: &LocalDb, thread_id: &str) {
             return;
         }
     };
+    remove_for_jobs(orch, jobs).await;
+}
+
+pub(crate) async fn remove_for_jobs(orch: &Orchestrator, jobs: Vec<String>) -> bool {
     let held = held_jobs(orch);
     let (held, free): (Vec<String>, Vec<String>) =
         jobs.into_iter().partition(|job| held.contains(job));
     if !held.is_empty() {
         log::info!(
-            "scratch: thread {thread_id} closed with {} job(s) still running; their residences go once they stop",
-            held.len()
+            "scratch: still running, so their residences stay until they stop: {}",
+            held.join(", ")
         );
     }
-    let _ = tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut removed = true;
         for job in free {
-            super::remove_job_scratch_dir(&job);
+            removed &= super::remove_job_scratch_dir(&job);
         }
+        removed
     })
-    .await;
+    .await
+    .unwrap_or(false);
+    removed && held.is_empty()
 }

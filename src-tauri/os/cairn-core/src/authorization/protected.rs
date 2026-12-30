@@ -31,6 +31,20 @@ fn is_start_state_path(candidate: &Path, config_dir: &Path) -> bool {
         .names_start_state(candidate)
 }
 
+pub const AGY_STATE_REFUSAL: &str = concat!(
+    "Denied: Antigravity runs outside the sandbox and starts what its own folders list ",
+    "(agy-sessions, agy-home and agy-profiles in a Cairn home), so a change there could start a ",
+    "program with the operator's access. Cairn writes them itself at each launch. ",
+    "No permission answer, approved fence crossing, or allowAll changes this protection. ",
+    "Write your own files under `$TMPDIR` instead."
+);
+
+fn is_agy_state_path(candidate: &Path, config_dir: &Path) -> bool {
+    cairn_sandbox::OperatorCredentialFloor::for_this_machine()
+        .with_home(config_dir)
+        .names_agy_state(candidate)
+}
+
 pub const BROKERED_ONLY_REFUSAL: &str = concat!(
     "Denied: the workspace configuration document (~/.cairn/settings.yaml) cannot be written ",
     "directly, because its contents decide what every future agent in this workspace can do and ",
@@ -210,6 +224,9 @@ pub fn denied_path_refusal(config_dir: &Path, path: &Path) -> Option<&'static st
     }
     if is_start_state_path(path, config_dir) {
         return Some(START_STATE_REFUSAL);
+    }
+    if is_agy_state_path(path, config_dir) {
+        return Some(AGY_STATE_REFUSAL);
     }
     if is_workspace_settings_path(path, config_dir) {
         return Some(BROKERED_ONLY_REFUSAL);
@@ -398,6 +415,79 @@ mod tests {
                 denied_path_refusal(&config, &alias.join("absent.json")),
                 Some(REBUILD_STATE_REFUSAL)
             );
+        }
+    }
+
+    #[test]
+    fn agys_folders_are_refused_in_every_home_and_ordinary_edits_are_not() {
+        use crate::callback::types::{ChangeItem, ChangeMode};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("override-home");
+        let job = config.join("scratch/job");
+        std::fs::create_dir_all(&job).unwrap();
+        let os_home = cairn_common::paths::os_home_dir().expect("an OS home");
+        let refusal = |target: String, mode: ChangeMode| {
+            let item = ChangeItem {
+                target,
+                mode,
+                payload: Some(serde_json::json!({"content": "x"})),
+            };
+            structured_change_refusal(&config, &job, &item)
+        };
+        for home in [
+            config.clone(),
+            os_home.join(".cairn"),
+            os_home.join(".cairn-dev-agent-cairn-1-builder-0"),
+        ] {
+            for path in [
+                "agy-sessions/job/.agents/mcp_config.json",
+                "agy-home/.gemini/config/hooks.json",
+                "agy-profiles/acc/.gemini/config/mcp_config.json",
+            ] {
+                for mode in [
+                    ChangeMode::Create,
+                    ChangeMode::Replace,
+                    ChangeMode::Append,
+                    ChangeMode::Patch,
+                    ChangeMode::Delete,
+                ] {
+                    let target = format!("file:{}", home.join(path).display());
+                    assert_eq!(
+                        refusal(target.clone(), mode).as_deref(),
+                        Some(AGY_STATE_REFUSAL),
+                        "{target}"
+                    );
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let sessions = config.join("agy-sessions/job");
+            std::fs::create_dir_all(&sessions).unwrap();
+            std::os::unix::fs::symlink(&sessions, job.join("alias")).unwrap();
+            assert_eq!(
+                refusal(
+                    format!("file:{}", job.join("alias/new.json").display()),
+                    ChangeMode::Create
+                )
+                .as_deref(),
+                Some(AGY_STATE_REFUSAL)
+            );
+        }
+        assert_eq!(
+            refusal(
+                "file:../../agy-sessions/job/new.json".to_string(),
+                ChangeMode::Create
+            )
+            .as_deref(),
+            Some(AGY_STATE_REFUSAL),
+            "a relative path that climbs out of the job's directory"
+        );
+        for ordinary in [
+            "file:src/lib.rs".to_string(),
+            format!("file:{}", job.join("notes.md").display()),
+        ] {
+            assert_eq!(refusal(ordinary, ChangeMode::Create), None);
         }
     }
 

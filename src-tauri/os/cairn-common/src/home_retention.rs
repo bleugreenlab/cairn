@@ -237,7 +237,17 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         enforcer: "scripts/setup-cross-linux.sh replaces the pinned Zig toolchain, wrappers, and per-architecture sysroots",
     }),
     dir(
-        "agy-profiles",
+        crate::paths::AGY_SESSIONS_DIR,
+        "cairn-models session::agy::launch::prepare_residence",
+        "models",
+        Lifecycle {
+            keyed_on: "the job whose Antigravity session starts there",
+            enforcer: "cairn-core scratch::residences remove_for_jobs at teardown and \
+                       remove_ended_agy_sessions on each maintenance pass",
+        },
+    ),
+    dir(
+        crate::paths::AGY_PROFILES_DIR,
         "cairn-models session::agy::launch::create_isolated_home",
         "models",
         Lifecycle {

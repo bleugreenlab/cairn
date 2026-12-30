@@ -632,9 +632,10 @@ async fn async_main() -> Result<()> {
     }
 
     let callback_url = env::var("CAIRN_CALLBACK_URL").unwrap_or_else(|_| default_callback_url());
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+    let cwd = reported_cwd(
+        env::var(cairn_common::mcp_readiness::SESSION_CWD_ENV).ok(),
+        env::current_dir().ok(),
+    );
     let run_id = env::var("CAIRN_RUN_ID").ok();
     let socket = http_sink::callback_socket();
     let home_uri = env::var("CAIRN_HOME_URI").ok().and_then(|uri| {
@@ -681,4 +682,29 @@ async fn async_main() -> Result<()> {
     server.waiting().await?;
 
     Ok(())
+}
+
+fn reported_cwd(session: Option<String>, process: Option<std::path::PathBuf>) -> String {
+    session
+        .filter(|cwd| !cwd.is_empty())
+        .or_else(|| process.map(|cwd| cwd.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod reported_cwd_tests {
+    use super::reported_cwd;
+
+    #[test]
+    fn the_sessions_directory_wins_over_the_folder_the_server_was_started_in() {
+        let process = || Some(std::path::PathBuf::from("/home/agy-sessions/job"));
+        assert_eq!(
+            reported_cwd(Some("/home/scratch/job".into()), process()),
+            "/home/scratch/job"
+        );
+        for unset in [None, Some(String::new())] {
+            assert_eq!(reported_cwd(unset, process()), "/home/agy-sessions/job");
+        }
+        assert_eq!(reported_cwd(None, None), "unknown");
+    }
 }

@@ -700,6 +700,36 @@ mod tests {
     }
 
     #[test]
+    fn a_job_directory_grant_never_reaches_agys_folders_live() {
+        let home = tempfile::tempdir().unwrap();
+        let job = home.path().join("scratch/job");
+        let tmpdir = home.path().join("replica");
+        for dir in [&job, &tmpdir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut policy = SandboxPolicy::for_run(&job, &[], Vec::new());
+        policy.grant_tmpdir(&tmpdir);
+        let touch = |path: &Path| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", &format!(": > '{}'", path.display())]);
+            install_pre_exec(&mut command, &policy).unwrap();
+            command.output().unwrap()
+        };
+        assert!(touch(&job.join("ordinary")).status.success());
+        assert!(touch(&tmpdir.join("ordinary")).status.success());
+        for folder in ["agy-sessions/job", "agy-home", "agy-profiles/acc"] {
+            let folder = home.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::os::unix::fs::symlink(&folder, job.join("alias")).unwrap();
+            for path in [folder.join("new.json"), job.join("alias/new.json")] {
+                assert!(!touch(&path).status.success(), "{}", path.display());
+            }
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+            std::fs::remove_file(job.join("alias")).unwrap();
+        }
+    }
+
+    #[test]
     fn a_default_policy_writes_its_tmpdir_and_no_host_temp_live() {
         let wt = tempfile::tempdir().unwrap();
         let base = tempfile::tempdir().unwrap();

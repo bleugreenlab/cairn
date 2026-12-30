@@ -2127,6 +2127,16 @@ mod in_sandbox_write_tests {
     }
 
     #[test]
+    fn agys_launch_folder_is_not_in_sandbox_even_as_the_reported_cwd() {
+        let home = cairn_common::paths::cairn_home();
+        let launch = home.join(cairn_common::paths::AGY_SESSIONS_DIR).join("job");
+        for cwd in [launch.clone(), home.join("scratch").join("job")] {
+            let roots = in_sandbox_write_roots(&cwd);
+            assert!(!path_within_any(&launch.join("x"), &roots), "{roots:?}");
+        }
+    }
+
+    #[test]
     fn a_jobs_own_scratch_dir_is_in_sandbox_and_its_siblings_are_not() {
         let root = cairn_common::scratch::scratch_root();
         let own = root.join(format!("P.1.1.builder-{}", uuid::Uuid::new_v4().simple()));

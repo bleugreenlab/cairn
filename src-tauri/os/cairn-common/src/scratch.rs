@@ -19,6 +19,10 @@ pub mod testing {
 
     pub(super) static PINNED_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
+    pub fn pinned_home() -> Option<PathBuf> {
+        PINNED_ROOT.get()?.parent().map(PathBuf::from)
+    }
+
     pub fn pin_private_root() -> PathBuf {
         PINNED_ROOT
             .get_or_init(|| {

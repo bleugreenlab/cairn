@@ -875,6 +875,22 @@ async fn seed_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
         .unwrap();
 }
 
+async fn give_run_a_job(orch: &Orchestrator, run_id: &str) {
+    orch.db
+        .local
+        .execute_script(format!(
+            "INSERT INTO workspaces(id, name, created_at, updated_at)
+               VALUES ('ws-{run_id}', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('proj-{run_id}', 'ws-{run_id}', 'P', 'pjob', '/tmp/pjob', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES ('job-{run_id}', 'proj-{run_id}', 'running', 1, 1);
+             UPDATE runs SET job_id = 'job-{run_id}' WHERE id = '{run_id}';"
+        ))
+        .await
+        .unwrap();
+}
+
 async fn stored_text(orch: &Orchestrator) -> String {
     orch.db
         .local
@@ -952,6 +968,9 @@ async fn every_catalog_provider_launches_through_the_facet() {
         }
 
         seed_run(&orch, &run_id, &session_id).await;
+        if key == "agy" {
+            give_run_a_job(&orch, &run_id).await;
+        }
         let backend = backend_for_name(Some(key));
         let (launch_orch, launch_config, launch_key) = (
             orch.clone(),

@@ -66,6 +66,7 @@ fn isolated_home_contract() {
             binary: binary.clone(),
             signed_out: false,
             login_home: PathBuf::new(),
+            launch_rule: None,
             transcript: root.path().join(format!("frames-{number}.jsonl")),
             input: Arc::new(Mutex::new(None)),
             inherited_home: None,
@@ -98,6 +99,7 @@ fn isolated_home_contract() {
             provider: ProviderSpec::Agy(AgySpec {
                 instructions: "Fixture instructions".into(),
                 home,
+                working_dir: "/fixture/job".into(),
             }),
         };
         let result = AgyCli.open(&host, spec);
@@ -128,6 +130,10 @@ fn isolated_home_contract() {
             let env = &config["mcpServers"]["cairn"]["env"];
             assert_eq!(env["HOME"], runner_home.to_str().unwrap());
             assert_eq!(env["CAIRN_HOME"], cairn_home.to_str().unwrap());
+            assert_eq!(
+                env[cairn_common::mcp_readiness::SESSION_CWD_ENV],
+                "/fixture/job"
+            );
         }
     }
 }

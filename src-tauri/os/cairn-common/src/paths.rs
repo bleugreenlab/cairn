@@ -103,6 +103,19 @@ pub fn agy_home() -> PathBuf {
     cairn_home().join(AGY_HOME_DIR)
 }
 
+pub const AGY_PROFILES_DIR: &str = "agy-profiles";
+pub const AGY_SESSIONS_DIR: &str = "agy-sessions";
+
+// WHY: agy runs unconfined and starts whatever its launch folder lists, so the folder must stay
+// outside every directory an agent may write, its own scratch included.
+pub fn agy_sessions_root() -> PathBuf {
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(home) = crate::scratch::testing::pinned_home() {
+        return home.join(AGY_SESSIONS_DIR);
+    }
+    cairn_home().join(AGY_SESSIONS_DIR)
+}
+
 pub fn parse_agy_account_id(account_id: &str) -> Option<uuid::Uuid> {
     let encoded = account_id.strip_prefix("acc_")?;
     let id = uuid::Uuid::parse_str(encoded).ok()?;
@@ -111,7 +124,7 @@ pub fn parse_agy_account_id(account_id: &str) -> Option<uuid::Uuid> {
 
 pub fn agy_profile_home(account_id: uuid::Uuid) -> PathBuf {
     cairn_home()
-        .join("agy-profiles")
+        .join(AGY_PROFILES_DIR)
         .join(account_id.to_string())
 }
 

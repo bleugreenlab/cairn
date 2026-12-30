@@ -217,10 +217,8 @@ impl SessionHost for AcpPipeHost {
             .unwrap_or_else(|| "/nonexistent/acp-pipe/agy".to_string()))
     }
     fn prepare_agy(&self, _home: &str, residence: &str) -> Result<(), SessionError> {
-        cairn_models::session::agy::launch::prepare_tools_listed_dir(std::path::Path::new(
-            residence,
-        ))
-        .map_err(SessionError::Setup)
+        cairn_models::session::agy::launch::prepare_residence(std::path::Path::new(residence))
+            .map_err(SessionError::Setup)
     }
     fn prepare_isolated_agy(
         &self,

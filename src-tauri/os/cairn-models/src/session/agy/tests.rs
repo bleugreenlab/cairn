@@ -342,6 +342,7 @@ fn spec_in(start: SessionStart, residence: &str) -> SessionSpec {
                 runner_home: "/Users/o".to_string(),
                 cairn_home: "/Users/o/.cairn".to_string(),
             },
+            working_dir: "/Users/o/.cairn/scratch/job".to_string(),
         }),
     }
 }

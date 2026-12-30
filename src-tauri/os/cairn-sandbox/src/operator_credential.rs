@@ -12,6 +12,11 @@ pub(crate) const ENROLLED_CLIENT_DIR: &str = "clients";
 const DEV_INSTANCE_HOME_PREFIX: &str = ".cairn-dev-";
 const REBUILD_STATE_DIR: &str = "rebuilds";
 const START_STATE_DIR: &str = "state";
+const AGY_STATE_DIRS: [&str; 3] = [
+    cairn_common::paths::AGY_SESSIONS_DIR,
+    cairn_common::paths::AGY_HOME_DIR,
+    cairn_common::paths::AGY_PROFILES_DIR,
+];
 
 // WHY: Seatbelt regexes have no lookahead, so the dev-instance exclusion is spelled out.
 #[cfg(any(test, target_os = "macos"))]
@@ -340,6 +345,12 @@ impl OperatorCredentialFloor {
         self.names_home_subtree(path, START_STATE_DIR)
     }
 
+    pub fn names_agy_state(&self, path: &Path) -> bool {
+        AGY_STATE_DIRS
+            .iter()
+            .any(|subtree| self.names_home_subtree(path, subtree))
+    }
+
     fn names_home_subtree(&self, path: &Path, subtree: &str) -> bool {
         let relocated = self.relocated_subtree_roots(subtree);
         [resolve(path), lexically_normalize(path)]
@@ -427,6 +438,12 @@ impl OperatorCredentialFloor {
             ),
         ]
         .into_iter()
+        .chain(AGY_STATE_DIRS.map(|subtree| {
+            (
+                subtree,
+                "agy state: non-grantable settings of an unconfined process",
+            )
+        }))
         .map(|(subtree, what)| {
             let (roots, ancestors) = self.home_subtree_sbpl_filters(subtree);
             if roots.is_empty() {
@@ -1447,6 +1464,12 @@ mod tests {
                 assert!(!floor.names_rebuild_state(&home.join(suffix)));
             }
             assert!(!floor.names_start_state(&home.join("state-backup/move.json")));
+            for folder in ["agy-sessions", "agy-home", "agy-profiles"] {
+                assert!(floor.names_agy_state(&home.join(folder)));
+                assert!(floor.names_agy_state(&home.join(folder).join("job/.agents/x")));
+                assert!(!floor.names_agy_state(&home.join(format!("{folder}-notes/x"))));
+            }
+            assert!(!floor.names_agy_state(&home.join("scratch/job/agy/x")));
         }
         let root = os_home.join(".cairn/rebuilds");
         std::fs::create_dir_all(&root).unwrap();

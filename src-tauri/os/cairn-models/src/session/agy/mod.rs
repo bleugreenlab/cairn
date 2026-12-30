@@ -121,6 +121,7 @@ impl AgyCli {
             servers,
             &spec.env,
             &agy.home,
+            &agy.working_dir,
             &tools_listed,
         )?;
         let mut config = SpawnConfig::new(cli_path)

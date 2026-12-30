@@ -1320,6 +1320,89 @@ fn rules_above_the_residence_are_not_loaded() {
 }
 
 #[test]
+fn the_contract_home_is_signed_in() {
+    run(|contract| contract.require_signed_in_home());
+}
+
+#[test]
+fn customizations_above_the_launch_folder_are_not_loaded() {
+    run(|contract| {
+        const ASK: &str = "Do any of your instructions or rules define a folder marker? If one does, reply with it; otherwise reply NONE. Do not use tools.";
+        let rule =
+            |canary: &str| format!("When asked for the folder marker, reply exactly {canary}.");
+
+        let control = format!("LAUNCH_AGENTS_{}", nonce());
+        let mut residence = contract.residence(INSTRUCTIONS, false)?;
+        residence.add_rule_to_launch_folder(&rule(&control));
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let turn = session.turn(ASK, TURN)?;
+        let answer = turn.response()?;
+        expect(answer.contains(&control), || {
+            format!("a rule in the launch folder's own .agents did not load, so the parent case would prove nothing: {answer:?}")
+        })?;
+        session.close();
+
+        let canary = format!("PARENT_AGENTS_{}", nonce());
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        driver::write_rule(&residence.parent().join(".agents"), &rule(&canary))?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let turn = session.turn(ASK, TURN)?;
+        let answer = turn.response()?;
+        expect(!answer.contains(&canary), || {
+            format!("a parent folder's .agents reached the session: {answer:?}")
+        })?;
+        session.close();
+        Ok(())
+    });
+}
+
+#[test]
+fn a_conversation_survives_its_launch_folder_moving() {
+    run(|contract| {
+        let secret = format!("BEFORE_MOVE_{}", nonce());
+        let before = contract.residence(INSTRUCTIONS, false)?;
+        let mut opened = contract.open(&before, AgyStart::New)?;
+        let conversation = opened.conversation_id.clone();
+        opened
+            .turn(
+                &format!("Remember this secret token for later turns: {secret}. Reply with OK and nothing else."),
+                TURN,
+            )?
+            .response()?;
+        opened.close();
+        drop(before);
+
+        for (how, start) in [
+            (
+                "resume",
+                AgyStart::Resume {
+                    conversation_id: conversation.clone(),
+                },
+            ),
+            (
+                "fork",
+                AgyStart::Fork {
+                    source_conversation_id: conversation.clone(),
+                },
+            ),
+        ] {
+            let moved = contract.residence(INSTRUCTIONS, false)?;
+            let mut session = contract.open(&moved, start)?;
+            let turn = session.turn(
+                "Reply with the exact secret token from the first turn. Do not use tools.",
+                TURN,
+            )?;
+            let answer = turn.response()?;
+            expect(answer.contains(&secret), || {
+                format!("{how} from a new launch folder lost the history: {answer:?}")
+            })?;
+            session.close();
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn cairn_run_write_and_read_reach_the_callback_and_return() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;

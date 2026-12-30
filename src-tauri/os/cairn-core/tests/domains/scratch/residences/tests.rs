@@ -799,3 +799,156 @@ async fn resolving_an_issue_removes_its_residences_and_marks_its_replicas() {
     assert!(world.closed(&scratch).await);
     assert_eq!(world.replicas(&scratch).await, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_antigravity_launch_folder_goes_with_its_job() {
+    let world = world().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let [live, ended, held, missing, torn] =
+        ["live", "ended", "held", "missing", "torn"].map(|name| format!("{name}-{suffix}"));
+    world
+        .orch
+        .db
+        .local
+        .execute_script(format!(
+            "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('open-{suffix}', 'p', 'open-{suffix}', 'active', 'none', 1, 1),
+                      ('closed-{suffix}', 'p', 'closed-{suffix}', 'closed', 'none', 1, 1);
+             INSERT INTO jobs(id, project_id, thread_id, node_name, status, uri_segment, created_at, updated_at)
+               VALUES ('{live}', 'p', 'open-{suffix}', 'Thread', 'idle', 'live', 1, 1),
+                      ('{ended}', 'p', 'closed-{suffix}', 'Thread', 'idle', 'ended', 1, 1),
+                      ('{held}', 'p', 'closed-{suffix}', 'Task', 'running', 'held', 1, 1);"
+        ))
+        .await
+        .unwrap();
+    let root = world.temp.path().join("agy-sessions");
+    let [live, ended, held_folder, missing] = [&live, &ended, &held, &missing].map(|job| {
+        let folder = root.join(encode_component(job));
+        std::fs::create_dir_all(folder.join(".agents")).unwrap();
+        folder
+    });
+    world.hold("run-held", &held);
+
+    remove_ended_agy_sessions(&world.orch, &root).await;
+
+    assert!(live.exists());
+    assert!(held_folder.exists(), "a live process keeps its folder");
+    assert!(!ended.exists());
+    assert!(!missing.exists());
+
+    world.release("run-held");
+    remove_ended_agy_sessions(&world.orch, &root).await;
+    assert!(!held_folder.exists(), "the folder goes once it stops");
+
+    let folder = launch_folder(&torn);
+    assert!(cairn_core::scratch::remove_job_scratch_dir(&torn));
+    assert!(!folder.exists());
+}
+
+fn launch_folder(job: &str) -> PathBuf {
+    let folder = cairn_core::scratch::agy_session_dir(job);
+    std::fs::create_dir_all(folder.join(".agents")).unwrap();
+    folder
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_project_keeps_the_launch_folder_of_a_process_that_would_not_stop() {
+    use cairn_core::internal::agent_process::process::ProcessAdmissionClaim;
+    let world = world().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let [project, stuck, idle, run] =
+        ["project", "stuck", "idle", "run"].map(|name| format!("{name}-{suffix}"));
+    world
+        .orch
+        .db
+        .local
+        .execute_script(format!(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('{project}', 'default', 'Deleted', 'del', '/tmp/del', 1, 1);
+             INSERT INTO jobs(id, project_id, node_name, status, uri_segment, created_at, updated_at)
+               VALUES ('{stuck}', '{project}', 'builder', 'running', 'stuck', 1, 1),
+                      ('{idle}', '{project}', 'builder', 'complete', 'idle', 1, 1);
+             INSERT INTO runs(id, job_id, project_id, status, created_at, updated_at)
+               VALUES ('{run}', '{stuck}', '{project}', 'live', 1, 1);
+             INSERT INTO runtime_admission_requests(request_id, workspace_key, resource_lane, launch_key, claim_json, priority, enqueue_seq, state, lease_owner, lease_generation, lease_expires_at, created_at, updated_at)
+               VALUES ('request-{suffix}', 'private-runtime', 'agy', 'ordinary:{run}', '{{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}}', 0, 1, 'active', 'owner', 7, 9999999999, 1, 1);"
+        ))
+        .await
+        .unwrap();
+    world
+        .orch
+        .db
+        .local
+        .execute_batch(
+            "CREATE TRIGGER refuse_releases BEFORE UPDATE ON runtime_admission_requests
+             WHEN NEW.state = 'released'
+             BEGIN SELECT RAISE(ABORT, 'no releases'); END",
+        )
+        .await
+        .unwrap();
+    world.orch.process_state.prepare_admission_claim(
+        run.clone(),
+        ProcessAdmissionClaim {
+            request_id: format!("request-{suffix}"),
+            workspace_key: "private-runtime".into(),
+            launch_key: format!("ordinary:{run}"),
+            owner: "owner".into(),
+            generation: 7,
+        },
+    );
+    world
+        .orch
+        .process_state
+        .register_process(run.clone(), RunHandle::test_handle(None, Some(&stuck)))
+        .unwrap();
+    let [stuck_folder, idle_folder] = [&stuck, &idle].map(|job| launch_folder(job));
+
+    cairn_core::execution::teardown::cleanup_project_jobs(&world.orch, &project)
+        .await
+        .unwrap();
+
+    assert!(
+        world.orch.process_state.live_job_ids().contains(&stuck),
+        "the stop failed, so the process is still there"
+    );
+    assert!(stuck_folder.exists());
+    assert!(!idle_folder.exists());
+    cairn_core::scratch::remove_job_scratch_dir(&stuck);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_an_issue_keeps_the_launch_folder_of_a_live_process() {
+    let world = world().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let [issue, live, idle] = ["issue", "live", "idle"].map(|name| format!("{name}-{suffix}"));
+    world
+        .orch
+        .db
+        .local
+        .execute_script(format!(
+            "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
+               VALUES ('{issue}', 'p', 9, 'Deleted', 'active', 'none', 1, 1);
+             INSERT INTO jobs(id, project_id, issue_id, node_name, status, uri_segment, created_at, updated_at)
+               VALUES ('{live}', 'p', '{issue}', 'builder', 'running', 'live', 1, 1),
+                      ('{idle}', 'p', '{issue}', 'builder', 'complete', 'idle', 1, 1);"
+        ))
+        .await
+        .unwrap();
+    world.hold("run-live", &live);
+    let [live_folder, idle_folder] = [&live, &idle].map(|job| launch_folder(job));
+    let delete = || {
+        cairn_core::execution::teardown::cleanup_issue_jobs(
+            &world.orch,
+            cairn_core::execution::teardown::TeardownScope::DeletedIssue(issue.clone()),
+            cairn_core::execution::teardown::TeardownReason::Discarded,
+        )
+    };
+
+    delete().await.unwrap();
+    assert!(live_folder.exists());
+    assert!(!idle_folder.exists());
+
+    world.release("run-live");
+    delete().await.unwrap();
+    assert!(!live_folder.exists());
+}
