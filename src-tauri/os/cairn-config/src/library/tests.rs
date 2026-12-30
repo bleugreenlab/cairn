@@ -257,6 +257,28 @@ fn the_registry_supplies_trust_and_an_unknown_path_is_untrusted() {
 }
 
 #[test]
+fn a_refresh_that_began_earlier_never_replaces_a_later_one_from_the_same_source() {
+    let f = Fixture::new();
+    let source = f.project.to_string_lossy().into_owned();
+    let land = |source: &str, turn, trust| {
+        trust::replace_all(
+            source,
+            turn,
+            [(f.project.clone(), "demo".to_string(), trust)],
+        )
+    };
+    let (first, second) = (trust::RefreshTurn::take(), trust::RefreshTurn::take());
+
+    land(&source, second, ProjectTrust::Untrusted);
+    land(&source, first, ProjectTrust::Trusted);
+    assert!(!trust::is_trusted(&f.project));
+
+    land("another database", first, ProjectTrust::Trusted);
+    assert!(trust::is_trusted(&f.project));
+    trust::remove(&f.project);
+}
+
+#[test]
 fn committed_project_definitions_do_not_consult_checkout_or_grant_it_trust() {
     let f = Fixture::new();
     let committed = f._temp.path().join("committed");

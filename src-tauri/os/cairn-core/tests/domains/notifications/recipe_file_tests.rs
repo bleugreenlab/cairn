@@ -178,6 +178,25 @@ async fn an_upgrade_names_each_scopes_recipe_files_once_and_touches_none() {
     assert!(untrusted.join(".cairn/recipes/planted.yaml").exists());
 }
 
+#[tokio::test]
+async fn an_upgrade_finishes_while_the_boot_trust_load_is_stopped_on_the_blocked_runtime() {
+    use cairn_core::projects::library_trust::{refresh_pause, registry_source};
+
+    let fx = install("recipe-file-notice-boot-load").await;
+    let (read, _go) = refresh_pause::install(&registry_source(&fx.db));
+    read.await.unwrap();
+
+    let (finished, has_finished) = std::sync::mpsc::channel();
+    let orch = fx.orch.clone();
+    std::thread::spawn(move || finished.send(orch.migrate_role_model_pins()));
+    // WHY: a blocking wait, so this runtime's only thread cannot run the boot load meanwhile.
+    has_finished
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the upgrade waited on the boot trust load")
+        .unwrap();
+    assert!(fx.orch.config_dir.join(MARKER).exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_linked_recipe_file_or_folder_is_named_but_never_followed() {

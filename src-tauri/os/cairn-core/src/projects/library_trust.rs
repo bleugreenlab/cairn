@@ -194,6 +194,29 @@ async fn delete_rows(db: &LocalDb, project_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+// WHY: a later refresh may already have published this row as trusted, so it is deleted only while
+// the project is still where this refresh saw it. A project that moves after that is refreshed again.
+async fn clear_moved(
+    db: &LocalDb,
+    record: &TrustRecord,
+    seen_at: Option<&str>,
+) -> Result<bool, String> {
+    let cleared = db
+        .execute(
+            "DELETE FROM project_library_trust
+              WHERE project_id = ?1 AND project_path = ?2
+                AND COALESCE((SELECT repo_path FROM projects WHERE id = ?1), '') = ?3",
+            (
+                record.project_id.as_str(),
+                record.project_path.as_str(),
+                seen_at.unwrap_or_default(),
+            ),
+        )
+        .await
+        .map_err(|error| format!("clear project library trust: {error}"))?;
+    Ok(cleared > 0)
+}
+
 async fn checkouts(db: &LocalDb) -> Result<BTreeMap<String, (String, String)>, String> {
     let local = db
         .query_all("SELECT id, key, repo_path FROM projects", (), |row| {
@@ -213,9 +236,6 @@ fn current_path(project_id: &str, local: &BTreeMap<String, (String, String)>) ->
 }
 
 #[doc(hidden)]
-pub static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[doc(hidden)]
 pub fn registry_source(db: &LocalDb) -> String {
     format!("{:p}", db as *const LocalDb)
 }
@@ -226,17 +246,24 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
 
 async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(), String> {
     let source = registry_source(db);
-    #[cfg(any(test, feature = "test-utils"))]
-    refresh_pause::arrive(&source);
-    // WHY: Serialize from the first read through registry replacement so a stale refresh cannot overwrite a revocation.
-    let _serialized = REFRESH.lock().await;
+    // WHY: overlapping refreshes are ordered by turn, never by a lock held across these awaits. A
+    // caller can block the only thread of the runtime the boot refresh runs on and then refresh
+    // through the database bridge, where it would wait on a holder that cannot run.
+    let turn = library::trust::RefreshTurn::take();
+    // WHY: trust rows are read before checkouts, or trust granted for a new checkout between the
+    // two reads would look like the trust of a moved one.
+    let records = load_all(db).await?;
     let local = checkouts(db).await?;
+    #[cfg(any(test, feature = "test-utils"))]
+    refresh_pause::after_reads(&source).await;
     let mut trusted = Vec::new();
-    for record in load_all(db).await? {
+    for record in records {
         match current_path(&record.project_id, &local) {
             Some(path) if same_path(&path, &record.project_path) => trusted.push(record),
             moved => {
-                delete_rows(db, &record.project_id).await?;
+                if !clear_moved(db, &record, moved.as_deref()).await? {
+                    continue;
+                }
                 let summary = match &moved {
                     Some(path) => format!(
                         "cleared the trust of {}: its checkout moved from {} to {}",
@@ -273,10 +300,9 @@ async fn refresh_local(db: &LocalDb, cause: Option<&PrincipalRef>) -> Result<(),
             (record.project_key, ProjectTrust::Trusted),
         );
     }
-    #[cfg(any(test, feature = "test-utils"))]
-    refresh_pause::after_reads(&source).await;
     library::trust::replace_all(
         &source,
+        turn,
         entries
             .into_iter()
             .map(|(path, (key, trust))| (path, key, trust)),
@@ -544,23 +570,6 @@ pub mod refresh_pause {
             },
         );
         (read_rx, go_tx)
-    }
-
-    fn arrivals() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
-        static ARRIVALS: OnceLock<Mutex<HashMap<String, oneshot::Sender<()>>>> = OnceLock::new();
-        ARRIVALS.get_or_init(Default::default)
-    }
-
-    pub fn arrival(source: &str) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
-        arrivals().lock().unwrap().insert(source.to_string(), tx);
-        rx
-    }
-
-    pub(super) fn arrive(source: &str) {
-        if let Some(tx) = arrivals().lock().unwrap().remove(source) {
-            let _ = tx.send(());
-        }
     }
 
     pub(super) async fn after_reads(source: &str) {

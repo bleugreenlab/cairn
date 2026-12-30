@@ -22,6 +22,17 @@ impl Fixture {
         status(&self.dbs, &self.workspace, PROJECT).await.unwrap()
     }
 
+    async fn point_project_at(&self, checkout: &std::path::Path) {
+        self.dbs
+            .local
+            .execute(
+                "UPDATE projects SET repo_path = ?1 WHERE id = ?2",
+                (checkout.to_string_lossy().to_string(), PROJECT),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn journal(&self) -> Vec<(String, String, Option<String>)> {
         self.dbs
             .local
@@ -235,25 +246,9 @@ async fn race_a_stale_refresh<F: std::future::Future>(
     let (read, go) = refresh_pause::install(&source);
     let driver = async {
         read.await.unwrap();
-        let arrived = refresh_pause::arrival(&source);
-        let change = change();
-        tokio::pin!(change);
-        tokio::select! {
-            biased;
-            output = &mut change => {
-                go.send(()).unwrap();
-                return output;
-            }
-            _ = arrived => {}
-        }
-        if REFRESH.try_lock().is_err() {
-            go.send(()).unwrap();
-            change.await
-        } else {
-            let output = change.await;
-            go.send(()).unwrap();
-            output
-        }
+        let output = change().await;
+        go.send(()).unwrap();
+        output
     };
     let (stale, output) = tokio::join!(refresh(dbs, None), driver);
     stale.unwrap();
@@ -288,6 +283,53 @@ async fn trust_for_test_holds_against_a_refresh_that_read_before_it() {
     race_a_stale_refresh(&fx.dbs, || trust_for_test(&fx.dbs.local, PROJECT)).await;
 
     assert!(library::trust::is_trusted(&fx.repo));
+}
+
+#[tokio::test]
+async fn overlapping_refreshes_clear_a_moved_checkout_once_and_keep_trust_granted_since() {
+    let fx = fixture().await;
+    trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
+        .await
+        .unwrap();
+    let moved = fx.repo.with_file_name("moved");
+    std::fs::rename(&fx.repo, &moved).unwrap();
+    fx.point_project_at(&moved).await;
+
+    let operator = operator();
+    race_a_stale_refresh(&fx.dbs, || async {
+        refresh(&fx.dbs, None).await.unwrap();
+        trust(&fx.dbs, &fx.workspace, PROJECT, &operator)
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let journal = fx.journal().await;
+    let mutations: Vec<&str> = journal.iter().map(|(m, _, _)| m.as_str()).collect();
+    assert_eq!(mutations, ["create", "delete", "create"]);
+    assert!(library::trust::is_trusted(&moved));
+    assert!(fx.status().await.trusted);
+}
+
+#[tokio::test]
+async fn a_refresh_that_saw_a_checkout_away_keeps_the_trust_published_after_its_return() {
+    let fx = fixture().await;
+    trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
+        .await
+        .unwrap();
+
+    for away in [fx.repo.with_file_name("away"), std::path::PathBuf::new()] {
+        fx.point_project_at(&away).await;
+        race_a_stale_refresh(&fx.dbs, || async {
+            fx.point_project_at(&fx.repo).await;
+            refresh(&fx.dbs, None).await.unwrap();
+        })
+        .await;
+
+        assert!(library::trust::is_trusted(&fx.repo));
+        assert!(fx.status().await.trusted);
+        assert_eq!(fx.journal().await.len(), 1, "nothing cleared the trust");
+    }
 }
 
 mod fixture;

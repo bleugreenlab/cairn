@@ -1417,6 +1417,7 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
 
 pub mod trust {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{OnceLock, RwLock};
 
     #[derive(Debug, Clone)]
@@ -1426,14 +1427,32 @@ pub mod trust {
         source: Option<String>,
     }
 
-    fn registry() -> &'static RwLock<BTreeMap<PathBuf, Entry>> {
-        static REGISTRY: OnceLock<RwLock<BTreeMap<PathBuf, Entry>>> = OnceLock::new();
-        REGISTRY.get_or_init(|| RwLock::new(BTreeMap::new()))
+    #[derive(Default)]
+    struct Registry {
+        entries: BTreeMap<PathBuf, Entry>,
+        newest_landed: BTreeMap<String, RefreshTurn>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct RefreshTurn(u64);
+
+    impl RefreshTurn {
+        // WHY: a refresh takes its turn before its first read, so a later turn has read every
+        // change an earlier one could have.
+        pub fn take() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            Self(NEXT.fetch_add(1, Ordering::SeqCst))
+        }
+    }
+
+    fn registry() -> &'static RwLock<Registry> {
+        static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
+        REGISTRY.get_or_init(Default::default)
     }
 
     pub fn set(path: &Path, key: &str, trust: ProjectTrust) {
-        let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
-        map.insert(
+        let mut registry = registry().write().unwrap_or_else(|e| e.into_inner());
+        registry.entries.insert(
             path.to_path_buf(),
             Entry {
                 key: key.to_string(),
@@ -1445,12 +1464,23 @@ pub mod trust {
 
     pub fn replace_all(
         source: &str,
+        turn: RefreshTurn,
         entries: impl IntoIterator<Item = (PathBuf, String, ProjectTrust)>,
     ) {
-        let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.source.as_deref() != Some(source));
+        let mut registry = registry().write().unwrap_or_else(|e| e.into_inner());
+        if registry
+            .newest_landed
+            .get(source)
+            .is_some_and(|newest| *newest > turn)
+        {
+            return;
+        }
+        registry.newest_landed.insert(source.to_string(), turn);
+        registry
+            .entries
+            .retain(|_, entry| entry.source.as_deref() != Some(source));
         for (path, key, trust) in entries {
-            map.insert(
+            registry.entries.insert(
                 path,
                 Entry {
                     key,
@@ -1465,6 +1495,7 @@ pub mod trust {
         registry()
             .write()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .remove(path);
     }
 
@@ -1473,7 +1504,8 @@ pub mod trust {
     }
 
     pub fn project_layer(path: &Path) -> ProjectLayer {
-        let map = registry().read().unwrap_or_else(|e| e.into_inner());
+        let registry = registry().read().unwrap_or_else(|e| e.into_inner());
+        let map = &registry.entries;
         let entry = map.get(path).cloned().or_else(|| {
             let canonical = path.canonicalize().ok()?;
             map.iter()
