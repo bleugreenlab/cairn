@@ -1937,6 +1937,10 @@ checks:
   # build: text files byte for byte, the module by input digest and, on the
   # architecture that built it, byte for byte. A hand edit to the copy or a
   # grammar change without `bun run build:uri-wasm` turns it red.
+  # The module's bytes depend on the architecture that builds it, so the lane
+  # counts only x86_64 Linux, where the committed module is built. On any other
+  # host the bytes go uncompared and the run ends unverified. The `regenerate`
+  # rule for the module takes its platform from this entry.
   uri-wasm:
     command: bun run test:uri-wasm
     executor:
@@ -1944,7 +1948,7 @@ checks:
       - bun
       - rust
     verdictPlatforms:
-    - linux
+    - linux/x86_64
     policy: advisory
     when: review
     scope: rust:cairn-uri-wasm
