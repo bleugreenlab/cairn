@@ -15,14 +15,14 @@ mod thin;
 mod web;
 
 pub use run::{
-    keep_tree_search, redirecting, run, with_call, with_redirect, Answer, SearchPlace, TreeEngine,
-    TreeSearch,
+    keep_tree_search, redirecting, run, with_redirect, Answer, SearchBatch, SearchPlace,
+    TreeEngine, TreeSearch,
 };
 mod run;
 mod sql;
 pub mod stored;
 
-pub use reads::{Carrier, SearchCall, SearchRecords};
+pub use reads::{Carrier, SearchRecords};
 
 use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::models::{Excerpt, SearchContentType, SearchFilters, SearchResult};
@@ -41,6 +41,16 @@ use reads::SearchTiming;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
+
+// WHY: a batch polls its items on one task, so index and file work done in place holds up every
+// other item.
+pub(crate) async fn off_task<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("Search failed: {error}"))
+}
 
 const DEFAULT_LIMIT: usize = 50;
 

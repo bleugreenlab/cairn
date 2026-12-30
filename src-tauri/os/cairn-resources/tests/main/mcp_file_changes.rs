@@ -1468,6 +1468,87 @@ impl ChangeTestRepo {
 }
 
 #[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_search_batch_marks_branch_files_and_refuses_credentials_without_a_jj_process() {
+    let git = |path: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let mut repo = ChangeTestRepo::try_new_on_base(|project| {
+        for name in ["edited.txt", "kept.txt", "linked.txt"] {
+            std::fs::write(project.join(name), format!("zebraword {name}\n")).unwrap();
+        }
+        git(project, &["add", "-A"]);
+        git(project, &["commit", "-q", "-m", "searchable files"]);
+    })
+    .await
+    .expect("the integration lane provisions jj");
+    git(repo.project.path(), &["push", "origin", "main"]);
+    let store = jj::project_store_dir(repo.config.path(), repo.project.path());
+    let env = jj::environment(&repo.jj_bin, repo.config.path());
+    jj::import_git_with_remote_authority(&env, &store, "main").unwrap();
+    let report = repo
+        .change_report(json!({
+            "changes": [{"target": "file:edited.txt", "mode": "replace",
+                "payload": {"content": "zebraword on the branch\n"}}],
+            "commit_msg": "edit one file"
+        }))
+        .await;
+    assert_successful_change(&report, 1);
+
+    let index = repo.orch.db.search_index();
+    index.add_external_source(std::sync::Arc::new(
+        cairn_search::sources::files::ProjectFiles::new(repo.config.path().to_path_buf()),
+    ));
+    cairn_search::sources::files::advance_to(
+        &repo.orch.db.local,
+        &repo.project_id,
+        repo.project.path(),
+        &common::head_sha(repo.project.path()),
+    )
+    .await
+    .unwrap();
+    index.apply_pending(&repo.orch.db.local).await.unwrap();
+    let credential = repo.config.path().join("mcp_auth_secret");
+    std::fs::write(&credential, "planted").unwrap();
+    let linked = repo.project.path().join("linked.txt");
+    std::fs::remove_file(&linked).unwrap();
+    std::fs::hard_link(&credential, &linked).unwrap();
+
+    repo.orch.jj_binary_path = "/nonexistent/jj".into();
+    let batch = json!({"items": [
+        {"query": "zebraword"},
+        {"query": "zebraword", "kind": "file"},
+        {"query": "zebraword", "kind": "issue"},
+        {"query": "zebraword", "scope": "files"},
+    ]});
+    let mut request = make_request(repo.cwd(), batch);
+    request.tool = "search".to_string();
+    request.run_id = Some("run-change".to_string());
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let answer = cairn_mcp::handlers::search_verb::handle_search(&repo.orch, &request).await;
+        let envelope: cairn_common::read::ReadBatchEnvelope =
+            serde_json::from_str(&answer).unwrap_or_else(|error| panic!("{error}: {answer}"));
+        let count = |needle: &str| envelope.text.matches(needle).count();
+        assert!(!envelope.text.contains("linked.txt"), "{}", envelope.text);
+        assert_eq!(count("file:kept.txt?"), 3, "{}", envelope.text);
+        found.push(count("changed on your branch; read file:edited.txt"));
+        repo.orch
+            .db
+            .local
+            .execute("UPDATE jobs SET branch = NULL WHERE id = 'job-change'", ())
+            .await
+            .unwrap();
+    }
+    assert_eq!(found, [3, 0], "on its branch, then reading the default");
+}
+
+#[tokio::test]
 async fn a_builder_commits_and_repairs_main_while_the_project_config_does_not_parse() {
     const UNPARSEABLE: &str = "checks: [unterminated\n";
     const REPAIRED: &str = "checks:\n  repair-lane:\n    command: \"true\"\n    when: write\n";

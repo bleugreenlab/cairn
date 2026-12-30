@@ -1368,12 +1368,18 @@ cannot express, or failed. The read's `search_reads` row keeps it as
 Every ranked read of a search resource writes one `search_reads` row
 (`search::reads`), the same row that keeps the search (see "Kept searches"),
 so its timings and its identity cannot disagree: its scope kind, whether it was
-lexical or blended, the milliseconds of each phase it reached (text lane, the
-wait before the query embed, the embed, the resident vectors, the scan,
-resolving hits, fusion, and the total), whether its vector read was cold,
+lexical or blended, the milliseconds of each phase it reached (the caller's
+file scope as `scope_ms`, the text lane, the section after the records as
+`section_ms`, the wait before the query embed, the embed, the resident vectors,
+the scan, resolving hits, fusion, and the total), whether its vector read was cold,
 whether a background embedding request was in flight when the query was sent,
 the lane's decline if any, and how many places it ranked. A phase the read
-never reached is NULL. Beside the timings it keeps the run and job, the scope's
+never reached is NULL. Phases overlap, so they do not add up to the total: the
+section is found beside the text lane, and the items of one `search` call run
+their index passes at the same time, on blocking threads. A call resolves its
+file scope (the run's branch, the files it changed and the credential paths)
+once, for the first item that can return files; an item whose `kind` leaves
+files out never asks for it. Beside the timings it keeps the run and job, the scope's
 project and address, the query (scrubbed of registered secrets) and its
 lowercased, whitespace-collapsed key, the filters, how many results it kept,
 and for a blended read the query embedding with its model and width. Its

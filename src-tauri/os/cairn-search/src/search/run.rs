@@ -3,19 +3,43 @@ use super::reads::{
 };
 use cairn_common::query::QueryParam;
 use cairn_common::search_call::Tree;
-use std::{cell::Cell, future::Future, time::Instant};
+use std::{cell::Cell, future::Future, sync::Arc, time::Instant};
+use tokio::sync::OnceCell;
 
 tokio::task_local! {
     static REDIRECT: Cell<Option<cairn_uri::legacy::Legacy>>;
-    static CALL: SearchCall;
+    static BATCH: SearchBatch;
 }
 
-pub async fn with_call<T>(call: SearchCall, search: impl Future<Output = T>) -> T {
-    CALL.scope(call, search).await
+#[derive(Clone)]
+pub struct SearchBatch {
+    call: SearchCall,
+    pub(super) files: Arc<OnceCell<super::grant::RunFiles>>,
+}
+
+impl SearchBatch {
+    // WHY: one batch serves one request, so its items share a file scope that no other caller sees.
+    pub fn new(carrier: super::Carrier, batch_size: usize) -> Self {
+        Self {
+            call: SearchCall {
+                carrier,
+                batch_size,
+            },
+            files: Arc::default(),
+        }
+    }
+
+    pub async fn hold<T>(&self, search: impl Future<Output = T>) -> T {
+        BATCH.scope(self.clone(), search).await
+    }
+}
+
+pub(super) fn current_batch() -> Option<SearchBatch> {
+    BATCH.try_with(SearchBatch::clone).ok()
 }
 
 pub(super) fn current_call() -> SearchCall {
-    CALL.try_with(|call| *call).unwrap_or_default()
+    BATCH.try_with(|batch| batch.call).unwrap_or_default()
 }
 
 // WHY: Keep translation provenance out of caller-controlled query parameters.

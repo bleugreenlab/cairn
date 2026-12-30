@@ -9,7 +9,7 @@ use cairn_common::search_call::{
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
-use cairn_search::{Answer, Carrier, SearchCall, SearchPlace, TreeEngine, TreeSearch};
+use cairn_search::{Answer, Carrier, SearchBatch, SearchPlace, TreeEngine, TreeSearch};
 use cairn_uri::legacy::Legacy;
 use cairn_uri::CairnResource;
 use futures_util::StreamExt;
@@ -40,17 +40,12 @@ pub async fn handle_search(orch: &Orchestrator, request: &McpCallbackRequest) ->
             .collect::<Vec<_>>()
             .join("\n");
     }
-    let call = SearchCall {
-        carrier: Carrier::Search,
-        batch_size: items.len(),
-    };
+    let batch = &SearchBatch::new(Carrier::Search, items.len());
     let answers: Vec<Produced> = futures_util::stream::iter(items.into_iter().enumerate())
         .map(|(index, item)| {
             cairn_platform::stack::off_frame(move || async move {
                 match item {
-                    Ok(item) => {
-                        cairn_search::with_call(call, search_one(orch, request, item)).await
-                    }
+                    Ok(item) => batch.hold(search_one(orch, request, item)).await,
                     Err(refusal) => {
                         Produced::Segment(error_segment(format!("items[{index}]"), refusal))
                     }

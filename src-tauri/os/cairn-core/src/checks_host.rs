@@ -145,7 +145,6 @@ impl ChecksHost for CadenceHost {
     ) -> BoxFuture<'a, Result<DefaultCapture, String>> {
         Box::pin(async move {
             let captured = crate::runs::branch::capture_default_check_revision(
-                &self.orch,
                 project_id,
                 repo_root,
                 repository,

@@ -19,7 +19,9 @@ pub(crate) const STORED_DEPTH: usize = 100;
 #[derive(Debug, Clone)]
 pub(crate) struct SearchTiming {
     started: Instant,
+    pub scope_ms: Option<u64>,
     pub lexical_ms: Option<u64>,
+    pub section_ms: Option<u64>,
     pub embed_wait_ms: Option<u64>,
     pub embed_ms: Option<u64>,
     pub vector_load_ms: Option<u64>,
@@ -75,7 +77,9 @@ impl SearchTiming {
     pub(crate) fn starting_at(started: Instant) -> Self {
         Self {
             started,
+            scope_ms: None,
             lexical_ms: None,
+            section_ms: None,
             embed_wait_ms: None,
             embed_ms: None,
             vector_load_ms: None,
@@ -436,6 +440,8 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
             .tree
             .as_ref()
             .and_then(|tree| u64::try_from(tree.files).ok())),
+        ms(timing.scope_ms),
+        ms(timing.section_ms),
     ];
     let id = search.id;
     let first = search.tree.as_ref().map_or(0, |tree| tree.first);
@@ -462,10 +468,10 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
                  cold, background_in_flight, decline, hits, caller, run_id, job_id, project_id, \
                  scope_uri, query_key, query, filters, stored, query_vector, vector_model, \
                  vector_dims, web, web_refusal, web_hits, web_ms, redirected_from, carrier, \
-                 batch_size, revision, matched_files) \
+                 batch_size, revision, matched_files, scope_ms, section_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
                  ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, \
-                 ?34, ?35, ?36, ?37)",
+                 ?34, ?35, ?36, ?37, ?38, ?39)",
                 params,
             )
             .await?;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use cairn_common::contract::AuthoredSearch;
@@ -16,6 +17,7 @@ use super::{
     candidate_limit, merge_adjacent_turns, semantic_applies, SemanticLane, RRF_DAMPING,
     SPAN_ACCRUAL, SPAN_TIME_GAP, SPAN_TURN_GAP,
 };
+use cairn_core::internal::authorization::protected::ProjectReads;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
@@ -191,10 +193,7 @@ pub(super) async fn local_page(
     params: &[QueryParam],
     files: Option<(&Tree, &str)>,
 ) -> Result<super::Answer, String> {
-    let started = Instant::now();
-    let grant = grant::for_caller(request)
-        .with_file_scope(orch, request)
-        .await;
+    let mut timing = SearchTiming::starting_at(Instant::now());
     let address = resource.to_uri();
     let workspace = matches!(resource, CairnResource::WorkspaceSearch);
     let (query, sql) = (param(params, "q"), param(params, "sql"));
@@ -240,22 +239,44 @@ pub(super) async fn local_page(
 
     let scope = resolve_scope(orch, resource, params).await?;
     let limits = ReadLimits::for_request(request);
+    let scope_started = Instant::now();
+    let grant = grant::for_caller(request);
+    let grant = if sql.is_some() || can_return_files(params) {
+        grant.with_file_scope(orch, request).await
+    } else {
+        grant.with_run_project(orch, request).await
+    };
+    timing.scope_ms = Some(elapsed_ms(scope_started));
     match (query, sql) {
-        (_, Some(sql)) => super::sql::run(orch, request, &scope, &grant, sql, params, started)
-            .await
-            .map(|page| super::Answer { page, kept: None }),
+        (_, Some(sql)) => {
+            super::sql::run(orch, request, &scope, &grant, sql, params, timing.started())
+                .await
+                .map(|page| super::Answer { page, kept: None })
+        }
         (Some(query), None) => {
             let scope_uri = match param(params, "project") {
                 Some(key) if workspace => format!("{address}?project={}", key.trim()),
                 _ => address.clone(),
             };
             ranked(
-                orch, request, &scope, &scope_uri, &grant, query, params, limits, started, files,
+                orch, request, &scope, &scope_uri, &grant, query, params, limits, timing, files,
             )
             .await
         }
         (None, None) => unreachable!("refused above"),
     }
+}
+
+fn can_return_files(params: &[QueryParam]) -> bool {
+    let mut kinds = params.iter().filter(|p| p.key == "kind").peekable();
+    if kinds.peek().is_none() {
+        return param(params, "authored").is_none();
+    }
+    kinds.any(|p| {
+        p.value
+            .split(',')
+            .any(|kind| kind.trim() == grant::FILE_KIND)
+    })
 }
 
 fn param<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
@@ -805,6 +826,15 @@ impl Lexical {
     }
 }
 
+impl Lexical {
+    fn yielding(mut self, mixed: bool) -> Self {
+        if mixed {
+            self.places = yield_tables(self.places, TABLE_YIELD);
+        }
+        self
+    }
+}
+
 pub(super) const TABLE_YIELD: usize = 1;
 
 pub(super) fn yield_tables(places: Vec<Place>, by: usize) -> Vec<Place> {
@@ -831,11 +861,8 @@ pub async fn lexical(
     project_ids: &[String],
 ) -> Result<Lexical, String> {
     let mixed = mixes_tables(&filters);
-    let mut found = lexical_as_scored(index, names, query, filters, project_ids).await?;
-    if mixed {
-        found.places = yield_tables(found.places, TABLE_YIELD);
-    }
-    Ok(found)
+    let found = lexical_as_scored(index, names, query, filters, project_ids).await?;
+    Ok(found.yielding(mixed))
 }
 
 const REFUSAL_PASSES: usize = 8;
@@ -850,6 +877,15 @@ pub enum Counted {
     AtLeast(usize),
 }
 
+impl Counted {
+    fn less(self, refused: usize) -> Self {
+        match self {
+            Self::Exactly(count) => Self::Exactly(count.saturating_sub(refused)),
+            Self::AtLeast(count) => Self::AtLeast(count.saturating_sub(refused)),
+        }
+    }
+}
+
 impl std::fmt::Display for Counted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -861,33 +897,92 @@ impl std::fmt::Display for Counted {
 
 #[doc(hidden)]
 pub struct Readable<'a> {
-    pub grant: &'a SearchGrant,
-    pub config_dir: &'a std::path::Path,
-    pub deny: &'a [std::path::PathBuf],
-    pub outbox: &'a LocalDb,
+    grant: &'a SearchGrant,
+    config_dir: &'a std::path::Path,
+    deny: &'a [std::path::PathBuf],
+    outbox: &'a LocalDb,
+    reads: tokio::sync::OnceCell<Arc<ProjectReads>>,
 }
 
-impl Readable<'_> {
-    // WHY: the index can hold a path from before it became a link to a credential, and only the
-    // checkout says so. Excluding it and asking again keeps it out of the ranking and the page,
-    // not just out of the hits shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completeness {
+    Told,
+    Unasked,
+}
+
+impl<'a> Readable<'a> {
+    #[doc(hidden)]
+    pub fn new(
+        grant: &'a SearchGrant,
+        config_dir: &'a std::path::Path,
+        deny: &'a [std::path::PathBuf],
+        outbox: &'a LocalDb,
+    ) -> Self {
+        Self {
+            grant,
+            config_dir,
+            deny,
+            outbox,
+            reads: tokio::sync::OnceCell::new(),
+        }
+    }
+
     #[doc(hidden)]
     pub async fn lexical(
         &self,
-        index: &SearchIndex,
+        index: &Arc<SearchIndex>,
         names: &Names,
         query: &str,
         filters: &mut SearchFilters,
         project_ids: &[String],
     ) -> Result<Lexical, String> {
-        let mut found = lexical(index, names, query, filters.clone(), project_ids).await?;
+        self.ranked(
+            index,
+            names,
+            query,
+            filters,
+            project_ids,
+            Completeness::Told,
+        )
+        .await
+    }
+
+    // WHY: the index can hold a path from before it became a link to a credential, and only the
+    // checkout says so. Excluding it and asking again keeps it out of the ranking and the page,
+    // not just out of the hits shown.
+    async fn ranked(
+        &self,
+        index: &Arc<SearchIndex>,
+        names: &Names,
+        query: &str,
+        filters: &mut SearchFilters,
+        project_ids: &[String],
+        completeness: Completeness,
+    ) -> Result<Lexical, String> {
+        let pass = move |filters: SearchFilters| async move {
+            let mixed = mixes_tables(&filters);
+            let authored = filters.authored;
+            let (reader, query, projects) =
+                (index.clone(), query.to_string(), project_ids.to_vec());
+            let matched = super::off_task(move || {
+                match_lexical(&reader, &query, filters, &projects, completeness)
+            })
+            .await??;
+            Ok::<_, String>(
+                matched
+                    .placed(index, names, authored)
+                    .await?
+                    .yielding(mixed),
+            )
+        };
+        let mut found = pass(filters.clone()).await?;
         for _ in 0..REFUSAL_PASSES {
             let refused = self.refused_keys(&found.places).await;
             if refused.is_empty() {
                 return Ok(found);
             }
             filters.exclude_keys.extend(refused);
-            found = lexical(index, names, query, filters.clone(), project_ids).await?;
+            found = pass(filters.clone()).await?;
         }
         let refused = self.refused_keys(&found.places).await;
         if !refused.is_empty() {
@@ -905,22 +1000,26 @@ impl Readable<'_> {
     #[doc(hidden)]
     pub async fn count(
         &self,
-        index: &SearchIndex,
+        index: &Arc<SearchIndex>,
         query: &str,
         filters: &SearchFilters,
         project_ids: &[String],
         most: usize,
     ) -> Result<Counted, String> {
-        let found = index
-            .search_keys(query, filters, Some(project_ids), Some(most))
-            .map_err(|error| format!("Search failed: {error}"))?;
+        let (index, query, filters, projects) = (
+            index.clone(),
+            query.to_string(),
+            filters.clone(),
+            project_ids.to_vec(),
+        );
+        let found = super::off_task(move || {
+            index.search_keys(&query, &filters, Some(&projects), Some(most))
+        })
+        .await?
+        .map_err(|error| format!("Search failed: {error}"))?;
         let every = found.matched <= most;
         let keys = found.hits.into_iter().map(|(key, _)| key).collect();
-        let readable = self
-            .grant
-            .drop_refused_files_with(self.config_dir, self.deny, self.outbox, keys)
-            .await
-            .len();
+        let readable = self.drop_refused(keys).await.len();
         Ok(if every {
             Counted::Exactly(readable)
         } else {
@@ -936,11 +1035,54 @@ impl Readable<'_> {
             .iter()
             .filter_map(|place| file_place_key(place, files))
             .collect();
-        let allowed = self
-            .grant
-            .drop_refused_files_with(self.config_dir, self.deny, self.outbox, held.clone())
-            .await;
+        let allowed = self.drop_refused(held.clone()).await;
         held.difference(&allowed).cloned().collect()
+    }
+
+    async fn drop_refused(
+        &self,
+        keys: std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        self.grant
+            .drop_refused(&self.reads, self.config_dir, self.deny, self.outbox, keys)
+            .await
+    }
+
+    async fn check_output(
+        &self,
+        places: &mut Vec<Place>,
+        section: Option<OutsideSection>,
+    ) -> Option<OutsideSection> {
+        self.check_file_places(places).await;
+        let mut section = section?;
+        let found = section.places.len();
+        self.check_file_places(&mut section.places).await;
+        section.total = section.total.less(found - section.places.len());
+        section.places.truncate(SECTION_LENGTH);
+        (!section.places.is_empty()).then_some(section)
+    }
+
+    async fn check_file_places(&self, places: &mut Vec<Place>) {
+        let Some(files) = &self.grant.files else {
+            places.retain(|place| place.kind != grant::FILE_KIND);
+            return;
+        };
+        let held = places
+            .iter()
+            .filter_map(|place| file_place_key(place, files))
+            .collect();
+        let allowed = self.drop_refused(held).await;
+        places.retain_mut(|place| {
+            if place.kind != grant::FILE_KIND {
+                return true;
+            }
+            if !file_place_key(place, files).is_some_and(|key| allowed.contains(&key)) {
+                return false;
+            }
+            place.changed_on_branch =
+                file_hit_path(&place.uri).is_some_and(|path| files.changed.contains(path));
+            true
+        });
     }
 }
 
@@ -958,12 +1100,46 @@ pub(super) async fn lexical_as_scored(
     filters: SearchFilters,
     project_ids: &[String],
 ) -> Result<Lexical, String> {
+    let authored = filters.authored;
+    match_lexical(index, query, filters, project_ids, Completeness::Told)?
+        .placed(index, names, authored)
+        .await
+}
+
+struct Matched {
+    hits: Vec<SearchIndexHit>,
+    terms: QueryTerms,
+    complete: bool,
+}
+
+impl Matched {
+    async fn placed(
+        self,
+        index: &SearchIndex,
+        names: &Names,
+        authored: Option<AuthoredSearch>,
+    ) -> Result<Lexical, String> {
+        let places = lexical_places(index, names, self.hits, &self.terms, authored).await?;
+        Ok(Lexical {
+            places,
+            terms: self.terms,
+            complete: self.complete,
+        })
+    }
+}
+
+fn match_lexical(
+    index: &SearchIndex,
+    query: &str,
+    filters: SearchFilters,
+    project_ids: &[String],
+    completeness: Completeness,
+) -> Result<Matched, String> {
     let terms = index
         .query_terms_for_filters(query, &filters)
         .map_err(|error| format!("Search failed: {error}"))?;
-    let authored = filters.authored;
-    let depth = filters.limit;
-    let complete = match depth {
+    let complete = match filters.limit {
+        Some(_) if completeness == Completeness::Unasked => false,
         Some(depth) => {
             index
                 .search_keys(query, &filters, Some(project_ids), Some(1))
@@ -976,9 +1152,8 @@ pub(super) async fn lexical_as_scored(
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
-    let places = lexical_places(index, names, hits, &terms, authored).await?;
-    Ok(Lexical {
-        places,
+    Ok(Matched {
+        hits,
         terms,
         complete,
     })
@@ -1395,32 +1570,30 @@ impl OutsideSection {
 }
 
 async fn outside_section(
-    orch: &Orchestrator,
-    grant: &SearchGrant,
+    readable: &Readable<'_>,
+    index: &Arc<SearchIndex>,
+    names: &Names,
     query: &str,
-    filters: &SearchFilters,
+    mut filters: SearchFilters,
     project_ids: &[String],
 ) -> Result<Option<OutsideSection>, String> {
-    let index = &orch.db.search_index();
-    let names = Names::load(&orch.db.local).await?;
-    let deny = orch.sandbox_deny_read();
-    let readable = Readable {
-        grant,
-        config_dir: &orch.config_dir,
-        deny: &deny,
-        outbox: &orch.db.local,
-    };
-    let mut filters = filters.clone();
     let found = readable
-        .lexical(index, &names, query, &mut filters, project_ids)
+        .ranked(
+            index,
+            names,
+            query,
+            &mut filters,
+            project_ids,
+            Completeness::Unasked,
+        )
         .await?;
     let total = readable
         .count(index, query, &filters, project_ids, COUNTED_MATCHES)
         .await?;
-    let mut places = found.places;
-    check_file_places(orch, grant, &mut places).await;
-    places.truncate(SECTION_LENGTH);
-    Ok((!places.is_empty()).then_some(OutsideSection { places, total }))
+    Ok(Some(OutsideSection {
+        places: found.places,
+        total,
+    }))
 }
 
 fn stored_result(place: &Place) -> StoredResult {
@@ -1474,33 +1647,6 @@ impl FileSelection {
 fn file_hit_path(uri: &str) -> Option<&str> {
     let path = uri.strip_prefix("file:")?;
     Some(path.split_once('?').map_or(path, |(path, _)| path))
-}
-
-async fn check_file_places(orch: &Orchestrator, grant: &SearchGrant, places: &mut Vec<Place>) {
-    let Some(files) = &grant.files else {
-        places.retain(|place| place.kind != grant::FILE_KIND);
-        return;
-    };
-    let key = |path: &str| format!("{}:{}:{path}", grant::FILE_KIND, files.project_id);
-    let held: std::collections::HashSet<String> = places
-        .iter()
-        .filter(|place| place.kind == grant::FILE_KIND)
-        .filter_map(|place| file_hit_path(&place.uri).map(key))
-        .collect();
-    let allowed = grant.drop_refused_files(orch, held).await;
-    places.retain_mut(|place| {
-        if place.kind != grant::FILE_KIND {
-            return true;
-        }
-        let Some(path) = file_hit_path(&place.uri) else {
-            return false;
-        };
-        if !allowed.contains(&key(path)) {
-            return false;
-        }
-        place.changed_on_branch = files.changed.contains(path);
-        true
-    });
 }
 
 fn same_place(a: &Place, b: &Place) -> bool {
@@ -1630,9 +1776,10 @@ async fn ranked(
     query: &str,
     params: &[QueryParam],
     limits: ReadLimits,
-    started: Instant,
+    mut timing: SearchTiming,
     files: Option<(&Tree, &str)>,
 ) -> Result<super::Answer, String> {
+    let started = timing.started();
     let selected = files
         .map(|(tree, _)| FileSelection::new(tree))
         .transpose()?;
@@ -1678,7 +1825,12 @@ async fn ranked(
     filters
         .exclude_keys
         .extend(super::asking_turn_keys(orch, request).await);
-    let section_types = split_outside_kinds(&mut filters, grant);
+    let section_filters = match (offset, split_outside_kinds(&mut filters, grant)) {
+        (0, Some(types)) if args.authored.is_none() => {
+            Some(filters_for_section(&args, scope, grant, db, types).await?)
+        }
+        _ => None,
+    };
 
     let no_files = args
         .kinds
@@ -1686,7 +1838,6 @@ async fn ranked(
         .is_some_and(|kinds| kinds.iter().any(|kind| kind == grant::FILE_KIND))
         && grant.excludes(grant::FILE_KIND);
 
-    let mut timing = SearchTiming::starting_at(started);
     timing.web.redirect = super::run::take_redirect();
     filters.limit = match &selected {
         Some(_) => Some(SELECTED_FILE_DEPTH),
@@ -1715,16 +1866,27 @@ async fn ranked(
     let lexical_started = Instant::now();
     let names = Names::load(db).await?;
     let deny = orch.sandbox_deny_read();
-    let readable = Readable {
-        grant,
-        config_dir: &orch.config_dir,
-        deny: &deny,
-        outbox: db,
+    let readable = Readable::new(grant, &orch.config_dir, &deny, db);
+    let listed = async {
+        let found = readable
+            .lexical(index, &names, query, &mut filters, &scope.project_ids)
+            .await;
+        (found, elapsed_ms(lexical_started))
     };
-    let lexical = readable
-        .lexical(index, &names, query, &mut filters, &scope.project_ids)
-        .await?;
-    timing.lexical_ms = Some(elapsed_ms(lexical_started));
+    let beside = async {
+        let Some(filters) = section_filters else {
+            return Ok((None, None));
+        };
+        let section_started = Instant::now();
+        let section =
+            outside_section(&readable, index, &names, query, filters, &scope.project_ids).await?;
+        Ok::<_, String>((section, Some(elapsed_ms(section_started))))
+    };
+    let ((lexical, lexical_ms), section) = tokio::join!(Box::pin(listed), Box::pin(beside));
+    let lexical = lexical?;
+    let (section, section_ms) = section?;
+    timing.lexical_ms = Some(lexical_ms);
+    timing.section_ms = section_ms;
     let rule = matching_rule(&lexical.terms, &lexical.places);
     let complete = lexical.complete;
     let thin = super::thin::thin(
@@ -1766,21 +1928,13 @@ async fn ranked(
     if let Some(selected) = &selected {
         places.retain(|place| file_hit_path(&place.uri).is_some_and(|path| selected.holds(path)));
     }
-    check_file_places(orch, grant, &mut places).await;
+    // WHY: the lists were found before the semantic wait, against the credentials and settings of
+    // that moment. A path can become a link to a credential since, so a new guard has the last word.
+    let deny = orch.sandbox_deny_read();
+    let section = Readable::new(grant, &orch.config_dir, &deny, db)
+        .check_output(&mut places, section)
+        .await;
     let total = (complete && !meaning_ranked).then_some(places.len());
-    let section = match (offset, section_types) {
-        (0, Some(types)) if args.authored.is_none() => {
-            outside_section(
-                orch,
-                grant,
-                query,
-                &filters_for_section(&args, scope, grant, db, types).await?,
-                &scope.project_ids,
-            )
-            .await?
-        }
-        _ => None,
-    };
     let end = limit
         .map_or(places.len(), |limit| offset.saturating_add(limit))
         .min(places.len());
@@ -2447,9 +2601,153 @@ mod local_time_tests {
         assert_eq!(read.total, Some(hits(&read.body).len()));
         assert_eq!(hits(&blended.body), hits(&read.body));
 
+        let (scope_ms, section_ms) = db
+            .query_one(
+                "SELECT scope_ms, section_ms FROM search_reads ORDER BY id LIMIT 1",
+                (),
+                |row| Ok((row.opt_i64(0)?, row.opt_i64(1)?)),
+            )
+            .await
+            .unwrap();
+        assert!(scope_ms.is_some() && section_ms.is_some());
+
+        let batch = crate::search::SearchBatch::new(reads::Carrier::Search, 2);
+        let kinds = |kind: &str| {
+            let mut params = params.to_vec();
+            params.push(QueryParam {
+                key: "kind".to_string(),
+                value: kind.to_string(),
+            });
+            params
+        };
+        batch
+            .hold(page(&orch, &request, &resource, &kinds("issue,skill")))
+            .await
+            .unwrap();
+        assert!(
+            batch.files.get().is_none(),
+            "a search that cannot return files resolves no file scope"
+        );
+        batch
+            .hold(page(&orch, &request, &resource, &kinds("issue,file")))
+            .await
+            .unwrap();
+        assert!(batch.files.get().is_some());
+
+        let shared = crate::search::SearchBatch::new(reads::Carrier::Search, 2);
+        let held = grant::RunFiles {
+            run_project: Some("pa".to_string()),
+            files: Some(grant::FileScope {
+                project_id: "pa".to_string(),
+                ..Default::default()
+            }),
+        };
+        assert!(shared.files.set(held).is_ok());
+        let scoped = || grant::for_caller(&request).with_file_scope(&orch, &request);
+        assert_eq!(shared.hold(scoped()).await.file_project(), Some("pa"));
+        assert_eq!(
+            scoped().await.file_project(),
+            None,
+            "another call resolves its own"
+        );
+
         db.execute_batch("DROP TABLE search_reads").await.unwrap();
         let read = page(&orch, &request, &resource, &params).await.unwrap();
         assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
+    }
+
+    #[test]
+    fn only_a_search_that_can_return_files_needs_their_scope() {
+        let asks = |pairs: &[(&str, &str)]| {
+            let params: Vec<QueryParam> = pairs
+                .iter()
+                .map(|(key, value)| QueryParam {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                })
+                .collect();
+            can_return_files(&params)
+        };
+        assert!(asks(&[("q", "quill")]));
+        assert!(asks(&[("kind", "file")]));
+        assert!(asks(&[("kind", "issue, file")]));
+        assert!(asks(&[("kind", "file"), ("authored", "operator")]));
+        assert!(!asks(&[("kind", "issue,post,tenet,chat_turn")]));
+        assert!(!asks(&[("kind", "skill")]));
+        assert!(!asks(&[("authored", "operator")]));
+    }
+
+    #[tokio::test]
+    async fn work_off_the_task_overlaps_with_its_siblings() {
+        let (to_a, from_b) = std::sync::mpsc::channel();
+        let (to_b, from_a) = std::sync::mpsc::channel();
+        let pass = |tell: std::sync::mpsc::Sender<()>, hear: std::sync::mpsc::Receiver<()>| {
+            super::super::off_task(move || {
+                let _ = tell.send(());
+                let heard = hear
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .is_ok();
+                (heard, tell)
+            })
+        };
+        let (a, b) = tokio::join!(pass(to_b, from_b), pass(to_a, from_a));
+        assert!(
+            a.unwrap().0 && b.unwrap().0,
+            "both passes were running at once"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_that_became_a_credential_after_ranking_leaves_both_lists() {
+        let outbox = cairn_core_base::storage::migrated_test_db("search-late-link.db").await;
+        let (home, checkout) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = checkout.path().canonicalize().unwrap();
+        let credential = home.path().join("mcp_auth_secret");
+        std::fs::write(&credential, "first").unwrap();
+        for name in ["kept.txt", "hard.txt", "soft.txt"] {
+            std::fs::write(root.join(name), "zebraword").unwrap();
+        }
+        let grant = SearchGrant {
+            files: Some(grant::FileScope {
+                project_id: "p".to_string(),
+                checkout: root.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let list = || {
+            ["kept.txt", "hard.txt", "soft.txt"]
+                .map(|name| Place {
+                    kind: grant::FILE_KIND.to_string(),
+                    ..place(&format!("file:{name}?branch=main"), 1, None)
+                })
+                .to_vec()
+        };
+        let early = Readable::new(&grant, home.path(), &[], &outbox);
+        assert!(early.refused_keys(&list()).await.is_empty());
+
+        let replacement = home.path().join("next");
+        std::fs::write(&replacement, "second").unwrap();
+        std::fs::rename(&replacement, &credential).unwrap();
+        for name in ["hard.txt", "soft.txt"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::hard_link(&credential, root.join("hard.txt")).unwrap();
+        std::os::unix::fs::symlink(&credential, root.join("soft.txt")).unwrap();
+
+        let mut places = list();
+        let section = OutsideSection {
+            places: list(),
+            total: Counted::Exactly(3),
+        };
+        let section = Readable::new(&grant, home.path(), &[], &outbox)
+            .check_output(&mut places, Some(section))
+            .await
+            .unwrap();
+        assert_eq!(order(&places), ["file:kept.txt?branch=main"]);
+        assert_eq!(order(&section.places), ["file:kept.txt?branch=main"]);
+        assert_eq!(section.total, Counted::Exactly(1));
     }
 
     #[test]

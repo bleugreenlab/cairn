@@ -525,8 +525,10 @@ async fn resolve_run_coordinate(
         .project_path
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
     let repository_path = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
-    let resolved = if rev == project.default_branch && own_branch.as_deref() != Some(rev.as_str()) {
-        read_default_base(orch, &repository_path, &rev)
+    let reads_default =
+        rev == project.default_branch && own_branch.as_deref() != Some(rev.as_str());
+    let resolved = if reads_default {
+        read_default_base(&repository_path, &rev)
             .await
             .map_err(cairn_vcs::CoordinateResolutionError::Repository)
     } else {
@@ -559,8 +561,11 @@ async fn resolve_run_coordinate(
             return Err(error.to_string());
         }
     };
-    let default_commit_id =
-        resolve_default_for_read(orch, &repository_path, &project.default_branch, &commit_id).await;
+    let default_commit_id = if reads_default {
+        commit_id.clone()
+    } else {
+        resolve_default_for_read(&repository_path, &project.default_branch, &commit_id).await
+    };
     Ok(BranchResolution {
         project_id: project.project_id,
         repository_path,
@@ -729,29 +734,22 @@ pub fn resolve_job_rev(
         .unwrap_or_else(|| default_branch.to_string())
 }
 
-pub async fn read_default_base(
-    orch: &Orchestrator,
-    store: &Path,
-    branch: &str,
-) -> Result<String, String> {
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+pub async fn read_default_base(store: &Path, branch: &str) -> Result<String, String> {
     let (store, branch) = (store.to_path_buf(), branch.to_string());
     tokio::task::spawn_blocking(move || {
-        cairn_core_base::jj::default_base_commit(&jj, &store, &branch)?
-            .ok_or_else(|| format!("the store has no canonical default base for `{branch}`"))
+        cairn_core_base::jj::recorded_default_base(&store, &branch).map(|base| base.commit)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
 pub(crate) async fn capture_default_check_revision(
-    orch: &Orchestrator,
     project_id: &str,
     project_path: &Path,
     store: &Path,
     default_branch: &str,
 ) -> Result<CapturedRevision, String> {
-    let commit_id = read_default_base(orch, store, default_branch).await?;
+    let commit_id = read_default_base(store, default_branch).await?;
     Ok(CapturedRevision {
         revision: TypedRevision {
             project_id: project_id.into(),
@@ -770,12 +768,11 @@ pub(crate) async fn capture_default_check_revision(
 }
 
 async fn resolve_default_for_read(
-    orch: &Orchestrator,
     repository_path: &Path,
     default_branch: &str,
     commit_id: &str,
 ) -> String {
-    match read_default_base(orch, repository_path, default_branch).await {
+    match read_default_base(repository_path, default_branch).await {
         Ok(default_commit_id) => default_commit_id,
         Err(error) => {
             log::warn!(
@@ -1262,14 +1259,12 @@ pub async fn capture_revision(
     else {
         let rev = revision.authority.rev();
         let commit_id = if rev == revision.default_branch {
-            read_default_base(orch, &store, rev)
-                .await
-                .map_err(|diagnostic| {
-                    RevisionCaptureError::Resolution(BranchRefResolutionError::Unresolvable {
-                        requested: revision.requested.clone(),
-                        diagnostic,
-                    })
-                })?
+            read_default_base(&store, rev).await.map_err(|diagnostic| {
+                RevisionCaptureError::Resolution(BranchRefResolutionError::Unresolvable {
+                    requested: revision.requested.clone(),
+                    diagnostic,
+                })
+            })?
         } else {
             let resolved = cairn_vcs::resolve_coordinate_with_kind(&store, rev)
                 .await
@@ -1976,7 +1971,7 @@ async fn resolve_read_in_project(
     let requested = branch.to_string();
     let is_default = rev == project.default_branch;
     let resolved = if is_default {
-        read_default_base(orch, &repository_path, &rev)
+        read_default_base(&repository_path, &rev)
             .await
             .map_err(cairn_vcs::CoordinateResolutionError::Repository)
     } else {
@@ -1998,8 +1993,11 @@ async fn resolve_read_in_project(
             error => map_coordinate_error(error, &requested).to_string(),
         }
     })?;
-    let default_commit_id =
-        resolve_default_for_read(orch, &repository_path, &project.default_branch, &commit_id).await;
+    let default_commit_id = if is_default {
+        commit_id.clone()
+    } else {
+        resolve_default_for_read(&repository_path, &project.default_branch, &commit_id).await
+    };
     Ok(BranchResolution {
         project_id: project.project_id,
         repository_path,

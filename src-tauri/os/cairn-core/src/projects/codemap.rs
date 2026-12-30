@@ -260,7 +260,7 @@ pub(crate) async fn head_commit(
     branch: &str,
 ) -> Result<String, String> {
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_root);
-    crate::runs::branch::read_default_base(orch, &store, branch).await
+    crate::runs::branch::read_default_base(&store, branch).await
 }
 
 fn claim(orch: &Orchestrator, project_id: &str) -> bool {

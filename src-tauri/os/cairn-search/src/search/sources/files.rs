@@ -334,7 +334,7 @@ async fn default_head(
     default_branch: &str,
 ) -> Result<String, String> {
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
-    cairn_core::internal::runs::branch::read_default_base(orch, &store, default_branch).await
+    cairn_core::internal::runs::branch::read_default_base(&store, default_branch).await
 }
 
 pub(crate) async fn refresh(

@@ -63,7 +63,7 @@ struct Fixture {
     _dirs: Vec<tempfile::TempDir>,
     repo: PathBuf,
     db: LocalDb,
-    index: SearchIndex,
+    index: Arc<SearchIndex>,
 }
 
 async fn fixture(name: &str) -> Fixture {
@@ -86,7 +86,7 @@ async fn fixture(name: &str) -> Fixture {
     .await
     .unwrap();
     let index_dir = tempfile::tempdir().unwrap();
-    let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+    let index = Arc::new(SearchIndex::open_or_create(index_dir.path()).unwrap());
     index.add_external_source(Arc::new(ProjectFiles::new(config.path().to_path_buf())));
     let commit = head(&repo);
     for project in ["p", "q"] {
@@ -228,12 +228,7 @@ async fn a_file_indexed_before_it_became_a_credential_link_takes_no_place_or_cou
         ..Default::default()
     };
     let (index, names) = (&fixture.index, &names);
-    let readable = &cairn_search::resource::Readable {
-        grant: &grant,
-        config_dir: home.path(),
-        deny: &[],
-        outbox: &fixture.db,
-    };
+    let readable = &cairn_search::resource::Readable::new(&grant, home.path(), &[], &fixture.db);
     let search = |limit: usize| async move {
         let mut filters = SearchFilters {
             content_types: Some(vec!["file".to_string()]),

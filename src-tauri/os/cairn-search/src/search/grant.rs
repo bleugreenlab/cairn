@@ -1,5 +1,7 @@
 use cairn_core::internal::authorization::protected::ProjectReads;
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 pub(crate) const THREAD_ROW_KIND: &str = "thread_row";
 
@@ -186,20 +188,62 @@ impl SearchGrant {
         outbox: &cairn_core_base::storage::LocalDb,
         keys: std::collections::HashSet<String>,
     ) -> std::collections::HashSet<String> {
+        self.drop_refused(&OnceCell::new(), config_dir, deny, outbox, keys)
+            .await
+    }
+
+    pub(crate) async fn drop_refused(
+        &self,
+        reads: &OnceCell<Arc<ProjectReads>>,
+        config_dir: &std::path::Path,
+        deny: &[std::path::PathBuf],
+        outbox: &cairn_core_base::storage::LocalDb,
+        keys: std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
         let Some(files) = &self.files else {
             return keys;
         };
         let prefix = format!("{FILE_KIND}:{}:", files.project_id);
-        if !keys.iter().any(|key| key.starts_with(&prefix)) {
-            return keys;
-        }
-        let reads = ProjectReads::new(config_dir, deny.to_vec(), &files.checkout);
-        let refused: Vec<String> = keys
+        let paths: Vec<String> = keys
             .iter()
             .filter_map(|key| key.strip_prefix(&prefix))
-            .filter(|path| reads.refuses(path))
             .map(str::to_string)
             .collect();
+        if paths.is_empty() {
+            return keys;
+        }
+        let judged = async {
+            let reads = reads
+                .get_or_try_init(|| {
+                    let (config_dir, deny, checkout) = (
+                        config_dir.to_path_buf(),
+                        deny.to_vec(),
+                        files.checkout.clone(),
+                    );
+                    super::off_task(move || {
+                        Arc::new(ProjectReads::new(&config_dir, deny, &checkout))
+                    })
+                })
+                .await?
+                .clone();
+            super::off_task(move || {
+                paths
+                    .into_iter()
+                    .filter(|path| reads.refuses(path))
+                    .collect::<Vec<String>>()
+            })
+            .await
+        };
+        let refused = match judged.await {
+            Ok(refused) => refused,
+            Err(error) => {
+                log::warn!("search: file hits were left out, unchecked for credentials: {error}");
+                return keys
+                    .into_iter()
+                    .filter(|key| !key.starts_with(&prefix))
+                    .collect();
+            }
+        };
         if refused.is_empty() {
             return keys;
         }
@@ -232,13 +276,66 @@ impl SearchGrant {
         if request.api_client().is_some() {
             return self;
         }
-        let Ok(coordinate) =
-            cairn_core::internal::runs::branch::resolve_current_for_read(orch, request).await
-        else {
-            return self;
+        let files = match super::run::current_batch() {
+            Some(batch) => batch
+                .files
+                .get_or_init(|| run_files(orch, request))
+                .await
+                .clone(),
+            None => run_files(orch, request).await,
         };
-        let changed = orch
-            .project_overlays()
+        self.holding(files)
+    }
+
+    pub(crate) async fn with_run_project(
+        mut self,
+        orch: &cairn_core::internal::orchestrator::Orchestrator,
+        request: &McpCallbackRequest,
+    ) -> Self {
+        if request.api_client().is_none() {
+            self.run_project = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+                .await
+                .ok()
+                .map(|(run, _)| run.project_id);
+        }
+        self
+    }
+
+    pub(crate) async fn with_project_files(
+        self,
+        orch: &cairn_core::internal::orchestrator::Orchestrator,
+        project_id: &str,
+        changed: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.holding(project_files(orch, project_id, changed).await)
+    }
+
+    fn holding(mut self, files: RunFiles) -> Self {
+        self.run_project = files.run_project;
+        self.files = files.files;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunFiles {
+    pub run_project: Option<String>,
+    pub files: Option<FileScope>,
+}
+
+async fn run_files(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    request: &McpCallbackRequest,
+) -> RunFiles {
+    let Ok(coordinate) =
+        cairn_core::internal::runs::branch::resolve_current_for_read(orch, request).await
+    else {
+        return RunFiles::default();
+    };
+    let project_id = coordinate.project_id.clone();
+    let overlays = orch.project_overlays().clone();
+    let changed = super::off_task(move || {
+        overlays
             .changed_paths(
                 &coordinate.project_id,
                 &coordinate.object_repository_path,
@@ -246,47 +343,59 @@ impl SearchGrant {
                 &coordinate.commit_id,
                 &cairn_core_base::git::object_read::serve_limits(),
             )
-            .unwrap_or_default();
-        self.with_project_files(orch, &coordinate.project_id, changed)
-            .await
-    }
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    project_files(orch, &project_id, changed).await
+}
 
-    pub(crate) async fn with_project_files(
-        mut self,
-        orch: &cairn_core::internal::orchestrator::Orchestrator,
-        project_id: &str,
-        changed: std::collections::BTreeSet<String>,
-    ) -> Self {
-        self.run_project = Some(project_id.to_string());
-        let checkout = orch
-            .db
-            .local
-            .query_opt(
-                "SELECT repo_path FROM projects WHERE id = ?1",
-                (project_id.to_string(),),
-                |row| cairn_core_base::storage::RowExt::text(row, 0),
-            )
-            .await
-            .ok()
-            .flatten();
-        let Some(checkout) = checkout else {
-            return self;
-        };
-        let checkout: std::path::PathBuf = checkout.into();
-        let refused = refused_host_paths(
-            &orch.config_dir,
-            orch.sandbox_deny_read(),
-            cairn_sandbox::OperatorCredentialFloor::for_this_machine(),
-        );
-        let refused_prefixes = refused_prefixes(&checkout, &refused);
-        self.files = Some(FileScope {
-            project_id: project_id.to_string(),
-            checkout,
-            changed,
-            refused_prefixes,
-        });
-        self
+async fn project_files(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    project_id: &str,
+    changed: std::collections::BTreeSet<String>,
+) -> RunFiles {
+    let mut held = RunFiles {
+        run_project: Some(project_id.to_string()),
+        files: None,
+    };
+    let checkout = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT repo_path FROM projects WHERE id = ?1",
+            (project_id.to_string(),),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
+        )
+        .await
+        .ok()
+        .flatten();
+    let Some(checkout) = checkout else {
+        return held;
+    };
+    let checkout: std::path::PathBuf = checkout.into();
+    let (config_dir, deny, root) = (
+        orch.config_dir.clone(),
+        orch.sandbox_deny_read(),
+        checkout.clone(),
+    );
+    let refused = super::off_task(move || {
+        let floor = cairn_sandbox::OperatorCredentialFloor::for_this_machine();
+        refused_prefixes(&root, &refused_host_paths(&config_dir, deny, floor))
+    })
+    .await;
+    match refused {
+        Ok(refused_prefixes) => {
+            held.files = Some(FileScope {
+                project_id: project_id.to_string(),
+                checkout,
+                changed,
+                refused_prefixes,
+            });
+        }
+        Err(error) => log::warn!("search: file hits were left out: {error}"),
     }
+    held
 }
 
 pub(crate) fn for_caller(request: &McpCallbackRequest) -> SearchGrant {
