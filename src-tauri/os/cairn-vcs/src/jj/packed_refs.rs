@@ -159,7 +159,7 @@ fn heal_stale_lock(
         ));
     }
     log::warn!(
-        "{ctx}: removed proven-stale packed-refs lock {} after waiting {:.1}s; lsof found no live holder",
+        "{ctx}: removed proven-stale packed-refs lock {} after waiting {:.1}s; no live process has it open",
         lock.display(),
         stale_after.as_secs_f64()
     );
@@ -266,7 +266,7 @@ impl Patience {
                     self.ctx
                 ));
             }
-            // WHY: even the bounded `lsof` probe can exceed the remaining operation budget.
+            // WHY: even the bounded holder probe can exceed the remaining operation budget.
             // A deadline-bound caller only waits; unbudgeted maintenance owns proof and removal.
             return Ok(Recovery::Wait(RETRY_DELAY.min(remaining)));
         }

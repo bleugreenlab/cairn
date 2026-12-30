@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use std::time::Instant;
+
+#[cfg(target_os = "linux")]
+mod procfs;
 
 // WHY: longer than any index or packed-refs rewrite holds its lock, far shorter than the 600 s
 // managed-store lease.
@@ -11,7 +14,7 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 // WHY: a service manager's minimal PATH must not hide lsof, so the system directories always come
 // first.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 const LSOF_SEARCH_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,18 +33,27 @@ pub struct LockIdentity {
 pub enum LockProofError {
     #[error("ask lsof who holds {}: lsof timed out", .0.display())]
     TimedOut(PathBuf),
+    // WHY: this machine cannot answer for any lock, so a caller may fall back to the lock's age;
+    // `Withheld` means a process that may hold this one went unseen, so a caller must not.
     #[error("{0}")]
     Unavailable(String),
+    #[error("{0}")]
+    Withheld(String),
     #[error("{0}")]
     Failed(String),
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub fn lock_holder(lock: &Path) -> Result<Option<LockHolder>, LockProofError> {
+    procfs::ProcessTable::host().holder(lock)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn lock_holder(lock: &Path) -> Result<Option<LockHolder>, LockProofError> {
     probe_holder(lsof_command(), lock, Duration::from_secs(5))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn lsof_command() -> Command {
     let inherited = std::env::var("PATH").unwrap_or_default();
     let search_path = if inherited.is_empty() {
@@ -52,7 +64,7 @@ fn lsof_command() -> Command {
     crate::toolchain_path::command_on_path("lsof", &search_path)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn probe_holder(
     command: Command,
     lock: &Path,
@@ -61,7 +73,7 @@ fn probe_holder(
     probe_holder_with(command, lock, timeout, Command::spawn)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn probe_holder_with(
     mut command: Command,
     lock: &Path,
@@ -102,7 +114,7 @@ fn probe_holder_with(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn lsof_output(mut child: Child, timeout: Duration) -> std::io::Result<(ExitStatus, Vec<u8>)> {
     use std::io::{self, Read};
 
@@ -142,7 +154,7 @@ fn lsof_output(mut child: Child, timeout: Duration) -> std::io::Result<(ExitStat
     result
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn wait_until(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
@@ -159,7 +171,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> std::io::Result<Option<Ex
 #[cfg(not(unix))]
 pub fn lock_holder(_lock: &Path) -> Result<Option<LockHolder>, LockProofError> {
     Err(LockProofError::Unavailable(
-        "no lsof on this platform to prove the lock unheld".to_string(),
+        "no way on this platform to prove the lock unheld".to_string(),
     ))
 }
 
@@ -290,7 +302,7 @@ mod tests {
         assert!(prove_abandoned(&lock, LOCK_WAIT).unwrap().is_none());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn an_old_lock_a_live_process_holds_open_is_never_removed() {
         let temp = TempDir::new().unwrap();
@@ -324,7 +336,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let lock = temp.path().join("packed-refs.lock");
         std::fs::write(&lock, "old\n").unwrap();
-        let identity = prove_abandoned_with(&lock, Duration::ZERO, no_holder)
+        let identity = prove_abandoned_with(&lock, Duration::ZERO, |_| Ok(None))
             .unwrap()
             .unwrap();
         // WHY: holding the original inode open stops the filesystem from handing its number to the
@@ -340,19 +352,19 @@ mod tests {
         assert!(lock.exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn fake_lsof(script: &str) -> Command {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script, "fake-lsof"]);
         command
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn no_holder(lock: &Path) -> Result<Option<LockHolder>, LockProofError> {
         probe_holder(fake_lsof("exit 1"), lock, Duration::from_secs(5))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn stalled_lsof_is_killed_and_reaped_without_proving_abandonment() {
         let temp = TempDir::new().unwrap();
@@ -387,7 +399,7 @@ mod tests {
         assert!(lock.exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn real_lsof_names_a_lock_held_by_this_process() {
         let temp = TempDir::new().unwrap();
@@ -417,7 +429,7 @@ mod tests {
 
     #[cfg(not(unix))]
     #[test]
-    fn a_platform_without_lsof_never_proves_a_lock_abandoned() {
+    fn a_platform_without_a_holder_probe_never_proves_a_lock_abandoned() {
         let temp = TempDir::new().unwrap();
         let lock = temp.path().join("index.lock");
         std::fs::write(&lock, "orphaned\n").unwrap();
