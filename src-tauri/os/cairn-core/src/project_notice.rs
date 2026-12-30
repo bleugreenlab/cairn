@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+pub const PROJECT_NOTICE: &str = "project_notice";
+
 pub const REBUILD_NOTICE_KIND: &str = "rebuild";
 pub const CHECK_CONFIG_NOTICE_KIND: &str = "check configuration";
 
@@ -40,7 +42,7 @@ pub async fn notify_project(
         orch,
         crate::routes::Mint {
             fact: crate::routes::RouteFact {
-                source: cairn_attention::message_render::PROJECT_NOTICE.to_string(),
+                source: PROJECT_NOTICE.to_string(),
                 identity: notice.identity,
                 fields,
                 origin: None,

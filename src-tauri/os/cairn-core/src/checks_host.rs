@@ -42,7 +42,7 @@ impl Orchestrator {
 }
 
 pub(crate) fn restart_stamp() -> Option<RestartStamp> {
-    cairn_attention::wakes::rebuild::current_boot().map(|boot| RestartStamp {
+    crate::orchestrator::wakes::current_boot().map(|boot| RestartStamp {
         build_id: boot.build_id.clone(),
         source_commit: boot.source_commit.clone(),
     })

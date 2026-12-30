@@ -1,6 +1,6 @@
 use super::super::build_failure;
-use cairn_attention::wakes::metrics::{self, payload, Actor};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::orchestrator::wakes::metrics::{self, payload, Actor};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_fleet::project_services::runs::ServiceRunRole;
@@ -108,46 +108,26 @@ pub(super) async fn dispatch(
         (None, ChangeMode::Append) => {
             let parsed = payload::parse_definition(payload).map_err(fail)?;
             let actor = actor(orch, request, project, false).await.map_err(fail)?;
-            let summary = metrics::define_metric(
-                &cairn_core::attention_host::measurements(orch),
-                request,
-                project,
-                &actor,
-                parsed.value,
-                dry_run,
-            )
-            .await
-            .map_err(fail)?;
+            let summary =
+                metrics::define_metric(orch, request, project, &actor, parsed.value, dry_run)
+                    .await
+                    .map_err(fail)?;
             with_adjustments(summary, &parsed.adjusted)
         }
         (Some(name), ChangeMode::Append) => {
             let push = payload::parse_push(payload, metrics::now_ms()).map_err(fail)?;
             let actor = actor(orch, request, project, true).await.map_err(fail)?;
-            metrics::push_reading(
-                &cairn_core::attention_host::measurements(orch),
-                project,
-                name,
-                &actor,
-                push,
-                dry_run,
-            )
-            .await
-            .map_err(fail)?
+            metrics::push_reading(orch, project, name, &actor, push, dry_run)
+                .await
+                .map_err(fail)?
         }
         (Some(name), ChangeMode::Patch) => {
             let parsed = payload::parse_patch(payload).map_err(fail)?;
             let actor = actor(orch, request, project, false).await.map_err(fail)?;
-            let summary = metrics::patch_metric(
-                &cairn_core::attention_host::measurements(orch),
-                request,
-                project,
-                name,
-                &actor,
-                parsed.value,
-                dry_run,
-            )
-            .await
-            .map_err(fail)?;
+            let summary =
+                metrics::patch_metric(orch, request, project, name, &actor, parsed.value, dry_run)
+                    .await
+                    .map_err(fail)?;
             with_adjustments(summary, &parsed.adjusted)
         }
         (None, mode) => {

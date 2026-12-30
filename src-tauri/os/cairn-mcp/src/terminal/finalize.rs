@@ -234,8 +234,8 @@ pub(super) fn finalize_terminal_session(
         .as_ref()
         .map(cairn_core_base::execution_outputs::RetainedNotice::from);
 
-    if let Err(error) = cairn_core_base::terminal_wakes::route_terminal_exit(
-        &cairn_core::attention_host::runtime(orch),
+    if let Err(error) = cairn_core::internal::orchestrator::wakes::route_terminal_exit(
+        orch,
         process_ref,
         detail_uri,
         exit_code,

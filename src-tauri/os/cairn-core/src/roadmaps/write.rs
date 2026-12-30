@@ -11,8 +11,8 @@ use super::evaluate::{announce, clear_episode_conn, settle_conn, wake_key, Nudge
 use super::payload::DEFAULT_IDLE_SECONDS;
 use super::store::{id_by_slug_conn, ids_conn, load_conn, Roadmap};
 use super::{Actor, RoadmapPatch, RoadmapSpec, RoadmapStatus, SliceSpec};
+use crate::orchestrator::wakes::metrics::deliver_to_thread_conn;
 use crate::orchestrator::Orchestrator;
-use cairn_attention::wakes::metrics::deliver_to_thread_conn;
 
 const MAX_SLICES: usize = 100;
 const MAX_SLICE_ISSUES: usize = 50;
@@ -36,16 +36,17 @@ fn refused<T>(why: impl Into<String>) -> DbResult<T> {
 
 impl Scope<'_> {
     async fn active_thread(&self, raw: &str, role: &str) -> DbResult<String> {
-        let named = if raw.contains("://") {
-            cairn_uri::parse_uri(raw)
-                .as_ref()
-                .and_then(cairn_uri::thread_root)
+        let uri = if raw.contains("://") {
+            raw.to_string()
         } else {
-            cairn_uri::parse_thread_mention(&format!("{}/{raw}", self.project_key))
+            format!("cairn://p/{}/{raw}", self.project_key)
         };
-        let Some((project, home)) = named else {
+        let Some((project, home)) = cairn_uri::parse_uri(&uri)
+            .as_ref()
+            .and_then(cairn_uri::thread_root)
+        else {
             return refused(format!(
-                "{role} `{raw}` is not a thread address; write cairn://p/{}/t/<thread>",
+                "{role} `{raw}` is not a thread address; write cairn://p/{}/<thread>",
                 self.project_key
             ));
         };
@@ -280,7 +281,7 @@ impl Scope<'_> {
             }
             (None, Actor::Operator) => {
                 return refused(format!(
-                    "name the lead thread: lead:\"cairn://p/{}/t/<thread>\"",
+                    "name the lead thread: lead:\"cairn://p/{}/<thread>\"",
                     self.project_key
                 ))
             }
@@ -456,7 +457,6 @@ impl Scope<'_> {
         let why = reason.map_or(String::new(), |reason| format!(" Reason: {reason}"));
         nudges.extend(
             deliver_to_thread_conn(
-                &crate::attention_host::CoreRecipients,
                 self.conn,
                 &before.lead.id,
                 &format!(

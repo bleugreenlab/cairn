@@ -506,10 +506,7 @@ impl Default for FactRegistry {
             ("post_commented", post_commented),
             ("ingress", ingress),
             ("channel_message", channel_message),
-            (
-                cairn_attention::message_render::PROJECT_NOTICE,
-                project_notice,
-            ),
+            (crate::project_notice::PROJECT_NOTICE, project_notice),
             (
                 cairn_fleet::unreturned::EXECUTOR_UPDATE_UNRETURNED,
                 executor_update_unreturned,

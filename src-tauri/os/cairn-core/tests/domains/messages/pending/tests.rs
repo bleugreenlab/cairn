@@ -184,7 +184,7 @@ async fn a_reconciled_closed_session_still_lists() {
     set_current_session(
         &db,
         "closed",
-        Some(cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON),
+        Some(cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::ALREADY_TERMINAL_RECONCILED_REASON),
     )
     .await;
 

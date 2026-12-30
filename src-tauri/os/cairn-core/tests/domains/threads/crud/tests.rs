@@ -220,43 +220,6 @@ async fn taking_a_former_address_retires_it_and_is_refused_while_a_channel_deliv
 }
 
 #[tokio::test]
-async fn a_top_level_thread_may_be_created_with_or_renamed_to_a_project_resources_name() {
-    use cairn_uri::ThreadHome;
-    let db = db("thread-project-nouns.db").await;
-    seed_project(&db, "project-a").await;
-    let topic = create(&db, input("project-a", "topic")).await.unwrap();
-    for name in ["issues", "services", "roadmaps"] {
-        let made = create(&db, input("project-a", name)).await.unwrap();
-        assert_eq!(
-            cairn_uri::build_thread_uri("project-a", &home_of(&made)),
-            format!("cairn://p/project-a/t/{name}")
-        );
-        assert_eq!(resolve(&db, &ThreadHome::top(name)).await, Some(made.id));
-    }
-    update(&db, rename(&topic.id, "metrics")).await.unwrap();
-    assert_eq!(
-        resolve(&db, &ThreadHome::top("metrics")).await,
-        Some(topic.id.clone())
-    );
-    for name in ["1234", "root", "t"] {
-        assert!(
-            create(&db, input("project-a", name)).await.is_err(),
-            "{name}"
-        );
-        assert!(
-            update(&db, rename(&topic.id, name)).await.is_err(),
-            "{name}"
-        );
-    }
-    for name in ["chat", "db", "threads", "root", "1234"] {
-        assert!(
-            create(&db, child("project-a", &topic, name)).await.is_err(),
-            "{name}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn child_threads_are_named_per_parent_and_one_level_deep() {
     let db = db("thread-children-names.db").await;
     seed_project(&db, "project-a").await;

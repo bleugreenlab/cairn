@@ -1,5 +1,5 @@
-use cairn_attention::wakes::measures::thread_read_request;
-use cairn_attention::wakes::metrics::*;
+use cairn_core::internal::orchestrator::wakes::measures::thread_read_request;
+use cairn_core::internal::orchestrator::wakes::metrics::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -84,7 +84,7 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
         ("SELECT id FROM samples", "more than one row"),
     ] {
         let error = define_metric(
-            &cairn_core::attention_host::measurements(&orch),
+            &orch,
             &request,
             "p",
             &owner,
@@ -96,7 +96,7 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
         assert!(error.contains(refusal), "{sql}: {error}");
     }
     define_metric(
-        &cairn_core::attention_host::measurements(&orch),
+        &orch,
         &request,
         "p",
         &owner,
@@ -126,12 +126,7 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
     let now = now_ms();
     let admission = admit(&db, now).await.unwrap();
     assert_eq!(admission.started.len(), 1);
-    evaluate(
-        cairn_core::attention_host::measurements(&orch),
-        db.clone(),
-        admission.started[0].clone(),
-    )
-    .await;
+    evaluate(orch.clone(), db.clone(), admission.started[0].clone()).await;
     assert_eq!(
         readings().await,
         vec![("ok".to_string(), Some(2.0), Some(2), None)]
@@ -144,12 +139,7 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
     .await
     .unwrap();
     let admission = admit(&db, now_ms()).await.unwrap();
-    evaluate(
-        cairn_core::attention_host::measurements(&orch),
-        db.clone(),
-        admission.started[0].clone(),
-    )
-    .await;
+    evaluate(orch.clone(), db.clone(), admission.started[0].clone()).await;
     let last = readings().await.pop().unwrap();
     assert_eq!(last.0, "failed");
     assert!(last.3.unwrap().contains("DELETE"));
@@ -199,7 +189,7 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
     };
     for name in ["alpha", "beta", "empty"] {
         define_metric(
-            &cairn_core::attention_host::measurements(&orch),
+            &orch,
             &request,
             "p",
             &owner,
@@ -324,16 +314,9 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
         id: "t-exec".into(),
         name: "execution".into(),
     };
-    define_metric(
-        &cairn_core::attention_host::measurements(&orch),
-        &request,
-        "p",
-        &exec,
-        push_metric("ours"),
-        false,
-    )
-    .await
-    .unwrap();
+    define_metric(&orch, &request, "p", &exec, push_metric("ours"), false)
+        .await
+        .unwrap();
     db.execute_script(
         "UPDATE threads SET name = 'execution-old' WHERE id = 't-exec';
          INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
@@ -346,7 +329,7 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
         name: "execution".into(),
     };
     define_metric(
-        &cairn_core::attention_host::measurements(&orch),
+        &orch,
         &request,
         "p",
         &namesake,
@@ -472,7 +455,7 @@ async fn only_the_desktop_operator_writes_without_a_run() {
 
 mod pending_validation {
     use super::*;
-    use cairn_attention::wakes::rebuild::{Containment, RunnerBoot};
+    use cairn_core::internal::orchestrator::wakes::{Containment, RunnerBoot};
     use cairn_db::storage::metrics::{self as store, NewMetric, SourceKind, Validation};
     use std::future::Future;
     use std::pin::Pin;
@@ -593,7 +576,7 @@ mod pending_validation {
     }
 
     struct OpenBranch;
-    impl cairn_attention::wakes::measures::MergePatch for OpenBranch {
+    impl cairn_core::internal::orchestrator::wakes::measures::MergePatch for OpenBranch {
         fn open_patch<'a>(
             &'a self,
             project: &'a str,
@@ -626,7 +609,9 @@ mod pending_validation {
 
     #[tokio::test]
     async fn a_pending_metric_baselines_its_frozen_criterion_on_the_first_reading() {
-        use cairn_attention::wakes::measures::{validate_measure_filing, APP_DB_SOURCE};
+        use cairn_core::internal::orchestrator::wakes::measures::{
+            validate_measure_filing, APP_DB_SOURCE,
+        };
         use cairn_core::issues::{criteria, crud};
         use cairn_core::transitions::Resolution;
         let (orch, db) = fixture("metrics-open-criterion.db").await;
@@ -638,7 +623,7 @@ mod pending_validation {
         .unwrap();
         let sql = "SELECT count(*), count(*) FROM later";
         let deferred = validate_measure_filing(
-            &cairn_core::attention_host::measurements(&orch),
+            &orch,
             APP_DB_SOURCE,
             sql,
             Some("cairn://p/p/7"),
@@ -651,7 +636,7 @@ mod pending_validation {
         .unwrap();
         assert!(deferred.issue_open);
         let refusal = validate_measure_filing(
-            &cairn_core::attention_host::measurements(&orch),
+            &orch,
             APP_DB_SOURCE,
             "SELECT count(*) FROM sampless",
             Some("cairn://p/p/7"),
@@ -736,13 +721,9 @@ mod pending_validation {
             "SELECT COUNT(*) FROM issue_criteria WHERE state = 'judging' AND baseline_at_ms IS NULL", (),
         ).await.unwrap(), Some(1));
         assert_eq!(
-            validate_pending_metrics(
-                &cairn_core::attention_host::measurements(&orch),
-                &boot(OLDER),
-                &Graph
-            )
-            .await
-            .unwrap(),
+            validate_pending_metrics(&orch, &boot(OLDER), &Graph)
+                .await
+                .unwrap(),
             0
         );
 
@@ -752,25 +733,16 @@ mod pending_validation {
         .await
         .unwrap();
         assert_eq!(
-            validate_pending_metrics(
-                &cairn_core::attention_host::measurements(&orch),
-                &boot(CONTAINING),
-                &Graph
-            )
-            .await
-            .unwrap(),
+            validate_pending_metrics(&orch, &boot(CONTAINING), &Graph)
+                .await
+                .unwrap(),
             1
         );
         let (state, due) = validation(&db, "later.count").await;
         assert_eq!(state, "validated");
         let admission = admit(&db, due.expect("due at once")).await.unwrap();
         assert_eq!(admission.started.len(), 1);
-        evaluate(
-            cairn_core::attention_host::measurements(&orch),
-            db.clone(),
-            admission.started[0].clone(),
-        )
-        .await;
+        evaluate(orch.clone(), db.clone(), admission.started[0].clone()).await;
         assert_eq!(readings(&db).await, vec![("ok".to_string(), Some(3.0))]);
         assert_eq!(db.query_opt_i64(
             "SELECT COUNT(*) FROM issue_criteria WHERE state = 'judging' AND baseline_value = 3", (),
@@ -795,13 +767,9 @@ mod pending_validation {
             .await
             .unwrap();
         for _ in 0..2 {
-            validate_pending_metrics(
-                &cairn_core::attention_host::measurements(&orch),
-                &boot(CONTAINING),
-                &Graph,
-            )
-            .await
-            .unwrap();
+            validate_pending_metrics(&orch, &boot(CONTAINING), &Graph)
+                .await
+                .unwrap();
         }
         let messages = owner_messages(&db).await;
         assert_eq!(messages.len(), 2, "{messages:?}");

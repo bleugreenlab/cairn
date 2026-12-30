@@ -113,8 +113,7 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
 pub const ROOT_THREAD_NAME: &str = "root";
 
 // WHY: the segment that marks a thread address. It stays reserved among project
-// names so a flat address can never mean a thread called `t`, and no thread takes it,
-// because the mention `@PROJECT/t/NAME` already means the top-level thread NAME.
+// names so a flat address can never mean a thread called `t`.
 pub(crate) const THREAD_MARKER: &str = "t";
 
 pub(crate) fn is_flat_thread_name(name: &str) -> bool {
@@ -138,28 +137,10 @@ pub(crate) fn check_child_name(name: &str) -> Result<(), String> {
 
 pub fn validate_thread_name(name: &str) -> Result<(), String> {
     check_name(name)?;
-    if name == THREAD_MARKER {
-        return Err(format!(
-            "thread name '{THREAD_MARKER}' is reserved: it marks a thread address, as in cairn://p/PROJECT/{THREAD_MARKER}/NAME; choose another name"
-        ));
+    if NAMES_NEVER_FLAT_THREADS.contains(&name) {
+        return Err(format!("thread name is reserved: {name}"));
     }
     Ok(())
-}
-
-pub fn flat_address_notice(project: &str, home: &crate::ThreadHome) -> Option<String> {
-    if home.is_child() {
-        return None;
-    }
-    let address = crate::build_thread_uri(project, home);
-    let flat = format!("{}/{}", crate::build_project_uri(project), home.path());
-    let outcome = match crate::parse_uri(&flat) {
-        Some(resource) if crate::thread_root(&resource).is_some() => return None,
-        Some(_) => "resolves to the project resource instead",
-        None => "does not reach it",
-    };
-    Some(format!(
-        "The thread's address is {address}; the flat form {flat} {outcome}"
-    ))
 }
 
 pub(crate) fn check_name(name: &str) -> Result<(), String> {

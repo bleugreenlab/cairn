@@ -374,7 +374,7 @@ const SESSION_UNRESOLVABLE_BOUNDARY_REASON: &str = "session_unresolvable";
 
 const PROVIDER_REFUSAL_BOUNDARY_REASON: &str = "provider_refusal";
 
-const TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
+const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
 const AGY_ACCOUNT_CHANGED_BOUNDARY_REASON: &str = "Antigravity account changed";
 
 pub const SYSTEM_PROMPT_CHANGED_BOUNDARY_REASON: &str = "system_prompt_changed";
@@ -1037,7 +1037,7 @@ fn closed_session_refusal(session: &Session) -> Option<String> {
         SessionStatus::Open => None,
         SessionStatus::Closed
             if session.terminal_reason.as_deref()
-                == Some(cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON) =>
+                == Some(crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON) =>
         {
             None
         }
@@ -2463,7 +2463,7 @@ pub fn prepare_job(
             super::hold_refused_launch(
                 &owning_db,
                 job_id,
-                cairn_attention::wakes::provider_limits::HoldKind::Launch,
+                crate::orchestrator::wakes::HoldKind::Launch,
                 None,
                 None,
                 capacity,
@@ -2729,10 +2729,10 @@ fn held_unless_admitted(
     log::info!("[prepare_job] job {job_id} waits for a seat: {reason}");
     on_refusal()?;
     run_db_borrowed(async {
-        cairn_attention::wakes::provider_limits::arm_queue_hold(
+        crate::orchestrator::wakes::arm_queue_hold(
             owning_db,
             job_id,
-            cairn_attention::wakes::provider_limits::HoldKind::Launch,
+            crate::orchestrator::wakes::HoldKind::Launch,
             None,
             orch.services.clock.now(),
         )
@@ -4059,7 +4059,7 @@ fn continue_job_launch_locked(
             let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            cairn_attention::wakes::provider_limits::active_supply_hold(&db, job_id).await
+            crate::orchestrator::wakes::active_supply_hold(&db, job_id).await
         })?
     } else {
         None
@@ -4168,8 +4168,8 @@ fn continue_job_launch_locked(
                 let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
                     .await
                     .map_err(|e| e.to_string())?;
-                cairn_attention::wakes::provider_limits::restore_resume_hold_after_launch_failure(
-                    std::sync::Arc::new(crate::attention_host::CoreRecipients),
+                crate::orchestrator::wakes::restore_resume_hold_after_launch_failure(
+                    orch,
                     &db,
                     &hold_id,
                     orch.services.clock.now(),
@@ -4274,10 +4274,10 @@ fn continue_job_launch_locked_inner(
             cause,
         ))
         .map_err(|error| error.to_string())?;
-        run_db_borrowed(cairn_attention::wakes::provider_limits::arm_queue_hold(
+        run_db_borrowed(crate::orchestrator::wakes::arm_queue_hold(
             &owning_db,
             job_id,
-            cairn_attention::wakes::provider_limits::HoldKind::Resume,
+            crate::orchestrator::wakes::HoldKind::Resume,
             Some(subject),
             orch.services.clock.now(),
         ))?;
@@ -4296,15 +4296,15 @@ fn continue_job_launch_locked_inner(
                     cause,
                 ))
                 .map_err(|error| error.to_string())?;
-                run_db_borrowed(cairn_attention::wakes::provider_limits::arm_queue_hold(
+                run_db_borrowed(crate::orchestrator::wakes::arm_queue_hold(
                     &owning_db,
                     job_id,
-                    cairn_attention::wakes::provider_limits::HoldKind::Resume,
+                    crate::orchestrator::wakes::HoldKind::Resume,
                     Some(subject),
                     orch.services.clock.now(),
                 ))?;
                 message_custody.take();
-                return Err(cairn_attention::wakes::provider_limits::QUEUED.to_string());
+                return Err(crate::orchestrator::wakes::QUEUED.to_string());
             }
         };
 
@@ -4564,10 +4564,8 @@ fn continue_job_launch_locked_inner(
                 Some(turn),
             ) = (&refusal, precreated_turn_id.as_deref())
             {
-                if cairn_attention::wakes::provider_limits::integration_update_model_ref(
-                    &capacity.subject,
-                )
-                .is_some()
+                if crate::orchestrator::wakes::integration_update_model_ref(&capacity.subject)
+                    .is_some()
                 {
                     let held = HeldContinuation::capture(
                         own_message.as_ref(),
@@ -4579,7 +4577,7 @@ fn continue_job_launch_locked_inner(
                     super::hold_refused_launch(
                         &owning_db,
                         job_id,
-                        cairn_attention::wakes::provider_limits::HoldKind::Resume,
+                        crate::orchestrator::wakes::HoldKind::Resume,
                         None,
                         Some(turn),
                         capacity,
@@ -4645,7 +4643,6 @@ fn continue_job_launch_locked_inner(
         owning_db.clone(),
         current_session_id.clone(),
     ))?;
-    let mut agy_conversation_missing = false;
     let agy_successor = match source_session.as_ref() {
         Some(session)
             if session.backend == "agy"
@@ -4685,13 +4682,11 @@ fn continue_job_launch_locked_inner(
                 };
                 use crate::orchestrator::session::{agy_residence, AgyConversation, AgyResidence};
                 let lives_here = run_db_borrowed(crate::backends::agy::agy_conversation_is_here(
-                    orch,
                     &owning_db,
                     &session.id,
                     session.backend_id.as_deref(),
                     source,
                 ))?;
-                agy_conversation_missing = !lives_here;
                 match agy_residence(
                     orch,
                     job_id,
@@ -4707,11 +4702,7 @@ fn continue_job_launch_locked_inner(
                     AgyResidence::Resume => None,
                     AgyResidence::Replace(account) => Some(account),
                     AgyResidence::Wait => {
-                        let reason = if agy_conversation_missing {
-                            "Antigravity has no copy of this conversation on this machine. Cairn will continue it from its own history as soon as a signed-in Antigravity account can serve it."
-                        } else {
-                            "The Antigravity conversation cannot resume on an available account yet."
-                        };
+                        let reason = "The Antigravity conversation cannot resume on an available account yet.";
                         if let Some(turn) = precreated_turn_id.as_deref() {
                             let held = HeldContinuation::capture(
                                 message.as_ref(),
@@ -4720,7 +4711,7 @@ fn continue_job_launch_locked_inner(
                                 cause,
                             );
                             let json = serde_json::to_string(&held).map_err(|e| e.to_string())?;
-                            let refusal = cairn_models::types::supply::CapacityRefusal {
+                            let refusal = cairn_models::supply::CapacityRefusal {
                                 subject: format!(
                                     "agy/{}",
                                     job.model.as_deref().unwrap_or("the requested model")
@@ -4732,7 +4723,7 @@ fn continue_job_launch_locked_inner(
                             super::hold_refused_launch(
                                 &owning_db,
                                 job_id,
-                                cairn_attention::wakes::provider_limits::HoldKind::Resume,
+                                crate::orchestrator::wakes::HoldKind::Resume,
                                 None,
                                 Some(turn),
                                 &refusal,
@@ -4753,9 +4744,7 @@ fn continue_job_launch_locked_inner(
         Some(session) if agy_successor.is_some() => {
             let seed = match compose_forced_reseed(orch, &owning_db, &job, &session) {
                 Ok(composed) => composed.framed().to_string(),
-                Err(ComposeRefusal::NoTranscript)
-                    if session.backend_id.is_none() || agy_conversation_missing =>
-                {
+                Err(ComposeRefusal::NoTranscript) if session.backend_id.is_none() => {
                     run_db_borrowed(compose_launch_inputs(
                         owning_db.clone(),
                         job_id.to_string(),
@@ -4786,13 +4775,8 @@ fn continue_job_launch_locked_inner(
             )?;
             turn_adopted_in_rotation = true;
             session_boundary = Some(
-                SessionBoundary::digest_reseed(session.backend.clone(), seed.len()).with_reason(
-                    if agy_conversation_missing {
-                        TRANSCRIPT_MISSING_BOUNDARY_REASON
-                    } else {
-                        AGY_ACCOUNT_CHANGED_BOUNDARY_REASON
-                    },
-                ),
+                SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
+                    .with_reason(AGY_ACCOUNT_CHANGED_BOUNDARY_REASON),
             );
             reseed_outcome = Some(ReseedOutcome {
                 new_session_id: new_id.clone(),
@@ -5143,19 +5127,16 @@ fn continue_job_launch_locked_inner(
                                         .clone()
                                         .filter(|_| continues_closed_work)
                                         .filter(|_| parent.backend == session.backend);
-                                    let source_state = fork_source.as_deref().map_or(
-                                        ForkSource::Present,
-                                        |source| {
-                                            fork_source_state(
+                                    let transcript_missing =
+                                        fork_source.as_deref().is_some_and(|source| {
+                                            !fork_source_present(
                                                 orch, &owning_db, &job, &parent, source,
                                             )
-                                        },
-                                    );
-                                    if source_state != ForkSource::Present {
-                                        warn_fork_source_unusable(&parent, &session.id);
+                                        });
+                                    if transcript_missing {
+                                        warn_fork_transcript_missing(&parent, &session.id);
                                     }
-                                    let fork_source =
-                                        fork_source.filter(|_| source_state == ForkSource::Present);
+                                    let fork_source = fork_source.filter(|_| !transcript_missing);
                                     if let Some(source_backend_id) = fork_source {
                                         session_start = crate::backends::SessionStart::Fork {
                                             session_id: session.id.clone(),
@@ -5179,7 +5160,7 @@ fn continue_job_launch_locked_inner(
                                                 session_boundary = Some(closed_work_boundary(
                                                     session.backend.clone(),
                                                     &outcome,
-                                                    source_state,
+                                                    transcript_missing,
                                                 ));
                                             } else {
                                                 resumes_provider_change = true;
@@ -5265,7 +5246,7 @@ fn continue_job_launch_locked_inner(
             }
             SessionStatus::Closed => {
                 if session.terminal_reason.as_deref()
-                    == Some(cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON)
+                    == Some(crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON)
                 {
                     let new_session = run_db({
                         let db = owning_db.clone();
@@ -7398,32 +7379,23 @@ impl From<ComposeRefusal> for String {
 }
 
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkSource {
-    Present,
-    Missing,
-    AccountChanged,
-}
-
-#[doc(hidden)]
-pub fn fork_source_state(
+pub fn fork_source_present(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     job: &DbJob,
     parent: &Session,
     source_backend_id: &str,
-) -> ForkSource {
+) -> bool {
     if parent.backend == crate::backends::agy::AGY_BACKEND_KEY {
         use crate::orchestrator::session::{agy_residence, AgyConversation, AgyResidence};
         let lives_here = run_db_borrowed(crate::backends::agy::agy_conversation_is_here(
-            orch,
             db,
             &parent.id,
             Some(source_backend_id),
             parent.account_id.as_deref(),
         ))
         .unwrap_or(false);
-        let residence = agy_residence(
+        return agy_residence(
             orch,
             &job.id,
             Some(&job.project_id),
@@ -7441,27 +7413,18 @@ pub fn fork_source_state(
                 parent.id
             );
             AgyResidence::Wait
-        });
-        return match residence {
-            _ if !lives_here => ForkSource::Missing,
-            AgyResidence::Resume => ForkSource::Present,
-            AgyResidence::Wait | AgyResidence::Replace(_) => ForkSource::AccountChanged,
-        };
+        }) == AgyResidence::Resume;
     }
     if parent.backend != crate::backends::CLAUDE_FAMILY_BACKEND {
-        return ForkSource::Present;
+        return true;
     }
     let stores = cairn_common::claude_stores::claude_transcript_stores(
         orch.credential_store_handle().config_dir(),
     );
-    if crate::backends::claude_transcript::transcript_present(&stores, source_backend_id) {
-        ForkSource::Present
-    } else {
-        ForkSource::Missing
-    }
+    crate::backends::claude_transcript::transcript_present(&stores, source_backend_id)
 }
 
-fn warn_fork_source_unusable(parent: &Session, successor_id: &str) {
+fn warn_fork_transcript_missing(parent: &Session, successor_id: &str) {
     log::warn!(
         "The {} conversation of session {} cannot be forked here; reseeding {successor_id} from its digest instead",
         parent.backend,
@@ -7491,13 +7454,18 @@ fn compose_successor_seed(
 pub fn closed_work_boundary(
     backend: String,
     outcome: &ReseedOutcome,
-    source: ForkSource,
+    transcript_missing: bool,
 ) -> SessionBoundary {
+    let reason = if backend == crate::backends::agy::AGY_BACKEND_KEY {
+        AGY_ACCOUNT_CHANGED_BOUNDARY_REASON
+    } else {
+        CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON
+    };
     let boundary = SessionBoundary::digest_reseed(backend, outcome.seed_content.len());
-    match source {
-        ForkSource::Present => boundary,
-        ForkSource::Missing => boundary.with_reason(TRANSCRIPT_MISSING_BOUNDARY_REASON),
-        ForkSource::AccountChanged => boundary.with_reason(AGY_ACCOUNT_CHANGED_BOUNDARY_REASON),
+    if transcript_missing {
+        boundary.with_reason(reason)
+    } else {
+        boundary
     }
 }
 
@@ -7616,15 +7584,14 @@ fn first_launch_fork_fallback(
         let db = owning_db.clone();
         run_db(async move { crate::sessions::queries::get(db.as_ref(), &parent_id).await })?
     };
-    let source = fork_source_state(orch, owning_db, job, &parent, source_backend_id);
-    if source == ForkSource::Present {
+    if fork_source_present(orch, owning_db, job, &parent, source_backend_id) {
         return Ok((session_start, None, None));
     }
-    warn_fork_source_unusable(&parent, &session.id);
+    warn_fork_transcript_missing(&parent, &session.id);
     let outcome = compose_successor_seed(orch, owning_db, job, &parent, &session.id)?;
     let boundary = outcome
         .as_ref()
-        .map(|outcome| closed_work_boundary(session.backend.clone(), outcome, source));
+        .map(|outcome| closed_work_boundary(session.backend.clone(), outcome, true));
     Ok((
         crate::backends::SessionStart::New {
             session_id: session.id,

@@ -1,5 +1,3 @@
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -725,46 +723,3 @@ pub fn solve_band(
 
 #[cfg(test)]
 mod signed_tests;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Shortfall {
-    pub reason: String,
-    pub supply: bool,
-    pub resets_at: Option<i64>,
-    pub reset_account: Option<String>,
-}
-
-impl fmt::Display for Shortfall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CapacityRefusal {
-    pub subject: String,
-    pub reason: String,
-    pub retry_at: Option<i64>,
-    pub retry_account: Option<String>,
-}
-
-impl fmt::Display for CapacityRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-impl CapacityRefusal {
-    pub fn of(
-        subject: impl Into<String>,
-        reason: impl Into<String>,
-        shortfall: &Shortfall,
-    ) -> Self {
-        Self {
-            subject: subject.into(),
-            reason: reason.into(),
-            retry_at: shortfall.resets_at,
-            retry_account: shortfall.reset_account.clone(),
-        }
-    }
-}

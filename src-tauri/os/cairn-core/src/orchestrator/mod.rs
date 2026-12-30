@@ -3909,18 +3909,9 @@ impl Orchestrator {
             cairn_checks::main_cadence::origin_observed(&orch.checks_host()).await;
             cairn_fleet::project_services::sources::start_project_launch_services(&orch).await;
             crate::orchestrator::base_branch_sync::spawn_base_branch_poll(&orch);
-            cairn_attention::wakes::rebuild::evaluate_pending_rebuild_wakes(
-                &crate::attention_host::measurements(&orch),
-            )
-            .await;
-            cairn_attention::wakes::measures::validate_pending_measures_at_boot(
-                &crate::attention_host::measurements(&orch),
-            )
-            .await;
-            cairn_attention::wakes::metrics::validate_pending_metrics_at_boot(
-                &crate::attention_host::measurements(&orch),
-            )
-            .await;
+            crate::orchestrator::wakes::evaluate_pending_rebuild_wakes(&orch).await;
+            crate::orchestrator::wakes::measures::validate_pending_measures_at_boot(&orch).await;
+            crate::orchestrator::wakes::metrics::validate_pending_metrics_at_boot(&orch).await;
             crate::issues::criteria::start_awaiting_boot_at_boot(&orch).await;
         });
     }

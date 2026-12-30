@@ -1,9 +1,10 @@
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
-use cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON;
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
-use super::watchdog_recovery::has_pending_resume_trigger_async;
+use super::watchdog_recovery::{
+    has_pending_resume_trigger_async, ALREADY_TERMINAL_RECONCILED_REASON,
+};
 
 pub(crate) use cairn_attention::push::CHILD_STALL_PUSH_PREFIX;
 

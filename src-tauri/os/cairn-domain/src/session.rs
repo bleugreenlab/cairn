@@ -1,8 +1,6 @@
 use std::fmt;
 use std::str::FromStr;
 
-pub const ALREADY_TERMINAL_RECONCILED_REASON: &str = "provider_silence_already_terminal_reconciled";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStatus {
     Open,

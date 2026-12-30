@@ -1447,20 +1447,8 @@ pub(super) async fn dispatch(
                         ),
                         None => None,
                     };
-                    let flat_notice = payload
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .filter(|new_name| *new_name != thread.name && !home.is_child())
-                        .and_then(|new_name| {
-                            cairn_uri::thread_name::flat_address_notice(
-                                project,
-                                &cairn_uri::ThreadHome::top(new_name),
-                            )
-                        })
-                        .map(|notice| format!(". {notice}"))
-                        .unwrap_or_default();
                     let patched = if dry_run {
-                        format!("Would patch thread {project}/{name}{flat_notice}")
+                        format!("Would patch thread {project}/{name}")
                     } else {
                         // WHY: persistence belongs to `crud::update` alone, the operation the
                         // desktop command builds, so agent and desktop edits cannot diverge.
@@ -1515,7 +1503,7 @@ pub(super) async fn dispatch(
                             .map(|taken| format!(". {}", taken.notice()))
                             .unwrap_or_default();
                         format!(
-                            "Patched thread {}{closed}{took}{flat_notice}",
+                            "Patched thread {}{closed}{took}",
                             cairn_uri::build_thread_uri(
                                 project,
                                 &cairn_core_base::threads::queries::home_of(&outcome.thread)
@@ -1787,17 +1775,14 @@ async fn file_thread_request(
 ) -> ResourceMutationResult<String> {
     use cairn_core::operator_requests::create_thread;
     create_thread::refuse_root(&ask).map_err(|e| build_failure(index, item, e))?;
-    let home = match &ask.parent {
-        Some(parent) => cairn_uri::ThreadHome::nested(parent.path(), ask.name.clone()),
-        None => cairn_uri::ThreadHome::top(ask.name.clone()),
-    };
-    let flat_notice = cairn_uri::thread_name::flat_address_notice(&ask.project_key, &home)
-        .map(|notice| format!(" {notice}."))
-        .unwrap_or_default();
     if dry_run {
+        let home = match &ask.parent {
+            Some(parent) => cairn_uri::ThreadHome::nested(parent.path(), ask.name.clone()),
+            None => cairn_uri::ThreadHome::top(ask.name.clone()),
+        };
         return Ok(cairn_common::adjustment::with_summary(
             format!(
-                "Would file a request asking the operator to create the thread {}; nothing would be created.{flat_notice}",
+                "Would file a request asking the operator to create the thread {}; nothing would be created",
                 cairn_uri::build_thread_uri(&ask.project_key, &home)
             ),
             adjustments,
@@ -1816,10 +1801,7 @@ async fn file_thread_request(
         "filed": filed.created,
     }));
     Ok(cairn_common::adjustment::with_summary(
-        format!(
-            "{}{flat_notice}",
-            create_thread::filed_reply(&filed.request.uri)
-        ),
+        create_thread::filed_reply(&filed.request.uri),
         adjustments,
     ))
 }

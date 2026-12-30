@@ -128,7 +128,6 @@ pub(super) struct AgyProfiles {
     leases: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     attempts: Mutex<HashMap<String, Attempt>>,
     pending_removals: Mutex<Option<HashSet<String>>>,
-    deletions: RwLock<()>,
 }
 
 struct Attempt {
@@ -317,42 +316,6 @@ impl Orchestrator {
     ) -> Result<OwnedRwLockReadGuard<()>, String> {
         IsolatedCli.qualify()?;
         self.acquire_agy_profile(id)
-    }
-
-    pub(crate) fn agy_deletions(&self) -> &RwLock<()> {
-        &self.agy_profiles.deletions
-    }
-
-    pub(super) fn agy_profile_homes(&self) -> Vec<(String, std::path::PathBuf)> {
-        let accounts = self.get_credential_store().map(|store| store.accounts);
-        accounts
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|account| matches!(account.auth, ProviderAuth::AgyProfile { .. }))
-            .filter_map(|account| {
-                let home = cairn_common::paths::resolve_agy_profile_home(&account.id).ok()?;
-                Some((account.id, home))
-            })
-            .collect()
-    }
-
-    // WHY: unlike a session's lease, this one is granted to an account that needs a new sign-in.
-    pub(super) fn lease_agy_profile_files(
-        &self,
-        id: &str,
-    ) -> Result<OwnedRwLockReadGuard<()>, String> {
-        let guard = self
-            .agy_profiles
-            .lease(id)
-            .try_read_owned()
-            .map_err(|_| "Antigravity profile is undergoing maintenance".to_string())?;
-        if !self.agy_routing_recovered() {
-            return Err("Antigravity profile recovery is not ready".into());
-        }
-        if self.agy_profile_removal_pending(id) {
-            return Err("Antigravity profile removal is pending".into());
-        }
-        Ok(guard)
     }
 
     pub(super) fn agy_routing_recovered(&self) -> bool {

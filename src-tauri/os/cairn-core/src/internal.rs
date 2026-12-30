@@ -223,6 +223,15 @@ pub mod resource_notices {
     pub use crate::resource_notices::*;
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod attention_host {
+    pub fn runtime(
+        orch: &crate::orchestrator::Orchestrator,
+    ) -> cairn_attention::runtime::AttentionRuntime {
+        crate::attention_host::runtime(orch)
+    }
+}
+
 pub mod vcs_maintenance {
     pub use crate::vcs_maintenance::*;
 }

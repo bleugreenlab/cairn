@@ -1349,7 +1349,7 @@ async fn a_steered_direct_holds_for_every_other_self_suspension_and_names_its_re
         ),
         (
             "provider_limit",
-            Some(cairn_attention::wakes::provider_limits::RESUME_GATE_TOOL_IN_FLIGHT),
+            Some(orchestrator::wakes::RESUME_GATE_TOOL_IN_FLIGHT),
             Hold::ProviderLimit {
                 retry_not_before: Some(reset),
                 gate: Some(ProviderLimitGate::ToolInFlight),
@@ -1358,7 +1358,7 @@ async fn a_steered_direct_holds_for_every_other_self_suspension_and_names_its_re
         ),
         (
             "provider_limit",
-            Some(cairn_attention::wakes::provider_limits::RESUME_GATE_LAUNCH_FAILED),
+            Some(orchestrator::wakes::RESUME_GATE_LAUNCH_FAILED),
             Hold::ProviderLimit {
                 retry_not_before: Some(reset),
                 gate: Some(ProviderLimitGate::LaunchFailed),
@@ -1735,8 +1735,8 @@ async fn an_agent_direct_waits_for_the_operator_and_rides_the_continued_turn() {
 async fn only_the_operator_launches_past_a_gated_provider_limit_hold() {
     use cairn_core::execution::jobs::WakeCause;
     for gate in [
-        cairn_attention::wakes::provider_limits::RESUME_GATE_TOOL_IN_FLIGHT,
-        cairn_attention::wakes::provider_limits::RESUME_GATE_LAUNCH_FAILED,
+        orchestrator::wakes::RESUME_GATE_TOOL_IN_FLIGHT,
+        orchestrator::wakes::RESUME_GATE_LAUNCH_FAILED,
     ] {
         let orch = test_orchestrator(migrated_db().await);
         let db = orch.db.local.clone();
@@ -1883,7 +1883,7 @@ async fn senders_see_the_cli_update_reason() {
     db.execute(
         "UPDATE provider_limit_holds SET subject = ?1, observed_text = ?2 WHERE id = 'hold-1'",
         params![
-            cairn_attention::wakes::provider_limits::integration_update_subject("codex/model"),
+            orchestrator::wakes::integration_update_subject("codex/model"),
             reason
         ],
     )
@@ -1929,7 +1929,7 @@ async fn a_gated_supply_hold_holds_agent_input_and_yields_to_the_operator() {
         "resume",
         Some("run-1"),
         Some("turn-1"),
-        Some(cairn_attention::wakes::provider_limits::RESUME_GATE_LAUNCH_FAILED),
+        Some(orchestrator::wakes::RESUME_GATE_LAUNCH_FAILED),
     )
     .await;
     let turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-thread'";

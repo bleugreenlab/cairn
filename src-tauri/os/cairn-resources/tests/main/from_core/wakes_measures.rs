@@ -1,4 +1,4 @@
-use cairn_attention::wakes::measures::*;
+use cairn_core::internal::orchestrator::wakes::measures::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -144,23 +144,14 @@ async fn due_measures_deliver_rows_or_their_error_and_fire_once() {
         next_measure_due(&orch.db.local).await.unwrap(),
         Some(first_due)
     );
-    assert!(!fire_due_measures(
-        &cairn_core::attention_host::measurements(&orch),
-        first_due - 1
-    )
-    .await
-    .unwrap());
+    assert!(!fire_due_measures(&orch, first_due - 1).await.unwrap());
     assert!(
         delivered(&db.local, &job_id).await.is_empty(),
         "not due yet"
     );
 
     for _ in 0..2 {
-        assert!(
-            !fire_due_measures(&cairn_core::attention_host::measurements(&orch), last_due)
-                .await
-                .unwrap()
-        );
+        assert!(!fire_due_measures(&orch, last_due).await.unwrap());
     }
     let pushes = delivered(&db.local, &job_id).await;
     assert_eq!(pushes.len(), 2, "{pushes:?}");
@@ -212,12 +203,7 @@ async fn a_team_measure_cannot_read_installation_database_rows() {
         .unwrap();
     let measure = file(&db.local, "SELECT label FROM samples", None).await;
     let orch = orchestrator_over(db.clone());
-    fire_due_measures(
-        &cairn_core::attention_host::measurements(&orch),
-        measure.due_at,
-    )
-    .await
-    .unwrap();
+    fire_due_measures(&orch, measure.due_at).await.unwrap();
 
     let pushes = delivered(&db.local, &job_id).await;
     let [report] = pushes.as_slice() else {
@@ -260,12 +246,9 @@ async fn a_due_unvalidated_measure_runs_and_delivers_its_rows_or_error() {
         .await
         .unwrap();
 
-    fire_due_measures(
-        &cairn_core::attention_host::measurements(&orch),
-        arrived.due_at.max(absent.due_at),
-    )
-    .await
-    .unwrap();
+    fire_due_measures(&orch, arrived.due_at.max(absent.due_at))
+        .await
+        .unwrap();
     let pushes = delivered(&db.local, &job_id).await;
     assert_eq!(pushes.len(), 2, "{pushes:?}");
     let rows = pushes.iter().find(|p| p.contains("done_at")).unwrap();

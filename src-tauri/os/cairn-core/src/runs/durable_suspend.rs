@@ -2172,11 +2172,10 @@ pub(crate) async fn resume_queue_wait(
     let Err(error) = resolve_inner(orch, db, &record, answer, true, Some(hold_id)).await else {
         return Ok(());
     };
-    let attempts =
-        cairn_attention::wakes::provider_limits::resume_hold_attempts(db, hold_id).await?;
+    let attempts = crate::orchestrator::wakes::resume_hold_attempts(db, hold_id).await?;
     if attempts >= i64::from(DURABLE_RETRY_ATTEMPTS) && fail_refused_resume(orch, db, &record).await
     {
-        return cairn_attention::wakes::provider_limits::give_up_resume_hold(db, hold_id).await;
+        return crate::orchestrator::wakes::give_up_resume_hold(db, hold_id).await;
     }
     Err(error)
 }
@@ -2298,10 +2297,10 @@ async fn resolve_inner(
             .await?
             .is_some()
     {
-        cairn_attention::wakes::provider_limits::arm_queue_hold(
+        crate::orchestrator::wakes::arm_queue_hold(
             db,
             &r.job_id,
-            cairn_attention::wakes::provider_limits::HoldKind::Resume,
+            crate::orchestrator::wakes::HoldKind::Resume,
             Some(serde_json::json!({"durable_wait": r.id}).to_string()),
             orch.services.clock.now(),
         )

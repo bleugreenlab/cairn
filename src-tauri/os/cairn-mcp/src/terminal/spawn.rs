@@ -210,8 +210,8 @@ pub(super) async fn install_terminal_event_handler(
                     &event_buffer,
                     &event_log,
                 );
-                cairn_core_base::terminal_wakes::scan_and_route_terminal_output(
-                    &cairn_core::attention_host::runtime(&event_orch),
+                cairn_core::internal::orchestrator::wakes::scan_and_route_terminal_output(
+                    &event_orch,
                     &event_watchers,
                     &text,
                 );
@@ -235,8 +235,8 @@ pub(super) async fn install_terminal_event_handler(
                 if let Ok(mut last) = event_last.lock() {
                     *last = SystemTime::now();
                 }
-                cairn_core_base::terminal_wakes::scan_and_route_terminal_output(
-                    &cairn_core::attention_host::runtime(&event_orch),
+                cairn_core::internal::orchestrator::wakes::scan_and_route_terminal_output(
+                    &event_orch,
                     &event_watchers,
                     &text,
                 );

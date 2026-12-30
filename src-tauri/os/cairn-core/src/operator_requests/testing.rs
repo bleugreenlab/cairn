@@ -15,7 +15,7 @@ use cairn_core_base::storage::{LocalDb, SearchIndex};
 use super::registry::{self, ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::{accept, file, AcceptOutcome, AcceptedRequestContext, InvokeAuthority};
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_domain::commit_refusal::CommitRefusal;
+use crate::runs::branch::CommitRefusal;
 use serde_json::json;
 
 pub async fn sql(orch: &Orchestrator, statement: &str) {

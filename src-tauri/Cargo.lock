@@ -1026,7 +1026,6 @@ dependencies = [
  "cairn-common",
  "cairn-db",
  "cairn-domain",
- "cairn-models-types",
  "cairn-platform",
  "cairn-uri",
  "chrono",

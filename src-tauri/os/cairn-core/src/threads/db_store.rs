@@ -3,8 +3,8 @@ use std::sync::Arc;
 use super::namespace::{self, SqlScope, SqlSource, Statement};
 use crate::resource_support::sql_policy;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::threads::db_schema::CATALOG_TABLE_PREDICATE;
 use cairn_core_base::threads::store::sanitize_error;
-use cairn_db::storage::census::CATALOG_TABLE_PREDICATE;
 
 #[derive(Clone)]
 pub struct ThreadStore {

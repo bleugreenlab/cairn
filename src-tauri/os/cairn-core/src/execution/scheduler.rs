@@ -8,9 +8,7 @@ pub const NO_PROGRESS_RETRY: std::time::Duration = std::time::Duration::from_sec
 
 async fn run_scheduler_loop(orch: Orchestrator) {
     log::info!("Scheduler started");
-    use crate::attention_host::StoreContainment;
-    use crate::orchestrator::wakes::live;
-    use cairn_attention::wakes::rebuild::current_boot;
+    use crate::orchestrator::wakes::{current_boot, live, StoreContainment};
     let live_wakes = live::LiveWakeResolver::default();
     let containment = std::sync::Arc::new(StoreContainment::new(&orch));
 
@@ -24,18 +22,15 @@ async fn run_scheduler_loop(orch: Orchestrator) {
             });
         let mut provider_holds = Vec::new();
         for db in orch.db.all_dbs().await {
-            if let Err(error) =
-                cairn_attention::wakes::provider_limits::supersede_orphaned_provider_limit_holds(
-                    &db,
-                    Utc::now().timestamp(),
-                )
-                .await
+            if let Err(error) = crate::orchestrator::wakes::supersede_orphaned_provider_limit_holds(
+                &db,
+                Utc::now().timestamp(),
+            )
+            .await
             {
                 log::error!("Failed to retire orphaned provider limit holds: {error}");
             }
-            match cairn_attention::wakes::provider_limits::load_active_provider_limit_holds(&db)
-                .await
-            {
+            match crate::orchestrator::wakes::load_active_provider_limit_holds(&db).await {
                 Ok(holds) => provider_holds.extend(holds),
                 Err(error) => log::error!("Failed to load provider limit holds: {error}"),
             }
@@ -54,21 +49,20 @@ async fn run_scheduler_loop(orch: Orchestrator) {
             })
             .filter_map(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
             .min();
-        let next_measure_due = cairn_attention::wakes::measures::next_measure_due(&orch.db.local)
-            .await
-            .unwrap_or_else(|error| {
-                log::error!("Failed to load the next wake measure: {error}");
-                None
-            })
-            .map(|due| due.max(now.timestamp()))
-            .and_then(|due| DateTime::<Utc>::from_timestamp(due, 0));
-        let next_metric_due = cairn_attention::wakes::metrics::next_metric_wake(
-            &crate::attention_host::measurements(&orch),
-            now.timestamp_millis(),
-        )
-        .await
-        .map(|due| due.max(now.timestamp_millis()))
-        .and_then(DateTime::<Utc>::from_timestamp_millis);
+        let next_measure_due =
+            crate::orchestrator::wakes::measures::next_measure_due(&orch.db.local)
+                .await
+                .unwrap_or_else(|error| {
+                    log::error!("Failed to load the next wake measure: {error}");
+                    None
+                })
+                .map(|due| due.max(now.timestamp()))
+                .and_then(|due| DateTime::<Utc>::from_timestamp(due, 0));
+        let next_metric_due =
+            crate::orchestrator::wakes::metrics::next_metric_wake(&orch, now.timestamp_millis())
+                .await
+                .map(|due| due.max(now.timestamp_millis()))
+                .and_then(DateTime::<Utc>::from_timestamp_millis);
         let next_criterion_due =
             crate::issues::criteria::next_criterion_due(&orch, now.timestamp_millis())
                 .await
@@ -94,7 +88,7 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         let supply_changed = orch.supply_changed();
         let supply_woke = tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => false,
-            _ = cairn_attention::wakes::metrics::scheduler_wake().notified() => false,
+            _ = crate::orchestrator::wakes::metrics::scheduler_wake().notified() => false,
             _ = supply_changed.notified() => {
                 tokio::time::sleep(SUPPLY_CHANGE_DEBOUNCE).await;
                 crate::orchestrator::wakes::release_holds_on_supply_change(
@@ -125,7 +119,7 @@ async fn run_scheduler_loop(orch: Orchestrator) {
 
 const SUPPLY_CHANGE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn sort_oldest_first(holds: &mut [cairn_attention::wakes::provider_limits::ProviderLimitHold]) {
+fn sort_oldest_first(holds: &mut [crate::orchestrator::wakes::ProviderLimitHold]) {
     holds.sort_by(|left, right| {
         (left.created_at, left.id.as_str()).cmp(&(right.created_at, right.id.as_str()))
     });
@@ -134,7 +128,7 @@ fn sort_oldest_first(holds: &mut [cairn_attention::wakes::provider_limits::Provi
 async fn fire_due(
     orch: &Orchestrator,
     wake_schedules: &[crate::orchestrator::wakes::WakeSchedule],
-    provider_holds: &[cairn_attention::wakes::provider_limits::ProviderLimitHold],
+    provider_holds: &[crate::orchestrator::wakes::ProviderLimitHold],
     wake: DateTime<Utc>,
 ) -> std::time::Duration {
     let mut retry_delay = std::time::Duration::ZERO;
@@ -152,12 +146,7 @@ async fn fire_due(
             }
         }
     }
-    match cairn_attention::wakes::measures::fire_due_measures(
-        &crate::attention_host::measurements(orch),
-        wake.timestamp(),
-    )
-    .await
-    {
+    match crate::orchestrator::wakes::measures::fire_due_measures(orch, wake.timestamp()).await {
         Ok(false) => {}
         Ok(true) => retry_delay = retry_delay.max(NO_PROGRESS_RETRY),
         Err(error) => {
@@ -166,17 +155,10 @@ async fn fire_due(
         }
     }
     let now_ms = wake.timestamp_millis();
-    if cairn_attention::wakes::metrics::next_metric_wake(
-        &crate::attention_host::measurements(orch),
-        now_ms,
-    )
-    .await
-    .is_some_and(|due| due <= now_ms)
-        && !cairn_attention::wakes::metrics::fire_due_metrics(
-            &crate::attention_host::measurements(orch),
-            now_ms,
-        )
+    if crate::orchestrator::wakes::metrics::next_metric_wake(orch, now_ms)
         .await
+        .is_some_and(|due| due <= now_ms)
+        && !crate::orchestrator::wakes::metrics::fire_due_metrics(orch, now_ms).await
     {
         retry_delay = MAX_SLEEP;
     }
@@ -218,7 +200,7 @@ pub(crate) fn spawn_scheduler(orch: Orchestrator) {
 pub async fn fire_due_for_test(
     orch: &Orchestrator,
     wake_schedules: &[crate::orchestrator::wakes::WakeSchedule],
-    provider_holds: &[cairn_attention::wakes::provider_limits::ProviderLimitHold],
+    provider_holds: &[crate::orchestrator::wakes::ProviderLimitHold],
     wake: DateTime<Utc>,
 ) -> std::time::Duration {
     fire_due(orch, wake_schedules, provider_holds, wake).await

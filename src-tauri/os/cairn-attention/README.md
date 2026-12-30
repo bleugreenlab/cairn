@@ -1,8 +1,7 @@
 # cairn-attention
 
 Owns durable attention for agents: pushes, subscriptions, recipient matching,
-mute policy, catch-up digests, scheduled, conditional and rebuild wakes,
-measures, metrics, and stored provider holds. Delivery
+mute policy, catch-up digests, and scheduled and conditional wakes. Delivery
 policy works over stored state; the application host provides the live
 recipient and delivery capabilities.
 
@@ -12,9 +11,6 @@ recipient and delivery capabilities.
   `AttentionHost`. The host establishes or checks recipient sessions, routes
   databases, supplies application content, and handles live delivery through
   `DeliveryRequest` and `DeliveryOutcome`.
-- [Measurement host](src/wakes/measurement_host.rs) defines `ReadingHost`,
-  `MeasurementHost`, and `MeasurementRuntime` for measures, metrics, and rebuild
-  wakes.
 - [Events](src/events.rs) defines `AttentionFact` and `AttentionEvent`.
   [Delivery](src/delivery.rs) exposes `push_to_audience` and
   `push_to_issue_watchers`; [direct](src/direct.rs) provides
@@ -25,7 +21,7 @@ recipient and delivery capabilities.
 ## Boundaries
 
 Direct workspace dependencies: `cairn-common`, `cairn-uri`, `cairn-db`,
-`cairn-domain`, `cairn-models-types`, and `cairn-platform`.
+`cairn-domain`, and `cairn-platform`.
 
 `cairn-core` implements the runtime host and manages agent launches.
 `cairn-core-base`, `cairn-fleet`, `cairn-mcp`, `cairn-resources`,

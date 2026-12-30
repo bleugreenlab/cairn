@@ -16,11 +16,11 @@ use super::log::{clauses_need_hydration, hydrate, stored_fact, Hydrated};
 use super::{matches, Fact, FactRegistry, RouteContext};
 use crate::models::DeliveryUrgency;
 use crate::orchestrator::wakes::{
-    Addressed, MutedDelivery, WakeSubscriptionState, ADDRESSED_FACT_REF_PREFIX,
-    PASSIVE_PROJECT_FACT_REF_PREFIX, SOURCE_KIND_FACT,
+    render_rebuild_firing, Addressed, MutedDelivery, WakeSubscriptionState,
+    ADDRESSED_FACT_REF_PREFIX, PASSIVE_PROJECT_FACT_REF_PREFIX, REBUILD_WAKE_KEY_PREFIX,
+    SOURCE_KIND_FACT,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_attention::wakes::rebuild::{render_rebuild_firing, REBUILD_WAKE_KEY_PREFIX};
 use cairn_core_base::storage::{route_state, FactRow, FactWake, WakeMatch, WakeWindow};
 
 const INDEX_TICK: Duration = Duration::from_secs(2);
@@ -364,7 +364,7 @@ async fn index_row(
                     db
                 }
                 Ok(Addressed::Project { db, project_id })
-                    if row.source == cairn_attention::message_render::PROJECT_NOTICE =>
+                    if row.source == crate::project_notice::PROJECT_NOTICE =>
                 {
                     audience.project = Some(project_id);
                     db
@@ -423,7 +423,7 @@ async fn index_row(
     };
 
     let mut triggered = fact_audience(&row, &actors);
-    let census_only = row.source == cairn_attention::message_render::PROJECT_NOTICE;
+    let census_only = row.source == crate::project_notice::PROJECT_NOTICE;
     for consumer in threads.iter().filter(|_| !census_only) {
         if !matches(std::slice::from_ref(&consumer.clause), &candidate) {
             continue;
@@ -589,7 +589,7 @@ fn is_project_notice_receipt(receipt: &Receipt) -> bool {
     receipt
         .fact_key
         .strip_prefix("fact_log:")
-        .and_then(|rest| rest.strip_prefix(cairn_attention::message_render::PROJECT_NOTICE))
+        .and_then(|rest| rest.strip_prefix(crate::project_notice::PROJECT_NOTICE))
         .is_some_and(|rest| rest.starts_with(':'))
 }
 
@@ -1389,7 +1389,7 @@ struct RowNotice {
 }
 
 fn row_notice(row: &FactRow) -> Option<RowNotice> {
-    if row.source != cairn_attention::message_render::PROJECT_NOTICE {
+    if row.source != crate::project_notice::PROJECT_NOTICE {
         return None;
     }
     let fields: BTreeMap<String, Value> = serde_json::from_str(&row.fields_json).ok()?;
@@ -1541,7 +1541,7 @@ pub async fn addressed_via(
                     db
                 }
                 Addressed::Project { db, project_id }
-                    if row.source == cairn_attention::message_render::PROJECT_NOTICE =>
+                    if row.source == crate::project_notice::PROJECT_NOTICE =>
                 {
                     audience.project = Some(project_id);
                     db

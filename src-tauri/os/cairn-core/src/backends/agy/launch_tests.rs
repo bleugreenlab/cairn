@@ -6,9 +6,7 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{migrated_test_db, RowExt, SearchIndex, TURSO_MIGRATIONS};
 use serde_json::Value;
 
-use super::acp_pipe::{
-    hold_conversation, is_real_prompt, AcpPipeHost, CONVERSATION, QUOTA_NOTICE_SECONDS,
-};
+use super::acp_pipe::{is_real_prompt, AcpPipeHost, QUOTA_NOTICE_SECONDS};
 use super::AGY_BACKEND_KEY;
 use crate::execution::jobs::lifecycle::continue_job_impl;
 use crate::execution::jobs::{ResumeMessage, WakeCause};
@@ -21,6 +19,7 @@ use crate::orchestrator::models::ModelRuntime;
 use crate::orchestrator::wakes::release_holds_on_supply_change;
 use crate::orchestrator::Orchestrator;
 
+const CONVERSATION: &str = "conv-successor";
 const MODEL: &str = "gemini-4-neon";
 const EARLIER_WORK: &str = "EARLIER_WORK_CANARY";
 
@@ -171,12 +170,6 @@ fn sign_in(orch: &Orchestrator, email: &str) -> (String, String) {
 }
 
 async fn send(orch: &Orchestrator, message: &'static str) {
-    try_send(orch, message)
-        .await
-        .expect("the continuation is admitted");
-}
-
-async fn try_send(orch: &Orchestrator, message: &'static str) -> Result<(), String> {
     let launcher = orch.clone();
     tokio::task::spawn_blocking(move || {
         continue_job_impl(
@@ -190,7 +183,7 @@ async fn try_send(orch: &Orchestrator, message: &'static str) -> Result<(), Stri
     })
     .await
     .unwrap()
-    .map(drop)
+    .expect("the continuation is admitted");
 }
 
 async fn launch_state(orch: &Orchestrator) -> String {
@@ -337,7 +330,6 @@ async fn a_conversation_pinned_before_the_fix_moves_until_an_account_can_serve_i
     let legacy_home = cairn_common::paths::agy_home()
         .to_string_lossy()
         .into_owned();
-    hold_conversation(&cairn_common::paths::agy_home());
     orch.db
         .local
         .execute(
@@ -458,142 +450,6 @@ async fn a_macs_conversation_continues_from_history_on_a_new_machine() {
     }
 }
 
-fn opened_with(host: &AcpPipeHost, method: &str) -> bool {
-    let frames = host.frames.lock().unwrap();
-    frames.iter().any(|frame| frame["method"] == method)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_open_conversation_agy_does_not_have_restarts_here() {
-    for prompted_before in [true, false] {
-        let (orch, host) = agy_job("agy-missing-conversation.db").await;
-        let (account, _) = sign_in(&orch, "owner@example.test");
-        orch.db
-            .local
-            .execute(
-                "UPDATE sessions SET backend_id=?1, host_id=?2, account_id=?3 WHERE id='s'",
-                (CONVERSATION, super::this_machine().unwrap(), account),
-            )
-            .await
-            .unwrap();
-        if !prompted_before {
-            orch.db
-                .local
-                .execute_script("DELETE FROM events")
-                .await
-                .unwrap();
-        }
-
-        send(&orch, "CARRY_ON_CANARY").await;
-        let prompts = until_prompted(&orch, &host, 1).await;
-        let text = prompts[0].to_string();
-        assert!(text.contains("CARRY_ON_CANARY"), "{text}");
-        assert_eq!(text.contains(EARLIER_WORK), prompted_before, "{text}");
-        assert!(opened_with(&host, "session/new") && !opened_with(&host, "session/resume"));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_conversation_with_no_account_waits_for_one_and_then_restarts() {
-    let (orch, host) = agy_job("agy-missing-accountless.db").await;
-    let new_session_refused = {
-        let orch = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::orchestrator::session::resolve_routed_session_identity(
-                &orch,
-                crate::credentials::RoutedProvider::Agy,
-                "s",
-                Some("p"),
-                Some(MODEL),
-                None,
-            )
-            .is_err()
-        })
-        .await
-        .unwrap()
-    };
-    assert!(
-        new_session_refused,
-        "a new conversation cannot start with no account"
-    );
-    // WHY: tests share the agy home, and others put the fixed conversation in it.
-    let absent = uuid::Uuid::new_v4().to_string();
-    orch.db
-        .local
-        .execute(
-            "UPDATE sessions SET backend_id=?1, host_id=?2 WHERE id='s'",
-            (absent, super::this_machine().unwrap()),
-        )
-        .await
-        .unwrap();
-
-    let reason = try_send(&orch, "CARRY_ON_CANARY").await.unwrap_err();
-    assert!(reason.contains("from its own history"), "{reason}");
-    assert!(host.spawned_homes().is_empty());
-
-    let (account, home) = sign_in(&orch, "owner@example.test");
-    send(&orch, "CARRY_ON_CANARY").await;
-    let prompts = until_prompted(&orch, &host, 1).await;
-    let text = prompts[0].to_string();
-    assert!(
-        text.contains(EARLIER_WORK) && text.contains("CARRY_ON_CANARY"),
-        "{text}"
-    );
-    assert!(opened_with(&host, "session/new") && !opened_with(&host, "session/resume"));
-    assert_eq!(host.spawned_homes(), [home]);
-    assert_eq!(session_pin(&orch).await, Some(account));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reopen_forks_a_conversation_agy_has_and_rebuilds_one_deleted_meanwhile() {
-    for deleted in [false, true] {
-        let (orch, host) = agy_job("agy-reopen-fork.db").await;
-        let (account, home) = sign_in(&orch, "owner@example.test");
-        let database = hold_conversation(std::path::Path::new(&home));
-        let here = super::this_machine().unwrap();
-        orch.db
-            .local
-            .execute_script(format!(
-                "UPDATE sessions SET backend_id='{CONVERSATION}', host_id='{here}', account_id='{account}',
-                    status='closed', terminal_reason='issue_merged', closed_at=3 WHERE id='s';
-                 INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at,parent_session_id,account_id)
-                   VALUES('s2','j','agy','open',2,4,4,'s','{account}');
-                 UPDATE jobs SET current_session_id='s2' WHERE id='j';"
-            ))
-            .await
-            .unwrap();
-
-        let deleting = orch.agy_deletions().write().await;
-        let deletion = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(
-                host.spawned_homes().is_empty(),
-                "agy started during a deletion"
-            );
-            if deleted {
-                std::fs::remove_file(&database).unwrap();
-            }
-            drop(deleting);
-        };
-        tokio::join!(send(&orch, "reopen"), deletion);
-
-        let prompts = until_prompted(&orch, &host, 1).await;
-        assert_eq!(opened_with(&host, "session/fork"), !deleted);
-        assert_eq!(opened_with(&host, "session/new"), deleted);
-        assert_eq!(prompts[0].to_string().contains(EARLIER_WORK), deleted);
-        let missing = orch
-            .db
-            .local
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE data LIKE '%transcript_missing%'",
-                (),
-            )
-            .await
-            .unwrap();
-        assert_eq!(missing, Some(i64::from(deleted)));
-    }
-}
-
 const QUEUED: &str = "QUEUED_WHILE_READING_CANARY";
 const QUEUED_IN_HOLD: &str = "QUEUED_BEFORE_HOLD_CANARY";
 
@@ -675,7 +531,6 @@ async fn on_legacy_login(orch: &Orchestrator) -> String {
         )
         .await
         .unwrap();
-    hold_conversation(&cairn_common::paths::agy_home());
     cairn_common::paths::agy_home()
         .to_string_lossy()
         .into_owned()

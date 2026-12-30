@@ -1086,7 +1086,7 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
             );
             assert_ne!(state, "running", "an incompatible release must not start");
             if state == "cancelled" {
-                let hold = cairn_attention::wakes::provider_limits::active_supply_hold(
+                let hold = cairn_core::internal::orchestrator::wakes::active_supply_hold(
                     &orch.db.local,
                     "job-pool",
                 )
@@ -1102,7 +1102,7 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
     .expect("the resume must be durably held before installation");
     assert_eq!(
         held.kind,
-        cairn_attention::wakes::provider_limits::HoldKind::Resume
+        cairn_core::internal::orchestrator::wakes::HoldKind::Resume
     );
     assert!(held
         .observed_text
@@ -1519,7 +1519,7 @@ async fn late_pool_drift_replaces_the_slot_and_holds_under_churn() {
                     .unwrap();
                 assert_ne!(turn, "failed", "drift must not fail the turn");
                 if keep_drifting && turn == "cancelled" {
-                    let hold = cairn_attention::wakes::provider_limits::active_supply_hold(
+                    let hold = cairn_core::internal::orchestrator::wakes::active_supply_hold(
                         &orch.db.local,
                         "job-pool",
                     )

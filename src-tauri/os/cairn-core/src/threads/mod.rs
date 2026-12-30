@@ -150,6 +150,29 @@ pub(crate) async fn thread_id_for_coordinate_conn(
         })
 }
 
+pub(crate) async fn live_session_job_id_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+) -> cairn_core_base::storage::DbResult<Option<String>> {
+    let mut existing = conn
+        .query(
+            &format!(
+                "SELECT j.id FROM jobs j
+                 WHERE j.thread_id = ?1 AND {SESSION_JOB_SHAPE}
+                   AND j.status NOT IN ('complete','failed','cancelled')
+                 ORDER BY j.created_at DESC LIMIT 1"
+            ),
+            cairn_db::turso::params![thread_id],
+        )
+        .await?;
+    existing
+        .next()
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()
+        .map_err(Into::into)
+}
+
 pub(crate) const THREAD_KEEPS_NO_ARTIFACTS: &str = "A thread keeps no artifacts: its intent is `cairn:~/db/intent/1`, its running record `cairn:~/db/journal` (cairn://skills/thread-db); broadcast goes to `cairn://posts`.";
 
 pub fn thread_artifact_refusal(name: Option<&str>) -> String {
@@ -235,7 +258,7 @@ pub async fn ensure_thread_session_conn(
     let definition = resolve_thread_definition(stored_definition.as_deref())
         .map_err(cairn_core_base::storage::DbError::Row)?;
 
-    let existing_job_id = cairn_db::lineage::live_session_job_id_conn(conn, thread_id).await?;
+    let existing_job_id = live_session_job_id_conn(conn, thread_id).await?;
     let job_id = if let Some(job_id) = existing_job_id {
         job_id
     } else if !status.is_active() {

@@ -208,7 +208,7 @@ impl AccountPolicy {
 #[derive(Debug, Clone, PartialEq)]
 #[doc(hidden)]
 pub enum RouteRefusal {
-    NoSupply(cairn_models::types::supply::CapacityRefusal),
+    NoSupply(cairn_models::supply::CapacityRefusal),
     Refused(String),
 }
 
@@ -286,7 +286,7 @@ pub fn routing_refusal(
             RoutedAvailability::At(at, account) if at > now => (Some(at), Some(account)),
             _ => (None, None),
         };
-        return RouteRefusal::NoSupply(cairn_models::types::supply::CapacityRefusal {
+        return RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
             subject: format!("agy/{}", requested_model.unwrap_or("the requested model")),
             reason: text,
             retry_at,
@@ -301,7 +301,7 @@ pub fn routing_refusal(
     );
     if provider_has_no_account_in_scope(store.as_ref(), provider, project_id, explicit_account) {
         let name = provider_name(provider);
-        return RouteRefusal::NoSupply(cairn_models::types::supply::CapacityRefusal {
+        return RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
             subject,
             reason: format!(
                 "{text}. No {name} account remains for this project; add or sign in to a {name} account in Settings → Providers to continue"
@@ -346,7 +346,7 @@ pub fn routing_refusal(
         RoutedAvailability::At(at, account) => (Some(at), Some(account)),
         _ => (None, None),
     };
-    RouteRefusal::NoSupply(cairn_models::types::supply::CapacityRefusal {
+    RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
         subject,
         reason: text,
         retry_at,
@@ -1051,7 +1051,7 @@ pub fn resolve_routed_fallback(
         || provider_has_no_account_in_scope(store.as_ref(), provider, project_id, None)
     {
         return Err(RouteRefusal::NoSupply(
-            cairn_models::types::supply::CapacityRefusal {
+            cairn_models::supply::CapacityRefusal {
                 subject: format!("{}/{model_name}", provider.backend()),
                 reason: cure.into(),
                 retry_at: None,

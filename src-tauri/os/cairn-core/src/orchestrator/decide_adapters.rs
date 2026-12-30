@@ -181,7 +181,7 @@ struct BucketUri {
 fn parse_bucket_uri(uri: &str) -> Result<BucketUri, String> {
     let not_bucket = || {
         format!(
-            "`{uri}` is not a thread bucket prefix: name cairn://p/<project>/t/<thread>/buckets/<bucket>/<prefix>"
+            "`{uri}` is not a thread bucket prefix: name cairn://p/<project>/<thread>/buckets/<bucket>/<prefix>"
         )
     };
     let resource = cairn_uri::parse_uri(uri.trim()).ok_or_else(not_bucket)?;

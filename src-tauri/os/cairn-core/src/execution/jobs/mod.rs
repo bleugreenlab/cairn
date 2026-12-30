@@ -311,15 +311,14 @@ pub fn hold_start_for_reservation(
 pub(crate) fn hold_refused_launch(
     owning_db: &Arc<LocalDb>,
     job_id: &str,
-    kind: cairn_attention::wakes::provider_limits::HoldKind,
+    kind: crate::orchestrator::wakes::HoldKind,
     run_id: Option<&str>,
     turn_id: Option<&str>,
-    refusal: &cairn_models::types::supply::CapacityRefusal,
+    refusal: &cairn_models::supply::CapacityRefusal,
     resume_json: Option<&str>,
 ) -> Result<(), String> {
-    let subject =
-        cairn_attention::wakes::provider_limits::integration_update_model_ref(&refusal.subject)
-            .unwrap_or(&refusal.subject);
+    let subject = crate::orchestrator::wakes::integration_update_model_ref(&refusal.subject)
+        .unwrap_or(&refusal.subject);
     let backend = subject
         .split_once('/')
         .filter(|_| !subject.starts_with('['))
@@ -327,7 +326,7 @@ pub(crate) fn hold_refused_launch(
             backend
         })
         .to_string();
-    let refused = cairn_attention::wakes::provider_limits::SupplyRefusal {
+    let refused = crate::orchestrator::wakes::SupplyRefusal {
         job_id: job_id.to_string(),
         kind,
         backend,
@@ -341,10 +340,9 @@ pub(crate) fn hold_refused_launch(
     let hold = run_db(async move {
         match resume_json {
             Some(json) => {
-                cairn_attention::wakes::provider_limits::arm_supply_resume_hold(&db, refused, json)
-                    .await
+                crate::orchestrator::wakes::arm_supply_resume_hold(&db, refused, json).await
             }
-            None => cairn_attention::wakes::provider_limits::arm_supply_hold(&db, refused).await,
+            None => crate::orchestrator::wakes::arm_supply_hold(&db, refused).await,
         }
     })?;
     log::info!(

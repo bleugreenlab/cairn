@@ -4,7 +4,7 @@ use cairn_core::internal::orchestrator::lifecycle::warm_completion_tests::regist
 use cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::{
     current_recovery_target, finish_settled_recovery, has_pending_resume_trigger,
     recover_provider_watchdog, still_owns_recovery_target, ProviderWatchdogRecovery,
-    TARGET_TURN_COMPLETED_REASON,
+    ALREADY_TERMINAL_RECONCILED_REASON, TARGET_TURN_COMPLETED_REASON,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::runs::watchdog_ledger::{
@@ -13,7 +13,6 @@ use cairn_core::runs::watchdog_ledger::{
     WatchdogLeaseState, WatchdogLifecycleKind, WatchdogPhase,
 };
 use cairn_core_base::storage::{migrated_test_db, LocalDb, RowExt, TEST_PROJECT_SQL};
-use cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON;
 use std::sync::{Arc, Mutex};
 
 fn test_orchestrator(db: LocalDb) -> Orchestrator {

@@ -152,24 +152,6 @@ async fn creation_wakes_other_owners_of_ready_slices_and_not_the_creator() {
 }
 
 #[tokio::test]
-async fn a_bare_owner_names_the_thread_even_where_a_project_resource_shares_its_name() {
-    let (orch, db) = fixture("roadmap-noun-owner.db").await;
-    let slices = json!([{"slug": "one", "title": "One", "owner": "issues"}]);
-    let refused = make(&orch, &thread("lead"), slices.clone())
-        .await
-        .unwrap_err();
-    assert!(refused.contains("names no thread"), "{refused}");
-    db.execute_script(
-        "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
-           VALUES('t-issues','p','issues','active','none',1,1);",
-    )
-    .await
-    .unwrap();
-    make(&orch, &thread("lead"), slices).await.unwrap();
-    assert_eq!(told(&db).await, ["issues ready steer"]);
-}
-
-#[tokio::test]
 async fn a_landed_upstream_readies_the_next_slice_once_and_the_last_completes_the_roadmap() {
     let (orch, db) = fixture("roadmap-progress.db").await;
     make(

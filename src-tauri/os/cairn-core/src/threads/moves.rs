@@ -94,7 +94,6 @@ pub struct ThreadMove {
     pub thread: Thread,
     pub parents: Vec<Thread>,
     pub took_former_address: Option<super::aliases::TakenAddress>,
-    pub flat_address_notice: Option<String>,
     pub handover: Handover,
     mooted: crate::authorization::prompts::MootedForwards,
 }
@@ -154,9 +153,6 @@ impl ThreadMove {
         if let Some(taken) = &self.took_former_address {
             out.push_str(&format!(" {}.", taken.notice()));
         }
-        if let Some(notice) = &self.flat_address_notice {
-            out.push_str(&format!(" {notice}."));
-        }
         out
     }
 }
@@ -174,9 +170,6 @@ impl ThreadMove {
             0 => {}
             1 => out.push_str(", handing it 1 open question"),
             n => out.push_str(&format!(", handing it {n} open questions")),
-        }
-        if let Some(notice) = &self.flat_address_notice {
-            out.push_str(&format!(". {notice}"));
         }
         out.push_str(". Preview only: nothing changed.");
         out
@@ -448,9 +441,6 @@ async fn move_conn(
     )
     .await?;
     let new_uri = thread_uri_conn(conn, &previous.id).await?;
-    let flat_address_notice = cairn_db::lineage::home_for_thread_conn(conn, &previous.id)
-        .await?
-        .and_then(|(key, home)| cairn_uri::thread_name::flat_address_notice(&key, &home));
     let from = reader_conn(conn, previous.parent_thread_id.as_deref()).await?;
     let to = reader_conn(conn, target).await?;
     let moved_by = match &input.actor {
@@ -530,7 +520,6 @@ async fn move_conn(
         thread,
         parents,
         took_former_address,
-        flat_address_notice,
         handover,
         mooted,
     })

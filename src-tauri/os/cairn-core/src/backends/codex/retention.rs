@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,9 +10,13 @@ use cairn_models::session::codex::retention::{
     plan_retention, prune_codex_home, scan_threads, RetentionPlan, RetentionReport, RetentionStop,
 };
 
-use crate::backends::conversation_retention::{by_reason, facts_across, mib};
+use crate::backends::conversation_retention::facts_across;
 
 pub(crate) const PASS_BUDGET: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) const BACKLOG_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+pub(crate) const STEADY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[doc(hidden)]
 pub async fn plan_pass(
@@ -57,6 +63,21 @@ pub async fn execute_pass(
     })
     .await
     .map_err(|error| format!("the pass ended abnormally: {error}"))
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn by_reason<K: Display>(tallies: &BTreeMap<K, Tally>) -> String {
+    if tallies.is_empty() {
+        return "none".to_string();
+    }
+    tallies
+        .iter()
+        .map(|(why, tally)| format!("{why} {} ({})", tally.count, mib(tally.bytes)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[doc(hidden)]

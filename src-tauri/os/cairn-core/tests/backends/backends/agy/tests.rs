@@ -91,16 +91,14 @@ fn a_conversation_resumes_only_where_it_lives() {
         conversation_lives_here(&recorded(host), here, home.path(), CONVERSATION)
     };
 
+    assert!(lives(Some("machine:linux"), here, &empty));
     assert!(
-        !lives(Some("machine:mac"), here, &holding),
+        !lives(Some("machine:mac"), here, &empty),
         "a home made by signing in here does not hold the Mac's conversations"
     );
-    for host in [None, Some("0a1b2c3d-device-id"), Some("machine:linux")] {
-        assert!(lives(host, here, &holding));
-        assert!(
-            !lives(host, here, &empty),
-            "{host:?}: a conversation agy no longer has cannot resume"
-        );
+    for unconverted in [None, Some("0a1b2c3d-device-id")] {
+        assert!(lives(unconverted, here, &holding));
+        assert!(!lives(unconverted, here, &empty));
     }
     for host in [None, Some("machine:linux"), Some("0a1b2c3d-device-id")] {
         assert!(
@@ -134,49 +132,58 @@ async fn settle_residence_refuses_cross_machine_resume_and_fork() {
     cairn_core::sessions::queries::create_with_id(&db, "fork-sess", Some("job-1"), None, "agy")
         .await
         .unwrap();
-    db.execute_batch(&format!(
-        "UPDATE sessions SET backend_id = '{CONVERSATION}', host_id = 'machine:mac-a' WHERE id = 'src-sess'",
-    ))
+    db.execute_batch(
+        "UPDATE sessions SET backend_id = 'conv-1', host_id = 'machine:mac-a' WHERE id = 'src-sess'",
+    )
     .await
     .unwrap();
-    let home = home_holding(Some(CONVERSATION));
-    let (home_r, home_f, home_ok) = (
-        home.path().to_path_buf(),
-        home.path().to_path_buf(),
-        home.path().to_path_buf(),
-    );
 
     let resume = SessionStart::Resume {
         session_id: "src-sess".to_string(),
-        backend_id: CONVERSATION.to_string(),
+        backend_id: "conv-1".to_string(),
     };
     let fork = SessionStart::Fork {
         session_id: "fork-sess".to_string(),
-        source_backend_id: CONVERSATION.to_string(),
+        source_backend_id: "conv-1".to_string(),
     };
 
     let db_r = db.clone();
     let err = tokio::task::spawn_blocking(move || {
-        settle_residence(&db_r, &resume, Some("machine:mac-b"), &home_r)
+        settle_residence(
+            &db_r,
+            &resume,
+            Some("machine:mac-b"),
+            std::path::Path::new("/nonexistent"),
+        )
     })
     .await
     .unwrap()
     .unwrap_err();
-    assert!(err.contains("no copy of this conversation"), "{err}");
+    assert!(err.contains("not on this machine"), "{err}");
 
     let db_f = db.clone();
     let fork_clone = fork.clone();
     let err = tokio::task::spawn_blocking(move || {
-        settle_residence(&db_f, &fork_clone, Some("machine:mac-b"), &home_f)
+        settle_residence(
+            &db_f,
+            &fork_clone,
+            Some("machine:mac-b"),
+            std::path::Path::new("/nonexistent"),
+        )
     })
     .await
     .unwrap()
     .unwrap_err();
-    assert!(err.contains("no copy of this conversation"), "{err}");
+    assert!(err.contains("not on this machine"), "{err}");
 
     let db_ok = db.clone();
     tokio::task::spawn_blocking(move || {
-        settle_residence(&db_ok, &fork, Some("machine:mac-a"), &home_ok)
+        settle_residence(
+            &db_ok,
+            &fork,
+            Some("machine:mac-a"),
+            std::path::Path::new("/nonexistent"),
+        )
     })
     .await
     .unwrap()

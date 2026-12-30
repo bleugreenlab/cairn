@@ -2537,10 +2537,10 @@ pub(super) mod tests {
                 lifecycle_fixture(&format!("ordinary-held-refusal-{armed}.db")).await;
             brief(&orch, "cold", "t", "j").await;
             if armed {
-                cairn_attention::wakes::provider_limits::arm_queue_hold(
+                cairn_core::internal::orchestrator::wakes::arm_queue_hold(
                     &orch.db.local,
                     "j",
-                    cairn_attention::wakes::provider_limits::HoldKind::Launch,
+                    cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
                     None,
                     1,
                 )
@@ -2598,10 +2598,10 @@ pub(super) mod tests {
         let (orch, _, _) =
             lifecycle_fixture(&format!("ordinary-refusal-replaced-{armed}.db")).await;
         if armed {
-            cairn_attention::wakes::provider_limits::arm_queue_hold(
+            cairn_core::internal::orchestrator::wakes::arm_queue_hold(
                 &orch.db.local,
                 "j",
-                cairn_attention::wakes::provider_limits::HoldKind::Launch,
+                cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
                 None,
                 1,
             )
@@ -3215,13 +3215,14 @@ pub(super) mod tests {
         )
         .unwrap_err();
         assert!(error.contains("no longer available"), "{error}");
-        let held = cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "j")
-            .await
-            .unwrap()
-            .unwrap();
+        let held =
+            cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             held.kind,
-            cairn_attention::wakes::provider_limits::HoldKind::Resume
+            cairn_core::internal::orchestrator::wakes::HoldKind::Resume
         );
         assert_eq!(held.resume_json.as_deref(), Some(input.as_str()));
         assert!(held.retry_not_before.is_some());
@@ -3235,7 +3236,7 @@ pub(super) mod tests {
         pinned_model: bool,
     ) -> (
         Orchestrator,
-        cairn_attention::wakes::provider_limits::ProviderLimitHold,
+        cairn_core::internal::orchestrator::wakes::ProviderLimitHold,
     ) {
         let (orch, request, mut snapshot) = keyless_lifecycle_fixture(name).await;
         if pinned_model {
@@ -3315,10 +3316,11 @@ pub(super) mod tests {
             .unwrap(),
             "an empty provider holds the launch"
         );
-        let held = cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "j")
-            .await
-            .unwrap()
-            .unwrap();
+        let held =
+            cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+                .await
+                .unwrap()
+                .unwrap();
         assert_ne!(held.boundary_source, "queue");
         assert!(held.retry_not_before.is_none());
         let observed = held.observed_text.clone().unwrap_or_default();
@@ -3357,7 +3359,7 @@ pub(super) mod tests {
 
     async fn assert_held_until_an_account_is_added(
         orch: &Orchestrator,
-        held: &cairn_attention::wakes::provider_limits::ProviderLimitHold,
+        held: &cairn_core::internal::orchestrator::wakes::ProviderLimitHold,
     ) {
         supply_pass(orch).await;
         assert_eq!(
@@ -3436,13 +3438,14 @@ pub(super) mod tests {
             .await
             .unwrap()
         );
-        let held = cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "j")
-            .await
-            .unwrap()
-            .unwrap();
+        let held =
+            cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             held.kind,
-            cairn_attention::wakes::provider_limits::HoldKind::Resume
+            cairn_core::internal::orchestrator::wakes::HoldKind::Resume
         );
         assert!(held.retry_not_before.is_none());
         supply_pass(&orch).await;
@@ -3484,7 +3487,7 @@ pub(super) mod tests {
         .await;
         assert_eq!(
             held.kind,
-            cairn_attention::wakes::provider_limits::HoldKind::Resume
+            cairn_core::internal::orchestrator::wakes::HoldKind::Resume
         );
         assert!(orch
             .db
@@ -3532,7 +3535,7 @@ pub(super) mod tests {
         .await;
         assert_eq!(
             held.kind,
-            cairn_attention::wakes::provider_limits::HoldKind::Launch
+            cairn_core::internal::orchestrator::wakes::HoldKind::Launch
         );
         assert_held_until_an_account_is_added(&orch, &held).await;
     }
@@ -3547,7 +3550,7 @@ pub(super) mod tests {
         .await;
         assert_eq!(
             held.kind,
-            cairn_attention::wakes::provider_limits::HoldKind::Launch
+            cairn_core::internal::orchestrator::wakes::HoldKind::Launch
         );
         supply_pass(&orch).await;
         assert_released(&orch, &held.id).await;
@@ -3857,13 +3860,13 @@ pub(super) mod tests {
         .await
         .unwrap();
         cairn_core::execution::jobs::mark_job_start_failed(&orch, &db, "j", &error, true).await;
-        let held = cairn_attention::wakes::provider_limits::active_supply_hold(&db, "j")
+        let held = cairn_core::internal::orchestrator::wakes::active_supply_hold(&db, "j")
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("selection did not persist a Launch hold: {error}"));
         assert_eq!(
             held.kind,
-            cairn_attention::wakes::provider_limits::HoldKind::Launch
+            cairn_core::internal::orchestrator::wakes::HoldKind::Launch
         );
         assert_eq!(
             text(&orch, "SELECT status FROM jobs WHERE id='j'").await,
@@ -4107,10 +4110,11 @@ pub(super) mod tests {
             "pending",
             "{case}"
         );
-        let hold = cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "j")
-            .await
-            .unwrap()
-            .expect("held for a seat");
+        let hold =
+            cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+                .await
+                .unwrap()
+                .expect("held for a seat");
         assert_eq!(hold.boundary_source, "queue", "{case}");
         assert_eq!(hold.observed_text.as_deref(), Some("Queued"), "{case}");
     }
@@ -4199,10 +4203,10 @@ pub(super) mod tests {
                 &orch,
                 move || Box::new(CountingBackend(counted.clone())),
             );
-            cairn_attention::wakes::provider_limits::arm_queue_hold(
+            cairn_core::internal::orchestrator::wakes::arm_queue_hold(
                 &db,
                 "j",
-                cairn_attention::wakes::provider_limits::HoldKind::Launch,
+                cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
                 None,
                 now,
             )
@@ -8105,7 +8109,7 @@ pub(super) mod tests {
     }
 
     async fn no_supply_hold(orch: &Orchestrator) -> bool {
-        cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "j")
+        cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
             .await
             .unwrap()
             .is_none()
@@ -8470,8 +8474,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn continue_starts_a_gated_initial_recipe_launch_on_its_selected_model() {
         use super::super::node_selection::tests::{serve_claude_and_codex, two_makers};
-        use cairn_attention::wakes::provider_limits::{HoldKind, SupplyRefusal};
-        use cairn_core::internal::orchestrator::wakes::{self};
+        use cairn_core::internal::orchestrator::wakes::{self, HoldKind, SupplyRefusal};
         use cairn_models::managed::{codex::CODEX, testing::installed_release};
 
         let token = codex_subscription(Some("chatgpt-pool"));
@@ -8517,7 +8520,7 @@ pub(super) mod tests {
         .unwrap();
 
         let reason = "Codex pool placement kept changing before launch";
-        let held = cairn_attention::wakes::provider_limits::arm_operator_supply_hold(
+        let held = wakes::arm_operator_supply_hold(
             &db,
             SupplyRefusal {
                 job_id: "j".into(),
@@ -8525,7 +8528,7 @@ pub(super) mod tests {
                 backend: "codex".into(),
                 run_id: Some("cold".into()),
                 turn_id: Some("t".into()),
-                refusal: cairn_models::types::supply::CapacityRefusal {
+                refusal: cairn_models::supply::CapacityRefusal {
                     subject: "codex/gpt-5.6-sol".into(),
                     reason: reason.into(),
                     retry_at: None,
@@ -8821,11 +8824,12 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn codex_resume_with_the_wrong_credential_holds_without_consuming_attention() {
-        use cairn_attention::wakes::provider_limits::active_provider_hold;
         use cairn_core::internal::backends::codex::pool::{
             testing::recording_server_on, AttachmentKind,
         };
-        use cairn_core::internal::orchestrator::wakes::release_on_supply_change;
+        use cairn_core::internal::orchestrator::wakes::{
+            active_provider_hold, release_on_supply_change,
+        };
         let (orch, key) = codex_resume_fixture("codex-resume-wrong-credential.db").await;
         seed_builder_execution_snapshot(&orch).await;
         let other_key = codex_pool_key(&orch, &codex_subscription(Some("chatgpt-other")));

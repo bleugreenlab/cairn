@@ -410,10 +410,3 @@ mod tests {
         .unwrap();
     }
 }
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TypedRows {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<crate::turso::Value>>,
-    pub more: bool,
-}

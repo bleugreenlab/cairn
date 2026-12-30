@@ -1182,7 +1182,7 @@ async fn fence_grant(
     let refusal = |reason: &str| {
         format!(
             "{}: not paced, {reason}",
-            cairn_attention::wakes::provider_limits::QUEUED
+            crate::orchestrator::wakes::QUEUED
         )
     };
     let grant: Grant = serde_json::from_str(&grant).map_err(|error| error.to_string())?;
@@ -1375,7 +1375,7 @@ pub async fn fence_continuation(orch: &Orchestrator, job_id: &str) -> Result<boo
         Admitted::Paced => Ok(true),
         Admitted::Unseated => Err(format!(
             "{}: no seat and no paced grant",
-            cairn_attention::wakes::provider_limits::QUEUED
+            crate::orchestrator::wakes::QUEUED
         )),
         Admitted::Seat | Admitted::Unlisted => Ok(false),
     }

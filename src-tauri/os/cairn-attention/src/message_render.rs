@@ -2,7 +2,6 @@ use crate::models::Message;
 
 pub const SYSTEM_SENDER: &str = "system";
 
-pub const PROJECT_NOTICE: &str = "project_notice";
 pub const BROADCAST_NOTICE_KIND: &str = "broadcast";
 
 pub fn notice_author_label(author: &str) -> String {

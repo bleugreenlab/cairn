@@ -493,10 +493,10 @@ async fn cold_compact_carries_queued_messages() {
         "force_digest_reseed": false, "reseed_reason": null,
         "supersede_pending_retry": false
     });
-    cairn_attention::wakes::provider_limits::arm_queue_hold(
+    cairn_core::internal::orchestrator::wakes::arm_queue_hold(
         &db,
         "job-1",
-        cairn_attention::wakes::provider_limits::HoldKind::Resume,
+        cairn_core::internal::orchestrator::wakes::HoldKind::Resume,
         Some(held_input.to_string()),
         4,
     )

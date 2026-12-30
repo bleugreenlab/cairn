@@ -82,9 +82,7 @@ impl Orchestrator {
                 return None;
             }
         };
-        let hold = match cairn_attention::wakes::provider_limits::active_provider_hold(&db, job_id)
-            .await
-        {
+        let hold = match crate::orchestrator::wakes::active_provider_hold(&db, job_id).await {
             Ok(hold) => hold?,
             Err(error) => {
                 log::warn!("Could not read job {job_id}'s provider hold: {error}");
@@ -112,7 +110,7 @@ impl Orchestrator {
 }
 
 fn hold_reason(gate: Option<&str>) -> ProviderHoldReason {
-    use cairn_attention::wakes::provider_limits::{
+    use crate::orchestrator::wakes::{
         RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_UNDECLARED_RESET,
     };
     match gate {

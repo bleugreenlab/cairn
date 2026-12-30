@@ -1,8 +1,4 @@
 use crate::common;
-use cairn_attention::wakes::provider_limits::{
-    load_active_provider_limit_holds, supersede_orphaned_provider_limit_holds, ProviderLimitHold,
-    SUPPLY_RECHECK_SECS,
-};
 use cairn_core::credentials::{ClaudeAuth, CredentialStore};
 use cairn_core::internal::agent_process::process::AgentProcessState;
 use cairn_core::internal::backends::claude::{claude_runtime, dispatch_claude_result};
@@ -10,7 +6,8 @@ use cairn_core::internal::execution::advancement::recompute_job_status_conn;
 use cairn_core::internal::execution::jobs::{continue_job_impl, promote_private_lanes_for_test};
 use cairn_core::internal::orchestrator::lifecycle::{finalize_run, stop_job};
 use cairn_core::internal::orchestrator::wakes::{
-    release_on_supply_change, resolve_provider_limit_hold,
+    load_active_provider_limit_holds, release_on_supply_change, resolve_provider_limit_hold,
+    supersede_orphaned_provider_limit_holds, ProviderLimitHold, SUPPLY_RECHECK_SECS,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{JobStatus, RunStatus};

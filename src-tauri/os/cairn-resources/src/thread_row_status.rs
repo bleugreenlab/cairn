@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairn_core::internal::resource_support::sql_rows::{equality_sql, match_values, TableShape};
 use cairn_core::internal::resource_support::sql_values::enter_query_only;
 use cairn_core::threads::namespace::SqlScope;
+use cairn_core_base::threads::db_schema::quote_identifier;
 use cairn_db::storage::address_lookup::{
     KeyStep, THREAD_HEADLINE_BY_ID, THREAD_INTENT_BY_ID, THREAD_JOURNAL_BY_ID,
 };
-use cairn_db::storage::census::quote_identifier;
 use cairn_db::storage::{DbResult, LocalDb, TrackedConnection};
 use cairn_db::turso::{Row, Value};
 use cairn_uri::ThreadHome;

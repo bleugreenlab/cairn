@@ -44,8 +44,6 @@ mod acp_pipe;
 pub mod keychain;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod launch_tests;
-#[doc(hidden)]
-pub mod retention;
 #[cfg(all(test, unix))]
 mod sign_in_tests;
 
@@ -425,12 +423,14 @@ pub fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<(), Str
 
 fn conversation_file(home: &std::path::Path, conversation: &str) -> Option<std::path::PathBuf> {
     let id = uuid::Uuid::parse_str(conversation).ok()?;
-    Some(retention::conversation_database(home, &id.to_string()))
+    Some(
+        home.join(".gemini/antigravity-cli/conversations")
+            .join(format!("{id}.db")),
+    )
 }
 
 // WHY: Cairn's device id moves with its database, so a record made under it says nothing
-// about this machine. Retention deletes finished conversations, and one stopped before its
-// first prompt may never have been written, so a record of this machine is not enough either.
+// about this machine. Such a record counts only if agy's own conversation is in this home.
 #[doc(hidden)]
 pub fn conversation_lives_here(
     residence: &crate::sessions::queries::ConversationResidence,
@@ -441,21 +441,17 @@ pub fn conversation_lives_here(
     let Some(here) = here else {
         return false;
     };
-    let elsewhere = residence
-        .host_id
-        .as_deref()
-        .is_some_and(|host| host.starts_with(MACHINE_MARKER_PREFIX) && host != here);
-    !elsewhere && conversation_file(home, conversation).is_some_and(|file| file.is_file())
+    match residence.host_id.as_deref() {
+        Some(host) if host.starts_with(MACHINE_MARKER_PREFIX) => host == here,
+        _ => conversation_file(home, conversation).is_some_and(|file| file.is_file()),
+    }
 }
 
 pub(crate) fn this_machine() -> Option<String> {
     read_machine_id().map(|id| machine_marker(&id))
 }
 
-// WHY: a successor's row is written before this is asked, so waiting out a deletion in progress
-// means either retention saw that row and kept the conversation, or this sees it gone.
 pub(crate) async fn agy_conversation_is_here(
-    orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
     session_id: &str,
     conversation: Option<&str>,
@@ -464,10 +460,6 @@ pub(crate) async fn agy_conversation_is_here(
     let Some(conversation) = conversation.filter(|id| !id.is_empty()) else {
         return Ok(true);
     };
-    if orch.agy_conversations_in_use().contains(conversation) {
-        return Ok(true);
-    }
-    let _settled = orch.agy_deletions().read().await;
     let home = match account_id {
         Some(id) => match cairn_common::paths::resolve_agy_profile_home(id) {
             Ok(home) => home,
@@ -502,7 +494,7 @@ pub fn settle_residence(
         })?;
         if !conversation_lives_here(&residence, here, home, &conversation) {
             return Err(
-                "Antigravity has no copy of this conversation on this machine: it was deleted after its session finished, was never saved, or is on another machine. Cairn keeps its history; send a message to continue it here as a new conversation."
+                "This Antigravity conversation is not on this machine. Cairn keeps its history; send a message to continue it here as a new conversation."
                     .to_string(),
             );
         }
@@ -642,9 +634,9 @@ fn hold_run_for_refusal(
     tool_in_flight: bool,
     owner: Option<&ProcessTurnOwner>,
 ) -> Result<HoldOutcome, String> {
-    use crate::orchestrator::wakes::yield_and_arm_provider_limit_hold;
-    use cairn_attention::wakes::provider_limits::{
-        ProviderLimitObservation, RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
+    use crate::orchestrator::wakes::{
+        yield_and_arm_provider_limit_hold, ProviderLimitObservation,
+        RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
         RESUME_GATE_UNDECLARED_RESET,
     };
     let now = chrono::Utc::now().timestamp();
@@ -1735,17 +1727,6 @@ pub(crate) fn parse_usage_output(
 }
 
 impl Orchestrator {
-    pub(crate) fn agy_conversations_in_use(&self) -> std::collections::HashSet<String> {
-        self.process_state
-            .processes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|(_, process)| process.backend.as_deref() == Some(AGY_BACKEND_KEY))
-            .filter_map(|(_, process)| process.facts.as_ref()?.backend_session_id.clone())
-            .collect()
-    }
-
     pub(crate) fn retire_idle_agy_profile_processes(&self, account_id: &str) {
         use crate::orchestrator::lifecycle::{retire_unowned_idle, RetireGrounds};
 
@@ -2037,10 +2018,7 @@ mod tests {
 
         let prompts: Vec<&Value> = frames.iter().filter(|f| is_real_prompt(f)).collect();
         assert_eq!(prompts.len(), 1, "exactly one real prompt: {methods:?}");
-        assert_eq!(
-            prompts[0]["params"]["sessionId"],
-            super::acp_pipe::CONVERSATION
-        );
+        assert_eq!(prompts[0]["params"]["sessionId"], "conv-successor");
         let blocks = prompts[0]["params"]["prompt"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "one text block: {blocks:?}");
         assert_eq!(blocks[0]["type"], "text");

@@ -477,7 +477,7 @@ pub enum ProviderLimitGate {
 
 impl ProviderLimitGate {
     pub(crate) fn from_resume_gate(gate: &str) -> Self {
-        use cairn_attention::wakes::provider_limits::{
+        use crate::orchestrator::wakes::{
             RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
             RESUME_GATE_UNDECLARED_RESET,
         };
@@ -567,13 +567,13 @@ impl Hold {
                 gate: None,
             } => format!(
                 "it is held for a provider usage limit with no known reset time; it re-checks every {} minutes, and sooner when an account is added or signed in, and reads this when the limit clears or the operator resumes it",
-                cairn_attention::wakes::provider_limits::SUPPLY_RECHECK_SECS / 60
+                crate::orchestrator::wakes::SUPPLY_RECHECK_SECS / 60
             ),
             Hold::Continue => {
                 "its last turn stopped with a tool call that may already have run (or its retries ended); it waits for the operator's Continue, and this message stays queued until then".into()
             }
             Hold::NoSupply { subject, .. }
-                if subject.starts_with(cairn_attention::wakes::provider_limits::THREAD_OWNERSHIP_HOLD_PREFIX) =>
+                if subject.starts_with(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX) =>
             {
                 "it is waiting for its Codex thread to become available, and reads this once it resumes".into()
             }
@@ -598,7 +598,7 @@ impl Hold {
                     }
                     (None, _) => format!(
                         "no reset time is known, so it re-checks every {} minutes{}",
-                        cairn_attention::wakes::provider_limits::SUPPLY_RECHECK_SECS / 60,
+                        crate::orchestrator::wakes::SUPPLY_RECHECK_SECS / 60,
                         recheck_at
                             .map(|at| format!(", next at {}", Self::time(at)))
                             .unwrap_or_default()
@@ -611,9 +611,7 @@ impl Hold {
         }
     }
 
-    pub(crate) fn no_supply(
-        hold: &cairn_attention::wakes::provider_limits::ProviderLimitHold,
-    ) -> Option<Self> {
+    pub(crate) fn no_supply(hold: &crate::orchestrator::wakes::ProviderLimitHold) -> Option<Self> {
         if !hold.kind.is_supply() {
             return None;
         }
@@ -631,7 +629,7 @@ impl Hold {
             .clone()
             .unwrap_or_else(|| format!("its {} model", hold.backend));
         let (subject, integration_update_reason) =
-            match cairn_attention::wakes::provider_limits::integration_update_model_ref(&subject) {
+            match crate::orchestrator::wakes::integration_update_model_ref(&subject) {
                 Some(model) => (
                     model.to_owned(),
                     Some(
@@ -689,9 +687,7 @@ impl Hold {
             } => format!("held: provider limit until {}", Self::time(*at)),
             Hold::ProviderLimit { .. } => "held: provider limit".into(),
             Hold::NoSupply { subject, .. }
-                if subject.starts_with(
-                    cairn_attention::wakes::provider_limits::THREAD_OWNERSHIP_HOLD_PREFIX,
-                ) =>
+                if subject.starts_with(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX) =>
             {
                 "held: waiting for Codex thread".into()
             }
@@ -774,7 +770,7 @@ impl Hold {
 
 pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
     use crate::models::TurnYieldReason;
-    if let Some(hold) = cairn_attention::wakes::provider_limits::active_supply_hold(db, job_id)
+    if let Some(hold) = crate::orchestrator::wakes::active_supply_hold(db, job_id)
         .await
         .ok()
         .flatten()
@@ -1597,12 +1593,10 @@ fn releasable_supply_hold_sync(db: &LocalDb, job_id: &str) -> Result<Option<Hold
 }
 
 async fn releasable_supply_hold(db: &LocalDb, job_id: &str) -> Result<Option<Hold>, String> {
-    Ok(
-        cairn_attention::wakes::provider_limits::active_supply_hold(db, job_id)
-            .await?
-            .filter(|hold| hold.releasable())
-            .and_then(|hold| Hold::no_supply(&hold)),
-    )
+    Ok(crate::orchestrator::wakes::active_supply_hold(db, job_id)
+        .await?
+        .filter(|hold| hold.releasable())
+        .and_then(|hold| Hold::no_supply(&hold)))
 }
 
 pub(crate) async fn can_resume_for_notice(db: &LocalDb, job_id: &str) -> Result<bool, String> {

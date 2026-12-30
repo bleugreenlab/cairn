@@ -54,21 +54,21 @@ async fn thread_filter(
     let Some(raw) = value(params, key) else {
         return Ok(None);
     };
-    let named = if raw.contains("://") {
-        cairn_uri::parse_uri(raw)
-            .as_ref()
-            .and_then(cairn_uri::thread_root)
+    let uri = if raw.contains("://") {
+        raw.to_string()
     } else {
-        cairn_uri::parse_thread_mention(&format!("{project}/{raw}"))
+        format!("cairn://p/{project}/{raw}")
     };
-    let home = named
+    let home = cairn_uri::parse_uri(&uri)
+        .as_ref()
+        .and_then(cairn_uri::thread_root)
         .filter(|(named, _)| {
             cairn_uri::canonical_project(named) == cairn_uri::canonical_project(project)
         })
         .map(|(_, home)| home)
         .ok_or_else(|| {
             format!(
-                "{key}={raw} is not a thread of this project; write cairn://p/{project}/t/<thread>"
+                "{key}={raw} is not a thread of this project; write cairn://p/{project}/<thread>"
             )
         })?;
     crate::threads::resolve_thread_id(db, project, &home)

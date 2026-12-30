@@ -306,7 +306,7 @@ pub fn compact_job_attributed(
     let anchor = boundary_anchor(&db, job_id)?;
     let touched_jobs = live_jobs_bottom_up(&live.jobs);
     let held_resume_json = cairn_core_base::storage::run_db_blocking(|| async {
-        cairn_attention::wakes::provider_limits::active_supply_hold(&db, job_id)
+        crate::orchestrator::wakes::active_supply_hold(&db, job_id)
             .await
             .map(|hold| hold.and_then(|hold| hold.resume_json))
     })?;

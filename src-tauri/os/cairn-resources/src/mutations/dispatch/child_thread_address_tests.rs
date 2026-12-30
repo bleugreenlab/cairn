@@ -130,89 +130,17 @@ async fn a_marked_address_reaches_the_same_threads() {
         reached.contains(&f.parent_session) && reached.contains(&f.child_session),
         "{reached:?}"
     );
-}
-
-#[tokio::test]
-async fn a_requested_and_a_renamed_thread_may_take_a_project_resources_name() {
-    let f = family().await;
-    let notice = |name: &str| {
-        format!(
-            "The thread's address is cairn://p/cairn/t/{name}; the flat form cairn://p/cairn/{name} resolves to the project resource instead"
-        )
-    };
-    let ask = |name: &str| {
-        append(
+    let refused = apply(
+        &f.orch,
+        &append(
             "cairn://p/cairn/threads",
-            json!({"name": name, "jurisdiction": "x"}),
-        )
-    };
-    let plain = apply_as_run(&f.orch, &ask("triage"), &f.parent_run)
-        .await
-        .unwrap();
-    assert!(!plain.contains("flat form"), "{plain}");
-    let filed = apply_as_run(&f.orch, &ask("issues"), &f.parent_run)
-        .await
-        .unwrap();
-    assert!(
-        filed.contains("is with the operator") && filed.contains(&notice("issues")),
-        "{filed}"
-    );
-    let newest = cairn_core::operator_requests::create_thread::testing::newest_open(&f.orch).await;
-    cairn_core::operator_requests::create_thread::testing::accept(&f.orch, &newest)
-        .await
-        .unwrap();
-    cairn_core::operator_requests::create_thread::testing::drain(&f.orch).await;
-    cairn_core::operator_requests::create_thread::testing::drain(&f.orch).await;
-    assert_eq!(thread_names(&f.orch, "issues").await, 1);
-    assert!(matches!(
-        cairn_uri::parse_uri("cairn://p/cairn/issues"),
-        Some(CairnResource::ProjectIssues { .. })
-    ));
-
-    let rename = |from: &str, to: &str| {
-        change_item(
-            &format!("cairn://p/cairn/t/{from}"),
-            ChangeMode::Patch,
-            Some(json!({ "name": to })),
-        )
-    };
-    let renamed = apply(&f.orch, &rename("issues", "services")).await.unwrap();
-    assert_eq!(
-        renamed,
-        format!(
-            "Patched thread cairn://p/cairn/t/services. {}",
-            notice("services")
-        )
-    );
-    for refused in ["1234", "root", "t"] {
-        assert!(
-            apply(&f.orch, &rename("services", refused)).await.is_err(),
-            "{refused}"
-        );
-        assert!(
-            apply_as_run(&f.orch, &ask(refused), &f.parent_run)
-                .await
-                .is_err(),
-            "{refused}"
-        );
-    }
-    let plain = apply(&f.orch, &rename("services", "helpers"))
-        .await
-        .unwrap();
-    assert_eq!(plain, "Patched thread cairn://p/cairn/t/helpers");
-}
-
-#[cfg(test)]
-async fn thread_names(orch: &Orchestrator, name: &str) -> i64 {
-    orch.db
-        .local
-        .query_opt_i64(
-            "SELECT COUNT(*) FROM threads WHERE name = ?1 AND parent_thread_id IS NULL",
-            (name.to_string(),),
-        )
-        .await
-        .unwrap()
-        .unwrap()
+            json!({"name": "issues", "jurisdiction": "x"}),
+        ),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(refused.contains("reserved"), "{refused}");
 }
 
 #[tokio::test]

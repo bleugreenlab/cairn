@@ -15,16 +15,15 @@ use cairn_db::storage::metrics::{
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 
-use crate::attention_host::StoreContainment;
 use crate::config::project_settings::LiveAt;
 use crate::messages::queued::DeliveryUrgency;
+use crate::orchestrator::wakes::metrics::{deliver_to_thread_conn, format_value, nudge_all};
+use crate::orchestrator::wakes::{
+    boot_containment, unstamped_build_wait, BootContainment, Containment, RunnerBoot,
+    StoreContainment, STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
+};
 use crate::orchestrator::Orchestrator;
 use crate::transitions::Resolution;
-use cairn_attention::wakes::metrics::{deliver_to_thread_conn, format_value, nudge_all};
-use cairn_attention::wakes::rebuild::{
-    boot_containment, unstamped_build_wait, BootContainment, Containment, RunnerBoot,
-    STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
-};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 pub use payload::{describe_within, CriterionEdit, CriterionInput};
 
@@ -456,7 +455,7 @@ pub async fn apply(
         })
         .await
         .map_err(|error| error.to_string())??;
-    cairn_attention::wakes::metrics::wake_scheduler();
+    crate::orchestrator::wakes::metrics::wake_scheduler();
     announce(orch, &issue.project_id);
     Ok(lines)
 }
@@ -769,7 +768,7 @@ impl StartSource for StoreStartSource {
             let boot = match (&merge_commit, live_at.kind) {
                 (Some(merge), Some(LiveAt::RunnerBoot)) => {
                     boot_start(
-                        cairn_attention::wakes::rebuild::current_boot(),
+                        crate::orchestrator::wakes::current_boot(),
                         &StoreContainment::new(&orch),
                         &project_key,
                         merge,
@@ -798,7 +797,7 @@ struct ResolverSlot;
 impl Drop for ResolverSlot {
     fn drop(&mut self) {
         RESOLVER_IN_FLIGHT.store(false, Ordering::Release);
-        cairn_attention::wakes::metrics::wake_scheduler();
+        crate::orchestrator::wakes::metrics::wake_scheduler();
     }
 }
 
@@ -877,7 +876,7 @@ pub async fn resolve_pending_starts(
                         .await
                         .map_err(|error| error.to_string())?;
                     resolved += 1;
-                    nudge_all(&crate::attention_host::measurements(orch), nudges);
+                    nudge_all(orch, nudges);
                 }
                 Err(why) => note_unresolved(&db, id, &why).await,
             }
@@ -1332,7 +1331,7 @@ pub async fn start_awaiting_boot(
         }
     }
     if started > 0 {
-        cairn_attention::wakes::metrics::wake_scheduler();
+        crate::orchestrator::wakes::metrics::wake_scheduler();
     }
     Ok(started)
 }
@@ -1340,7 +1339,7 @@ pub async fn start_awaiting_boot(
 pub async fn start_awaiting_boot_at_boot(orch: &Orchestrator) {
     match start_awaiting_boot(
         orch,
-        cairn_attention::wakes::rebuild::current_boot(),
+        crate::orchestrator::wakes::current_boot(),
         &StoreContainment::new(orch),
     )
     .await
@@ -1424,7 +1423,7 @@ pub async fn fire_due_criteria_with(
             {
                 Ok(nudges) => {
                     answered = true;
-                    nudge_all(&crate::attention_host::measurements(orch), nudges);
+                    nudge_all(orch, nudges);
                 }
                 Err(error) => {
                     log::error!("criterion {id} was due but not judged: {error}");
@@ -1792,7 +1791,6 @@ async fn deliver_conn(conn: &TrackedConnection, criterion: &Criterion) -> DbResu
     let content = verdict_message(criterion, &label, &uri);
     let wake = criterion.state != CriterionState::Met;
     let nudge = deliver_to_thread_conn(
-        &crate::attention_host::CoreRecipients,
         conn,
         thread_id,
         &content,
@@ -1893,4 +1891,22 @@ pub async fn render_section_conn(conn: &TrackedConnection, issue_id: &str) -> Db
     }
     out.push('\n');
     Ok(out)
+}
+
+pub(crate) async fn judging_on_metric_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    metric_name: &str,
+) -> DbResult<i64> {
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(*) FROM issue_criteria WHERE state IN ('awaiting_start','judging') \
+             AND deadline_at_ms IS NOT NULL AND project_id = ?1 AND metric_name = ?2",
+            params![project_id, metric_name],
+        )
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => row.i64(0)?,
+        None => 0,
+    })
 }

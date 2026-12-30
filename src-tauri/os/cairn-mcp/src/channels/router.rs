@@ -16,18 +16,15 @@ const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 const DELIVERY_BATCH: i64 = 100;
 const DELIVERY_POLL: Duration = Duration::from_secs(60);
 
-fn leading_mention(text: &str) -> Option<(&str, &str)> {
+fn typed_thread_prefix(text: &str) -> Option<(&str, &str)> {
     let text = text.trim_start();
     let end = text.find(char::is_whitespace).unwrap_or(text.len());
     let token = &text[..end];
+    if !token.strip_prefix('@')?.contains('/') {
+        return None;
+    }
     let mention = token.strip_suffix([':', ',']).unwrap_or(token);
-    mention
-        .starts_with('@')
-        .then(|| (mention, text[end..].trim_start()))
-}
-
-fn names_thread(mention: &str) -> bool {
-    mention.contains('/')
+    Some((mention, text[end..].trim_start()))
 }
 
 fn channel_sender_name(provider_id: &str) -> String {
@@ -363,17 +360,10 @@ impl ChannelRouter {
         sender: &str,
         text: &str,
     ) -> Result<(), String> {
-        if let Some((mention, body)) = leading_mention(text) {
-            if names_thread(mention)
-                || self
-                    .project_id(&cairn_uri::canonical_project(&mention[1..]))
-                    .await?
-                    .is_some()
-            {
-                return self
-                    .deliver_typed_thread(conversation, sender, text, mention, body)
-                    .await;
-            }
+        if let Some((mention, body)) = typed_thread_prefix(text) {
+            return self
+                .deliver_typed_thread(conversation, sender, text, mention, body)
+                .await;
         }
         let replied_to = match guid {
             Some(guid) => {
@@ -425,13 +415,6 @@ impl ChannelRouter {
         .await
     }
 
-    async fn project_id(&self, key: &str) -> Result<Option<String>, String> {
-        self.ledger()
-            .query_opt_text("SELECT id FROM projects WHERE key = ?1", params![key])
-            .await
-            .map_err(|error| error.to_string())
-    }
-
     async fn try_deliver_typed_thread(
         &self,
         conversation: &str,
@@ -439,28 +422,24 @@ impl ChannelRouter {
         mention: &str,
         body: &str,
     ) -> Result<bool, String> {
-        let address = &mention[1..];
-        let to_root = !names_thread(mention);
-        let target = if to_root {
-            Some((
-                cairn_uri::canonical_project(address),
-                cairn_uri::ThreadHome::top(cairn_uri::thread_name::ROOT_THREAD_NAME),
-            ))
-        } else {
-            cairn_uri::parse_thread_mention(address)
-        };
-        let Some((project, home)) = target else {
+        let Some((project, home)) = cairn_uri::parse_thread_mention(&mention[1..]) else {
             return Ok(false);
         };
-        let db = self.ledger();
-        let Some(project_id) = self.project_id(&project).await? else {
+        let db = &self.orch.db.local;
+        let Some(project_id) = db
+            .query_opt_text(
+                "SELECT id FROM projects WHERE key = ?1",
+                params![project.clone()],
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        else {
             return Ok(false);
         };
         let Some(thread) =
             cairn_core_base::threads::address::active_thread_in_project(db, &project_id, &home)
                 .await
                 .map_err(|error| error.to_string())?
-                .filter(|thread| !to_root || thread.via_alias.is_none())
         else {
             return Ok(false);
         };
@@ -499,14 +478,7 @@ impl ChannelRouter {
                 Ok(true) => return Ok(()),
                 Ok(false) => (
                     "unknown_target",
-                    format!(
-                        "No open {} found for {mention}. Your text is saved in Cairn.",
-                        if names_thread(mention) {
-                            "thread"
-                        } else {
-                            "root thread"
-                        }
-                    ),
+                    format!("No open thread found for {mention}. Your text is saved in Cairn."),
                 ),
                 Err(error) => {
                     log::warn!("channel message to {mention} was not delivered: {error}");
@@ -1255,157 +1227,6 @@ mod tests {
                     }
                 );
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_leading_project_mention_reaches_only_that_projects_root_thread() {
-        for provider_id in ["imessage", "telegram"] {
-            let orch = fixture(&format!("direct-channel-project-root-{provider_id}.db")).await;
-            let provider = Arc::new(Recorder::default());
-            let router = ChannelRouter {
-                orch,
-                provider: provider.clone(),
-                provider_id,
-            };
-            let db = router.ledger();
-            db.execute_script(
-                "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-                   VALUES ('p-rootless', 'w', 'Rootless', 'rootless', '/tmp/rootless', 1, 1),
-                          ('p-renamed', 'w', 'Renamed', 'renamed', '/tmp/renamed', 1, 1);
-                 INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
-                   VALUES ('t-root', 'p', 'root', 'active', 4, 4),
-                          ('t-general', 'p-rootless', 'general', 'active', 5, 5),
-                          ('t-former', 'p-renamed', 'former', 'active', 6, 6);
-                 INSERT INTO thread_address_aliases (project_id, name, thread_id, kind, created_at)
-                   VALUES ('p-renamed', 'root', 't-former', 'renamed', 7);",
-            )
-            .await
-            .unwrap();
-            let last_send = agent_message::enqueue(
-                db,
-                &destination(provider_id).parse().unwrap(),
-                "cairn://p/cairn/t/last",
-                None,
-                "From the thread",
-                None,
-            )
-            .await
-            .unwrap();
-            ledger::mark_sent(db, &last_send, "last-guid", 1)
-                .await
-                .unwrap();
-
-            let admitted = [
-                (None, "@cairn hello", "hello", "@cairn"),
-                (Some("last-guid"), "  @cairn: colon", "colon", "@cairn"),
-                (None, "@cairn, comma", "comma", "@cairn"),
-                (
-                    Some("last-guid"),
-                    "@CAIRN\nmixed case",
-                    "mixed case",
-                    "@CAIRN",
-                ),
-            ];
-            for (guid, text, ..) in admitted {
-                router
-                    .handle_inbound(incoming(provider_id, guid, text))
-                    .await
-                    .unwrap();
-            }
-            let rejected = [
-                (
-                    None,
-                    "@cairn",
-                    "empty_addressed_message",
-                    "Include a message after @cairn.",
-                ),
-                (
-                    Some("last-guid"),
-                    "@cairn:  ",
-                    "empty_addressed_message",
-                    "Include a message after @cairn.",
-                ),
-                (
-                    Some("last-guid"),
-                    "@rootless hello",
-                    "unknown_target",
-                    "No open root thread found for @rootless. Your text is saved in Cairn.",
-                ),
-                (
-                    None,
-                    "@renamed hello",
-                    "unknown_target",
-                    "No open root thread found for @renamed. Your text is saved in Cairn.",
-                ),
-            ];
-            for (guid, text, ..) in rejected {
-                router
-                    .handle_inbound(incoming(provider_id, guid, text))
-                    .await
-                    .unwrap();
-            }
-
-            assert_eq!(
-                thread_messages(db, "t-root").await,
-                admitted.map(|(_, _, body, _)| body)
-            );
-            for untouched in ["t-first", "t-last", "t-general", "t-former"] {
-                assert!(
-                    thread_messages(db, untouched).await.is_empty(),
-                    "{untouched}"
-                );
-            }
-            assert_eq!(
-                db.query_one(
-                    "SELECT COUNT(*) FROM threads WHERE name = 'root'",
-                    (),
-                    |row| row.i64(0)
-                )
-                .await
-                .unwrap(),
-                1
-            );
-            let inbound = db
-                .query_all(
-                    "SELECT text, target_uri, addressed_by, rejection_reason
-                     FROM channel_inbound ORDER BY rowid",
-                    (),
-                    |row| {
-                        Ok((
-                            row.text(0)?,
-                            row.opt_text(1)?,
-                            row.opt_text(2)?
-                                .map(|token| ledger::InboundAddress::parse(&token)),
-                            row.opt_text(3)?,
-                        ))
-                    },
-                )
-                .await
-                .unwrap();
-            let expected: Vec<_> = admitted
-                .into_iter()
-                .map(|(_, _, body, mention)| {
-                    (
-                        body.to_string(),
-                        Some("cairn://p/cairn/t/root".to_string()),
-                        Some(ledger::InboundAddress::Typed(mention.into())),
-                        None,
-                    )
-                })
-                .chain(rejected.into_iter().map(|(_, text, reason, _)| {
-                    (text.to_string(), None, None, Some(reason.to_string()))
-                }))
-                .collect();
-            assert_eq!(inbound, expected);
-            let notices: Vec<_> = provider
-                .sends
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|send| send.text.clone())
-                .collect();
-            assert_eq!(notices, rejected.map(|(_, _, _, notice)| notice));
         }
     }
 

@@ -122,13 +122,13 @@ async fn a_launch_whose_account_left_the_queue_starts_nowhere() {
         "the failed start returned its ticket"
     );
     let held =
-        cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "job-pool")
+        cairn_core::internal::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
             .await
             .unwrap()
             .expect("a provider with no account left holds the launch");
     assert_eq!(
         held.kind,
-        cairn_attention::wakes::provider_limits::HoldKind::Resume
+        cairn_core::internal::orchestrator::wakes::HoldKind::Resume
     );
     assert_ne!(held.boundary_source, "queue");
     let observed = held.observed_text.unwrap_or_default();

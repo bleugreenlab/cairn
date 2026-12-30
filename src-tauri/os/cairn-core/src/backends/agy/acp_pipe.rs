@@ -7,7 +7,6 @@ use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHo
 use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::{json, Value};
 
-pub(crate) const CONVERSATION: &str = "5c0e5a70-3333-4444-8555-666677778888";
 pub(crate) const QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60h50m27s.\n";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const QUOTA_NOTICE_SECONDS: i64 = 219_027;
@@ -16,13 +15,6 @@ type Frames = Arc<Mutex<Vec<Value>>>;
 type Placed = Arc<Mutex<Vec<(String, String)>>>;
 
 type Unclosed = Arc<Mutex<Vec<UnixStream>>>;
-
-pub(crate) fn hold_conversation(home: &std::path::Path) -> std::path::PathBuf {
-    let database = super::retention::conversation_database(home, CONVERSATION);
-    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-    std::fs::write(&database, "").unwrap();
-    database
-}
 
 struct PipeChild {
     stdin: Option<UnixStream>,
@@ -108,7 +100,7 @@ fn serve(stream: UnixStream, frames: Frames, placed: Placed, turn: Option<Vec<Va
                 &mut out,
                 &id,
                 json!({
-                    "sessionId": CONVERSATION,
+                    "sessionId": "conv-successor",
                     "_meta": {"antigravity": {"tier": {
                         "id": "g1-ultra-lite-tier", "name": "Google AI Ultra"
                     }}}
@@ -137,7 +129,7 @@ fn serve(stream: UnixStream, frames: Frames, placed: Placed, turn: Option<Vec<Va
                     send(
                         &mut out,
                         json!({"jsonrpc": "2.0", "method": "session/update", "params": {
-                            "sessionId": CONVERSATION, "update": update
+                            "sessionId": "conv-successor", "update": update
                         }}),
                     );
                 }
@@ -179,7 +171,7 @@ impl AcpPipeHost {
         send(
             self.agy.lock().unwrap().as_mut().unwrap(),
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {
-                "sessionId": CONVERSATION, "update": update
+                "sessionId": "conv-successor", "update": update
             }}),
         );
     }
@@ -267,7 +259,6 @@ impl SessionHost for AcpPipeHost {
                 .find(|(home, _)| *home == config.env["HOME"])
                 .map(|(_, updates)| updates.clone())
         };
-        hold_conversation(std::path::Path::new(&config.env["HOME"]));
         self.spawned.lock().unwrap().push(config);
         let (cairn_end, agy_end) = UnixStream::pair().map_err(|e| e.to_string())?;
         *self.agy.lock().unwrap() = Some(agy_end.try_clone().map_err(|e| e.to_string())?);

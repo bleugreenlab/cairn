@@ -86,29 +86,6 @@ pub async fn session_thread_id_conn(
     }
 }
 
-pub async fn live_session_job_id_conn(
-    conn: &crate::storage::TrackedConnection,
-    thread_id: &str,
-) -> crate::storage::DbResult<Option<String>> {
-    let mut existing = conn
-        .query(
-            &format!(
-                "SELECT j.id FROM jobs j
-                 WHERE j.thread_id = ?1 AND {SESSION_JOB_SHAPE}
-                   AND j.status NOT IN ('complete','failed','cancelled')
-                 ORDER BY j.created_at DESC LIMIT 1"
-            ),
-            params![thread_id],
-        )
-        .await?;
-    existing
-        .next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()
-        .map_err(Into::into)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportingLine {
     Operator,

@@ -209,55 +209,6 @@ async fn a_name_collision_is_refused_naming_the_holder_and_name_resolves_it() {
 }
 
 #[tokio::test]
-async fn a_move_to_top_level_may_take_a_project_resources_name_and_says_which_address_is_its() {
-    let tree = tree().await;
-    let orch = &tree.orch;
-    let renamed = as_operator(orch, &patch(CHILD, json!({"name": "roadmaps"})))
-        .await
-        .unwrap();
-    assert!(!renamed.contains("flat form"), "{renamed}");
-    let child = format!("{PARENT}/roadmaps");
-    let notice = "The thread's address is cairn://p/cairn/t/roadmaps; the flat form cairn://p/cairn/roadmaps resolves to the project resource instead.";
-    let promote = patch(&child, json!({"parent": null}));
-    let would = preview_as_operator(orch, &promote).await.unwrap();
-    assert!(would.contains(notice), "{would}");
-    let moved = as_operator(orch, &promote).await.unwrap();
-    assert!(
-        moved.starts_with(&format!(
-            "Moved thread {child} to cairn://p/cairn/t/roadmaps."
-        )) && moved.ends_with(notice),
-        "{moved}"
-    );
-    assert_eq!(parent_of(orch, &tree.child_id).await, None);
-
-    let back = as_operator(
-        orch,
-        &patch("cairn://p/cairn/t/roadmaps", json!({"parent": PARENT})),
-    )
-    .await
-    .unwrap();
-    assert!(!back.contains("flat form"), "{back}");
-
-    seed_thread_session_run(orch, &tree.project_id, "services").await;
-    let services = "cairn://p/cairn/t/services";
-    let refused = as_operator(orch, &patch(services, json!({"parent": PARENT})))
-        .await
-        .unwrap_err()
-        .error;
-    assert!(
-        refused.contains("reserved") && refused.contains("pass name"),
-        "{refused}"
-    );
-    let moved = as_operator(
-        orch,
-        &patch(services, json!({"parent": PARENT, "name": "helpers"})),
-    )
-    .await
-    .unwrap();
-    assert!(moved.contains(&format!("{PARENT}/helpers")), "{moved}");
-}
-
-#[tokio::test]
 async fn moves_that_cannot_be_carried_out_are_refused_and_change_nothing() {
     let tree = tree().await;
     let orch = &tree.orch;

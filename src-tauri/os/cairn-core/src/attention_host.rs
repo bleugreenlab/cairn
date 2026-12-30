@@ -1,7 +1,3 @@
-mod measurements;
-
-pub use measurements::{measurements, StoreContainment, StoreMergePatch};
-
 use crate::models::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_attention::runtime::BoxFuture;
@@ -57,7 +53,7 @@ impl cairn_attention::runtime::RecipientHost for CoreRecipients {
     }
 }
 
-pub fn runtime(orch: &Orchestrator) -> AttentionRuntime {
+pub(crate) fn runtime(orch: &Orchestrator) -> AttentionRuntime {
     AttentionRuntime::new(
         orch.db.local.clone(),
         Arc::new(CoreAttentionHost(orch.clone())),

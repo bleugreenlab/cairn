@@ -1,4 +1,3 @@
-use cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON;
 use std::sync::Arc;
 
 use crate::execution::jobs::{
@@ -271,6 +270,8 @@ pub struct CurrentRecoveryTarget {
     pub(super) lease_turn_state: Option<String>,
 }
 
+#[doc(hidden)]
+pub const ALREADY_TERMINAL_RECONCILED_REASON: &str = "provider_silence_already_terminal_reconciled";
 #[doc(hidden)]
 pub const TARGET_TURN_COMPLETED_REASON: &str = "target_turn_completed";
 pub(super) const RECOVERY_SUCCESSOR_BUDGET: i64 = 3;

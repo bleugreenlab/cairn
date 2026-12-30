@@ -78,7 +78,7 @@ fn node_buckets_hint(uri: &str) -> Option<String> {
     Some(format!(
         "Buckets belong to threads, not issue nodes. This issue's attached buckets are listed in \
          your orientation and at cairn://p/{project}/{number}; read and write them at the \
-         addresses listed there (cairn://p/{project}/t/<thread>/buckets/<name>/...)."
+         addresses listed there (cairn://p/{project}/<thread>/buckets/<name>/...)."
     ))
 }
 
@@ -1456,23 +1456,6 @@ mod task_home_coverage_tests {
             "node sub-resources with neither a task form nor a deliberate refusal:\n{}",
             failures.join("\n")
         );
-    }
-
-    #[test]
-    fn thread_only_resources_asked_of_a_node_name_the_thread_address() {
-        for (uri, address) in [
-            (
-                "cairn://p/cairn/42/1/builder/buckets/data",
-                "cairn://p/cairn/t/<thread>/buckets/<name>",
-            ),
-            (
-                "cairn://p/cairn/42/1/builder/db",
-                "cairn://p/{project}/t/{thread}/db",
-            ),
-        ] {
-            let hint = resource_uri_hint(uri).expect(uri);
-            assert!(hint.contains(address), "{uri}: {hint}");
-        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use cairn_core::internal::resource_support::sql_rows::coerce_for_column;
 use cairn_core::internal::resource_support::sql_rows::load_shape;
 use cairn_core::internal::resource_support::sql_rows::pk_segment;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
-use cairn_db::storage::census::quote_identifier;
+use cairn_core_base::threads::db_schema::quote_identifier;
 
 pub(super) const HITS_CAP: usize = 1000;
 

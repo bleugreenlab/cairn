@@ -40,7 +40,6 @@ pub mod search_catalog;
 pub mod security;
 pub mod services;
 pub mod storage;
-pub mod terminal_wakes;
 pub mod text_content;
 pub mod text_edits;
 pub mod text_template;

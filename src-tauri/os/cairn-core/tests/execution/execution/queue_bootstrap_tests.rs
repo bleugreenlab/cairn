@@ -108,10 +108,10 @@ async fn the_seat_migration_bootstraps_a_full_mixed_line_into_its_legacy_seats()
     .unwrap();
     let db = orch.db.local.clone();
     for rank in SEATS + 1..=SEATS + QUEUED {
-        cairn_attention::wakes::provider_limits::arm_queue_hold(
+        cairn_core::internal::orchestrator::wakes::arm_queue_hold(
             &db,
             &format!("j-{}", id(rank)),
-            cairn_attention::wakes::provider_limits::HoldKind::Launch,
+            cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
             None,
             1,
         )

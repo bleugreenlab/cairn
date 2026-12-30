@@ -1,5 +1,5 @@
 use cairn_core::internal::resource_support::sql_schema::*;
-use cairn_db::storage::census::quote_identifier;
+use cairn_core_base::threads::db_schema::quote_identifier;
 use cairn_db::storage::LocalDb;
 
 #[tokio::test]
