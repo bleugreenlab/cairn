@@ -5,7 +5,9 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-use cairn_core::merge_requests::context::{db_error, query_mr_context_for_create_pr_artifact_job};
+use cairn_core_base::merge_requests::context::{
+    db_error, query_mr_context_for_create_pr_artifact_job,
+};
 
 async fn update_merge_request_title_body(
     db: &LocalDb,
@@ -141,7 +143,7 @@ pub(super) fn issue_uri_of(node_uri: &str) -> Option<String> {
         .then(|| format!("cairn://p/{key}/{number}"))
 }
 
-pub use cairn_core::merge_requests::artifact_sync::{
+pub use cairn_core_base::merge_requests::artifact_sync::{
     DeferredPrSync, DeferredPrSyncOutcome, GatedAct, DEFERRED_PR_SYNC_PENDING,
 };
 
@@ -416,7 +418,9 @@ async fn publish_pr_branch_past_barrier(
         refreshed
             .as_deref()
             .map(|snapshot| RefreshedAfterPublish {
-                summary: cairn_core::merge_requests::snapshot::refreshed_summary(&snapshot.cache),
+                summary: cairn_core_base::merge_requests::snapshot::refreshed_summary(
+                    &snapshot.cache,
+                ),
                 heads: &snapshot.heads,
             })
             .map_err(|error| error.to_string()),
@@ -452,8 +456,10 @@ pub(super) async fn sync_pr_prose(
     body: Option<&str>,
     published: Option<PublishedBranch<'_>>,
     fence: &super::forge_wait::ClaimFence<'_>,
-) -> Result<Option<cairn_core::merge_requests::submission::SubmitOutcome>, ManagedPublicationError>
-{
+) -> Result<
+    Option<cairn_core_base::merge_requests::submission::SubmitOutcome>,
+    ManagedPublicationError,
+> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -477,7 +483,7 @@ pub(super) async fn sync_pr_prose(
 
 struct EditedProse {
     owner_job_id: String,
-    published_head: cairn_core::merge_requests::submission::PublishedHead,
+    published_head: cairn_core_base::merge_requests::submission::PublishedHead,
 }
 
 async fn edit_pr_prose(
@@ -528,7 +534,7 @@ async fn edit_pr_prose(
     .await?;
     let body = body.as_deref();
 
-    let mut published_head = cairn_core::merge_requests::submission::PublishedHead::Local;
+    let mut published_head = cairn_core_base::merge_requests::submission::PublishedHead::Local;
     if let Some(pr_number) = mr_context.github_pr_number {
         let already_published = published.filter(|published| published.branch == source);
         fence.check().await?;
@@ -548,7 +554,7 @@ async fn edit_pr_prose(
                 .await?
             }
         };
-        published_head = cairn_core::merge_requests::submission::PublishedHead::Origin(head);
+        published_head = cairn_core_base::merge_requests::submission::PublishedHead::Origin(head);
         fence.check().await?;
         edit_pull_request_prose(
             orch,

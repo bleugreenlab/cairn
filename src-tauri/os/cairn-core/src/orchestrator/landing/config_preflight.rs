@@ -6,8 +6,8 @@ use crate::config::project_settings::{
 };
 
 use crate::config::project_source_context::ProjectSourceContext;
-use crate::merge_requests::context::LandingSubject;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::merge_requests::context::LandingSubject;
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
 use crate::config::tree_readers::ObjectRepoTree;

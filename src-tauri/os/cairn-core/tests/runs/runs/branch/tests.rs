@@ -8,7 +8,7 @@ fn a_conflicting_capture_says_who_was_told() {
     use cairn_core::internal::orchestrator::base_advance::preparation::{
         BaseConflict, ConflictRecord, PreparationRefusal,
     };
-    use cairn_core::internal::orchestrator::conflict_wake::{NoticeDelivery, OwnerNotice};
+    use cairn_core_base::merge_requests::conflict_notice::{NoticeDelivery, OwnerNotice};
     let refusal = |owner_notice: Option<OwnerNotice>| {
         super::RevisionCaptureError::Preparation {
             branch: "agent/b".into(),

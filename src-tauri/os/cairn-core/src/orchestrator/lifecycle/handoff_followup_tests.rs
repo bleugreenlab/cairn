@@ -305,7 +305,7 @@ pub async fn submit_head(orch: &Orchestrator, artifact: &str, version: i64, head
         .local
         .write(move |conn| {
             Box::pin(async move {
-                crate::merge_requests::submission::submit_published_head_conn(
+                cairn_core_base::merge_requests::submission::submit_published_head_conn(
                     conn,
                     BUILDER,
                     head,

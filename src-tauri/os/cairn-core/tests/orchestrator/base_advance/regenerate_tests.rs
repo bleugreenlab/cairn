@@ -328,8 +328,12 @@ async fn settled(h: &Harness) -> regenerate::Regeneration {
         .expect("a regeneration was recorded")
 }
 
-async fn pr_conflict(h: &Harness) -> cairn_core::merge_requests::snapshot::ConflictObservation {
-    use cairn_core::merge_requests::{
+use cairn_core::merge_requests::conflict_probe::settle as settle_conflict;
+
+async fn pr_conflict(
+    h: &Harness,
+) -> cairn_core_base::merge_requests::snapshot::ConflictObservation {
+    use cairn_core_base::merge_requests::{
         conflict::StoreView,
         conflict_probe::{cached_probe, ProbeOutcome},
         snapshot::ConflictObservation,
@@ -396,7 +400,8 @@ async fn pr_probe_recovers_generated_conflicts_without_a_conflict_wake() {
     );
     let observation = pr_conflict(&h).await;
     assert_eq!(observation.probe.paths, ["out.gen"]);
-    futures_util::future::join_all((0..6).map(|_| observation.settle(&h.orch, JOB))).await;
+    futures_util::future::join_all((0..6).map(|_| settle_conflict(&h.orch, &observation, JOB)))
+        .await;
     wait_until_recorded(&h).await;
     assert_eq!(episode_count(&h).await, 0);
     assert!(h
@@ -425,16 +430,16 @@ async fn pr_probe_keeps_only_the_latest_base_while_regeneration_holds_the_branch
         Some(gate.clone()),
         vec![Plan::Fresh, Plan::Pass("fresh at latest base\n")],
     );
-    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &pr_conflict(&h).await, JOB).await;
     wait_until_recorded(&h).await;
     let first = regenerate::latest(&h.db, PROJECT, BRANCH)
         .await
         .unwrap()
         .unwrap();
     h.advance_main("out.gen", "next output from main\n");
-    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &pr_conflict(&h).await, JOB).await;
     let latest_base = h.advance_main("out.gen", "latest output from main\n");
-    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &pr_conflict(&h).await, JOB).await;
     assert_eq!(
         regenerate::latest(&h.db, PROJECT, BRANCH)
             .await
@@ -494,7 +499,7 @@ async fn pr_probe_does_not_retry_preparation_during_cooldown() {
         .unwrap()
         .unwrap()
     };
-    observation.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &observation, JOB).await;
     let prepared = tokio::time::timeout(SETTLE, async {
         loop {
             let sequence = sequence().await;
@@ -527,7 +532,7 @@ async fn pr_probe_keeps_the_conflict_wake_for_mixed_paths() {
     diverge(&h, true);
     let observation = pr_conflict(&h).await;
     assert_eq!(observation.probe.paths, ["out.gen", "shared.txt"]);
-    observation.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &observation, JOB).await;
     assert_eq!(episode_count(&h).await, 1);
     assert!(h
         .messages()
@@ -548,7 +553,7 @@ async fn pr_probe_background_regeneration_failure_notifies_the_owner() {
     diverge(&h, false);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let fake = Fake::install(&h, Some(gate.clone()), vec![Plan::Fail(3)]);
-    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &pr_conflict(&h).await, JOB).await;
     wait_until_recorded(&h).await;
     gate.add_permits(1);
     let row = settled(&h).await;
@@ -588,7 +593,7 @@ async fn pr_probe_never_takes_regeneration_rules_from_the_source() {
     h.commit(&h.branch_ws, BRANCH, ".cairn/config.yaml", CONFIG);
     let observation = pr_conflict(&h).await;
     assert_eq!(observation.probe.paths, ["out.gen"]);
-    observation.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &observation, JOB).await;
     assert_eq!(episode_count(&h).await, 1);
     assert!(regenerate::latest(&h.db, PROJECT, BRANCH)
         .await
@@ -1604,7 +1609,7 @@ async fn recover_after_a_short_rest(h: &Harness, id: i64) -> i64 {
     h.advance_main("out.gen", "derived by the newest main\n");
     let newest = pr_conflict(h).await;
     let rested = rest_for(h, id, Duration::from_millis(1500)).await;
-    newest.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &newest, JOB).await;
     rested
 }
 
@@ -1619,7 +1624,7 @@ async fn a_newer_generated_conflict_regenerates_again_once_the_branch_has_rested
     .await;
     let landed = h.tip(BRANCH);
     rest_for(&h, first.id, Duration::from_secs(600)).await;
-    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &pr_conflict(&h).await, JOB).await;
 
     let kept = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     assert!(!kept.advanced);
@@ -1814,7 +1819,7 @@ async fn a_proving_lane_that_clears_a_failure_does_not_end_the_rest() {
     assert!(regenerate::clear(&h.db, failed.id).await.unwrap());
 
     h.advance_main("out.gen", "derived by a newer main\n");
-    pr_conflict(&h).await.settle(&h.orch, JOB).await;
+    settle_conflict(&h.orch, &pr_conflict(&h).await, JOB).await;
     let kept = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     assert_eq!(kept.head_after, head, "the owner's commit takes no carry");
     let rested = recover_after_a_short_rest(&h, failed.id).await;

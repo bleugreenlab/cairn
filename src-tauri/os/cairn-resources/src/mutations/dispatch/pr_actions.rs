@@ -41,7 +41,7 @@ pub(super) async fn run(
             "a pull-request action cannot run while this write holds the project's version-control store lock; send the patch carrying `action` as its own write",
         ));
     }
-    let precondition = cairn_core::merge_requests::resolution::parse_merge_precondition(
+    let precondition = cairn_core_base::merge_requests::resolution::parse_merge_precondition(
         payload.get("precondition"),
         action.as_str(),
     )
@@ -175,7 +175,7 @@ pub(super) async fn run(
                 match cairn_pr::actions::refresh_pr_for_job(orch, &job_id).await {
                     Ok(cache) => barrier.prefix(format!(
                         "Refreshed {} for {subject}",
-                        cairn_core::merge_requests::snapshot::refreshed_summary(&cache)
+                        cairn_core_base::merge_requests::snapshot::refreshed_summary(&cache)
                     )),
                     Err(error) => {
                         return Err(action_failure(barrier.prefix(forge_refusal(error).await)))

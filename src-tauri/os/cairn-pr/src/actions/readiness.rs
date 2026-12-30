@@ -6,10 +6,10 @@ use cairn_core::execution::checks_status::{
     gate_lane, is_gate_policy, landing_check_read, GateLane, LandingCheckRead, NodeCheckStatus,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::context::resolve_merge_mr_context_for_job;
-use cairn_core::merge_requests::helpers::read_main_checkout_for_default_merge;
 use cairn_core::models::{MergeableState, PrState};
 use cairn_core::runs::batches::held::{blocking_rows, PrBarrier};
+use cairn_core_base::merge_requests::checkout::read_main_checkout_for_default_merge;
+use cairn_core_base::merge_requests::context::resolve_merge_mr_context_for_job;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::{models::HumanBaseMergePolicyReadState, turso::params};
 use std::path::Path;
@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn readiness_reads_a_stale_index_without_healing_it() {
-        let checkout = cairn_core::merge_requests::testing::StaleCheckout::new();
+        let checkout = cairn_core_base::merge_requests::testing::StaleCheckout::new();
         let index = checkout.git(&["write-tree"]);
         let status = checkout.git(&["status", "--porcelain"]);
         let files = std::fs::read_to_string(Path::new(checkout.path()).join("landed.txt")).unwrap();

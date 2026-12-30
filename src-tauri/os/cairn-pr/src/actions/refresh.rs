@@ -1,3 +1,6 @@
+use crate::forge_read::{
+    compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, ParsedPrDetails,
+};
 use crate::publication::{
     classify_heads, probe_unbound_publication, publication_summary, short_commit, DiscoveredPr,
     HeadComparison, Publication, UnboundProbe, UNVERIFIED_VERDICT_NOTE,
@@ -6,19 +9,16 @@ use cairn_common::pr_action::PrAction;
 use cairn_core::github::api;
 use cairn_core::github::credentials::get_owner_repo_for_pr;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::helpers::{
-    compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, ParsedPrDetails,
-};
+use cairn_core::models::{Check, CheckState, MergeableState, PrCache, PrState};
+use cairn_core::security::broker::github::installation_authority;
 #[cfg(test)]
-use cairn_core::merge_requests::snapshot::{
+use cairn_core_base::merge_requests::snapshot::{
     heads_differ_reason, HeadDivergence, RESOLVED_FRESHNESS_SECS,
 };
-use cairn_core::merge_requests::snapshot::{
+use cairn_core_base::merge_requests::snapshot::{
     ConflictObservation, LandingFollowUp, ObservedResolution, PrSnapshot, UnboundFacts,
     UNRESOLVED_FRESHNESS_SECS,
 };
-use cairn_core::models::{Check, CheckState, MergeableState, PrCache, PrState};
-use cairn_core::security::broker::github::installation_authority;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::path::Path;
@@ -29,14 +29,15 @@ use super::resolution::{
     provenance_links, render_resolution_provenance, resolve_observed_pr_node,
     resolve_recorded_pr_node,
 };
-use cairn_core::merge_requests::conflict::{
+use cairn_core_base::merge_requests::conflict::{
     conflict_recovery_hint, format_conflicted_commits, unknown_conflict_note, SourceConflicts,
     StoreView,
 };
-use cairn_core::merge_requests::context::{
+use cairn_core_base::merge_requests::context::{
     db_error, load_mr_branches, resolve_mr_context_for_job, try_resolve_mr_context_for_job,
-    MrContext, PrNodeResolution,
+    MrContext,
 };
+use cairn_core_base::merge_requests::resolution::PrNodeResolution;
 
 fn published_mergeable(
     github: MergeableState,
@@ -91,9 +92,9 @@ fn settle_exact_pair(
     provider_base: Option<&str>,
     base: &str,
     target_branch: &str,
-    probe: &cairn_core::merge_requests::conflict_probe::CachedProbe,
+    probe: &cairn_core_base::merge_requests::conflict_probe::CachedProbe,
 ) -> (MergeableState, SourceConflicts) {
-    use cairn_core::merge_requests::conflict_probe::ProbeOutcome;
+    use cairn_core_base::merge_requests::conflict_probe::ProbeOutcome;
     let conflicts = probe.source_conflicts();
     if probe.outcome == ProbeOutcome::Conflicting {
         return (MergeableState::Conflicting, conflicts);
@@ -651,7 +652,7 @@ pub async fn pr_snapshot_for_job(
     match snapshot {
         Some(snapshot) => {
             if let Some(observation) = &snapshot.conflict_observation {
-                observation.settle(orch, job_id).await;
+                cairn_core::merge_requests::conflict_probe::settle(orch, observation, job_id).await;
             }
             settle_observed_resolution(orch, &snapshot).await;
             // WHY: a terminal row can outlive a crash before its cascade, and a local landing
@@ -801,7 +802,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
             );
             let conflict = match pair {
                 ProbePair::PullRequest { source, base } => {
-                    match cairn_core::merge_requests::conflict_probe::cached_probe(
+                    match cairn_core_base::merge_requests::conflict_probe::cached_probe(
                         &db,
                         &mr_context.project_id,
                         source_branch,
@@ -842,7 +843,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
                     }
                 }
                 ProbePair::DivergedBranch { head, base } => {
-                    match cairn_core::merge_requests::conflict_probe::cached_probe(
+                    match cairn_core_base::merge_requests::conflict_probe::cached_probe(
                         &db,
                         &mr_context.project_id,
                         source_branch,
@@ -906,7 +907,8 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     // WHY: an unsettled landing may already be on the target, so GitHub reporting
     // closed is not evidence of a close without merge.
     let unsettled_landing = recorded.as_deref() == Some("open")
-        && cairn_core::merge_requests::landing_journal::has_unsettled_landing(&db, &mr_id).await;
+        && cairn_core_base::merge_requests::landing_journal::has_unsettled_landing(&db, &mr_id)
+            .await;
     let observed = if unsettled_landing {
         None
     } else {
@@ -972,7 +974,7 @@ async fn hydrate_conflict_wake(orch: &Orchestrator, job_id: &str, cache: &mut Pr
         return;
     };
     if let Some(branch) = cache.source_branch.as_deref() {
-        cache.conflict_wake = cairn_core::internal::orchestrator::conflict_wake::status(
+        cache.conflict_wake = cairn_core_base::merge_requests::conflict_notice::status(
             &db,
             &context.project_id,
             branch,
@@ -1147,7 +1149,7 @@ async fn refresh_unbound_pr_for_job(
     let mut mergeable = MergeableState::Unknown;
     if open && licensed {
         if let (Some(source), Some(base)) = (source_commit.as_deref(), target_commit.as_deref()) {
-            match cairn_core::merge_requests::conflict_probe::cached_probe(
+            match cairn_core_base::merge_requests::conflict_probe::cached_probe(
                 db,
                 &mr_context.project_id,
                 &source_branch,
@@ -1159,13 +1161,13 @@ async fn refresh_unbound_pr_for_job(
             {
                 Ok(evidence) => {
                     mergeable = match evidence.outcome {
-                        cairn_core::merge_requests::conflict_probe::ProbeOutcome::Clean => {
+                        cairn_core_base::merge_requests::conflict_probe::ProbeOutcome::Clean => {
                             MergeableState::Mergeable
                         }
-                        cairn_core::merge_requests::conflict_probe::ProbeOutcome::Conflicting => {
+                        cairn_core_base::merge_requests::conflict_probe::ProbeOutcome::Conflicting => {
                             MergeableState::Conflicting
                         }
-                        cairn_core::merge_requests::conflict_probe::ProbeOutcome::Unknown => {
+                        cairn_core_base::merge_requests::conflict_probe::ProbeOutcome::Unknown => {
                             MergeableState::Unknown
                         }
                     };
@@ -1347,7 +1349,7 @@ fn render_unbound_section(
 }
 
 async fn resolve_pr_change_job(db: &LocalDb, mr_id: &str) -> Result<String, String> {
-    cairn_core::merge_requests::context::create_pr_artifact_job_for_merge_request(db, mr_id)
+    cairn_core_base::merge_requests::context::create_pr_artifact_job_for_merge_request(db, mr_id)
         .await?
         .ok_or_else(|| "the merge request has no change node".to_string())
 }
@@ -1454,10 +1456,11 @@ pub async fn render_live_pr_section(
     let mr_context = match try_resolve_mr_context_for_job(&db, job_id).await {
         Ok(Some(ctx)) => ctx,
         Ok(None) => {
-            let url = cairn_core::merge_requests::context::historical_artifact_pr_url(&db, job_id)
-                .await
-                .ok()
-                .flatten()?;
+            let url =
+                cairn_core_base::merge_requests::context::historical_artifact_pr_url(&db, job_id)
+                    .await
+                    .ok()
+                    .flatten()?;
             return Some(format!("## Pull Request\n\n[Open pull request]({url})\n\nThis execution no longer owns the pull request.\n"));
         }
         Err(e) => return Some(format!("## Pull Request\n\n(failed to resolve PR: {e})\n")),
@@ -1719,7 +1722,7 @@ fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::merge_requests::conflict::source_conflict_report;
+    use cairn_core_base::merge_requests::conflict::source_conflict_report;
 
     async fn conflict_refresh_fixture(
         provider: bool,
@@ -1955,7 +1958,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let cached = cairn_core::merge_requests::conflict_probe::cached_probe(
+        let cached = cairn_core_base::merge_requests::conflict_probe::cached_probe(
             &orch.db.local,
             "proj-u",
             "agent/proj-1-builder",
@@ -1968,9 +1971,9 @@ mod tests {
         assert_eq!(
             cached.outcome,
             if overlap {
-                cairn_core::merge_requests::conflict_probe::ProbeOutcome::Conflicting
+                cairn_core_base::merge_requests::conflict_probe::ProbeOutcome::Conflicting
             } else {
-                cairn_core::merge_requests::conflict_probe::ProbeOutcome::Clean
+                cairn_core_base::merge_requests::conflict_probe::ProbeOutcome::Clean
             }
         );
         for _ in 0..2 {
@@ -2332,7 +2335,7 @@ mod tests {
 
     #[tokio::test]
     async fn inconclusive_probe_retries_then_refresh_observes_conflict_once() {
-        use cairn_core::merge_requests::conflict_probe::{
+        use cairn_core_base::merge_requests::conflict_probe::{
             cached_probe_with, CachedProbe, ProbeOutcome, ProbeRequest,
         };
         let (repo, orch, _store, source, base) = conflict_refresh_fixture(false, false, true).await;
@@ -2440,7 +2443,7 @@ mod tests {
 
     #[tokio::test]
     async fn inconclusive_probe_backoff_and_exhaustion_survive_poll_restarts() {
-        use cairn_core::merge_requests::conflict_probe::{cached_probe_with, ProbeRequest};
+        use cairn_core_base::merge_requests::conflict_probe::{cached_probe_with, ProbeRequest};
         let db = migrated_db().await;
         seed_open_unbound_mr(&db, "job-u", None).await;
         let mut last = None;
@@ -2533,7 +2536,7 @@ mod tests {
         assert_eq!(record["base_conflicted"], true);
         assert!(record["native_unknown"].is_null());
         assert!(record["next_retry_at"].is_null());
-        cairn_core::merge_requests::conflict_probe::cached_probe(
+        cairn_core_base::merge_requests::conflict_probe::cached_probe(
             &orch.db.local,
             "proj-u",
             "agent/proj-1-builder",
@@ -2556,7 +2559,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_mergeable_stays_mergeable_when_prospective_probe_is_inconclusive() {
-        use cairn_core::merge_requests::conflict_probe::{
+        use cairn_core_base::merge_requests::conflict_probe::{
             cached_probe_with, CachedProbe, ProbeRequest,
         };
         let (repo, orch, _store, source, base) =
@@ -2780,7 +2783,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn refreshing_a_recorded_local_merge_retries_the_issue_cascade() {
         let db = migrated_db().await;
-        cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job(&db).await;
+        cairn_core_base::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job(&db)
+            .await;
         db.execute_script(
             "INSERT INTO jobs(id,execution_id,issue_id,project_id,status,uri_segment,created_at,updated_at)
                VALUES('queued','exec-pr-node','issue-pr-node','proj-pr-node','pending','reviewer',1,1);
@@ -2857,7 +2861,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn historical_artifact_reads_do_not_resolve_reopened_work() {
         use super::super::resolution::{resolve_observed_pr_node, Landed};
-        use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
+        use cairn_core_base::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
 
         for bound in [false, true] {
             for merged in [false, true] {
@@ -3145,7 +3149,7 @@ mod tests {
     fn a_divergent_head_outranks_the_local_conflict_probe() {
         let conflicted = |tip_conflicted| {
             SourceConflicts::Conflicted(
-                cairn_core::merge_requests::conflict::SourceConflictReport {
+                cairn_core_base::merge_requests::conflict::SourceConflictReport {
                     commits: Vec::new(),
                     tip_conflicted,
                 },
@@ -3184,7 +3188,7 @@ mod tests {
 
     #[test]
     fn each_unjudged_pair_names_its_own_cause() {
-        use cairn_core::merge_requests::conflict_probe::{CachedProbe, ProbeOutcome};
+        use cairn_core_base::merge_requests::conflict_probe::{CachedProbe, ProbeOutcome};
         let (src, tgt) = ("agent/x", "main");
         let ProbePair::Unreadable(no_source) =
             probe_pair(&HeadComparison::Unknown, Some("b".into()), src, tgt)

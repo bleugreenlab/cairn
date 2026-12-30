@@ -12,25 +12,26 @@ use cairn_core::internal::orchestrator::landing::pull_request::{
     adopt_recovered_merge, attribute_pull_request_merge, PullRequestMerge,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::context::{resolve_mr_context_for_job, PrNodeResolution};
-#[cfg(test)]
-use cairn_core::merge_requests::landing_journal::has_unsettled_landing;
-#[cfg(test)]
-use cairn_core::merge_requests::landing_journal::INTENT_SEQUENCE;
-pub(crate) use cairn_core::merge_requests::landing_journal::{
-    begin_landing_publication, journal_accepted_publication, journal_publication_outcome,
-};
-#[cfg(test)]
-pub(crate) use cairn_core::merge_requests::landing_journal::{
-    journal_publication_intent, PublicationOutcome,
-};
-use cairn_core::merge_requests::landing_journal::{pending_publications, PendingPublication};
-use cairn_core::merge_requests::landing_journal::{recorded_landing, short, RecordedLanding};
 use cairn_core::security::broker::github::installation_authority;
 #[cfg(test)]
 use cairn_core_base::landing::{parse_intent, PublicationDetail};
 use cairn_core_base::landing::{OperatorRequestSubject, PullRequestPublication};
 pub(crate) use cairn_core_base::landing::{Publication, PublicationShape};
+use cairn_core_base::merge_requests::context::resolve_mr_context_for_job;
+#[cfg(test)]
+use cairn_core_base::merge_requests::landing_journal::has_unsettled_landing;
+#[cfg(test)]
+use cairn_core_base::merge_requests::landing_journal::INTENT_SEQUENCE;
+pub(crate) use cairn_core_base::merge_requests::landing_journal::{
+    begin_landing_publication, journal_accepted_publication, journal_publication_outcome,
+};
+#[cfg(test)]
+pub(crate) use cairn_core_base::merge_requests::landing_journal::{
+    journal_publication_intent, PublicationOutcome,
+};
+use cairn_core_base::merge_requests::landing_journal::{pending_publications, PendingPublication};
+use cairn_core_base::merge_requests::landing_journal::{recorded_landing, short, RecordedLanding};
+use cairn_core_base::merge_requests::resolution::PrNodeResolution;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
@@ -429,7 +430,7 @@ async fn remote_history_evidence(
     history_too_long()
 }
 
-pub use cairn_core::merge_requests::resolution::LandingRecovery;
+pub use cairn_core_base::merge_requests::resolution::LandingRecovery;
 
 async fn settle_publication(
     orch: &Orchestrator,
@@ -477,9 +478,11 @@ async fn settle_publication(
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {} is gone", pending.project_id))?;
 
-    let current =
-        cairn_core::merge_requests::context::resolve_merge_mr_context_for_job(db, &pending.job_id)
-            .await?;
+    let current = cairn_core_base::merge_requests::context::resolve_merge_mr_context_for_job(
+        db,
+        &pending.job_id,
+    )
+    .await?;
     if current.mr.mr_id != merge_request_id {
         return Ok(LandingRecovery::Undetermined(
             "publication's merge request is no longer the owner's current request".to_string(),
@@ -827,12 +830,12 @@ async fn recover_recorded_bookmarks(
     orch: &Orchestrator,
     db: &LocalDb,
     pending: &PendingPublication,
-    context: &cairn_core::merge_requests::context::MergeMrContext,
+    context: &cairn_core_base::merge_requests::context::MergeMrContext,
 ) -> Result<(), String> {
     if pending.local {
         return Ok(());
     }
-    let subject = cairn_core::merge_requests::context::LandingSubject::from(context);
+    let subject = cairn_core_base::merge_requests::context::LandingSubject::from(context);
     let store = super::default_landing::store_of(orch, &subject);
     if !cairn_core_base::jj::is_jj_dir(&store.path) {
         return Ok(());
@@ -983,13 +986,14 @@ async fn reserve_landed_source(
 ) -> Result<
     (
         cairn_core::internal::orchestrator::BranchReservation,
-        cairn_core::merge_requests::context::MergeMrContext,
+        cairn_core_base::merge_requests::context::MergeMrContext,
         std::path::PathBuf,
     ),
     String,
 > {
     let context =
-        cairn_core::merge_requests::context::resolve_merge_mr_context_for_job(db, owner_id).await?;
+        cairn_core_base::merge_requests::context::resolve_merge_mr_context_for_job(db, owner_id)
+            .await?;
     let store = cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         std::path::Path::new(&context.mr.repo_path),
@@ -1008,7 +1012,7 @@ async fn reserve_landed_source(
 async fn repoint_reserved_children(
     orch: &Orchestrator,
     db: &LocalDb,
-    context: &cairn_core::merge_requests::context::MergeMrContext,
+    context: &cairn_core_base::merge_requests::context::MergeMrContext,
     store: &std::path::Path,
 ) -> Result<(), String> {
     let (source, target) = (
@@ -1281,10 +1285,10 @@ mod tests {
     use cairn_core::execution::gates::vocabulary::{
         GateContext, GateFact, GateOutcome, IssueResolutionFact, PrStateFact,
     };
-    use cairn_core::merge_requests::landing_journal::journal_pull_request_publication;
     use cairn_core::models::PrState;
     use cairn_core::routes::TriggerClause;
     use cairn_core_base::db::DbState;
+    use cairn_core_base::merge_requests::landing_journal::journal_pull_request_publication;
     use cairn_core_base::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
     use cairn_core_base::services::{HttpClient, HttpMethod, HttpResponse};
     use cairn_core_base::storage::SearchIndex;
@@ -1691,7 +1695,7 @@ mod tests {
         .unwrap();
         assert!(section.contains("State: MERGED"), "{section}");
         let cached =
-            cairn_core::merge_requests::queries::get_by_action_run_id(&fx.db, fx.action_run)
+            cairn_core_base::merge_requests::queries::get_by_action_run_id(&fx.db, fx.action_run)
                 .await
                 .unwrap()
                 .unwrap();

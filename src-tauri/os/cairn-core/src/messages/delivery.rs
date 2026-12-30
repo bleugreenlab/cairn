@@ -2068,8 +2068,32 @@ pub fn nudge_job_for_urgency(
     urgency: DeliveryUrgency,
 ) -> Result<NudgeOutcome, String> {
     let outcome = nudge_unobserved(orch, job_id, urgency);
-    crate::merge_requests::merge_metrics::note_wake(job_id, &outcome);
+    note_wake(job_id, &outcome);
     outcome
+}
+
+fn note_wake(job_id: &str, outcome: &Result<NudgeOutcome, String>) {
+    let kind = match outcome {
+        Ok(NudgeOutcome::NotWaking) => "not_waking",
+        Ok(NudgeOutcome::Refused(_)) => "refused",
+        Ok(NudgeOutcome::QueuedForActiveTurn) => "queued_for_active_turn",
+        Ok(NudgeOutcome::Interrupted) => "interrupted",
+        Ok(NudgeOutcome::Steered { .. }) => "steered",
+        Ok(NudgeOutcome::Resumed) => "resume_dispatched",
+        Ok(NudgeOutcome::SupersededWait { .. }) => "superseded_wait",
+        Ok(NudgeOutcome::SetAsideTasks { .. }) => "set_aside_tasks",
+        Ok(NudgeOutcome::Held(_)) => "held",
+        Ok(NudgeOutcome::Declined(_)) => "declined",
+        Err(_) => "failed",
+    };
+    let resume_requested = matches!(
+        outcome,
+        Ok(NudgeOutcome::Resumed
+            | NudgeOutcome::Interrupted
+            | NudgeOutcome::SupersededWait { .. }
+            | NudgeOutcome::SetAsideTasks { .. })
+    );
+    cairn_core_base::merge_requests::merge_metrics::note_wake(job_id, kind, resume_requested);
 }
 
 fn nudge_unobserved(

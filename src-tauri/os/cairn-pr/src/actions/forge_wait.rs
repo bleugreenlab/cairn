@@ -7,7 +7,7 @@ use cairn_db::turso::params;
 use cairn_workflow::pr_publish_attempts::{list_publish_attempts, PublishAttemptRow};
 
 use super::create_pr::{DeferredPrSync, DeferredPrSyncOutcome, GatedAct, PrGate, PublishedBranch};
-use cairn_core::merge_requests::submission::SubmitOutcome;
+use cairn_core_base::merge_requests::submission::SubmitOutcome;
 
 pub const FORGE_RETRY_BACKOFF_SECS: [i64; 4] = [60, 120, 300, 600];
 
@@ -93,7 +93,7 @@ async fn merge_request_for_job(
         .read(|conn| {
             let job_id = owned.clone();
             Box::pin(async move {
-                cairn_core::merge_requests::context::query_mr_context_for_create_pr_artifact_job(
+                cairn_core_base::merge_requests::context::query_mr_context_for_create_pr_artifact_job(
                     conn, &job_id,
                 )
                 .await

@@ -275,7 +275,7 @@ pub struct ResourceAppliedChange {
     pub kind: String,
     pub summary: String,
     pub data: Option<serde_json::Value>,
-    pub deferred_pr_sync: Option<crate::merge_requests::artifact_sync::DeferredPrSync>,
+    pub deferred_pr_sync: Option<cairn_core_base::merge_requests::artifact_sync::DeferredPrSync>,
     pub resume_gate: Option<crate::execution::gates::resume_gate::ResumeGateWrite>,
 }
 

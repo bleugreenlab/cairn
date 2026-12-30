@@ -1405,7 +1405,7 @@ mod tests {
 
     #[tokio::test]
     async fn adopted_publication_reuses_the_url_and_retires_a_prior_seed() {
-        use cairn_core::merge_requests::{
+        use cairn_core_base::merge_requests::{
             context, testing::seed_pr_node_merge_request_for_artifact_job,
         };
         let db = test_db().await;

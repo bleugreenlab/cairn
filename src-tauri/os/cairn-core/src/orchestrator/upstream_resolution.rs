@@ -686,7 +686,7 @@ async fn linked_seal(
 pub(crate) async fn landing_parent(
     orch: &Orchestrator,
     store: &Store,
-    subject: &crate::merge_requests::context::LandingSubject,
+    subject: &cairn_core_base::merge_requests::context::LandingSubject,
     head: &str,
     fork: &str,
 ) -> Result<String, String> {

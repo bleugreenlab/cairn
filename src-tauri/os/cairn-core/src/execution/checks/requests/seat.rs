@@ -1,9 +1,10 @@
 use super::{CheckRequestRow, ManualCheckRevision};
 use crate::config::project_settings::CheckWhen;
 use crate::execution::checks_status::{self, NodeCheckState, NodeCheckStatus};
-use crate::merge_requests::lane_snapshot::{classify_lane, NoVerdict, LANE_SNAPSHOT_BOUND};
+use crate::execution::lane_classification::classify_lane;
 use crate::orchestrator::Orchestrator;
 use cairn_checks::contract::{ExactRevisionKind, RevisionAuthority};
+use cairn_checks::lane_snapshot::{NoVerdict, LANE_SNAPSHOT_BOUND};
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::seat::CheckSeat;
 

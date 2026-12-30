@@ -1,8 +1,8 @@
-use cairn_core_base::landing::{
+use crate::landing::{
     merged_through_pull_request, parse_intent, recorded_publication, OperatorRequestSubject,
     Publication, PublicationDetail, PullRequestPublication,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -191,7 +191,7 @@ pub struct JournalEntry {
 
 fn ownerless_subject(attempt: &MergeAttemptJournal<'_>) -> Option<serde_json::Value> {
     attempt.merge_request_id.is_none().then(|| {
-        let kind = if cairn_core_base::jj::is_upstream_sync_attempt(attempt.job_id) {
+        let kind = if crate::jj::is_upstream_sync_attempt(attempt.job_id) {
             "upstreamSync"
         } else if is_merge_queue_attempt(attempt.job_id) {
             "mergeQueueBatch"

@@ -1157,7 +1157,7 @@ fn ran_against_line(
     let mut line = match carried {
         Some(commit) => format!(
             "ran against {}, which the cell's checkout carried instead of the requested {label}",
-            crate::merge_requests::snapshot::short_commit(commit)
+            cairn_core_base::merge_requests::snapshot::short_commit(commit)
         ),
         None => format!("ran against {label}"),
     };

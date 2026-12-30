@@ -10,10 +10,7 @@ use crate::callback::{
 use crate::execution::filing::{ExecutionFiling, StartedExecution};
 use crate::execution::recipe::LaunchIntent;
 use crate::execution::terminal_refs::StopOutcome;
-use crate::merge_requests::{
-    port::{PrOpened, PrPort},
-    resolution::{MergePrecondition, PrResolutionAttribution},
-};
+use crate::merge_requests::port::{PrOpened, PrPort};
 use crate::models::{ActionRun, PrCache};
 use crate::models::{BranchTarget, Continuity};
 use crate::orchestrator::Orchestrator;
@@ -33,6 +30,7 @@ use cairn_common::requests::{
 };
 use cairn_common::upstream_base::UpstreamBase;
 use cairn_config::project_source::ConfigRevision;
+use cairn_core_base::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::requests::SettlementOutcome;
 

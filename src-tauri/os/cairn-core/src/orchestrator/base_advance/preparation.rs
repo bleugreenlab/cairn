@@ -472,7 +472,7 @@ impl PreparedBranch {
 pub enum ConflictRecord {
     CheckEvidence {
         intent_id: String,
-        owner_notice: Option<crate::orchestrator::conflict_wake::OwnerNotice>,
+        owner_notice: Option<cairn_core_base::merge_requests::conflict_notice::OwnerNotice>,
     },
     Session {
         intent_id: String,
@@ -868,7 +868,7 @@ pub async fn prepare_branch(
     orch: &Orchestrator,
     request: PreparationRequest,
 ) -> Result<PreparedBranch, PreparationRefusal> {
-    use crate::merge_requests::merge_metrics::{note_preparation, PreparationNote};
+    use cairn_core_base::merge_requests::merge_metrics::{note_preparation, PreparationNote};
     let branch = request.branch.clone();
     let caller_reserved = request.reservation.is_some();
     let sealed = request.sealed.clone();
@@ -5706,7 +5706,7 @@ impl Context<'_> {
                 }
             }
             let owner_notice = if diagnostic.heal_refusal.is_none() {
-                crate::orchestrator::conflict_wake::owner_notice(
+                cairn_core_base::merge_requests::conflict_notice::owner_notice(
                     self.db,
                     &self.request.project_id,
                     branch,

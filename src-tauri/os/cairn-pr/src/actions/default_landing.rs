@@ -6,10 +6,10 @@ use cairn_core::internal::orchestrator::landing::record::{comment_on_issue, inse
 use cairn_core::internal::orchestrator::landing::request_branch::LANDING_RESERVATION_WAIT;
 use cairn_core::internal::orchestrator::landing::store_merge::prepared_landing_holds;
 use cairn_core::internal::orchestrator::{BranchReservation, Orchestrator};
-use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext};
-use cairn_core::merge_requests::landing_journal::PublicationOutcome;
 use cairn_core::security::broker::github::installation_authority;
 use cairn_core_base::landing::Publication;
+use cairn_core_base::merge_requests::context::{LandingSubject, MergeMrContext};
+use cairn_core_base::merge_requests::landing_journal::PublicationOutcome;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
@@ -21,8 +21,8 @@ use super::merge::MergeAttemptJournal;
 
 pub(super) use cairn_core::internal::orchestrator::landing::transaction::*;
 #[cfg(test)]
-pub(super) use cairn_core::merge_requests::landing_journal::PublicationInFlight;
-pub(super) use cairn_core::merge_requests::landing_journal::PublishedLanding;
+pub(super) use cairn_core_base::merge_requests::landing_journal::PublicationInFlight;
+pub(super) use cairn_core_base::merge_requests::landing_journal::PublishedLanding;
 
 pub(super) struct ApprovalGate<'a> {
     pub db: &'a LocalDb,
@@ -625,7 +625,7 @@ async fn landing_evidence(
             "the attempt recorded that no mutation was issued".to_string(),
         );
     }
-    let context = match cairn_core::merge_requests::context::resolve_merge_mr_context_for_job(
+    let context = match cairn_core_base::merge_requests::context::resolve_merge_mr_context_for_job(
         &orch.db.local,
         &attempt.job_id,
     )

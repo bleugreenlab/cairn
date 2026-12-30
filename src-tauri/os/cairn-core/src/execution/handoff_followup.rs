@@ -1131,31 +1131,7 @@ pub async fn artifact_written_conn(
         .await?
         .is_some();
     if artifact_is_the_handoff {
-        end_episode_conn(conn, job_id, at).await?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn end_episode_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    job_id: &str,
-    at: i64,
-) -> DbResult<()> {
-    let reset = conn
-        .execute(
-            "UPDATE jobs SET handoff_followup_turn_id = NULL, handoff_followup_head = NULL,
-                             handoff_followup_nudges = 0, handoff_unwritten_at = NULL,
-                             handoff_unwritten_reason = NULL, dead_air_anchor_at = NULL,
-                             dead_air_escalations = 0, dead_air_operator_anchor = NULL
-              WHERE id = ?1
-                AND (handoff_followup_turn_id IS NOT NULL OR handoff_unwritten_at IS NOT NULL
-                     OR dead_air_anchor_at IS NOT NULL)",
-            params![job_id],
-        )
-        .await?;
-    if reset > 0 {
-        let _ =
-            cairn_db::stored_status::notifications::child_dead_air_ended(conn, job_id, at).await?;
+        cairn_core_base::merge_requests::submission::end_episode_conn(conn, job_id, at).await?;
     }
     Ok(())
 }
@@ -1174,7 +1150,7 @@ pub(crate) async fn restart_marked_episode_conn(
         )
         .await?;
     if resumed > 0 {
-        end_episode_conn(conn, job_id, at).await?;
+        cairn_core_base::merge_requests::submission::end_episode_conn(conn, job_id, at).await?;
     }
     Ok(())
 }

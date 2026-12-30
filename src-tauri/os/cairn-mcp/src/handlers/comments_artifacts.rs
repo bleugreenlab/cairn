@@ -609,7 +609,7 @@ pub async fn write_artifact_change(
         } else if deferred_pr_sync.is_some() || held_publication.is_some() {
             None
         } else {
-            cairn_core::merge_requests::submission::SubmitOutcome::NoMergeRequest.reply_line()
+            cairn_core_base::merge_requests::submission::SubmitOutcome::NoMergeRequest.reply_line()
         };
         publication_suffix(orch, &job_id, &stored.artifact_id, submission_line).await
     } else {

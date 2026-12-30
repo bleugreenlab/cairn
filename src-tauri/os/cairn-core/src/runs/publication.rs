@@ -2308,7 +2308,7 @@ pub async fn record_accepted_branch_head(
     head: &str,
     export: Result<(), String>,
 ) -> Result<(), String> {
-    match crate::merge_requests::queries::synchronize_accepted_branch_head(
+    match crate::merge_requests::accepted_head::synchronize_accepted_branch_head(
         orch, db, project_id, branch, head,
     )
     .await
@@ -2365,14 +2365,14 @@ pub async fn climb_landing_rungs(
     head: &str,
     export: Result<(), String>,
 ) -> LandingReport {
-    use crate::merge_requests::queries::PublicationRequirement;
+    use cairn_core_base::merge_requests::queries::PublicationRequirement;
 
     let published = match export {
         Err(error) => Err(error),
         Ok(()) => {
             let requirement = match rungs.routed.as_ref() {
                 Some(routed) => {
-                    crate::merge_requests::queries::publication_requirement_for_managed_branch(
+                    cairn_core_base::merge_requests::queries::publication_requirement_for_managed_branch(
                         routed.db,
                         routed.job_id,
                         routed.project_id,

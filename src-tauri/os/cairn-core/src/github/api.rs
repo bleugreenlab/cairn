@@ -358,26 +358,26 @@ async fn github_get_json<T: DeserializeOwned>(
 
 #[derive(Debug, Deserialize)]
 pub struct PullRequest {
-    pub(crate) title: String,
-    pub(crate) body: Option<String>,
-    pub(crate) state: String,
-    pub(crate) draft: bool,
-    pub(crate) mergeable: Option<bool>,
-    pub(crate) mergeable_state: Option<String>,
-    pub(crate) additions: i32,
-    pub(crate) deletions: i32,
+    pub title: String,
+    pub body: Option<String>,
+    pub state: String,
+    pub draft: bool,
+    pub mergeable: Option<bool>,
+    pub mergeable_state: Option<String>,
+    pub additions: i32,
+    pub deletions: i32,
     #[serde(default)]
-    pub(crate) changed_files: Option<i64>,
-    pub(crate) merged: bool,
+    pub changed_files: Option<i64>,
+    pub merged: bool,
     // WHY: GitHub also sets this field for a test merge; it is a landing only when merged is true.
-    pub(crate) merge_commit_sha: Option<String>,
-    pub(crate) head: PrHead,
+    pub merge_commit_sha: Option<String>,
+    pub head: PrHead,
     #[serde(default)]
-    pub(crate) base: Option<PrHead>,
+    pub base: Option<PrHead>,
     #[serde(default)]
-    pub(crate) merged_at: Option<String>,
+    pub merged_at: Option<String>,
     #[serde(default)]
-    pub(crate) closed_at: Option<String>,
+    pub closed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -387,49 +387,49 @@ pub struct PrHead {
 
 #[derive(Debug, Deserialize)]
 pub struct CheckRunsResponse {
-    pub(crate) check_runs: Vec<CheckRun>,
+    pub check_runs: Vec<CheckRun>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CheckRun {
-    pub(crate) name: String,
-    pub(crate) status: String,
-    pub(crate) conclusion: Option<String>,
-    pub(crate) html_url: String,
-    pub(crate) output: CheckRunOutput,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub html_url: String,
+    pub output: CheckRunOutput,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CheckRunOutput {
-    pub(crate) summary: Option<String>,
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Review {
-    pub(crate) state: String,
-    pub(crate) user: User,
+    pub state: String,
+    pub user: User,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct User {
-    pub(crate) login: String,
+    pub login: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct JobsResponse {
-    pub(crate) jobs: Vec<Job>,
+    pub jobs: Vec<Job>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Job {
-    pub(crate) name: String,
-    pub(crate) steps: Option<Vec<Step>>,
+    pub name: String,
+    pub steps: Option<Vec<Step>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Step {
-    pub(crate) name: String,
-    pub(crate) conclusion: Option<String>,
+    pub name: String,
+    pub conclusion: Option<String>,
 }
 
 pub(crate) fn get_repo_remote(repo_path: &str) -> Result<String, String> {
@@ -645,7 +645,7 @@ pub async fn fetch_pr_merge_state(
     github_get_json(http, auth, &url).await
 }
 
-pub(crate) async fn fetch_pr(
+pub async fn fetch_pr(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -678,7 +678,7 @@ pub async fn list_closed_pulls(
     github_get_json(http, auth, &url).await
 }
 
-pub(crate) async fn fetch_check_runs(
+pub async fn fetch_check_runs(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -692,7 +692,7 @@ pub(crate) async fn fetch_check_runs(
     github_get_json(http, auth, &url).await
 }
 
-pub(crate) async fn fetch_reviews(
+pub async fn fetch_reviews(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -810,7 +810,7 @@ pub async fn create_issue_comment(
     ensure_github_api_success(&resp)
 }
 
-pub(crate) async fn fetch_run_jobs(
+pub async fn fetch_run_jobs(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,
@@ -824,7 +824,7 @@ pub(crate) async fn fetch_run_jobs(
     github_get_json(http, auth, &url).await
 }
 
-pub(crate) async fn fetch_run_logs(
+pub async fn fetch_run_logs(
     http: &dyn HttpClient,
     auth: &InstallationAuthority,
     owner: &str,

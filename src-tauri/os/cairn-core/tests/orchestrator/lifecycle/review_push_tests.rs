@@ -2516,18 +2516,18 @@ async fn submit_head(
     orch: &Orchestrator,
     head: &str,
     carried_from: Option<String>,
-) -> cairn_core::merge_requests::submission::SubmitOutcome {
+) -> cairn_core_base::merge_requests::submission::SubmitOutcome {
     let head = head.to_string();
     orch.db
         .local
         .write(move |conn| {
             let (head, carried_from) = (head.clone(), carried_from.clone());
             Box::pin(async move {
-                cairn_core::merge_requests::submission::submit_published_head_conn(
+                cairn_core_base::merge_requests::submission::submit_published_head_conn(
                     conn,
                     "j-prod",
                     &head,
-                    &cairn_core::merge_requests::submission::Provenance {
+                    &cairn_core_base::merge_requests::submission::Provenance {
                         carried_from,
                         ..Default::default()
                     },

@@ -18,7 +18,7 @@ use cairn_core::internal::orchestrator::landing::request_branch::LANDING_RESERVA
 use cairn_core::internal::orchestrator::landing::store_merge::{
     prepare_landing_source, prepared_landing_holds, ProspectiveMerge,
 };
-use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext};
+use cairn_core_base::merge_requests::context::{LandingSubject, MergeMrContext};
 
 pub(super) async fn land_on_integration(
     orch: &Orchestrator,

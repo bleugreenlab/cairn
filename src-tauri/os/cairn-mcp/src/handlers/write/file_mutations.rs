@@ -517,7 +517,8 @@ pub(super) struct FileBatchSuccess {
 pub(super) struct CompletedCommit {
     pub(super) report: Option<CommitReport>,
     pub(super) export: Result<(), String>,
-    pub(super) publication_requirement: cairn_core::merge_requests::queries::PublicationRequirement,
+    pub(super) publication_requirement:
+        cairn_core_base::merge_requests::queries::PublicationRequirement,
     pub(super) affected_paths: Vec<String>,
 }
 
@@ -1413,7 +1414,7 @@ pub(super) async fn finalize_file_commit(
             report: None,
             export: Ok(()),
             publication_requirement:
-                cairn_core::merge_requests::queries::PublicationRequirement::DeferredUntilPublication,
+                cairn_core_base::merge_requests::queries::PublicationRequirement::DeferredUntilPublication,
             affected_paths: Vec::new(),
         }));
     }
@@ -1666,7 +1667,7 @@ pub(super) async fn finalize_file_commit(
             }
             let publication_requirement = match routed_run.as_ref() {
                 Some((run, db)) => {
-                    cairn_core::merge_requests::queries::publication_requirement_for_managed_branch(
+                    cairn_core_base::merge_requests::queries::publication_requirement_for_managed_branch(
                         db,
                         &run.job_id,
                         &run.project_id,
@@ -1676,7 +1677,7 @@ pub(super) async fn finalize_file_commit(
                 }
                 // WHY: fail closed: an unresolvable run cannot prove no open PR needs this
                 // publication.
-                _ => cairn_core::merge_requests::queries::PublicationRequirement::RequiredForOpenPr,
+                _ => cairn_core_base::merge_requests::queries::PublicationRequirement::RequiredForOpenPr,
             };
             Ok(CommitOutcome::Done(CompletedCommit {
                 report: Some(CommitReport {

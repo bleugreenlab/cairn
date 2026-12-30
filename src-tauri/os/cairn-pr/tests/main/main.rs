@@ -2,6 +2,11 @@ mod armed_merge;
 #[path = "../../../cairn-core/tests/main/common/repo.rs"]
 #[allow(dead_code)]
 mod common;
+#[path = "../../../cairn-core/tests/execution/execution/checks/handoff/fixture.rs"]
+#[allow(dead_code)]
+mod handoff_fixture;
+mod handoff_lanes;
+mod lane_projection;
 mod pr_actions;
 mod pr_actions_fixtures;
 

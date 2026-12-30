@@ -8,7 +8,7 @@ use cairn_core::artifacts::contract::{
 use cairn_core::authorization::normalize::join_and;
 use cairn_core::internal::runs::durable_suspend::{stuck_resolutions, StuckPhase, StuckResolution};
 
-use cairn_core::merge_requests::conflict as pr_conflict;
+use cairn_core_base::merge_requests::conflict as pr_conflict;
 
 use super::common::{
     find_action_run_by_node_name, find_job_by_node_name, find_node_job, find_task_job,
@@ -3480,9 +3480,7 @@ pub(super) async fn read_node(
             output.push_str("\n## Pull Request\n\n");
             output.push_str(&format!("PR #{}: {}\n", pr_num, url));
             output.push_str(&format!("Status: {}\n", pr_status));
-            if let Some(line) =
-                cairn_core::merge_requests::submission::node_status_line(orch, db, &job.id).await
-            {
+            if let Some(line) = cairn_pr::submission::node_status_line(orch, db, &job.id).await {
                 output.push_str(&line);
                 output.push('\n');
             }
@@ -4659,7 +4657,8 @@ pub(super) async fn read_node_artifact(
         .and_then(|a| a.schema_name())
         .or(artifact_name);
     let armed_merge = if resolved_name == Some("create-pr") {
-        match cairn_core::merge_requests::context::try_resolve_mr_context_for_job(db, &job.id).await
+        match cairn_core_base::merge_requests::context::try_resolve_mr_context_for_job(db, &job.id)
+            .await
         {
             Ok(Some(pr)) => cairn_pr::armed_merge::read_status(orch, db, &pr.mr_id).await,
             Ok(None) => Ok(None),

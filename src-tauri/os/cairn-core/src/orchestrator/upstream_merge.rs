@@ -53,7 +53,7 @@ pub(crate) type SyncAdmission = tokio::sync::OwnedMutexGuard<()>;
 pub(crate) async fn admit_publication(
     orch: &Orchestrator,
     project_id: &str,
-    sync: &crate::merge_requests::context::UpstreamSyncLanding,
+    sync: &cairn_core_base::merge_requests::context::UpstreamSyncLanding,
 ) -> Result<SyncAdmission, String> {
     #[cfg(any(test, feature = "test-utils"))]
     admission_barrier::reached(project_id);
@@ -739,7 +739,9 @@ async fn discard(
     head: &str,
     upstream_branch: &str,
 ) {
-    match crate::merge_requests::landing_journal::sync_publication_pending(db, attempt_id).await {
+    match cairn_core_base::merge_requests::landing_journal::sync_publication_pending(db, attempt_id)
+        .await
+    {
         Ok(false) => {}
         Ok(true) => return,
         Err(error) => {
@@ -886,7 +888,8 @@ async fn sweep_orphans(
             continue;
         };
         if !matches!(
-            crate::merge_requests::landing_journal::sync_publication_pending(db, attempt).await,
+            cairn_core_base::merge_requests::landing_journal::sync_publication_pending(db, attempt)
+                .await,
             Ok(false)
         ) {
             continue;

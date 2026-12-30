@@ -149,7 +149,7 @@ pub struct StoredArtifact {
     pub artifact_id: String,
     pub artifact_type: String,
     pub version: i32,
-    pub pr_prose_debt: Option<crate::merge_requests::context::MrContext>,
+    pub pr_prose_debt: Option<cairn_core_base::merge_requests::context::MrContext>,
     pub parent_version_id: Option<String>,
     pub output_name: Option<String>,
     pub created_at: i32,
@@ -444,10 +444,12 @@ async fn record_pr_prose_debt(
     job_id: &str,
     artifact_id: &str,
     reason: Option<&str>,
-) -> Result<Option<crate::merge_requests::context::MrContext>, DbError> {
+) -> Result<Option<cairn_core_base::merge_requests::context::MrContext>, DbError> {
     let Some(mr) =
-        crate::merge_requests::context::query_mr_context_for_create_pr_artifact_job(conn, job_id)
-            .await?
+        cairn_core_base::merge_requests::context::query_mr_context_for_create_pr_artifact_job(
+            conn, job_id,
+        )
+        .await?
     else {
         return Ok(None);
     };

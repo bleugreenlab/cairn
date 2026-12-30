@@ -3141,7 +3141,7 @@ async fn handle_write_attempt(
         let first_file_change_index = first_file_change.as_ref().map(|change| change.index);
         let had_file_change = first_file_change.is_some();
         let mut publication_requirement =
-            cairn_core::merge_requests::queries::PublicationRequirement::DeferredUntilPublication;
+            cairn_core_base::merge_requests::queries::PublicationRequirement::DeferredUntilPublication;
         let mut export = Ok(());
         let mut ordinary_ledger_claim = replay::LedgerClaim::NotClaimed;
         if optimistic && first_file_change.is_some() {
@@ -3471,7 +3471,7 @@ async fn handle_write_attempt(
             };
             let pushed_branch = matches!(
                 publication_requirement,
-                cairn_core::merge_requests::queries::PublicationRequirement::RequiredForOpenPr
+                cairn_core_base::merge_requests::queries::PublicationRequirement::RequiredForOpenPr
             )
             .then(|| {
                 logical_resolution
@@ -3481,7 +3481,7 @@ async fn handle_write_attempt(
             .flatten();
             let published = match (export, publication_requirement) {
             (Err(error), _) => Err(error),
-            (Ok(()), cairn_core::merge_requests::queries::PublicationRequirement::RequiredForOpenPr) => {
+            (Ok(()), cairn_core_base::merge_requests::queries::PublicationRequirement::RequiredForOpenPr) => {
                 let _phase = store_trace.as_ref().map(|trace| trace.phase("origin push"));
                 match logical_resolution.as_ref() {
                     Some(resolution) => {
@@ -3498,7 +3498,7 @@ async fn handle_write_attempt(
             }
             (
                 Ok(()),
-                cairn_core::merge_requests::queries::PublicationRequirement::DeferredUntilPublication,
+                cairn_core_base::merge_requests::queries::PublicationRequirement::DeferredUntilPublication,
             ) => {
                 if had_file_change {
                     if let Some(trace) = &store_trace {
@@ -3564,7 +3564,7 @@ async fn handle_write_attempt(
                 match cairn_pr::actions::complete_deferred_pr_sync(orch, deferral, pushed).await {
                     Ok(DeferredPrSyncOutcome::Synced { submission }) => {
                         let line = submission.as_ref().and_then(
-                            cairn_core::merge_requests::submission::SubmitOutcome::reply_line,
+                            cairn_core_base::merge_requests::submission::SubmitOutcome::reply_line,
                         );
                         let summary = std::iter::once(
                             "pull request synced after this write released its store lock"

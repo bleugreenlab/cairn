@@ -1,8 +1,6 @@
-use crate::models::{ExecutionSnapshot, RecipeNodeType};
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_db::models::{ExecutionSnapshot, RecipeNodeType};
 use cairn_db::turso::params;
-
-pub use crate::merge_requests::resolution::PrNodeResolution;
 
 fn bound_pr_number(row: &cairn_db::turso::Row, index: usize) -> DbResult<Option<i32>> {
     Ok(row
@@ -130,7 +128,7 @@ impl LandingSubject {
             .collect()
     }
 
-    pub(crate) fn upstream_sync_tip(&self) -> Option<&str> {
+    pub fn upstream_sync_tip(&self) -> Option<&str> {
         self.upstream_sync().map(|sync| sync.upstream_tip.as_str())
     }
 }
@@ -467,7 +465,7 @@ pub mod resolution_probe {
         ASKED.get_or_init(Default::default)
     }
 
-    pub(crate) fn record(owner_id: &str) {
+    pub fn record(owner_id: &str) {
         asked().lock().unwrap().insert(owner_id.to_string());
     }
 

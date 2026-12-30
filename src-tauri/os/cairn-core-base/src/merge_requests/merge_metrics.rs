@@ -3,8 +3,6 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::messages::delivery::NudgeOutcome;
-
 tokio::task_local! {
     static CURRENT: Arc<MergeAttempt>;
 }
@@ -88,7 +86,7 @@ impl Phase {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum PreparationNote<'a> {
+pub enum PreparationNote<'a> {
     Prepared {
         head_before: &'a str,
         head_after: &'a str,
@@ -346,7 +344,7 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn build_id() -> &'static str {
+pub fn build_id() -> &'static str {
     static BUILD: OnceLock<String> = OnceLock::new();
     BUILD.get_or_init(|| {
         cairn_common::build_identity::current_executable_build_id()
@@ -452,7 +450,7 @@ impl Drop for PhaseTimer {
     }
 }
 
-pub(crate) fn note_preparation(branch: &str, elapsed: Duration, note: PreparationNote<'_>) {
+pub fn note_preparation(branch: &str, elapsed: Duration, note: PreparationNote<'_>) {
     update(|state| {
         let advanced = matches!(note, PreparationNote::Prepared { advanced: true, .. });
         let role = state.branch_work(branch, advanced);
@@ -483,7 +481,7 @@ pub(crate) fn note_preparation(branch: &str, elapsed: Duration, note: Preparatio
 }
 
 // WHY: Report on the attempt's task, not inside spawn_blocking, which cannot see its collector.
-pub(crate) fn note_bookmark_writes(moves: &[(&str, &str, &str)]) {
+pub fn note_bookmark_writes(moves: &[(&str, &str, &str)]) {
     update(|state| {
         for (branch, before, after) in moves {
             let role = state.role_label(branch);
@@ -497,7 +495,7 @@ pub(crate) fn note_bookmark_writes(moves: &[(&str, &str, &str)]) {
     });
 }
 
-pub(crate) fn note_unobserved_writes(branches: &[&str]) {
+pub fn note_unobserved_writes(branches: &[&str]) {
     update(|state| {
         state
             .unobserved_writes
@@ -505,29 +503,10 @@ pub(crate) fn note_unobserved_writes(branches: &[&str]) {
     });
 }
 
-pub(crate) fn note_wake(job_id: &str, outcome: &Result<NudgeOutcome, String>) {
+pub fn note_wake(job_id: &str, kind: &'static str, resume_requested: bool) {
     update(|state| {
-        let kind = match outcome {
-            Ok(NudgeOutcome::NotWaking) => "not_waking",
-            Ok(NudgeOutcome::Refused(_)) => "refused",
-            Ok(NudgeOutcome::QueuedForActiveTurn) => "queued_for_active_turn",
-            Ok(NudgeOutcome::Interrupted) => "interrupted",
-            Ok(NudgeOutcome::Steered { .. }) => "steered",
-            Ok(NudgeOutcome::Resumed) => "resume_dispatched",
-            Ok(NudgeOutcome::SupersededWait { .. }) => "superseded_wait",
-            Ok(NudgeOutcome::SetAsideTasks { .. }) => "set_aside_tasks",
-            Ok(NudgeOutcome::Held(_)) => "held",
-            Ok(NudgeOutcome::Declined(_)) => "declined",
-            Err(_) => "failed",
-        };
         *state.wakes.entry(kind).or_default() += 1;
-        if matches!(
-            outcome,
-            Ok(NudgeOutcome::Resumed
-                | NudgeOutcome::Interrupted
-                | NudgeOutcome::SupersededWait { .. }
-                | NudgeOutcome::SetAsideTasks { .. })
-        ) {
+        if resume_requested {
             state.resume_requested_jobs.insert(job_id.to_string());
         }
     });

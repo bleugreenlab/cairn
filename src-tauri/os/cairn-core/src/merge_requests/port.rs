@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use futures_util::future::BoxFuture;
 
-use super::resolution::{MergePrecondition, PrResolutionAttribution};
 use crate::models::{ActionRun, PrCache};
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core_base::storage::LocalDb;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -739,7 +739,7 @@ pub fn merge_note(
     hits: &[String],
     others: &[String],
 ) -> String {
-    use crate::merge_requests::snapshot::short_commit;
+    use cairn_core_base::merge_requests::snapshot::short_commit;
     let mut note = format!(
         "[Base branch update] `{branch}` caught up with `{target}` by merge. Merge commit {} \
          brought in {}..{}; no commit of your branch was rewritten.",

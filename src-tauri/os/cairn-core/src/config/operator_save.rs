@@ -753,10 +753,10 @@ async fn earlier_saves(
     orch: &Orchestrator,
     project: &ProjectSourceContext,
 ) -> Result<Earlier, String> {
-    use crate::merge_requests::landing_journal::request_publication_pending;
     use crate::orchestrator::landing::request_branch::{
         discard_request_branch, retire_request_branch,
     };
+    use cairn_core_base::merge_requests::landing_journal::request_publication_pending;
     let Some(root) =
         git_text(&project.checkout, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
     else {
@@ -1406,7 +1406,7 @@ async fn left_behind(orch: &Orchestrator, project: &ProjectSourceContext) -> Opt
     }
     crate::orchestrator::stranded_checkout::because(
         &default,
-        &crate::merge_requests::helpers::LeftBehind::Untracked(files),
+        &cairn_core_base::merge_requests::checkout::LeftBehind::Untracked(files),
     )
 }
 
@@ -1925,13 +1925,13 @@ async fn land_on_default(
     message: &str,
     recorded: Option<&RecordedAuthority>,
 ) -> Result<OperatorSaveReceipt, String> {
-    use crate::merge_requests::landing_journal::request_publication_pending;
     use crate::orchestrator::landing::request_branch::{
         discard_request_branch, retire_request_branch,
     };
     use crate::orchestrator::landing::transaction::{
         land_request_commit, RequestCheckout, RequestLandingError,
     };
+    use cairn_core_base::merge_requests::landing_journal::request_publication_pending;
     let tracked: Vec<&str> = files
         .iter()
         .filter(|file| file.kind == FileKind::Tracked)

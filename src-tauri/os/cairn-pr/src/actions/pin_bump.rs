@@ -14,7 +14,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::jj::GraphFileChange;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-use cairn_core::merge_requests::context::MergeMrContext;
+use cairn_core_base::merge_requests::context::MergeMrContext;
 
 use cairn_core::config::project_source::{resolve as resolve_project_config, Revision};
 use cairn_core::config::project_source_context::ProjectSourceContext;

@@ -5,11 +5,11 @@ use cairn_core::internal::execution::teardown::{
 };
 use cairn_core::internal::issues::status::LiveJob;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::context::{
+use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::merge_requests::context::{
     db_error, load_mr_issue_id, resolve_merge_mr_context_for_job, resolve_mr_context_for_job,
 };
-use cairn_core::merge_requests::resolution::{PrNodeResolution, PrResolutionAttribution};
-use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::merge_requests::resolution::{PrNodeResolution, PrResolutionAttribution};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 

@@ -1580,7 +1580,7 @@ pub struct Orchestrator {
     pub node_check_status_cache: Arc<crate::execution::checks_status::NodeCheckStatusCache>,
     pr_refresh_cache: Arc<
         crate::orchestrator::generation_cache::GenerationCache<
-            Arc<crate::merge_requests::snapshot::PrSnapshot>,
+            Arc<cairn_core_base::merge_requests::snapshot::PrSnapshot>,
         >,
     >,
     pub(crate) pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
@@ -3183,7 +3183,7 @@ impl Orchestrator {
     pub fn pr_refresh_cache(
         &self,
     ) -> &crate::orchestrator::generation_cache::GenerationCache<
-        Arc<crate::merge_requests::snapshot::PrSnapshot>,
+        Arc<cairn_core_base::merge_requests::snapshot::PrSnapshot>,
     > {
         &self.pr_refresh_cache
     }
@@ -3666,7 +3666,7 @@ impl Orchestrator {
     pub fn spawn_changed_files_backfill(&self) {
         let db = self.db.local.clone();
         cairn_common::task::spawn(async move {
-            match crate::merge_requests::changed_files_backfill::run_changed_files_backfill(&db)
+            match cairn_core_base::merge_requests::changed_files_backfill::run_changed_files_backfill(&db)
                 .await
             {
                 Ok(report) if report.filled > 0 || report.unreadable > 0 => {

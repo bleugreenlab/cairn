@@ -1,5 +1,5 @@
-use cairn_core::merge_requests::landing_journal::is_in_flight;
-pub(super) use cairn_core::merge_requests::landing_journal::InFlight;
+use cairn_core_base::merge_requests::landing_journal::is_in_flight;
+pub(super) use cairn_core_base::merge_requests::landing_journal::InFlight;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -264,7 +264,7 @@ pub(super) enum Execution<L> {
     },
 }
 
-pub(super) use cairn_core::merge_requests::landing_journal::LandedShape;
+pub(super) use cairn_core_base::merge_requests::landing_journal::LandedShape;
 
 #[allow(async_fn_in_trait)]
 pub(super) trait LandingWorld {

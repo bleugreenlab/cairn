@@ -1390,7 +1390,7 @@ async fn publication_pending(orch: &Orchestrator, project_id: &str, attempt_id: 
         Ok(db) => db,
         Err(_) => return true,
     };
-    crate::merge_requests::landing_journal::request_publication_pending(&db, attempt_id)
+    cairn_core_base::merge_requests::landing_journal::request_publication_pending(&db, attempt_id)
         .await
         .unwrap_or(true)
 }

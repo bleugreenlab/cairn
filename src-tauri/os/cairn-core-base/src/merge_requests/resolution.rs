@@ -1,5 +1,3 @@
-use crate::orchestrator::Orchestrator;
-
 tokio::task_local! {
     static MERGE_RESPONSE_RUN: Option<String>;
 }
@@ -8,43 +6,11 @@ pub fn merge_response_run() -> Option<String> {
     MERGE_RESPONSE_RUN.try_with(Clone::clone).ok().flatten()
 }
 
-struct MergeResponseGuard<'a> {
-    orch: &'a Orchestrator,
-    run: Option<&'a str>,
-}
-
-impl Drop for MergeResponseGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(run) = self.run {
-            let mut responses = self.orch.resolution_responses().lock().unwrap();
-            // WHY: Keep a terminal caller protected until provider handoff or EOF; this write must
-            // not tear down the transport for its own reply.
-            if responses.get(run) == Some(&None) {
-                responses.remove(run);
-            }
-        }
-    }
-}
-
-pub async fn preserve_merge_response<T>(
-    orch: &Orchestrator,
-    response_run_id: Option<&str>,
+pub async fn with_merge_response_run<T>(
+    run: Option<String>,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
-    let _guard = MergeResponseGuard {
-        orch,
-        run: response_run_id,
-    };
-    if let Some(run) = response_run_id {
-        orch.resolution_responses()
-            .lock()
-            .unwrap()
-            .entry(run.to_owned())
-            .or_insert(None);
-    }
-    MERGE_RESPONSE_RUN
-        .scope(response_run_id.map(str::to_owned), operation)
-        .await
+    MERGE_RESPONSE_RUN.scope(run, operation).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

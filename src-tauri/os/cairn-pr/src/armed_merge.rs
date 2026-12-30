@@ -5,8 +5,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use cairn_core::execution::checks_status::{armed_merge_checks_at_head, current_base_conflict};
 use cairn_core::execution::review_verdicts::{review_readiness, ReviewReadiness};
 use cairn_core::internal::orchestrator::{shared_keyed_lock, Orchestrator};
-use cairn_core::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core_base::merge_intents::{self, MergeIntent, MergeIntentState, NewMergeIntent};
+use cairn_core_base::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 use crate::actions::{merge_pr_for_job_preserving_run, MrContext};

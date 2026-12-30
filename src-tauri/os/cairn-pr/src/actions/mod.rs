@@ -10,7 +10,7 @@ mod human_approval;
 mod landing_record;
 mod merge;
 mod merge_lanes;
-pub(crate) use cairn_core::merge_requests::merge_metrics;
+pub(crate) use cairn_core_base::merge_requests::merge_metrics;
 mod pin_bump;
 mod readiness;
 pub mod refresh;
@@ -23,14 +23,15 @@ pub mod seal_tests;
 #[cfg(test)]
 mod test_support;
 
-pub use cairn_core::merge_requests::conflict::{
+pub use cairn_core_base::merge_requests::conflict::{
     conflict_recovery_hint, format_conflicted_commits, immutable_store_read,
     source_conflict_report, unknown_conflict_note, SourceConflicts, StoreView,
 };
-pub use cairn_core::merge_requests::context::{
+pub use cairn_core_base::merge_requests::context::{
     query_mr_context_for_job, resolve_merge_mr_context_for_job, resolve_mr_context_for_job,
-    try_resolve_mr_context_for_job, MergeMrContext, MrContext, PrNodeResolution,
+    try_resolve_mr_context_for_job, MergeMrContext, MrContext,
 };
+pub use cairn_core_base::merge_requests::resolution::PrNodeResolution;
 #[cfg(feature = "test-utils")]
 pub use create_pr::prose_edit_seam;
 pub use create_pr::{

@@ -1,6 +1,6 @@
 use crate::actions::test_support::{migrated_db, seed_merge_request};
-use cairn_core::merge_requests::context::*;
-use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
+use cairn_core_base::merge_requests::context::*;
+use cairn_core_base::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
 
 #[tokio::test(flavor = "current_thread")]
 async fn resolve_merge_context_loads_pr_target_branch() {

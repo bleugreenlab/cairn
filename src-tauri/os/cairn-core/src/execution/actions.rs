@@ -49,11 +49,11 @@ pub async fn complete_action_run(
                 let producer = match rows.next().await? { Some(row) => row.opt_text(0)?, None => None };
                 drop(rows);
                 let Some(producer) = producer else { return Ok(None) };
-                let provenance = crate::merge_requests::submission::Provenance {
-                    publish_attempt_id: crate::merge_requests::submission::latest_publish_attempt_id_conn(conn, &id).await?,
+                let provenance = cairn_core_base::merge_requests::submission::Provenance {
+                    publish_attempt_id: cairn_core_base::merge_requests::submission::latest_publish_attempt_id_conn(conn, &id).await?,
                     ..Default::default()
                 };
-                let outcome = crate::merge_requests::submission::submit_published_head_conn(
+                let outcome = cairn_core_base::merge_requests::submission::submit_published_head_conn(
                     conn, &producer, &head, &provenance, chrono::Utc::now().timestamp_millis()).await?;
                 Ok(Some(outcome))
             })
@@ -564,7 +564,7 @@ async fn handle_merge_pr(
             &mr_job_id,
             None,
             Some(
-                crate::merge_requests::resolution::PrResolutionAttribution::internal(
+                cairn_core_base::merge_requests::resolution::PrResolutionAttribution::internal(
                     "recipe-merge-action",
                     action_run.id.clone(),
                 ),
@@ -587,7 +587,7 @@ async fn handle_close_pr(
             orch,
             &mr_job_id,
             Some(
-                crate::merge_requests::resolution::PrResolutionAttribution::internal(
+                cairn_core_base::merge_requests::resolution::PrResolutionAttribution::internal(
                     "recipe-close-action",
                     action_run.id.clone(),
                 ),

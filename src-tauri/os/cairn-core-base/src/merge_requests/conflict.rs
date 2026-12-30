@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 // WHY: An unpinned jj read can settle a split operation log outside the store writer lock.
 pub enum StoreView {
     Pinned {
-        jj: cairn_core_base::jj::JjEnv,
+        jj: crate::jj::JjEnv,
         store: PathBuf,
     },
     Absent,
@@ -12,18 +12,17 @@ pub enum StoreView {
 
 impl StoreView {
     pub fn capture(jj_binary_path: &str, config_dir: &Path, repo_path: &str) -> Self {
-        let store = cairn_core_base::jj::project_store_dir(config_dir, Path::new(repo_path));
-        if !cairn_core_base::jj::is_jj_dir(&store) {
+        let store = crate::jj::project_store_dir(config_dir, Path::new(repo_path));
+        if !crate::jj::is_jj_dir(&store) {
             return Self::Absent;
         }
-        match cairn_core_base::jj::environment(jj_binary_path, config_dir).pin_settled_read(&store)
-        {
+        match crate::jj::environment(jj_binary_path, config_dir).pin_settled_read(&store) {
             Ok(jj) => Self::Pinned { jj, store },
             Err(reason) => Self::Unknown(reason),
         }
     }
 
-    pub fn pinned(&self) -> Result<(&cairn_core_base::jj::JjEnv, &Path), String> {
+    pub fn pinned(&self) -> Result<(&crate::jj::JjEnv, &Path), String> {
         match self {
             Self::Pinned { jj, store } => Ok((jj, store.as_path())),
             Self::Absent => {
@@ -36,7 +35,7 @@ impl StoreView {
     pub fn bookmark_commit(&self, branch: &str) -> Option<String> {
         match self {
             Self::Pinned { jj, store } if !branch.is_empty() => {
-                cairn_core_base::jj::base_commit_checked(jj, store, branch)
+                crate::jj::base_commit_checked(jj, store, branch)
                     .ok()
                     .flatten()
             }
@@ -47,7 +46,7 @@ impl StoreView {
     pub fn descends_from(&self, tip_revset: &str, ancestor: &str) -> bool {
         match self {
             Self::Pinned { jj, store } => {
-                cairn_core_base::jj::revset_descends_from(jj, store, tip_revset, ancestor)
+                crate::jj::revset_descends_from(jj, store, tip_revset, ancestor)
             }
             Self::Absent | Self::Unknown(_) => false,
         }
@@ -59,11 +58,11 @@ pub fn immutable_store_read(
     config_dir: &Path,
     store: &Path,
     commits: &[&str],
-) -> Result<cairn_core_base::jj::JjEnv, String> {
-    if !cairn_core_base::jj::is_jj_dir(store) {
+) -> Result<crate::jj::JjEnv, String> {
+    if !crate::jj::is_jj_dir(store) {
         return Err(format!("no branch store exists at {}", store.display()));
     }
-    cairn_core_base::jj::environment(jj_binary_path, config_dir).pin_immutable_read(store, commits)
+    crate::jj::environment(jj_binary_path, config_dir).pin_immutable_read(store, commits)
 }
 
 pub enum SourceConflicts {
@@ -100,7 +99,7 @@ pub fn unknown_conflict_note(reason: &str) -> String {
 }
 
 pub struct SourceConflictReport {
-    pub commits: Vec<cairn_core_base::jj::ConflictedCommit>,
+    pub commits: Vec<crate::jj::ConflictedCommit>,
     pub tip_conflicted: bool,
 }
 
@@ -117,17 +116,17 @@ pub fn source_conflict_report(
     let source_revset = format!("bookmarks(exact:{source_branch:?})");
     let range = match target_branch {
         Some(target) => {
-            let base = cairn_core_base::jj::base_revset(store, target);
+            let base = crate::jj::base_revset(store, target);
             format!("({base})..{source_revset}")
         }
         None => source_revset,
     };
-    let commits = match cairn_core_base::jj::conflicted_commits_checked(jj, store, &range) {
+    let commits = match crate::jj::conflicted_commits_checked(jj, store, &range) {
         Ok(commits) if commits.is_empty() => return SourceConflicts::Clean,
         Ok(commits) => commits,
         Err(error) => return SourceConflicts::Unknown(error),
     };
-    match cairn_core_base::jj::branch_has_conflict(jj, store, source_branch) {
+    match crate::jj::branch_has_conflict(jj, store, source_branch) {
         Ok(tip_conflicted) => SourceConflicts::Conflicted(SourceConflictReport {
             commits,
             tip_conflicted,
@@ -136,7 +135,7 @@ pub fn source_conflict_report(
     }
 }
 
-pub fn format_conflicted_commits(commits: &[cairn_core_base::jj::ConflictedCommit]) -> String {
+pub fn format_conflicted_commits(commits: &[crate::jj::ConflictedCommit]) -> String {
     commits
         .iter()
         .map(|c| {
@@ -163,14 +162,14 @@ pub fn conflict_recovery_hint(source_branch: &str, target_branch: Option<&str>) 
     )
 }
 
-pub(crate) fn conflicted_history_detail(
-    jj: &cairn_core_base::jj::JjEnv,
+pub fn conflicted_history_detail(
+    jj: &crate::jj::JjEnv,
     store: &Path,
     range_revset: &str,
     source_branch: &str,
     target_branch: Option<&str>,
 ) -> String {
-    let commits = cairn_core_base::jj::conflicted_commits(jj, store, range_revset);
+    let commits = crate::jj::conflicted_commits(jj, store, range_revset);
     let listing = if commits.is_empty() {
         String::new()
     } else {

@@ -19,6 +19,7 @@ pub mod incident_signatures;
 pub mod incident_sources;
 pub mod inputs;
 pub mod lane_breaker;
+pub mod lane_snapshot;
 pub mod late_write_checks;
 pub mod lint_baseline;
 pub mod main_ancestry;

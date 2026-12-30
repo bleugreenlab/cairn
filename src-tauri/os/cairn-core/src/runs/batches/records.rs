@@ -1,7 +1,7 @@
 use crate::callback::types::McpCallbackRequest;
 use crate::fleet::CellRequest;
-use crate::merge_requests::snapshot::short_commit;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::merge_requests::snapshot::short_commit;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotAttribution {

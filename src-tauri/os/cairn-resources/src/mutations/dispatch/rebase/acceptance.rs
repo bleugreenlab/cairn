@@ -285,7 +285,7 @@ impl Snapshot {
                     }
                 }
                 // WHY: the accepted head is published even if the Git export fails, so open
-                // PRs take it here, scoped as `merge_requests::queries::synchronize_accepted_branch_head`.
+                // PRs take it here, scoped as `merge_requests::accepted_head::synchronize_accepted_branch_head`.
                 conn.execute(
                     "UPDATE merge_requests SET head_sha=?1
                      WHERE project_id=?2 AND source_branch=?3 AND status='open'",

@@ -343,9 +343,11 @@ pub(crate) fn host_context() -> (Option<String>, Option<f64>) {
 }
 
 pub(crate) async fn build_identity() -> Option<String> {
-    tokio::task::spawn_blocking(|| crate::merge_requests::merge_metrics::build_id().to_string())
-        .await
-        .ok()
+    tokio::task::spawn_blocking(|| {
+        cairn_core_base::merge_requests::merge_metrics::build_id().to_string()
+    })
+    .await
+    .ok()
 }
 
 pub(crate) fn millis(duration: Duration) -> u64 {

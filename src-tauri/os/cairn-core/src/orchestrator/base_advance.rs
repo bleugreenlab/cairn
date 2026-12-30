@@ -310,7 +310,7 @@ pub(crate) async fn publish_carried_branch(
     branch: &str,
     admission: crate::orchestrator::BatchAdmission<'_>,
 ) -> Result<bool, String> {
-    use crate::merge_requests::queries::{
+    use cairn_core_base::merge_requests::queries::{
         publication_requirement_for_managed_branch, PublicationRequirement,
     };
     let db = owning_db_for_project(&orch.db, project_id)
@@ -540,7 +540,7 @@ impl Publisher<'_> {
             )
             .into());
         }
-        crate::merge_requests::queries::synchronize_accepted_branch_head(
+        crate::merge_requests::accepted_head::synchronize_accepted_branch_head(
             self.orch,
             &self.owner.db,
             &self.owner.project_id,
@@ -712,7 +712,7 @@ impl Publisher<'_> {
                     | cairn_core_base::jj::OriginFastForward::Settled { to, .. },
                 ) = &taken
                 {
-                    crate::merge_requests::queries::synchronize_accepted_branch_head(
+                    crate::merge_requests::accepted_head::synchronize_accepted_branch_head(
                         self.orch,
                         &self.owner.db,
                         &self.owner.project_id,
@@ -3497,7 +3497,7 @@ async fn take_origin_copy(
         )
         .await?;
     if let Some(head) = outcome.settled_head() {
-        crate::merge_requests::queries::synchronize_accepted_branch_head(
+        crate::merge_requests::accepted_head::synchronize_accepted_branch_head(
             orch, db, project_id, branch, head,
         )
         .await

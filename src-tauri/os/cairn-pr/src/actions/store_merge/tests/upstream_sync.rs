@@ -722,14 +722,18 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
         .await
         .unwrap();
         assert!(
-            cairn_core::merge_requests::landing_journal::sync_publication_pending(&db, attempt)
-                .await
-                .unwrap()
+            cairn_core_base::merge_requests::landing_journal::sync_publication_pending(
+                &db, attempt
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !cairn_core::merge_requests::landing_journal::request_publication_pending(&db, attempt)
-                .await
-                .unwrap()
+            !cairn_core_base::merge_requests::landing_journal::request_publication_pending(
+                &db, attempt
+            )
+            .await
+            .unwrap()
         );
 
         let newer = commit_on(&fx, &[&upstream], &[("newer.rs", "n\n")], "newer");

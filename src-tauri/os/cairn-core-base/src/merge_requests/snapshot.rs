@@ -1,8 +1,6 @@
-use super::conflict::{SourceConflicts, StoreView};
+use super::conflict::SourceConflicts;
 use super::resolution::{GitHubProse, PrNodeResolution};
-use crate::models::{MergeableState, PrCache, PrState};
-use crate::orchestrator::Orchestrator;
-use std::path::Path;
+use cairn_db::models::{MergeableState, PrCache, PrState};
 
 pub fn refreshed_summary(cache: &PrCache) -> String {
     let subject = match cache.pr_number {
@@ -153,7 +151,7 @@ pub struct VerificationRuns(
 );
 
 impl VerificationRuns {
-    fn record(&self) {
+    pub fn record(&self) {
         #[cfg(any(test, feature = "test-utils"))]
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -161,60 +159,6 @@ impl VerificationRuns {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn count(&self) -> usize {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-impl ConflictObservation {
-    pub async fn settle(&self, orch: &Orchestrator, job_id: &str) {
-        if self.ticket == 0 {
-            return;
-        }
-        let verified = self
-            .verified
-            .get_or_init(|| async {
-                self.verification_runs.record();
-                let (binary, config, repo, branch, target, source, base) = (
-                    orch.jj_binary_path.clone(),
-                    orch.config_dir.clone(),
-                    self.repo_path.clone(),
-                    self.branch.clone(),
-                    self.target.clone(),
-                    self.source.clone(),
-                    self.base.clone(),
-                );
-                tokio::task::spawn_blocking(move || {
-                    let view = StoreView::capture(&binary, &config, &repo);
-                    view.bookmark_commit(&branch).as_deref() == Some(source.as_str())
-                        && view.bookmark_commit(&target).as_deref() == Some(base.as_str())
-                })
-                .await
-                .unwrap_or(false)
-            })
-            .await;
-        if !verified {
-            return;
-        }
-        let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
-            return;
-        };
-        let store =
-            cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&self.repo_path));
-        match crate::orchestrator::base_advance::preparation::held_by_parent_conflict(
-            &db,
-            &store,
-            &self.branch,
-            &self.target,
-        )
-        .await
-        {
-            Ok(None) => {}
-            Ok(Some(_)) | Err(_) => return,
-        }
-        if let Err(error) =
-            crate::merge_requests::conflict_probe::observe(orch, &db, self, &store).await
-        {
-            log::warn!("PR conflict observation failed: {error}");
-        }
     }
 }
 
@@ -262,7 +206,7 @@ impl PrSnapshot {
                 let unresolved = matches!(cache.mergeable, MergeableState::Unknown)
                     || matches!(
                         cache.checks_status,
-                        Some(crate::models::ChecksStatus::Pending)
+                        Some(cairn_db::models::ChecksStatus::Pending)
                     );
                 Some(
                     now + if unresolved {

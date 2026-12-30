@@ -1,6 +1,7 @@
 use super::Orchestrator;
 use crate::messages::delivery::{delivery_refusal, system_direct_once_push_key};
 use crate::messages::queued::DeliveryUrgency;
+use cairn_core_base::merge_requests::conflict_notice::status;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
@@ -544,72 +545,6 @@ async fn claim(
         "UPDATE branch_conflict_clock SET applied=?3 WHERE project_id=?1 AND branch=?2 AND applied<=?3",
         params![project_id, branch, ticket],
     ).await? > 0)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum NoticeDelivery {
-    Delivered,
-    Queued,
-    Undeliverable,
-    Pending,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct OwnerNotice {
-    #[doc(hidden)]
-    pub delivery: NoticeDelivery,
-    #[doc(hidden)]
-    pub reason: Option<String>,
-}
-
-#[doc(hidden)]
-pub async fn owner_notice(
-    db: &LocalDb,
-    project_id: &str,
-    branch: &str,
-) -> Result<Option<OwnerNotice>, String> {
-    db.query_opt(
-        "SELECT delivery, reason FROM branch_conflict_episodes
-         WHERE project_id=?1 AND branch=?2 AND closed_at IS NULL",
-        params![project_id, branch],
-        |row| {
-            let delivery = match row.text(0)?.as_str() {
-                "delivered" => NoticeDelivery::Delivered,
-                "queued" => NoticeDelivery::Queued,
-                "undeliverable" => NoticeDelivery::Undeliverable,
-                _ => NoticeDelivery::Pending,
-            };
-            Ok(OwnerNotice {
-                delivery,
-                reason: row.opt_text(1)?,
-            })
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-pub async fn status(
-    db: &LocalDb,
-    project_id: &str,
-    branch: &str,
-) -> Result<Option<String>, String> {
-    Ok(owner_notice(db, project_id, branch).await?.map(|notice| {
-        let said = match notice.delivery {
-            NoticeDelivery::Delivered => "Its owning agent received the conflict notice.",
-            NoticeDelivery::Queued => "A conflict notice is queued for its owning agent.",
-            NoticeDelivery::Undeliverable => "Its owning agent cannot be resumed.",
-            NoticeDelivery::Pending => {
-                "Its owning agent has not yet been notified; delivery will be retried."
-            }
-        };
-        match notice.reason {
-            Some(reason) => format!("This branch has conflicts. {said} Reason: {reason}"),
-            None => format!("This branch has conflicts. {said}"),
-        }
-    }))
 }
 
 fn changed(orch: &Orchestrator, project_id: &str, branch: &str) {

@@ -1,4 +1,4 @@
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use cairn_domain::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -14,20 +14,20 @@ use super::transaction::{
 };
 use crate::github::api::{self, MergeAnswer, MergeMethod, MergePullRequest};
 use crate::github::credentials::{get_github_credentials, get_owner_repo_for_pr};
-use crate::merge_requests::context::LandingSubject;
-use crate::merge_requests::landing_journal::{
-    journal_publication_outcome, journal_pull_request_publication, pending_publications, short,
-    MergeAttemptJournal, PublicationInFlight, PublishedLanding,
-};
-use crate::merge_requests::landing_policy::{
-    enforce_human_base_merge_policy, load_stored_base_merge_policy, BaseMergeGate,
-};
 use crate::orchestrator::base_branch_sync::{
     fetch_origin_observation_serialized, FetchRecord, Source,
 };
 use crate::orchestrator::{BranchReservation, JjStoreGuard, Orchestrator, StoreLockClass};
 use crate::security::broker::github::{
     app_authority, installation_authority, InstallationAuthority,
+};
+use cairn_core_base::merge_requests::context::LandingSubject;
+use cairn_core_base::merge_requests::landing_journal::{
+    journal_publication_outcome, journal_pull_request_publication, pending_publications, short,
+    MergeAttemptJournal, PublicationInFlight, PublishedLanding,
+};
+use cairn_core_base::merge_requests::landing_policy::{
+    enforce_human_base_merge_policy, load_stored_base_merge_policy, BaseMergeGate,
 };
 
 const READY_POLLS: usize = 30;
@@ -807,8 +807,8 @@ pub(super) async fn land(
         )));
     }
 
-    let publishing = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Publish,
+    let publishing = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Publish,
     );
     #[cfg(any(test, feature = "test-utils"))]
     {
@@ -842,7 +842,9 @@ pub(super) async fn land(
                 &db,
                 journal,
                 &intent,
-                &crate::merge_requests::landing_journal::PublicationOutcome::Refused(why.clone()),
+                &cairn_core_base::merge_requests::landing_journal::PublicationOutcome::Refused(
+                    why.clone(),
+                ),
             )
             .await
             {

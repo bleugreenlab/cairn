@@ -5,7 +5,7 @@ use crate::actions::test_support::migrated_db;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparationPurpose;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparedBranch;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext, MrContext};
+use cairn_core_base::merge_requests::context::{LandingSubject, MergeMrContext, MrContext};
 use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;

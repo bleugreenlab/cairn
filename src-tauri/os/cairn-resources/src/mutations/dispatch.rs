@@ -140,8 +140,8 @@ pub(super) async fn writer(
 pub(super) async fn resolution_attribution(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-) -> Option<cairn_core::merge_requests::resolution::PrResolutionAttribution> {
-    use cairn_core::merge_requests::resolution::PrResolutionAttribution;
+) -> Option<cairn_core_base::merge_requests::resolution::PrResolutionAttribution> {
+    use cairn_core_base::merge_requests::resolution::PrResolutionAttribution;
     match writer(orch, request).await.ok()? {
         Writer::Operator => Some(PrResolutionAttribution::operator_ui()),
         Writer::Run { home, .. } => Some(PrResolutionAttribution::agent(home)),

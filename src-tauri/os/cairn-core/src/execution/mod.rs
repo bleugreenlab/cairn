@@ -41,6 +41,7 @@ pub mod jobs;
 pub use cairn_checks::lane_breaker;
 #[doc(hidden)]
 pub mod lane_claims;
+pub mod lane_classification;
 pub(crate) use cairn_checks::late_write_checks;
 pub mod launch_preview;
 #[doc(hidden)]

@@ -24,6 +24,8 @@ verdict evidence without depending on the orchestrator.
   branch and reports what they find. It reaches the application through
   [`ChecksHost`](src/host.rs), always as a trait object, so the cadence compiles
   once, in this crate.
+- [`lane_snapshot`](src/lane_snapshot.rs) defines the check lanes a pull-request
+  resolution records; `cairn-pr` assembles them.
 
 ## Dependency boundaries
 

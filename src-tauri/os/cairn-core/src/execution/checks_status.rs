@@ -20,9 +20,9 @@ use crate::execution::checks_turn_end::{
 use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
+use crate::execution::lane_classification::{classify_lane, incidents_for_reds};
 use crate::execution::main_incidents_store::OpenTestIncidents;
 use crate::execution::selection::plan_checks;
-use crate::merge_requests::lane_snapshot::{classify_lane, incidents_for_reds};
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
 use cairn_checks::contract::{CommitChecksContract, CommitChecksContractError};
@@ -804,7 +804,7 @@ impl NodeCheckStatus {
 }
 
 impl NodeCheckState {
-    pub(crate) fn settled_label(self) -> &'static str {
+    pub fn settled_label(self) -> &'static str {
         match self {
             Self::Passed => "passed",
             Self::Unverified => "unverified",
@@ -1656,7 +1656,7 @@ pub(crate) async fn platform_gaps_at(
     gaps.unwrap_or_default()
 }
 
-pub(crate) async fn platform_gaps_for_job(
+pub async fn platform_gaps_for_job(
     orch: &Orchestrator,
     job_id: &str,
     head: Option<&str>,
@@ -4068,12 +4068,10 @@ mod armed_merge_check_tests {
         assert!(clears(&intermittent, &open));
         assert_eq!(
             classify_lane(&intermittent, false, &open).1,
-            Some(
-                crate::merge_requests::lane_snapshot::MainOwn::OpenIncidents {
-                    incidents: vec!["cairn://p/cairn/11130".to_string()],
-                    base_observation: None,
-                }
-            ),
+            Some(cairn_checks::lane_snapshot::MainOwn::OpenIncidents {
+                incidents: vec!["cairn://p/cairn/11130".to_string()],
+                base_observation: None,
+            }),
             "a passing base observation is never cited"
         );
 

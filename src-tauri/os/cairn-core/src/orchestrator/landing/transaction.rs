@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::project_settings::IdentifierRule;
-use crate::merge_requests::context::LandingSubject;
-use crate::merge_requests::landing_journal::{
-    journal_publication_intent, journal_publication_outcome, short, LandedShape,
-    MergeAttemptJournal, PublicationInFlight, PublicationOutcome, PublishedLanding,
-};
 use crate::orchestrator::base_advance::preparation::PreparedBranch;
 use crate::orchestrator::{BranchReservation, JjStoreGuard, Orchestrator};
 use cairn_core_base::landing::{Publication, PublicationShape};
+use cairn_core_base::merge_requests::context::LandingSubject;
+use cairn_core_base::merge_requests::landing_journal::{
+    journal_publication_intent, journal_publication_outcome, short, LandedShape,
+    MergeAttemptJournal, PublicationInFlight, PublicationOutcome, PublishedLanding,
+};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
@@ -176,8 +176,8 @@ pub async fn admit_landing_writers(
     reservation: &BranchReservation,
     merge_context: &LandingSubject,
 ) -> Result<(), String> {
-    let _admission = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Admission,
+    let _admission = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Admission,
     );
     let started = std::time::Instant::now();
     let store = cairn_core_base::jj::project_store_dir(
@@ -254,8 +254,8 @@ pub async fn publish_released(
     // WHY: Neither the send nor its readback may hold the store lock.
     drop(guard);
     let (jj, path, pushed) = (store.jj.clone(), store.path.clone(), publication.clone());
-    let publish = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Publish,
+    let publish = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Publish,
     );
     let outcome = tokio::task::spawn_blocking(move || {
         #[cfg(any(test, feature = "test-utils"))]
@@ -306,8 +306,8 @@ pub async fn publish_released(
     })
     .await;
     drop(publish);
-    let wait = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::LockWait,
+    let wait = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::LockWait,
     );
     let guard = orch
         .acquire_jj_store_lock(
@@ -351,8 +351,8 @@ pub(super) async fn record_accepted_publication(
     let source = merge_context.source_branch.as_str();
     let exact = matches!(readback, Ok(true));
     let readback = readback.err();
-    let admission = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Admission,
+    let admission = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Admission,
     );
     let admitted = match reservation_covers(reservation, store, merge_context) {
         Ok(()) => admit_landing_writers(orch, guard, reservation, merge_context).await,
@@ -376,8 +376,8 @@ pub(super) async fn record_accepted_publication(
         ));
     }
     let advanced = admitted.and_then(|()| {
-        let _install = crate::merge_requests::merge_metrics::time(
-            crate::merge_requests::merge_metrics::Phase::Install,
+        let _install = cairn_core_base::merge_requests::merge_metrics::time(
+            cairn_core_base::merge_requests::merge_metrics::Phase::Install,
         );
         guard.blocking_phase("install accepted landing", || {
             advance_landing_bookmarks(store, &moves)
@@ -385,8 +385,8 @@ pub(super) async fn record_accepted_publication(
     });
     let projected = match &advanced {
         Ok(()) => {
-            let _recording = crate::merge_requests::merge_metrics::time(
-                crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+            let _recording = cairn_core_base::merge_requests::merge_metrics::time(
+                cairn_core_base::merge_requests::merge_metrics::Phase::Bookkeeping,
             );
             match cairn_core_base::routing::owning_db_for_project(
                 &orch.db,
@@ -420,8 +420,8 @@ pub(super) async fn record_accepted_publication(
     };
     let repointed = match &advanced {
         Ok(()) if source_bookmark.is_some() => {
-            let _recording = crate::merge_requests::merge_metrics::time(
-                crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+            let _recording = cairn_core_base::merge_requests::merge_metrics::time(
+                cairn_core_base::merge_requests::merge_metrics::Phase::Bookkeeping,
             );
             repoint_landed_children(orch, merge_context, guard)
                 .await
@@ -430,8 +430,8 @@ pub(super) async fn record_accepted_publication(
         Ok(()) | Err(_) => None,
     };
     let recorded = advanced.and_then(|()| {
-        let _record = crate::merge_requests::merge_metrics::time(
-            crate::merge_requests::merge_metrics::Phase::RecordPublication,
+        let _record = cairn_core_base::merge_requests::merge_metrics::time(
+            cairn_core_base::merge_requests::merge_metrics::Phase::RecordPublication,
         );
         guard.blocking_phase("record landing publication", || {
             cairn_core_base::jj::in_place_blocking(|| {
@@ -477,8 +477,8 @@ pub(super) async fn record_accepted_publication(
         }
     }
     let checkpointed = if exact && recorded.is_ok() {
-        let _recording = crate::merge_requests::merge_metrics::time(
-            crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+        let _recording = cairn_core_base::merge_requests::merge_metrics::time(
+            cairn_core_base::merge_requests::merge_metrics::Phase::Bookkeeping,
         );
         checkpoint_publication(
             orch,
@@ -740,10 +740,10 @@ pub fn advance_landing_bookmarks(
         )
     })();
     match &moved {
-        Ok(()) => crate::merge_requests::merge_metrics::note_bookmark_writes(moves),
+        Ok(()) => cairn_core_base::merge_requests::merge_metrics::note_bookmark_writes(moves),
         Err(_) => {
             let names: Vec<&str> = moves.iter().map(|(name, _, _)| *name).collect();
-            crate::merge_requests::merge_metrics::note_unobserved_writes(&names);
+            cairn_core_base::merge_requests::merge_metrics::note_unobserved_writes(&names);
         }
     }
     moved
@@ -765,7 +765,7 @@ pub async fn project_landing_heads(
     heads: &[(&str, &str)],
 ) -> Result<(), String> {
     for &(branch, head) in heads {
-        crate::merge_requests::queries::synchronize_accepted_branch_head(
+        crate::merge_requests::accepted_head::synchronize_accepted_branch_head(
             orch, db, project_id, branch, head,
         )
         .await
@@ -857,8 +857,8 @@ async fn land_on_pinned_default(
     let source = merge_context.source_branch.as_str();
     let target = merge_context.target_branch.as_str();
     let store = store_of(orch, merge_context);
-    let reserving = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::ReservationWait,
+    let reserving = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::ReservationWait,
     );
     let reservation = orch
         .reserve_branches(
@@ -876,7 +876,7 @@ async fn land_on_pinned_default(
     drop(reserving);
     let mut origin_read = OriginRead::Recorded;
     for attempt in 0..MAX_LANDING_ATTEMPTS {
-        crate::merge_requests::merge_metrics::landing_attempt();
+        cairn_core_base::merge_requests::merge_metrics::landing_attempt();
         let prospect = match prepare_prospect(
             orch,
             owner_id,
@@ -922,8 +922,8 @@ async fn land_on_pinned_default(
         }
 
         let preview_relevant = validate_prospect(orch, &store, merge_context, &prospect).await?;
-        let preflight = crate::merge_requests::merge_metrics::time(
-            crate::merge_requests::merge_metrics::Phase::ConfigPreflight,
+        let preflight = cairn_core_base::merge_requests::merge_metrics::time(
+            cairn_core_base::merge_requests::merge_metrics::Phase::ConfigPreflight,
         );
         let config_notice =
             crate::orchestrator::landing::config_preflight::preflight_landing_config(
@@ -948,8 +948,8 @@ async fn land_on_pinned_default(
                 ),
                 None => None,
             };
-            let wait = crate::merge_requests::merge_metrics::time(
-                crate::merge_requests::merge_metrics::Phase::LockWait,
+            let wait = cairn_core_base::merge_requests::merge_metrics::time(
+                cairn_core_base::merge_requests::merge_metrics::Phase::LockWait,
             );
             let guard = orch
                 .acquire_jj_store_lock(
@@ -1091,7 +1091,7 @@ pub async fn land_request_commit(
             attempt_id,
             source_branch,
             title,
-            journal: crate::merge_requests::context::LandingJournal::OperatorRequest {
+            journal: cairn_core_base::merge_requests::context::LandingJournal::OperatorRequest {
                 attempt_id: attempt_id.to_string(),
             },
             method: "merge",
@@ -1137,8 +1137,8 @@ pub async fn land_upstream_sync(
             attempt_id,
             source_branch,
             title,
-            journal: crate::merge_requests::context::LandingJournal::UpstreamSync(
-                crate::merge_requests::context::UpstreamSyncLanding {
+            journal: cairn_core_base::merge_requests::context::LandingJournal::UpstreamSync(
+                cairn_core_base::merge_requests::context::UpstreamSyncLanding {
                     attempt_id: attempt_id.to_string(),
                     upstream_tip: upstream_tip.to_string(),
                     sealed: sealed.to_string(),
@@ -1224,7 +1224,7 @@ struct Ownerless<'a> {
     attempt_id: &'a str,
     source_branch: &'a str,
     title: &'a str,
-    journal: crate::merge_requests::context::LandingJournal,
+    journal: cairn_core_base::merge_requests::context::LandingJournal,
     method: &'a str,
     checkout: RequestCheckout<'a>,
     label: String,
@@ -1235,10 +1235,12 @@ async fn land_ownerless(
     orch: &Orchestrator,
     landing: Ownerless<'_>,
 ) -> Result<RequestLanding, RequestLandingError> {
-    use crate::merge_requests::landing_journal::{
+    use cairn_core_base::merge_requests::landing_journal::{
         journal_merge_attempt_terminal, journal_policy_gate_event,
     };
-    use crate::merge_requests::landing_policy::{enforce_human_base_merge_policy, BaseMergeGate};
+    use cairn_core_base::merge_requests::landing_policy::{
+        enforce_human_base_merge_policy, BaseMergeGate,
+    };
     use cairn_db::models::HumanBaseMergePolicyReadState;
     let failed = RequestLandingError::Failed;
     let Ownerless {
@@ -1342,7 +1344,7 @@ async fn land_ownerless(
     }
     if subject.is_local && checkout == RequestCheckout::WholeCheckoutClean {
         if let Err(error) =
-            crate::merge_requests::helpers::assert_main_checkout_clean_for_default_merge(
+            cairn_core_base::merge_requests::checkout::assert_main_checkout_clean_for_default_merge(
                 &*orch.services.git,
                 &repo_path,
                 &default_branch,
@@ -1387,13 +1389,14 @@ async fn land_ownerless(
                 attempt_id: &published.attempt_id,
                 ..journal
             };
-            if let Err(error) = crate::merge_requests::landing_journal::journal_publication_outcome(
-                &db,
-                &publication_journal,
-                &published.publication,
-                &PublicationOutcome::Accepted { detail: None },
-            )
-            .await
+            if let Err(error) =
+                cairn_core_base::merge_requests::landing_journal::journal_publication_outcome(
+                    &db,
+                    &publication_journal,
+                    &published.publication,
+                    &PublicationOutcome::Accepted { detail: None },
+                )
+                .await
             {
                 log::warn!(
                     "request landing {attempt_id}: publication outcome not journaled: {error}"
@@ -1451,8 +1454,8 @@ pub async fn validate_prospect(
     merge_context: &LandingSubject,
     prospect: &Prospect,
 ) -> Result<Option<bool>, String> {
-    let _validate = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Validate,
+    let _validate = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Validate,
     );
     let preview_relevant = crate::previews::relevance::for_landing(
         orch,
@@ -1531,8 +1534,8 @@ pub async fn prepare_prospect(
             Err(SourceRefusal::Refused(error)) => return Err(error),
         }
     };
-    let wait = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::LockWait,
+    let wait = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::LockWait,
     );
     let guard = orch
         .acquire_jj_store_lock(
@@ -1542,8 +1545,8 @@ pub async fn prepare_prospect(
         )
         .await;
     drop(wait);
-    let _build = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Build,
+    let _build = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Build,
     );
     build_prospect(
         orch,
@@ -1649,8 +1652,8 @@ pub async fn judge_origin_target(
         merge_context.target_branch.as_str(),
     );
     let refuse = |why: String| origin_target_refusal(merge_context, why);
-    let fetch = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Fetch,
+    let fetch = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Fetch,
     );
     let observed = crate::orchestrator::base_branch_sync::fetch_origin_observation_serialized(
         orch,
@@ -1665,8 +1668,8 @@ pub async fn judge_origin_target(
     .map_err(|error| refuse(format!("origin's `{target}` could not be read ({error})")))?
     .ok_or_else(|| refuse(format!("origin has no `{target}`")))?;
     drop(fetch);
-    let wait = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::LockWait,
+    let wait = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::LockWait,
     );
     let guard = orch
         .acquire_jj_store_lock(
@@ -1676,8 +1679,8 @@ pub async fn judge_origin_target(
         )
         .await;
     drop(wait);
-    let take = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Take,
+    let take = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Take,
     );
     let preserved = crate::orchestrator::branch_recovery::preserved_import_bookmarks(
         orch,
@@ -1735,7 +1738,7 @@ pub async fn judge_origin_target(
     .await;
     drop(take);
     if !matches!(&joined, Ok((_, Ok(_)))) {
-        crate::merge_requests::merge_metrics::note_unobserved_writes(&[target]);
+        cairn_core_base::merge_requests::merge_metrics::note_unobserved_writes(&[target]);
     }
     let (guard, taken) = joined
         .map_err(|error| refuse(format!("the origin take worker did not finish: {error}")))?;
@@ -1751,7 +1754,7 @@ pub async fn judge_origin_target(
         .await;
     }
     if let cairn_core_base::jj::OriginFastForward::Advanced { from, to } = &judged {
-        crate::merge_requests::merge_metrics::note_bookmark_writes(&[(
+        cairn_core_base::merge_requests::merge_metrics::note_bookmark_writes(&[(
             target,
             from.as_str(),
             to.as_str(),
@@ -1986,8 +1989,8 @@ async fn land_if_unchanged(
     journal: &MergeAttemptJournal<'_>,
     sync_admission: Option<crate::orchestrator::upstream_merge::SyncAdmission>,
 ) -> Result<Attempt, String> {
-    let recheck = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Recheck,
+    let recheck = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Recheck,
     );
     reservation_covers(reservation, store, merge_context)?;
     if let Some(moved) = coordinate_moved(store, merge_context, &prospect.prepared) {
@@ -2005,28 +2008,29 @@ async fn land_if_unchanged(
             cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
                 .await
                 .map_err(|error| error.to_string())?;
-        let published = crate::merge_requests::landing_journal::begin_landing_publication(
-            &db,
-            journal,
-            Publication {
-                target_branch: merge_context.target_branch.clone(),
-                expected_old: prospect.prepared.base_commit.clone(),
-                target_before: prospect.prepared.base_commit.clone(),
-                landing_commit: commit.clone(),
-                landing_tree: prospect.merge.tree_hash.clone(),
-                source_branch: merge_context.source_branch.clone(),
-                source_before: prospect.prepared.head_after.clone(),
-                source_after: commit.clone(),
-                shape: publication_shape(method),
-                merge_parent: prospect.upstream_parent.clone(),
-            },
-            true,
-            preview_relevant,
-        )
-        .await?;
+        let published =
+            cairn_core_base::merge_requests::landing_journal::begin_landing_publication(
+                &db,
+                journal,
+                Publication {
+                    target_branch: merge_context.target_branch.clone(),
+                    expected_old: prospect.prepared.base_commit.clone(),
+                    target_before: prospect.prepared.base_commit.clone(),
+                    landing_commit: commit.clone(),
+                    landing_tree: prospect.merge.tree_hash.clone(),
+                    source_branch: merge_context.source_branch.clone(),
+                    source_before: prospect.prepared.head_after.clone(),
+                    source_after: commit.clone(),
+                    shape: publication_shape(method),
+                    merge_parent: prospect.upstream_parent.clone(),
+                },
+                true,
+                preview_relevant,
+            )
+            .await?;
         drop(sync_admission);
-        let install = crate::merge_requests::merge_metrics::time(
-            crate::merge_requests::merge_metrics::Phase::Install,
+        let install = cairn_core_base::merge_requests::merge_metrics::time(
+            cairn_core_base::merge_requests::merge_metrics::Phase::Install,
         );
         let moves = [
             (
@@ -2044,8 +2048,8 @@ async fn land_if_unchanged(
             advance_landing_bookmarks(store, &moves)
         })?;
         drop(install);
-        let _recording = crate::merge_requests::merge_metrics::time(
-            crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+        let _recording = cairn_core_base::merge_requests::merge_metrics::time(
+            cairn_core_base::merge_requests::merge_metrics::Phase::Bookkeeping,
         );
         let heads = landed_heads(
             &merge_context.target_branch,
@@ -2167,8 +2171,8 @@ pub async fn publish_pinned_settled(
     let source = merge_context.source_branch.as_str();
     let repo_path = merge_context.repo_path.as_str();
     let commit = publication.landing_commit.clone();
-    let journaling = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+    let journaling = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Bookkeeping,
     );
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
@@ -2216,8 +2220,8 @@ pub async fn publish_pinned_settled(
         refs,
     )
     .await;
-    let _settling = crate::merge_requests::merge_metrics::time(
-        crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+    let _settling = cairn_core_base::merge_requests::merge_metrics::time(
+        cairn_core_base::merge_requests::merge_metrics::Phase::Bookkeeping,
     );
     let landed = match publish.unaccepted(source, &merge_context.target_branch, &commit) {
         Ok(settled) => {

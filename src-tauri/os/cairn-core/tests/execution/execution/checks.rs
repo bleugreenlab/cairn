@@ -5,6 +5,7 @@ mod executor_base_content_tests;
 #[path = "../../../../cairn-checks/src/failure/git_credential_fetch_specimens.rs"]
 mod git_credential_fetch_specimens;
 mod handoff {
+    mod fixture;
     mod tests;
 }
 mod late_delivery_tests;

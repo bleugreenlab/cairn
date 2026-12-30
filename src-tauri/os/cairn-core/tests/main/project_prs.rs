@@ -1,6 +1,6 @@
 use crate::common;
 
-use cairn_core::merge_requests::queries;
+use cairn_core_base::merge_requests::queries;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 

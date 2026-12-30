@@ -1063,7 +1063,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_sweep_leaves_a_conflict_notice_alone_while_its_owner_is_suspended() {
         use cairn_core::internal::orchestrator::conflict_wake as wake;
-        use cairn_core::merge_requests::merge_metrics::{measured, MergeAttempt};
+        use cairn_core_base::merge_requests::merge_metrics::{measured, MergeAttempt};
         let orch = idle_cold_job("conflict-suspended-sweep").await;
         let db = orch.db.local.clone();
         db.execute_script(

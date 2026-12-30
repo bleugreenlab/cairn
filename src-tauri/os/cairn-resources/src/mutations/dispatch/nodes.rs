@@ -116,7 +116,7 @@ pub(super) async fn dispatch(
                 .map(Some)
                 .map_err(|error| build_failure(index, item, error));
             }
-            cairn_core::merge_requests::resolution::parse_merge_precondition(
+            cairn_core_base::merge_requests::resolution::parse_merge_precondition(
                 payload.get("precondition"),
                 action,
             )

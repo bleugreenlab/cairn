@@ -7,17 +7,19 @@ use cairn_core::internal::orchestrator::landing::file_history::{
     capture_landed_files, LandedRange,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::helpers::assert_main_checkout_clean_for_default_merge;
-pub(super) use cairn_core::merge_requests::landing_journal::{
+use cairn_core_base::merge_requests::checkout::assert_main_checkout_clean_for_default_merge;
+pub(super) use cairn_core_base::merge_requests::landing_journal::{
     journal_merge_attempt_event, journal_merge_attempt_terminal, journal_policy_gate_event,
     JournalEntry, MergeAttemptJournal,
 };
-pub(super) use cairn_core::merge_requests::landing_policy::{
+pub(super) use cairn_core_base::merge_requests::landing_policy::{
     enforce_human_base_merge_policy, load_stored_base_merge_policy, unsettled_approval_refusal,
     BaseMergeGate,
 };
 
-pub use cairn_core::merge_requests::resolution::{parse_merge_precondition, MergePrecondition};
+pub use cairn_core_base::merge_requests::resolution::{
+    parse_merge_precondition, MergePrecondition,
+};
 
 async fn journal_merge_attempt_outcome(
     db: &LocalDb,
@@ -42,7 +44,7 @@ use super::default_landing::{DefaultLanding, PublishedLanding};
 use super::landing_record::journal_accepted_publication;
 use super::refresh::refresh_pr_for_job;
 use super::resolution::{capture_landing_resolution, resolve_pinned_landing, Landed};
-use cairn_core::merge_requests::context::{resolve_merge_mr_context_for_job, MergeMrContext};
+use cairn_core_base::merge_requests::context::{resolve_merge_mr_context_for_job, MergeMrContext};
 
 pub async fn reconcile_after_merge(
     orch: Orchestrator,
@@ -275,13 +277,14 @@ async fn submitted_landing_head(
             )))
         }
     };
-    let incidents =
-        match cairn_core::merge_requests::lane_snapshot::incidents_for_reds(db, project_id, &lanes)
-            .await
-        {
-            Ok(incidents) => incidents,
-            Err(error) => return Some(Err(HeadRefusal::Unread(error))),
-        };
+    let incidents = match cairn_core::execution::lane_classification::incidents_for_reds(
+        db, project_id, &lanes,
+    )
+    .await
+    {
+        Ok(incidents) => incidents,
+        Err(error) => return Some(Err(HeadRefusal::Unread(error))),
+    };
     let refusals = super::readiness::submitted_gate_refusals(&lanes, &head, &incidents);
     Some(if refusals.is_empty() {
         Ok(head)
@@ -417,7 +420,7 @@ pub async fn merge_pr_for_job_preserving_run(
     expected: Option<(&str, &str)>,
 ) -> Result<String, String> {
     cairn_core::execution::pacing::refuse_paced_actor(orch, response_run_id).await?;
-    cairn_core::merge_requests::resolution::preserve_merge_response(
+    crate::merge_response::preserve_merge_response(
         orch,
         response_run_id,
         merge_pr_with_expected_head(
@@ -602,7 +605,7 @@ async fn merge_pr_for_job_past_barrier(
     let (journal_state, detail) = gate.journal();
     let attempt_id = journal_policy_gate_event(
         &db,
-        &cairn_core::merge_requests::context::LandingSubject::from(&merge_context),
+        &cairn_core_base::merge_requests::context::LandingSubject::from(&merge_context),
         journal_state,
         &stored_policy,
         attribution.as_ref(),
@@ -838,7 +841,7 @@ async fn merge_pr_for_job_past_barrier(
                 landed
             }
             None => {
-                let subject = cairn_core::merge_requests::context::LandingSubject::from(&merge_context);
+                let subject = cairn_core_base::merge_requests::context::LandingSubject::from(&merge_context);
                 let journal = MergeAttemptJournal {
                     attempt_id: &attempt_id,
                     project_id: &journal_project_id,
@@ -1182,8 +1185,8 @@ fn with_merge_notice(reply: String, notice: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::merge_requests::context::MrContext;
-    use cairn_core::merge_requests::testing::merge_journal_test_db;
+    use cairn_core_base::merge_requests::context::MrContext;
+    use cairn_core_base::merge_requests::testing::merge_journal_test_db;
     use cairn_core_base::storage::RowExt;
 
     async fn journal_rows(
@@ -1225,7 +1228,7 @@ mod tests {
         ] {
             let attempt_id = journal_policy_gate_event(
                 &db,
-                &cairn_core::merge_requests::context::LandingSubject::from(&context),
+                &cairn_core_base::merge_requests::context::LandingSubject::from(&context),
                 "policy_disabled",
                 policy,
                 None,
@@ -1299,7 +1302,7 @@ mod tests {
     async fn landed_attempt(db: &LocalDb, landing: &str) -> (String, PublishedLanding) {
         let attempt_id = journal_policy_gate_event(
             db,
-            &cairn_core::merge_requests::context::LandingSubject::from(&merge_context(false)),
+            &cairn_core_base::merge_requests::context::LandingSubject::from(&merge_context(false)),
             "policy_disabled",
             DISABLED,
             None,
@@ -1501,7 +1504,7 @@ mod tests {
 
         let attempt_id = journal_policy_gate_event(
             &db,
-            &cairn_core::merge_requests::context::LandingSubject::from(&context),
+            &cairn_core_base::merge_requests::context::LandingSubject::from(&context),
             "policy_unavailable",
             policy,
             None,

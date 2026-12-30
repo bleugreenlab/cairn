@@ -1202,8 +1202,10 @@ impl std::fmt::Display for RevisionCaptureError {
     }
 }
 
-fn told_owner(notice: Option<&crate::orchestrator::conflict_wake::OwnerNotice>) -> String {
-    use crate::orchestrator::conflict_wake::NoticeDelivery;
+fn told_owner(
+    notice: Option<&cairn_core_base::merge_requests::conflict_notice::OwnerNotice>,
+) -> String {
+    use cairn_core_base::merge_requests::conflict_notice::NoticeDelivery;
     let opens = "its next commit opens the conflict to resolve";
     let Some(notice) = notice else {
         return "Nobody was told; the branch's owner meets this conflict at its next commit or \

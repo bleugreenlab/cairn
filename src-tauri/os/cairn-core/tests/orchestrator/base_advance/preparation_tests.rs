@@ -601,10 +601,12 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
     )
     .await
     .unwrap();
-    assert!(wake::status(&h.db, "proj-1", BRANCH)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        cairn_core_base::merge_requests::conflict_notice::status(&h.db, "proj-1", BRANCH)
+            .await
+            .unwrap()
+            .is_none()
+    );
     wake::observe(
         &h.orch,
         &h.db,
@@ -643,7 +645,7 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
     .await
     .unwrap();
     assert!(
-        wake::status(&h.db, "proj-1", BRANCH)
+        cairn_core_base::merge_requests::conflict_notice::status(&h.db, "proj-1", BRANCH)
             .await
             .unwrap()
             .is_none(),
@@ -684,10 +686,12 @@ async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
     )
     .await
     .unwrap();
-    assert!(wake::status(&h.db, "proj-1", BRANCH)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        cairn_core_base::merge_requests::conflict_notice::status(&h.db, "proj-1", BRANCH)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let old_conflict = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
     let clean = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
     wake::clean_ordered(
@@ -716,10 +720,12 @@ async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
     )
     .await
     .unwrap();
-    assert!(wake::status(&h.db, "proj-1", BRANCH)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        cairn_core_base::merge_requests::conflict_notice::status(&h.db, "proj-1", BRANCH)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(episode_count(&h).await, 1);
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -809,7 +815,7 @@ async fn conflict_episode_finished_producer_and_closed_session_refusal() {
     )
     .await
     .unwrap();
-    let status = wake::status(&h.db, "proj-1", BRANCH)
+    let status = cairn_core_base::merge_requests::conflict_notice::status(&h.db, "proj-1", BRANCH)
         .await
         .unwrap()
         .unwrap();
@@ -995,10 +1001,11 @@ async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
     .await
     .unwrap();
     wake::observe(&orch, &h.db, observation()).await.unwrap();
-    let settled = wake::owner_notice(&h.db, "proj-1", BRANCH)
-        .await
-        .unwrap()
-        .unwrap();
+    let settled =
+        cairn_core_base::merge_requests::conflict_notice::owner_notice(&h.db, "proj-1", BRANCH)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(
         settled.reason.is_some(),
         "the owner could not be woken, and the row says why: {settled:?}"
@@ -1043,7 +1050,9 @@ async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
         "(in-between writes, announcements) from repeated reads of one unchanged episode"
     );
     assert_eq!(
-        wake::owner_notice(&h.db, "proj-1", BRANCH).await.unwrap(),
+        cairn_core_base::merge_requests::conflict_notice::owner_notice(&h.db, "proj-1", BRANCH)
+            .await
+            .unwrap(),
         Some(settled)
     );
 }
@@ -1058,7 +1067,7 @@ fn conflict_at(branch: &'static str) -> orchestrator::conflict_wake::Observation
     }
 }
 async fn nudges_during(future: impl std::future::Future<Output = ()>) -> i64 {
-    use cairn_core::merge_requests::merge_metrics::{measured, MergeAttempt};
+    use cairn_core_base::merge_requests::merge_metrics::{measured, MergeAttempt};
     let attempt = MergeAttempt::begin(JOB);
     measured(attempt.clone(), future).await;
     attempt.record(Ok(()))["wake_requests"].as_i64().unwrap()
@@ -1094,12 +1103,14 @@ async fn seed_owner_session(h: &Harness, status: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn repeated_reads_of_a_settled_conflict_neither_nudge_nor_write() {
-    use cairn_core::merge_requests::{conflict_probe::CachedProbe, snapshot::ConflictObservation};
+    use cairn_core_base::merge_requests::{
+        conflict_probe::CachedProbe, snapshot::ConflictObservation,
+    };
     use orchestrator::conflict_wake as wake;
     let h = harness_or_skip!("episode_reads_are_inert");
     seed_owner_session(&h, "open").await;
     let read = || async {
-        ConflictObservation {
+        let observed = ConflictObservation {
             project_id: "proj-1".into(),
             repo_path: h.repo.to_string_lossy().into_owned(),
             branch: BRANCH.into(),
@@ -1111,9 +1122,8 @@ async fn repeated_reads_of_a_settled_conflict_neither_nudge_nor_write() {
             ticket: wake::begin(&h.db, "proj-1", BRANCH).await.unwrap(),
             verified: Default::default(),
             verification_runs: Default::default(),
-        }
-        .settle(&h.orch, JOB)
-        .await;
+        };
+        cairn_core::merge_requests::conflict_probe::settle(&h.orch, &observed, JOB).await;
     };
     assert_eq!(
         nudges_during(read()).await,

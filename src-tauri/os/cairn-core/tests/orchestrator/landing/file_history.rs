@@ -4,7 +4,7 @@ use std::path::Path;
 
 mod tests {
     use super::*;
-    use cairn_core::merge_requests::testing::merge_journal_test_db;
+    use cairn_core_base::merge_requests::testing::merge_journal_test_db;
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let output = cairn_core::internal::env::git()

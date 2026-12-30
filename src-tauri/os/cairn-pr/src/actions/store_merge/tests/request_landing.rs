@@ -357,7 +357,7 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         rows_before,
         "a request landing writes no merge request and no job"
     );
-    assert!(!cairn_core::merge_requests::context::resolution_probe::asked_about(attempt));
+    assert!(!cairn_core_base::merge_requests::context::resolution_probe::asked_about(attempt));
 
     retire_request_branch(&fx.orch, PROJECT, &branch, "main", &landed.landed_commit)
         .await
@@ -457,7 +457,7 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
         settled.contains(&sealed.commit) && settled.contains("operatorRequest"),
         "{settled}"
     );
-    assert!(!cairn_core::merge_requests::context::resolution_probe::asked_about(attempt));
+    assert!(!cairn_core_base::merge_requests::context::resolution_probe::asked_about(attempt));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -501,7 +501,7 @@ async fn an_ownerless_request_row_never_reaches_a_job_lookup_and_is_kept() {
     let recovered = crate::actions::landing_record::reconcile_pending_landings(&fx.orch).await;
     assert!(recovered.is_empty(), "{recovered:?}");
     assert!(
-        !cairn_core::merge_requests::context::resolution_probe::asked_about(attempt),
+        !cairn_core_base::merge_requests::context::resolution_probe::asked_about(attempt),
         "no recovery pass resolved the attempt id as a job's merge request"
     );
 

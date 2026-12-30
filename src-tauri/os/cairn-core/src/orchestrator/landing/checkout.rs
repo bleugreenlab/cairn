@@ -1,5 +1,5 @@
-use crate::merge_requests::helpers::reconcile_main_checkout_after_merge;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::merge_requests::checkout::reconcile_main_checkout_after_merge;
 
 fn should_reconcile_main_checkout_after_merge(
     target_branch: &str,

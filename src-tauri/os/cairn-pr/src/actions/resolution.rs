@@ -1,25 +1,31 @@
+#[cfg(test)]
+use crate::lane_snapshot::{
+    bounded_credit_read, bounded_lane_read, lane_observation, lane_on_merged_head,
+};
+use crate::lane_snapshot::{
+    execution_id_for_owner, hydrate_lane_failures, lane_snapshot_for_job, LaneSnapshotContext,
+    ReviewWaveAtResolution,
+};
+#[cfg(test)]
+use cairn_checks::lane_snapshot::{ExecutionAtResolution, JobAtResolution, ObservedFailure};
+use cairn_checks::lane_snapshot::{
+    LaneAtResolution, LaneObservation, LaneSnapshot, CANCELLED_BY_RESOLUTION,
+};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::issues::status::SettlementReport;
-#[cfg(test)]
-use cairn_core::merge_requests::lane_snapshot::{
-    bounded_credit_read, bounded_lane_read, lane_observation, lane_on_merged_head,
-    ExecutionAtResolution, JobAtResolution, ObservedFailure,
-};
-use cairn_core::merge_requests::lane_snapshot::{
-    execution_id_for_owner, hydrate_lane_failures, lane_snapshot_for_job, LaneAtResolution,
-    LaneObservation, LaneSnapshot, LaneSnapshotContext, ReviewWaveAtResolution,
-    CANCELLED_BY_RESOLUTION,
-};
-pub(super) use cairn_core::merge_requests::resolution::GitHubProse;
-pub use cairn_core::merge_requests::resolution::{resolution_actor_label, PrResolutionAttribution};
 use cairn_core::transitions::Resolution;
+pub(super) use cairn_core_base::merge_requests::resolution::GitHubProse;
+pub use cairn_core_base::merge_requests::resolution::{
+    resolution_actor_label, PrResolutionAttribution,
+};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-use cairn_core::merge_requests::context::{
+use cairn_core_base::merge_requests::context::{
     create_pr_artifact_job_for_merge_request, db_error, resolve_merge_mr_context_for_job,
-    MergeMrContext, MrContext, PrNodeResolution,
+    MergeMrContext, MrContext,
 };
+use cairn_core_base::merge_requests::resolution::PrNodeResolution;
 
 pub struct StoredPrResolutionAttribution {
     pub action: String,
@@ -73,7 +79,7 @@ fn excerpt(text: &str, bytes: usize) -> String {
     shown
 }
 
-pub(super) use cairn_core::merge_requests::lane_snapshot::short_head;
+pub(super) use cairn_checks::lane_snapshot::short_head;
 
 fn table_cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
@@ -643,7 +649,7 @@ async fn resolve_issue_for_pr(
             return Ok(SettlementReport::new(resolution));
         }
     }
-    let response_run = cairn_core::merge_requests::resolution::merge_response_run();
+    let response_run = cairn_core_base::merge_requests::resolution::merge_response_run();
     cairn_core::issues::status::resolve_terminal_locked(
         orch,
         db,
@@ -1618,9 +1624,9 @@ pub async fn advance_producing_execution_after_pr_resolution(
 mod tests {
     use super::*;
     use crate::actions::test_support::{migrated_db, test_orchestrator};
+    use cairn_checks::lane_snapshot::{LaneHead, MainOwn, NoVerdict};
     use cairn_core::execution::resolution_cleanups::testing as cleanup_testing;
-    use cairn_core::merge_requests::lane_snapshot::{LaneHead, MainOwn, NoVerdict};
-    use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
+    use cairn_core_base::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
     use cairn_core_base::services::testing::MockGitClient;
 
     async fn seed_issue_job(db: &LocalDb, job_id: &str, node_name: &str, status: &str) {
@@ -1703,7 +1709,7 @@ mod tests {
             "run-merge-caller".to_string(),
             RunHandle::test_handle(Some("session-merge-caller"), Some("merge-caller")),
         );
-        let report = cairn_core::merge_requests::resolution::preserve_merge_response(
+        let report = crate::merge_response::preserve_merge_response(
             &orch,
             Some("run-merge-caller"),
             resolve_pr_node_landed(&orch, "builder-job", None, Landed::default()),
@@ -2076,7 +2082,7 @@ mod tests {
                     .is_some(),
                 "{resolution:?} closes the episode"
             );
-            assert!(cairn_core::internal::orchestrator::conflict_wake::status(
+            assert!(cairn_core_base::merge_requests::conflict_notice::status(
                 &orch.db.local,
                 "proj-pr-node",
                 "agent/proj-3-builder",
@@ -3627,7 +3633,7 @@ mod tests {
             test_status("typecheck", "advisory", "review", NodeCheckState::Running),
         ]
         .iter()
-        .map(|status| LaneAtResolution::from_status(status).unwrap())
+        .map(|status| crate::lane_snapshot::lane_from_status(status).unwrap())
         .collect::<Vec<_>>();
         lanes[1].verified_on = Some(LaneHead {
             head: "0123456789abcdef".to_string(),
@@ -3775,7 +3781,7 @@ mod tests {
                 cairn_core::execution::checks_status::NodeCheckState::Passed,
             );
             status.state = cairn_core::execution::checks_status::NodeCheckState::Passed;
-            let mut lane = LaneAtResolution::from_status(&status).unwrap();
+            let mut lane = crate::lane_snapshot::lane_from_status(&status).unwrap();
             lane.state = state.to_string();
             lane.no_verdict = no_verdict;
             lane
@@ -3848,8 +3854,8 @@ mod tests {
 
     #[tokio::test]
     async fn carry_credit_keeps_nearest_passes_even_when_the_read_times_out() {
+        use crate::lane_snapshot::{apply_carry_credit, CarryCoordinate};
         use cairn_core::execution::checks_status::{test_status, NodeCheckState::*};
-        use cairn_core::merge_requests::lane_snapshot::{apply_carry_credit, CarryCoordinate};
         let mut snapshot = LaneSnapshot::parse(
             r#"{"systematicChecks":[
           {"name":"queued","state":"pending","when":"review","noVerdict":{"reason":"queued"}},
@@ -4005,7 +4011,7 @@ mod tests {
                 test_status("new-review", "advisory", "review", NodeCheckState::Pending),
             ]
             .iter()
-            .filter_map(LaneAtResolution::from_status)
+            .filter_map(crate::lane_snapshot::lane_from_status)
             .collect(),
         };
         let planned = std::collections::HashSet::from(["rust-tests".to_string()]);
@@ -4185,7 +4191,7 @@ mod tests {
             head: Some("feedfacecafe0123".to_string()),
             systematic_checks: lanes
                 .iter()
-                .filter_map(LaneAtResolution::from_status)
+                .filter_map(crate::lane_snapshot::lane_from_status)
                 .map(|mut lane| {
                     if lane.state == "failed" {
                         lane.failure = Some(ObservedFailure {

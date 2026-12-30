@@ -1,5 +1,5 @@
 use super::resolution::short_head;
-use cairn_core::merge_requests::lane_snapshot::{
+use cairn_checks::lane_snapshot::{
     CarryCredit, LaneAtResolution, LaneObservation, LaneSnapshot, MainOwn, NoVerdict,
 };
 

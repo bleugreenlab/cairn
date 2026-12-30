@@ -1,7 +1,7 @@
 use crate::issues::crud;
-use crate::merge_requests::lane_snapshot::LaneSnapshot;
 use crate::orchestrator::Orchestrator;
 use crate::transitions::Resolution;
+use cairn_checks::lane_snapshot::LaneSnapshot;
 use cairn_common::identity::AppearanceSnapshot;
 use cairn_core_base::issues::queries::direct_children_conn;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -344,7 +344,8 @@ async fn update_status_under(
                         )
                         .into());
                     }
-                    let response_run = crate::merge_requests::resolution::merge_response_run();
+                    let response_run =
+                        cairn_core_base::merge_requests::resolution::merge_response_run();
                     resolve_terminal_locked(
                         orch,
                         &owning_db,
@@ -361,7 +362,8 @@ async fn update_status_under(
                 }
                 None if duplicate_of.is_some() => {
                     let guard = crud::lock_resolution(&owning_db, id).await;
-                    let response_run = crate::merge_requests::resolution::merge_response_run();
+                    let response_run =
+                        cairn_core_base::merge_requests::resolution::merge_response_run();
                     resolve_terminal_locked(
                         orch,
                         &owning_db,
@@ -378,7 +380,8 @@ async fn update_status_under(
                 }
                 None => {
                     let guard = crud::lock_resolution(&owning_db, id).await;
-                    let response_run = crate::merge_requests::resolution::merge_response_run();
+                    let response_run =
+                        cairn_core_base::merge_requests::resolution::merge_response_run();
                     resolve_terminal_locked_recording(
                         orch,
                         &owning_db,
@@ -603,7 +606,7 @@ pub(crate) async fn resolve_terminal_requested_at(
     on_stop_failure: StopFailure,
     requested_at_ms: i64,
 ) -> Result<SettlementReport, ResolutionRefusal> {
-    let response_run = crate::merge_requests::resolution::merge_response_run();
+    let response_run = cairn_core_base::merge_requests::resolution::merge_response_run();
     resolve_terminal_preserving_run(
         orch,
         owning_db,

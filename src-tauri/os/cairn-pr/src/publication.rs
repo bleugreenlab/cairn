@@ -1,7 +1,7 @@
-pub(crate) use cairn_core::merge_requests::snapshot::{
+use cairn_core_base::git::origin_branch_tip;
+pub(crate) use cairn_core_base::merge_requests::snapshot::{
     classify_heads, short_commit, DiscoveredPr, HeadComparison, Publication,
 };
-use cairn_core_base::git::origin_branch_tip;
 use cairn_core_base::services::GitClient;
 use std::path::Path;
 

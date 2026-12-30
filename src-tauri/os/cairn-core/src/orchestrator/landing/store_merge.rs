@@ -4,8 +4,8 @@ use crate::orchestrator::base_advance::preparation::{
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
 use std::path::Path;
 
-use crate::merge_requests::conflict::conflicted_history_detail;
-use crate::merge_requests::context::LandingSubject;
+use cairn_core_base::merge_requests::conflict::conflicted_history_detail;
+use cairn_core_base::merge_requests::context::LandingSubject;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceRefusal {
@@ -121,7 +121,7 @@ async fn exact_landing_source(
 async fn exact_sync_source(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
-    sync: &crate::merge_requests::context::UpstreamSyncLanding,
+    sync: &cairn_core_base::merge_requests::context::UpstreamSyncLanding,
 ) -> Result<PreparedBranch, SourceRefusal> {
     let upstream_tip = sync.upstream_tip.as_str();
     let (source, target) = (
@@ -463,9 +463,9 @@ pub async fn prospective_default_landing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merge_requests::context::{LandingJournal, UpstreamSyncLanding};
     use crate::orchestrator::StoreLockClass;
     use cairn_core_base::db::DbState;
+    use cairn_core_base::merge_requests::context::{LandingJournal, UpstreamSyncLanding};
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{migrated_test_db, SearchIndex};
     use std::sync::Arc;

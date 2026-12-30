@@ -21,6 +21,9 @@ taking a dependency on orchestration, delivery, or authorization policy.
 - [`git`](src/git/mod.rs) and [`jj`](src/jj/) expose application-facing
   repository helpers; `cairn-vcs` implements the underlying repository
   operations.
+- [`merge_requests`](src/merge_requests/mod.rs) holds merge-request records: context
+  lookups, the landing journal, submissions, cached conflict probes, and the
+  main-checkout merge gate.
 
 ## Dependency boundaries
 

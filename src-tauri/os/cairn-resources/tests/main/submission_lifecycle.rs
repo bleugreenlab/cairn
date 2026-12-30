@@ -10,12 +10,12 @@ use cairn_core::internal::fleet::CoreFleetExt as _;
 use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::merge_requests::resolution::PrResolutionAttribution;
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeFile, RecipeNode, RecipeNodeType,
     RecipeSnapshot, TriggerContext, TriggerType,
 };
 use cairn_core_base::db::DbState;
+use cairn_core_base::merge_requests::resolution::PrResolutionAttribution;
 use cairn_core_base::services::testing::{MockHttpClient, TestServicesBuilder};
 use cairn_core_base::services::{HttpClient, RealGitClient, TransportKind};
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
@@ -2030,7 +2030,7 @@ async fn record_carry(f: &Fixture, before: &str, after: &str, proven_unchanged: 
 }
 
 async fn submit_carried(f: &Fixture, head: &str) {
-    use cairn_core::merge_requests::submission::{submit_published_head_conn, Provenance};
+    use cairn_core_base::merge_requests::submission::{submit_published_head_conn, Provenance};
     let carried_from = current(&f.db).await.unwrap().head.submission_id;
     let outcome =
         f.db.write(|conn| {

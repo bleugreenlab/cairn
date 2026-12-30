@@ -8,6 +8,7 @@ repository = "https://github.com/bleugreenlab/cairn"
 homepage = "https://cairn.computer"
 
 [dependencies]
+cairn-checks = { path = "../cairn-checks" }
 cairn-fleet = { path = "../cairn-fleet" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
@@ -28,6 +29,7 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
 tempfile = { version = "3", optional = true }
+zip = "4.2"
 
 [dev-dependencies]
 cairn-resources = { path = "../cairn-resources", features = ["test-utils"] }
@@ -41,6 +43,7 @@ cairn-config = { path = "../cairn-config", features = ["test-utils"] }
 cairn-core = { path = "../cairn-core", features = ["test-utils"] }
 cairn-db = { path = "../cairn-db", features = ["test-utils"] }
 ctor = { version = "1", default-features = false }
+serde_yaml = "0.9"
 serial_test = "3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
