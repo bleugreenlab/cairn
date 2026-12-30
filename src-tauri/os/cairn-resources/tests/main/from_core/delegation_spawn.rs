@@ -364,7 +364,7 @@ async fn task_appends_record_frozen_skill_choices_and_refuse_invalid_inputs() {
     assert_eq!(frozen.len(), 2);
     assert_ne!(frozen[0].1, frozen[1].1);
     for (job_id, revision, bytes) in frozen {
-        let (pin, package) = cairn_core::config::skills::pinned_skill_for_job(
+        let (pin, package) = cairn_core::execution::jobs::snapshots::pinned_skill_for_job(
             &orch.db.local,
             &job_id,
             "task-fixture",

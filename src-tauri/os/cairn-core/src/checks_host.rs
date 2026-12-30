@@ -19,7 +19,6 @@ use cairn_core_base::storage::check_lane_adoptions::Claim;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_platform::stack::BoxFuture;
 
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::execution::checks::manual::capture_of;
 use crate::execution::checks::{
     execute_adopted_check_item, execute_check_contract, CheckAdoptionRecordingPlan, CheckConsumer,
@@ -30,6 +29,7 @@ use crate::execution::main_incidents_store;
 use crate::fleet::SelectionFleetInternal as _;
 use crate::messages::reporters::MAIN_CADENCE;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 struct CadenceHost {
     orch: Orchestrator,

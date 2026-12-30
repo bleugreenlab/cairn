@@ -3,16 +3,15 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::jj::{self, ObjectReader, Subtree, SubtreeFile, UnsupportedEntry, UnsupportedKind};
 use cairn_config::library::{
     BrokenDefinition, LibraryKind, LibraryKindLayout as _, RecordedProjectLibrary,
 };
-use cairn_core_base::jj::{
-    self, ObjectReader, Subtree, SubtreeFile, UnsupportedEntry, UnsupportedKind,
-};
 use sha2::{Digest, Sha256};
 
-use crate::config::project_source_context::ProjectSourceContext;
-use crate::config::{checkout_fs, project_source};
+use crate::checkout_fs;
+use crate::project_source_context::ProjectSourceContext;
+use cairn_config::project_source;
 
 pub(crate) mod retention;
 

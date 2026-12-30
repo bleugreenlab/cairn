@@ -1,7 +1,8 @@
 use super::*;
 use cairn_common::executor_protocol::RemotePlatform;
 use cairn_config::fleet::MachineServicesConfig;
-use cairn_fleet::project_services::machine::{facade_for, MachineSource, McpToolDef};
+use cairn_config::mcp_tools::McpToolDef;
+use cairn_fleet::project_services::machine::{facade_for, MachineSource};
 
 #[doc(hidden)]
 pub fn attached_machines(orch: &Orchestrator) -> Vec<MachineView> {

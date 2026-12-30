@@ -65,7 +65,7 @@ impl ServiceSourceHost for Orchestrator {
         let db = cairn_core_base::routing::owning_db_for_project(&self.db, project_id)
             .await
             .map_err(|error| error.to_string())?;
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &self.config_dir,
             project_id,
@@ -682,7 +682,7 @@ impl cairn_fleet::project_services::sources::ServiceStartupHost for Orchestrator
         let db = cairn_core_base::routing::owning_db_for_project(&self.db, project_id)
             .await
             .map_err(|error| error.to_string())?;
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &self.config_dir,
             project_id,

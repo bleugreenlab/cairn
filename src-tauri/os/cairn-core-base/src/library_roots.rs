@@ -2,10 +2,10 @@ use std::path::Path;
 
 use cairn_config::library::LibraryRoots;
 
-use super::project_source_context::ProjectSourceContext;
-use cairn_core_base::storage::{run_db_blocking, LocalDb};
+use crate::project_source_context::ProjectSourceContext;
+use crate::storage::{run_db_blocking, LocalDb};
 
-pub(crate) mod recipe_files;
+pub mod recipe_files;
 mod recorded;
 #[cfg(any(test, feature = "test-utils"))]
 pub use recorded::{take_view_stats, LibraryViewStats};
@@ -17,10 +17,7 @@ pub fn roots(config_dir: &Path, ctx: Option<&ProjectSourceContext>) -> LibraryRo
     }
 }
 
-pub(crate) fn trust_inspection_roots(
-    config_dir: &Path,
-    ctx: &ProjectSourceContext,
-) -> LibraryRoots {
+pub fn trust_inspection_roots(config_dir: &Path, ctx: &ProjectSourceContext) -> LibraryRoots {
     project_roots(config_dir, ctx, true)
 }
 
@@ -82,39 +79,36 @@ pub async fn contextual_packages(
     db: &LocalDb,
     config_dir: &Path,
     ctx: Option<&ProjectSourceContext>,
-) -> Result<super::contextual_packages::ContextualPackagesConfig, String> {
+) -> Result<cairn_config::contextual_packages::ContextualPackagesConfig, String> {
     let settings = ctx
         .map(|ctx| ctx.live_config(config_dir)?.settings_in_force())
         .transpose()?;
     let mut policy = contextual_policy(settings.as_ref());
     if let Some(ctx) = ctx {
-        crate::config_disables::queries::apply_contextual_disables(
-            db,
-            &ctx.project_id,
-            &mut policy,
-        )
-        .await?;
+        crate::config_disables::apply_contextual_disables(db, &ctx.project_id, &mut policy).await?;
     }
     Ok(policy)
 }
 
 pub fn contextual_policy(
     settings: Option<&cairn_config::project_settings::ProjectSettingsFile>,
-) -> super::contextual_packages::ContextualPackagesConfig {
+) -> cairn_config::contextual_packages::ContextualPackagesConfig {
     settings
         .and_then(|settings| settings.contextual_packages.clone())
         .unwrap_or_default()
         .with_pack_ownership()
 }
 
-pub(crate) use recorded::retention::{
+#[doc(hidden)]
+pub use recorded::retention::sweep_with_age;
+pub use recorded::retention::{
     acquire as acquire_recorded_view, recorded_package, sweep as sweep_recorded_views,
+    RecordedPackage,
 };
 
 pub fn refuse_store_view_path(config_dir: &Path, path: &Path) -> Result<(), String> {
-    if path.starts_with(cairn_core_base::project_config_store::views_root(
-        config_dir,
-    )) || path.starts_with(recorded::views_root(config_dir))
+    if path.starts_with(crate::project_config_store::views_root(config_dir))
+        || path.starts_with(recorded::views_root(config_dir))
     {
         return Err(format!(
             "{} is part of a committed project config store view, which this save cannot write directly. Edit the definition through a library write, which records an attributed store commit. Nothing was changed.",

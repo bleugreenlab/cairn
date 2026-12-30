@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::machine_services::MachineServiceSnapshot;
-use super::project_source_context::ProjectSourceContext;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 pub trait McpServerConfigExt {
     fn brokered(
@@ -248,7 +248,7 @@ pub fn resolve_mcp_server_entries(
             } else if let Some(pack_id) = &entry.pack_id {
                 if let Some(reason) = entry
                     .config
-                    .readiness(&super::secrets::credential_key(&name, None))
+                    .readiness(&cairn_config::mcp_servers::credential_key(&name, None))
                 {
                     log::debug!(
                         "Withholding MCP server `{name}` from connections: provided by pack `{pack_id}` and not ready ({})",
@@ -427,7 +427,7 @@ pub fn workspace_mcp_entries(
         } else {
             entry
                 .config
-                .readiness(&super::secrets::credential_key(&name, None))
+                .readiness(&cairn_config::mcp_servers::credential_key(&name, None))
         };
         let setup = match &not_ready {
             Some(NotReady::MissingVars { vars }) => entry.requirements(vars),
@@ -537,7 +537,7 @@ pub fn delete_workspace_mcp_shadow(config_dir: &Path, name: &str) -> Result<(), 
 
 pub fn upsert_project_mcp_server(
     orch: &crate::orchestrator::Orchestrator,
-    project: &super::project_source_context::ProjectSourceContext,
+    project: &cairn_core_base::project_source_context::ProjectSourceContext,
     principal: Option<&cairn_common::identity::PrincipalRef>,
     name: &str,
     config: &McpServerConfig,
@@ -552,7 +552,7 @@ pub fn upsert_project_mcp_server(
 
 pub fn delete_project_mcp_server(
     orch: &crate::orchestrator::Orchestrator,
-    project: &super::project_source_context::ProjectSourceContext,
+    project: &cairn_core_base::project_source_context::ProjectSourceContext,
     principal: Option<&cairn_common::identity::PrincipalRef>,
     name: &str,
 ) -> Result<(), String> {
@@ -566,7 +566,7 @@ pub fn delete_project_mcp_server(
 
 fn publish_workspace_mcp_servers(
     orch: &crate::orchestrator::Orchestrator,
-    project: &super::project_source_context::ProjectSourceContext,
+    project: &cairn_core_base::project_source_context::ProjectSourceContext,
     principal: Option<&cairn_common::identity::PrincipalRef>,
     edit: impl FnOnce(&mut HashMap<String, McpServerConfig>),
 ) -> Result<(), String> {
@@ -592,7 +592,8 @@ fn upsert_in_tree_mcp_server(
     name: &str,
     config: &McpServerConfig,
 ) -> Result<(), String> {
-    if let Some(staged) = super::operator_save::staged_settings_checkout(config_dir, project, None)?
+    if let Some(staged) =
+        cairn_core_base::operator_save::staged_settings_checkout(config_dir, project, None)?
     {
         let path = super::project_source::live_config_path(&staged);
         return upsert_mcp_server_in_file(&path, PROJECT_HEADER, name, config);
@@ -615,7 +616,8 @@ fn delete_in_tree_mcp_server(
     project: &ProjectSourceContext,
     name: &str,
 ) -> Result<(), String> {
-    if let Some(staged) = super::operator_save::staged_settings_checkout(config_dir, project, None)?
+    if let Some(staged) =
+        cairn_core_base::operator_save::staged_settings_checkout(config_dir, project, None)?
     {
         let path = super::project_source::live_config_path(&staged);
         return delete_mcp_server_from_file(&path, PROJECT_HEADER, name);
@@ -687,8 +689,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn in_tree(checkout: &Path) -> super::super::project_source_context::ProjectSourceContext {
-        super::super::project_source_context::ProjectSourceContext {
+    fn in_tree(checkout: &Path) -> cairn_core_base::project_source_context::ProjectSourceContext {
+        cairn_core_base::project_source_context::ProjectSourceContext {
             project_id: "p".into(),
             project_key: "demo".into(),
             checkout: checkout.to_path_buf(),
@@ -920,9 +922,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn workspace_mcp_writes_and_model_overlay_follow_the_store() {
-        use crate::config::project_source_context::ProjectSourceContext;
         use cairn_common::identity::PrincipalRef;
         use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
+        use cairn_core_base::project_source_context::ProjectSourceContext;
 
         let fixture = crate::projects::default_branch::testing::unversioned_fixture().await;
         let orch = &fixture.orch;

@@ -1,12 +1,13 @@
 use super::{agent, fixture, git, operator, Fixture, PROJECT};
+use cairn_config::skills::resolve_skill;
 use cairn_core::config::{
     agents::{find_agent_in, resolve_agent},
     library::{LibraryKind, LibraryRoots, Origin, ResolveError},
-    library_index, library_roots,
-    skills::resolve_skill,
+    library_index,
 };
 use cairn_core::projects::library_trust::trust;
 use cairn_core_base::jj;
+use cairn_core_base::library_roots;
 use std::fs;
 use std::path::Path;
 
@@ -242,7 +243,7 @@ async fn a_linked_kind_folder_refuses_only_that_kind() {
     let library = roots(&project.fx).await;
     assert!(resolve_agent(&library, "helper").is_ok());
     let index = library_index(&library);
-    let rows = cairn_core::config::skills::list_skill_rows(&library).unwrap();
+    let rows = cairn_config::skills::list_skill_rows(&library).unwrap();
     for name in ["mine", "packed"] {
         assert!(resolve_skill(&library, name).is_err());
         assert!(!index.contains_key(&(LibraryKind::Skill, name.into())));

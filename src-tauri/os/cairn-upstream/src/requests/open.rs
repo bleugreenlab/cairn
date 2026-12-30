@@ -199,7 +199,7 @@ pub async fn policy_snapshot(
     ),
     String,
 > {
-    use cairn_core::config::project_source_context::ProjectSourceContext;
+    use cairn_core_base::project_source_context::ProjectSourceContext;
     let config = std::sync::Arc::new(
         match revision {
             Some(revision) => {

@@ -17,8 +17,8 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_core_base::merge_requests::context::MergeMrContext;
 
 use cairn_core::config::project_source::{resolve as resolve_project_config, Revision};
-use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::config::tree_readers::JjStoreTree;
+use cairn_core_base::project_source_context::ProjectSourceContext;
+use cairn_core_base::tree_readers::JjStoreTree;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BaseGateConfig {

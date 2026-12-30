@@ -1,13 +1,13 @@
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
 use cairn_common::ids;
 use cairn_config::library::LibraryRoots;
+use cairn_core_base::library_roots;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_models::types::catalog::VerbKind;
 use std::sync::Arc;
 
 use crate::models::Continuity;
 
-use crate::config::{agents as config_agents, skills as config_skills, ConfigResult};
+use crate::config::{agents as config_agents, ConfigResult};
 use crate::execution::canonical;
 use crate::execution::model_selection::{ResolvedConstraints, SelectionRecord, SelectionRefusal};
 use crate::execution::Initiator;
@@ -18,6 +18,7 @@ use crate::models::{
 };
 use crate::orchestrator::Orchestrator;
 use cairn_config::allotment::AllotmentEntry;
+use cairn_config::skills as config_skills;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use serde::Serialize;

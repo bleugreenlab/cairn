@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 
 use cairn_core::internal::resource_support::library_listing::render_collection;
 
-use cairn_core::config::library_roots;
-use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::config::skills::FileSkill;
-use cairn_core::config::{skills as config_skills, ConfigResult};
+use cairn_config::skills as config_skills;
+use cairn_config::skills::FileSkill;
+use cairn_core::config::ConfigResult;
 use cairn_core::internal::authorization::protected::read_guard;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::library_roots;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_sandbox::read_guard::ReadGuard;
 use cairn_uri::{build_project_skill_uri, build_skill_uri, CairnResource};
 
@@ -317,7 +318,7 @@ async fn pinned_skill_for_request(
     if explicit_project.is_some_and(|project| !project.eq_ignore_ascii_case(&ctx.project_key)) {
         return Ok(None);
     }
-    config_skills::pinned_skill_for_job(&db, &ctx.job_id, skill_id).await
+    cairn_core::execution::jobs::snapshots::pinned_skill_for_job(&db, &ctx.job_id, skill_id).await
 }
 
 pub async fn read_skill(

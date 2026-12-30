@@ -1,22 +1,22 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use cairn_core_base::jj::{self, ObjectReader};
+use crate::jj::{self, ObjectReader};
 
-use crate::config::checkout_fs::{self, PathError};
-use crate::config::project_source;
-use crate::config::project_source_context::ProjectSourceContext;
+use crate::checkout_fs::{self, PathError};
+use crate::project_source_context::ProjectSourceContext;
+use cairn_config::project_source;
 
 use super::recorded;
 
-pub(crate) const DIR: &str = "recipes";
+pub const DIR: &str = "recipes";
 
-pub(crate) struct RecipeFile {
+pub struct RecipeFile {
     pub path: String,
     pub text: Option<String>,
 }
 
-pub(crate) fn in_project(
+pub fn in_project(
     config_dir: &Path,
     ctx: &ProjectSourceContext,
     read: bool,
@@ -86,12 +86,7 @@ fn committed(objects: &ObjectReader, tree: &str, read: bool) -> Result<Vec<Recip
         .collect())
 }
 
-pub(crate) fn on_disk(
-    root: &Path,
-    rel: &str,
-    shown: &str,
-    read: bool,
-) -> Result<Vec<RecipeFile>, String> {
+pub fn on_disk(root: &Path, rel: &str, shown: &str, read: bool) -> Result<Vec<RecipeFile>, String> {
     let failed = |error: String| format!("Cannot inspect {}: {error}", root.display());
     let folder = match checkout_fs::folder(root, rel) {
         Ok(Some(folder)) => folder,

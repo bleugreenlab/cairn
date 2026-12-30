@@ -1,7 +1,7 @@
 use super::*;
 use crate::actions::default_landing::land_on_default;
-use cairn_core::config::operator_save;
-use cairn_core::config::project_source_context::ProjectSourceContext;
+use cairn_core_base::operator_save;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -773,12 +773,12 @@ async fn an_untracked_config_edited_during_the_landing_keeps_the_operators_bytes
     let mine = "defaultBranch: main\n# OPERATOR-EDIT-DURING-LANDING\n";
     {
         let repo = repo.clone();
-        cairn_core::config::operator_save::before_landing::set(move || {
+        cairn_core_base::operator_save::before_landing::set(move || {
             std::fs::write(repo.join(".cairn/config.yaml"), mine).unwrap();
         });
     }
     let saved = save_setup(&fx, "bun install").await;
-    cairn_core::config::operator_save::before_landing::clear();
+    cairn_core_base::operator_save::before_landing::clear();
     let receipt = saved.expect("the commit lands").unwrap();
     let commit = receipt.commit.clone().expect("committed");
     assert_eq!(
@@ -821,7 +821,7 @@ async fn an_ignored_file_written_during_the_landing_is_left_as_it_is() {
     let repo = fx._proj.path().to_path_buf();
     {
         let repo = repo.clone();
-        cairn_core::config::operator_save::before_landing::set(move || {
+        cairn_core_base::operator_save::before_landing::set(move || {
             std::fs::create_dir_all(repo.join(".cairn/agents")).unwrap();
             std::fs::write(repo.join(".cairn/agents/local.md"), "operator's\n").unwrap();
         });
@@ -832,7 +832,7 @@ async fn an_ignored_file_written_during_the_landing_is_left_as_it_is() {
         std::fs::write(staged.join(".cairn/agents/local.md"), "settings'\n").unwrap();
     })
     .await;
-    cairn_core::config::operator_save::before_landing::clear();
+    cairn_core_base::operator_save::before_landing::clear();
     let receipt = saved.expect("the config lands").unwrap();
     assert!(receipt.commit.is_some(), "{receipt:?}");
     assert_eq!(

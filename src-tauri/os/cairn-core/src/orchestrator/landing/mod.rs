@@ -28,7 +28,7 @@ use crate::config::project_settings::{
 };
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
-use crate::config::tree_readers::JjStoreTree;
+use cairn_core_base::tree_readers::JjStoreTree;
 
 struct CompiledRule {
     globs: Vec<GlobMatcher>,

@@ -84,7 +84,7 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
     };
     in_force(
         LibraryKind::Skill,
-        cairn_core::config::skills::list_skill_rows(roots),
+        cairn_config::skills::list_skill_rows(roots),
         |skill| {
             (
                 titled(&skill.name, &skill.description),
@@ -120,7 +120,7 @@ fn definitions(roots: &LibraryRoots) -> Vec<Definition> {
     );
     in_force(
         LibraryKind::Workflow,
-        cairn_core::config::workflows::list_workflow_rows(roots),
+        cairn_config::workflows::list_workflow_rows(roots),
         |workflow| {
             (
                 titled(&workflow.name, &workflow.description),
@@ -182,8 +182,7 @@ pub fn stamp(roots: &LibraryRoots) -> String {
 }
 
 async fn roots_for(db: &LocalDb, config_dir: &Path, scope: &str) -> Result<LibraryRoots, String> {
-    cairn_core::config::library_roots::load(db, config_dir, (!scope.is_empty()).then_some(scope))
-        .await
+    cairn_core_base::library_roots::load(db, config_dir, (!scope.is_empty()).then_some(scope)).await
 }
 
 async fn every_scope(db: &LocalDb) -> DbResult<Vec<String>> {

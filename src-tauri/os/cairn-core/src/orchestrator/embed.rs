@@ -349,7 +349,7 @@ impl cairn_embeddings::resources::ResourceSource for Orchestrator {
     }
 
     fn skills(&self) -> Vec<cairn_embeddings::resources::ResourceTarget> {
-        crate::config::skills::list_skills(&LibraryRoots::workspace(&self.config_dir))
+        cairn_config::skills::list_skills(&LibraryRoots::workspace(&self.config_dir))
             .unwrap_or_default()
             .into_iter()
             .filter_map(|skill| match skill {

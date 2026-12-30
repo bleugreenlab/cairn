@@ -97,13 +97,13 @@ impl ConfigResource for AgentResource {
         file: &Self::File,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String> {
-        crate::config::operator_save::with_agent_fence_gate(|gate| {
+        cairn_core_base::operator_save::with_agent_fence_gate(|gate| {
             config_agents::save_agent(roots, file, layer, gate)
         })
     }
 
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
-        crate::config::operator_save::with_agent_fence_gate(|gate| {
+        cairn_core_base::operator_save::with_agent_fence_gate(|gate| {
             config_agents::delete_agent(roots, id, Some(&scope_origin(roots)), gate)
         })
     }

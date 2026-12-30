@@ -1113,7 +1113,7 @@ pub async fn failed_lane_lines(
     let Ok(Some((project_id, Some(branch)))) = found else {
         return Vec::new();
     };
-    let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let Ok(context) = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &project_id,
@@ -1136,7 +1136,7 @@ pub async fn failed_lane_lines(
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let contracts = tokio::task::spawn_blocking(move || {
         use crate::config::project_source::{resolve, Revision};
-        use crate::config::tree_readers::JjStoreTree;
+        use cairn_core_base::tree_readers::JjStoreTree;
 
         sources
             .into_iter()
@@ -2127,7 +2127,7 @@ impl RegenerationRunner for FleetRunner {
 }
 
 async fn regeneration_refusal(db: &LocalDb, home: &Path, project_id: &str) -> Option<String> {
-    let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
+    let config = match cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db, home, project_id,
     )
     .await
@@ -2455,7 +2455,7 @@ async fn placement_platforms(
     let Some(lane) = rule.lane.clone() else {
         return Ok(Vec::new());
     };
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
         project_id,
@@ -2483,7 +2483,7 @@ fn checks_at(
         source,
         crate::config::project_source::Revision::At {
             commit,
-            reader: &crate::config::tree_readers::JjStoreTree { jj, store },
+            reader: &cairn_core_base::tree_readers::JjStoreTree { jj, store },
         },
     )
     .map_err(|error| error.to_string())?;

@@ -329,8 +329,7 @@ fn a_removed_item_stays_removed_while_its_pack_keeps_updating() {
     sync_workspace_packs(&git, &fs, &resources, &repo, "1.0.0").unwrap();
     cairn_core::config::mcp_servers::delete_workspace_mcp_server(&repo, "matlab").unwrap();
     assert!(!pack::mcp::load_pack_mcp_servers(&repo).contains_key("matlab"));
-    cairn_core::config::skills::delete_skill(&LibraryRoots::workspace(&repo), "example", None)
-        .unwrap();
+    cairn_config::skills::delete_skill(&LibraryRoots::workspace(&repo), "example", None).unwrap();
 
     write(
         &source_pack(&resources, "core").join("agents/explore.md"),
@@ -345,14 +344,14 @@ fn a_removed_item_stays_removed_while_its_pack_keeps_updating() {
         .prompt
         .contains("updated agent"));
     assert!(!pack::mcp::load_pack_mcp_servers(&repo).contains_key("matlab"));
-    assert!(cairn_core::config::skills::get_skill(&roots, "example")
+    assert!(cairn_config::skills::get_skill(&roots, "example")
         .unwrap()
         .is_none());
     assert!(
         repo.join("packs/core/skills/example/SKILL.md").exists(),
         "a removed item stays staged so restoring it is only the record"
     );
-    assert!(cairn_core::config::skills::get_skill(&roots, "matlab")
+    assert!(cairn_config::skills::get_skill(&roots, "matlab")
         .unwrap()
         .is_some());
 
@@ -360,7 +359,7 @@ fn a_removed_item_stays_removed_while_its_pack_keeps_updating() {
     pack_lock::restore_removed_items(&fs, &repo, "matlab").unwrap();
     sync_one_pack(&git, &fs, &resources, &repo, "matlab").unwrap();
     let roots = LibraryRoots::workspace(&repo);
-    assert!(cairn_core::config::skills::get_skill(&roots, "example")
+    assert!(cairn_config::skills::get_skill(&roots, "example")
         .unwrap()
         .is_some());
     assert!(pack::mcp::load_pack_mcp_servers(&repo).contains_key("matlab"));
@@ -522,7 +521,7 @@ fn a_packed_workflow_lists_updates_in_place_and_yields_to_yours() {
 
     sync_workspace_packs(&git, &fs, &resources, &repo, "1.0.0").unwrap();
     let roots = LibraryRoots::workspace(&repo);
-    let listed = cairn_core::config::workflows::list_workflow_rows(&roots).unwrap();
+    let listed = cairn_config::workflows::list_workflow_rows(&roots).unwrap();
     assert!(listed
         .iter()
         .any(|row| row.name == "fan-out" && row.origin == Origin::Pack { id: "core".into() }));
@@ -546,7 +545,7 @@ fn a_packed_workflow_lists_updates_in_place_and_yields_to_yours() {
         "// mine\n"
     );
     let resolved =
-        cairn_core::config::workflows::resolve_workflow(&LibraryRoots::workspace(&repo), "fan-out")
+        cairn_config::workflows::resolve_workflow(&LibraryRoots::workspace(&repo), "fan-out")
             .unwrap();
     assert_eq!(resolved.origin, Origin::Workspace);
     let _ = LibraryKind::Workflow;

@@ -616,8 +616,8 @@ async fn reconcile_startup_default_branch(
     db: &LocalDb,
     project_id: &str,
 ) -> Result<(), String> {
-    use crate::config::project_source_context::ProjectSourceContext;
     use crate::orchestrator::{BatchAdmission, StoreLockClass, STORE_LOCK_TIMEOUT};
+    use cairn_core_base::project_source_context::ProjectSourceContext;
 
     let context = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &context.checkout);
@@ -684,7 +684,7 @@ pub(crate) async fn announce_recorded_settings(
     project_id: &str,
     guard: &crate::orchestrator::JjStoreGuard,
 ) {
-    let context = match crate::config::project_source_context::ProjectSourceContext::load_in(
+    let context = match cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
         project_id,
@@ -717,7 +717,7 @@ pub(crate) async fn announce_recorded_settings(
 }
 
 pub fn validate_recorded_default_target(
-    context: &crate::config::project_source_context::ProjectSourceContext,
+    context: &cairn_core_base::project_source_context::ProjectSourceContext,
     home: &Path,
     target: &str,
 ) -> Result<(), String> {
@@ -736,7 +736,7 @@ pub fn validate_recorded_default_target(
 }
 
 pub fn recorded_default_branch_refusal(
-    context: &crate::config::project_source_context::ProjectSourceContext,
+    context: &cairn_core_base::project_source_context::ProjectSourceContext,
     home: &Path,
     settings: &crate::config::project_settings::ProjectSettingsFile,
 ) -> Option<String> {
@@ -749,7 +749,7 @@ pub fn recorded_default_branch_refusal(
 }
 
 fn recorded_default_branch_target(
-    context: &crate::config::project_source_context::ProjectSourceContext,
+    context: &cairn_core_base::project_source_context::ProjectSourceContext,
     home: &Path,
     target: &str,
 ) -> Result<Option<String>, String> {
@@ -771,7 +771,7 @@ pub async fn reconcile_recorded_default_branch(
     guard: &crate::orchestrator::JjStoreGuard,
 ) {
     let result = async {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             db,
             &orch.config_dir,
             project_id,
@@ -808,7 +808,7 @@ pub async fn reconcile_recorded_default_branch(
 async fn compare_and_set_default_branch(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
-    context: &crate::config::project_source_context::ProjectSourceContext,
+    context: &cairn_core_base::project_source_context::ProjectSourceContext,
     guard: &crate::orchestrator::JjStoreGuard,
     target: &str,
 ) -> Result<bool, String> {
@@ -1081,7 +1081,7 @@ mod tests {
         record("next");
         git_stdout(&publisher, &["switch", "-q", "release"]);
         publish("release", "defaultBranch: next\n");
-        let stale = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let stale = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             db,
             &orch.config_dir,
             "p",

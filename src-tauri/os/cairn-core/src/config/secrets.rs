@@ -1,5 +1,5 @@
-use std::path::Path;
-
+pub(crate) use cairn_config::mcp_servers::credential_key;
+use cairn_config::mcp_servers::PROJECT_CREDENTIAL_PREFIX as PROJECT_PREFIX;
 use cairn_packs::server_config::CredentialGeneration;
 use cairn_secret_store::lease::DEFAULT_LEASE_WAIT;
 use cairn_secret_store::{
@@ -14,16 +14,8 @@ pub(crate) const VALUE_FIELD: &str = "value";
 pub(crate) const STATIC_GROUPS: &str = "mcp-static/";
 pub(crate) const OAUTH_GROUPS: &str = "mcp-oauth/";
 
-const PROJECT_PREFIX: &str = "project/";
 const PACK_PREFIX: &str = "pack:";
 const CHANNEL_PREFIX: &str = "channel/";
-
-pub fn credential_key(server: &str, project_path: Option<&Path>) -> String {
-    match project_path {
-        Some(path) => format!("{PROJECT_PREFIX}{}/{server}", path.to_string_lossy()),
-        None => server.to_string(),
-    }
-}
 
 pub(crate) fn server_of_credential_key(key: &str) -> &str {
     key.rsplit('/').next().unwrap_or(key)
@@ -265,6 +257,7 @@ pub fn establish_static_witness(server: &str) -> StaticWitness {
 mod tests {
     use super::*;
     use crate::security::secret_store::open_for_test;
+    use std::path::Path;
 
     fn stable(server: &str) -> CredentialGeneration {
         match static_witness(server) {

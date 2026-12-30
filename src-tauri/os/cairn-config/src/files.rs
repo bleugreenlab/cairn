@@ -209,3 +209,7 @@ pub fn id_from_path(path: &std::path::Path) -> Option<String> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
 }
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod tests;

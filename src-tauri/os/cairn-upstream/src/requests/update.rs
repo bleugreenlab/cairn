@@ -377,7 +377,7 @@ async fn identifier_rules(
 ) -> Result<Vec<(String, IdentifierRule)>, String> {
     let db = super::db(orch, filing).await?;
     let config = std::sync::Arc::new(
-        cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+        cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &orch.config_dir,
             &filing.project_id,

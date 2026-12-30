@@ -71,7 +71,7 @@ async fn project_key(orch: &Orchestrator, project_id: &str) -> String {
     let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await else {
         return "This project".to_string();
     };
-    crate::config::project_source_context::ProjectSourceContext::load_in(
+    cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         project_id,

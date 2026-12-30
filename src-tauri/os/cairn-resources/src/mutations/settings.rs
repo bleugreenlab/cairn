@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use cairn_common::contract::mutation_spec;
-use cairn_core::config::keybinds::KeySequence;
+use cairn_config::keybinds::KeySequence;
 use cairn_core::config::settings;
 use cairn_core::internal::callback::types::ChangeMode;
 use cairn_core::internal::orchestrator::Orchestrator;

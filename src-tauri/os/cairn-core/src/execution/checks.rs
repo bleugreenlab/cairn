@@ -1087,7 +1087,7 @@ pub mod host_ended_compile_specimens;
 pub(crate) mod git_credential_fetch_specimens;
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
-use crate::config::tree_readers::ObjectRepoTree;
+use cairn_core_base::tree_readers::ObjectRepoTree;
 
 pub(crate) async fn seal_workspace_command(
     orch: &Orchestrator,
@@ -1096,7 +1096,7 @@ pub(crate) async fn seal_workspace_command(
     object_repository: &Path,
     commit: &str,
 ) -> Result<Option<cairn_common::executor_protocol::WorkspaceCheckConfig>, String> {
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
         project_id,
@@ -1244,7 +1244,7 @@ pub async fn load_checks_contract_at_commit_detailed(
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
     Box::pin(async move {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             db, home, project_id,
         )
         .await
@@ -1271,7 +1271,7 @@ pub async fn load_checks_contract_at_revision(
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
     Box::pin(async move {
         let context =
-            crate::config::project_source_context::ProjectSourceContext::load_at_revision(
+            cairn_core_base::project_source_context::ProjectSourceContext::load_at_revision(
                 db, home, project_id, revision,
             )
             .await
@@ -1295,7 +1295,7 @@ pub(crate) async fn load_write_cadence_checks_contract(
     commit: &str,
 ) -> Result<Option<CommitChecksContract>, CommitChecksContractError> {
     Box::pin(async move {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             db, home, project_id,
         )
         .await

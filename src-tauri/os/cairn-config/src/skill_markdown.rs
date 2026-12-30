@@ -1,4 +1,4 @@
-use crate::models::slugify;
+use cairn_domain::slugify;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -215,7 +215,7 @@ pub fn parse_skill_markdown(content: &str) -> Result<ParsedSkill, String> {
 
     let mut frontmatter: SkillFrontmatter = serde_yaml::from_str(frontmatter_str)
         .map_err(|e| format!("Failed to parse frontmatter: {}", e))?;
-    crate::config::contextual_packages::normalize_bundles(&mut frontmatter.bundles)?;
+    crate::contextual_packages::normalize_bundles(&mut frontmatter.bundles)?;
 
     if frontmatter.name.is_empty() {
         return Err("Skill name cannot be empty".to_string());

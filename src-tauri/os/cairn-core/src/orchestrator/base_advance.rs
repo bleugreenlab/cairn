@@ -1179,7 +1179,7 @@ pub async fn compare_replayed_patch_bounded(
     before: String,
     after: String,
     dest: String,
-    config: Option<std::sync::Arc<crate::config::project_source_context::ProjectSourceContext>>,
+    config: Option<std::sync::Arc<cairn_core_base::project_source_context::ProjectSourceContext>>,
     budget: std::time::Duration,
 ) -> ReplayComparison {
     read_replayed_patch_bounded(jj, store, before, after, dest, config, budget)
@@ -1193,7 +1193,7 @@ pub(crate) async fn read_replayed_patch_bounded(
     before: String,
     after: String,
     dest: String,
-    config: Option<std::sync::Arc<crate::config::project_source_context::ProjectSourceContext>>,
+    config: Option<std::sync::Arc<cairn_core_base::project_source_context::ProjectSourceContext>>,
     budget: std::time::Duration,
 ) -> (ReplayComparison, Option<String>) {
     let jj = jj.with_operation_budget(budget);
@@ -5001,7 +5001,7 @@ pub async fn load_project_default_branch(
     };
     let config = match repo_path.filter(|path| !path.trim().is_empty()) {
         Some(_) => Some(
-            crate::config::project_source_context::ProjectSourceContext::load_in(
+            cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                 db, home, project_id,
             )
             .await?,

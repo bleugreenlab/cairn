@@ -1881,7 +1881,7 @@ pub async fn build_prospect(
             cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
                 .await
                 .map_err(|error| error.to_string())?;
-        crate::config::project_source_context::ProjectSourceContext::load_in(
+        cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &orch.config_dir,
             &merge_context.project_id,

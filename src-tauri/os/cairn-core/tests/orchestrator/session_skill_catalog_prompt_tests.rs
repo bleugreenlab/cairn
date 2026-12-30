@@ -1,5 +1,5 @@
 use cairn_config::library::LibraryRoots;
-use cairn_core::config::skills::contextual_skill_groups;
+use cairn_config::skills::contextual_skill_groups;
 use cairn_core::internal::orchestrator::session::render_skill_catalog;
 use std::collections::HashSet;
 

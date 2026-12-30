@@ -113,7 +113,7 @@ pub async fn declared_checks(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         project_id,

@@ -10,9 +10,9 @@ use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
 
 use cairn_common::identity::PrincipalRef;
 
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::ConfigResult;
+use cairn_core_base::library_roots;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::storage::{run_db_blocking, RowExt};
 
 use super::config_store_write::{ProjectWrite, StoreStaging};
@@ -663,7 +663,7 @@ pub(crate) fn update_config<R: ConfigResource>(
         (true, Some(pid), Some(ProjectWrite::Operator { roots, .. }))
             if target_pid.as_deref() == Some(pid) =>
         {
-            crate::config::operator_save::stage_ignored(&R::package_path(&existing))?;
+            cairn_core_base::operator_save::stage_ignored(&R::package_path(&existing))?;
             restage::<R>(roots, id)?
         }
         (true, Some(pid), _) if target_pid.as_deref() != Some(pid) => {
@@ -718,7 +718,7 @@ pub(crate) fn update_config<R: ConfigResource>(
     )?;
     if existing_is_project {
         library_roots::refuse_store_view_path(&orch.config_dir, &R::primary_path(&existing))?;
-        crate::config::operator_save::ensure_write_allowed(R::primary_path(&existing).parent())?;
+        cairn_core_base::operator_save::ensure_write_allowed(R::primary_path(&existing).parent())?;
     }
     let mut file = R::build_update_file(&existing, input, id, new_origin, scope_changing, now);
     R::prepare_before_save(orch, &mut file, new_project_id.as_deref())?;
@@ -915,7 +915,7 @@ pub(crate) fn delete_config<R: ConfigResource>(
     let layer = scope_origin(roots);
     if let Some(live_roots) = &live_roots {
         if let Some((_, package)) = R::locate(live_roots, &layer, id)? {
-            crate::config::operator_save::stage_ignored(&package)?;
+            cairn_core_base::operator_save::stage_ignored(&package)?;
         }
     }
     let (_, package) = R::locate(roots, &layer, id)?.ok_or_else(|| {
@@ -926,7 +926,7 @@ pub(crate) fn delete_config<R: ConfigResource>(
         )
     })?;
     if layer.is_project() {
-        crate::config::operator_save::ensure_write_allowed(package.parent())?;
+        cairn_core_base::operator_save::ensure_write_allowed(package.parent())?;
     }
     if let Some(changed) = R::delete_file(roots, id)? {
         let message = config_commit_message::<R>("delete", id);
@@ -939,7 +939,7 @@ pub(crate) fn delete_config<R: ConfigResource>(
                     let project_id = project_id.to_owned();
                     let orch = orch.clone();
                     let name = id.to_owned();
-                    crate::config::operator_save::describe_reset(id, move || {
+                    cairn_core_base::operator_save::describe_reset(id, move || {
                         let live_roots = orch.library_roots(Some(&project_id))?;
                         R::get_file(&live_roots, &name)
                             .map(|file| file.as_ref().map(R::file_origin))
@@ -973,7 +973,7 @@ pub(crate) fn migrate_contextual_disables_blocking(
     cache.migrations.fetch_add(1, Ordering::Relaxed);
     let db = &orch.db.local;
     let moved = run_db_blocking(|| {
-        crate::config_disables::migrate_contextual_disables(
+        cairn_core_base::config_disables::migrate_contextual_disables(
             db,
             project_id,
             source,
@@ -1090,7 +1090,7 @@ where
     let mut policy = library_roots::contextual_policy(Some(&settings));
     if origin_commit.is_some() {
         run_db_blocking(|| {
-            crate::config_disables::queries::apply_contextual_disables(
+            cairn_core_base::config_disables::apply_contextual_disables(
                 &orch.db.local,
                 project_id,
                 &mut policy,

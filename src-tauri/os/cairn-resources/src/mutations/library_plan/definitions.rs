@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
+use cairn_config::skill_markdown::{
+    parse_skill_markdown, replace_section_in_prompt, validate_skill_name,
+};
 use cairn_core::agents::{agent_to_markdown, AgentExportData};
 use cairn_core::config::agents::FileAgent;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::models::slugify;
-use cairn_core::skills::{parse_skill_markdown, replace_section_in_prompt, validate_skill_name};
 use serde_json::{json, Value};
 
 use super::super::{payload_str, payload_trimmed_non_empty_str, payload_value};
@@ -291,7 +293,8 @@ pub(super) fn validate_skill_group(
     directory: &str,
     candidate: &str,
 ) -> Result<(), String> {
-    use cairn_core::config::{contextual_packages::*, skills, ConfigResult};
+    use cairn_config::skills;
+    use cairn_core::config::{contextual_packages::*, ConfigResult};
 
     let prefix = cairn_config::project_source::tree_rel("skills/");
     let Some(id) = directory
@@ -358,11 +361,11 @@ fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
         if description.len() > 1024 {
             return Err("payload.description must be 1024 characters or fewer".into());
         }
-        cairn_core::skills::ParsedSkill {
+        cairn_config::skill_markdown::ParsedSkill {
             id: id.to_string(),
             id_generated: false,
             parent: None,
-            name: cairn_core::skills::titlecase_slug(id),
+            name: cairn_config::skill_markdown::titlecase_slug(id),
             description: description.to_string(),
             prompt: payload_str(payload, "prompt", &[])
                 .ok_or("payload.prompt is required")?
@@ -409,8 +412,8 @@ fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
     if let Some(tools) = string_array(payload, "allowedTools")? {
         parsed.allowed_tools = (!tools.is_empty()).then_some(tools);
     }
-    let markdown =
-        cairn_core::skills::skill_to_markdown_spec(cairn_core::skills::SkillExportDataSpec {
+    let markdown = cairn_config::skill_markdown::skill_to_markdown_spec(
+        cairn_config::skill_markdown::SkillExportDataSpec {
             slug: id,
             display_name: &parsed.name,
             parent: parsed.parent.as_deref(),
@@ -418,7 +421,8 @@ fn skill(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
             allowed_tools: parsed.allowed_tools.as_deref(),
             bundles: &parsed.bundles,
             prompt: &parsed.prompt,
-        });
+        },
+    );
     parse_skill_markdown(&markdown)?;
     Ok(markdown)
 }

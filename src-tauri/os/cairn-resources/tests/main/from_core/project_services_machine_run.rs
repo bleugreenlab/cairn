@@ -66,7 +66,7 @@ impl cairn_core::internal::gateway::McpGateway for PlacedCalls {
         _: &str,
         _: &str,
         _: &cairn_core::internal::security::BrokeredMcpConfig,
-    ) -> Result<cairn_core::internal::gateway::McpToolCatalog, String> {
+    ) -> Result<cairn_config::mcp_tools::McpToolCatalog, String> {
         Ok(Default::default())
     }
     async fn list_resources(

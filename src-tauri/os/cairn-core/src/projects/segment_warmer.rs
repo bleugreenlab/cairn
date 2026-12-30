@@ -14,8 +14,8 @@ use cairn_models::types::catalog::{ModelAvailability, VerbKind, INFERENCE_BACKEN
 
 use crate::backends::inference::{packer_endpoints, segments_endpoint};
 use crate::config::project_settings::untrusted_checkout;
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::{inference_route, Orchestrator};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 const FRAME: &str = "inkling-file-v1";
 const PREFERRED_CODEC: &str = "rht_lm_k3v2";

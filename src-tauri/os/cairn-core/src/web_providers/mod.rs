@@ -594,7 +594,7 @@ pub async fn mcp_call(
     let Some(entry) = entries.get(&binding.server) else {
         return Ok(McpOutcome::NotConnected);
     };
-    let key = crate::config::secrets::credential_key(&binding.server, None);
+    let key = cairn_config::mcp_servers::credential_key(&binding.server, None);
     let brokered = entry
         .config
         .brokered(&key, &format!("{label} {noun}"))

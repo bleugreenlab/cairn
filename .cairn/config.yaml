@@ -2173,6 +2173,9 @@ extraInputs:
   rust:cairn-config:
   # project_settings.rs parses the live config.
   - .cairn/config.yaml
+  # build.rs generates its action table from the UI action manifest.
+  - packages/ui/src/actions/definitions.ts
+  - packages/ui/src/actions/types.ts
   rust:cairn-mcp:
   # Watch integration tests share the engine's fixture builders.
   - src-tauri/os/cairn-core/tests/main/common/repo.rs
@@ -2191,12 +2194,9 @@ extraInputs:
   - scripts/executor-wire-paths.json
   # ingress/seal.rs opens the shared relay sealed-v3 interop vectors.
   - fixtures/pq/relay-sealed-v3.json
-  # The check plumbing reads the project config and package scripts;
-  # build.rs generates its action table from the UI action manifest.
+  # The check plumbing reads the project config and package scripts.
   - .cairn/config.yaml
   - package.json
-  - packages/ui/src/actions/definitions.ts
-  - packages/ui/src/actions/types.ts
   # Approvals tests share the runner-route contract with the phone.
   - fixtures/approvals/runner-routes-v2.json
   # Response tests render the text-template cases the frontend shares.

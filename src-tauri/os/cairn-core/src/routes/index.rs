@@ -1,5 +1,5 @@
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
+use cairn_core_base::library_roots;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

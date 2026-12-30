@@ -15,11 +15,11 @@ use tokio::sync::Semaphore;
 
 use crate::config::project_settings::{parse_project_settings, untrusted_checkout};
 use crate::config::project_source::{resolve, Revision};
-use crate::config::project_source_context::ProjectSourceContext;
-use crate::config::tree_readers::ObjectRepoTree;
 use crate::models::decision::DecisionFailure;
 use crate::orchestrator::Orchestrator;
 use crate::runs::branch::BranchResolution;
+use cairn_core_base::project_source_context::ProjectSourceContext;
+use cairn_core_base::tree_readers::ObjectRepoTree;
 
 use super::RunContext;
 

@@ -743,7 +743,7 @@ pub(super) async fn refuse_items_under_unreadable_config(
         let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
             .await
             .map_err(|error| format!("Cannot resolve check project database: {error}"))?;
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &orch.config_dir,
             project_id,

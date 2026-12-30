@@ -954,7 +954,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
     }
 
     output.push_str("## References\n\n");
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
         &project_id,
@@ -1824,7 +1824,7 @@ pub(super) async fn read_project_references(
     let lookup = cairn_uri::canonical_project(project_key);
     let db = orch.db.for_project(project_key).await;
     let project_id = project_id_row(&db, project_key).await?;
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &project_id,
@@ -1861,7 +1861,7 @@ pub(super) async fn read_project_reference(
     let lookup = cairn_uri::canonical_project(project_key);
     let db = orch.db.for_project(project_key).await;
     let project_id = project_id_row(&db, project_key).await?;
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &project_id,
@@ -1992,7 +1992,7 @@ pub(super) async fn read_project_settings(
         };
 
     let repo = std::path::Path::new(&repo_path);
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &routed_db,
         &orch.config_dir,
         &project_id,

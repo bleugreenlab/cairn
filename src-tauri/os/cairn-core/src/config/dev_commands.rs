@@ -5,7 +5,7 @@ pub(crate) async fn live_terminal_commands(
     project_id: &str,
 ) -> Result<Vec<TerminalCommand>, String> {
     let result = async {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &orch.db.local,
             &orch.config_dir,
             project_id,

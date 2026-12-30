@@ -13,8 +13,8 @@ use cairn_common::executor_protocol::{
     RemotePlatform, LOCAL_EXECUTOR_NAME,
 };
 use cairn_config::fleet::{MachineSelection, MachineServiceKey, MachineServicesConfig};
+use cairn_config::mcp_tools::McpToolDef;
 use cairn_packs::server_config::{MachineStateTag, MachineVerdict};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -42,15 +42,6 @@ pub trait PlacedFacade: Send + Sync {
     }
 
     async fn open(&self) -> Result<Box<dyn DuplexIo>, String>;
-}
-
-// WHY: Tool definitions are untrusted external content, not trusted prompt instructions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct McpToolDef {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub input_schema: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

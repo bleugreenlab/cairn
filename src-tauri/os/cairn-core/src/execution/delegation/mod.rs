@@ -169,7 +169,7 @@ pub(crate) fn create_or_reuse_task_packet(
                 let mut matched = std::collections::BTreeSet::new();
                 names.len() == pins.len()
                     && names.iter().all(|name| {
-                        crate::config::skills::matching_pinned_skill_index(
+                        cairn_config::skills::matching_pinned_skill_index(
                             pins.keys().map(String::as_str),
                             name,
                         )

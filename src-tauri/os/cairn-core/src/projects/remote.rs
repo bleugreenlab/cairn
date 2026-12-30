@@ -30,7 +30,7 @@ pub async fn match_project_for_default_branch_push(
     };
 
     let config =
-        crate::config::project_source_context::ProjectSourceContext::load_in(db, home, &project.id)
+        cairn_core_base::project_source_context::ProjectSourceContext::load_in(db, home, &project.id)
             .await
             .map_err(|error| {
                 CairnError::Internal(format!(

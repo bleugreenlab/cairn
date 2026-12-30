@@ -6,10 +6,10 @@ use cairn_common::identity::PrincipalRef;
 use serde::Serialize;
 
 use crate::config::library::{self, ProjectTrust};
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::{project_definitions, ProjectDefinition};
 use cairn_config::project_source::ConfigSourceKind;
 use cairn_core_base::db::DbState;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -355,7 +355,7 @@ pub async fn status(
     project_id: &str,
 ) -> Result<ProjectLibraryStatus, String> {
     if let Some(context) = workspace_context(dbs, config_dir, project_id).await? {
-        let roots = crate::config::library_roots::roots(config_dir, Some(&context));
+        let roots = cairn_core_base::library_roots::roots(config_dir, Some(&context));
         return Ok(ProjectLibraryStatus {
             project_id: project_id.to_string(),
             project_key: context.project_key,
@@ -377,7 +377,7 @@ pub async fn status(
             .await
             .map_err(|e| e.to_string())?;
         let context = ProjectSourceContext::load_in(&db, config_dir, project_id).await?;
-        let roots = crate::config::library_roots::trust_inspection_roots(config_dir, &context);
+        let roots = cairn_core_base::library_roots::trust_inspection_roots(config_dir, &context);
         library_source = roots
             .recorded_project
             .as_ref()

@@ -2,6 +2,18 @@ use std::path::Path;
 
 use cairn_packs::server_config::McpServerConfig;
 
+pub const PROJECT_CREDENTIAL_PREFIX: &str = "project/";
+
+pub fn credential_key(server: &str, project_path: Option<&Path>) -> String {
+    match project_path {
+        Some(path) => format!(
+            "{PROJECT_CREDENTIAL_PREFIX}{}/{server}",
+            path.to_string_lossy()
+        ),
+        None => server.to_string(),
+    }
+}
+
 pub fn upsert_mcp_server_in_file(
     path: &Path,
     header: &str,

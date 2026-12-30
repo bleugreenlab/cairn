@@ -99,7 +99,7 @@ impl WorkflowHost for CoreWorkflowHost {
         db: &LocalDb,
         project_id: &str,
     ) -> Result<cairn_config::library::LibraryRoots, String> {
-        crate::config::library_roots::load_blocking(db, &self.0.config_dir, Some(project_id))
+        cairn_core_base::library_roots::load_blocking(db, &self.0.config_dir, Some(project_id))
     }
     fn resolve_coordinate(&self, repository: &Path, branch: &str) -> Result<String, String> {
         let span = tracing::info_span!(

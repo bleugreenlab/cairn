@@ -31,7 +31,7 @@ pub(super) async fn dispatch(
         let (db, id, _, _) = resolve_project(orch, project)
             .await
             .map_err(|error| build_failure(index, item, error))?;
-        let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &orch.config_dir,
             &id,

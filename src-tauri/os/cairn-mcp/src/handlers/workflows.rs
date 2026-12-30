@@ -1,7 +1,7 @@
 use crate::handlers::run::claim_batch_tool_use_id;
 use crate::handlers::skills_resources::{current_run_source, project_source_by_key};
+use cairn_config::workflows::{get_workflow, WorkflowBranchMode};
 use cairn_core::artifacts::writes::validate_against_schema;
-use cairn_core::config::workflows::{get_workflow, WorkflowBranchMode};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::delegation::{
     spawn_workflow_packets, SpawnWorkflowPacketsInput,
@@ -46,7 +46,7 @@ pub(crate) async fn invoke_workflow(
         },
     };
 
-    let roots = cairn_core::config::library_roots::roots(&orch.config_dir, source.as_ref());
+    let roots = cairn_core_base::library_roots::roots(&orch.config_dir, source.as_ref());
     let workflow = match get_workflow(&roots, &workflow_id) {
         Ok(Some(workflow)) => workflow,
         Ok(None) => return format!("Workflow not found: {workflow_id}"),

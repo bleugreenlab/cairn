@@ -185,8 +185,8 @@ async fn project_agent_writes_are_branch_transactions_and_threads_cannot_publish
 async fn workspace_held_agent_writes_cannot_widen_the_fence_they_cover() {
     use cairn_common::identity::PrincipalRef;
     use cairn_config::library::{test_support, LibraryKind};
-    use cairn_core::config::operator_save;
     use cairn_core::models::{CreateAgentConfig, Fence};
+    use cairn_core_base::operator_save;
     use cairn_core_base::project_config_store::ProjectConfigStore;
 
     let repo = ChangeTestRepo::try_new()

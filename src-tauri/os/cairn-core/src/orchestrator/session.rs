@@ -1707,7 +1707,7 @@ pub fn build_output_artifact_section(
 
 #[doc(hidden)]
 pub fn render_skill_catalog(
-    groups: &crate::config::skills::SkillGroups,
+    groups: &cairn_config::skills::SkillGroups,
     pinned_ids: &std::collections::HashSet<&str>,
 ) -> String {
     let mut rows: Vec<_> = groups.top_level().collect();
@@ -3291,7 +3291,7 @@ fn load_launch_library(
         .map(|project_id| orch.project_source_context(project_id))
         .transpose()?;
     let session_library =
-        crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
+        cairn_core_base::library_roots::roots(&orch.config_dir, project_source.as_ref());
     let mut external_mcp_refused = false;
     let (project_settings, mut config_diagnostic) = match project_source
         .as_ref()
@@ -3318,10 +3318,10 @@ fn load_launch_library(
     };
     let mut contextual_policy = config_diagnostic
         .is_none()
-        .then(|| crate::config::library_roots::contextual_policy(project_settings.as_ref()));
+        .then(|| cairn_core_base::library_roots::contextual_policy(project_settings.as_ref()));
     if let (Some(source), Some(policy)) = (&project_source, &mut contextual_policy) {
         if let Err(error) = run_db_blocking(|| {
-            crate::config_disables::queries::apply_contextual_disables(
+            cairn_core_base::config_disables::apply_contextual_disables(
                 &orch.db.local,
                 &source.project_id,
                 policy,
@@ -3379,7 +3379,7 @@ fn role_prompt_head(
     output_schema: Option<&crate::models::OutputSchemaInfo>,
     execution_id: Option<&str>,
 ) -> Result<String, String> {
-    use crate::config::skills as config_skills;
+    use cairn_config::skills as config_skills;
     let authoring = library.authoring();
     let prompt_pins = db_context
         .job_id

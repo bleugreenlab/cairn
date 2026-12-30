@@ -708,7 +708,7 @@ impl StartSource for StoreStartSource {
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("project {project_id} not found"))?;
-            let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+            let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                 &db,
                 &orch.config_dir,
                 &project_id,
@@ -748,7 +748,7 @@ impl StartSource for StoreStartSource {
                     }
                     Ok(config) => live_at_at(
                         &config.source(),
-                        &crate::config::tree_readers::JjStoreTree {
+                        &cairn_core_base::tree_readers::JjStoreTree {
                             jj: &jj,
                             store: &store_dir,
                         },

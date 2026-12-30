@@ -105,7 +105,8 @@ pub async fn list_action_configs_for_context(
     }
 
     let disabled =
-        crate::config_disables::list_disabled_keys(workspace_db, project_id, "action").await?;
+        cairn_core_base::config_disables::list_disabled_keys(workspace_db, project_id, "action")
+            .await?;
 
     let mut actions: Vec<ActionConfig> = by_name
         .into_values()
@@ -447,7 +448,7 @@ mod tests {
         create_action_config(&db, input("deploy", "echo ws", None))
             .await
             .unwrap();
-        crate::config_disables::disable_config(&db, "p1", "action", "deploy")
+        cairn_core_base::config_disables::disable_config(&db, "p1", "action", "deploy")
             .await
             .unwrap();
 
@@ -503,7 +504,7 @@ mod tests {
         create_action_config(&project_db, input("deploy", "echo proj", Some("p1")))
             .await
             .unwrap();
-        crate::config_disables::disable_config(&workspace_db, "p1", "action", "build")
+        cairn_core_base::config_disables::disable_config(&workspace_db, "p1", "action", "build")
             .await
             .unwrap();
 

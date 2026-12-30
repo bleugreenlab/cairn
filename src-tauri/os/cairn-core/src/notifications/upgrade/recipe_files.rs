@@ -2,9 +2,9 @@ use std::path::Path;
 
 use cairn_core_base::storage::run_db_blocking;
 
-use crate::config::library_roots::recipe_files::{self, RecipeFile};
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::library_roots::recipe_files::{self, RecipeFile};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 const MARKER: &str = "recipe-files-noticed";
 const CATEGORY: &str = "recipe-files";

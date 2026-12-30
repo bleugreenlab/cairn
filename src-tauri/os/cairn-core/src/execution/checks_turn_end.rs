@@ -1,7 +1,7 @@
 use crate::config::project_source::{resolve, Revision};
-use crate::config::tree_readers::JjStoreTree;
 #[doc(hidden)]
 pub use cairn_checks::base_attribution::JobCoords;
+use cairn_core_base::tree_readers::JjStoreTree;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -2420,7 +2420,7 @@ async fn run_turn_end_checks_inner(
     let config_jj = jj.clone();
     let config_repository = logical_repository.clone();
     let config_tip = target_head.clone();
-    let config_context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let config_context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &owning_db,
         &orch.config_dir,
         &coords.project_id,

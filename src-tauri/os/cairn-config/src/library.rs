@@ -1538,6 +1538,14 @@ pub mod trust {
 pub mod test_support {
     use super::*;
 
+    pub fn trusted_roots(config_dir: &Path, project_dir: &Path) -> LibraryRoots {
+        LibraryRoots::workspace(config_dir).with_project(project(
+            project_dir,
+            "demo",
+            ProjectTrust::Trusted,
+        ))
+    }
+
     pub fn project_root(project: &Path) -> PathBuf {
         crate::project_source::library_dir(project)
     }

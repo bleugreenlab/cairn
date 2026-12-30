@@ -9,9 +9,10 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use cairn_config::mcp_tools::McpToolCatalog;
 use cairn_core::execution::jobs::{continue_job_impl, ResumeContext};
 use cairn_core::internal::gateway::{
-    McpCallOutcome, McpGateway, McpResourceDef, McpTaskOutcome, McpToolCallResult, McpToolCatalog,
+    McpCallOutcome, McpGateway, McpResourceDef, McpTaskOutcome, McpToolCallResult,
 };
 use cairn_core_base::services::testing::CapturingEmitter;
 

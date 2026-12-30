@@ -193,7 +193,7 @@ pub(crate) async fn plan(
     if direct {
         return Ok(None);
     }
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &project_id,
@@ -396,9 +396,9 @@ pub(crate) async fn plan(
             let source_issue = super::payload_str(payload, "sourceIssue", &[])
                 .map(str::to_owned)
                 .or_else(|| run.as_ref().and_then(|run| run.issue_key()));
-            let content = cairn_core::config::skills::render_skill_meta(
+            let content = cairn_config::skills::render_skill_meta(
                 old,
-                cairn_core::config::skills::SkillMetaUpdate {
+                cairn_config::skills::SkillMetaUpdate {
                     updated_by: request.run_id.clone(),
                     source_issue,
                     source_run_id: request.run_id.clone(),

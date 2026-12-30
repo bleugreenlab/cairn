@@ -493,7 +493,7 @@ pub(super) async fn read_project_check_results_page(
     let query = parse_query(params, limits)?;
     let db = orch.db.for_project(project).await;
     let project_id = project_id_by_key(&db, project).await?;
-    let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &project_id,
@@ -513,7 +513,7 @@ pub(super) async fn read_project_check_results_page(
                 &context.source(),
                 cairn_core::config::project_source::Revision::At {
                     commit: &resolution.commit_id,
-                    reader: &cairn_core::config::tree_readers::ObjectRepoTree {
+                    reader: &cairn_core_base::tree_readers::ObjectRepoTree {
                         repo: resolution.object_repository_path.clone(),
                     },
                 },

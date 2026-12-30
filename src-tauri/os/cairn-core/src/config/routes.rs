@@ -298,7 +298,10 @@ mod tests {
             );
         }
 
-        let routes = list_routes(&crate::config::trusted_roots(&config, &project)).unwrap();
+        let routes = list_routes(&cairn_config::library::test_support::trusted_roots(
+            &config, &project,
+        ))
+        .unwrap();
         assert_eq!(
             routes.len(),
             SHIPPED.len(),
@@ -323,7 +326,10 @@ mod tests {
         )
         .unwrap();
 
-        let routes = list_routes(&crate::config::trusted_roots(&config, &project)).unwrap();
+        let routes = list_routes(&cairn_config::library::test_support::trusted_roots(
+            &config, &project,
+        ))
+        .unwrap();
         let invalid: Vec<_> = routes
             .iter()
             .filter_map(|route| match route {
@@ -416,7 +422,7 @@ mod tests {
         )
         .unwrap();
 
-        let roots = crate::config::trusted_roots(&config, &project);
+        let roots = cairn_config::library::test_support::trusted_roots(&config, &project);
         let routes = list_project_routes(&roots).unwrap();
         assert_eq!(routes.len(), 1);
         let ConfigResult::Ok(route) = &routes[0].entry else {

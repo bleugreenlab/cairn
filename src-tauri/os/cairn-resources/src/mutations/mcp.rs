@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 
 use cairn_common::authorization::{AuthorityMutation, AuthorityRequest};
+use cairn_config::mcp_tools::{self, ToolScope};
 use cairn_core::config::mcp_servers::{
     self, delete_project_mcp_server, delete_workspace_mcp_server, upsert_project_mcp_server,
     upsert_workspace_mcp_server, McpServerConfig, OAuthServerConfig,
 };
-use cairn_core::config::mcp_tools::{self, ToolScope};
-use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::security::mcp_oauth::store::{self as oauth_store, ProviderRevocation};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::run_context;
 use cairn_uri::{parse_uri, CairnResource};
 
@@ -458,7 +458,7 @@ async fn remove_server(
             || delete_project_mcp_server(orch, project, principal.as_ref(), name),
         ),
     }?;
-    let credential_key = cairn_core::config::secrets::credential_key(name, project_path);
+    let credential_key = cairn_config::mcp_servers::credential_key(name, project_path);
     Ok(oauth_store::sign_out(&credential_key).await)
 }
 
@@ -711,7 +711,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_catalog_withdrawal_fails_the_delete_and_stays_retryable() {
-        use cairn_core::config::mcp_tools::{
+        use cairn_config::mcp_tools::{
             record_catalog, withdrawal_epoch, CatalogCapture, CatalogContext, CatalogOrigin,
         };
         cairn_core::security::secret_store::open_for_test();
@@ -761,12 +761,12 @@ mod tests {
             },
         };
         let binding = context.binding("2025-11-25");
-        let catalog = cairn_core::internal::gateway::McpToolCatalog {
+        let catalog = cairn_config::mcp_tools::McpToolCatalog {
             protocol_version: Some("2025-11-25".into()),
             ..Default::default()
         };
         let published = record_catalog(
-            &cairn_core::config::catalog_lock::acquire().unwrap(),
+            &cairn_config::catalog_lock::acquire().unwrap(),
             &config_dir,
             ToolScope::Workspace,
             "plain",
@@ -801,7 +801,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &cairn_core::security::BrokeredMcpConfig,
-        ) -> Result<cairn_core::internal::gateway::McpToolCatalog, String> {
+        ) -> Result<cairn_config::mcp_tools::McpToolCatalog, String> {
             unreachable!("a restart lists nothing")
         }
         async fn list_resources(

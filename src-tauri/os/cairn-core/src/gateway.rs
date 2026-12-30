@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use cairn_common::read::ImageBlock;
-use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
+use cairn_config::mcp_tools::McpToolCatalog;
+use cairn_fleet::project_services::machine::PlacedFacade;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -135,15 +136,6 @@ pub enum McpTaskOutcome {
     Complete(McpToolCallResult),
     Failed { message: String },
     Cancelled,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct McpToolCatalog {
-    // WHY: absence means unknown; never fabricate a protocol binding.
-    pub protocol_version: Option<String>,
-    pub tools: Vec<McpToolDef>,
-    pub ttl_ms: Option<u64>,
-    pub cache_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

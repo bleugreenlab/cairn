@@ -8,8 +8,9 @@ fn in_tree_contract(
     db: &LocalDb,
     project_id: &str,
 ) -> Result<ChecksContract, String> {
-    let context =
-        crate::config::project_source_context::ProjectSourceContext::load_blocking(db, project_id)?;
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_blocking(
+        db, project_id,
+    )?;
     if context.is_workspace() {
         return Err(
             "the lane was sealed under InTree but the project now selects Workspace".to_string(),

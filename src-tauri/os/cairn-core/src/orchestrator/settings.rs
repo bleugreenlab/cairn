@@ -1,6 +1,6 @@
-use crate::config::keybinds::{self, KeySequence, KeybindsFile};
 use crate::config::settings;
 use crate::models::{ChannelsConfig, Settings, UpdateSettings};
+use cairn_config::keybinds::{self, KeySequence, KeybindsFile};
 
 use super::Orchestrator;
 
@@ -227,7 +227,7 @@ impl Orchestrator {
 
     fn local_project_sources(
         &self,
-    ) -> Vec<crate::config::project_source_context::ProjectSourceContext> {
+    ) -> Vec<cairn_core_base::project_source_context::ProjectSourceContext> {
         let db = self.db.local.clone();
         let projects = cairn_db::storage::run_db_blocking(move || async move {
             cairn_core_base::projects::crud::list_db(&db)
@@ -239,7 +239,7 @@ impl Orchestrator {
             .into_iter()
             .filter_map(|project| {
                 let context =
-                    crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+                    cairn_core_base::project_source_context::ProjectSourceContext::load_in_blocking(
                         &self.db.local,
                         &self.config_dir,
                         &project.id,

@@ -1303,9 +1303,11 @@ dependencies = [
  "cairn-sandbox",
  "cairn-symbols",
  "cairn-uri",
+ "chrono",
  "dirs 5.0.1",
  "hex",
  "jsonschema",
+ "libc",
  "log",
  "parking_lot",
  "serde",
@@ -1314,8 +1316,10 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
+ "toml",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -1450,6 +1454,7 @@ dependencies = [
  "cairn-tls",
  "cairn-uri",
  "cairn-vcs",
+ "cairn-workflow",
  "chrono",
  "futures-util",
  "hostname",

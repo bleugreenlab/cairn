@@ -5,9 +5,10 @@ use cairn_fleet::project_services::machine::PlacedFacade;
 
 use crate::gateway::{
     McpCallOutcome, McpConnectionStatus, McpGateway, McpProgress, McpProgressSink, McpResourceDef,
-    McpTaskOutcome, McpToolCallResult, McpToolCatalog,
+    McpTaskOutcome, McpToolCallResult,
 };
 use crate::security::{BrokeredMcpConfig, Crossing, DetectionReport, Sanitizer};
+use cairn_config::mcp_tools::McpToolCatalog;
 
 fn scrub<T>(what: &str, value: &mut T, apply: impl FnOnce(&mut Sanitizer<'static>, &mut T)) {
     let mut sanitizer = Sanitizer::exact();
@@ -410,7 +411,7 @@ mod tests {
         ) -> Result<McpToolCatalog, String> {
             Ok(McpToolCatalog {
                 protocol_version: None,
-                tools: vec![cairn_fleet::project_services::machine::McpToolDef {
+                tools: vec![cairn_config::mcp_tools::McpToolDef {
                     name: "search".to_string(),
                     description: Some(serialized_echo()),
                     input_schema: serde_json::json!({

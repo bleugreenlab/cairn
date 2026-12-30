@@ -5,9 +5,9 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
 use crate::project_notice::{notify_project, ProjectNotice, CHECK_CONFIG_NOTICE_KIND};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 struct Observation {
     build_id: String,

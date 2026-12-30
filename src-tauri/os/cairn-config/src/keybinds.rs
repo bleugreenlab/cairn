@@ -310,7 +310,7 @@ fn get_keybinds_path(config_dir: &Path) -> PathBuf {
     config_dir.join("keybinds.json")
 }
 
-pub(crate) fn load_keybinds(config_dir: &Path) -> KeybindsFile {
+pub fn load_keybinds(config_dir: &Path) -> KeybindsFile {
     match load_keybinds_with_diagnostics(config_dir) {
         Ok((file, diagnostics)) => {
             for diagnostic in diagnostics {
@@ -409,7 +409,7 @@ fn load_keybinds_with_diagnostics(
     Ok((file, diagnostics))
 }
 
-pub(crate) fn save_keybinds(config_dir: &Path, file: &KeybindsFile) -> Result<(), String> {
+pub fn save_keybinds(config_dir: &Path, file: &KeybindsFile) -> Result<(), String> {
     let mut normalized = file.clone();
     normalized.normalize_and_validate()?;
     let path = get_keybinds_path(config_dir);

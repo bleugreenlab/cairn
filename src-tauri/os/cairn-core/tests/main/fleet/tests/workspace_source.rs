@@ -6,7 +6,6 @@ use cairn_common::executor_protocol::{
 use cairn_common::identity::PrincipalRef;
 use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
 use cairn_config::library::{ListedStatus, Origin};
-use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::execution::checks::{
     checks_contract_at_commit, load_checks_contract_at_commit,
     load_checks_contract_at_commit_detailed,
@@ -14,6 +13,7 @@ use cairn_core::execution::checks::{
 use cairn_core::internal::fleet::{DispatchFleetInternal, Fleet};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_fleet::project_services::sources::{OwnerSources, SourceProvider};
 use cairn_fleet::project_services::ServiceOwner;
 use cairn_fleet::unix_time_ms;
@@ -227,7 +227,7 @@ async fn listed_ids(
     Vec<String>,
     Vec<String>,
 ) {
-    let roots = cairn_core::config::library_roots::load(&orch.db.local, &orch.config_dir, Some(id))
+    let roots = cairn_core_base::library_roots::load(&orch.db.local, &orch.config_dir, Some(id))
         .await
         .unwrap();
     let agents = cairn_config::agents::list_agent_rows(&roots)

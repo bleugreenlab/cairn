@@ -280,7 +280,7 @@ async fn render_node_rebase(
             let placed = replay_scope(orch, &db, &rows, &branch).await;
             let config = match rows.project_id() {
                 Some(project_id) => {
-                    cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+                    cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                         &db,
                         &orch.config_dir,
                         project_id,
@@ -1662,7 +1662,7 @@ async fn replay_scope(
 
 #[allow(clippy::too_many_arguments)]
 fn render_summary(
-    config: &Result<cairn_core::config::project_source_context::ProjectSourceContext, String>,
+    config: &Result<cairn_core_base::project_source_context::ProjectSourceContext, String>,
     placed: ReplayScope,
     orch: &Orchestrator,
     project: &str,

@@ -446,7 +446,7 @@ async fn resolve_mcp_route(
                 .as_ref()
                 .map(|project| project.checkout.as_path())
                 .filter(|_| project_servers.contains_key(server));
-            let credential_key = cairn_core::config::secrets::credential_key(server, project_scope);
+            let credential_key = cairn_config::mcp_servers::credential_key(server, project_scope);
             Ok(McpRoute::Gateway {
                 credential_key,
                 config: Box::new(entry.config.clone()),

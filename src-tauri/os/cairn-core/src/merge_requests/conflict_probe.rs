@@ -72,7 +72,7 @@ async fn regenerable_only(
     ) {
         return false;
     }
-    let Ok(config) = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let Ok(config) = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
         &observation.project_id,

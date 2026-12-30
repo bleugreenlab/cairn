@@ -17,8 +17,8 @@ use crate::config::project_settings::{
 use crate::orchestrator::Orchestrator;
 
 use crate::config::project_source::{resolve as resolve_project_config, Revision, CONFIG_REL_PATH};
-use crate::config::project_source_context::ProjectSourceContext;
-use crate::config::tree_readers::JjStoreTree;
+use cairn_core_base::project_source_context::ProjectSourceContext;
+use cairn_core_base::tree_readers::JjStoreTree;
 
 pub(crate) const REQUEST_ACT_TRAILER: &str = "Cairn-Request-Act";
 

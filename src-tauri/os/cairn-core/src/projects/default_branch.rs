@@ -11,9 +11,9 @@ use cairn_core_base::project_config_store::{
 };
 
 const SETTINGS_FILE: &str = "config.yaml";
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
 use cairn_common::identity::PrincipalRef;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::storage::LocalDb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +164,7 @@ async fn write_project_settings_observed_within<T>(
     if !origin && observed_revision.is_some() {
         return Err("Not saved: the project's origin Settings source changed. Reload Settings before reapplying the draft.".into());
     }
-    let operator_save = context.workspace.is_none() && crate::config::operator_save::in_scope();
+    let operator_save = context.workspace.is_none() && cairn_core_base::operator_save::in_scope();
     if origin && !operator_save {
         return Err("Not saved: origin settings require an authenticated Settings save.".into());
     }
@@ -201,7 +201,7 @@ async fn write_project_settings_observed_within<T>(
         )?;
         (output, published_settings(&published)?.default_branch)
     } else {
-        let output = crate::config::operator_save::mutate_in_tree_settings_at_revision(
+        let output = cairn_core_base::operator_save::mutate_in_tree_settings_at_revision(
             &orch.config_dir,
             &context,
             observed_revision,
@@ -227,7 +227,7 @@ async fn write_project_settings_observed_within<T>(
                 .map_err(|error| error.to_string())
         };
         if let Err(record) =
-            crate::config::operator_save::defer("record the new default branch", record)
+            cairn_core_base::operator_save::defer("record the new default branch", record)
         {
             record.await?;
         }

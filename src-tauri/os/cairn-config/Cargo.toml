@@ -1,5 +1,6 @@
 [package]
 name = "cairn-config"
+build = "build.rs"
 version.workspace = true
 edition = "2021"
 description = "Cairn configuration files, defaults, validation, and preset resolution"
@@ -28,6 +29,12 @@ log = "0.4"
 parking_lot = "0.12"
 dirs = "5"
 tempfile = "3"
+chrono = "0.4"
+toml = "0.8"
+zip = "4.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 test-utils = []

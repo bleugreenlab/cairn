@@ -3,15 +3,15 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use cairn_config::library::{
+use crate::library::{
     self, LibraryItem, LibraryKind, LibraryRef, LibraryRoots, Listed, Origin, ResolveError,
     Resolved,
 };
 use cairn_sandbox::read_guard::ReadGuard;
 
-use crate::skills::{parse_skill_markdown, skill_to_markdown_spec, SkillExportDataSpec};
+use crate::skill_markdown::{parse_skill_markdown, skill_to_markdown_spec, SkillExportDataSpec};
 
-use super::ConfigResult;
+use crate::ConfigResult;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SkillMeta {
@@ -44,7 +44,7 @@ pub struct SkillMetaUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct FileSkill {
     #[serde(skip)]
-    pub recorded_view: Option<cairn_config::library::RecordedLibraryLease>,
+    pub recorded_view: Option<crate::library::RecordedLibraryLease>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -74,7 +74,7 @@ impl FileSkill {
 }
 
 impl LibraryItem for FileSkill {
-    fn retain_recorded_view(&mut self, lease: Option<cairn_config::library::RecordedLibraryLease>) {
+    fn retain_recorded_view(&mut self, lease: Option<crate::library::RecordedLibraryLease>) {
         self.recorded_view = lease;
     }
 
@@ -180,7 +180,7 @@ fn enumerate_skills(
             if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let Some(id) = super::id_from_path(&path) else {
+            let Some(id) = crate::id_from_path(&path) else {
                 continue;
             };
             if dir_ids.contains(&id) {
@@ -248,9 +248,9 @@ impl SkillGroups {
 
 pub fn contextual_skill_groups(
     roots: &LibraryRoots,
-    policy: &super::contextual_packages::ContextualPackagesConfig,
+    policy: &crate::contextual_packages::ContextualPackagesConfig,
 ) -> Result<SkillGroups, String> {
-    use super::contextual_packages::ContextualPackageKind;
+    use crate::contextual_packages::ContextualPackageKind;
 
     let mut skills = BTreeMap::new();
     for result in list_skills(roots)? {
@@ -287,9 +287,9 @@ pub fn validate_prospective_skill(
     parent: Option<&str>,
     bundles: &[String],
 ) -> Result<(), String> {
-    use super::contextual_packages::{ContextualPackageKind, ContextualPackagesConfig};
+    use crate::contextual_packages::{ContextualPackageKind, ContextualPackagesConfig};
 
-    crate::skills::validate_skill_parent(id, parent)?;
+    crate::skill_markdown::validate_skill_parent(id, parent)?;
     if target.is_project()
         && !roots
             .project
@@ -303,13 +303,13 @@ pub fn validate_prospective_skill(
         .as_ref()
         .and_then(|project| {
             let config = if roots.recorded_project.is_some() {
-                cairn_config::project_source::live_config_path(&project.path)
+                crate::project_source::live_config_path(&project.path)
             } else {
                 project.definitions_root.join("config.yaml")
             };
             std::fs::read_to_string(config).ok()
         })
-        .and_then(|text| cairn_config::project_settings::parse_project_settings(&text).ok())
+        .and_then(|text| crate::project_settings::parse_project_settings(&text).ok())
         .and_then(|(settings, _)| settings.contextual_packages)
         .unwrap_or_default();
     let policy = policy.with_pack_ownership();
@@ -506,38 +506,12 @@ fn collect_skill_files(
     Ok(())
 }
 
-pub(crate) fn execution_skill_revision(
+pub fn execution_skill_revision(
     package: &cairn_domain::PinnedSkillPackage,
 ) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(package).map_err(|error| error.to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
-pub(crate) type VerifiedSkillPin = (
-    cairn_domain::ExecutionSkillPin,
-    cairn_domain::PinnedSkillPackage,
-);
-
-#[doc(hidden)]
-pub fn verify_job_skill_pins<'a>(
-    pins: impl Iterator<Item = &'a cairn_domain::ExecutionSkillPin>,
-    packages: &BTreeMap<String, cairn_domain::PinnedSkillPackage>,
-) -> Result<Vec<VerifiedSkillPin>, cairn_core_base::storage::DbError> {
-    use cairn_core_base::storage::DbError;
-    pins.map(|pin| {
-        let package = packages
-            .get(&pin.name)
-            .ok_or_else(|| DbError::Row(format!("Missing pinned skill '{}'", pin.name)))?;
-        if execution_skill_revision(package).map_err(DbError::Row)? != pin.revision {
-            return Err(DbError::Row(format!(
-                "Corrupt content for pinned skill '{}'",
-                pin.name
-            )));
-        }
-        Ok((pin.clone(), package.clone()))
-    })
-    .collect()
 }
 
 #[doc(hidden)]
@@ -560,19 +534,6 @@ pub fn matching_pinned_skill_index<'a>(
     } else {
         folded
     }
-}
-
-pub async fn pinned_skill_for_job(
-    db: &cairn_core_base::storage::LocalDb,
-    job_id: &str,
-    skill_name: &str,
-) -> Result<Option<VerifiedSkillPin>, String> {
-    let mut skills = crate::execution::jobs::job_prompt_pins(db, job_id)
-        .await?
-        .skills;
-    let index =
-        matching_pinned_skill_index(skills.iter().map(|(pin, _)| pin.name.as_str()), skill_name);
-    Ok(index.map(|index| skills.remove(index)))
 }
 
 #[doc(hidden)]
@@ -618,7 +579,7 @@ pub fn save_skill(
     layer: Option<&Origin>,
     meta_update: Option<SkillMetaUpdate>,
 ) -> Result<PathBuf, String> {
-    crate::skills::validate_skill_parent(&skill.id, skill.parent.as_deref())?;
+    crate::skill_markdown::validate_skill_parent(&skill.id, skill.parent.as_deref())?;
     let target = layer.unwrap_or(&skill.origin);
     if let Origin::Pack { id: pack } = target {
         return Err(library::pack_edit_refusal(
@@ -704,7 +665,7 @@ pub fn render_skill_meta(source: Option<&str>, update: SkillMetaUpdate) -> Resul
         .map_err(|e| format!("Failed to serialize .meta.json: {}", e))
 }
 
-pub(crate) fn copy_skill_package(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+pub fn copy_skill_package(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
     for subdir in &["scripts", "references", "assets"] {
         let src = source_dir.join(subdir);
         if src.is_dir() {
@@ -765,7 +726,7 @@ pub fn migrate_legacy_skill(skills_dir: &Path, id: &str) -> Result<(), String> {
     let parsed =
         parse_skill_markdown(&content).map_err(|e| format!("Parse error for {}: {}", id, e))?;
 
-    crate::skills::validate_skill_parent(id, parsed.parent.as_deref())?;
+    crate::skill_markdown::validate_skill_parent(id, parsed.parent.as_deref())?;
     let skill_dir = skills_dir.join(id);
     std::fs::create_dir_all(&skill_dir)
         .map_err(|e| format!("Failed to create skill directory: {}", e))?;
@@ -830,7 +791,7 @@ fn load_skill_file(
     };
 
     match parse_skill_markdown(&content).and_then(|parsed| {
-        crate::skills::validate_skill_parent(&id, parsed.parent.as_deref())?;
+        crate::skill_markdown::validate_skill_parent(&id, parsed.parent.as_deref())?;
         Ok(parsed)
     }) {
         Ok(parsed) => ConfigResult::Ok(FileSkill {

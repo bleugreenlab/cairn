@@ -381,7 +381,7 @@ impl Orchestrator {
             .transpose()?;
         if let Some(live_roots) = &live_roots {
             let real_path = addon_definition_path(live_roots, &origin, id)?;
-            crate::config::operator_save::stage_ignored(&real_path)?;
+            cairn_core_base::operator_save::stage_ignored(&real_path)?;
         }
         if !create && !path.is_file() {
             return Err(format!("Addon not found in {origin}: {id}"));
@@ -411,7 +411,7 @@ impl Orchestrator {
             let project_id = project_id.to_owned();
             let orch = self.clone();
             let name = id.to_owned();
-            crate::config::operator_save::describe_reset(id, move || {
+            cairn_core_base::operator_save::describe_reset(id, move || {
                 let live_roots = orch.library_roots(Some(&project_id))?;
                 match addons::resolve_addon(&live_roots, &name) {
                     Ok(resolved) => Ok(Some(resolved.origin)),

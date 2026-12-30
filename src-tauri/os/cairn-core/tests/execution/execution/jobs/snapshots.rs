@@ -53,7 +53,7 @@ mod host_snapshot_tests {
             "---\nname: topic\ndescription: Changed\nmetadata:\n  parent: guide\n---\n\nUpdated child instructions.",
         );
         let policy = cairn_core::config::contextual_packages::ContextualPackagesConfig::default();
-        let live = cairn_core::config::skills::contextual_skill_groups(&roots, &policy).unwrap();
+        let live = cairn_config::skills::contextual_skill_groups(&roots, &policy).unwrap();
         assert_eq!(
             live.children("guide").next().unwrap().description,
             "Changed"
@@ -174,7 +174,8 @@ mod host_snapshot_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_injects_the_original_skill_and_refuses_a_missing_or_corrupt_package() {
-        use cairn_core::config::skills::{capture_execution_skill, pinned_skill_for_job};
+        use cairn_config::skills::capture_execution_skill;
+        use cairn_core::execution::jobs::snapshots::pinned_skill_for_job;
         use cairn_core::models::{
             ExecutionGraphSpec, ExecutionProvenance, ExecutionSource, RecipeSnapshot,
             RequestedExecution, ResolvedExecution, TriggerContext, TriggerType,
@@ -299,7 +300,7 @@ mod host_snapshot_tests {
         let [(pin, package)] = launch_pins.skills.as_slice() else {
             panic!("Expected one frozen owner skill");
         };
-        let prompt = cairn_core::config::skills::pinned_skill_prompt(pin, package).unwrap();
+        let prompt = cairn_config::skills::pinned_skill_prompt(pin, package).unwrap();
         assert!(prompt.contains("Original"));
         assert!(!prompt.contains("Changed"));
         let (_, pinned) = pinned_skill_for_job(&fx.db, "owner", "guide")

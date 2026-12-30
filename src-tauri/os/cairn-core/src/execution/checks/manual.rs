@@ -748,7 +748,7 @@ pub(super) async fn resolve_revision_contract(
         let (policy, seal) = if let ConfigRevision::WorkspaceCommit { project_id, sha } = &governing
         {
             let context =
-                crate::config::project_source_context::ProjectSourceContext::load_at_revision(
+                cairn_core_base::project_source_context::ProjectSourceContext::load_at_revision(
                     &db,
                     &orch.config_dir,
                     project_id,

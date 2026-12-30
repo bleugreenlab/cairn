@@ -49,10 +49,6 @@ const NOT_CHECK_SEMANTICS: &[(&str, &str)] = &[
         "os/cairn-core/src/config/check_exemption.rs",
         "decides whether an agent's run command skips the worktree fence; never plans, keys, transports or parses a verdict",
     ),
-    (
-        "os/cairn-core/src/config/checkout_fs.rs",
-        "checkout filesystem access, unrelated to verdicts",
-    ),
 ];
 
 fn workspace() -> PathBuf {

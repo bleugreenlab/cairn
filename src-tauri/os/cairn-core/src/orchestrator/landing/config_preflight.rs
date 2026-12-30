@@ -5,12 +5,12 @@ use crate::config::project_settings::{
     UnsupportedCheck,
 };
 
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::merge_requests::context::LandingSubject;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
-use crate::config::tree_readers::ObjectRepoTree;
+use cairn_core_base::tree_readers::ObjectRepoTree;
 
 pub async fn preflight_landing_config(
     orch: &Orchestrator,

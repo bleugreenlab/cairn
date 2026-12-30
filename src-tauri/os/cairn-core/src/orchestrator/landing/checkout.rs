@@ -70,7 +70,7 @@ pub async fn resolve_project_default_branch(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         project_id,

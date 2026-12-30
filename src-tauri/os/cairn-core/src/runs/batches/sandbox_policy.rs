@@ -119,7 +119,7 @@ impl DeclaredChecks {
             .map(std::path::Path::new)
             .unwrap_or_else(|| std::path::Path::new(cwd));
         let (checks, scripts) =
-            match crate::config::project_source_context::ProjectSourceContext::load_in(
+            match cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                 &orch.db.local,
                 &orch.config_dir,
                 project_id,

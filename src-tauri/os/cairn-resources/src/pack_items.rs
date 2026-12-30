@@ -7,11 +7,12 @@ use cairn_uri::build_pack_uri;
 
 use super::packs::{pack_catalog, PackCatalog, PackCatalogEntry, PackItemState};
 use crate::library_scope::LibraryScope;
+use cairn_config::skills as config_skills;
+use cairn_config::workflows as config_workflows;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::pack;
 use cairn_core::config::{
     agents as config_agents, responses as config_responses, routes as config_routes,
-    skills as config_skills, workflows as config_workflows,
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;

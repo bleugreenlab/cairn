@@ -1,8 +1,8 @@
 use cairn_config::library::LibraryRoots;
-use cairn_core::config::library_roots;
-use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::library_roots;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::run_context;
 use cairn_core_base::storage::LocalDb;
 

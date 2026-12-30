@@ -2,7 +2,45 @@ use super::*;
 use cairn_config::library::LibraryRoots;
 use cairn_session::agent_process::stream::TranscriptJson;
 
-use crate::config::skills::{verify_job_skill_pins, VerifiedSkillPin};
+use cairn_config::skills::{execution_skill_revision, matching_pinned_skill_index};
+use std::collections::BTreeMap;
+
+pub type VerifiedSkillPin = (
+    cairn_domain::ExecutionSkillPin,
+    cairn_domain::PinnedSkillPackage,
+);
+
+#[doc(hidden)]
+pub fn verify_job_skill_pins<'a>(
+    pins: impl Iterator<Item = &'a cairn_domain::ExecutionSkillPin>,
+    packages: &BTreeMap<String, cairn_domain::PinnedSkillPackage>,
+) -> Result<Vec<VerifiedSkillPin>, cairn_core_base::storage::DbError> {
+    use cairn_core_base::storage::DbError;
+    pins.map(|pin| {
+        let package = packages
+            .get(&pin.name)
+            .ok_or_else(|| DbError::Row(format!("Missing pinned skill '{}'", pin.name)))?;
+        if execution_skill_revision(package).map_err(DbError::Row)? != pin.revision {
+            return Err(DbError::Row(format!(
+                "Corrupt content for pinned skill '{}'",
+                pin.name
+            )));
+        }
+        Ok((pin.clone(), package.clone()))
+    })
+    .collect()
+}
+
+pub async fn pinned_skill_for_job(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+    skill_name: &str,
+) -> Result<Option<VerifiedSkillPin>, String> {
+    let mut skills = job_prompt_pins(db, job_id).await?.skills;
+    let index =
+        matching_pinned_skill_index(skills.iter().map(|(pin, _)| pin.name.as_str()), skill_name);
+    Ok(index.map(|index| skills.remove(index)))
+}
 
 #[derive(Default)]
 #[doc(hidden)]
@@ -172,7 +210,7 @@ pub async fn run_is_read_only(orch: &Orchestrator, run_id: &str) -> Result<bool,
         return Ok(read_only);
     }
     let library =
-        crate::config::library_roots::load(&db, &orch.config_dir, Some(&project_id)).await?;
+        cairn_core_base::library_roots::load(&db, &orch.config_dir, Some(&project_id)).await?;
     let mut by_id = std::collections::BTreeMap::new();
     for result in config_agents::list_agents(&library).unwrap_or_default() {
         if let ConfigResult::Ok(agent) = result {
@@ -833,7 +871,7 @@ pub fn host_skill_snapshots(
     let Some(skill_ids) = agent.skills.as_ref().filter(|ids| !ids.is_empty()) else {
         return out;
     };
-    let Ok(file_skills) = crate::config::skills::list_skills(roots) else {
+    let Ok(file_skills) = cairn_config::skills::list_skills(roots) else {
         return out;
     };
     for result in file_skills {

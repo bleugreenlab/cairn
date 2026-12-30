@@ -314,7 +314,7 @@ pub async fn open_in_project(local: &LocalDb, project_id: &str) -> DbResult<Vec<
 
 pub async fn ceiling_bytes(orch: &Orchestrator, project_id: &str) -> Result<u64, String> {
     let settings = async {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &orch.db.local,
             &orch.config_dir,
             project_id,

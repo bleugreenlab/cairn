@@ -54,7 +54,7 @@ pub(crate) async fn branch_summaries(
         // connection while loading it or waiting on the graph.
         let config = match repo_path.as_deref().filter(|path| !path.trim().is_empty()) {
             Some(_) => Some(
-                cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+                cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                     db,
                     &orch.config_dir,
                     &project_id,

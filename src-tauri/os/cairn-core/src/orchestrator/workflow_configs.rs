@@ -2,12 +2,12 @@ use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
-use crate::config::workflows::{self as config_workflows, FileWorkflow, WorkflowBranchMode};
 use crate::config::ConfigResult;
 use crate::models::{slugify, SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
+use cairn_config::workflows::{self as config_workflows, FileWorkflow, WorkflowBranchMode};
+use cairn_core_base::library_roots;
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 use super::config_resource::{layer_of, scope_origin, InvalidConfig};
 use super::Orchestrator;
@@ -259,7 +259,7 @@ impl Orchestrator {
             self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
         } else if let Some((staged, _)) = operator_staged_roots(project_ctx.as_ref(), &roots)? {
             if let Some(dir) = staged.layer_dir(LibraryKind::Workflow, &layer) {
-                crate::config::operator_save::stage_ignored(&dir.join(&id))?;
+                cairn_core_base::operator_save::stage_ignored(&dir.join(&id))?;
             }
             config_workflows::save_workflow(&staged, &spec)?;
         } else {
@@ -334,20 +334,20 @@ impl Orchestrator {
         let layer = scope_origin(&roots);
         if operator_save {
             if let Some(dir) = config_workflows::workflow_dir_in(&checkout_roots, &layer, id)? {
-                crate::config::operator_save::stage_ignored(&dir)?;
+                cairn_core_base::operator_save::stage_ignored(&dir)?;
             }
         }
         let dir = config_workflows::workflow_dir_in(&roots, &layer, id)?
             .ok_or_else(|| format!("Workflow not found in {}: {id}", layer.place()))?;
         if layer.is_project() {
-            crate::config::operator_save::ensure_write_allowed(Some(&dir))?;
+            cairn_core_base::operator_save::ensure_write_allowed(Some(&dir))?;
         }
         let changed = config_workflows::delete_workflow(&roots, id, Some(&layer))?;
         if operator_save && changed.is_some() {
             let project_id = project_id.map(str::to_owned);
             let orch = self.clone();
             let name = id.to_owned();
-            crate::config::operator_save::describe_reset(id, move || {
+            cairn_core_base::operator_save::describe_reset(id, move || {
                 let live_roots = orch.library_roots(project_id.as_deref())?;
                 config_workflows::get_workflow(&live_roots, &name)
                     .map(|workflow| workflow.map(|workflow| workflow.origin))
@@ -543,7 +543,7 @@ fn operator_staged_roots(
     let Some(project) = project else {
         return Ok(None);
     };
-    let staged = crate::config::operator_save::staged_roots(project, roots.clone())?;
+    let staged = cairn_core_base::operator_save::staged_roots(project, roots.clone())?;
     if staged.is_none() && roots.recorded_project.is_some() {
         return Err(
             "The recorded project library is read-only outside an attributed Settings save."

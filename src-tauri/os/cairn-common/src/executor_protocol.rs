@@ -12431,6 +12431,11 @@ pub struct LearnedResourceEstimate {
 /// with it, in an optional `reminder_images` list that is left out when empty. An
 /// older executor ignores the list and hands on the message's text, which still
 /// links each image, as it does today.
+///
+/// The runner's project source, library roots and settings-save engine compile
+/// from the storage crate below its engine. Fleet requirements read the same
+/// recorded settings through the new path and fill the same request fields, so an
+/// older executor is asked for exactly what it was before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 226;
 
 #[cfg(test)]

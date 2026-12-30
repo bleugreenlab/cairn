@@ -214,7 +214,7 @@ pub(crate) async fn live_roots_from(
         .await
         .map_err(|error| format!("Could not read protected reference roots: {error}"))?;
     for project in projects {
-        let source = crate::config::project_source_context::ProjectSourceContext::load(
+        let source = cairn_core_base::project_source_context::ProjectSourceContext::load(
             &orch.db.local,
             &project,
         )

@@ -1,5 +1,5 @@
+use cairn_config::skill_markdown::*;
 use cairn_core::models::slugify;
-use cairn_core::skills::*;
 
 #[test]
 fn skill_parent_metadata_round_trips_and_requires_a_distinct_string_slug() {
@@ -305,7 +305,6 @@ fn every_core_pack_skill_parses_under_its_directory_name() {
     }
     assert!(!parsed.is_empty());
     for (id, parent) in &parsed {
-        cairn_core::config::skills::validate_group_relationship(&parsed, id, parent.as_deref())
-            .unwrap();
+        cairn_config::skills::validate_group_relationship(&parsed, id, parent.as_deref()).unwrap();
     }
 }

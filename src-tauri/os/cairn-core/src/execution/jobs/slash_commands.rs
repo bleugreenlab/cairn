@@ -20,7 +20,7 @@ pub fn resolve_skill_slash_command(
             Some(roots) => roots,
             None => roots.insert(orch.library_roots(Some(project_id))?),
         };
-        if let Ok(Some(skill)) = crate::config::skills::get_skill(roots, id) {
+        if let Ok(Some(skill)) = cairn_config::skills::get_skill(roots, id) {
             skill_blocks.push(format!(
                 "<skill name=\"{}\">\n{}\n</skill>",
                 skill.name, skill.prompt

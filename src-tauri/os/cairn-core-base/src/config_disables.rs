@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use cairn_db::turso::params;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,7 +79,7 @@ pub async fn enable_config(
 pub async fn migrate_contextual_disables(
     db: &LocalDb,
     project_id: &str,
-    source: &crate::config::project_source_context::ProjectSourceContext,
+    source: &crate::project_source_context::ProjectSourceContext,
     home: &std::path::Path,
 ) -> Result<usize, String> {
     // WHY: This background migration has no author to publish authoritative configuration.
@@ -95,15 +95,15 @@ pub async fn migrate_contextual_disables(
         return Ok(0);
     }
 
-    crate::config::project_settings::mutate_project_settings(&source.source(), |settings| {
+    cairn_config::project_settings::mutate_project_settings(&source.source(), |settings| {
         let policy = settings.contextual_packages.get_or_insert_default();
         for row in &contextual {
             let kind = match row.entity_type.as_str() {
-                "skill" => crate::config::contextual_packages::ContextualPackageKind::Skill,
-                "agent" => crate::config::contextual_packages::ContextualPackageKind::Agent,
+                "skill" => cairn_config::contextual_packages::ContextualPackageKind::Skill,
+                "agent" => cairn_config::contextual_packages::ContextualPackageKind::Agent,
                 _ => unreachable!(),
             };
-            policy.disable(crate::config::contextual_packages::ContextualPackageRef {
+            policy.disable(cairn_config::contextual_packages::ContextualPackageRef {
                 kind,
                 id: row.config_key.clone(),
             });
@@ -121,9 +121,9 @@ pub async fn migrate_contextual_disables(
 pub async fn apply_contextual_disables(
     db: &LocalDb,
     project_id: &str,
-    policy: &mut crate::config::contextual_packages::ContextualPackagesConfig,
+    policy: &mut cairn_config::contextual_packages::ContextualPackagesConfig,
 ) -> Result<(), String> {
-    use crate::config::contextual_packages::{ContextualPackageKind, ContextualPackageRef};
+    use cairn_config::contextual_packages::{ContextualPackageKind, ContextualPackageRef};
 
     for row in list_disabled_configs(db, project_id).await? {
         let kind = match row.entity_type.as_str() {
@@ -182,7 +182,7 @@ pub async fn list_disabled_configs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     async fn db() -> LocalDb {
         let db = LocalDb::open_migrated_for_test(
@@ -226,7 +226,7 @@ mod tests {
         disable_config(&db, "p", "skill", "ui").await.unwrap();
         disable_config(&db, "p", "agent", "review").await.unwrap();
         disable_config(&db, "p", "action", "deploy").await.unwrap();
-        let source = crate::config::project_source_context::ProjectSourceContext {
+        let source = crate::project_source_context::ProjectSourceContext {
             project_id: "p".into(),
             project_key: "p".into(),
             checkout: project.path().to_path_buf(),
@@ -248,7 +248,7 @@ mod tests {
         );
 
         let settings =
-            crate::config::project_settings::load_project_settings_read_only(&source.source());
+            cairn_config::project_settings::load_project_settings_read_only(&source.source());
         let disabled = settings.contextual_packages.unwrap().disabled;
         assert_eq!(disabled.len(), 2);
         let remaining = list_disabled_configs(&db, "p").await.unwrap();
@@ -272,7 +272,7 @@ mod tests {
                 .unwrap()
                 .success());
         }
-        let source = crate::config::project_source_context::ProjectSourceContext {
+        let source = crate::project_source_context::ProjectSourceContext {
             project_id: "p".into(),
             project_key: "p".into(),
             checkout: checkout.path().to_path_buf(),
@@ -287,9 +287,9 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(!crate::config::project_source::live_config_path(checkout.path()).exists());
+        assert!(!cairn_config::project_source::live_config_path(checkout.path()).exists());
         assert_eq!(list_disabled_configs(&db, "p").await.unwrap().len(), 2);
-        let mut policy = crate::config::contextual_packages::ContextualPackagesConfig::default();
+        let mut policy = cairn_config::contextual_packages::ContextualPackagesConfig::default();
         apply_contextual_disables(&db, "p", &mut policy)
             .await
             .unwrap();

@@ -1,4 +1,4 @@
-use crate::config::project_source_context::ProjectSourceContext;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 

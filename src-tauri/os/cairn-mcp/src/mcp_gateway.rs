@@ -28,17 +28,19 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use cairn_common::read::ImageBlock;
+use cairn_config::mcp_tools::McpToolCatalog;
+use cairn_config::mcp_tools::McpToolDef;
 use cairn_core::config::mcp_servers::{FleetLaunchMark, McpServerConfig};
 use cairn_core::internal::gateway::{
     McpCallOutcome, McpConnectionState, McpConnectionStatus, McpGateway, McpLastRun,
     McpProcessExit, McpProgress, McpProgressSink, McpResourceDef, McpTaskOutcome,
-    McpToolCallResult, McpToolCatalog, DEFAULT_MCP_TIMEOUT,
+    McpToolCallResult, DEFAULT_MCP_TIMEOUT,
 };
 use cairn_core::security::mcp_oauth as oauth;
 use cairn_core::security::mcp_oauth::store::Rejection;
 use cairn_core::security::{broker, BrokeredMcpConfig, BrokeredSecret, Sanitizer};
 use cairn_fleet::lease_residency::LeaseResidency;
-use cairn_fleet::project_services::machine::{McpToolDef, PlacedFacade};
+use cairn_fleet::project_services::machine::PlacedFacade;
 
 use crate::legacy_sse::LegacySseTransport;
 

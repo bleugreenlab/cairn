@@ -467,7 +467,7 @@ impl Orchestrator {
     pub fn effective_models(&self, project_id: Option<&str>) -> Result<ModelsConfig, String> {
         let project = project_id
             .map(|id| {
-                crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
+                cairn_core_base::project_source_context::ProjectSourceContext::load_in_blocking(
                     &self.db.local,
                     &self.config_dir,
                     id,

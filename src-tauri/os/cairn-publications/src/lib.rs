@@ -370,11 +370,11 @@ pub fn require_on_default_branch(
 async fn config_source(
     orch: &Orchestrator,
     project_id: &str,
-) -> Result<cairn_core::config::project_source_context::ProjectSourceContext, String> {
+) -> Result<cairn_core_base::project_source_context::ProjectSourceContext, String> {
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         project_id,
@@ -385,7 +385,7 @@ async fn config_source(
 
 #[doc(hidden)]
 pub async fn live_targets_at(
-    config: cairn_core::config::project_source_context::ProjectSourceContext,
+    config: cairn_core_base::project_source_context::ProjectSourceContext,
     store_dir: &std::path::Path,
     commit: &str,
 ) -> Result<Vec<String>, String> {
@@ -398,7 +398,7 @@ pub async fn live_targets_at(
 }
 
 async fn publish_settings_at(
-    config: cairn_core::config::project_source_context::ProjectSourceContext,
+    config: cairn_core_base::project_source_context::ProjectSourceContext,
     store_dir: &std::path::Path,
     commit: &str,
 ) -> Result<Option<cairn_core::config::project_settings::PublishSettings>, String> {
@@ -408,7 +408,7 @@ async fn publish_settings_at(
             &config.source(),
             cairn_core::config::project_source::Revision::At {
                 commit: &commit,
-                reader: &cairn_core::config::tree_readers::ObjectRepoTree {
+                reader: &cairn_core_base::tree_readers::ObjectRepoTree {
                     repo: store_dir.clone(),
                 },
             },

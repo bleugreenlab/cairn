@@ -736,9 +736,9 @@ pub fn apply_pack_delete(orch: &Orchestrator, pack_id: &str) -> Result<PackMutat
         )
         .collect();
     for server in &servers {
-        cairn_core::config::mcp_tools::remove_server(
+        cairn_config::mcp_tools::remove_server(
             &orch.config_dir,
-            cairn_core::config::mcp_tools::ToolScope::Workspace,
+            cairn_config::mcp_tools::ToolScope::Workspace,
             server,
         )?;
     }
@@ -749,9 +749,9 @@ pub fn apply_pack_delete(orch: &Orchestrator, pack_id: &str) -> Result<PackMutat
     )?;
     // WHY: a capture published between the eviction above and the uninstall would survive it.
     for server in &servers {
-        cairn_core::config::mcp_tools::remove_server(
+        cairn_config::mcp_tools::remove_server(
             &orch.config_dir,
-            cairn_core::config::mcp_tools::ToolScope::Workspace,
+            cairn_config::mcp_tools::ToolScope::Workspace,
             server,
         )?;
     }
@@ -781,9 +781,9 @@ pub fn apply_pack_item_removal(
     if kind == PackItemKind::Mcp
         && (lock.is_removed(kind, item_id) || lock.item(kind, item_id).is_some())
     {
-        cairn_core::config::mcp_tools::remove_server(
+        cairn_config::mcp_tools::remove_server(
             &orch.config_dir,
-            cairn_core::config::mcp_tools::ToolScope::Workspace,
+            cairn_config::mcp_tools::ToolScope::Workspace,
             item_id,
         )?;
     }
@@ -841,9 +841,9 @@ pub fn apply_pack_item_removal(
                 kind.as_str()
             ));
         }
-        PackItemKind::Mcp => cairn_core::config::mcp_tools::withdraw_and_unregister(
+        PackItemKind::Mcp => cairn_config::mcp_tools::withdraw_and_unregister(
             config_dir,
-            cairn_core::config::mcp_tools::ToolScope::Workspace,
+            cairn_config::mcp_tools::ToolScope::Workspace,
             item_id,
             || cairn_core::config::mcp_servers::delete_workspace_mcp_server(config_dir, item_id),
         )?,
@@ -1354,7 +1354,7 @@ mod tests {
             cairn_core::config::agents::resolve_agent(&roots, "explore"),
             Err(error) if error.is_not_found()
         ));
-        assert!(cairn_core::config::skills::get_skill(&roots, "example")
+        assert!(cairn_config::skills::get_skill(&roots, "example")
             .unwrap()
             .is_some());
         assert!(
@@ -2205,13 +2205,13 @@ mod tests {
 
         apply_pack_item_removal(&ws.orch, "guides", PackItemKind::Skill, "notes").unwrap();
         let roots = cairn_config::library::LibraryRoots::workspace(&ws.home);
-        assert!(cairn_core::config::skills::get_skill(&roots, "notes")
+        assert!(cairn_config::skills::get_skill(&roots, "notes")
             .unwrap()
             .is_none());
         let restored = apply_pack_action(&ws.orch, "restore", "guides").unwrap();
         assert_eq!(restored.restored_items.len(), 1);
         let roots = cairn_config::library::LibraryRoots::workspace(&ws.home);
-        assert!(cairn_core::config::skills::get_skill(&roots, "notes")
+        assert!(cairn_config::skills::get_skill(&roots, "notes")
             .unwrap()
             .unwrap()
             .prompt

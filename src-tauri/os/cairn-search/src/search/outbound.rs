@@ -2,10 +2,10 @@ use cairn_common::query::QueryParam;
 use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
 
 use super::resource::{Scope, FILTER_KEYS};
-use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::config::settings::load_settings_file;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::run_context::lookup_run_routed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

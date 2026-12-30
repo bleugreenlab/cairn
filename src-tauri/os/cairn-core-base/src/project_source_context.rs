@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::jj;
 use cairn_config::project_settings::{
     filter_project_settings, load_execution_project_policy_bytes, load_project_settings_bytes,
     ExecutionProjectPolicy, ProjectConfigError, ProjectConfigMigration, ProjectSettingsFile,
@@ -7,11 +8,10 @@ use cairn_config::project_settings::{
 use cairn_config::project_source::{
     self, ConfigRevision, ConfigSourceKind, ProjectConfigSource, Resolved,
 };
-use cairn_core_base::jj;
 use cairn_workflow::advancement::{ProjectDefaultBranchRow, ProjectDefaultBranches};
 
-use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
+use crate::storage::{LocalDb, RowExt};
 
 enum LiveAuthority<'a> {
     Checkout(&'a Path),
@@ -39,7 +39,7 @@ impl LiveProjectConfig<'_> {
     pub fn checkout_differs(&self) -> bool {
         match &self.authority {
             LiveAuthority::RecordedOrigin { checkout, .. } => {
-                super::checkout_fs::read(checkout, project_source::CONFIG_REL_PATH)
+                crate::checkout_fs::read(checkout, project_source::CONFIG_REL_PATH)
                     .map_or(true, |bytes| bytes != self.resolved.bytes)
             }
             LiveAuthority::Checkout(_) | LiveAuthority::Workspace(_) => false,
@@ -131,11 +131,11 @@ impl ProjectSourceContext {
     }
 
     pub fn load_blocking(db: &LocalDb, project_id: &str) -> Result<Self, String> {
-        cairn_core_base::storage::run_db_blocking(|| Self::load(db, project_id))
+        crate::storage::run_db_blocking(|| Self::load(db, project_id))
     }
 
     pub fn load_in_blocking(db: &LocalDb, home: &Path, project_id: &str) -> Result<Self, String> {
-        cairn_core_base::storage::run_db_blocking(|| Self::load_in(db, home, project_id))
+        crate::storage::run_db_blocking(|| Self::load_in(db, home, project_id))
     }
 
     pub async fn load_in(db: &LocalDb, home: &Path, project_id: &str) -> Result<Self, String> {
@@ -245,7 +245,7 @@ impl ProjectSourceContext {
     }
 
     pub fn effective_default_branch(&self) -> String {
-        super::project_settings::effective_default_branch(
+        cairn_config::project_settings::effective_default_branch(
             Some(&self.source()),
             self.stored_default_branch.as_deref(),
         )
@@ -265,7 +265,7 @@ impl ProjectSourceContext {
     }
 
     pub fn stored_default_branch(&self) -> String {
-        super::project_settings::effective_default_branch(
+        cairn_config::project_settings::effective_default_branch(
             None,
             self.stored_default_branch.as_deref(),
         )
@@ -383,7 +383,7 @@ impl ProjectDefaultBranches for SourceDefaultBranches {
         let kind = ConfigSourceKind::parse(project.config_source)
             .map_err(|error| format!("project {}: {error}", project.project_id))?;
         if kind == ConfigSourceKind::InTree && project.checkout.trim().is_empty() {
-            return Ok(crate::config::project_settings::effective_default_branch(
+            return Ok(cairn_config::project_settings::effective_default_branch(
                 None,
                 project.stored_default_branch,
             ));
@@ -461,269 +461,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_origin_policy_is_strict_and_never_reads_the_checkout() {
-        use crate::config::dev_commands::{live_terminal_commands, resolve_carveouts};
-        use crate::fleet::RequirementsFleetInternal;
-        use crate::node_scratch::owner::ceiling_bytes;
-        use cairn_common::executor_protocol::ProjectCapability::GithubCredential;
-        use cairn_config::library::{trust, ProjectTrust};
-
-        let Some(jj_bin) = jj::testing::jj_bin() else {
-            return;
-        };
-        fn git(repo: &Path, args: &[&str]) -> String {
-            let output = std::process::Command::new("git")
-                .current_dir(repo)
-                .args([
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.test",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{args:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let orch = crate::authorization::permission::testing::test_orchestrator().await;
-        let home = orch.config_dir.clone();
-        let repo = temp.path().join("checkout");
-        let origin = temp.path().join("origin");
-        let publisher = temp.path().join("publisher");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        std::fs::create_dir(repo.join(".cairn")).unwrap();
-        let checkout_config = project_source::live_config_path(&repo);
-        std::fs::write(
-            &checkout_config,
-            "defaultBranch: planted\nsetupCommands: [checkout]\n",
-        )
-        .unwrap();
-        git(&repo, &["add", ".cairn"]);
-        git(&repo, &["commit", "-qm", "initial"]);
-        insert_project(&orch.db.local, "fixture", repo.to_str().unwrap(), None).await;
-        let requirements = || {
-            orch.fleet
-                .project_requirements_at(&orch.db.local, &home, "fixture", &repo)
-        };
-        let mut context = ProjectSourceContext {
-            project_id: "fixture".into(),
-            project_key: "fixture".into(),
-            checkout: repo.clone(),
-            workspace: None,
-            stored_default_branch: None,
-        };
-        assert_eq!(
-            context.effective_live_default_branch(&home).unwrap(),
-            "planted"
-        );
-        assert_eq!(
-            context.live_config(&home).unwrap().resolved().governing,
-            ConfigRevision::InTreeCheckout
-        );
-
-        git(
-            &repo,
-            &["clone", "-q", "--bare", ".", origin.to_str().unwrap()],
-        );
-        git(
-            &repo,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
-        git(
-            &repo,
-            &[
-                "clone",
-                "-q",
-                origin.to_str().unwrap(),
-                publisher.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(
-            context.effective_live_default_branch(&home).unwrap(),
-            "main"
-        );
-        let error = context.live_config(&home).err().unwrap();
-        assert!(
-            error.contains("main@origin") && error.contains("finish project setup"),
-            "{error}"
-        );
-        git(&repo, &["switch", "-qc", "feature"]);
-        std::fs::write(&checkout_config, "setupCommands: [staged]\n").unwrap();
-        git(&repo, &["add", ".cairn"]);
-        let dirty = "setupCommands: [dirty]\nterminalCommands: [{name: dev, command: checkout-dev}]\nscratch: {ceilingMiB: 91}\n";
-        std::fs::write(&checkout_config, dirty).unwrap();
-        let head = git(&repo, &["rev-parse", "HEAD"]);
-        let index = git(&repo, &["ls-files", "--stage"]);
-        let status = git(&repo, &["status", "--porcelain"]);
-
-        let jj = jj::environment_with_binary(jj_bin, &home);
-        let store = jj::project_store_dir(&home, &repo);
-        jj::ensure_project_store_with_default(&jj, &store, &repo, Some("main")).unwrap();
-        context.stored_default_branch = Some("unrecorded".into());
-        assert_eq!(
-            context.effective_live_default_branch(&home).unwrap(),
-            "unrecorded"
-        );
-        let error = context.live_config(&home).err().unwrap();
-        assert!(
-            error.contains("unrecorded@origin") && error.contains("push and record"),
-            "{error}"
-        );
-        context.stored_default_branch = Some("main".into());
-
-        let observe = || {
-            git(&publisher, &["add", ".cairn"]);
-            git(&publisher, &["commit", "-qm", "origin config"]);
-            git(&publisher, &["push", "-q", "origin", "main"]);
-            let commit = jj::fetch_origin_observation(&store, "main")
-                .unwrap()
-                .unwrap();
-            jj::record_default_origin_observation(&jj, &store, "main", &commit).unwrap();
-            assert_eq!(commit, git(&publisher, &["rev-parse", "HEAD"]));
-            commit
-        };
-
-        let origin_config = project_source::live_config_path(&publisher);
-        let valid = b"# preserve these bytes\nsetupCommands: [origin]\ndefaultBranch: another\nrequires: [github-credential]\nterminalCommands: [{name: dev, command: origin-dev}]\nscratch: {ceilingMiB: 87}\n\n";
-        std::fs::write(&origin_config, valid).unwrap();
-        let commit = observe();
-        let pinned = context.live_config(&home).unwrap();
-        assert_eq!(pinned.origin_branch(), Some("main"));
-        assert!(pinned.checkout_differs());
-        assert_eq!(
-            pinned.resolved().governing,
-            ConfigRevision::InTreeCommit(commit)
-        );
-        assert_eq!(pinned.resolved().bytes.as_deref(), Some(valid.as_slice()));
-        assert_eq!(
-            context.effective_live_default_branch(&home).unwrap(),
-            "main"
-        );
-        assert_eq!(
-            pinned.settings().unwrap().setup_commands.unwrap(),
-            ["origin"]
-        );
-        assert_eq!(
-            cairn_config::project_settings::untrusted_checkout(&pinned.source_identity()),
-            Some(repo.as_path())
-        );
-        assert!(pinned.settings_in_force().unwrap().setup_commands.is_none());
-        let policy = pinned.execution_policy().unwrap();
-        assert!(policy.setup_commands.is_empty());
-        assert_eq!(policy.requires, [GithubCredential]);
-        assert_eq!(requirements().unwrap().capabilities, [GithubCredential]);
-        assert!(live_terminal_commands(&orch, "fixture")
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            ceiling_bytes(&orch, "fixture").await.unwrap(),
-            87 * 1024 * 1024
-        );
-
-        trust::set(&repo, "fixture", ProjectTrust::Trusted);
-        let terminals = live_terminal_commands(&orch, "fixture").await;
-        trust::remove(&repo);
-        let terminals = terminals.unwrap();
-        let accepted = ["origin-dev".into(), "checkout-dev".into()];
-        assert!(resolve_carveouts("origin-dev", &terminals, &accepted).unconfined);
-        assert!(!resolve_carveouts("checkout-dev", &terminals, &accepted).unconfined);
-
-        std::fs::write(&origin_config, b"requires: [unknown-capability]\n").unwrap();
-        observe();
-        assert!(context
-            .live_config(&home)
-            .unwrap()
-            .execution_policy()
-            .is_err());
-
-        std::fs::write(&origin_config, b"setupCommands: [").unwrap();
-        observe();
-        let broken = context.live_config(&home).unwrap();
-        assert!(matches!(
-            broken.settings_strict(),
-            Err(ProjectConfigError::Parse { .. })
-        ));
-        assert!(broken
-            .settings_in_force()
-            .unwrap_err()
-            .contains("main@origin"));
-        assert!(requirements().unwrap_err().contains("main@origin"));
-        let question = crate::execution::checks::CheckPlacementQuestion {
-            explicit_executor_name: None,
-            selector: None,
-            verdict_platforms: Vec::new(),
-            cross_verdict_targets: Vec::new(),
-            compiles_rust: false,
-        };
-        let occupancy = |pinned_policy| {
-            crate::execution::checks::review_placement_occupancy(
-                &orch,
-                "fixture",
-                repo.to_str().unwrap(),
-                pinned_policy,
-                &question,
-            )
-        };
-        let refusal = occupancy(None).expect_err("unavailable policy is not measured occupancy");
-        assert!(refusal.contains("main@origin"), "{refusal}");
-        assert!(occupancy(Some(&policy)).is_ok());
-        assert!(live_terminal_commands(&orch, "fixture")
-            .await
-            .unwrap_err()
-            .contains("main@origin"));
-        assert!(ceiling_bytes(&orch, "fixture")
-            .await
-            .unwrap_err()
-            .contains("main@origin"));
-
-        std::fs::remove_file(&origin_config).unwrap();
-        observe();
-        let missing = context.live_config(&home).unwrap();
-        assert!(matches!(
-            missing.settings_strict(),
-            Err(ProjectConfigError::Missing { .. })
-        ));
-        assert!(missing
-            .settings_in_force()
-            .unwrap()
-            .setup_commands
-            .is_none());
-        assert_eq!(
-            pinned.settings().unwrap().setup_commands.unwrap(),
-            ["origin"]
-        );
-        assert!(requirements().unwrap().capabilities.is_empty());
-        assert!(live_terminal_commands(&orch, "fixture")
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            ceiling_bytes(&orch, "fixture").await.unwrap(),
-            cairn_config::project_settings::DEFAULT_SCRATCH_CEILING_MIB * 1024 * 1024
-        );
-
-        #[cfg(unix)]
-        {
-            std::fs::create_dir_all(origin_config.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink("#", &origin_config).unwrap();
-            observe();
-            let error = context.live_config(&home).err().unwrap();
-            assert!(
-                error.contains("main@origin") && error.contains("not a blob"),
-                "{error}"
-            );
-        }
-        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git(&repo, &["ls-files", "--stage"]), index);
-        assert_eq!(git(&repo, &["status", "--porcelain"]), status);
-        assert_eq!(std::fs::read_to_string(checkout_config).unwrap(), dirty);
-    }
-
-    #[tokio::test]
     async fn workspace_rows_pin_the_store_snapshot_by_stable_id() {
         let db = migrated_db().await;
         let home = tempfile::tempdir().unwrap();
@@ -778,7 +515,7 @@ mod tests {
                 snapshot.sha(),
                 &creator(),
                 "later configuration",
-                &[cairn_core_base::project_config_store::StoreEffect::Write {
+                &[crate::project_config_store::StoreEffect::Write {
                     path: "config.yaml".into(),
                     bytes: b"setupCommands: [later]\n".to_vec(),
                 }],

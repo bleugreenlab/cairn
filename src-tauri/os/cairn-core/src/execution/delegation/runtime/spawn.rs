@@ -1,6 +1,4 @@
 use crate::config::agents as config_agents;
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
 use crate::execution::delegation::{
     DelegatedTaskPayload, SpawnCallPacketsInput, SpawnTaskPacketsInput, SpawnWorkflowPacketsInput,
 };
@@ -11,6 +9,8 @@ use crate::execution::jobs::{
 use crate::models::AgentConfig;
 use crate::orchestrator::Orchestrator;
 use cairn_common::protocol::CallbackResponse;
+use cairn_core_base::library_roots;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_models::turn::SuspendKind;
 use serde::Serialize;
@@ -163,7 +163,7 @@ pub fn select_task_skills(
     let mut packages = std::collections::BTreeMap::new();
     for name in names {
         let (pin, package) =
-            crate::config::skills::capture_execution_skill(roots, name, ExecutionSource::Explicit)?;
+            cairn_config::skills::capture_execution_skill(roots, name, ExecutionSource::Explicit)?;
         if pins.contains_key(&pin.name) {
             return Err(format!("Duplicate task skill '{name}'"));
         }

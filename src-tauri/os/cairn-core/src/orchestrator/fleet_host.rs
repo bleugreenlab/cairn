@@ -254,7 +254,7 @@ impl ResidencyHost for ResidencyPorts {
         check_lane: bool,
     ) -> BoxFuture<'a, Result<cairn_config::project_settings::ExecutionProjectPolicy, String>> {
         Box::pin(async move {
-            let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+            let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                 &self.db.local,
                 &self.config_dir,
                 project_id,

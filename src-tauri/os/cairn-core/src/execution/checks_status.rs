@@ -424,7 +424,7 @@ impl NodeCheckStatusCache {
         object_repository: &Path,
         commit: &str,
     ) -> Option<Arc<CommitChecksContract>> {
-        let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             db, home, project_id,
         )
         .await

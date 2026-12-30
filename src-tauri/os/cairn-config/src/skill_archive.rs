@@ -5,9 +5,9 @@ use std::path::{Component, Path};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::skill_package::{build_fetched_skill, FetchedFile, FetchedSkill};
+use crate::skill_package::{build_fetched_skill, FetchedFile, FetchedSkill};
 
-pub(crate) const MAX_COMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_COMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_FILES: usize = 500;
@@ -46,10 +46,10 @@ pub(crate) fn validate_portable_relative_path(path: &str) -> Result<(), String> 
 }
 
 fn ignored_metadata_path(path: &str) -> bool {
-    super::pack::is_os_metadata_path(Path::new(path))
+    crate::pack::is_os_metadata_path(Path::new(path))
 }
 
-pub(crate) fn parse_skill_archive(bytes: &[u8], filename: &str) -> Result<FetchedSkill, String> {
+pub fn parse_skill_archive(bytes: &[u8], filename: &str) -> Result<FetchedSkill, String> {
     if bytes.len() as u64 > MAX_COMPRESSED_BYTES {
         return Err(format!(
             "Skill archive exceeds the {} MB compressed limit",
@@ -182,7 +182,7 @@ fn excluded_export_path(path: &str) -> bool {
         || path.ends_with(".swp")
 }
 
-pub(crate) fn build_skill_archive(skill_id: &str, skill_dir: &Path) -> Result<Vec<u8>, String> {
+pub fn build_skill_archive(skill_id: &str, skill_dir: &Path) -> Result<Vec<u8>, String> {
     validate_portable_relative_path(skill_id)?;
     if skill_id.contains('/') {
         return Err("Skill id must be a single portable directory name".into());

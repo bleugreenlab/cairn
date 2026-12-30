@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use super::mcp_servers::McpServerConfig;
+use cairn_packs::server_config::McpServerConfig;
 
 #[derive(Debug, Deserialize)]
 struct RawImportedServer {

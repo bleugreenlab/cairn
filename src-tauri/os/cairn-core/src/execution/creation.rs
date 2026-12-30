@@ -7,7 +7,7 @@ use crate::models::Job;
 use cairn_core_base::storage::LocalDb;
 
 pub fn project_default_branches(home: &Path) -> Arc<dyn ProjectDefaultBranches> {
-    crate::config::project_source_context::SourceDefaultBranches::shared(home)
+    cairn_core_base::project_source_context::SourceDefaultBranches::shared(home)
 }
 
 pub fn create_jobs_for_execution(db: Arc<LocalDb>, execution_id: &str) -> Result<Vec<Job>, String> {

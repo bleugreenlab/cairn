@@ -1,8 +1,9 @@
 use crate::callback_fixtures::{change_resource_as_run, read_resource_as_run};
 use crate::common;
 use crate::mcp_run_execution_fixtures::{git, request, setup_without_executor};
+use cairn_config::mcp_tools::McpToolCatalog;
 use cairn_core::internal::gateway::{
-    McpCallOutcome, McpGateway, McpProgressSink, McpResourceDef, McpToolCallResult, McpToolCatalog,
+    McpCallOutcome, McpGateway, McpProgressSink, McpResourceDef, McpToolCallResult,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::security::BrokeredMcpConfig;
@@ -181,7 +182,7 @@ impl Fixture {
     }
 
     async fn assert_reaches(&self, server: &str, project: Option<&Path>) {
-        let key = cairn_core::config::secrets::credential_key(server, project);
+        let key = cairn_config::mcp_servers::credential_key(server, project);
         let list = self.read("cairn://mcp").await;
         assert!(list.contains(&format!("## {server} (stdio)")), "{list}");
         self.gateway.take();

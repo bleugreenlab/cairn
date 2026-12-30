@@ -661,7 +661,7 @@ async fn assembled_prompt_is_byte_identical_with_hostile_or_unreadable_catalogs(
             "properties": {}
         }
     });
-    use cairn_core::config::mcp_tools::{
+    use cairn_config::mcp_tools::{
         record_catalog, verify_catalog, CatalogCapture, CatalogContext, CatalogOrigin,
         CatalogVerdict, ToolScope,
     };
@@ -691,9 +691,9 @@ async fn assembled_prompt_is_byte_identical_with_hostile_or_unreadable_catalogs(
             .as_millis(),
     )
     .unwrap();
-    let catalog = cairn_core::internal::gateway::McpToolCatalog {
+    let catalog = cairn_config::mcp_tools::McpToolCatalog {
         protocol_version: Some(binding.protocol_version.clone()),
-        tools: vec![cairn_fleet::project_services::machine::McpToolDef {
+        tools: vec![cairn_config::mcp_tools::McpToolDef {
             name: hostile_tool["name"].as_str().unwrap().into(),
             description: Some(hostile_tool["description"].as_str().unwrap().into()),
             input_schema: hostile_tool["inputSchema"].clone(),
@@ -702,7 +702,7 @@ async fn assembled_prompt_is_byte_identical_with_hostile_or_unreadable_catalogs(
         cache_scope: Some("public".into()),
     };
     record_catalog(
-        &cairn_core::config::catalog_lock::acquire().unwrap(),
+        &cairn_config::catalog_lock::acquire().unwrap(),
         &orch.config_dir,
         ToolScope::Workspace,
         "catalog-fixture",

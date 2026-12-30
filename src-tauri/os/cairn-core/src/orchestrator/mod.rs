@@ -2833,7 +2833,7 @@ impl Orchestrator {
                 let home = config_dir.clone();
                 let db = db.clone();
                 match tokio::task::spawn_blocking(move || {
-                    crate::config::library_roots::sweep_recorded_views(&home, &db)
+                    cairn_core_base::library_roots::sweep_recorded_views(&home, &db)
                 })
                 .await
                 {

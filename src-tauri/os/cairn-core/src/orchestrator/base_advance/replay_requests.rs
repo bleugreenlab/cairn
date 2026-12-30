@@ -1736,15 +1736,16 @@ async fn plan_take_committed_tip(
             )
             .len(),
     };
-    let config =
-        crate::config::project_source_context::ProjectSourceContext::load_in(db, home, project_id)
-            .await
-            .map_err(|error| {
-                PlanStop::Refused(format!(
-                    "The project's config source could not be selected, so the base's landing \
+    let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
+        db, home, project_id,
+    )
+    .await
+    .map_err(|error| {
+        PlanStop::Refused(format!(
+            "The project's config source could not be selected, so the base's landing \
                  rules are unknown: {error}. Nothing was installed."
-                ))
-            })?;
+        ))
+    })?;
     let (planned_store, planned_base) = (store.to_path_buf(), base.clone());
     let carry_paths = scope.candidate_paths;
     let plan = conflict_session::bounded_store_assessment_measured(jj, left, scope, move |jj| {

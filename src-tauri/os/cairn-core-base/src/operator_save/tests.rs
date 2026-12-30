@@ -1,7 +1,7 @@
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = crate::env::git()
+    let output = cairn_platform::env::git()
         .args(args)
         .current_dir(dir)
         .output()
@@ -314,7 +314,7 @@ fn classify_follows_what_git_says() {
 
 #[tokio::test]
 async fn recorded_staging_uses_pinned_yaml_and_rebases_only_settings() {
-    use cairn_core_base::jj;
+    use crate::jj;
 
     let Some(jj_bin) = jj::testing::jj_bin() else {
         return;

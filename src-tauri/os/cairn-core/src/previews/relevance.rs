@@ -6,8 +6,8 @@ use crate::config::project_settings::{
     parse_project_settings, PreviewRequiredSettings, ProjectSettingsFile,
 };
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision};
-use crate::config::tree_readers::ObjectRepoTree;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::tree_readers::ObjectRepoTree;
 
 pub struct PreviewRelevance {
     impact: Vec<GlobMatcher>,
@@ -107,7 +107,7 @@ pub async fn for_landing(
         let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project)
             .await
             .map_err(|error| error.to_string())?;
-        let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+        let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             &db,
             &orch.config_dir,
             project,

@@ -154,7 +154,7 @@ pub use persistence::load_job_conn;
 pub(crate) use slash_commands::resolve_skill_slash_command;
 #[cfg(feature = "test-utils")]
 pub use snapshots::deliver_queued_messages_for_test;
-pub(crate) use snapshots::{job_prompt_pins, queued_transcript_event};
+pub(crate) use snapshots::queued_transcript_event;
 #[cfg(test)]
 pub(crate) use snapshots::{store_seed_event_with_turn, store_user_event_with_turn};
 pub use speech::ResumeMessage;

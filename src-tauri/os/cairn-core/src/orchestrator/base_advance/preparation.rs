@@ -855,7 +855,7 @@ pub async fn held_by_parent_conflict(
 }
 
 pub(crate) fn regenerate_rules_at(
-    config: &crate::config::project_source_context::ProjectSourceContext,
+    config: &cairn_core_base::project_source_context::ProjectSourceContext,
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
     base: &str,
@@ -5235,8 +5235,8 @@ impl Context<'_> {
     async fn landing_config(
         &self,
         base: &str,
-    ) -> Option<Arc<crate::config::project_source_context::ProjectSourceContext>> {
-        crate::config::project_source_context::ProjectSourceContext::load_in(
+    ) -> Option<Arc<cairn_core_base::project_source_context::ProjectSourceContext>> {
+        cairn_core_base::project_source_context::ProjectSourceContext::load_in(
             self.db,
             &self.orch.config_dir,
             &self.request.project_id,
@@ -5321,7 +5321,7 @@ impl Context<'_> {
     async fn regenerate_rules_at(
         &self,
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
-        config: Arc<crate::config::project_source_context::ProjectSourceContext>,
+        config: Arc<cairn_core_base::project_source_context::ProjectSourceContext>,
     ) -> Option<crate::orchestrator::landing::RegenerateRules> {
         let budget = self.compute_allowance(self.compute_budget);
         let jj = budget.scope(&self.jj.at_operation(&coordinate.operation));
@@ -5357,7 +5357,7 @@ impl Context<'_> {
         coordinate: &cairn_core_base::jj::AdvanceCoordinate,
         diagnostic: &cairn_core_base::jj::ConflictDiagnostic,
         regenerable: Option<Arc<RegenerablePlan>>,
-        config: Arc<crate::config::project_source_context::ProjectSourceContext>,
+        config: Arc<cairn_core_base::project_source_context::ProjectSourceContext>,
     ) -> Result<DeclaredOutcome, PreparationRefusal> {
         use crate::orchestrator::conflict_session::{bounded_store_assessment, AssessmentScope};
         let session = load_active_session(self.db, &self.request.branch)

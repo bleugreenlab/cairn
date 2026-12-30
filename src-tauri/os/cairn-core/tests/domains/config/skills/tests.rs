@@ -1,7 +1,8 @@
 #[allow(unused_imports)]
 use cairn_config::library::{LibraryRoots, Origin};
-use cairn_core::config::skills::*;
+use cairn_config::skills::*;
 use cairn_core::config::ConfigResult;
+use cairn_core::execution::jobs::snapshots::verify_job_skill_pins;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
@@ -513,7 +514,7 @@ fn test_delete_skill_project_scoped_leaves_workspace() {
     );
 
     delete_skill(
-        &cairn_core::config::trusted_roots(cfg, &proj),
+        &cairn_config::library::test_support::trusted_roots(cfg, &proj),
         "my-skill",
         None,
     )
@@ -541,9 +542,12 @@ fn test_get_skill_project_shadows_workspace() {
         "---\nname: my-skill\ndescription: Project version\n---\n\nProj.",
     );
 
-    let skill = get_skill(&cairn_core::config::trusted_roots(cfg, &proj), "my-skill")
-        .unwrap()
-        .unwrap();
+    let skill = get_skill(
+        &cairn_config::library::test_support::trusted_roots(cfg, &proj),
+        "my-skill",
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(skill.description, "Project version");
     assert!(skill.is_project_scoped());
 }

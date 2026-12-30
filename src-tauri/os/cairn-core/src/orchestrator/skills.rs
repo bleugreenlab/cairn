@@ -2,8 +2,9 @@ use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{located, LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
-use crate::config::{skills as config_skills, ConfigResult};
+use crate::config::ConfigResult;
 use crate::models::{slugify, CreateSkillConfig, SkillConfig, UpdateSkillConfig};
+use cairn_config::skills as config_skills;
 
 use super::config_resource::{self, merge_optional, scope_origin, ConfigResource};
 use super::config_store_write::ProjectWrite;
@@ -350,7 +351,7 @@ impl Orchestrator {
     pub fn preview_skill_archive(
         &self,
         path: &Path,
-    ) -> Result<crate::config::skill_package::FetchedSkill, String> {
+    ) -> Result<cairn_config::skill_package::FetchedSkill, String> {
         validate_skill_archive_file(path)?;
         let bytes =
             std::fs::read(path).map_err(|e| format!("Failed to read selected .skill file: {e}"))?;
@@ -358,7 +359,7 @@ impl Orchestrator {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("import.skill");
-        crate::config::skill_archive::parse_skill_archive(&bytes, filename)
+        cairn_config::skill_archive::parse_skill_archive(&bytes, filename)
     }
 
     pub fn install_skill_archive(
@@ -393,14 +394,14 @@ impl Orchestrator {
         };
         let skill = config_skills::get_skill(&roots, id)?
             .ok_or_else(|| format!("Skill '{id}' was not found in the selected scope"))?;
-        let bytes = crate::config::skill_archive::build_skill_archive(&skill.id, &skill.dir_path)?;
+        let bytes = cairn_config::skill_archive::build_skill_archive(&skill.id, &skill.dir_path)?;
         std::fs::write(destination, bytes)
             .map_err(|e| format!("Failed to write .skill archive: {e}"))
     }
 
     fn install_fetched_skill_package(
         &self,
-        fetched: crate::config::skill_package::FetchedSkill,
+        fetched: cairn_config::skill_package::FetchedSkill,
         project_id: Option<&str>,
         principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
@@ -415,7 +416,7 @@ impl Orchestrator {
         let roots = project
             .as_ref()
             .map_or(&workspace_roots, ProjectWrite::roots);
-        let installed_dir = crate::config::skill_package::install_fetched_skill(&fetched, roots)?;
+        let installed_dir = cairn_config::skill_package::install_fetched_skill(&fetched, roots)?;
 
         let final_id = installed_dir
             .file_name()
@@ -494,7 +495,7 @@ fn validate_skill_archive_file(path: &Path) -> Result<(), String> {
     if !metadata.is_file() {
         return Err("Selected .skill path is not a regular file".into());
     }
-    if metadata.len() > crate::config::skill_archive::MAX_COMPRESSED_BYTES {
+    if metadata.len() > cairn_config::skill_archive::MAX_COMPRESSED_BYTES {
         return Err("Selected .skill file exceeds the 50 MB compressed limit".into());
     }
     Ok(())

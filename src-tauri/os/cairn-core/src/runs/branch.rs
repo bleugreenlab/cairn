@@ -248,7 +248,7 @@ async fn resolve_project_caches(
     )
     .await
     .map_err(|error| error.to_string())?;
-    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let context = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &bound.project_id,
@@ -262,7 +262,7 @@ async fn resolve_project_caches(
     let (base, current, default_commit) = {
         let store = bound.repository_path.clone();
         let default_branch = bound.default_branch.clone();
-        let reader = crate::config::tree_readers::ObjectRepoTree {
+        let reader = cairn_core_base::tree_readers::ObjectRepoTree {
             repo: checkout.clone(),
         };
         let current = load_project_caches_at(&checkout, &commit, &reader)?;
@@ -2067,7 +2067,7 @@ pub(crate) async fn project_context_by_id_in_db(
     let repo_path = repo_path.filter(|path| !path.trim().is_empty());
     let source = match repo_path {
         Some(_) => Some(
-            crate::config::project_source_context::ProjectSourceContext::load_in(
+            cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                 db, home, project_id,
             )
             .await?,

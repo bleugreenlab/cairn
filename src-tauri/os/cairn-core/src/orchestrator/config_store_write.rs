@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, ProjectLayer, ProjectTrust};
 
-use crate::config::library_roots;
-use crate::config::project_source_context::ProjectSourceContext;
+use cairn_core_base::library_roots;
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
+use cairn_core_base::project_source_context::ProjectSourceContext;
 
 use super::Orchestrator;
 
@@ -52,7 +52,8 @@ impl Orchestrator {
         if let Some((_, error)) = &roots.unavailable_project {
             return Err(error.clone());
         }
-        if let Some((roots, _)) = crate::config::operator_save::staged_roots(&ctx, roots.clone())? {
+        if let Some((roots, _)) = cairn_core_base::operator_save::staged_roots(&ctx, roots.clone())?
+        {
             return Ok(ProjectWrite::Operator { roots });
         }
         if roots.recorded_project.is_some() {

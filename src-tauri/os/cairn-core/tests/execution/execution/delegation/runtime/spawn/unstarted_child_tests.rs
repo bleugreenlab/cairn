@@ -1,5 +1,4 @@
 use cairn_core::config::agents as config_agents;
-use cairn_core::config::library_roots;
 use cairn_core::execution::delegation::runtime::common::testing::{
     lookup_run_context, prepare_task_packet,
 };
@@ -13,6 +12,7 @@ use cairn_core::execution::delegation::runtime::spawn::*;
 use cairn_core::execution::delegation::{DelegatedTaskPayload, SpawnTaskPacketsInput};
 use cairn_core::execution::jobs::calls::prepare_call_run;
 use cairn_core::execution::jobs::CreateCallRunInput;
+use cairn_core_base::library_roots;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -839,16 +839,19 @@ async fn pending_task_materializes_its_admitted_package_after_source_removal() {
     let [launch_pin] = launch.skills.as_slice() else {
         panic!("launch must load exactly one pin");
     };
-    let access =
-        cairn_core::config::skills::pinned_skill_for_job(&orch.db.local, job_id, "frozen-pending")
-            .await
-            .unwrap()
-            .expect("job-scoped package access must use the recorded pin");
+    let access = cairn_core::execution::jobs::snapshots::pinned_skill_for_job(
+        &orch.db.local,
+        job_id,
+        "frozen-pending",
+    )
+    .await
+    .unwrap()
+    .expect("job-scoped package access must use the recorded pin");
     assert_eq!(&access, launch_pin);
     assert_eq!(access.0, pins["frozen-pending"]);
     assert_eq!(access.1, packages["frozen-pending"]);
     assert!(
-        cairn_core::config::skills::pinned_skill_prompt(&access.0, &access.1)
+        cairn_config::skills::pinned_skill_prompt(&access.0, &access.1)
             .unwrap()
             .contains("Original package.")
     );

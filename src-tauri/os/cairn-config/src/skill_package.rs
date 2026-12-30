@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
+use crate::library::{LibraryKind, LibraryRoots, Origin};
 
-use crate::skills::parse_skill_markdown;
+use crate::skill_markdown::parse_skill_markdown;
 
-use super::skills::SkillMeta;
+use crate::skills::SkillMeta;
 
 #[derive(Debug, Clone)]
 pub struct FetchedFile {
@@ -55,7 +55,7 @@ pub(crate) fn build_fetched_skill(
     })
 }
 
-pub(crate) fn install_fetched_skill(
+pub fn install_fetched_skill(
     skill: &FetchedSkill,
     roots: &LibraryRoots,
 ) -> Result<PathBuf, String> {
@@ -64,7 +64,7 @@ pub(crate) fn install_fetched_skill(
         .layer_dir(LibraryKind::Skill, &target)
         .ok_or("Missing skill install directory")?;
 
-    crate::skills::validate_skill_name(&skill.skill_id)?;
+    crate::skill_markdown::validate_skill_name(&skill.skill_id)?;
     let mut final_id = skill.skill_id.clone();
     let mut counter = 1;
     while skills_dir.join(&final_id).join("SKILL.md").exists() {
@@ -82,10 +82,10 @@ pub(crate) fn install_fetched_skill(
     }
 
     for file in &skill.files {
-        super::skill_archive::validate_portable_relative_path(&file.relative_path)?;
+        crate::skill_archive::validate_portable_relative_path(&file.relative_path)?;
     }
 
-    crate::skills::validate_skill_name(&final_id)?;
+    crate::skill_markdown::validate_skill_name(&final_id)?;
     let markdown = skill
         .files
         .iter()
@@ -94,7 +94,7 @@ pub(crate) fn install_fetched_skill(
     let source =
         std::str::from_utf8(&markdown.content).map_err(|_| "SKILL.md is not valid UTF-8")?;
     let parsed = parse_skill_markdown(source)?;
-    super::skills::validate_prospective_skill(
+    crate::skills::validate_prospective_skill(
         roots,
         &target,
         &final_id,
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn renamed_import_exports_a_readable_archive_with_its_parent() {
-        use super::super::skill_archive::{build_skill_archive, parse_skill_archive};
+        use crate::skill_archive::{build_skill_archive, parse_skill_archive};
 
         let temp = tempfile::tempdir().unwrap();
         let roots = LibraryRoots::workspace(temp.path());
@@ -267,7 +267,7 @@ mod tests {
         let imported = parse_skill_archive(&exported, "child-1.skill").unwrap();
         assert_eq!(imported.skill_id, "child-1");
         assert_eq!(imported.prompt, "Authored instructions.");
-        let skill = super::super::skills::get_skill(&roots, "child-1")
+        let skill = crate::skills::get_skill(&roots, "child-1")
             .unwrap()
             .unwrap();
         assert_eq!(skill.parent.as_deref(), Some("guide"));
@@ -295,7 +295,7 @@ mod tests {
         let original = "---\nname: test-skill\ndescription: Local\n---\n\nOriginal.";
         write_skill_md(&skill_path, original);
         let mut roots = LibraryRoots::at(temp.path().join("home"), Some(&project));
-        roots.recorded_project = Some(cairn_config::library::RecordedProjectLibrary {
+        roots.recorded_project = Some(crate::library::RecordedProjectLibrary {
             lease: None,
             branch: "main".into(),
             commit: "recorded".into(),

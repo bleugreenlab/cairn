@@ -7,7 +7,6 @@ use cairn_common::identity::PrincipalRef;
 use cairn_core::config::project_settings::{
     prepare_project_settings_document, PopulateConfig, ProjectSettingsFile, PROJECT_SETTINGS_KEYS,
 };
-use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::credentials::AccountOverrides;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
@@ -17,6 +16,7 @@ use cairn_core::projects::default_branch::{
     write_project_settings, write_project_settings_at_revision, ConfigDefault, DefaultBranchChange,
 };
 use cairn_core::references::ProjectReference;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use cairn_core_base::services::RealClock;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_uri::{parse_uri, CairnResource};
@@ -1478,7 +1478,7 @@ mod tests {
         let store = ProjectConfigStore::open(&orch.config_dir, &id).unwrap();
         let initial = store.snapshot().unwrap();
         assert!(initial.file("config.yaml").unwrap().is_some());
-        let roots = cairn_core::config::library_roots::roots(&orch.config_dir, Some(&context));
+        let roots = cairn_core_base::library_roots::roots(&orch.config_dir, Some(&context));
         assert!(roots.project.as_ref().unwrap().trust.is_trusted());
         assert!(roots.project.as_ref().unwrap().pinned);
         super::super::dispatch::dispatch_resource_change(

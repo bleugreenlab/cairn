@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use cairn_db::models::OutputSchema;
 
 use crate::library_scope::LibraryScope;
-use cairn_core::config::workflows::{self as config_workflows, FileWorkflow};
+use cairn_config::workflows::{self as config_workflows, FileWorkflow};
 use cairn_core::config::ConfigResult;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;

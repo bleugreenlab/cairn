@@ -318,8 +318,8 @@ pub(crate) fn host_selector_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_config::mcp_tools::McpToolDef;
     use cairn_core::internal::runs::batches::types::McpCallSpec;
-    use cairn_fleet::project_services::machine::McpToolDef;
 
     fn key() -> MachineServiceKey {
         "axon/axon".parse().unwrap()

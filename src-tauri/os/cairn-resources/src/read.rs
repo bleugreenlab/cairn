@@ -5859,7 +5859,7 @@ mod tests {
             installed_version: None,
             override_command: None,
             set_by: None,
-            catalog: vec![cairn_fleet::project_services::machine::McpToolDef {
+            catalog: vec![cairn_config::mcp_tools::McpToolDef {
                 name: "look".into(),
                 description: None,
                 input_schema: serde_json::json!({}),

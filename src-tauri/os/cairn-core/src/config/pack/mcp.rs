@@ -21,7 +21,7 @@ pub fn store_pack_mcp_value(
         return Err("A value is required".to_string());
     }
 
-    let key = crate::config::secrets::credential_key(server, None);
+    let key = cairn_config::mcp_servers::credential_key(server, None);
     match entry.setup.get(var).map(|s| s.kind).unwrap_or_default() {
         McpVarKind::Path => {
             if !Path::new(value).is_absolute() {

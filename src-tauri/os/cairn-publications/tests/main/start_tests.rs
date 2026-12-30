@@ -111,7 +111,7 @@ async fn live_targets_read_external_git_targets_at_commit() {
         std::path::PathBuf::from("../../../../repository/.git"),
     ] {
         std::fs::write(backend.join("git_target"), target.to_str().unwrap()).unwrap();
-        let in_tree = cairn_core::config::project_source_context::ProjectSourceContext {
+        let in_tree = cairn_core_base::project_source_context::ProjectSourceContext {
             project_id: "project-1".into(),
             project_key: "P".into(),
             checkout: repo.clone(),

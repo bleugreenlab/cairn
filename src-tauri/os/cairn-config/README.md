@@ -16,6 +16,11 @@ layer without taking a dependency on the application runtime or database.
 - [Library](src/library.rs) defines `LibraryRoots`, `LibraryRef`, and
   `LibraryItem`. For a caller-facing lookup, start with
   [agents::resolve_agent](src/agents.rs) or [addons::resolve_addon](src/addons.rs).
+- [Skills](src/skills.rs) and [workflows](src/workflows.rs) load, validate and
+  write their packages. [MCP tools](src/mcp_tools.rs) stores tool catalogs bound
+  to the configuration they were read under.
+- [Keybinds](src/keybinds.rs) checks shortcuts against an action table that
+  [build.rs](build.rs) generates from the UI action manifest.
 
 ## Boundaries
 

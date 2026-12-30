@@ -85,7 +85,7 @@ pub async fn repair(
     };
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
-    let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
+    let config = match cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
         project_id,

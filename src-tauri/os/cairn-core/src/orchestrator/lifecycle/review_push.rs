@@ -928,7 +928,7 @@ pub(super) async fn bounded_candidate_is_due(
         return Ok(false);
     };
     let repo_root = std::path::PathBuf::from(&coords.repository_path);
-    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &coords.project_id,

@@ -102,14 +102,14 @@ async fn mcp_server(
     server: &str,
 ) -> Result<(String, McpServerConfig), String> {
     use crate::config::mcp_servers;
-    use crate::config::secrets::credential_key;
+    use cairn_config::mcp_servers::credential_key;
     match scope {
         SlotScope::Workspace => mcp_servers::load_workspace_mcp_servers(&orch.config_dir)
             .remove(server)
             .map(|config| (credential_key(server, None), config))
             .ok_or_else(|| format!("No workspace MCP server is named `{server}`")),
         SlotScope::Project { project_id } => {
-            let project = crate::config::project_source_context::ProjectSourceContext::load_in(
+            let project = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
                 &orch.db.local,
                 &orch.config_dir,
                 project_id,

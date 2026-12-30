@@ -1,5 +1,5 @@
 use cairn_config::library::{located, LibraryKind, LibraryRoots, Origin, ResolveError, Resolved};
-use cairn_core::config::skills::{self as config_skills, FileSkill, SkillMetaUpdate};
+use cairn_config::skills::{self as config_skills, FileSkill, SkillMetaUpdate};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::run_context;
@@ -80,7 +80,7 @@ pub(super) async fn apply_skill_create(
 ) -> Result<String, String> {
     let name = super::payload_trimmed_non_empty_str(payload, "name", &[])
         .ok_or("payload.name is required and must be a non-empty string")?;
-    cairn_core::skills::validate_skill_name(name)
+    cairn_config::skill_markdown::validate_skill_name(name)
         .map_err(|e| format!("Invalid skill name: {e}"))?;
     let description = super::payload_non_empty_str(payload, "description", &[])
         .ok_or("payload.description is required and must be a non-empty string")?;
@@ -111,7 +111,7 @@ pub(super) async fn apply_skill_create(
         recorded_view: None,
         parent: None,
         id: name.to_string(),
-        name: cairn_core::skills::titlecase_slug(name),
+        name: cairn_config::skill_markdown::titlecase_slug(name),
         description: description.to_string(),
         prompt: prompt.to_string(),
         allowed_tools,
@@ -241,9 +241,12 @@ pub(super) async fn apply_skill_patch(
             .get("content")
             .and_then(|value| value.as_str())
             .ok_or("payload.replaceSection.content is required")?;
-        skill.prompt =
-            cairn_core::skills::replace_section_in_prompt(&skill.prompt, heading, content)
-                .map_err(|e| format!("Section replacement failed: {e}"))?;
+        skill.prompt = cairn_config::skill_markdown::replace_section_in_prompt(
+            &skill.prompt,
+            heading,
+            content,
+        )
+        .map_err(|e| format!("Section replacement failed: {e}"))?;
     }
     if let Some(tools) = payload_string_array(payload, "allowedTools")? {
         skill.allowed_tools = if tools.is_empty() { None } else { Some(tools) };

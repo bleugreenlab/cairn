@@ -4,14 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-use cairn_config::library::{
+use crate::library::{
     self, LibraryItem, LibraryKind, LibraryRef, LibraryRoots, Listed, Origin, ResolveError,
     Resolved,
 };
-use cairn_db::models::OutputSchema;
+use cairn_domain::OutputSchema;
 use cairn_sandbox::read_guard::ReadGuard;
 
-use super::ConfigResult;
+use crate::ConfigResult;
 
 pub const DEFAULT_SCRIPT: &str = "main.ts";
 
@@ -71,7 +71,7 @@ struct WorkflowManifest {
 
 #[derive(Debug, Clone)]
 pub struct FileWorkflow {
-    pub recorded_view: Option<cairn_config::library::RecordedLibraryLease>,
+    pub recorded_view: Option<crate::library::RecordedLibraryLease>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -91,7 +91,7 @@ impl FileWorkflow {
 }
 
 impl LibraryItem for FileWorkflow {
-    fn retain_recorded_view(&mut self, lease: Option<cairn_config::library::RecordedLibraryLease>) {
+    fn retain_recorded_view(&mut self, lease: Option<crate::library::RecordedLibraryLease>) {
         self.recorded_view = lease;
     }
 
@@ -252,7 +252,7 @@ pub struct SaveWorkflowSpec<'a> {
     pub layer: &'a Origin,
 }
 
-pub(crate) fn is_plain_component(value: &str) -> bool {
+pub fn is_plain_component(value: &str) -> bool {
     !value.is_empty()
         && value != "."
         && !value.contains('/')
@@ -489,7 +489,7 @@ fn load_workflow_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileWorkfl
 mod tests {
     use super::*;
     #[allow(unused_imports)]
-    use cairn_config::library::{LibraryRoots, Origin};
+    use crate::library::{LibraryRoots, Origin};
     use tempfile::tempdir;
 
     #[test]
@@ -611,9 +611,12 @@ mod tests {
             "name: WF\ndescription: Project version\n",
         );
 
-        let w = get_workflow(&crate::config::trusted_roots(cfg, &proj), "wf")
-            .unwrap()
-            .unwrap();
+        let w = get_workflow(
+            &crate::library::test_support::trusted_roots(cfg, &proj),
+            "wf",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(w.description, "Project version");
         assert!(w.is_project_scoped());
     }

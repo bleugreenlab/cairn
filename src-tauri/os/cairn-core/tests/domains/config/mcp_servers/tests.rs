@@ -1,6 +1,6 @@
 use cairn_config::fleet::MachineServiceKey;
 use cairn_core::config::machine_services::MachineServiceSnapshot;
-use cairn_core::config::project_source_context::ProjectSourceContext;
+use cairn_core_base::project_source_context::ProjectSourceContext;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 #[test]

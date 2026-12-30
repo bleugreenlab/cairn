@@ -1,26 +1,27 @@
 use cairn_config::fleet::MachineServiceKey;
+use cairn_config::mcp_tools::McpToolCatalog;
+use cairn_config::mcp_tools::McpToolDef;
+use cairn_config::mcp_tools::{
+    self, CatalogCapture, CatalogContext, CatalogOrigin, CatalogRecord, CatalogVerdict, ToolScope,
+};
 use cairn_core::config::machine_services::MachineServiceSnapshot;
 use cairn_core::config::mcp_servers::McpServerConfigExt;
 use cairn_core::config::mcp_servers::{
     project_mcp_servers_in_force, resolve_mcp_server_entries, unreadable_project_config_refusal,
     McpServerConfig, ResolvedMcpServer,
 };
-use cairn_core::config::mcp_tools::{
-    self, CatalogCapture, CatalogContext, CatalogOrigin, CatalogRecord, CatalogVerdict, ToolScope,
-};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::gateway::{
-    McpConnectionState, McpConnectionStatus, McpGateway, McpLastRun, McpToolCatalog,
+    McpConnectionState, McpConnectionStatus, McpGateway, McpLastRun,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_fleet::project_services::machine::MachineServiceInstance;
-use cairn_fleet::project_services::machine::McpToolDef;
 use std::collections::HashMap;
 
 pub struct McpCaller {
     session_key: String,
-    project: Option<cairn_core::config::project_source_context::ProjectSourceContext>,
+    project: Option<cairn_core_base::project_source_context::ProjectSourceContext>,
     project_id: Option<String>,
     project_servers: HashMap<String, McpServerConfig>,
     servers: HashMap<String, ResolvedMcpServer>,
@@ -89,7 +90,7 @@ impl McpCaller {
 }
 
 type RunProjectServers = (
-    Option<cairn_core::config::project_source_context::ProjectSourceContext>,
+    Option<cairn_core_base::project_source_context::ProjectSourceContext>,
     HashMap<String, McpServerConfig>,
 );
 
@@ -110,7 +111,7 @@ async fn load_project_servers(
     let Some(project_id) = project_id else {
         return Ok((None, HashMap::new()));
     };
-    let project = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
+    let project = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         db, config_dir, project_id,
     )
     .await?;
@@ -212,7 +213,7 @@ struct ReadContext<'a> {
     db: &'a LocalDb,
     config_dir: &'a std::path::Path,
     session_key: &'a str,
-    project: Option<&'a cairn_core::config::project_source_context::ProjectSourceContext>,
+    project: Option<&'a cairn_core_base::project_source_context::ProjectSourceContext>,
     project_id: Option<&'a str>,
     project_servers: &'a HashMap<String, McpServerConfig>,
     machines: &'a MachineServiceSnapshot,
@@ -236,7 +237,7 @@ impl<'a> ReadContext<'a> {
                 .map(ToolScope::Project)
                 .unwrap_or(ToolScope::Workspace),
             project_id: self.project_id,
-            credential_key: cairn_core::config::secrets::credential_key(name, project_scope),
+            credential_key: cairn_config::mcp_servers::credential_key(name, project_scope),
         }
     }
 }
@@ -526,7 +527,7 @@ async fn publish(
         project_servers: &project_servers,
         ..*read
     };
-    let guard = cairn_core::config::catalog_lock::acquire()?;
+    let guard = cairn_config::catalog_lock::acquire()?;
     let registry =
         resolve_mcp_server_entries(read.config_dir, Some(&project_servers), read.machines);
     let current = registry
@@ -677,7 +678,7 @@ fn render_provenance(source: &CatalogSource) -> String {
 fn sorted_tools(tools: &[McpToolDef]) -> Vec<&McpToolDef> {
     let mut tools: Vec<_> = tools.iter().collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
-    tools.truncate(cairn_core::config::mcp_tools::MAX_CATALOG_TOOLS);
+    tools.truncate(cairn_config::mcp_tools::MAX_CATALOG_TOOLS);
     tools
 }
 
@@ -1200,7 +1201,7 @@ mod tests {
             name: String,
             entry: ResolvedMcpServer,
             projects: HashMap<String, McpServerConfig>,
-            project: Option<cairn_core::config::project_source_context::ProjectSourceContext>,
+            project: Option<cairn_core_base::project_source_context::ProjectSourceContext>,
         }
 
         impl Fixture {

@@ -158,14 +158,14 @@ pub fn prepare_workflow_run(
     })?;
 
     let package_path = input.script_path.parent().unwrap_or_else(|| Path::new("."));
-    let recorded_package = crate::config::library_roots::recorded_package(
+    let recorded_package = cairn_core_base::library_roots::recorded_package(
         &orch.config_dir,
         package_path,
         &input.script_path,
     )?;
 
     let recorded_view = if let Some(package) = &recorded_package {
-        let lease = crate::config::library_roots::acquire_recorded_view(&orch.config_dir)?;
+        let lease = cairn_core_base::library_roots::acquire_recorded_view(&orch.config_dir)?;
         package.require_available(package_path, &input.script_path)?;
         Some(lease)
     } else {
@@ -519,9 +519,9 @@ async fn respawn_workflow_run(
     }
     let (package, script) = (Path::new(&row.package_path), Path::new(&row.script_path));
     let _recorded_lease = if let Some(recorded) =
-        crate::config::library_roots::recorded_package(&orch.config_dir, package, script)?
+        cairn_core_base::library_roots::recorded_package(&orch.config_dir, package, script)?
     {
-        let lease = crate::config::library_roots::acquire_recorded_view(&orch.config_dir)?;
+        let lease = cairn_core_base::library_roots::acquire_recorded_view(&orch.config_dir)?;
         if !load_workflow_run_row_by_job(&orch.db.local, &row.job_id)
             .await?
             .is_some_and(|durable| {
@@ -608,8 +608,9 @@ pub fn redispatch_package(
     package: &Path,
     script: &Path,
 ) -> Result<(Option<RedispatchView>, PathBuf, PathBuf), String> {
-    if let Some(recorded) = crate::config::library_roots::recorded_package(home, package, script)? {
-        let lease = crate::config::library_roots::acquire_recorded_view(home)?;
+    if let Some(recorded) = cairn_core_base::library_roots::recorded_package(home, package, script)?
+    {
+        let lease = cairn_core_base::library_roots::acquire_recorded_view(home)?;
         recorded.require_available(package, script)?;
         return Ok((
             Some(RedispatchView::Recorded { _lease: lease }),
@@ -904,7 +905,7 @@ pub async fn launch_standalone_workflow(
     };
     let base_branch = stored_default_branch.unwrap_or_else(|| "main".to_string());
 
-    let workflow = crate::config::workflows::get_workflow(
+    let workflow = cairn_config::workflows::get_workflow(
         &orch.library_roots_async(Some(project_id)).await?,
         workflow_id,
     )?
@@ -1011,8 +1012,8 @@ pub async fn launch_standalone_workflow(
     );
 
     let branch_policy = match workflow.branch {
-        crate::config::workflows::WorkflowBranchMode::None => super::CallBranchPolicy::None,
-        crate::config::workflows::WorkflowBranchMode::Inherit => super::CallBranchPolicy::Inherit,
+        cairn_config::workflows::WorkflowBranchMode::None => super::CallBranchPolicy::None,
+        cairn_config::workflows::WorkflowBranchMode::Inherit => super::CallBranchPolicy::Inherit,
     };
     let prepared = prepare_workflow_run(
         orch,
@@ -1078,3 +1079,7 @@ pub async fn launch_standalone_workflow(
         run_id: prepared.run_id,
     })
 }
+
+#[cfg(test)]
+#[path = "workflow_retention_tests.rs"]
+mod retention_tests;

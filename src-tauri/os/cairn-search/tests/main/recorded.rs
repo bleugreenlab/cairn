@@ -1,13 +1,14 @@
 use super::fixture::{agent, fixture, git, operator, Fixture, PROJECT};
+use cairn_config::skills::{capture_execution_skill, resolve_skill};
+use cairn_config::workflows::{get_workflow, FileWorkflow};
 use cairn_core::config::{
     agents::resolve_agent,
     library::{LibraryKind, LibraryRoots, ResolveError},
-    library_index, library_roots,
-    skills::{capture_execution_skill, resolve_skill},
-    workflows::{get_workflow, FileWorkflow},
+    library_index,
 };
 use cairn_core::projects::library_trust::{revoke, trust};
 use cairn_core_base::jj;
+use cairn_core_base::library_roots;
 use cairn_db::storage::ExternalSource;
 use cairn_domain::ExecutionSource;
 use cairn_search::sources::library::LibraryDefinitions;

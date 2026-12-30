@@ -1026,7 +1026,7 @@ async fn exact_request_coordinate(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &target.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
+    let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
         &db,
         &orch.config_dir,
         &target.project_id,

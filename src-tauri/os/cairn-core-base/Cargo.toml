@@ -38,6 +38,7 @@ uuid = { version = "1.0", features = ["v4"] }
 regex = "1"
 chrono = "0.4"
 cairn-vcs = { path = "../cairn-vcs" }
+cairn-workflow = { path = "../cairn-workflow" }
 cairn-platform = { path = "../cairn-platform" }
 cairn-common = { path = "../cairn-common", features = ["pq-sig"] }
 serde_json = "1.0"

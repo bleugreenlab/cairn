@@ -26,11 +26,12 @@ impl RequirementsFleetInternal for Fleet {
         project_id: &str,
         project_path: &Path,
     ) -> Result<ProjectPlacementRequirements, String> {
-        let policy = crate::config::project_source_context::ProjectSourceContext::load_in_blocking(
-            db, home, project_id,
-        )
-        .and_then(|context| context.live_config(home)?.execution_policy())
-        .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))?;
+        let policy =
+            cairn_core_base::project_source_context::ProjectSourceContext::load_in_blocking(
+                db, home, project_id,
+            )
+            .and_then(|context| context.live_config(home)?.execution_policy())
+            .map_err(|error| cairn_fleet::eligibility::project_config_refusal(&error))?;
         Ok(self.project_requirements_with_policy(project_id, &policy, project_path))
     }
 
