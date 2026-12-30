@@ -59,6 +59,7 @@ contract!(
     pausing_a_budget_limited_goal_answers_budget_limited,
     objectiveless_goal_set_on_goalless_thread,
     resume_unknown_thread_falls_back,
+    retention_deletes_only_what_nothing_uses,
     error_notification_fatal,
     error_notification_capacity,
     mcp_tool_call_items,

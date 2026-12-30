@@ -1,9 +1,9 @@
-use cairn_core::internal::backends::claude_transcript_retention::*;
+use cairn_core::internal::backends::conversation_retention::*;
 use cairn_core_base::storage::LocalDb;
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_db::turso::Value;
-use cairn_session::backends::claude_transcript_retention::*;
+use cairn_domain::conversation_retention::*;
 use std::sync::Arc;
 
 const A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -90,6 +90,7 @@ async fn the_lookup_finds_confirmed_and_unconfirmed_sessions_and_live_children()
             terminal_reason: Some("rotated_reseed".into()),
             reopenable: false,
             closed_at: Some(NOW),
+            has_live_run: false,
             has_unlaunched_child: false,
         }]
     );
@@ -153,7 +154,11 @@ async fn the_lookup_seeks_every_table_it_reads() {
         })
         .await
         .unwrap();
-    for index in ["idx_sessions_backend_id", "idx_sessions_parent_session_id"] {
+    for index in [
+        "idx_sessions_backend_id",
+        "idx_sessions_parent_session_id",
+        "idx_runs_session_id_created_at",
+    ] {
         assert!(
             plan.iter().any(|line| line.contains(index)),
             "expected {index}: {plan:#?}"

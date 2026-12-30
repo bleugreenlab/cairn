@@ -2131,3 +2131,81 @@ pub fn replacement_exclusion(env: &ContractEnv, omit_revert: bool) -> CaseResult
     )?;
     env.no_egress(c)
 }
+
+pub fn retention_deletes_only_what_nothing_uses(env: &ContractEnv) -> CaseResult {
+    use cairn_models::session::codex::retention::{AppServerDeleter, DeleteFailure, ThreadDeleter};
+    use cairn_models::wire::codex_app_server::errors::is_held_thread_error;
+
+    let c = Check("retention_deletes_only_what_nothing_uses");
+    let refusal = |result: Result<(), DeleteFailure>, what: &str| match result {
+        Err(DeleteFailure::Refused(message)) => Ok(message),
+        other => Err(c.fail(format!("{what}: expected a refusal, got {other:?}"))),
+    };
+    let mcp = fixture_mcp();
+    env.fake.queue([
+        Mode::Reply("ANSWER_SOURCE".into()),
+        Mode::Reply("ANSWER_FORK".into()),
+    ]);
+    let client = c.setup(env.launch(Some(&mcp), None), "starting app-server")?;
+    let mut parent = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone())),
+        "opening the source thread",
+    )?;
+    let source = parent.thread_id.clone();
+    let mut stream = env.stream(&client);
+    let (turn, _) = run_turn(c, &mut stream, &mut parent, "SOURCE_CANARY")?;
+    let mut child = c.ok(
+        env.open(&client, Open::new().mcp(mcp.clone()).fork(&source)),
+        "forking the source",
+    )?;
+    let fork = child.thread_id.clone();
+    run_turn(c, &mut stream, &mut child, "FORK_CANARY")?;
+
+    let home = env.dir().join("codex-home");
+    c.ok(
+        std::fs::create_dir_all(home.join("archived_sessions")),
+        "creating the archive directory",
+    )?;
+    let codex = c.some(env.managed().installed(), "an installed Codex")?;
+    let mut deleter = c.setup(
+        AppServerDeleter::start(&codex.path.to_string_lossy(), &home),
+        "starting the deleting app-server",
+    )?;
+    let live = refusal(deleter.delete(&fork), "deleting a thread in use")?;
+    c.that(is_held_thread_error(&live, &fork), || {
+        format!(
+            "Codex's text for a thread in use is {live}, which is_held_thread_error does not match"
+        )
+    })?;
+
+    client.shutdown();
+    c.that(
+        crate::pool_probes::exits_within(&client, Duration::from_secs(10)),
+        || "app-server did not exit".to_string(),
+    )?;
+    let referenced = refusal(deleter.delete(&source), "deleting a forked source")?;
+    c.that(is_held_thread_error(&referenced, &source), || {
+        format!("Codex's text for a forked source is {referenced}, which is_held_thread_error does not match")
+    })?;
+    for thread in [&fork, &source] {
+        if let Err(failure) = deleter.delete(thread) {
+            return Err(c.fail(format!("deleting unused thread {thread}: {failure:?}")));
+        }
+    }
+    let gone = refusal(deleter.delete(&source), "deleting a deleted thread")?;
+    c.that(is_missing_thread_error(&gone, &source), || {
+        format!("Codex's text for deleting a deleted thread is {gone}, which is_missing_thread_error does not match")
+    })?;
+
+    let restarted = c.setup(env.launch(Some(&mcp), None), "restarting app-server")?;
+    let reverted = match restarted.send_request(
+        "thread/revert",
+        json!({"threadId": source, "beforeTurnId": turn}),
+    ) {
+        Ok(result) => return Err(c.fail(format!("Codex reverted a deleted thread ({result})"))),
+        Err(error) => error,
+    };
+    c.that(is_missing_thread_error(&reverted, &source), || {
+        format!("Codex's text for reverting a deleted thread is {reverted}, which is_missing_thread_error does not match")
+    })
+}

@@ -2,11 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DAY_SECS: u64 = 24 * 60 * 60;
-
-pub const REOPEN_GRACE: Duration = Duration::from_secs(DAY_SECS);
-
-pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(7 * DAY_SECS);
+use cairn_domain::conversation_retention::{verdict, DeleteReason, SessionFacts, Tally, Verdict};
 
 const FAILURE_SAMPLES: usize = 3;
 
@@ -173,108 +169,6 @@ pub fn walk(stores: &[PathBuf]) -> Walk {
     walk
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionFacts {
-    pub status: String,
-    pub terminal_reason: Option<String>,
-    pub reopenable: bool,
-    pub closed_at: Option<i64>,
-    pub has_unlaunched_child: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Keep {
-    Open,
-    Failed,
-    PendingFork,
-    Grace,
-    RecentOrphan,
-}
-
-impl Keep {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Failed => "failed",
-            Self::PendingFork => "pending_fork",
-            Self::Grace => "grace",
-            Self::RecentOrphan => "recent_orphan",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeleteReason {
-    Rotation(Option<String>),
-    ResolutionPastGrace(String),
-    Orphan,
-}
-
-impl DeleteReason {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Rotation(reason) => reason.clone().unwrap_or_else(|| "unrecorded".to_string()),
-            Self::ResolutionPastGrace(reason) => reason.clone(),
-            Self::Orphan => "orphan".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Verdict {
-    Keep(Keep),
-    Delete(DeleteReason),
-}
-
-pub fn verdict(facts: &[SessionFacts], mtime: i64, now: i64) -> Verdict {
-    if facts.is_empty() {
-        return if mtime < now - ORPHAN_MIN_AGE.as_secs() as i64 {
-            Verdict::Delete(DeleteReason::Orphan)
-        } else {
-            Verdict::Keep(Keep::RecentOrphan)
-        };
-    }
-    let unclosed: Vec<&SessionFacts> = facts.iter().filter(|f| f.status != "closed").collect();
-    if !unclosed.is_empty() {
-        return Verdict::Keep(if unclosed.iter().all(|f| f.status == "failed") {
-            Keep::Failed
-        } else {
-            Keep::Open
-        });
-    }
-    if facts.iter().any(|f| f.has_unlaunched_child) {
-        return Verdict::Keep(Keep::PendingFork);
-    }
-    let grace_start = now - REOPEN_GRACE.as_secs() as i64;
-    if facts
-        .iter()
-        .any(|f| f.reopenable && f.closed_at.unwrap_or(mtime) > grace_start)
-    {
-        return Verdict::Keep(Keep::Grace);
-    }
-    match facts.iter().find(|f| f.reopenable) {
-        Some(resolved) => Verdict::Delete(DeleteReason::ResolutionPastGrace(
-            resolved.terminal_reason.clone().unwrap_or_default(),
-        )),
-        None => Verdict::Delete(DeleteReason::Rotation(
-            facts.iter().find_map(|f| f.terminal_reason.clone()),
-        )),
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-pub struct Tally {
-    pub count: usize,
-    pub bytes: u64,
-}
-
-impl Tally {
-    fn add(&mut self, bytes: u64) {
-        self.count += 1;
-        self.bytes += bytes;
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RetentionReport {
     pub dry_run: bool,
@@ -300,12 +194,7 @@ impl RetentionReport {
     }
 
     pub fn candidate_tally(&self) -> Tally {
-        self.candidates
-            .values()
-            .fold(Tally::default(), |total, tally| Tally {
-                count: total.count + tally.count,
-                bytes: total.bytes + tally.bytes,
-            })
+        self.candidates.values().copied().sum()
     }
 }
 
@@ -423,110 +312,26 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
-    const MINUTE: i64 = 60;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = DAY_SECS as i64;
+    const DAY: i64 = 24 * 60 * 60;
 
-    fn closed(reason: Option<&str>, reopenable: bool, closed_at: i64) -> SessionFacts {
+    fn rotated() -> SessionFacts {
         SessionFacts {
             status: "closed".into(),
-            terminal_reason: reason.map(str::to_string),
-            reopenable,
-            closed_at: Some(closed_at),
-            has_unlaunched_child: false,
-        }
-    }
-
-    fn with_status(status: &str) -> SessionFacts {
-        SessionFacts {
-            status: status.into(),
-            terminal_reason: None,
+            terminal_reason: Some("rotated_reseed".into()),
             reopenable: false,
-            closed_at: None,
+            closed_at: Some(NOW - 60),
+            has_live_run: false,
             has_unlaunched_child: false,
         }
     }
 
-    #[test]
-    fn what_a_session_may_still_replay_is_kept() {
-        let old = NOW - 400 * DAY;
-        let cases = [
-            (vec![with_status("open")], old, Keep::Open),
-            (vec![with_status("failed")], old, Keep::Failed),
-            (
-                vec![closed(Some("issue_merged"), true, NOW - 23 * HOUR)],
-                old,
-                Keep::Grace,
-            ),
-            (
-                vec![SessionFacts {
-                    has_unlaunched_child: true,
-                    ..closed(Some("rotated_reseed"), false, NOW - 30 * DAY)
-                }],
-                old,
-                Keep::PendingFork,
-            ),
-            (
-                vec![
-                    closed(Some("rotated_reseed"), false, NOW - 30 * DAY),
-                    with_status("open"),
-                ],
-                old,
-                Keep::Open,
-            ),
-            (vec![], NOW - 6 * DAY, Keep::RecentOrphan),
-            (
-                vec![SessionFacts {
-                    closed_at: None,
-                    ..closed(Some("issue_closed"), true, 0)
-                }],
-                NOW - 23 * HOUR,
-                Keep::Grace,
-            ),
-        ];
-        for (facts, mtime, keep) in cases {
-            assert_eq!(
-                verdict(&facts, mtime, NOW),
-                Verdict::Keep(keep),
-                "{facts:?}"
-            );
+    fn open() -> SessionFacts {
+        SessionFacts {
+            status: "open".into(),
+            terminal_reason: None,
+            closed_at: None,
+            ..rotated()
         }
-    }
-
-    #[test]
-    fn what_nothing_will_replay_is_deleted() {
-        for reason in [
-            Some("rotated_reseed"),
-            Some("rotated_compaction"),
-            Some("operator_compact"),
-            Some("provider_change"),
-            Some("superseded"),
-            Some("turn_settled"),
-            None,
-        ] {
-            assert_eq!(
-                verdict(&[closed(reason, false, NOW - MINUTE)], NOW, NOW),
-                Verdict::Delete(DeleteReason::Rotation(reason.map(str::to_string))),
-                "{reason:?}"
-            );
-        }
-        for reason in [
-            "issue_merged",
-            "issue_done",
-            "issue_closed",
-            "node_removed",
-            "job_cancelled",
-        ] {
-            assert_eq!(
-                verdict(&[closed(Some(reason), true, NOW - 25 * HOUR)], NOW, NOW),
-                Verdict::Delete(DeleteReason::ResolutionPastGrace(reason.to_string())),
-                "{reason}"
-            );
-        }
-        assert_eq!(
-            verdict(&[], NOW - 8 * DAY, NOW),
-            Verdict::Delete(DeleteReason::Orphan)
-        );
     }
 
     #[test]
@@ -573,11 +378,8 @@ mod tests {
         assert_eq!(a.bytes, 2 + 4 + 2 + 2);
 
         let facts = HashMap::from([
-            (
-                A.to_string(),
-                vec![closed(Some("rotated_reseed"), false, NOW - MINUTE)],
-            ),
-            (B.to_string(), vec![with_status("open")]),
+            (A.to_string(), vec![rotated()]),
+            (B.to_string(), vec![open()]),
         ]);
         let (mut report, deletions) = judge(walked, &facts, NOW);
         assert_eq!(deletions.len(), 1);
@@ -606,10 +408,7 @@ mod tests {
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let jsonl = stores[0].join("-work").join(format!("{A}.jsonl"));
         write(&jsonl, "before");
-        let facts = HashMap::from([(
-            A.to_string(),
-            vec![closed(Some("superseded"), false, NOW - MINUTE)],
-        )]);
+        let facts = HashMap::from([(A.to_string(), vec![rotated()])]);
 
         let (mut report, deletions) = judge(walk(&stores), &facts, NOW);
         assert_eq!(report.candidate_tally().count, 1);
@@ -704,10 +503,7 @@ mod tests {
             (jsonl, results)
         };
         let deleting = |stores: &[PathBuf]| {
-            let facts = HashMap::from([(
-                A.to_string(),
-                vec![closed(Some("rotated_reseed"), false, NOW - MINUTE)],
-            )]);
+            let facts = HashMap::from([(A.to_string(), vec![rotated()])]);
             judge(walk(stores), &facts, NOW)
         };
 

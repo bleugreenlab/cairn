@@ -38,6 +38,12 @@ pub fn is_missing_thread_error(err: &str, thread_id: &str) -> bool {
         && (thread_id.is_empty() || err.contains(thread_id))
 }
 
+pub fn is_held_thread_error(err: &str, thread_id: &str) -> bool {
+    err.contains(&format!("thread {thread_id}"))
+        && (err.contains("already has an active writer")
+            || err.contains("forked history still references it"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,6 +56,21 @@ mod tests {
         assert_eq!(json_rpc_error_message(&bare), "m1");
         assert_eq!(json_rpc_error_message(&envelope), "m2");
         assert_eq!(json_rpc_error_message("plain"), "plain");
+    }
+
+    #[test]
+    fn a_thread_codex_protects_is_held() {
+        for message in [
+            "thread t-1 already has an active writer",
+            "cannot delete thread t-1: forked history still references it",
+        ] {
+            assert!(is_held_thread_error(message, "t-1"), "{message}");
+            assert!(!is_held_thread_error(message, "t-2"), "{message}");
+        }
+        assert!(!is_held_thread_error(
+            "failed to delete thread t-1: disk I/O error",
+            "t-1"
+        ));
     }
 
     #[test]

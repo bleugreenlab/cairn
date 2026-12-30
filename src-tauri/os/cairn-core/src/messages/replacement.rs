@@ -1000,11 +1000,12 @@ fn prepare(
         RewindSelection::Native(rewind) => {
             let fallback_seed = seed()?;
             mark_provider_unsafe(db, &operation.id)?;
-            ReplacementContinuation::Native {
-                conversation_id: prepare_native(orch, operation, &rewind)?,
+            native_or_cold(
+                prepare_native(orch, operation, &rewind),
+                rewind.conversation_id(),
                 fallback_seed,
-                prepared_boot: orch.boot_at,
-            }
+                orch.boot_at,
+            )?
         }
         RewindSelection::Cold(reason) => cold(reason.as_str())?,
     };
@@ -1282,6 +1283,31 @@ fn mark_provider_unsafe(db: &Arc<LocalDb>, operation_id: &str) -> Result<(), Fai
 }
 
 const NATIVE_CONTEXT_UNAVAILABLE: &str = "native_context_unavailable";
+
+#[doc(hidden)]
+pub fn native_or_cold(
+    prepared: Result<String, Failure>,
+    conversation_id: &str,
+    fallback_seed: String,
+    prepared_boot: i64,
+) -> Result<ReplacementContinuation, Failure> {
+    use cairn_models::wire::codex_app_server::errors::is_missing_thread_error;
+    match prepared {
+        Ok(conversation_id) => Ok(ReplacementContinuation::Native {
+            conversation_id,
+            fallback_seed,
+            prepared_boot,
+        }),
+        Err(Failure::Code(_, error)) if is_missing_thread_error(&error, conversation_id) => {
+            log::warn!("conversation {conversation_id} is gone ({error}); replacing cold");
+            Ok(ReplacementContinuation::Cold {
+                reason: NATIVE_CONTEXT_UNAVAILABLE.to_string(),
+                seed: fallback_seed,
+            })
+        }
+        Err(failure) => Err(failure),
+    }
+}
 
 fn prepare_native(
     orch: &Orchestrator,

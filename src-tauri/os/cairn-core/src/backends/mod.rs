@@ -10,6 +10,8 @@ pub(crate) mod claude_transcript;
 #[doc(hidden)]
 pub mod claude_transcript_retention;
 pub mod codex;
+#[doc(hidden)]
+pub mod conversation_retention;
 pub mod custom;
 #[doc(hidden)]
 pub mod http_loop;

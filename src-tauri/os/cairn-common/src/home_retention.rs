@@ -686,8 +686,10 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "Cairn's CODEX_HOME and the Codex child",
         "providers",
         Lifecycle {
-            keyed_on: "the session, 30 days idle",
-            enforcer: "cairn-models session::codex::retention (cairn/6758)",
+            keyed_on: "the Cairn session whose backend_id names the thread",
+            enforcer: "cairn-models session::codex::retention: rotation closures at once, \
+                       resolution closures after REOPEN_GRACE (24 h), threads no session names \
+                       after 7 d; never an open session",
         },
     ),
     HomeEntry {

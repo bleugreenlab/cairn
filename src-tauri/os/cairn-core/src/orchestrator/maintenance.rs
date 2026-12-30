@@ -1,13 +1,9 @@
-use std::collections::HashMap;
-
-use cairn_models::session::codex::retention::{
-    prune_codex_home, unix_now, RetentionReport, RetentionStop,
-};
+use cairn_models::session::codex::retention::{unix_now, RetentionReport, RetentionStop};
 
 use super::Orchestrator;
 use crate::backends::codex::cairn_codex_home;
 use crate::backends::codex::retention::{
-    log_report, thread_activity, BACKLOG_INTERVAL, PASS_BUDGET, STEADY_INTERVAL,
+    execute_pass, log_report, plan_pass, BACKLOG_INTERVAL, PASS_BUDGET, STEADY_INTERVAL,
 };
 use crate::vcs_maintenance::{run_pass, MEASURE_INTERVAL};
 
@@ -36,8 +32,9 @@ impl Orchestrator {
         dry_run: bool,
     ) -> Option<crate::backends::claude_transcript_retention::RetentionReport> {
         use crate::backends::claude_transcript_retention::{
-            apply, event_detail, facts_across, judge, summary, walk, PASS_BUDGET,
+            apply, event_detail, judge, summary, walk, PASS_BUDGET,
         };
+        use crate::backends::conversation_retention::facts_across;
         let root = self.credential_store_handle().config_dir().to_path_buf();
         if root.as_os_str().is_empty() {
             log::debug!("Claude transcript retention skipped: no configuration root");
@@ -115,32 +112,16 @@ impl Orchestrator {
             log::debug!("Codex home retention skipped: Codex is not installed");
             return None;
         };
-        let now = unix_now();
-        let mut activity: HashMap<String, i64> = HashMap::new();
-        for db in self.db.all_dbs().await {
-            match thread_activity(&db, now).await {
-                Ok(rows) => {
-                    for (thread_id, active) in rows {
-                        let latest = activity.entry(thread_id).or_insert(active);
-                        *latest = (*latest).max(active);
-                    }
-                }
-                Err(error) => {
-                    log::warn!(
-                        "Codex home retention skipped: Cairn's session record could not be read: {error}"
-                    );
-                    return None;
-                }
-            }
-        }
+        let dbs = self.db.all_dbs().await;
+        let plan = plan_pass(&dbs, cairn_codex_home(), unix_now())
+            .await
+            .map_err(|error| log::warn!("Codex home retention skipped: {error}"))
+            .ok()?;
         let codex = installed.path.to_string_lossy().into_owned();
-        let home = cairn_codex_home();
-        let report = tokio::task::spawn_blocking(move || {
-            prune_codex_home(&codex, &home, &activity, now, PASS_BUDGET)
-        })
-        .await
-        .map_err(|error| log::error!("Codex home retention pass ended abnormally: {error}"))
-        .ok()?;
+        let report = execute_pass(dbs, codex, plan, PASS_BUDGET)
+            .await
+            .map_err(|error| log::error!("Codex home retention: {error}"))
+            .ok()?;
         log_report(&report);
         Some(report)
     }
