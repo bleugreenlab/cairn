@@ -200,6 +200,246 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
     assert_eq!(stored.bytes, bytes);
 }
 
+fn speckled_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut state = 5u32;
+    let pixels: Vec<u8> = (0..width * height * 3)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+fn decoded_image(image: &cairn_common::read::ImageBlock) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(&image.data)
+        .unwrap()
+}
+
+async fn stored_image(orch: &Orchestrator, bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let scope = cairn_core_base::attachments::AttachmentScope::new("proj-rb", "RB");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    cairn_core_base::attachments::store_image_base64(&orch.db.local, &scope, &encoded)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_region_of_a_stored_image_is_cut_in_its_own_pixels_and_cites_the_whole() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    let whole = speckled_png(60, 40);
+    let target = stored_image(&orch, &whole).await;
+    let read = |query: &str| {
+        read_batch_envelope_for_run(
+            &orch,
+            serde_json::json!([format!("{target}{query}")]),
+            Some("run-rb"),
+        )
+    };
+
+    let part = read("?region=10,5,20,30").await;
+    let [image] = &part.images[..] else {
+        panic!("{}", part.text);
+    };
+    let region = "10,5,20,30".parse().unwrap();
+    assert_eq!(
+        decoded_image(image),
+        cairn_image_shape::crop(&whole, region).unwrap()
+    );
+    assert_eq!(image.uri.as_deref(), Some(target.as_str()));
+    assert!(part.text.contains(&format!("]({target})")), "{}", part.text);
+
+    assert_eq!(decoded_image(&read("").await.images[0]), whole);
+    for (query, reason) in [
+        ("?region=50,0,20,10", "which is 60×40"),
+        ("?region=1,2,3", "x,y,width,height"),
+        ("?region=0,0,5,5&limit=3", "not supported"),
+    ] {
+        let refused = read(query).await;
+        assert_eq!(refused.segments[0].kind, SegmentKind::Error, "{query}");
+        assert!(refused.images.is_empty());
+        assert!(refused.text.contains(reason), "{query}: {}", refused.text);
+    }
+}
+
+fn serve_run_on(orch: &Orchestrator, provider: &str, model: &str) {
+    let mut handle = cairn_core::internal::agent_process::process::RunHandle::test_handle(
+        Some("run-rb"),
+        Some("job-rb"),
+    );
+    handle.facts = Some(cairn_models::interface::session::SessionFacts {
+        provider: provider.to_string(),
+        backend_session_id: None,
+        account_id: None,
+        host: cairn_models::interface::LOCAL_HOST.to_string(),
+        model: Some(model.to_string()),
+    });
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("run-rb".to_string(), handle);
+}
+
+#[tokio::test]
+async fn only_an_agy_run_gets_its_images_fitted_and_is_told_which_it_has_not_seen() {
+    use cairn_common::delivery::{
+        delivered_text_bytes, AGY_TOOL_RESULT_DELIVERY_BYTES, AGY_TOOL_RESULT_IMAGES,
+        AGY_TOOL_RESULT_IMAGE_BYTES,
+    };
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    let mut originals = Vec::new();
+    let mut targets = Vec::new();
+    for extra in 0..=AGY_TOOL_RESULT_IMAGES as u32 {
+        let png = speckled_png(200 + extra, 150);
+        targets.push(stored_image(&orch, &png).await);
+        originals.push(png);
+    }
+
+    for (provider, model) in [("claude", "opus"), ("codex", "gpt-5.5")] {
+        serve_run_on(&orch, provider, model);
+        let whole =
+            read_batch_envelope_for_run(&orch, serde_json::json!(targets), Some("run-rb")).await;
+        let received: Vec<Vec<u8>> = whole.images.iter().map(decoded_image).collect();
+        assert!(received == originals, "{provider} received other bytes");
+        assert!(!whole.text.contains("?region="), "{provider}");
+    }
+
+    serve_run_on(&orch, "agy", "gemini-4-neon");
+    let one =
+        read_batch_envelope_for_run(&orch, serde_json::json!([targets[0]]), Some("run-rb")).await;
+    assert!(one.images.len() > 1, "{}", one.text);
+    assert!(one.text.contains("Image 1 is all of it"), "{}", one.text);
+
+    let mut paths = targets.clone();
+    paths.push("cairn://help".to_string());
+    let crowded =
+        read_batch_envelope_for_run(&orch, serde_json::json!(paths), Some("run-rb")).await;
+    for shown in one.images.iter().chain(&crowded.images) {
+        assert!(decoded_image(shown).len() <= AGY_TOOL_RESULT_IMAGE_BYTES);
+    }
+    assert_eq!(crowded.images.len(), AGY_TOOL_RESULT_IMAGES);
+    assert_eq!(
+        crowded.text.matches("You have not seen this image").count(),
+        1,
+        "{}",
+        crowded.text
+    );
+    for target in &targets {
+        assert!(crowded.text.contains(&format!("]({target})")), "{target}");
+    }
+    let text = delivered_text_bytes(&crowded.text, &crowded.images);
+    assert!(text <= AGY_TOOL_RESULT_DELIVERY_BYTES, "{text}");
+}
+
+#[tokio::test]
+async fn a_read_of_eighty_images_tells_an_agy_run_how_many_it_has_not_seen() {
+    use cairn_common::delivery::{
+        delivered_text_bytes, AGY_TOOL_RESULT_DELIVERY_BYTES, AGY_TOOL_RESULT_IMAGES,
+    };
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    serve_run_on(&orch, "agy", "gemini-4-neon");
+    let mut targets = Vec::new();
+    for extra in 0..80 {
+        targets.push(stored_image(&orch, &speckled_png(100 + extra, 60)).await);
+    }
+    let read = read_batch_envelope_for_run(&orch, serde_json::json!(targets), Some("run-rb")).await;
+    assert_eq!(read.images.len(), AGY_TOOL_RESULT_IMAGES);
+    assert_eq!(
+        read.text
+            .matches("72 of the 80 images in this result are not shown")
+            .count(),
+        1,
+        "{}",
+        read.text
+    );
+    for target in &targets {
+        assert!(read.text.contains(&format!("=== {target}")), "{target}");
+    }
+    let bytes = delivered_text_bytes(&read.text, &read.images);
+    assert!(bytes <= AGY_TOOL_RESULT_DELIVERY_BYTES, "{bytes}");
+}
+
+#[tokio::test]
+async fn a_cell_shows_the_region_it_read_and_not_the_whole_image() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    serve_run_on(&orch, "claude", "opus");
+    let whole = speckled_png(60, 40);
+    let target = stored_image(&orch, &whole).await;
+    let part = format!("{target}?region=10,5,20,30");
+    let code = format!(
+        r#"
+            const read = await cairn.read("{part}");
+            if (read.error) throw new Error(JSON.stringify(read.error));
+            if (read.images[0] !== "{part}") throw new Error(read.images[0]);
+            image(read.images[0]);
+            try {{ image("{target}?limit=3"); throw new Error("accepted another query"); }}
+            catch (e) {{ if (!String(e).includes("only a stored Cairn image URI")) throw e; }}
+        "#
+    );
+    let request = agent_call("read_batch", serde_json::json!({ "js": code }));
+    let answer = cairn_mcp::dispatch::dispatch_tool(&orch, &request)
+        .await
+        .into_inner()
+        .content;
+    let cell: cairn_common::js_call::CellEnvelope =
+        serde_json::from_str(&answer).unwrap_or_else(|error| panic!("{error}: {answer}"));
+    assert!(!cell.js_failed, "{}", cell.text);
+    let [shown] = &cell.images[..] else {
+        panic!("{}", cell.text);
+    };
+    let region = "10,5,20,30".parse().unwrap();
+    assert_eq!(
+        decoded_image(shown),
+        cairn_image_shape::crop(&whole, region).unwrap()
+    );
+    assert!(
+        cell.text.contains(&format!("![image]({target})")),
+        "{}",
+        cell.text
+    );
+}
+
+#[tokio::test]
+async fn several_regions_in_one_read_are_all_shown_to_an_agy_run() {
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    serve_run_on(&orch, "agy", "gemini-4-neon");
+    let target = stored_image(&orch, &speckled_png(400, 300)).await;
+    let regions = [
+        "0,0,200,150",
+        "200,0,200,150",
+        "0,150,200,150",
+        "200,150,200,150",
+    ];
+    let paths = regions.map(|region| format!("{target}?region={region}"));
+    let read = read_batch_envelope_for_run(&orch, serde_json::json!(paths), Some("run-rb")).await;
+    assert!(read.images.len() >= regions.len(), "{}", read.text);
+    assert!(!read.text.contains("Image not shown"), "{}", read.text);
+    assert_eq!(
+        read.text.matches("image is shown").count(),
+        regions.len(),
+        "{}",
+        read.text
+    );
+}
+
 #[tokio::test]
 async fn a_failed_blame_returns_its_error_whole_under_an_offset() {
     let orch = seeded_orch().await;

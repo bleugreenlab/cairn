@@ -388,6 +388,10 @@ pub trait AgentBackend: Send + Sync {
     fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
         cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
     }
+
+    fn tool_result_image_limits(&self) -> Option<cairn_image_shape::Limits> {
+        None
+    }
 }
 
 #[doc(hidden)]
@@ -429,6 +433,17 @@ pub fn tool_result_delivery_bytes_for_run(orch: &Orchestrator, run_id: Option<&s
         .or_else(|| orch.context_window_for_context_tokens(&provider, model.as_deref()))
         .or_else(|| orch.context_window_for_context_tokens(&provider, reported_model.as_deref()));
     backend.tool_result_delivery_bytes(window)
+}
+
+pub fn tool_result_image_limits_for_run(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+) -> Option<cairn_image_shape::Limits> {
+    let provider = {
+        let processes = orch.process_state.processes.lock().ok()?;
+        processes.get(run_id?)?.facts.as_ref()?.provider.clone()
+    };
+    known_backend(&provider)?.tool_result_image_limits()
 }
 
 pub fn run_takes_input_only_between_turns(

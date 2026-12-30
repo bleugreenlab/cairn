@@ -76,6 +76,15 @@ impl AgentBackend for AgyBackend {
         cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES
     }
 
+    fn tool_result_image_limits(&self) -> Option<cairn_image_shape::Limits> {
+        use cairn_common::delivery::{AGY_TOOL_RESULT_IMAGES, AGY_TOOL_RESULT_IMAGE_BYTES};
+        Some(cairn_image_shape::Limits {
+            image_bytes: AGY_TOOL_RESULT_IMAGE_BYTES,
+            result_bytes: AGY_TOOL_RESULT_IMAGE_BYTES * AGY_TOOL_RESULT_IMAGES,
+            images: AGY_TOOL_RESULT_IMAGES,
+        })
+    }
+
     fn is_available(&self) -> Result<(), String> {
         cairn_models::managed::agy::AGY
             .host_supported()

@@ -27,6 +27,7 @@ members = [
   "os/cairn-export-project",
   "os/cairn-fleet",
   "os/cairn-gui-client",
+  "os/cairn-image-shape",
   "os/cairn-image-wire",
   "os/cairn-impact",
   "os/cairn-inference",

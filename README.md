@@ -91,6 +91,7 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 | [`cairn-procmem`](src-tauri/os/cairn-procmem/README.md) | Kernel process identity and shared process-tree sampling |
 | [`cairn-secret-store`](src-tauri/os/cairn-secret-store/README.md) | Sealed credential persistence and platform custody of the store's data key |
 | [`cairn-storage`](src-tauri/os/cairn-storage/README.md) | Object storage, disposable local content caching, and reusable backup primitives |
+| [`cairn-image-shape`](src-tauri/os/cairn-image-shape/README.md) | Fits an image into a client's delivery limits: region crops, palette and JPEG re-encoding, overviews and full-detail tiles |
 | [`cairn-toks`](src-tauri/os/cairn-toks/README.md) | Exact token counts, encodings, and token-budget cuts through the toks library |
 | [`cairn-web`](src-tauri/os/cairn-web/README.md) | Shared page-to-Markdown pipeline for HTTP reads and already-fetched bodies, including rendered HTML |
 | [`cairn-workspace-hack`](src-tauri/os/cairn-workspace-hack/README.md) | Dependency feature unification so scoped Rust tests can reuse full-workspace build artifacts |

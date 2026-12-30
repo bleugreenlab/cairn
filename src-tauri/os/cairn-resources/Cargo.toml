@@ -20,6 +20,7 @@ cairn-attention = { path = "../cairn-attention" }
 cairn-workflow = { path = "../cairn-workflow" }
 cairn-config = { path = "../cairn-config" }
 cairn-models = { path = "../cairn-models" }
+cairn-image-shape = { path = "../cairn-image-shape" }
 cairn-inference = { path = "../cairn-inference" }
 cairn-channels = { path = "../cairn-channels" }
 cairn-platform = { path = "../cairn-platform" }
@@ -94,6 +95,7 @@ async-trait = "0.1"
 ctor = { version = "1", default-features = false }
 filetime = "0.2"
 mockall = "0.13"
+png = "0.18"
 regex = "1"
 serde_json = "1.0"
 serial_test = "3"

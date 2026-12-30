@@ -7,7 +7,10 @@ pub(crate) const PROJECT_IMAGE_CONTRACT: ResourceContract = ResourceContract {
     uri_template: "cairn://p/{project}/{issue}/images/{n}",
     name: "Project image",
     description: "Immutable stored image returned as one native image block; also addressable project-wide (cairn://p/{project}/images/{n}) and, for images stored before scoped addresses existed, by content hash. A removed image answers with its tombstone (who removed it, when, why) instead of bytes",
-    read_projections: NO_PROJECTIONS,
+    read_projections: &[ProjectionSpec {
+        key: "region",
+        values: "x,y,width,height — one part of the image at full detail, in the stored image's own pixels",
+    }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[STORED_OBJECT_REMOVAL],

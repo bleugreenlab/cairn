@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: aaed2178335622e968bbd6404bcbad2ab5a3f7533f1106bbe237dc7efb0ec953
+# inputs-fingerprint: f499abd4037f819ca2b64cfea42d456e5027c643eb03060b54dbcee2c6c95fda
 
 [package]
 name = "cairn-workspace-hack"
@@ -104,7 +104,7 @@ bit-set = { version = "=0.8.0", default-features = true, features = ["std"] }
 bit-vec = { version = "=0.8.0", default-features = true, features = ["std"] }
 bstr = { version = "=1.12.1", default-features = true, features = ["alloc", "serde", "std", "unicode"] }
 bumpalo = { version = "=3.19.1", default-features = true, features = ["collections"] }
-bytemuck = { version = "=1.24.0", default-features = false, features = ["bytemuck_derive", "derive"] }
+bytemuck = { version = "=1.24.0", default-features = false, features = ["bytemuck_derive", "derive", "extern_crate_alloc"] }
 byteorder = { version = "=1.5.0", default-features = true, features = ["std"] }
 chrono = { version = "=0.4.45", default-features = true, features = ["alloc", "clock", "iana-time-zone", "js-sys", "now", "oldtime", "serde", "std", "wasm-bindgen", "wasmbind", "winapi", "windows-link"] }
 clap = { version = "=4.5.54", default-features = true, features = ["color", "derive", "env", "error-context", "help", "std", "suggestions", "usage"] }

@@ -21,6 +21,7 @@ cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 futures-util = "0.3"
 async-trait = "0.1"
 cairn-common = { path = "../cairn-common" }
+cairn-image-shape = { path = "../cairn-image-shape" }
 cairn-tls = { path = "../cairn-tls" }
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
@@ -74,6 +75,7 @@ cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
 cairn-common = { path = "../cairn-common", features = ["test-utils"] }
 cairn-core = { path = "../cairn-core", features = ["test-utils"] }
 ctor = { version = "1", default-features = false }
+png = "0.18"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 serial_test = "3"

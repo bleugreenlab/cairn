@@ -12,11 +12,15 @@ pub const RUN_ID: &str = "agy-contract-run";
 const HOME_URI: &str = "cairn://p/contract/1/1/builder";
 const CREDENTIAL: &str = "agy-contract-placeholder";
 
+pub type ImageAnswer =
+    Arc<dyn Fn(&[Option<String>]) -> (String, Vec<cairn_common::read::ImageBlock>) + Send + Sync>;
+
 #[derive(Default)]
 struct Seen {
     requests: Vec<CallbackRequest>,
     results: Vec<String>,
     todos: Vec<String>,
+    images: BTreeMap<String, ImageAnswer>,
 }
 
 pub struct CallbackStub {
@@ -67,6 +71,11 @@ impl CallbackStub {
             residence.join("mcp-logs").to_string_lossy().into_owned(),
         );
         env
+    }
+
+    pub fn serve_image(&self, address: &str, answer: ImageAnswer) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.images.insert(address.to_string(), answer);
     }
 
     pub fn run_output(&self) -> &str {
@@ -150,7 +159,10 @@ fn mcp_child_logs_only_to_the_contract_residence() {
 
 fn serve(mut stream: TcpStream, seen: &Mutex<Seen>, run_output: &str) -> Result<(), String> {
     let request = read_request(&stream)?;
-    let (shown, result) = answer(&request, &mut seen.lock().unwrap().todos, run_output)?;
+    let (shown, result) = match image_read(&request, seen)? {
+        Some(answered) => answered,
+        None => answer(&request, &mut seen.lock().unwrap().todos, run_output)?,
+    };
     {
         let mut seen = seen.lock().unwrap();
         seen.requests.push(request);
@@ -198,6 +210,43 @@ fn read_request(stream: &TcpStream) -> Result<CallbackRequest, String> {
         .read_exact(&mut body)
         .map_err(|error| error.to_string())?;
     serde_json::from_slice(&body).map_err(|error| format!("not a callback request: {error}"))
+}
+
+fn image_read(
+    request: &CallbackRequest,
+    seen: &Mutex<Seen>,
+) -> Result<Option<(String, String)>, String> {
+    let targets: Vec<(&str, Option<String>)> = request.payload["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|path| match path.split_once("?region=") {
+            Some((address, region)) => (address, Some(region.replace("%2C", ","))),
+            None => (path, None),
+        })
+        .collect();
+    let Some((address, _)) = targets.first() else {
+        return Ok(None);
+    };
+    let Some(answer) = seen.lock().unwrap().images.get(*address).cloned() else {
+        return Ok(None);
+    };
+    let regions: Vec<Option<String>> = targets
+        .iter()
+        .filter(|(target, _)| target == address)
+        .map(|(_, region)| region.clone())
+        .collect();
+    let (text, images) = answer(&regions);
+    let envelope = ReadBatchEnvelope {
+        text: text.clone(),
+        images,
+        segments: Vec::new(),
+        affordances: Vec::new(),
+        bodies: None,
+    };
+    let encoded = serde_json::to_string(&envelope).map_err(|error| error.to_string())?;
+    Ok(Some((text, encoded)))
 }
 
 fn answer(

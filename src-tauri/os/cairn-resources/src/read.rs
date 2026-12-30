@@ -1807,9 +1807,22 @@ pub async fn produce_cairn_resource(
     };
 
     if let CairnResource::ProjectImage { project, reference } = &resource {
-        if let Some(error) = reject_query_params("project image", &split.params) {
+        let (regions, others): (Vec<_>, Vec<_>) = split
+            .params
+            .iter()
+            .cloned()
+            .partition(|param| param.key == "region");
+        if let Some(error) = reject_query_params("project image", &others) {
             return RenderedResource::failed(error, affordance);
         }
+        let region = match regions
+            .last()
+            .map(|param| param.value.parse::<cairn_image_shape::Region>())
+            .transpose()
+        {
+            Ok(region) => region,
+            Err(error) => return RenderedResource::failed(error, affordance),
+        };
         let (db, project_id) = match authorized_attachment_db(orch, request, project).await {
             Ok(resolved) => resolved,
             Err(error) => return RenderedResource::failed(error, affordance),
@@ -1817,7 +1830,29 @@ pub async fn produce_cairn_resource(
         return match cairn_core_base::attachments::fetch_image(&db, &project_id, project, reference)
             .await
         {
-            Ok(fetched) => stored_image_resource(fetched, project, reference, affordance),
+            Ok(mut fetched) => {
+                if let Some(region) = region {
+                    let whole = std::mem::take(&mut fetched.bytes);
+                    let cut = cairn_mcp::image_delivery::off_thread(move || {
+                        cairn_image_shape::crop(&whole, region).map_err(|error| error.to_string())
+                    })
+                    .await
+                    .and_then(|cut| cut);
+                    match cut {
+                        Ok(cut) => {
+                            fetched.bytes = cut;
+                            fetched.media_type = "image/png".to_string();
+                        }
+                        Err(error) => {
+                            return RenderedResource::failed(
+                                format!("No part of this image could be read: {error}"),
+                                affordance,
+                            )
+                        }
+                    }
+                }
+                stored_image_resource(fetched, project, reference, affordance)
+            }
             Err(error) => RenderedResource::failed(error.to_string(), affordance),
         };
     }

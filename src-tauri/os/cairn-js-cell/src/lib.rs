@@ -808,7 +808,7 @@ impl Output {
                 image.data.len()
             )));
         }
-        if let Some(uri) = image.uri.as_deref() {
+        if let Some(uri) = image.uri.as_deref().and_then(|uri| uri.split('?').next()) {
             self.text(djs_embed::Data::String(format!("![image]({uri})")))?;
         }
         self.image_bytes += image.data.len();

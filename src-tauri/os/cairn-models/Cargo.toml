@@ -49,7 +49,10 @@ cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
 cairn-procmem = { path = "../cairn-procmem" }
 # The claude-contract suite reads a live process's launch environment.
 libc = "0.2"
-# The agy-contract suite draws the PNGs its image probes paste.
+# The agy-contract suite draws the images its probes send, and serves its screen
+# through the shaper production reads use.
+cairn-image-shape = { path = "../cairn-image-shape" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 png = "0.18"
 # The codex-contract suite's proxy answers for api.openai.com over TLS.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

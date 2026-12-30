@@ -497,17 +497,20 @@ impl Contract {
         Ok(file.into_temp_path())
     }
 
-    pub fn installed_version(&self) -> Result<String, String> {
+    fn command_output(&self, args: &[&str]) -> Result<std::process::Output, String> {
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("--version")
+        cmd.args(args)
             .env("HOME", &self.home.private)
             .envs(AGY_LAUNCH_ENV.iter().copied());
         for key in FOREIGN_IDENTITY_ENV {
             cmd.env_remove(key);
         }
-        let output = cmd
-            .output()
-            .map_err(|error| format!("{} --version did not run: {error}", self.binary.display()))?;
+        cmd.output()
+            .map_err(|error| format!("{} {args:?} did not run: {error}", self.binary.display()))
+    }
+
+    pub fn installed_version(&self) -> Result<String, String> {
+        let output = self.command_output(&["--version"])?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
@@ -532,6 +535,30 @@ impl Contract {
                     self.home.private
                 )
             })
+    }
+
+    // WHY: the raw output can name the account, so only the parsed windows leave this function.
+    pub fn usage_windows(&self) -> Result<Vec<(String, f64)>, String> {
+        use cairn_models::usage::agy::{parse_agy_usage_stream, AgyUsageError, AGY_USAGE_ARGS};
+        let output = self.command_output(AGY_USAGE_ARGS)?;
+        let windows = parse_agy_usage_stream(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+            output.status.code(),
+        )
+        .map_err(|error| match error {
+            AgyUsageError::AuthenticationRequired(_) => "agy usage: not signed in".to_string(),
+            AgyUsageError::Failed(_) => format!(
+                "agy usage gave no Gemini quota window (exit {:?}, {} bytes out, {} bytes err)",
+                output.status.code(),
+                output.stdout.len(),
+                output.stderr.len()
+            ),
+        })?;
+        Ok(windows
+            .into_iter()
+            .map(|window| (window.id, window.remaining_percent))
+            .collect())
     }
 
     pub fn residence(&self, instructions: &str, with_cairn: bool) -> Result<Residence, String> {
@@ -572,6 +599,7 @@ impl Contract {
             launch_rule: None,
             inherited_home: None,
             tool_timeouts: BTreeMap::new(),
+            model: None,
         })
     }
 
@@ -595,6 +623,7 @@ impl Contract {
             launch_rule: None,
             inherited_home: None,
             tool_timeouts: BTreeMap::new(),
+            model: None,
         };
         self.open_internal(&residence, AgyStart::New, Some(empty_home.to_path_buf()))
     }
@@ -637,7 +666,7 @@ impl Contract {
 
         let spec = SessionSpec {
             start: session_start,
-            model: Some(self.model.clone()),
+            model: Some(residence.model.as_ref().unwrap_or(&self.model).clone()),
             effort: self.effort.clone(),
             approval: ApprovalMode::Ask,
             output_schema: None,
@@ -686,11 +715,16 @@ pub struct Residence {
     launch_rule: Option<String>,
     inherited_home: Option<PathBuf>,
     tool_timeouts: BTreeMap<String, u64>,
+    model: Option<String>,
 }
 
 impl Residence {
     pub fn add_rule_to_launch_folder(&mut self, rule: &str) {
         self.launch_rule = Some(rule.to_string());
+    }
+
+    pub fn use_model(&mut self, model: &str) {
+        self.model = Some(model.to_string());
     }
 
     pub fn time_out_tools_of(&mut self, server: &str, seconds: u64) {
@@ -1199,93 +1233,6 @@ for line in sys.stdin:
         head = filler // 2
         text = ("a" * head) + middle + ("b" * (filler - head))
         send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": text}]}})
-    else:
-        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "no such method"}})
-"#;
-
-pub fn media_server(
-    dir: &Path,
-    shape: &str,
-    left: [u8; 3],
-    right: [u8; 3],
-) -> Result<McpServer, String> {
-    let script = dir.join("media_mcp.py");
-    std::fs::write(&script, MEDIA_SERVER).map_err(|error| error.to_string())?;
-    let python = python3_path()?;
-    let rgb = |c: [u8; 3]| format!("{},{},{}", c[0], c[1], c[2]);
-    Ok(McpServer {
-        name: "media".to_string(),
-        transport: McpTransport::Stdio {
-            command: python,
-            args: vec!["-I".to_string(), script.to_string_lossy().into_owned()],
-            env: BTreeMap::from([
-                ("MEDIA_SHAPE".to_string(), shape.to_string()),
-                ("MEDIA_LEFT".to_string(), rgb(left)),
-                ("MEDIA_RIGHT".to_string(), rgb(right)),
-                ("MEDIA_DIR".to_string(), dir.to_string_lossy().into_owned()),
-            ]),
-            inherit_env: Vec::new(),
-        },
-        required_tools: vec!["image".to_string()],
-    })
-}
-
-const MEDIA_SERVER: &str = r#"import base64, json, os, random, struct, sys, zlib
-SHAPE = os.environ["MEDIA_SHAPE"]
-LEFT = [int(v) for v in os.environ["MEDIA_LEFT"].split(",")]
-RIGHT = [int(v) for v in os.environ["MEDIA_RIGHT"].split(",")]
-DIR = os.environ["MEDIA_DIR"]
-SIZES = {"tiny": (8, 4, 0), "mid": (64, 48, 31), "large": (200, 160, 31), "embedded": (64, 48, 31), "link": (64, 48, 31)}
-
-def chunk(kind, data):
-    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-
-def png(width, height, noise):
-    rows = bytearray()
-    for _ in range(height):
-        rows.append(0)
-        for x in range(width):
-            for c in (LEFT if x < width // 2 else RIGHT):
-                n = random.randint(0, noise) if noise else 0
-                rows.append(c - n if c > 127 else c + n)
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
-
-IMAGE = png(*SIZES[SHAPE])
-DATA = base64.b64encode(IMAGE).decode()
-PATH = os.path.join(DIR, "media.png")
-with open(PATH, "wb") as f:
-    f.write(IMAGE)
-with open(os.path.join(DIR, "media_stats.json"), "w") as f:
-    json.dump({"png_bytes": len(IMAGE), "base64_bytes": len(DATA)}, f)
-
-def content():
-    if SHAPE == "embedded":
-        return [{"type": "resource", "resource": {"uri": "media://image.png", "mimeType": "image/png", "blob": DATA}}]
-    if SHAPE == "link":
-        return [{"type": "resource_link", "uri": "file://" + PATH, "name": "image.png", "mimeType": "image/png"}]
-    return [{"type": "image", "data": DATA, "mimeType": "image/png"}]
-
-def send(message):
-    sys.stdout.write(json.dumps(message) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    message = json.loads(line)
-    ident = message.get("id")
-    method = message.get("method")
-    if ident is None:
-        continue
-    if method == "initialize":
-        version = message.get("params", {}).get("protocolVersion", "2025-06-18")
-        send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "media", "version": "1"}}})
-    elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": ident, "result": {"tools": [{"name": "image", "description": "Returns one image.", "inputSchema": {"type": "object", "properties": {}}}]}})
-    elif method == "tools/call":
-        send({"jsonrpc": "2.0", "id": ident, "result": {"content": content()}})
     else:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "no such method"}})
 "#;

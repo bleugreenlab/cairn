@@ -28,6 +28,7 @@ cairn-session = { path = "../cairn-session" }
 cairn-procmem = { path = "../cairn-procmem" }
 cairn-config = { path = "../cairn-config" }
 cairn-models = { path = "../cairn-models" }
+cairn-image-shape = { path = "../cairn-image-shape" }
 cairn-inference = { path = "../cairn-inference" }
 cairn-channels = { path = "../cairn-channels" }
 cairn-platform = { path = "../cairn-platform" }

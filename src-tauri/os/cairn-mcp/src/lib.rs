@@ -15,6 +15,7 @@ pub mod bug_report;
 pub mod channels;
 pub mod dispatch;
 pub mod handlers;
+pub mod image_delivery;
 mod legacy_sse;
 pub mod mcp_gateway;
 pub mod oauth_probe;

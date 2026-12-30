@@ -2,6 +2,7 @@
 
 mod driver;
 mod gateway;
+mod images;
 
 use std::time::{Duration, Instant};
 
@@ -539,6 +540,7 @@ fn pasted_turn(
     session: &mut driver::AcpSession,
     uri: &str,
     png: Vec<u8>,
+    ask: &str,
 ) -> Result<PastedTurn, String> {
     use base64::Engine;
     use cairn_models::wire::{MessageContent, MessageImage};
@@ -546,7 +548,7 @@ fn pasted_turn(
     let frames_before = session.frames()?.len();
     let requests_before = session.requests()?.len();
     session.send_content(&MessageContent {
-        text: ASK_COLOURS.to_string(),
+        text: ask.to_string(),
         images: vec![MessageImage {
             mime_type: "image/png".to_string(),
             bytes: png,
@@ -595,6 +597,7 @@ fn pasted_image_reaches_the_model() {
                 &mut session,
                 &format!("cairn://p/contract/1/images/{n}"),
                 png,
+                ASK_COLOURS,
             )?;
             let reply = turn.response()?.to_string();
             expect(block_sent, || {
@@ -617,7 +620,12 @@ fn pasted_image_reaches_the_model() {
         let png = halves_png(1600, 1000, left_rgb, right_rgb, 15)?;
         let size = png.len();
         let mut large = contract.open(&residence, AgyStart::New)?;
-        let outcome = match pasted_turn(&mut large, "cairn://p/contract/1/images/33", png) {
+        let outcome = match pasted_turn(
+            &mut large,
+            "cairn://p/contract/1/images/33",
+            png,
+            ASK_COLOURS,
+        ) {
             Err(error) => format!("refused before the turn: {error}"),
             Ok(PastedTurn {
                 turn,
@@ -641,96 +649,6 @@ fn pasted_image_reaches_the_model() {
             pinned_version()
         );
         large.close();
-        Ok(())
-    });
-}
-
-#[test]
-fn mcp_image_results_measurement() {
-    run(|contract| {
-        let mut rows = Vec::new();
-        for shape in ["tiny", "mid", "large", "embedded", "link"] {
-            let ((left, left_rgb), (right, right_rgb)) = two_colours();
-            let mut fixture_dir = None;
-            let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
-                fixture_dir = Some(dir.to_path_buf());
-                Ok(vec![driver::media_server(dir, shape, left_rgb, right_rgb)?])
-            })?;
-            let mut session = contract.open(&residence, AgyStart::New)?;
-            let before = session.frames()?.len();
-            let turn = session.turn(
-                "Call the media MCP server's image tool (`mcp_media_image`) exactly once with no arguments. Then name the colour of the left half and the right half of the image it returned, as `left: <colour>, right: <colour>`. If you cannot see the image, reply NOT_VISIBLE. Use no other tool.",
-                TURN,
-            )?;
-            let frames = session.frames()?;
-            let stats = fixture_dir
-                .and_then(|dir| std::fs::read_to_string(dir.join("media_stats.json")).ok())
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .unwrap_or_default();
-            let update_content: Vec<String> = frames
-                .iter()
-                .skip(before)
-                .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call_update")
-                .filter_map(|f| f["params"]["update"]["content"].as_array())
-                .flatten()
-                .map(|item| {
-                    format!(
-                        "{}/{}",
-                        item["type"].as_str().unwrap_or("?"),
-                        item["content"]["type"].as_str().unwrap_or("-")
-                    )
-                })
-                .collect();
-            let call = turn
-                .calls_named("mcp__media__image")
-                .first()
-                .map(|c| (*c).clone());
-            let output: String = call
-                .as_ref()
-                .and_then(|c| c.output.clone())
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect();
-            let others: Vec<&str> = turn
-                .tool_names()
-                .into_iter()
-                .filter(|name| *name != "mcp__media__image")
-                .collect();
-            let reply_head = |reply: &str| reply.chars().take(80).collect::<String>();
-            let reached = match (&call, turn.response()) {
-                (None, _) => "inconclusive: fixture not called".to_string(),
-                (Some(c), _) if c.is_error => "inconclusive: fixture call failed".to_string(),
-                (_, _) if turn.calls_named("mcp__media__image").len() > 1 || !others.is_empty() => {
-                    format!(
-                        "inconclusive: other or repeated calls {:?}",
-                        turn.tool_names()
-                    )
-                }
-                (_, Err(error)) => format!("inconclusive: turn failed: {error}"),
-                (_, Ok(reply)) if names_in_order(reply, left, right) => {
-                    format!("identified ({:?})", reply_head(reply))
-                }
-                (_, Ok(reply)) => format!("not identified ({:?})", reply_head(reply)),
-            };
-            rows.push(format!(
-                "| {shape} | {} | {} | {} | {} | {reached} | {update_content:?} | {output:?} |",
-                stats["png_bytes"],
-                stats["base64_bytes"],
-                if call.is_some() { "yes" } else { "no" },
-                if offloaded_since(&frames, before) {
-                    "yes"
-                } else {
-                    "no"
-                },
-            ));
-            session.close();
-        }
-        eprintln!(
-            "agy {} MCP image results:\n| shape | PNG bytes | base64 bytes | called | offloaded | model | tool_call_update content | tool output (head) |\n|---|---|---|---|---|---|---|---|\n{}",
-            pinned_version(),
-            rows.join("\n")
-        );
         Ok(())
     });
 }
@@ -816,6 +734,19 @@ fn image_addresses_reach_cold_and_warm_prompts() {
                 }),
                 || format!("missing the expected ACP prompt for {marker}"),
             )?;
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn usage_reports_gemini_quota_windows() {
+    run(|contract| {
+        for (name, remaining) in contract.usage_windows()? {
+            eprintln!(
+                "agy {} usage: {name}, {remaining:.1}% left",
+                pinned_version()
+            );
         }
         Ok(())
     });

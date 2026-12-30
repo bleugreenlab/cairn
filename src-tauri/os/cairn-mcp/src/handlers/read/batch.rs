@@ -177,6 +177,10 @@ pub async fn compose_read(
 
     cairn_core_base::durable_content::images::promote_read_images(&orch.db, request, &mut segments)
         .await;
+    // WHY: a `run` that a read answers carries its images in a run result, which is fitted whole.
+    if request.tool == "read_batch" {
+        crate::image_delivery::fit_segments(orch, request, &mut segments).await;
+    }
 
     let meter = request
         .run_id

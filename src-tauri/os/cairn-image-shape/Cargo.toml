@@ -1,0 +1,15 @@
+[package]
+name = "cairn-image-shape"
+version.workspace = true
+edition = "2021"
+description = "Fits an image into a client's delivery limits: crops, palette and JPEG re-encoding, overviews and full-detail tiles"
+license = "BUSL-1.1"
+
+# A leaf: pure functions over bytes, no workspace crate and no I/O.
+[dependencies]
+# Every codec here is pure Rust. The default features would add AVIF, TIFF and
+# EXR codecs and a thread pool.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# `image` cannot write an indexed PNG.
+png = "0.18"
+thiserror = "2"

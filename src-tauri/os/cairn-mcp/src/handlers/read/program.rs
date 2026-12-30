@@ -156,10 +156,15 @@ async fn compose_program_read_capturing(
     cairn_core_base::durable_content::images::promote_read_images(&orch.db, request, &mut segments)
         .await;
     for ((index, _), segment) in held.into_iter().zip(segments) {
+        let region = crate::image_delivery::region_of(&paths[index]);
         results[index].images = segment
             .images
             .into_iter()
             .filter_map(|image| image.uri)
+            .map(|uri| match region {
+                Some(region) => crate::image_delivery::region_address(&uri, region),
+                None => uri,
+            })
             .collect();
     }
     Ok(results)

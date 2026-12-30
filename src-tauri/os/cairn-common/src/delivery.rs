@@ -11,6 +11,14 @@ const CODEX_BYTES_PER_TOKEN: usize = 4;
 // spilled the next byte to a file; 240 bytes are reserved for that framing.
 pub const AGY_TOOL_RESULT_DELIVERY_BYTES: usize = 10_000;
 
+// WHY: agy 1.6.5 showed the model tool images up to 9,656 bytes and none from 10,438, on both
+// gemini-4-neon and gemini-4-carbon, whatever their dimensions.
+pub const AGY_TOOL_RESULT_IMAGE_BYTES: usize = 9_200;
+
+// WHY: twelve images in one result were all seen, but eight already read a dense screen as well as
+// the original did, for less context.
+pub const AGY_TOOL_RESULT_IMAGES: usize = 8;
+
 pub const WINDOW_SHARE_MAX_DELIVERY_BYTES: usize = 100_000;
 
 pub const SMALLEST_DECLARED_DELIVERY_BYTES: usize = min(

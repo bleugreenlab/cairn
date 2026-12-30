@@ -360,12 +360,18 @@ async fn execute_js_binding(
             let [djs_embed::Data::String(uri)] = args.as_slice() else {
                 return Err("image(ref) requires one stored image URI.".into());
             };
+            let (stored, region) = match uri.split_once("?region=") {
+                Some((stored, region)) => {
+                    (stored, Some(region.parse::<cairn_image_shape::Region>()?))
+                }
+                None => (uri.as_str(), None),
+            };
             if !matches!(
-                cairn_uri::parse_uri(uri),
+                cairn_uri::parse_uri(stored),
                 Some(cairn_uri::CairnResource::ProjectImage { .. })
-            ) || uri.contains(['?', '#'])
+            ) || stored.contains(['?', '#'])
             {
-                return Err("image(ref) accepts only a stored Cairn image URI.".into());
+                return Err("image(ref) accepts only a stored Cairn image URI, optionally with ?region=x,y,width,height.".into());
             }
             let child =
                 js_child_request(parent, "read_resource", serde_json::json!({ "uri": uri }))?;
@@ -378,11 +384,14 @@ async fn execute_js_binding(
             if resource.images.len() != 1 {
                 return Err("The stored image did not resolve to a single image block.".into());
             }
-            resource
+            let mut image = resource
                 .images
                 .pop()
-                .map(BindingResult::Image)
-                .ok_or_else(|| "The stored image did not resolve to an image block.".into())
+                .ok_or("The stored image did not resolve to an image block.")?;
+            if let (Some(region), Some(uri)) = (region, &mut image.uri) {
+                *uri = crate::image_delivery::region_address(uri, region);
+            }
+            Ok(BindingResult::Image(image))
         }
         Binding::Run | Binding::Write | Binding::WaitFor => {
             let (tool, payload) = mutation_payload(binding, args)?;

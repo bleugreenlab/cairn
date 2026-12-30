@@ -675,6 +675,7 @@ async fn serve_tool(
         .iter()
         .map(|(_, note)| note.to_string().len() + 1)
         .sum();
+    let fits_images_here = js.is_some() || request.tool == "run";
     let execute = async {
         match js {
             Some((profile, source)) => {
@@ -704,7 +705,14 @@ async fn serve_tool(
     });
     let ((content, refusal), reminders) = match &final_delivery {
         Some(slot) => {
-            let answer = slot.scope(execute).await;
+            let mut answer = slot.scope(execute).await;
+            if fits_images_here {
+                let text_bytes = slot
+                    .limit()
+                    .saturating_sub(line.as_ref().map_or(0, |line| line.len() + 2));
+                answer.0 =
+                    crate::image_delivery::fit_result(orch, request, answer.0, text_bytes).await;
+            }
             slot.claim(orch, final_structure_bytes(&request.tool, &answer.0))
                 .await;
             (answer, slot.take_reminders().await)
