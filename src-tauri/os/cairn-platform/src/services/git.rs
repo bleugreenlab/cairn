@@ -46,7 +46,7 @@ pub trait GitClient: Send + Sync {
 
     fn remote_get_url(&self, repo: &Path) -> Result<String, String>;
 
-    fn fetch_origin_branch(&self, repo: &Path, branch: &str) -> Result<(), String>;
+    fn fetch_origin_branch(&self, repo: &Path, branch: &str) -> Result<String, String>;
 
     fn ls_remote_branches(
         &self,
@@ -478,21 +478,31 @@ impl GitClient for RealGitClient {
         }
     }
 
-    fn fetch_origin_branch(&self, repo: &Path, branch: &str) -> Result<(), String> {
-        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    // WHY: without an empty `--refmap` git also updates `refs/remotes/origin/<branch>`, which every
+    // store import reads, before the caller has checked the tip.
+    fn fetch_origin_branch(&self, repo: &Path, branch: &str) -> Result<String, String> {
+        let fetched = format!("refs/cairn/origin-fetched/{branch}");
+        let refspec = format!("+refs/heads/{branch}:{fetched}");
         let output = crate::process::bounded_command_output(
             self.git_command()
-                .args(["fetch", "origin", &refspec])
+                .args(["fetch", "--refmap=", "origin", &refspec])
                 .current_dir(repo),
             crate::process::NETWORK_TIMEOUT,
             "git fetch origin",
         )?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
+        if !output.status.success() {
+            return Err(format!(
                 "git fetch origin failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let tip = self.run_git_strs(repo, &["rev-parse", "--verify", &fetched])?;
+        if tip.success {
+            Ok(tip.stdout.trim().to_string())
+        } else {
+            Err(format!(
+                "git fetch origin left no {fetched}: {}",
+                tip.stderr
             ))
         }
     }

@@ -83,6 +83,17 @@ pub struct PublicationDetail {
     pub preview_relevant: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<JournalSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestPublication>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestPublication {
+    pub number: i32,
+    pub url: String,
+    pub head: String,
+    pub merged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +142,30 @@ pub async fn recorded_publication(
         .iter()
         .filter_map(|detail| parse_intent(detail))
         .find(|publication| publication.landing_commit == commit))
+}
+
+pub async fn merged_through_pull_request(
+    db: &LocalDb,
+    mr_id: &str,
+    commit: &str,
+) -> Result<bool, String> {
+    let intents = db
+        .query_all(
+            "SELECT detail FROM merge_attempt_events
+              WHERE merge_request_id = ?1 AND state = 'executing'
+                AND detail LIKE '{\"publication\":%'",
+            params![mr_id.to_string()],
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| format!("the merge journal is unreadable: {error}"))?;
+    Ok(intents
+        .iter()
+        .filter_map(|detail| serde_json::from_str::<PublicationDetail>(detail).ok())
+        .any(|detail| {
+            detail.publication.landing_commit == commit
+                && detail.pull_request.is_some_and(|merge| merge.merged)
+        }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

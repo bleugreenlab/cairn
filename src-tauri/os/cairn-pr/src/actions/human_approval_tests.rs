@@ -65,6 +65,15 @@ impl HttpClient for Recorder {
     ) -> Fut<'_> {
         self.inner.put(url, body, headers)
     }
+    fn put_once(
+        &self,
+        url: &str,
+        body: serde_json::Value,
+        headers: reqwest::header::HeaderMap,
+    ) -> Fut<'_> {
+        self.note("PUT", url);
+        self.inner.put_once(url, body, headers)
+    }
     fn patch(
         &self,
         url: &str,

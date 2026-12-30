@@ -17,12 +17,13 @@ use cairn_core::models::{
 };
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::{MockHttpClient, TestServicesBuilder};
-use cairn_core_base::services::{RealGitClient, TransportKind};
+use cairn_core_base::services::{HttpClient, RealGitClient, TransportKind};
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::storage::pr_submissions::{self, Submission};
 use cairn_db::turso::params;
 use cairn_pr::actions::create_pr::prose_edit_seam;
 use cairn_pr::actions::forge_wait::{self, HeldOutcome};
+use cairn_pr::actions::github_fake::{protect_main, Forge};
 use cairn_workflow::effects::{dag::reduce_dag, types::WorkflowEffect};
 use serde_json::json;
 use std::collections::HashMap;
@@ -299,7 +300,7 @@ async fn seed(db: &LocalDb, project: &str, base: &str, snapshot: &str, builder_n
 }
 
 impl Fixture {
-    fn orch(&self, github: MockHttpClient) -> Orchestrator {
+    fn orch(&self, github: impl HttpClient + 'static) -> Orchestrator {
         let search = Arc::new(
             SearchIndex::open_or_create(
                 self.root
@@ -808,7 +809,10 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         return;
     };
     let edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
-    let orch = f.orch(github());
+    let forge = Forge::new(&f.origin, PR);
+    forge.open(BRANCH);
+    protect_main(&f.origin);
+    let orch = f.orch(forge.clone());
     attach_builder_process(&orch, "turn-1");
     let machine = Machine::attach(&orch);
 
@@ -1075,6 +1079,11 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         String::from_utf8_lossy(&landed.stdout),
         "h2\n",
         "origin's main holds the submitted head's tree"
+    );
+    assert_eq!(
+        forge.merges()[0]["sha"],
+        h2,
+        "GitHub merged the submitted head"
     );
 }
 

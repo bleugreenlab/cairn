@@ -139,8 +139,8 @@ fn default_landing_method(
         )),
         Some(other) => Err(format!(
             "Refusing to merge `{source}` into `{target}` with method `{other}`: a pull \
-             request lands on the default branch as one squash commit, published by a \
-             fast-forward of origin's `{target}`, so only `squash` is available. \
+             request lands on the default branch as one squash commit, so only \
+             `squash` is available. \
              `{target}` was not advanced."
         )),
     }
@@ -781,7 +781,8 @@ async fn merge_pr_for_job_past_barrier(
             (false, _, _) => "child",
             (true, true, false) => "store",
             (true, true, true) => "store-approval",
-            (true, false, false) => "origin",
+            (true, false, false) if merge_context.is_workspace => "origin",
+            (true, false, false) => "github",
             (true, false, true) => "origin-approval",
         },
     );

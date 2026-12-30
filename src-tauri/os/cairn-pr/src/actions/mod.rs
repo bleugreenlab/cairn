@@ -4,6 +4,8 @@ mod context_tests;
 pub mod create_pr;
 mod default_landing;
 pub mod forge_wait;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod github_fake;
 mod human_approval;
 mod landing_record;
 mod merge;

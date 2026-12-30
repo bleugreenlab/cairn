@@ -35,6 +35,7 @@ pub struct DefaultLanding {
 pub struct Landed {
     pub commit: Option<String>,
     pub published: Option<PublishedLanding>,
+    pub notice: Option<String>,
 }
 
 pub enum Attempt {
@@ -318,169 +319,189 @@ pub async fn publish_released(
     drop(wait);
     let publish = match outcome {
         Err(join) => Publish::Unknown(format!("the push worker did not finish: {join}")),
-        Ok(Ok((heads, readback))) => {
-            let exact = matches!(readback, Ok(true));
-            let readback = readback.err();
-            let admission = crate::merge_requests::merge_metrics::time(
-                crate::merge_requests::merge_metrics::Phase::Admission,
-            );
-            let admitted = match reservation_covers(reservation, store, merge_context) {
-                Ok(()) => admit_landing_writers(orch, &guard, reservation, merge_context).await,
-                Err(error) => Err(error),
-            };
-            drop(admission);
-            let source_bookmark = merge_context.source_bookmark();
-            let mut moves = Vec::new();
-            if publication.target_branch != merge_context.default_branch {
-                moves.push((
-                    publication.target_branch.as_str(),
-                    publication.target_before.as_str(),
-                    publication.landing_commit.as_str(),
-                ));
-            }
-            if let Some(source) = source_bookmark {
-                moves.push((
-                    source,
-                    publication.source_before.as_str(),
-                    publication.landing_commit.as_str(),
-                ));
-            }
-            let advanced = admitted.and_then(|()| {
-                let _install = crate::merge_requests::merge_metrics::time(
-                    crate::merge_requests::merge_metrics::Phase::Install,
-                );
-                guard.blocking_phase("install accepted landing", || {
-                    advance_landing_bookmarks(store, &moves)
-                })
-            });
-            let projected = match &advanced {
-                Ok(()) => {
-                    let _recording = crate::merge_requests::merge_metrics::time(
-                        crate::merge_requests::merge_metrics::Phase::Bookkeeping,
-                    );
-                    match cairn_core_base::routing::owning_db_for_project(
-                        &orch.db,
-                        &merge_context.project_id,
-                    )
-                    .await
-                    {
-                        Ok(db) => {
-                            let heads = landed_heads(
-                                &publication.target_branch,
-                                &publication.landing_commit,
-                                source,
-                                &publication.source_before,
-                            );
-                            let heads = if source_bookmark.is_some() {
-                                &heads[..]
-                            } else {
-                                &heads[..1]
-                            };
-                            project_landing_heads(orch, &db, &merge_context.project_id, heads)
-                                .await
-                                .err()
-                        }
-                        Err(error) => Some(format!(
-                            "the landed heads were not recorded on their pull requests: the \
-                             project's database is unavailable ({error})"
-                        )),
-                    }
-                }
-                Err(_) => None,
-            };
-            let repointed = match &advanced {
-                Ok(()) if source_bookmark.is_some() => {
-                    let _recording = crate::merge_requests::merge_metrics::time(
-                        crate::merge_requests::merge_metrics::Phase::Bookkeeping,
-                    );
-                    repoint_landed_children(orch, merge_context, &guard)
-                        .await
-                        .err()
-                }
-                Ok(()) | Err(_) => None,
-            };
-            let recorded = advanced.and_then(|()| {
-                let _record = crate::merge_requests::merge_metrics::time(
-                    crate::merge_requests::merge_metrics::Phase::RecordPublication,
-                );
-                guard.blocking_phase("record landing publication", || {
-                    cairn_core_base::jj::in_place_blocking(|| {
-                        if publication.target_branch == merge_context.default_branch {
-                            cairn_core_base::jj::record_default_landing_push(
-                                &store.jj,
-                                &store.path,
-                                &merge_context.default_branch,
-                                &heads,
-                            )
-                        } else {
-                            cairn_core_base::jj::record_leased_push(&store.jj, &store.path, &heads)
-                        }
-                    })
-                })
-            });
-            if publication.target_branch == merge_context.default_branch {
-                match cairn_core_base::routing::owning_db_for_project(
-                    &orch.db,
-                    &merge_context.project_id,
-                )
-                .await
-                {
-                    Ok(db) if exact && recorded.is_ok() => {
-                        crate::projects::crud::reconcile_recorded_default_branch(
-                            orch,
-                            &db,
-                            &merge_context.project_id,
-                            &publication.target_branch,
-                            &guard,
-                        )
-                        .await
-                    }
-                    Ok(db) => {
-                        crate::projects::crud::announce_recorded_settings(
-                            orch,
-                            &db,
-                            &merge_context.project_id,
-                            &guard,
-                        )
-                        .await
-                    }
-                    Err(error) => {
-                        log::warn!("default-branch reconciliation after landing: {error}")
-                    }
-                }
-            }
-            let checkpointed = if exact && recorded.is_ok() {
-                let _recording = crate::merge_requests::merge_metrics::time(
-                    crate::merge_requests::merge_metrics::Phase::Bookkeeping,
-                );
-                checkpoint_publication(
-                    orch,
-                    &guard,
-                    reservation,
-                    store,
-                    merge_context,
-                    &publication.landing_commit,
-                )
-                .await
-            } else {
-                None
-            };
-            Publish::Accepted {
-                unconfirmed: match (readback, recorded, projected, repointed, checkpointed) {
-                    (None, Ok(()), None, None, None) => None,
-                    (readback, recorded, projected, repointed, checkpointed) => Some(
-                        [readback, recorded.err(), projected, repointed, checkpointed]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                    ),
-                },
-            }
-        }
+        Ok(Ok((heads, readback))) => Publish::Accepted {
+            unconfirmed: record_accepted_publication(
+                orch,
+                store,
+                merge_context,
+                &guard,
+                reservation,
+                publication,
+                &heads,
+                readback,
+            )
+            .await,
+        },
         Ok(Err(error)) => Publish::of_push_error(publication, error),
     };
     (guard, publish)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn record_accepted_publication(
+    orch: &Orchestrator,
+    store: &Store,
+    merge_context: &LandingSubject,
+    guard: &JjStoreGuard,
+    reservation: &BranchReservation,
+    publication: &Publication,
+    heads: &cairn_core_base::jj::AcceptedHeads,
+    readback: Result<bool, String>,
+) -> Option<String> {
+    let source = merge_context.source_branch.as_str();
+    let exact = matches!(readback, Ok(true));
+    let readback = readback.err();
+    let admission = crate::merge_requests::merge_metrics::time(
+        crate::merge_requests::merge_metrics::Phase::Admission,
+    );
+    let admitted = match reservation_covers(reservation, store, merge_context) {
+        Ok(()) => admit_landing_writers(orch, guard, reservation, merge_context).await,
+        Err(error) => Err(error),
+    };
+    drop(admission);
+    let source_bookmark = merge_context.source_bookmark();
+    let mut moves = Vec::new();
+    if publication.target_branch != merge_context.default_branch {
+        moves.push((
+            publication.target_branch.as_str(),
+            publication.target_before.as_str(),
+            publication.landing_commit.as_str(),
+        ));
+    }
+    if let Some(source) = source_bookmark {
+        moves.push((
+            source,
+            publication.source_before.as_str(),
+            publication.landing_commit.as_str(),
+        ));
+    }
+    let advanced = admitted.and_then(|()| {
+        let _install = crate::merge_requests::merge_metrics::time(
+            crate::merge_requests::merge_metrics::Phase::Install,
+        );
+        guard.blocking_phase("install accepted landing", || {
+            advance_landing_bookmarks(store, &moves)
+        })
+    });
+    let projected = match &advanced {
+        Ok(()) => {
+            let _recording = crate::merge_requests::merge_metrics::time(
+                crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+            );
+            match cairn_core_base::routing::owning_db_for_project(
+                &orch.db,
+                &merge_context.project_id,
+            )
+            .await
+            {
+                Ok(db) => {
+                    let heads = landed_heads(
+                        &publication.target_branch,
+                        &publication.landing_commit,
+                        source,
+                        &publication.source_before,
+                    );
+                    let heads = if source_bookmark.is_some() {
+                        &heads[..]
+                    } else {
+                        &heads[..1]
+                    };
+                    project_landing_heads(orch, &db, &merge_context.project_id, heads)
+                        .await
+                        .err()
+                }
+                Err(error) => Some(format!(
+                    "the landed heads were not recorded on their pull requests: the \
+                     project's database is unavailable ({error})"
+                )),
+            }
+        }
+        Err(_) => None,
+    };
+    let repointed = match &advanced {
+        Ok(()) if source_bookmark.is_some() => {
+            let _recording = crate::merge_requests::merge_metrics::time(
+                crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+            );
+            repoint_landed_children(orch, merge_context, guard)
+                .await
+                .err()
+        }
+        Ok(()) | Err(_) => None,
+    };
+    let recorded = advanced.and_then(|()| {
+        let _record = crate::merge_requests::merge_metrics::time(
+            crate::merge_requests::merge_metrics::Phase::RecordPublication,
+        );
+        guard.blocking_phase("record landing publication", || {
+            cairn_core_base::jj::in_place_blocking(|| {
+                if publication.target_branch == merge_context.default_branch {
+                    cairn_core_base::jj::record_default_landing_push(
+                        &store.jj,
+                        &store.path,
+                        &merge_context.default_branch,
+                        heads,
+                    )
+                } else {
+                    cairn_core_base::jj::record_leased_push(&store.jj, &store.path, heads)
+                }
+            })
+        })
+    });
+    if publication.target_branch == merge_context.default_branch {
+        match cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+            .await
+        {
+            Ok(db) if exact && recorded.is_ok() => {
+                crate::projects::crud::reconcile_recorded_default_branch(
+                    orch,
+                    &db,
+                    &merge_context.project_id,
+                    &publication.target_branch,
+                    guard,
+                )
+                .await
+            }
+            Ok(db) => {
+                crate::projects::crud::announce_recorded_settings(
+                    orch,
+                    &db,
+                    &merge_context.project_id,
+                    guard,
+                )
+                .await
+            }
+            Err(error) => {
+                log::warn!("default-branch reconciliation after landing: {error}")
+            }
+        }
+    }
+    let checkpointed = if exact && recorded.is_ok() {
+        let _recording = crate::merge_requests::merge_metrics::time(
+            crate::merge_requests::merge_metrics::Phase::Bookkeeping,
+        );
+        checkpoint_publication(
+            orch,
+            guard,
+            reservation,
+            store,
+            merge_context,
+            &publication.landing_commit,
+        )
+        .await
+    } else {
+        None
+    };
+    match (readback, recorded, projected, repointed, checkpointed) {
+        (None, Ok(()), None, None, None) => None,
+        (readback, recorded, projected, repointed, checkpointed) => Some(
+            [readback, recorded.err(), projected, repointed, checkpointed]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    }
 }
 
 async fn checkpoint_publication(
@@ -960,7 +981,11 @@ async fn land_on_pinned_default(
         origin_read = origin_read.after(&landed);
         match landed {
             Attempt::Landed(landed) => {
-                let Landed { commit, published } = *landed;
+                let Landed {
+                    commit,
+                    published,
+                    notice,
+                } = *landed;
                 if let Some(tip) = commit
                     .as_deref()
                     .filter(|_| target == merge_context.default_branch)
@@ -977,7 +1002,10 @@ async fn land_on_pinned_default(
                     landed_commit: commit,
                     judged_source: Some(prospect.prepared.head_before.clone()),
                     plan: prospect.plan,
-                    config_notice,
+                    config_notice: match (config_notice, notice) {
+                        (Some(config), Some(notice)) => Some(format!("{config}\n\n{notice}")),
+                        (config, notice) => config.or(notice),
+                    },
                     published,
                     reservation: Some(reservation),
                 });
@@ -1271,6 +1299,8 @@ async fn land_ownerless(
         issue_id: None,
         title: title.to_string(),
         journal: landing_journal,
+        pull_request: None,
+        preserves_commits: false,
     };
     let gate = enforce_human_base_merge_policy(
         &HumanBaseMergePolicyReadState::from_stored(&stored_policy),
@@ -2034,7 +2064,25 @@ async fn land_if_unchanged(
         return Ok(Attempt::Landed(Box::new(Landed {
             commit: Some(commit),
             published: Some(published),
+            notice: None,
         })));
+    }
+
+    if merge_context.lands_through_github() {
+        return super::pull_request::land(
+            super::pull_request::PullRequestLanding {
+                orch,
+                subject: merge_context,
+                method,
+                store,
+                prospect,
+                preview_relevant,
+                reservation,
+                journal,
+            },
+            guard,
+        )
+        .await;
     }
 
     let repo_path = merge_context.repo_path.as_str();
@@ -2196,6 +2244,7 @@ pub async fn publish_pinned_settled(
                     recording_pending: unconfirmed,
                     _driving: driving,
                 }),
+                notice: None,
             })))
         }
     };

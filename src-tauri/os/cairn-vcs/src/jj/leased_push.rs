@@ -616,6 +616,47 @@ pub fn push_managed_branch_unrecorded(
     )
 }
 
+pub fn push_sealed_head_unrecorded(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    expected_old: Option<&str>,
+    source_head: &str,
+    sealed: &str,
+) -> Result<AcceptedHeads, LeasedPushError> {
+    let repo = backing_checkout(store).map_err(LeasedPushError::Precondition)?;
+    if sealed != source_head && !git_is_ancestor(jj, &repo, source_head, sealed) {
+        let tree = |commit: &str| {
+            run_git(
+                jj,
+                &repo,
+                &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+                "git rev-parse (sealed head)",
+            )
+            .map_err(LeasedPushError::Precondition)
+        };
+        if tree(sealed)? != tree(source_head)? {
+            return Err(LeasedPushError::Precondition(format!(
+                "the sealed head {sealed} neither contains `{branch}`'s {source_head} nor its tree"
+            )));
+        }
+    }
+    send_leased(
+        jj,
+        store,
+        &[(
+            LeasedRefUpdate {
+                branch: branch.to_string(),
+                expected_old: expected_old.map(str::to_string),
+                new: Some(sealed.to_string()),
+                role: LeasedRefRole::Source,
+            },
+            LocalExpectation::At(source_head.to_string()),
+        )],
+        None,
+    )
+}
+
 pub fn retire_remote_branch_unrecorded(
     jj: &JjEnv,
     store: &Path,

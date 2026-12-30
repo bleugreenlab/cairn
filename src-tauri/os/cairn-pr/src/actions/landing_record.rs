@@ -8,6 +8,9 @@ use super::resolution::resolve_pr_node_landed;
 use super::resolution::{Landed, PrResolutionAttribution};
 use cairn_core::github::api;
 use cairn_core::github::credentials::{get_owner_repo, get_owner_repo_for_pr};
+use cairn_core::internal::orchestrator::landing::pull_request::{
+    adopt_recovered_merge, attribute_pull_request_merge, PullRequestMerge,
+};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::{resolve_mr_context_for_job, PrNodeResolution};
 #[cfg(test)]
@@ -24,9 +27,9 @@ pub(crate) use cairn_core::merge_requests::landing_journal::{
 use cairn_core::merge_requests::landing_journal::{pending_publications, PendingPublication};
 use cairn_core::merge_requests::landing_journal::{recorded_landing, short, RecordedLanding};
 use cairn_core::security::broker::github::installation_authority;
-use cairn_core_base::landing::OperatorRequestSubject;
 #[cfg(test)]
 use cairn_core_base::landing::{parse_intent, PublicationDetail};
+use cairn_core_base::landing::{OperatorRequestSubject, PullRequestPublication};
 pub(crate) use cairn_core_base::landing::{Publication, PublicationShape};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -44,6 +47,7 @@ fn intent_detail(publication: &Publication) -> Result<String, String> {
         issue_generation: None,
         preview_relevant: None,
         subject: None,
+        pull_request: None,
     })
     .map_err(|error| format!("the publication intent is unserializable: {error}"))
 }
@@ -137,6 +141,9 @@ pub async fn settle_github_after_landing(
     let Some(landing) = recorded_landing(&db, &context.mr_id).await? else {
         return Ok(GitHubSettlement::NotRecorded);
     };
+    if landing.merged_by_github {
+        return Ok(GitHubSettlement::MergedOnGitHub);
+    }
     let Some(number) = context.github_pr_number else {
         return Ok(GitHubSettlement::NoPullRequest);
     };
@@ -238,6 +245,35 @@ async fn remote_publication_evidence(
             .await
         }
     }
+}
+
+async fn pull_request_evidence(
+    orch: &Orchestrator,
+    repo_path: &str,
+    merge: &PullRequestPublication,
+    target: &str,
+) -> LandingEvidence {
+    let read = async {
+        let commit = match attribute_pull_request_merge(orch, repo_path, merge, target).await? {
+            PullRequestMerge::Ours(commit) => commit,
+            PullRequestMerge::NotOurs(reason) => {
+                return Ok(LandingEvidence::DefinitelyNotLanded(reason))
+            }
+            PullRequestMerge::Unmerged(reason) => return Ok(LandingEvidence::Unknown(reason)),
+        };
+        let (owner, repo) = get_owner_repo_for_pr(&merge.url, repo_path)?;
+        let auth = installation_authority(&orch.db.local, &owner).await?;
+        let http = &*orch.services.http;
+        let shape = api::fetch_commit_shape(http, &auth, &owner, &repo, &commit).await?;
+        Ok::<_, String>(LandingEvidence::Landed {
+            commit,
+            shape: LandedShape {
+                parents: shape.parents,
+                tree: shape.tree,
+            },
+        })
+    };
+    read.await.unwrap_or_else(LandingEvidence::Unknown)
 }
 
 fn publication_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
@@ -451,6 +487,20 @@ async fn settle_publication(
     }
     if let Some(landing) = recorded_landing(db, merge_request_id).await? {
         if landing.commit == publication.landing_commit {
+            if pending.pull_request.is_some() {
+                if let Err(error) = adopt_recovered_merge(
+                    orch,
+                    &pending.project_id,
+                    &repo_path,
+                    &publication.target_branch,
+                    &pending.attempt_id,
+                    &landing.commit,
+                )
+                .await
+                {
+                    return Ok(LandingRecovery::Undetermined(format!("deferred: {error}")));
+                }
+            }
             recover_recorded_bookmarks(orch, db, pending, &current).await?;
             super::resolution::resolve_recorded_pr_node(
                 orch,
@@ -484,13 +534,36 @@ async fn settle_publication(
             "landing belongs to a superseded issue resolution generation".to_string(),
         ));
     }
-    let evidence = if pending.local {
+    let evidence = if let Some(merge) = &pending.pull_request {
+        pull_request_evidence(orch, &repo_path, merge, &publication.target_branch).await
+    } else if pending.local {
         local_publication_evidence(orch, &repo_path, publication).await
     } else {
         remote_publication_evidence(orch, &repo_path, publication).await
     };
     match evidence {
         LandingEvidence::Landed { commit, .. } => {
+            let publication = &if pending.pull_request.is_some() {
+                if let Err(error) = adopt_recovered_merge(
+                    orch,
+                    &pending.project_id,
+                    &repo_path,
+                    &publication.target_branch,
+                    &pending.attempt_id,
+                    &commit,
+                )
+                .await
+                {
+                    return Ok(LandingRecovery::Undetermined(format!("deferred: {error}")));
+                }
+                Publication {
+                    landing_commit: commit.clone(),
+                    source_after: commit.clone(),
+                    ..publication.clone()
+                }
+            } else {
+                publication.clone()
+            };
             // WHY: lock order is source reservation, object lease, then the store lock at the
             // re-point; a bookmark read failure returns before anything moves.
             let (_reservation, context, store) =
@@ -1208,6 +1281,7 @@ mod tests {
     use cairn_core::execution::gates::vocabulary::{
         GateContext, GateFact, GateOutcome, IssueResolutionFact, PrStateFact,
     };
+    use cairn_core::merge_requests::landing_journal::journal_pull_request_publication;
     use cairn_core::models::PrState;
     use cairn_core::routes::TriggerClause;
     use cairn_core_base::db::DbState;
@@ -1255,6 +1329,14 @@ mod tests {
             h: reqwest::header::HeaderMap,
         ) -> Fut<'_> {
             self.0.put(url, body, h)
+        }
+        fn put_once(
+            &self,
+            url: &str,
+            body: serde_json::Value,
+            h: reqwest::header::HeaderMap,
+        ) -> Fut<'_> {
+            self.0.put_once(url, body, h)
         }
         fn patch(
             &self,
@@ -2713,6 +2795,156 @@ mod tests {
         assert_eq!(initiating_attribution("not json"), None);
     }
 
+    #[tokio::test]
+    async fn a_github_merge_is_recovered_from_its_pull_request() {
+        let (head, commit) = (sha('5'), sha('c'));
+        let app = Some("cairn-test[bot]");
+        for (name, merged_event, state, merged, shown, by, landed) in [
+            ("ours", false, "closed", true, &head, app, Some(true)),
+            (
+                "unstored-ours",
+                false,
+                "closed",
+                true,
+                &head,
+                app,
+                Some(true),
+            ),
+            (
+                "unstored-theirs",
+                false,
+                "closed",
+                true,
+                &head,
+                Some("octocat"),
+                Some(false),
+            ),
+            ("unnamed", false, "closed", true, &head, app, None),
+            ("elsewhere", false, "closed", true, &head, app, Some(false)),
+            ("answered", true, "closed", true, &head, None, Some(true)),
+            (
+                "theirs",
+                false,
+                "closed",
+                true,
+                &head,
+                Some("octocat"),
+                Some(false),
+            ),
+            ("closed", false, "closed", false, &head, None, Some(false)),
+            ("moved", false, "open", false, &commit, None, Some(false)),
+            ("open", false, "open", false, &head, None, None),
+        ] {
+            let fx = fixture(&format!("github-recovery-{name}.db")).await;
+            let stored = !name.starts_with("un");
+            fx.db
+                .execute(
+                    "UPDATE github_app SET app_slug = ?1",
+                    params![stored.then_some("cairn-test")],
+                )
+                .await
+                .unwrap();
+            let app_answer = if name == "unnamed" {
+                json(500, serde_json::json!({"message": "Server Error"}))
+            } else {
+                json(200, serde_json::json!({"slug": "cairn-test"}))
+            };
+            let mut journal = MergeAttemptJournal {
+                attempt_id: "attempt-1",
+                project_id: "proj-gh",
+                merge_request_id: Some("mr-gh"),
+                job_id: fx.job,
+                target_ref: "refs/heads/main",
+                source_ref: "refs/heads/feature",
+                policy_json: "{}",
+            };
+            let attempt = format!("github-recovery-{name}");
+            journal.attempt_id = &attempt;
+            let merge = |merged| PullRequestPublication {
+                number: PR,
+                url: format!("https://github.com/octo/widget/pull/{PR}"),
+                head: head.clone(),
+                merged,
+            };
+            journal_pull_request_publication(&fx.db, &journal, &publication(), merge(false), None)
+                .await
+                .unwrap();
+            if merged_event {
+                let publication = Publication {
+                    landing_commit: commit.clone(),
+                    source_after: commit.clone(),
+                    ..publication()
+                };
+                journal_pull_request_publication(&fx.db, &journal, &publication, merge(true), None)
+                    .await
+                    .unwrap();
+            }
+            let http = MockHttpClient::new()
+                .respond_to(
+                    "access_tokens",
+                    json(201, serde_json::json!({"token": "ghs_test", "expires_at": "2099-01-01T00:00:00Z"})),
+                )
+                .respond_to("api.github.com/app", app_answer)
+                .respond_to(
+                    &format!("/commits/{commit}"),
+                    json(200, serde_json::json!({
+                        "parents": [{"sha": "t".repeat(40)}],
+                        "commit": {"tree": {"sha": "e".repeat(40)}}
+                    })),
+                )
+                .respond_to(
+                    "/pulls/43",
+                    json(200, serde_json::json!({
+                        "state": state, "merged": merged, "mergeable": null,
+                        "merge_commit_sha": commit, "head": {"sha": shown},
+                        "base": {"ref": if name == "elsewhere" { "release" } else { "main" }},
+                        "merged_by": by.map(|login| serde_json::json!({"login": login})),
+                    })),
+                );
+            let github = Shared(Arc::new(http));
+            let orch = fx.orch(&github);
+            let outcomes = reconcile_landing_for(&orch, &fx.db, "mr-gh").await.unwrap();
+            let states = fx.journal_states_of(&attempt).await;
+            match landed {
+                Some(true) => {
+                    assert!(
+                        matches!(&outcomes[..], [LandingRecovery::Recorded(at)] if *at == commit),
+                        "{name}: {outcomes:?}"
+                    );
+                    assert_eq!(
+                        fx.mr().await,
+                        ("merged".into(), Some(commit.clone())),
+                        "{name}"
+                    );
+                    assert_eq!(states.last().unwrap(), "succeeded", "{name}");
+                }
+                Some(false) => {
+                    assert!(
+                        matches!(&outcomes[..], [LandingRecovery::NotLanded(_)]),
+                        "{name}: {outcomes:?}"
+                    );
+                    assert_eq!(fx.mr().await.0, "open", "{name}");
+                    assert_eq!(states.last().unwrap(), "failed", "{name}");
+                }
+                None => {
+                    assert!(
+                        matches!(&outcomes[..], [LandingRecovery::Undetermined(_)]),
+                        "{name}: {outcomes:?}"
+                    );
+                    assert_eq!(states, ["executing"], "{name}");
+                }
+            }
+            for method in [HttpMethod::Put, HttpMethod::Patch] {
+                assert_eq!(
+                    github.count(method, "/pulls/"),
+                    0,
+                    "{name}: recovery only reads"
+                );
+            }
+            assert!(github.posted_comments().is_empty(), "{name}");
+        }
+    }
+
     fn publication() -> Publication {
         Publication {
             target_branch: "main".into(),
@@ -2731,6 +2963,7 @@ mod tests {
     #[test]
     fn an_intent_without_a_shape_is_a_squash() {
         let mut value = serde_json::to_value(PublicationDetail {
+            pull_request: None,
             publication: publication(),
             local: None,
             issue_generation: None,

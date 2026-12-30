@@ -1,5 +1,6 @@
 use cairn_core_base::landing::{
-    parse_intent, recorded_publication, OperatorRequestSubject, Publication, PublicationDetail,
+    merged_through_pull_request, parse_intent, recorded_publication, OperatorRequestSubject,
+    Publication, PublicationDetail, PullRequestPublication,
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -36,6 +37,7 @@ pub struct PendingPublication {
     pub publication: Publication,
     pub local: bool,
     pub generation: Option<i64>,
+    pub pull_request: Option<PullRequestPublication>,
 }
 
 pub async fn request_publication_pending(db: &LocalDb, attempt_id: &str) -> Result<bool, String> {
@@ -65,7 +67,7 @@ pub async fn pending_publications(
                     (SELECT i.detail FROM merge_attempt_events i
                       WHERE i.attempt_id = e.attempt_id AND i.state = 'executing'
                         AND i.detail LIKE '{\"publication\":%'
-                      ORDER BY i.sequence LIMIT 1)
+                      ORDER BY i.sequence DESC LIMIT 1)
                FROM merge_attempt_events e
               WHERE e.state IN ('executing', 'indeterminate')
                 AND (?1 IS NULL OR e.merge_request_id = ?1)
@@ -119,6 +121,9 @@ pub async fn pending_publications(
                     .and_then(|value| value.local)
                     .unwrap_or(false);
                 let generation = metadata.as_ref().and_then(|value| value.issue_generation);
+                let pull_request = metadata
+                    .as_ref()
+                    .and_then(|value| value.pull_request.clone());
                 let subject = metadata.and_then(|value| value.subject);
                 let (request, sync, batch) = match subject {
                     Some(subject) => (
@@ -131,6 +136,7 @@ pub async fn pending_publications(
                 Some(PendingPublication {
                     local,
                     generation,
+                    pull_request,
                     request,
                     sync,
                     batch,
@@ -342,7 +348,7 @@ pub async fn journal_merge_attempt_terminal(
 }
 
 pub const INTENT_SEQUENCE: i64 = 1;
-const OUTCOME_SEQUENCE: i64 = 2;
+const MERGED_SEQUENCE: i64 = 2;
 
 pub fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
@@ -429,6 +435,7 @@ pub struct RecordedLanding {
     pub commit: String,
     pub target_branch: String,
     pub expected_old: Option<String>,
+    pub merged_by_github: bool,
 }
 
 pub async fn recorded_landing(
@@ -450,7 +457,9 @@ pub async fn recorded_landing(
     let expected_old = recorded_publication(db, mr_id, &commit)
         .await?
         .map(|publication| publication.expected_old);
+    let merged_by_github = merged_through_pull_request(db, mr_id, &commit).await?;
     Ok(Some(RecordedLanding {
+        merged_by_github,
         commit,
         target_branch,
         expected_old,
@@ -463,7 +472,27 @@ pub async fn journal_publication_intent(
     publication: &Publication,
     preview_relevant: Option<bool>,
 ) -> Result<(), String> {
-    journal_publication_intent_at(db, attempt, publication, false, preview_relevant).await
+    journal_publication_intent_at(db, attempt, publication, false, preview_relevant, None).await
+}
+
+// WHY: GitHub names the landing commit only in its answer, so the intent carries the validated
+// local commit and a second event restates the publication with the commit GitHub wrote.
+pub async fn journal_pull_request_publication(
+    db: &LocalDb,
+    attempt: &MergeAttemptJournal<'_>,
+    publication: &Publication,
+    pull_request: PullRequestPublication,
+    preview_relevant: Option<bool>,
+) -> Result<(), String> {
+    journal_publication_intent_at(
+        db,
+        attempt,
+        publication,
+        false,
+        preview_relevant,
+        Some(pull_request),
+    )
+    .await
 }
 
 async fn journal_publication_intent_at(
@@ -472,7 +501,12 @@ async fn journal_publication_intent_at(
     publication: &Publication,
     local: bool,
     preview_relevant: Option<bool>,
+    pull_request: Option<PullRequestPublication>,
 ) -> Result<(), String> {
+    let sequence = match &pull_request {
+        Some(PullRequestPublication { merged: true, .. }) => MERGED_SEQUENCE,
+        Some(_) | None => INTENT_SEQUENCE,
+    };
     let generation = match attempt.merge_request_id {
         None => None,
         Some(mr_id) => db
@@ -492,12 +526,13 @@ async fn journal_publication_intent_at(
         issue_generation: generation,
         preview_relevant,
         subject: None,
+        pull_request,
     })
     .map_err(|error| error.to_string())?;
     journal_merge_attempt_event(
         db,
         attempt,
-        INTENT_SEQUENCE,
+        sequence,
         "executing",
         &JournalEntry {
             detail: Some(detail),
@@ -515,13 +550,24 @@ pub async fn begin_landing_publication(
     preview_relevant: Option<bool>,
 ) -> Result<PublishedLanding, String> {
     let driving = PublicationInFlight::enter(db, attempt.attempt_id)?;
-    journal_publication_intent_at(db, attempt, &publication, local, preview_relevant).await?;
+    journal_publication_intent_at(db, attempt, &publication, local, preview_relevant, None).await?;
     Ok(PublishedLanding {
         publication,
         attempt_id: attempt.attempt_id.to_string(),
         recording_pending: None,
         _driving: driving,
     })
+}
+
+async fn outcome_sequence(db: &LocalDb, attempt_id: &str) -> Result<i64, String> {
+    db.query_opt_i64(
+        "SELECT MAX(sequence) FROM merge_attempt_events
+          WHERE attempt_id = ?1 AND state = 'executing'",
+        params![attempt_id.to_string()],
+    )
+    .await
+    .map(|last| last.unwrap_or(INTENT_SEQUENCE) + 1)
+    .map_err(|error| format!("the publication's journal is unreadable: {error}"))
 }
 
 pub async fn journal_publication_outcome(
@@ -557,7 +603,7 @@ pub async fn journal_publication_outcome(
     journal_merge_attempt_event(
         db,
         attempt,
-        OUTCOME_SEQUENCE,
+        outcome_sequence(db, attempt.attempt_id).await?,
         state,
         &JournalEntry {
             detail,
@@ -594,7 +640,10 @@ pub async fn journal_accepted_publication(
         .query_opt(
             "SELECT state, detail FROM merge_attempt_events
               WHERE attempt_id = ?1 AND sequence = ?2",
-            params![attempt.attempt_id, OUTCOME_SEQUENCE],
+            params![
+                attempt.attempt_id,
+                outcome_sequence(db, attempt.attempt_id).await?
+            ],
             |row| Ok((row.text(0)?, row.opt_text(1)?)),
         )
         .await

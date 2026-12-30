@@ -122,12 +122,16 @@ pub(super) async fn land_on_integration(
         origin_read = origin_read.after(&landed);
         match landed {
             Attempt::Landed(landed) => {
-                let Landed { commit, published } = *landed;
+                let Landed {
+                    commit,
+                    published,
+                    notice,
+                } = *landed;
                 return Ok(DefaultLanding {
                     landed_commit: commit,
                     judged_source: Some(prepared.head_before.clone()),
                     plan: bind::BindPlan::default(),
-                    config_notice: None,
+                    config_notice: notice,
                     published,
                     reservation: Some(reservation),
                 });
@@ -431,6 +435,7 @@ async fn land_if_unchanged(
         return Ok(Attempt::Landed(Box::new(Landed {
             commit: Some(head.to_string()),
             published: Some(published),
+            notice: None,
         })));
     };
 

@@ -363,6 +363,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("posts", "project_id = ?1"),
     spec("post_comments", "post_id IN (SELECT id FROM posts WHERE project_id = ?1)"),
     spec("landing_allocations", "project_id = ?1"),
+    spec("landing_head_seals", "project_id = ?1"),
     spec("service_log", "project_id = ?1"),
     spec("service_schedules", "project_id = ?1"),
     // WHY: no foreign key reaches these ledgers, so no cascade clears them. They come last so the

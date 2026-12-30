@@ -1,4 +1,6 @@
-use crate::security::broker::github::{AppAuthority, InstallationAuthority, API_BASE};
+use crate::security::broker::github::{
+    AppAuthority, InstallationAuthority, SendOnceError, API_BASE,
+};
 use cairn_core_base::services::{HttpClient, HttpResponse};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -275,6 +277,16 @@ pub async fn list_app_installations(
     unreachable!("installation pagination always returns from a finite page")
 }
 
+pub async fn fetch_app_slug(http: &dyn HttpClient, app: &AppAuthority) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct App {
+        slug: String,
+    }
+    let resp = app.get(http, &format!("{GITHUB_API_BASE}/app")).await?;
+    ensure_github_api_success(&resp)?;
+    resp.json::<App>().map(|app| app.slug)
+}
+
 pub async fn revoke_app_installation(
     http: &dyn HttpClient,
     app: &AppAuthority,
@@ -497,6 +509,126 @@ pub struct PullRequestMergeState {
     pub merged: bool,
     pub merge_commit_sha: Option<String>,
     pub head: PrHead,
+    #[serde(default)]
+    pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub merged_by: Option<MergedBy>,
+    #[serde(default)]
+    pub base: Option<MergeBase>,
+}
+
+impl PullRequestMergeState {
+    pub fn targets(&self, branch: &str) -> bool {
+        self.base.as_ref().is_some_and(|base| base.branch == branch)
+    }
+
+    pub fn target_label(&self) -> String {
+        self.base.as_ref().map_or_else(
+            || "a branch GitHub does not name".to_string(),
+            |base| format!("`{}`", base.branch),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MergeBase {
+    #[serde(rename = "ref")]
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MergedBy {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethod {
+    Squash,
+    Merge,
+}
+
+impl MergeMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Squash => "squash",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergePullRequest<'a> {
+    pub number: i32,
+    pub head: &'a str,
+    pub method: MergeMethod,
+    pub title: &'a str,
+    pub message: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeAnswer {
+    Merged { commit: String },
+    HeadMismatch(String),
+    NotMergeable(String),
+    Refused(String),
+    NotSent(String),
+    Unknown(String),
+}
+
+fn merge_answer(response: &HttpResponse) -> MergeAnswer {
+    #[derive(Deserialize)]
+    struct Merged {
+        merged: bool,
+        sha: String,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        message: String,
+    }
+    let reason = || {
+        let message = response
+            .json::<Message>()
+            .map(|body| body.message)
+            .unwrap_or_else(|_| response.text());
+        format!("GitHub answered {}: {message}", response.status)
+    };
+    match response.status {
+        200 => match response.json::<Merged>() {
+            Ok(Merged { merged: true, sha }) => MergeAnswer::Merged { commit: sha },
+            Ok(_) | Err(_) => MergeAnswer::Unknown(format!(
+                "GitHub accepted the merge request but named no merge commit: {}",
+                response.text()
+            )),
+        },
+        409 => MergeAnswer::HeadMismatch(reason()),
+        405 | 422 => MergeAnswer::NotMergeable(reason()),
+        300..=499 => MergeAnswer::Refused(reason()),
+        _ => MergeAnswer::Unknown(reason()),
+    }
+}
+
+pub async fn merge_pull_request(
+    http: &dyn HttpClient,
+    auth: &InstallationAuthority,
+    owner: &str,
+    repo: &str,
+    merge: &MergePullRequest<'_>,
+) -> MergeAnswer {
+    let url = format!(
+        "{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{}/merge",
+        merge.number
+    );
+    let body = serde_json::json!({
+        "sha": merge.head,
+        "merge_method": merge.method.as_str(),
+        "commit_title": merge.title,
+        "commit_message": merge.message,
+    });
+    match auth.put_once(http, &url, body).await {
+        Ok(response) => merge_answer(&response),
+        Err(SendOnceError::NotSent(reason)) => MergeAnswer::NotSent(reason),
+        Err(SendOnceError::Unknown(reason)) => MergeAnswer::Unknown(reason),
+    }
 }
 
 pub async fn fetch_pr_merge_state(
@@ -1074,6 +1206,102 @@ mod tests {
             .unwrap();
         assert_eq!(result.check_runs.len(), 1);
         assert_eq!(result.check_runs[0].name, "CI");
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_pinned_and_each_answer_keeps_its_meaning() {
+        let head = "a".repeat(40);
+        let merge = MergePullRequest {
+            number: 42,
+            head: &head,
+            method: MergeMethod::Squash,
+            title: "Fix bug (#42)",
+            message: "Why",
+        };
+        let answer = |status: u16, body: serde_json::Value| {
+            let merge = merge.clone();
+            async move {
+                let http = mock_with_token_and_body("pulls/42/merge", status, body);
+                let answer =
+                    merge_pull_request(&http, &test_authority(), "owner", "repo", &merge).await;
+                let sent = http
+                    .requests()
+                    .into_iter()
+                    .filter(|request| request.url.ends_with("/pulls/42/merge"))
+                    .collect::<Vec<_>>();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(
+                    sent[0].body,
+                    Some(serde_json::json!({
+                        "sha": "a".repeat(40), "merge_method": "squash",
+                        "commit_title": "Fix bug (#42)", "commit_message": "Why",
+                    }))
+                );
+                answer
+            }
+        };
+        let refusal = || serde_json::json!({"message": "why"});
+
+        assert_eq!(
+            answer(200, serde_json::json!({"merged": true, "sha": "m"})).await,
+            MergeAnswer::Merged { commit: "m".into() }
+        );
+        assert!(matches!(
+            answer(200, serde_json::json!({})).await,
+            MergeAnswer::Unknown(_)
+        ));
+        assert_eq!(
+            answer(409, refusal()).await,
+            MergeAnswer::HeadMismatch("GitHub answered 409: why".into())
+        );
+        for status in [405, 422] {
+            assert!(matches!(
+                answer(status, refusal()).await,
+                MergeAnswer::NotMergeable(_)
+            ));
+        }
+        for status in [307, 403, 404, 429] {
+            assert!(matches!(
+                answer(status, refusal()).await,
+                MergeAnswer::Refused(_)
+            ));
+        }
+        for status in [500, 502] {
+            assert!(matches!(
+                answer(status, refusal()).await,
+                MergeAnswer::Unknown(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_may_have_arrived_is_never_called_unsent() {
+        use cairn_core_base::services::TransportKind;
+        let merge = MergePullRequest {
+            number: 42,
+            head: "abc",
+            method: MergeMethod::Merge,
+            title: "t",
+            message: "",
+        };
+        for (kind, unsent) in [
+            (TransportKind::Connect, true),
+            (TransportKind::Resolve, true),
+            (TransportKind::NoRoute, true),
+            (TransportKind::Timeout, false),
+            (TransportKind::Reset, false),
+            (TransportKind::Other, false),
+        ] {
+            let http = mock_with_token_and("unused", 200).fail_to("pulls/42/merge", kind, "lost");
+            match merge_pull_request(&http, &test_authority(), "owner", "repo", &merge).await {
+                MergeAnswer::NotSent(_) => assert!(unsent, "{kind:?}"),
+                MergeAnswer::Unknown(reason) => {
+                    assert!(!unsent, "{kind:?}");
+                    assert!(!reason.contains("Nothing was changed"), "{reason}");
+                }
+                other => panic!("{kind:?}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

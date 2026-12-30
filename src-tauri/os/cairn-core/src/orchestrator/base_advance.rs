@@ -51,6 +51,12 @@ impl BranchOwner {
         }
         let claims =
             preparation::accepted_drop_claims(&self.db, &self.project_id, store, branch).await?;
+        let seals = crate::orchestrator::landing::head_seal::replaceable_seals(
+            &self.db,
+            &self.project_id,
+            branch,
+        )
+        .await?;
         Ok(Some(
             claims
                 .into_iter()
@@ -60,6 +66,7 @@ impl BranchOwner {
                         dropped_commit_ids,
                     },
                 )
+                .chain(seals)
                 .collect(),
         ))
     }

@@ -11,9 +11,8 @@ use cairn_core::internal::orchestrator::base_advance::{
 };
 use cairn_core::internal::orchestrator::base_branch_sync::{
     drive, fast_forward_now, fast_forward_sync_failure, fetch_origin_serialized, known_drift,
-    lost_ref_race_is_settled, poll_project, poll_project_within, read_ref, short, stale_reason,
-    sync, with_fetch_lock, BaseBranchSyncRegistry, BranchSync, FetchRecord, Phase, Source,
-    SyncError,
+    poll_project, poll_project_within, read_ref, short, stale_reason, sync, with_fetch_lock,
+    BaseBranchSyncRegistry, BranchSync, FetchRecord, Phase, Source, SyncError,
 };
 use cairn_core::internal::orchestrator::{BatchAdmission, Orchestrator, OrchestratorBuilder};
 use cairn_core::internal::SurfacePorts;
@@ -98,26 +97,6 @@ async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
     })
     .await
     .unwrap();
-}
-
-#[test]
-fn a_lost_race_counts_as_success_only_when_the_ref_holds_the_winner() {
-    let repo = tempfile::tempdir().unwrap();
-    cairn_core_base::jj::tests::init_project(repo.path());
-    let head = cairn_core_base::jj::tests::git_stdout(repo.path(), &["rev-parse", "HEAD"]);
-    cairn_core_base::jj::tests::git(
-        repo.path(),
-        &["update-ref", "refs/remotes/origin/main", &head],
-    );
-    let race = |at: &str| {
-        format!("error: cannot lock ref 'refs/remotes/origin/main': is at {at} but expected {OLD}")
-    };
-    assert!(lost_ref_race_is_settled(repo.path(), &race(&head)));
-    assert!(!lost_ref_race_is_settled(repo.path(), &race(NEW)));
-    assert!(!lost_ref_race_is_settled(
-        repo.path(),
-        "fatal: network down"
-    ));
 }
 
 #[tokio::test]
@@ -383,6 +362,9 @@ async fn a_project_without_origin_is_recorded_as_such() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_fetches_of_one_repository_never_overlap() {
     let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-serial.db").await;
+    let project = tempfile::tempdir().unwrap();
+    cairn_core_base::jj::tests::init_project(project.path());
+    let head = cairn_core_base::jj::tests::git_stdout(project.path(), &["rev-parse", "HEAD"]);
     let inside = Arc::new(AtomicBool::new(false));
     let fetches = Arc::new(AtomicUsize::new(0));
     let mut git = MockGitClient::new();
@@ -397,11 +379,11 @@ async fn concurrent_fetches_of_one_repository_never_overlap() {
             std::thread::sleep(Duration::from_millis(40));
             fetches.fetch_add(1, Ordering::SeqCst);
             inside.store(false, Ordering::SeqCst);
-            Ok(())
+            Ok(head.clone())
         });
     }
     let orch = test_orchestrator(db, Arc::new(git));
-    let repo = Path::new("/repo");
+    let repo = project.path();
     let (a, b, c) = tokio::join!(
         fetch_origin_serialized(&orch, repo, "main", None),
         fetch_origin_serialized(&orch, repo, "main", None),
@@ -509,6 +491,67 @@ async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
         base,
         "an agent branch's tracking ref is not the default-branch fetch's to write"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_ref_moved_during_a_fetch_is_advanced_only_when_it_is_older() {
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project};
+    use std::os::unix::fs::PermissionsExt;
+
+    let origin = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+    init_project(proj.path());
+    let origin_url = origin.path().to_string_lossy().into_owned();
+    git(proj.path(), &["remote", "add", "origin", &origin_url]);
+    let mut commits = vec![git_stdout(proj.path(), &["rev-parse", "HEAD"])];
+    for file in ["one.rs", "two.rs"] {
+        std::fs::write(proj.path().join(file), file).unwrap();
+        git(proj.path(), &["add", "-A"]);
+        git(proj.path(), &["commit", "-q", "-m", file]);
+        commits.push(git_stdout(proj.path(), &["rev-parse", "HEAD"]));
+    }
+    let [oldest, middle, newest] = &commits[..] else {
+        unreachable!()
+    };
+    git(proj.path(), &["push", "-q", "origin", "main"]);
+    let serve = tools.path().join("serve-then-move");
+    git(
+        proj.path(),
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            &serve.to_string_lossy(),
+        ],
+    );
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-moved.db").await;
+    let orch = test_orchestrator(db, Arc::new(cairn_core_base::services::RealGitClient));
+    for (served, moved) in [(newest, middle), (middle, newest)] {
+        git(
+            proj.path(),
+            &["update-ref", "refs/remotes/origin/main", oldest],
+        );
+        git(origin.path(), &["update-ref", "refs/heads/main", served]);
+        std::fs::write(
+            &serve,
+            format!(
+                "#!/bin/sh\ngit upload-pack \"$@\"\ncode=$?\nenv -u GIT_DIR git -C '{}' update-ref refs/remotes/origin/main {moved}\nexit $code\n",
+                proj.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&serve, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fetch_origin_serialized(&orch, proj.path(), "main", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            git_stdout(proj.path(), &["rev-parse", "refs/remotes/origin/main"]),
+            *newest,
+            "origin served {served} while the ref moved to {moved}"
+        );
+    }
 }
 
 #[tokio::test]

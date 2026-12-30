@@ -2000,7 +2000,7 @@ async fn stalled_fetch_does_not_block_publication_lock_during_external_reconcile
         .return_once(move |_, _| {
             entered_tx.send(()).unwrap();
             release_rx.lock().unwrap().recv().unwrap();
-            Ok(())
+            Err("the stall ended".into())
         });
     let orch = Arc::new(test_orchestrator(db, git));
     let reconcile_orch = orch.clone();

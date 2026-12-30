@@ -884,8 +884,113 @@ pub fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<
         ))
 }
 
+async fn observe_origin(
+    orch: &Orchestrator,
+    store: &Path,
+    branch: &str,
+) -> (Observation, Result<Option<String>, String>) {
+    let registry = &orch.base_branch_sync;
+    let (fetch_store, fetched_branch) = (store.to_path_buf(), branch.to_string());
+    with_fetch_lock(orch, store, || async {
+        let observation = registry.observe();
+        let fetched = tokio::task::spawn_blocking(move || {
+            cairn_core_base::jj::fetch_origin_observation(&fetch_store, &fetched_branch)
+        })
+        .await
+        .map_err(|error| format!("git fetch origin task failed: {error}"))
+        .and_then(|fetched| fetched);
+        (observation, fetched)
+    })
+    .await
+}
+
+// WHY: a landing is pinned before its merge is sent, so pins read after a fetch cover every merge
+// the fetched tip can hold. The caller exposes the tip only once this succeeds.
+async fn settle_fetched_landings(
+    orch: &Orchestrator,
+    store: &Path,
+    repo_path: &Path,
+    branch: &str,
+    tip: &str,
+) -> Result<(), String> {
+    use crate::orchestrator::landing::pull_request::{has_landing_pins, link_pending_landings};
+    if !has_landing_pins(orch, repo_path)? {
+        return Ok(());
+    }
+    for project_id in projects_for_store(orch, store).await {
+        link_pending_landings(orch, &project_id, repo_path, branch, tip).await?;
+    }
+    Ok(())
+}
+
+// WHY: another sync, or a fetch Cairn does not run, can move the ref after `before` was read. An
+// older tip is advanced; anything else is at least as new as this one and stands.
+fn publish_checked_tip(
+    repo: &Path,
+    tracking: &str,
+    tip: &str,
+    before: Option<String>,
+) -> Result<String, String> {
+    let mut expected = before;
+    loop {
+        let output = crate::env::git()
+            .args([
+                "update-ref",
+                tracking,
+                tip,
+                expected.as_deref().unwrap_or_default(),
+            ])
+            .current_dir(repo)
+            .output()
+            .map_err(|error| format!("publish {tracking}: {error}"))?;
+        if output.status.success() {
+            return Ok(tip.to_string());
+        }
+        let standing = read_ref(repo, tracking);
+        if standing == expected {
+            return Err(format!(
+                "publish {tracking}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        match standing {
+            Some(standing)
+                if standing == tip
+                    || !crate::runs::publication::git_is_ancestor(repo, &standing, tip) =>
+            {
+                return Ok(standing)
+            }
+            moved => expected = moved,
+        }
+    }
+}
+
+async fn expose_fetched_tip(
+    orch: &Orchestrator,
+    store: &Path,
+    repo_path: &Path,
+    branch: &str,
+    tip: &str,
+    before: Option<String>,
+) -> Result<String, String> {
+    settle_fetched_landings(orch, store, repo_path, branch, tip).await?;
+    let (repo, checked) = (repo_path.to_path_buf(), tip.to_string());
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let standing = with_fetch_lock(orch, store, || async {
+        tokio::task::spawn_blocking(move || publish_checked_tip(&repo, &tracking, &checked, before))
+            .await
+            .map_err(|error| format!("publishing origin's `{branch}` did not finish: {error}"))?
+    })
+    .await?;
+    if standing != tip {
+        settle_fetched_landings(orch, store, repo_path, branch, &standing).await?;
+    }
+    Ok(standing)
+}
+
 // WHY: Scoped to one branch: a whole-remote fetch rewrote agent branches' tracking refs from a
-// lagging advertisement and walked them backwards.
+// lagging advertisement and walked them backwards. Every store import reads the tracking ref, so
+// the fetch lands in a private ref and only a checked tip reaches the shared one.
 #[doc(hidden)]
 pub async fn fetch_origin_serialized(
     orch: &Orchestrator,
@@ -895,25 +1000,14 @@ pub async fn fetch_origin_serialized(
 ) -> Result<(), String> {
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
     let git = orch.services.git.clone();
-    let repo = repo_path.to_path_buf();
-    let fetched_branch = branch.to_string();
     let registry = &orch.base_branch_sync;
-    let (observation, result) = with_fetch_lock(orch, &store, || async {
+    let (repo, fetched_branch) = (repo_path.to_path_buf(), branch.to_string());
+    let (observation, fetched) = with_fetch_lock(orch, &store, || async {
         let observation = registry.observe();
-        let record_tip = record.is_some();
         let fetched = tokio::task::spawn_blocking(move || {
-            let tracking = format!("refs/remotes/origin/{fetched_branch}");
-            let old = record_tip.then(|| read_ref(&repo, &tracking)).flatten();
-            git.fetch_origin_branch(&repo, &fetched_branch).or_else(|error| {
-                if lost_ref_race_is_settled(&repo, &error) {
-                    log::debug!("git fetch origin lost a ref-lock race to a fetch that landed the same update: {error}");
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            })?;
-            let tip = record_tip.then(|| read_ref(&repo, &tracking)).flatten();
-            Ok((old, tip))
+            let before = read_ref(&repo, &format!("refs/remotes/origin/{fetched_branch}"));
+            git.fetch_origin_branch(&repo, &fetched_branch)
+                .map(|tip| (before, tip))
         })
         .await
         .map_err(|error| format!("git fetch origin task failed: {error}"))
@@ -921,17 +1015,25 @@ pub async fn fetch_origin_serialized(
         (observation, fetched)
     })
     .await;
+    let result = match fetched {
+        Ok((before, tip)) => {
+            expose_fetched_tip(orch, &store, repo_path, branch, &tip, before.clone())
+                .await
+                .map(|standing| (before, standing))
+        }
+        Err(error) => Err(error),
+    };
     if let Some(record) = record {
         match &result {
             Ok((old, tip)) => {
                 let accepted = registry.record_check(
                     record.project_id,
                     branch,
-                    tip.clone(),
+                    Some(tip.clone()),
                     record.source,
                     observation,
                 );
-                if let (true, Some(old), Some(tip)) = (accepted, old.as_deref(), tip.as_deref()) {
+                if let (true, Some(old)) = (accepted, old.as_deref()) {
                     crate::projects::segment_warmer::start(
                         orch,
                         record.project_id,
@@ -956,20 +1058,14 @@ pub(crate) async fn fetch_origin_observation_serialized(
     record: FetchRecord<'_>,
 ) -> Result<Option<String>, String> {
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
-    let fetch_store = store.clone();
-    let fetched_branch = branch.to_string();
     let registry = &orch.base_branch_sync;
-    let (observation, result) = with_fetch_lock(orch, &store, || async {
-        let observation = registry.observe();
-        let fetched = tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::fetch_origin_observation(&fetch_store, &fetched_branch)
-        })
-        .await
-        .map_err(|error| format!("git fetch origin task failed: {error}"))
-        .and_then(|fetched| fetched);
-        (observation, fetched)
-    })
-    .await;
+    let (observation, mut result) = observe_origin(orch, &store, branch).await;
+    if let Ok(Some(tip)) = &result {
+        let settled = settle_fetched_landings(orch, &store, repo_path, branch, tip).await;
+        if let Err(error) = settled {
+            result = Err(error);
+        }
+    }
     match &result {
         Ok(Some(tip)) => {
             registry.record_check(
@@ -984,27 +1080,6 @@ pub(crate) async fn fetch_origin_observation_serialized(
         Err(error) => registry.record_check_error(record.project_id, branch, error, observation),
     }
     result
-}
-
-pub(crate) fn parse_ref_lock_races(stderr: &str) -> Vec<(String, String)> {
-    stderr
-        .lines()
-        .filter_map(|line| {
-            let rest = &line[line.find("cannot lock ref '")? + "cannot lock ref '".len()..];
-            let (refname, rest) = rest.split_once("': is at ")?;
-            let (at, _) = rest.split_once(" but expected ")?;
-            Some((refname.to_string(), at.trim().to_string()))
-        })
-        .collect()
-}
-
-#[doc(hidden)]
-pub fn lost_ref_race_is_settled(repo: &Path, stderr: &str) -> bool {
-    let races = parse_ref_lock_races(stderr);
-    !races.is_empty()
-        && races
-            .iter()
-            .all(|(refname, at)| read_ref(repo, refname).as_deref() == Some(at.as_str()))
 }
 
 #[doc(hidden)]

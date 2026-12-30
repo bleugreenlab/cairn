@@ -837,6 +837,36 @@ pub mod github {
         app_authority_from_key(app_id, &private_key)
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SendOnceError {
+        NotSent(String),
+        Unknown(String),
+    }
+
+    // WHY: `ForgeUnreachable` says nothing changed on GitHub, which is false for a request that
+    // may have arrived before its answer was lost.
+    fn send_once_error(error: cairn_core_base::services::HttpError) -> SendOnceError {
+        use cairn_core_base::services::TransportKind;
+        let unreachable = crate::github::reachability::ForgeUnreachable::from_kind(error.kind);
+        if let Some(unreachable) = &unreachable {
+            log::warn!("GitHub request failed in transport: {}", error.detail);
+            crate::github::reachability::note_unreachable(unreachable);
+        }
+        match (error.kind, unreachable) {
+            (
+                TransportKind::Connect | TransportKind::Resolve | TransportKind::NoRoute,
+                Some(unreachable),
+            ) => SendOnceError::NotSent(unreachable.sentence()),
+            (_, Some(unreachable)) => SendOnceError::Unknown(format!(
+                "the connection to GitHub failed before it answered ({})",
+                unreachable.cause
+            )),
+            (_, None) => SendOnceError::Unknown(
+                "the connection to GitHub failed before it answered".to_string(),
+            ),
+        }
+    }
+
     pub struct InstallationAuthority {
         app: AppAuthority,
         installation_id: i64,
@@ -872,6 +902,22 @@ pub mod github {
             body: serde_json::Value,
         ) -> Result<HttpResponse, String> {
             self.send(http, HttpMethod::Put, url, body).await
+        }
+
+        pub async fn put_once(
+            &self,
+            http: &dyn HttpClient,
+            url: &str,
+            body: serde_json::Value,
+        ) -> Result<HttpResponse, SendOnceError> {
+            let token = self.token(http).await.map_err(SendOnceError::NotSent)?;
+            let headers = authenticated_headers(&token, url).map_err(SendOnceError::NotSent)?;
+            let response = http
+                .put_once(url, body, headers)
+                .await
+                .map_err(send_once_error)?;
+            crate::github::reachability::note_answered();
+            Ok(response)
         }
 
         pub async fn patch(

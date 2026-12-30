@@ -135,6 +135,7 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
             }
         }
         retire_unheld_check_refs(&project).await;
+        prune_landed_receipts(orch, &project).await;
         let started = unix_now();
         let (census, objects) = match census_store(&project.store).await {
             Ok(Some((_, census, objects))) => (census, objects),
@@ -168,6 +169,22 @@ pub(crate) async fn run_pass_with_settle(orch: &Orchestrator, settle: Duration) 
         if compaction_allowed(gate) {
             compact_if_due(db, &project).await;
         }
+    }
+}
+
+async fn prune_landed_receipts(orch: &Orchestrator, project: &ProjectStore) {
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = project.store.clone();
+    match blocking(move || cairn_core_base::jj::prune_landed_receipts(&jj, &store)).await {
+        Ok(0) => {}
+        Ok(pruned) => log::info!(
+            "landed receipts of {}: {pruned} no longer needed by any branch",
+            project.store.display()
+        ),
+        Err(error) => log::warn!(
+            "landed receipts of {} were not pruned: {error}",
+            project.store.display()
+        ),
     }
 }
 

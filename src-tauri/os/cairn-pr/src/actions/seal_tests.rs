@@ -32,6 +32,14 @@ impl HttpClient for GitHub {
     fn put(&self, url: &str, body: serde_json::Value, h: reqwest::header::HeaderMap) -> Fut<'_> {
         self.0.put(url, body, h)
     }
+    fn put_once(
+        &self,
+        url: &str,
+        body: serde_json::Value,
+        h: reqwest::header::HeaderMap,
+    ) -> Fut<'_> {
+        self.0.put_once(url, body, h)
+    }
     fn patch(&self, url: &str, body: serde_json::Value, h: reqwest::header::HeaderMap) -> Fut<'_> {
         self.0.patch(url, body, h)
     }

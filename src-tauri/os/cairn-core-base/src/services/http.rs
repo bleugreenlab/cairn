@@ -208,6 +208,10 @@ pub trait HttpClient: Send + Sync {
 
     fn put(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_>;
 
+    // WHY: A retried PUT can answer for the first send's effect, so a caller that must know what
+    // its own request did sends it once.
+    fn put_once(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_>;
+
     fn patch(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_>;
 
     fn delete(&self, url: &str, headers: HeaderMap) -> HttpResultFuture<'_>;
@@ -286,6 +290,7 @@ impl RealHttpClient {
 
     async fn with_retry<F, Fut>(
         config: &HttpConfig,
+        max_retries: u32,
         operation: F,
     ) -> Result<HttpResponse, HttpError>
     where
@@ -300,7 +305,7 @@ impl RealHttpClient {
             match operation().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if is_retryable_status(status) && attempts <= config.max_retries {
+                    if is_retryable_status(status) && attempts <= max_retries {
                         let backoff = config.initial_backoff * 2u32.pow(attempts - 1);
                         tokio::time::sleep(backoff).await;
                         continue;
@@ -308,7 +313,7 @@ impl RealHttpClient {
                     return Self::to_response(resp).await;
                 }
                 Err(e) => {
-                    if is_retryable_error(&e) && attempts <= config.max_retries {
+                    if is_retryable_error(&e) && attempts <= max_retries {
                         let backoff = config.initial_backoff * 2u32.pow(attempts - 1);
                         tokio::time::sleep(backoff).await;
                         continue;
@@ -325,10 +330,11 @@ impl RealHttpClient {
         url: &str,
         body: Option<Value>,
         headers: HeaderMap,
+        max_retries: u32,
     ) -> HttpResultFuture<'_> {
         let url = url.to_string();
         Box::pin(async move {
-            Self::with_retry(&self.config, || {
+            Self::with_retry(&self.config, max_retries, || {
                 let request = self
                     .client
                     .request(method.reqwest_method(), &url)
@@ -358,23 +364,51 @@ impl Default for RealHttpClient {
 
 impl HttpClient for RealHttpClient {
     fn get(&self, url: &str, headers: HeaderMap) -> HttpResultFuture<'_> {
-        self.request(HttpMethod::Get, url, None, headers)
+        self.request(HttpMethod::Get, url, None, headers, self.config.max_retries)
     }
 
     fn post(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_> {
-        self.request(HttpMethod::Post, url, Some(body), headers)
+        self.request(
+            HttpMethod::Post,
+            url,
+            Some(body),
+            headers,
+            self.config.max_retries,
+        )
     }
 
     fn put(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_> {
-        self.request(HttpMethod::Put, url, Some(body), headers)
+        self.request(
+            HttpMethod::Put,
+            url,
+            Some(body),
+            headers,
+            self.config.max_retries,
+        )
+    }
+
+    fn put_once(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_> {
+        self.request(HttpMethod::Put, url, Some(body), headers, 0)
     }
 
     fn patch(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_> {
-        self.request(HttpMethod::Patch, url, Some(body), headers)
+        self.request(
+            HttpMethod::Patch,
+            url,
+            Some(body),
+            headers,
+            self.config.max_retries,
+        )
     }
 
     fn delete(&self, url: &str, headers: HeaderMap) -> HttpResultFuture<'_> {
-        self.request(HttpMethod::Delete, url, None, headers)
+        self.request(
+            HttpMethod::Delete,
+            url,
+            None,
+            headers,
+            self.config.max_retries,
+        )
     }
 }
 
@@ -525,6 +559,10 @@ impl HttpClient for MockHttpClient {
         self.response_future(HttpMethod::Put, url, headers, Some(body))
     }
 
+    fn put_once(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_> {
+        self.response_future(HttpMethod::Put, url, headers, Some(body))
+    }
+
     fn patch(&self, url: &str, body: Value, headers: HeaderMap) -> HttpResultFuture<'_> {
         self.response_future(HttpMethod::Patch, url, headers, Some(body))
     }
@@ -560,6 +598,46 @@ mod tests {
     fn http_response_not_success_199() {
         let resp = HttpResponse::new(199, vec![]);
         assert!(!resp.is_success());
+    }
+
+    #[tokio::test]
+    async fn put_once_reaches_the_server_once_where_put_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/merge", listener.local_addr().unwrap());
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let client = RealHttpClient::with_config(HttpConfig {
+            timeout: Duration::from_secs(5),
+            max_retries: 1,
+            initial_backoff: Duration::from_millis(1),
+        });
+        let requests = || served.load(std::sync::atomic::Ordering::SeqCst);
+
+        let once = client
+            .put_once(&url, serde_json::json!({}), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!((once.status, requests()), (502, 1));
+        client
+            .put(&url, serde_json::json!({}), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(requests(), 3);
+        server.abort();
     }
 
     #[derive(Debug)]

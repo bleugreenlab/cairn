@@ -857,6 +857,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("machine_service_launches", SECURITY),
     keep("job_presence", SMALL),
     keep("landing_allocations", SMALL),
+    keep("landing_head_seals", SMALL),
     keep("pending_injections", SMALL),
     keep("placement_defaults", SMALL),
     keep("project_learned_requirements", SMALL),

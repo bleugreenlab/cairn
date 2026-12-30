@@ -510,6 +510,8 @@ mod tests {
             issue_id: None,
             title: "PR".into(),
             journal,
+            pull_request: None,
+            preserves_commits: false,
         }
     }
 

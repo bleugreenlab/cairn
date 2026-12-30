@@ -1,4 +1,5 @@
 use super::*;
+use crate::actions::github_fake as forge;
 use crate::actions::merge::MergeAttemptJournal;
 use crate::actions::test_support::migrated_db;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparationPurpose;
@@ -113,6 +114,7 @@ struct MergeFixture {
     jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     origin_path: PathBuf,
+    forge: forge::Forge,
     int: &'static str,
     ctx: MergeMrContext,
 }
@@ -176,11 +178,27 @@ async fn setup_clean_merge_seeded(
     let config_dir = home_root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let db = migrated_db().await;
+    cairn_core::github::credentials::testing::connect(
+        &db,
+        123,
+        crate::actions::seal_tests::TEST_KEY,
+        999,
+    )
+    .await;
+    db.execute("UPDATE github_app SET app_slug = 'cairn-test'", ())
+        .await
+        .unwrap();
+    let forge = forge::Forge::new(origin.path(), i64::from(PR));
     let orch = {
         use cairn_core_base::db::DbState;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
-        let services = Arc::new(TestServicesBuilder::new().with_git(git_client).build());
+        let services = Arc::new(
+            TestServicesBuilder::new()
+                .with_git(git_client)
+                .with_http(forge.clone())
+                .build(),
+        );
         Orchestrator::builder(
             db_state,
             services,
@@ -245,6 +263,7 @@ async fn setup_clean_merge_seeded(
         jj,
         store,
         origin_path,
+        forge,
         int,
         ctx,
     }
@@ -656,12 +675,23 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
 
 use cairn_core::internal::orchestrator::landing::transaction::publication_barrier;
 
+const PR: i32 = 43;
+
 async fn remote_default_context(fx: &MergeFixture) -> MergeMrContext {
     retarget(fx, "main").await;
     let mut ctx = fx.ctx.clone();
     ctx.target_branch = "main".to_string();
     ctx.mr.is_local = false;
+    open_pull_request(fx, &mut ctx);
     ctx
+}
+
+fn open_pull_request(fx: &MergeFixture, ctx: &mut MergeMrContext) {
+    cairn_core_base::jj::tests::push_bookmark_to_origin(&fx.jj, &fx.store, &ctx.source_branch);
+    ctx.mr.github_pr_number = Some(PR);
+    ctx.mr.pr_url = format!("https://github.com/octo/widget/pull/{PR}");
+    fx.forge.open(&ctx.source_branch);
+    forge::protect_main(&fx.origin_path);
 }
 
 async fn retarget(fx: &MergeFixture, target: &str) {
@@ -800,8 +830,8 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
     );
     assert_eq!(
         journal_events(&fx).await,
-        "attempt-publication-1:1:executing",
-        "the intent precedes the push; the outcome is the merge record's"
+        "attempt-publication-1:1:executing,attempt-publication-1:2:executing",
+        "the intent precedes the merge and GitHub's commit follows it"
     );
 }
 
@@ -863,7 +893,11 @@ fn push_main_outside_cairn(fx: &MergeFixture, file: &str) -> String {
     std::fs::write(checkout.join(file), "pushed outside Cairn\n").unwrap();
     git(&checkout, &["add", "-A"]);
     git(&checkout, &["commit", "-q", "-m", "pushed outside Cairn"]);
+    let protected = forge::unprotect_main(&fx.origin_path);
     git(&checkout, &["push", "-q", "origin", "main"]);
+    if protected {
+        forge::protect_main(&fx.origin_path);
+    }
     git_stdout(&checkout, &["rev-parse", "HEAD"])
 }
 
@@ -883,16 +917,9 @@ async fn a_publishing_landing_attributes_its_time_to_named_phases() {
         assert_eq!(
             attempt.phase_total(phase),
             None,
-            "origin at the recorded copy is never fetched or taken ({phase:?})"
+            "origin at the recorded copy is never fetched or taken to prepare ({phase:?})"
         );
     }
-    assert!(
-        fx.orch
-            .base_branch_sync()
-            .snapshot("proj-1", "main")
-            .is_none(),
-        "no fetch was recorded, because none ran"
-    );
     let record = attempt.record(Ok(()));
     record["unattributed_ms"].as_u64().unwrap();
 }
@@ -938,21 +965,21 @@ async fn a_landing_whose_origin_target_moved_outside_cairn_fetches_once_and_land
     );
     assert_eq!(
         std::fs::read_to_string(&fetches).unwrap(),
-        "fetch\n",
-        "origin was read exactly once"
+        "fetch\nfetch\n",
+        "origin was read once to prepare the retry and once for the commit GitHub wrote"
     );
     let events = journal_events(&fx).await;
     assert!(
-        events.starts_with("attempt-publication-1:1:executing,attempt-publication-1:2:failed,")
-            && events.contains("attempt-publication-2:1:executing"),
-        "the leased push on the recorded copy was refused, then the retry published: {events}"
+        events.starts_with("attempt-publication-2:1:executing"),
+        "the moved target was seen before any merge was sent, then the retry merged: {events}"
     );
     let sync = fx
         .orch
         .base_branch_sync()
         .snapshot("proj-1", "main")
-        .expect("the retry's fetch is recorded");
-    assert_eq!(sync.remote_tip.as_deref(), Some(moved.as_str()));
+        .expect("the fetch is recorded");
+    assert_eq!(sync.remote_tip.as_deref(), Some(commit.as_str()));
+    assert_eq!(fx.forge.merges().len(), 1);
     assert_eq!(sync.remote_tip_source, Some(Source::Fetch));
     assert!(sync.checked_at.is_some());
 }
@@ -1005,26 +1032,27 @@ async fn a_landing_without_a_recorded_origin_target_fetches_first() {
 #[serial_test::serial(jj)]
 async fn a_landing_refused_for_any_other_reason_retries_nothing() {
     use crate::actions::merge_metrics::Phase;
-    use std::os::unix::fs::PermissionsExt;
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
     let target = record_origin_main(&fx);
-    let hook = fx.origin_path.join("hooks").join("pre-receive");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho 'declined by policy' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fx.forge.answer(forge::Answer::Refuse(
+        405,
+        "Required status check \"ci\" is expected.",
+    ));
 
     let (attempt, landed) = measured_landing(&fx, &ctx).await;
     let Err(refused) = landed else {
-        panic!("a declined push refuses the landing");
+        panic!("a refused merge refuses the landing");
     };
+    assert!(refused.contains("Required status check"), "{refused}");
+    assert_eq!(fx.forge.merges().len(), 1);
 
     assert_eq!(attempt.record(Err(&refused))["landing_attempts"], 1);
     assert_eq!(
         attempt.phase_total(Phase::Fetch),
         None,
-        "a refusal other than a stale lease never fetches"
+        "a refusal other than a moved target never fetches"
     );
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), target);
     let events = journal_events(&fx).await;
@@ -1568,6 +1596,7 @@ async fn a_remote_landing_into_a_checked_out_non_default_branch_succeeds() {
     );
 }
 
+mod github_landing;
 mod identifier_repair;
 mod operator_save_tests;
 mod pin_bump_base;

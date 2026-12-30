@@ -792,16 +792,29 @@ pub(super) async fn recorded_issue_landing(
         {
             continue;
         }
-        let shape = git.output(&["show", "-s", "--format=%T %P", &commit])?;
+        let shape_of = |commit: &str| git.output(&["show", "-s", "--format=%T %P", commit]);
+        let shape = shape_of(&commit)?;
+        // WHY: GitHub merges the sealed commit under a merge of its own, so the seal is either the
+        // landed commit or the second parent of one that adds nothing to it.
+        let wrapped = match shape.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [tree, first, second] => Some((*tree, *first, shape_of(second)?)),
+            _ => None,
+        };
         if seals
             .iter()
             .filter(|seal| seal.branch == branch)
             .any(|seal| {
-                shape.split_whitespace().eq([
+                let sealed = [
                     seal.tree.as_str(),
                     seal.coordinate.fork_tip.as_str(),
                     seal.coordinate.upstream_tip.as_str(),
-                ])
+                ];
+                shape.split_whitespace().eq(sealed)
+                    || wrapped.as_ref().is_some_and(|(tree, first, second)| {
+                        *tree == sealed[0]
+                            && *first == sealed[1]
+                            && second.split_whitespace().eq(sealed)
+                    })
             })
         {
             return Ok(true);

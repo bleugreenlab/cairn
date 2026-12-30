@@ -19,6 +19,8 @@ use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::rewrite::CommitRewriter;
 
+use super::landed_receipt::receipts_of;
+
 #[cfg(test)]
 thread_local! {
     static REMOTE_PROOF_ANCESTOR_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(4095) };
@@ -760,7 +762,7 @@ pub fn origin_copy_is_superseded_with_accepted(
                     .map_err(compute_error)?
             };
             let mut pending = Vec::new();
-            for id in &commit.store_commit().predecessors {
+            for id in &receipts_of(repo.as_ref(), &commit).map_err(compute_error)? {
                 deadline.check()?;
                 missing.remove(id);
                 if pending.len() < 16_384 {
@@ -784,7 +786,7 @@ pub fn origin_copy_is_superseded_with_accepted(
                 let Ok(predecessor) = repo.store().get_commit(&id) else {
                     continue;
                 };
-                for older in &predecessor.store_commit().predecessors {
+                for older in &receipts_of(repo.as_ref(), &predecessor).map_err(compute_error)? {
                     deadline.check()?;
                     missing.remove(older);
                     if pending.len() < 16_384 {
@@ -2502,8 +2504,9 @@ async fn replay_boundaries(
             Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => continue,
             Err(error) => return Err(compute_error(error)),
         };
-        scan_budget.record(newer.store_commit().predecessors.len(), deadline)?;
-        for predecessor in &newer.store_commit().predecessors {
+        let receipts = receipts_of(repo, &newer).map_err(compute_error)?;
+        scan_budget.record(receipts.len(), deadline)?;
+        for predecessor in &receipts {
             deadline.check()?;
             if predecessor.hex().len() != repo.store().commit_id_length() * 2 {
                 return Err(AdvanceComputeError::UnknownEvidence {
@@ -2631,7 +2634,10 @@ fn exact_base_successor(
             Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => continue,
             Err(error) => return Err(compute_error(error)),
         };
-        if !newer.store_commit().predecessors.contains(old.id()) {
+        if !receipts_of(repo, &newer)
+            .map_err(compute_error)?
+            .contains(old.id())
+        {
             continue;
         }
         if let Some(chosen) = &successor {
@@ -4984,6 +4990,99 @@ mod tests {
             bookmark_commit(&fixture.jj, &fixture.store, "feature").unwrap(),
             source
         );
+    }
+
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_squash_github_wrote_borrows_only_the_receipts_of_its_exact_twin() {
+        let Some(fixture) = ReplayFixture::new(false) else {
+            return;
+        };
+        let dir = fixture.project.path();
+        let landed = ["feature~1", "feature"].map(|rev| git_stdout(dir, &["rev-parse", rev]));
+        let base = git_stdout(dir, &["rev-parse", "main"]);
+        let twin = |same_tree: bool| {
+            futures::executor::block_on(async {
+                let repo = crate::load_repo_at_head(&fixture.store).await.unwrap();
+                let commit = |hex: &str| {
+                    repo.store()
+                        .get_commit(&CommitId::try_from_hex(hex).unwrap())
+                        .unwrap()
+                };
+                let tree = commit(if same_tree { &landed[1] } else { &base }).tree();
+                let mut tx = repo.start_transaction();
+                tx.repo_mut()
+                    .new_commit(vec![commit(&base).id().clone()], tree)
+                    .set_predecessors(
+                        landed
+                            .iter()
+                            .map(|hex| CommitId::try_from_hex(hex).unwrap())
+                            .collect(),
+                    )
+                    .set_description("validated squash")
+                    .detach()
+                    .write_hidden()
+                    .await
+                    .unwrap()
+                    .id()
+                    .hex()
+            })
+        };
+        let (validated, other) = (twin(true), twin(false));
+        let tree = git_stdout(dir, &["rev-parse", &format!("{validated}^{{tree}}")]);
+        let merged = git_stdout(
+            dir,
+            &["commit-tree", &tree, "-p", &base, "-m", "squash (#1)"],
+        );
+        git(dir, &["update-ref", "refs/heads/main", &merged]);
+        fixture.run(&["git", "import"]);
+
+        let recognized = || {
+            let snapshot = fixture.snapshot();
+            assert_eq!(snapshot.coordinate.base, merged);
+            let deadline = Deadline::at(Instant::now() + Duration::from_secs(30));
+            futures::executor::block_on(async {
+                let commit = |hex: &str| {
+                    snapshot
+                        .repo
+                        .store()
+                        .get_commit(&CommitId::try_from_hex(hex).unwrap())
+                        .unwrap()
+                };
+                let (head, base) = (commit(&landed[1]), commit(&merged));
+                let commits = branch_commits(
+                    snapshot.repo.as_ref(),
+                    head.id(),
+                    base.id(),
+                    &deadline,
+                    None,
+                )
+                .await
+                .unwrap();
+                replay_boundaries(&snapshot, &commits, &head, &base, &deadline)
+                    .await
+                    .unwrap()
+                    .1
+                    .len()
+            })
+        };
+        let link = |target: &str| {
+            super::super::link_landed_receipts(&fixture.jj, &fixture.store, &merged, target)
+        };
+        assert_eq!(recognized(), 0, "GitHub's commit names no landed work");
+        assert!(!link(&other).unwrap(), "another tree is never linked");
+        git(
+            dir,
+            &["update-ref", &format!("refs/cairn/landed/{merged}"), &other],
+        );
+        assert_eq!(recognized(), 0, "a link is checked again when it is read");
+        assert!(link(&validated).unwrap());
+        assert_eq!(recognized(), 2, "both landed commits are recognized");
+
+        let prune = || super::super::prune_landed_receipts(&fixture.jj, &fixture.store).unwrap();
+        assert_eq!(prune(), 0, "a branch cut before the landing still needs it");
+        git(dir, &["update-ref", "refs/heads/feature", &merged]);
+        assert_eq!(prune(), 1, "every branch now holds the landing");
     }
 
     #[test]

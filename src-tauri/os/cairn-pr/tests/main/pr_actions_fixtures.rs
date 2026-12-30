@@ -192,7 +192,7 @@ pub fn jj_bookmark_commit(bin: &str, config_dir: &Path, repo: &Path, bookmark: &
 
 pub async fn orchestrator_with_http_and_git(
     db: LocalDb,
-    http: MockHttpClient,
+    http: impl cairn_core_base::services::HttpClient + 'static,
     git: MockGitClient,
 ) -> (TempDir, Orchestrator) {
     let cfg = tempfile::tempdir().unwrap();
@@ -202,7 +202,7 @@ pub async fn orchestrator_with_http_and_git(
 
 pub fn orchestrator_with_http_and_git_at(
     db: LocalDb,
-    http: MockHttpClient,
+    http: impl cairn_core_base::services::HttpClient + 'static,
     mut git: MockGitClient,
     cfg: &TempDir,
 ) -> Orchestrator {

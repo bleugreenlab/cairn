@@ -2,9 +2,11 @@ use crate::common;
 use crate::pr_actions_fixtures::*;
 use cairn_core_base::jj;
 use cairn_core_base::services::testing::{MockGitClient, MockHttpClient};
+use cairn_core_base::services::{GitClient, RealGitClient};
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_pr::actions;
+use cairn_pr::actions::github_fake::{protect_main, Forge};
 use std::path::Path;
 use std::process::Command;
 
@@ -14,6 +16,14 @@ fn jj_default_base_commit(bin: &str, config_dir: &Path, repo: &Path, branch: &st
     jj::default_base_commit(&env, &store, branch)
         .unwrap()
         .unwrap()
+}
+
+fn open_on_github(bin: &str, config_dir: &Path, repo: &Path, forge: &Forge, origin: &Path) {
+    let env = jj::environment(bin, config_dir);
+    let store = jj::project_store_dir(config_dir, repo);
+    jj::tests::push_bookmark_to_origin(&env, &store, "feature");
+    forge.open("feature");
+    protect_main(origin);
 }
 
 #[cfg(unix)]
@@ -34,7 +44,6 @@ async fn composed_public_merge(disable_cancel: bool) {
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::AttentionFact;
     use cairn_mcp::handlers::write::handle_write;
-    use std::os::unix::fs::PermissionsExt;
 
     let Some(bin) = common::jj_bin() else {
         eprintln!("skipping the composed public merge (disable_cancel={disable_cancel}): jj not resolvable");
@@ -79,53 +88,37 @@ async fn composed_public_merge(disable_cancel: bool) {
     let request_uri = "cairn://p/gh/check-requests/1";
     let control_uri = "cairn://p/gh/check-requests/2";
 
-    let http = MockHttpClient::new()
-        .respond_to("access_tokens", token_response())
-        .respond_to("/git/refs/heads/feature", merge_response(200))
-        .respond_to("/pulls/5/reviews", empty_array_response())
-        .respond_to("/check-runs", check_runs_response())
-        .respond_to("/pulls/5", pr_response("closed", true));
+    let forge = Forge::new(&origin, 5);
     let mut git = MockGitClient::new();
+    let releases_pin = |args: &[String]| {
+        args.len() == 3
+            && args[0] == "update-ref"
+            && args[1] == "-d"
+            && args[2].starts_with("refs/cairn/landing/")
+    };
     git.expect_run()
-        .withf(|_, args| {
-            args.len() == 3
-                && args[0] == "update-ref"
-                && args[1] == "-d"
-                && args[2].starts_with("refs/cairn/landing/")
-        })
+        .withf(move |_, args| releases_pin(args))
         .times(1)
-        .returning(|repo, args| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(repo)
-                .output()
-                .map_err(|error| error.to_string())?;
-            Ok(cairn_core_base::services::GitOutput {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            })
-        });
-    let (cfg, orch) = orchestrator_with_http_and_git(db, http, git).await;
+        .returning(|repo, args| RealGitClient.run(repo, args));
+    git.expect_run()
+        .withf(move |_, args| !releases_pin(args))
+        .returning(|repo, args| RealGitClient.run(repo, args));
+    git.expect_fetch_origin_branch()
+        .returning(|repo, branch| RealGitClient.fetch_origin_branch(repo, branch));
+    git.expect_remote_get_url()
+        .returning(|repo| RealGitClient.remote_get_url(repo));
+    let (cfg, orch) = orchestrator_with_http_and_git(db, forge.clone(), git).await;
     let config_dir = cfg.path().join("config");
     provision_jj_merge(&config_dir, repo.path());
+    open_on_github(&bin, &config_dir, repo.path(), &forge, &origin);
     let base_before = jj_default_base_commit(&bin, &config_dir, repo.path(), "main");
     assert_eq!(git_rev_parse(&origin, "main"), base_before);
 
     let marker = jj::project_store_dir(&config_dir, repo.path())
         .join(".jj")
         .join("cairn-unrecorded-recoveries.json");
-    let hook = origin.join("hooks").join("post-receive");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(
-        &hook,
-        format!(
-            "#!/bin/sh\nif grep -q ' refs/heads/main$'; then printf 'not a recovery record' > '{}'; fi\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fault = marker.clone();
+    forge.after_merge(move || std::fs::write(&fault, "not a recovery record").unwrap());
 
     let mut attention = orch.attention_changed.subscribe();
     let request = McpCallbackRequest {
@@ -291,7 +284,20 @@ async fn composed_public_merge(disable_cancel: bool) {
         "an accepted publication the store has not recorded is not journaled accepted"
     );
     std::fs::remove_file(&marker).unwrap();
-    let outcomes = actions::reconcile_pending_landings(&orch).await;
+    // WHY: retiring the merged branch reserves it in the background, and recovery defers to its next
+    // pass while that holds.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let outcomes = loop {
+        let outcomes = actions::reconcile_pending_landings(&orch).await;
+        let deferred = matches!(
+            outcomes.as_slice(),
+            [actions::LandingRecovery::Undetermined(why)] if why.contains("reserved")
+        );
+        if !deferred || std::time::Instant::now() > deadline {
+            break outcomes;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert_eq!(
         jj_default_base_commit(&bin, &config_dir, repo.path(), "main"),
         landed,
@@ -864,7 +870,7 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
 }
 
 #[test]
-fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin() {
+fn merge_pr_for_job_remote_default_branch_lands_through_github() {
     cairn_core::internal::stack_headroom::within_budget(
         "a GitHub-backed public merge",
         remote_default_branch_merge,
@@ -874,7 +880,7 @@ fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin() {
 async fn remote_default_branch_merge() {
     let Some(bin) = common::jj_bin() else {
         eprintln!(
-            "skipping merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin: \
+            "skipping merge_pr_for_job_remote_default_branch_lands_through_github: \
              jj not resolvable"
         );
         return;
@@ -890,15 +896,11 @@ async fn remote_default_branch_merge() {
     let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
     let (task, queued) = attach_merge_live_work(&db, &project, &issue, &job).await;
 
-    let http = MockHttpClient::new()
-        .respond_to("access_tokens", token_response())
-        .respond_to("/git/refs/heads/feature", merge_response(200))
-        .respond_to("/pulls/5/reviews", empty_array_response())
-        .respond_to("/check-runs", check_runs_response())
-        .respond_to("/pulls/5", pr_response("closed", true));
-    let (cfg, orch) = orchestrator_with_http_and_git(db, http, MockGitClient::new()).await;
+    let forge = Forge::new(&origin, 5);
+    let (cfg, orch) = orchestrator_with_http_and_git(db, forge.clone(), MockGitClient::new()).await;
     let config_dir = cfg.path().join("config");
     provision_jj_merge(&config_dir, repo.path());
+    open_on_github(&bin, &config_dir, repo.path(), &forge, &origin);
     let base_before = jj_default_base_commit(&bin, &config_dir, repo.path(), "main");
 
     actions::merge_pr_for_job(&orch, &job, None, None, None)

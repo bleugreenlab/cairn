@@ -1068,6 +1068,7 @@ fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
             )
             .await
             .unwrap();
+            open_pull_request(&fx, &mut ctx);
             let source_ref = format!("refs/heads/{branch}");
             let journal = MergeAttemptJournal {
                 job_id: job,
@@ -1170,7 +1171,17 @@ fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
             let landed = land().await.expect("the sealed sync still lands");
             let commit = landed.landed_commit.unwrap();
             assert_eq!(origin_main(&fx), commit);
-            assert_eq!(origin_parents(&fx, &commit), vec![fork, upstream.clone()]);
+            let sealed_merge = fx.forge.merges()[0]["sha"].as_str().unwrap().to_string();
+            assert_eq!(fx.forge.merges()[0]["merge_method"], "merge");
+            assert_eq!(
+                origin_parents(&fx, &commit),
+                vec![fork.clone(), sealed_merge.clone()]
+            );
+            assert_eq!(
+                origin_parents(&fx, &sealed_merge),
+                vec![fork, upstream.clone()],
+                "upstream stays an ancestor of main"
+            );
             for (path, content) in [
                 ("seed.rs", "base"),
                 ("clash.rs", "combined"),

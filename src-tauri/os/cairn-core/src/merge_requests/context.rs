@@ -61,9 +61,26 @@ pub struct LandingSubject {
     pub issue_id: Option<String>,
     pub title: String,
     pub journal: LandingJournal,
+    pub pull_request: Option<SubjectPullRequest>,
+    pub preserves_commits: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectPullRequest {
+    pub number: i32,
+    pub url: String,
 }
 
 impl LandingSubject {
+    // WHY: a remote merge request without a bound pull request also answers yes, so it is refused
+    // on that route instead of pushing the default branch itself.
+    pub fn lands_through_github(&self) -> bool {
+        !self.is_local
+            && !self.preserves_commits
+            && self.merge_request_id().is_some()
+            && self.target_branch == self.default_branch
+    }
+
     pub fn merge_request_id(&self) -> Option<&str> {
         match &self.journal {
             LandingJournal::MergeRequest { mr_id, .. } => Some(mr_id),
@@ -133,6 +150,14 @@ impl From<&MergeMrContext> for LandingSubject {
                 mr_id: context.mr.mr_id.clone(),
                 job_id: context.mr.job_id.clone(),
             },
+            pull_request: context
+                .mr
+                .github_pr_number
+                .map(|number| SubjectPullRequest {
+                    number,
+                    url: context.mr.pr_url.clone(),
+                }),
+            preserves_commits: context.is_workspace,
         }
     }
 }

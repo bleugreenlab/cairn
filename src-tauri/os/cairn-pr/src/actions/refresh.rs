@@ -777,9 +777,22 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     };
     let view = StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path);
     let mut conflict_observation = None;
+    let sealed_from = match branches.as_ref() {
+        Some((source_branch, _)) => {
+            cairn_core::internal::orchestrator::landing::head_seal::source_of(
+                &db,
+                &mr_context.project_id,
+                source_branch,
+                &pr_details.head_sha,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let published_head = sealed_from.unwrap_or_else(|| pr_details.head_sha.clone());
     let (heads, conflict) = match branches.as_ref() {
         Some((source_branch, target_branch)) if matches!(pr_details.state, PrState::Open) => {
-            let heads = compare_heads(&view, source_branch, &pr_details.head_sha);
+            let heads = compare_heads(&view, source_branch, &published_head);
             let pair = probe_pair(
                 &heads,
                 view.bookmark_commit(target_branch),
@@ -943,7 +956,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         branches,
         heads,
         conflict,
-        github_head: Some(pr_details.head_sha),
+        github_head: Some(published_head),
         github_changed_files: pr_details.changed_files,
         read_at,
         observed,
