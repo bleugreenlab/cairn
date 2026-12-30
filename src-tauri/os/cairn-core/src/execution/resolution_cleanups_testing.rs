@@ -24,8 +24,14 @@ const FIXTURE: &str = "
             ('dependent','p','open',NULL,'agent/dependent','agent/done','running',1,1);";
 
 pub async fn fixture(name: &str) -> LocalDb {
+    fixture_with_done_job(name, "done-job").await
+}
+
+pub async fn fixture_with_done_job(name: &str, done_job: &str) -> LocalDb {
     let db = cairn_core_base::storage::migrated_test_db(name).await;
-    db.execute_script(FIXTURE).await.unwrap();
+    db.execute_script(FIXTURE.replace("done-job", done_job))
+        .await
+        .unwrap();
     db
 }
 

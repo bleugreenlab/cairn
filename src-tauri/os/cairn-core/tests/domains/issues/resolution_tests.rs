@@ -220,8 +220,9 @@ async fn a_repeat_resolution_with_owed_cleanup_settles_only_that() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
-    let orch = settled_issue("tail-cut").await;
-    let residence = cairn_core::scratch::ensure_job_scratch_dir("tail-cut-job", None);
+    let name = format!("tail-cut-{}", uuid::Uuid::new_v4());
+    let orch = settled_issue(&name).await;
+    let residence = cairn_core::scratch::ensure_job_scratch_dir(&format!("{name}-job"), None);
     cairn_core::issues::status::tail_cut::arm(&orch.db.local, "issue-1");
     let db = orch.db.local.clone();
     cairn_core::issues::status::resolve_terminal(
@@ -240,8 +241,8 @@ async fn a_tail_cut_short_by_a_restart_is_finished_by_the_reconcile_pass() {
     );
     assert_eq!(
         db.query_opt_text(
-            "SELECT status FROM sessions WHERE id = 's-tail-cut-job'",
-            ()
+            "SELECT status FROM sessions WHERE id = ?1",
+            (format!("s-{name}-job"),)
         )
         .await
         .unwrap()

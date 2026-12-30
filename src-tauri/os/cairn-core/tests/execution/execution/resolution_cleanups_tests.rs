@@ -1,5 +1,5 @@
 use cairn_core::execution::resolution_cleanups::testing::{
-    fixture, orchestrator, record, schedule, NOW,
+    fixture, fixture_with_done_job, orchestrator, record, schedule, NOW,
 };
 use cairn_core::execution::resolution_cleanups::{
     clear_calls, clear_issue, defer_issue, issue_enrolment, mark_resources_settled,
@@ -590,10 +590,16 @@ fn teardown_of(issue: &str, generation: i64) -> cairn_core::execution::teardown:
     }
 }
 
+// WHY: test processes in one run share a scratch root, and other tests tear down `done-job`.
+fn unique_done_job() -> String {
+    format!("done-job-{}", uuid::Uuid::new_v4())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_or_unowed_teardown_does_nothing() {
     let root = tempfile::tempdir().unwrap();
-    let db = fixture("cleanups-stale-teardown.db").await;
+    let done_job = unique_done_job();
+    let db = fixture_with_done_job("cleanups-stale-teardown.db", &done_job).await;
     enrol_resolution(&db, "done").await;
     db.execute(
         "UPDATE issues SET resolution_generation = 1 WHERE id = 'done'",
@@ -604,7 +610,7 @@ async fn a_stale_or_unowed_teardown_does_nothing() {
     enrol_resolution(&db, "done").await;
     let orch = orchestrator(db, root.path());
     let db = orch.db.local.clone();
-    let residence = cairn_core::scratch::ensure_job_scratch_dir("done-job", None);
+    let residence = cairn_core::scratch::ensure_job_scratch_dir(&done_job, None);
     cairn_core::execution::teardown::cleanup_issue_jobs(
         &orch,
         teardown_of("done", 0),
@@ -634,17 +640,18 @@ async fn a_stale_or_unowed_teardown_does_nothing() {
     .await
     .unwrap();
     assert!(residence.exists(), "no entry owes a teardown, so none ran");
-    cairn_core::scratch::remove_job_scratch_dir("done-job");
+    cairn_core::scratch::remove_job_scratch_dir(&done_job);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
     let root = tempfile::tempdir().unwrap();
-    let db = fixture("cleanups-scratch-owed.db").await;
+    let done_job = unique_done_job();
+    let db = fixture_with_done_job("cleanups-scratch-owed.db", &done_job).await;
     db.execute(
         "INSERT INTO job_terminals(id,job_id,project_id,session_id,command,status,created_at,slug)
-         VALUES('terminal','done-job','p','session','sleep 100','running',1,'watch')",
-        (),
+         VALUES('terminal',?1,'p','session','sleep 100','running',1,'watch')",
+        (done_job.clone(),),
     )
     .await
     .unwrap();
@@ -652,7 +659,7 @@ async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
     mark_tail_settled(&db, "done", 0).await.unwrap();
     let orch = terminal_orchestrator(db, root.path());
     let db = orch.db.local.clone();
-    let residence = cairn_core::scratch::ensure_job_scratch_dir("done-job", None);
+    let residence = cairn_core::scratch::ensure_job_scratch_dir(&done_job, None);
     cairn_core::execution::teardown::cleanup_issue_jobs(
         &orch,
         teardown_of("done", 0),
