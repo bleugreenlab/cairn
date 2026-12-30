@@ -213,7 +213,7 @@ const INFERENCE_CHILDREN: &[HomeEntry] = &[
 const CLAUDE_TRANSCRIPT_RULE: HomeRule = Lifecycle {
     keyed_on: "the Cairn session whose backend_id names the transcript",
     enforcer: "cairn-core backends::claude_transcript_retention: rotation closures at once, \
-               resolution closures after REOPEN_GRACE (14 d), orphans after 7 d; never an \
+               resolution closures after REOPEN_GRACE (24 h), orphans after 7 d; never an \
                open session; the CLI's own cleanupPeriodDays raised to 3650 \
                (cairn-models claude::settings)",
 };

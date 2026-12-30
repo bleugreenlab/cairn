@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_SECS: u64 = 24 * 60 * 60;
 
-pub const REOPEN_GRACE: Duration = Duration::from_secs(14 * DAY_SECS);
+pub const REOPEN_GRACE: Duration = Duration::from_secs(DAY_SECS);
 
 pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(7 * DAY_SECS);
 
@@ -424,6 +424,7 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
     const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = DAY_SECS as i64;
 
     fn closed(reason: Option<&str>, reopenable: bool, closed_at: i64) -> SessionFacts {
@@ -453,7 +454,7 @@ mod tests {
             (vec![with_status("open")], old, Keep::Open),
             (vec![with_status("failed")], old, Keep::Failed),
             (
-                vec![closed(Some("issue_merged"), true, NOW - 13 * DAY)],
+                vec![closed(Some("issue_merged"), true, NOW - 23 * HOUR)],
                 old,
                 Keep::Grace,
             ),
@@ -479,7 +480,7 @@ mod tests {
                     closed_at: None,
                     ..closed(Some("issue_closed"), true, 0)
                 }],
-                NOW - DAY,
+                NOW - 23 * HOUR,
                 Keep::Grace,
             ),
         ];
@@ -511,12 +512,13 @@ mod tests {
         }
         for reason in [
             "issue_merged",
+            "issue_done",
             "issue_closed",
             "node_removed",
             "job_cancelled",
         ] {
             assert_eq!(
-                verdict(&[closed(Some(reason), true, NOW - 15 * DAY)], NOW, NOW),
+                verdict(&[closed(Some(reason), true, NOW - 25 * HOUR)], NOW, NOW),
                 Verdict::Delete(DeleteReason::ResolutionPastGrace(reason.to_string())),
                 "{reason}"
             );
