@@ -223,7 +223,7 @@ async fn briefing_agent_only_placements_keep_durable_receipts_in_both_sinks() {
                 .unwrap();
             assert_eq!(pushes.len(), if mixed { 3 } else { 1 });
             let resolved_items = cairn_attention::delivery::render_pushes_resolved_items(
-                &cairn_core::internal::attention_host::runtime(&orch),
+                &cairn_core::attention_host::runtime(&orch),
                 &pushes,
             )
             .await;

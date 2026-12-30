@@ -1070,9 +1070,8 @@ async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
             orch.resolution_responses.lock().unwrap().remove("run-pool");
         }
         if let Some(key) = successor_key.as_deref() {
-            use cairn_core::internal::orchestrator::wakes::{
-                active_provider_hold, release_holds_on_supply_change,
-            };
+            use cairn_attention::wakes::provider_limits::active_provider_hold;
+            use cairn_core::internal::orchestrator::wakes::release_holds_on_supply_change;
             let owner = old_server.unwrap();
             assert_ne!(owner.key(), key);
             durable_suspend::resolve(&orch, db, &wait, pending_input, true)
@@ -1105,7 +1104,7 @@ async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
                 Some(
                     format!(
                         "{}thread-fresh/{key}",
-                        cairn_core::internal::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX
+                        cairn_attention::wakes::provider_limits::THREAD_OWNERSHIP_HOLD_PREFIX
                     )
                     .as_str()
                 )

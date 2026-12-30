@@ -553,6 +553,24 @@ pub async fn withdraw_for_metric_conn(
     Ok(())
 }
 
+pub async fn judging_on_metric_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    metric_name: &str,
+) -> DbResult<i64> {
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(*) FROM issue_criteria WHERE state IN ('awaiting_start','judging') \
+             AND deadline_at_ms IS NOT NULL AND project_id = ?1 AND metric_name = ?2",
+            params![project_id, metric_name],
+        )
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => row.i64(0)?,
+        None => 0,
+    })
+}
+
 pub async fn capture_baseline_conn(
     conn: &TrackedConnection,
     id: i64,

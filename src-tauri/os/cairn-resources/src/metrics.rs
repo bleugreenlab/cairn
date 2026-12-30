@@ -1,9 +1,9 @@
-use cairn_common::query::QueryParam;
-use cairn_core::internal::clock::stamp;
-use cairn_core::internal::orchestrator::wakes::metrics::{
+use cairn_attention::wakes::metrics::{
     self as metrics, describe_cadence, format_value, metric_uri, DetailPage, ListFilter,
     MetricDetail, MetricView,
 };
+use cairn_common::query::QueryParam;
+use cairn_core::internal::clock::stamp;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_db::storage::criteria::MetricCriterion;
 use cairn_db::storage::metrics::{
@@ -340,7 +340,12 @@ async fn read_list(
         after: value_of(params, "after").map(str::to_string),
         limit: limit(params, LIST_DEFAULT, LIST_MAX)?,
     };
-    let (views, more) = metrics::list_metrics(orch, project, &filter).await?;
+    let (views, more) = metrics::list_metrics(
+        &cairn_core::attention_host::measurements(orch),
+        project,
+        &filter,
+    )
+    .await?;
     let now = metrics::now_ms();
     let next = more
         .then(|| views.last().map(|view| view.metric.name.clone()))
@@ -555,7 +560,13 @@ pub(crate) async fn read_metric(
         readings: mut history,
         alerts,
         predictions,
-    } = metrics::metric_detail(orch, project, name, page).await?;
+    } = metrics::metric_detail(
+        &cairn_core::attention_host::measurements(orch),
+        project,
+        name,
+        page,
+    )
+    .await?;
     let cursor = finish_page(&mut history, shown, |row| (row.at_ms, row.id));
     let now = metrics::now_ms();
     if json {

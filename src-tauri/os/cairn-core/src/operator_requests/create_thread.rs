@@ -613,7 +613,7 @@ async fn birth(
                 let thread =
                     crate::threads::crud::birth_conn(conn, &input, &id, now, &birth).await?;
                 if let Some(opening) = &act.opening {
-                    let job = crate::threads::live_session_job_id_conn(conn, &thread.id)
+                    let job = cairn_db::lineage::live_session_job_id_conn(conn, &thread.id)
                         .await?
                         .ok_or_else(|| DbError::Row("the new thread has no session".into()))?;
                     crate::messages::delivery::insert_opening_push_conn(

@@ -1301,7 +1301,7 @@ async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion
         assert_job_facts(&db, "e1", step).await;
     }
     for step in ["cancel holds", "cancel holds again"] {
-        cairn_core::internal::orchestrator::wakes::provider_limits::cancel_provider_limit_holds_for_job(&db, "j1")
+        cairn_attention::wakes::provider_limits::cancel_provider_limit_holds_for_job(&db, "j1")
             .await
             .unwrap();
         assert_job_facts(&db, "e1", step).await;

@@ -5,8 +5,8 @@ use cairn_db::turso::params;
 use super::store::{ids_conn, load_conn, Roadmap, Slice};
 use super::{RoadmapStatus, SliceState};
 use crate::messages::queued::DeliveryUrgency;
-use crate::orchestrator::wakes::metrics::{deliver_to_thread_conn, nudge_all};
 use crate::orchestrator::Orchestrator;
+use cairn_attention::wakes::metrics::{deliver_to_thread_conn, nudge_all};
 
 const GOAL_CHARS: usize = 600;
 
@@ -294,6 +294,7 @@ pub(super) async fn settle_conn(
                 if wake {
                     nudges.extend(
                         deliver_to_thread_conn(
+                            &crate::attention_host::CoreRecipients,
                             conn,
                             &roadmap.lead.id,
                             &done_message(&roadmap),
@@ -314,6 +315,7 @@ pub(super) async fn settle_conn(
                 if wake {
                     nudges.extend(
                         deliver_to_thread_conn(
+                            &crate::attention_host::CoreRecipients,
                             conn,
                             &slice.owner.id,
                             &ready_message(&roadmap, slice),
@@ -331,6 +333,7 @@ pub(super) async fn settle_conn(
                     let waited = now - slice.ready_since.unwrap_or(now);
                     nudges.extend(
                         deliver_to_thread_conn(
+                            &crate::attention_host::CoreRecipients,
                             conn,
                             &slice.owner.id,
                             &stall_message(&roadmap, slice, waited),
@@ -347,6 +350,7 @@ pub(super) async fn settle_conn(
                 let waited = now - slice.ready_since.unwrap_or(now);
                 nudges.extend(
                     deliver_to_thread_conn(
+                        &crate::attention_host::CoreRecipients,
                         conn,
                         &roadmap.lead.id,
                         &escalation_message(&roadmap, slice, waited),
@@ -375,7 +379,7 @@ pub(super) fn announce(orch: &Orchestrator, project_id: &str, nudges: Vec<Nudge>
             serde_json::json!({"table": "messages", "action": "insert"}),
         );
     }
-    nudge_all(orch, nudges);
+    nudge_all(&crate::attention_host::measurements(orch), nudges);
 }
 
 pub async fn sweep(orch: &Orchestrator) {

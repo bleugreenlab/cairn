@@ -21,13 +21,6 @@ pub fn route_child_attention(
     )
 }
 
-pub(super) fn route_wake_sync(
-    orch: &Orchestrator,
-    event: WakeEvent,
-) -> Result<WakeRouteAction, String> {
-    cairn_attention::wakes::route_wake_sync(&crate::attention_host::runtime(orch), event)
-}
-
 pub fn route_resource_updated(
     orch: &Orchestrator,
     resource_uri: &str,

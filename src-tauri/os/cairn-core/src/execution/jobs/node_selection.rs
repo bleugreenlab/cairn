@@ -4,8 +4,8 @@ use crate::execution::model_selection::{
 };
 use crate::models::ModelSelection;
 use cairn_config::allotment::NodeConstraints;
-use cairn_models::supply::CapacityRefusal;
 use cairn_models::types::catalog::VerbKind;
+use cairn_models::types::supply::CapacityRefusal;
 
 #[doc(hidden)]
 pub fn select_job_model(

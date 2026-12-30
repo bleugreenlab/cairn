@@ -1,8 +1,8 @@
-use cairn_core::config::project_settings::LiveAt;
-use cairn_core::internal::orchestrator::wakes::metrics::nudge_all;
-use cairn_core::internal::orchestrator::wakes::{
+use cairn_attention::wakes::metrics::nudge_all;
+use cairn_attention::wakes::rebuild::{
     unstamped_build_wait, Containment, RunnerBoot, STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
 };
+use cairn_core::config::project_settings::LiveAt;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::transitions::Resolution;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -336,7 +336,10 @@ async fn resolve_only(fx: &Fixture, issue: &str, at: i64, merge_commit: Option<&
     )
     .await
     .unwrap();
-    nudge_all(&fx.orch, outcome.criteria_nudges);
+    nudge_all(
+        &cairn_core::attention_host::measurements(&fx.orch),
+        outcome.criteria_nudges,
+    );
 }
 
 async fn judge(db: &LocalDb, id: i64, at: i64) -> Vec<Nudge> {
@@ -346,10 +349,11 @@ async fn judge(db: &LocalDb, id: i64, at: i64) -> Vec<Nudge> {
 }
 
 async fn push(fx: &Fixture, metric: i64, value: f64, revision: Option<&str>, at: i64) {
-    cairn_core::internal::orchestrator::wakes::metrics::commit_push(
+    cairn_attention::wakes::metrics::commit_push(
         &fx.db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         metric,
-        &cairn_core::internal::orchestrator::wakes::metrics::Actor::Operator,
+        &cairn_attention::wakes::metrics::Actor::Operator,
         metrics_store::Push {
             value,
             n: None,
@@ -476,7 +480,7 @@ async fn a_metric_not_defined_yet_waits_for_its_first_reading() {
 
 struct MeasurementBranch;
 
-impl cairn_core::internal::orchestrator::wakes::measures::MergePatch for MeasurementBranch {
+impl cairn_attention::wakes::measures::MergePatch for MeasurementBranch {
     fn open_patch<'a>(
         &'a self,
         project: &'a str,
@@ -498,13 +502,11 @@ impl cairn_core::internal::orchestrator::wakes::measures::MergePatch for Measure
 }
 
 async fn define_pending_measurement(fx: &Fixture) -> i64 {
-    use cairn_core::internal::orchestrator::wakes::measures::{
-        validate_measure_filing, APP_DB_SOURCE,
-    };
+    use cairn_attention::wakes::measures::{validate_measure_filing, APP_DB_SOURCE};
     let issue = "cairn://p/p/1";
     let sql = "SELECT count(*) FROM feature_readings";
     let deferred = validate_measure_filing(
-        &fx.orch,
+        &cairn_core::attention_host::measurements(&fx.orch),
         APP_DB_SOURCE,
         sql,
         Some(issue),
@@ -549,8 +551,8 @@ async fn closing_the_schema_issue_withdraws_its_criteria_and_tells_the_owner_onc
     .await
     .unwrap();
     for _ in 0..2 {
-        cairn_core::internal::orchestrator::wakes::measures::settle_closed_issue(
-            &fx.orch,
+        cairn_attention::wakes::measures::settle_closed_issue(
+            &cairn_core::attention_host::measurements(&fx.orch),
             "cairn://p/p/1",
         )
         .await
@@ -622,7 +624,7 @@ async fn judged(
     assert_eq!(deadline, t + 14 * DAY + JUDGE_GRACE_MS);
     let nudges = judge(&fx.db, criterion.id, deadline).await;
     assert!(judge(&fx.db, criterion.id, deadline + 1).await.is_empty());
-    nudge_all(&fx.orch, nudges);
+    nudge_all(&cairn_core::attention_host::measurements(&fx.orch), nudges);
     one(&fx.db, issue).await
 }
 
@@ -1426,7 +1428,7 @@ async fn a_store_that_never_answers_holds_one_resolver_and_not_the_loop() {
         !kick_start_resolution(&fx.orch, Arc::new(Never), bound, now()),
         "a second resolver never starts while one is in flight"
     );
-    let admission = cairn_core::internal::orchestrator::wakes::metrics::admit(&fx.db, now())
+    let admission = cairn_attention::wakes::metrics::admit(&fx.db, now())
         .await
         .unwrap();
     assert!(!admission.started.is_empty(), "{admission:?}");
@@ -1461,8 +1463,8 @@ async fn a_store_that_never_answers_holds_one_resolver_and_not_the_loop() {
 
 #[tokio::test]
 async fn only_a_change_to_what_is_read_starts_a_new_generation() {
-    use cairn_core::internal::orchestrator::wakes::metrics::payload::{AlertSpec, Patch};
-    use cairn_core::internal::orchestrator::wakes::metrics::{patch_metric, Actor, ItemPatch};
+    use cairn_attention::wakes::metrics::payload::{AlertSpec, Patch};
+    use cairn_attention::wakes::metrics::{patch_metric, Actor, ItemPatch};
     let fx = fixture("criteria-generation-edit.db").await;
     file(&fx, 1, json!([{"metric": "m.sql", "comparison": "<=", "threshold": 5, "within": "14d", "starts": "merge"}]))
         .await
@@ -1486,7 +1488,7 @@ async fn only_a_change_to_what_is_read_starts_a_new_generation() {
         ..Patch::default()
     });
     let reply = patch_metric(
-        &fx.orch,
+        &cairn_core::attention_host::measurements(&fx.orch),
         &request,
         "p",
         "m.sql",
@@ -1504,7 +1506,7 @@ async fn only_a_change_to_what_is_read_starts_a_new_generation() {
         ..Patch::default()
     });
     let reply = patch_metric(
-        &fx.orch,
+        &cairn_core::attention_host::measurements(&fx.orch),
         &request,
         "p",
         "m.sql",

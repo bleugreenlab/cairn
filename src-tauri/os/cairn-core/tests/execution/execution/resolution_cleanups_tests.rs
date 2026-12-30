@@ -1055,7 +1055,7 @@ const SITES: &[Site] = &[
         noted: Noted::Never(CRASHED_RUN),
     },
     Site {
-        file: "cairn-core/src/orchestrator/wakes/provider_limits.rs",
+        file: "cairn-attention/src/wakes/provider_limits/arming.rs",
         function: "record_supply_held_start_conn",
         noted: Noted::Never(CRASHED_RUN),
     },

@@ -6,11 +6,11 @@ use serde_json::Value;
 
 use super::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
-use crate::runs::branch::CommitRefusal;
 use cairn_common::requests::{
     FencedCommandAcceptance, RequestAcceptance, RequestAttemptOutcome, RequestKind,
     UpstreamContributionAct, UpstreamContributionOpen,
 };
+use cairn_domain::commit_refusal::CommitRefusal;
 
 pub const REGISTERED_KINDS: &[&str] = &[
     "rebuild",

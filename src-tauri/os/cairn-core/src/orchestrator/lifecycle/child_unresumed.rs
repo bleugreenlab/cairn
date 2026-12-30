@@ -380,30 +380,31 @@ async fn evaluate(
         return Ok(None);
     };
     let given_up = ledger.given_up.filter(|given_up| !given_up.permanent);
-    let resume_hold = crate::orchestrator::wakes::active_supply_hold(db, &candidate.job_id)
-        .await?
-        .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)
-        .map(|hold| {
-            let description = crate::messages::delivery::Hold::no_supply(&hold)
-                .expect("a resume hold is a supply hold")
-                .render();
-            let latest_cause =
-                serde_json::from_str::<Vec<serde_json::Value>>(&hold.launch_failures_json)
-                    .ok()
-                    .and_then(|failures| {
-                        failures.last().and_then(|failure| {
-                            failure
-                                .get("cause")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                    });
-            let description = match latest_cause {
-                Some(cause) => format!("{description} Latest launch failure: {cause}"),
-                None => description,
-            };
-            (hold.id, description)
-        });
+    let resume_hold =
+        cairn_attention::wakes::provider_limits::active_supply_hold(db, &candidate.job_id)
+            .await?
+            .filter(|hold| hold.kind == cairn_attention::wakes::provider_limits::HoldKind::Resume)
+            .map(|hold| {
+                let description = crate::messages::delivery::Hold::no_supply(&hold)
+                    .expect("a resume hold is a supply hold")
+                    .render();
+                let latest_cause =
+                    serde_json::from_str::<Vec<serde_json::Value>>(&hold.launch_failures_json)
+                        .ok()
+                        .and_then(|failures| {
+                            failures.last().and_then(|failure| {
+                                failure
+                                    .get("cause")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                        });
+                let description = match latest_cause {
+                    Some(cause) => format!("{description} Latest launch failure: {cause}"),
+                    None => description,
+                };
+                (hold.id, description)
+            });
     if given_up.is_none() && resume_hold.is_none() {
         return Ok(None);
     }

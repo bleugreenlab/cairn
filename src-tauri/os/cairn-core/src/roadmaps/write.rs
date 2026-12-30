@@ -11,8 +11,8 @@ use super::evaluate::{announce, clear_episode_conn, settle_conn, wake_key, Nudge
 use super::payload::DEFAULT_IDLE_SECONDS;
 use super::store::{id_by_slug_conn, ids_conn, load_conn, Roadmap};
 use super::{Actor, RoadmapPatch, RoadmapSpec, RoadmapStatus, SliceSpec};
-use crate::orchestrator::wakes::metrics::deliver_to_thread_conn;
 use crate::orchestrator::Orchestrator;
+use cairn_attention::wakes::metrics::deliver_to_thread_conn;
 
 const MAX_SLICES: usize = 100;
 const MAX_SLICE_ISSUES: usize = 50;
@@ -456,6 +456,7 @@ impl Scope<'_> {
         let why = reason.map_or(String::new(), |reason| format!(" Reason: {reason}"));
         nudges.extend(
             deliver_to_thread_conn(
+                &crate::attention_host::CoreRecipients,
                 self.conn,
                 &before.lead.id,
                 &format!(

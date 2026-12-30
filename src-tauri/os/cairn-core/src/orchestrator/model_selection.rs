@@ -964,7 +964,7 @@ impl Orchestrator {
         &self,
         project_id: Option<&str>,
         pin: &crate::models::ModelSelection,
-    ) -> Result<Option<cairn_models::supply::CapacityRefusal>, String> {
+    ) -> Result<Option<cairn_models::types::supply::CapacityRefusal>, String> {
         if super::models::managed_cli_backend(pin.backend.as_str()).is_none() {
             return Ok(None);
         }
@@ -978,7 +978,7 @@ impl Orchestrator {
         &self,
         catalog: &Catalog,
         pin: &crate::models::ModelSelection,
-    ) -> Option<cairn_models::supply::CapacityRefusal> {
+    ) -> Option<cairn_models::types::supply::CapacityRefusal> {
         let provider = catalog.providers.iter().find(|provider| {
             provider.installed && provider.descriptor.key == pin.backend.as_str()
         })?;
@@ -1030,7 +1030,7 @@ impl Orchestrator {
             );
             if let Some(why) = shortfall.filter(|why| why.supply) {
                 return Err(SelectionRefusal::NoSupply(
-                    cairn_models::supply::CapacityRefusal::of(
+                    cairn_models::types::supply::CapacityRefusal::of(
                         &reference,
                         format!("pinned {reference} cannot run now: {why}"),
                         &why,
@@ -1230,7 +1230,7 @@ impl crate::execution::model_selection::LaunchRequirements for WorkspaceLaunchRe
         &self,
         model: &crate::models::ModelSelection,
         wire: cairn_models::types::catalog::Wire,
-    ) -> Option<cairn_models::supply::CapacityRefusal> {
+    ) -> Option<cairn_models::types::supply::CapacityRefusal> {
         integration_blocked_cli(self.managed, model, wire)
     }
 
@@ -1255,11 +1255,13 @@ fn integration_blocked_cli(
     managed: &cairn_models::managed::ManagedTools,
     model: &crate::models::ModelSelection,
     wire: cairn_models::types::catalog::Wire,
-) -> Option<cairn_models::supply::CapacityRefusal> {
+) -> Option<cairn_models::types::supply::CapacityRefusal> {
     let reason = managed_selection_tool(managed, model.backend.as_str(), wire)?
         .integration_update_reason()?;
-    Some(cairn_models::supply::CapacityRefusal {
-        subject: super::wakes::integration_update_subject(&model_ref(model)),
+    Some(cairn_models::types::supply::CapacityRefusal {
+        subject: cairn_attention::wakes::provider_limits::integration_update_subject(&model_ref(
+            model,
+        )),
         reason,
         retry_at: None,
         retry_account: None,

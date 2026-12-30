@@ -6,6 +6,7 @@ pub mod allotment;
 mod artifact;
 mod check_result;
 pub use check_result::{CheckResultIdentity, RecordedCheckObservation};
+pub mod commit_refusal;
 mod common;
 mod context_tokens;
 mod docs;
@@ -86,7 +87,7 @@ pub use run::{
     RunStartMode, RunStatus, RunTodos, TodoItem,
 };
 
-pub use session::{Session, SessionStatus};
+pub use session::{Session, SessionStatus, ALREADY_TERMINAL_RECONCILED_REASON};
 
 pub use turn::{
     CodexRetryTerminal, Turn, TurnEndReason, TurnStartReason, TurnState, TurnYieldReason, WakeCause,

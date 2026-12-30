@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use cairn_core::internal::orchestrator::wakes::measures;
-use cairn_core::internal::orchestrator::wakes::metrics::payload::Patch;
-use cairn_core::internal::orchestrator::wakes::metrics::*;
+use cairn_attention::wakes::measures;
+use cairn_attention::wakes::metrics::payload::Patch;
+use cairn_attention::wakes::metrics::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core::internal::resource_support::sql_values::TypedRows;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
@@ -12,6 +11,7 @@ use cairn_db::storage::metrics::{
     self as store, AlertOp, AlertRule, Metric, MetricChange, MetricStatus, NewMetric, Push,
     ReadingStatus, SourceKind, Transition, Validation,
 };
+use cairn_db::storage::TypedRows;
 use cairn_db::turso::{params, Value};
 
 const CADENCE_MS: i64 = 300_000;
@@ -144,10 +144,16 @@ async fn read_once(orch: &Orchestrator, db: &Arc<LocalDb>, at: i64, value: f64, 
         started.run_id, "run-exec",
         "the read acts as the owner's run"
     );
-    record_attempt(orch, db, started.attempt, Ok((value, n)), at + 1_000)
-        .await
-        .unwrap()
-        .expect("the attempt was current");
+    record_attempt(
+        &cairn_core::attention_host::measurements(orch),
+        db,
+        started.attempt,
+        Ok((value, n)),
+        at + 1_000,
+    )
+    .await
+    .unwrap()
+    .expect("the attempt was current");
 }
 
 #[tokio::test]
@@ -173,10 +179,16 @@ async fn the_alert_fires_once_recovers_once_and_never_repeats() {
     assert_eq!(at, t0 + 1_000 + CADENCE_MS, "a cadence after completion");
     let admission = admit(&db, at).await.unwrap();
     let attempt = admission.started[0].attempt;
-    let recorded = record_attempt(&orch, &db, attempt, Ok((720.0, Some(58))), at + 1_000)
-        .await
-        .unwrap()
-        .unwrap();
+    let recorded = record_attempt(
+        &cairn_core::attention_host::measurements(&orch),
+        &db,
+        attempt,
+        Ok((720.0, Some(58))),
+        at + 1_000,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(recorded.transition, Some(Transition::Onset));
     let onset = "execution.queue-wait-p95 is 720 seconds, above 600 seconds for 2 consecutive readings. cairn://p/p/metrics/execution.queue-wait-p95";
     assert_eq!(
@@ -193,12 +205,16 @@ async fn the_alert_fires_once_recovers_once_and_never_repeats() {
         "no turn or run is started to deliver it"
     );
 
-    assert!(
-        record_attempt(&orch, &db, attempt, Ok((720.0, Some(58))), at + 2_000)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(record_attempt(
+        &cairn_core::attention_host::measurements(&orch),
+        &db,
+        attempt,
+        Ok((720.0, Some(58))),
+        at + 2_000
+    )
+    .await
+    .unwrap()
+    .is_none());
     assert_eq!(alert_messages(&db).await.len(), 3);
 
     let mut at = metric(&db, id).await.next_due_at_ms.unwrap();
@@ -209,7 +225,7 @@ async fn the_alert_fires_once_recovers_once_and_never_repeats() {
     ] {
         let admission = admit(&db, at).await.unwrap();
         record_attempt(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             &db,
             admission.started[0].attempt,
             outcome,
@@ -393,7 +409,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         owner: owner.map(str::to_string),
     };
     let refused = define_metric(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         &request,
         "p",
         &exec,
@@ -404,7 +420,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     .unwrap_err();
     assert!(refused.contains("operator's to give"), "{refused}");
     let refused = define_metric(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         &request,
         "p",
         &Actor::Operator,
@@ -414,9 +430,16 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     .await
     .unwrap_err();
     assert!(refused.contains("name the owning thread"), "{refused}");
-    define_metric(&orch, &request, "p", &exec, push_def(None), false)
-        .await
-        .unwrap();
+    define_metric(
+        &cairn_core::attention_host::measurements(&orch),
+        &request,
+        "p",
+        &exec,
+        push_def(None),
+        false,
+    )
+    .await
+    .unwrap();
 
     let push = |value: f64| Push {
         value,
@@ -424,16 +447,30 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         at_ms: None,
         revision: None,
     };
-    let foreign = push_reading(&orch, "p", "cloudflare.errors", &storage, push(1.0), false)
-        .await
-        .unwrap_err();
+    let foreign = push_reading(
+        &cairn_core::attention_host::measurements(&orch),
+        "p",
+        "cloudflare.errors",
+        &storage,
+        push(1.0),
+        false,
+    )
+    .await
+    .unwrap_err();
     assert!(
         foreign.contains("only its owner or the operator"),
         "{foreign}"
     );
-    let fired = push_reading(&orch, "p", "cloudflare.errors", &exec, push(12.0), false)
-        .await
-        .unwrap();
+    let fired = push_reading(
+        &cairn_core::attention_host::measurements(&orch),
+        "p",
+        "cloudflare.errors",
+        &exec,
+        push(12.0),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(fired.contains("its alert started holding"), "{fired}");
     assert_eq!(
         alert_messages(&db).await.len(),
@@ -446,7 +483,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         ..Patch::default()
     });
     patch_metric(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         &request,
         "p",
         "cloudflare.errors",
@@ -456,12 +493,26 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     )
     .await
     .unwrap();
-    push_reading(&orch, "p", "cloudflare.errors", &exec, push(1.0), false)
-        .await
-        .unwrap_err();
-    push_reading(&orch, "p", "cloudflare.errors", &storage, push(1.0), false)
-        .await
-        .unwrap();
+    push_reading(
+        &cairn_core::attention_host::measurements(&orch),
+        "p",
+        "cloudflare.errors",
+        &exec,
+        push(1.0),
+        false,
+    )
+    .await
+    .unwrap_err();
+    push_reading(
+        &cairn_core::attention_host::measurements(&orch),
+        "p",
+        "cloudflare.errors",
+        &storage,
+        push(1.0),
+        false,
+    )
+    .await
+    .unwrap();
     let messages = alert_messages(&db).await;
     assert_eq!(
         messages.len(),
@@ -477,7 +528,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     .await
     .unwrap();
     let (views, _) = list_metrics(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         "p",
         &ListFilter {
             limit: 10,
@@ -488,7 +539,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     .unwrap();
     assert_eq!(views[0].metric.status, MetricStatus::OwnerUnavailable);
     let stopped = push_reading(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         "p",
         "cloudflare.errors",
         &Actor::Operator,
@@ -503,7 +554,7 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
         ..Patch::default()
     });
     patch_metric(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         &request,
         "p",
         "cloudflare.errors",
@@ -519,12 +570,19 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     )
     .await
     .unwrap();
-    push_reading(&orch, "p", "cloudflare.errors", &exec, push(1.0), false)
-        .await
-        .unwrap();
+    push_reading(
+        &cairn_core::attention_host::measurements(&orch),
+        "p",
+        "cloudflare.errors",
+        &exec,
+        push(1.0),
+        false,
+    )
+    .await
+    .unwrap();
 
     patch_metric(
-        &orch,
+        &cairn_core::attention_host::measurements(&orch),
         &request,
         "p",
         "cloudflare.errors",
@@ -534,12 +592,26 @@ async fn definitions_pushes_and_transfers_follow_ownership() {
     )
     .await
     .unwrap();
-    push_reading(&orch, "p", "cloudflare.errors", &exec, push(1.0), false)
-        .await
-        .unwrap_err();
-    let taken = define_metric(&orch, &request, "p", &exec, push_def(None), false)
-        .await
-        .unwrap_err();
+    push_reading(
+        &cairn_core::attention_host::measurements(&orch),
+        "p",
+        "cloudflare.errors",
+        &exec,
+        push(1.0),
+        false,
+    )
+    .await
+    .unwrap_err();
+    let taken = define_metric(
+        &cairn_core::attention_host::measurements(&orch),
+        &request,
+        "p",
+        &exec,
+        push_def(None),
+        false,
+    )
+    .await
+    .unwrap_err();
     assert!(taken.contains("retired names are not reused"), "{taken}");
     let readings = db
         .query_all(
@@ -645,7 +717,16 @@ async fn a_former_owner_cannot_commit_after_a_transfer() {
         at_ms: None,
         revision: None,
     };
-    let refused = commit_push(&db, id, &former, push, t0 + 1).await.unwrap();
+    let refused = commit_push(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        id,
+        &former,
+        push,
+        t0 + 1,
+    )
+    .await
+    .unwrap();
     assert!(refused.unwrap_err().contains("now belongs to storage"));
     let edit = MetricChange {
         unit: Some(Some("ms".into())),
@@ -710,9 +791,15 @@ async fn an_owner_lost_mid_read_freezes_the_alert() {
         let attempt = admit(&db, t0).await.unwrap().started[0].attempt;
         db.execute(lose, ()).await.unwrap();
 
-        let recorded = record_attempt(&orch, &db, attempt, Ok((900.0, Some(5))), t0 + 1_000)
-            .await
-            .unwrap();
+        let recorded = record_attempt(
+            &cairn_core::attention_host::measurements(&orch),
+            &db,
+            attempt,
+            Ok((900.0, Some(5))),
+            t0 + 1_000,
+        )
+        .await
+        .unwrap();
         assert!(recorded.is_none(), "{name}: the attempt was fenced");
         let after = metric(&db, id).await;
         assert_eq!(after.status, MetricStatus::OwnerUnavailable, "{name}");
@@ -789,10 +876,16 @@ async fn one_owners_backlog_does_not_hide_another_owners_due_work() {
         .find(|started| started.metric.owner_thread_id.as_deref() == Some("t-exec"))
         .unwrap()
         .attempt;
-    record_attempt(&orch, &db, first, Ok((1.0, None)), t0 + 1_000)
-        .await
-        .unwrap()
-        .unwrap();
+    record_attempt(
+        &cairn_core::attention_host::measurements(&orch),
+        &db,
+        first,
+        Ok((1.0, None)),
+        t0 + 1_000,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         count(
             &db,

@@ -2,6 +2,10 @@ use cairn_attention::wakes::routing::child_attention_message;
 use cairn_core::internal::orchestrator::wakes::child::{issue_recipients, issue_watchers};
 use cairn_core::internal::orchestrator::wakes::matching::matching_subscription;
 use cairn_core::internal::orchestrator::wakes::types::FACT_KIND_MESSAGE;
+use cairn_core_base::execution_outputs::RetainedNotice;
+use cairn_core_base::terminal_wakes::{
+    format_terminal_exit_message, route_terminal_exit_async, route_terminal_output_async,
+};
 
 use cairn_core::internal::orchestrator::attention_push::Wake;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -1185,7 +1189,7 @@ async fn queueable_node_delivers_wake_without_resuming_or_spawning() {
     );
 
     let action = route_terminal_exit_async(
-        &orch,
+        &cairn_core::attention_host::runtime(&orch),
         "run-1",
         fixture.terminal_uri,
         Some(0),
@@ -2767,7 +2771,7 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
     .unwrap();
 
     let other = route_terminal_exit_async(
-        &orch,
+        &cairn_core::attention_host::runtime(&orch),
         "run-1",
         "cairn://p/p/9/1/builder/terminal/run-1",
         Some(0),
@@ -2793,7 +2797,7 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
     );
 
     let action = route_terminal_exit_async(
-        &orch,
+        &cairn_core::attention_host::runtime(&orch),
         "run-1",
         uri,
         Some(0),
@@ -2816,9 +2820,18 @@ async fn terminal_exit_wake_fires_once_then_is_consumed() {
         "one-shot subscription should be gone after firing"
     );
 
-    let again = route_terminal_exit_async(&orch, "run-1", uri, Some(0), None, None, None, None)
-        .await
-        .unwrap();
+    let again = route_terminal_exit_async(
+        &cairn_core::attention_host::runtime(&orch),
+        "run-1",
+        uri,
+        Some(0),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(again, WakeRouteAction::Dropped);
 }
 
@@ -2858,7 +2871,7 @@ fn terminal_exit_wake_matches_the_terminal_and_details_the_record() {
         retention: "kept for 7 days after its issue resolves".to_string(),
         disclosure: None,
     };
-    let event = cairn_core::internal::orchestrator::wakes::terminal::terminal_exit_event_for_test(
+    let event = cairn_core_base::terminal_wakes::terminal_exit_event_for_test(
         "tests",
         "cairn://p/p/1/1/builder/terminal/tests",
         Some(&notice),
@@ -2910,7 +2923,7 @@ async fn terminal_output_wake_delivers_targeted_and_consumes_one_shot() {
     );
 
     let action = route_terminal_output_async(
-        &orch,
+        &cairn_core::attention_host::runtime(&orch),
         fixture.job_id,
         &sub.id,
         "dev",
@@ -2951,7 +2964,7 @@ async fn terminal_output_wake_delivers_targeted_and_consumes_one_shot() {
     );
 
     let again = route_terminal_output_async(
-        &orch,
+        &cairn_core::attention_host::runtime(&orch),
         fixture.job_id,
         &sub.id,
         "dev",
@@ -2974,7 +2987,7 @@ async fn terminal_output_subscription_also_wakes_on_exit() {
     let orch = test_orchestrator(db);
 
     let action = route_terminal_exit_async(
-        &orch,
+        &cairn_core::attention_host::runtime(&orch),
         "dev",
         fixture.terminal_uri,
         Some(1),
@@ -3992,8 +4005,8 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
 
 mod rebuild {
     use super::*;
-    use cairn_core::internal::orchestrator::build_change::BuildChange;
-    use cairn_core::runs::branch::CommitRefusal;
+    use cairn_attention::wakes::rebuild::*;
+    use cairn_domain::commit_refusal::CommitRefusal;
     use futures_util::future::BoxFuture;
     use std::time::Duration;
 
@@ -4079,9 +4092,14 @@ mod rebuild {
     }
 
     async fn pass_on(orch: &Orchestrator, boot: &RunnerBoot) -> RebuildPass {
-        evaluate_rebuild_wakes(orch, boot, &Graph, Duration::ZERO)
-            .await
-            .unwrap()
+        evaluate_rebuild_wakes(
+            &cairn_core::attention_host::measurements(orch),
+            boot,
+            &Graph,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap()
     }
 
     async fn pass(orch: &Orchestrator, commit: Option<&str>) -> RebuildPass {
@@ -4174,7 +4192,7 @@ mod rebuild {
         );
 
         let outcome = subscribe_rebuild_once(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             fixture.job_id,
             &clause,
             "agent",
@@ -4238,13 +4256,26 @@ mod rebuild {
             let fixture = seed_queueable_node(&db).await;
             let orch = queueable_orchestrator(db);
             let (clause, _) = resolve_rebuild_clause(&Graph, printed, "p").await.unwrap();
-            subscribe_rebuild_once(&orch, fixture.job_id, &clause, "agent", None, &Graph)
-                .await
-                .unwrap();
+            subscribe_rebuild_once(
+                &cairn_core::attention_host::measurements(&orch),
+                fixture.job_id,
+                &clause,
+                "agent",
+                None,
+                &Graph,
+            )
+            .await
+            .unwrap();
 
-            let addressed = address_rebuild_clause(&orch, &Graph, fixture.job_id, form, "p")
-                .await
-                .unwrap();
+            let addressed = address_rebuild_clause(
+                &cairn_core::attention_host::measurements(&orch),
+                &Graph,
+                fixture.job_id,
+                form,
+                "p",
+            )
+            .await
+            .unwrap();
             assert_eq!(addressed, clause, "{form}");
             let changed = unsubscribe_matching(
                 &orch.db.local,
@@ -4274,21 +4305,40 @@ mod rebuild {
         let orch = queueable_orchestrator(db);
         for digit in ['0', '1'] {
             let clause = RebuildClause::new(RebuildTarget::Commit(shared(digit)), "p");
-            subscribe_rebuild_once(&orch, fixture.job_id, &clause, "agent", None, &Graph)
-                .await
-                .unwrap();
-        }
-        let refused = address_rebuild_clause(&orch, &Graph, fixture.job_id, "abcdef", "p")
+            subscribe_rebuild_once(
+                &cairn_core::attention_host::measurements(&orch),
+                fixture.job_id,
+                &clause,
+                "agent",
+                None,
+                &Graph,
+            )
             .await
-            .unwrap_err();
+            .unwrap();
+        }
+        let refused = address_rebuild_clause(
+            &cairn_core::attention_host::measurements(&orch),
+            &Graph,
+            fixture.job_id,
+            "abcdef",
+            "p",
+        )
+        .await
+        .unwrap_err();
         for expected in ["begins 2 of your rebuild wakes", &shared('0'), &shared('1')] {
             assert!(refused.contains(expected), "{expected}: {refused}");
         }
         assert_eq!(
-            address_rebuild_clause(&orch, &Graph, fixture.job_id, "abcdef1", "p")
-                .await
-                .unwrap()
-                .target,
+            address_rebuild_clause(
+                &cairn_core::attention_host::measurements(&orch),
+                &Graph,
+                fixture.job_id,
+                "abcdef1",
+                "p"
+            )
+            .await
+            .unwrap()
+            .target,
             RebuildTarget::Commit(shared('1'))
         );
     }
@@ -4311,7 +4361,7 @@ mod rebuild {
         let fixture = seed_queueable_node(&db).await;
         let orch = queueable_orchestrator(db);
         subscribe_rebuild_once(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             fixture.job_id,
             &commit_clause(),
             "agent",
@@ -4337,7 +4387,7 @@ mod rebuild {
         let fixture = seed_queueable_node(&db).await;
         let orch = queueable_orchestrator(db);
         let outcome = subscribe_rebuild_once(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             fixture.job_id,
             &commit_clause(),
             "agent",
@@ -4420,7 +4470,7 @@ mod rebuild {
         let fixture = seed_queueable_node(&db).await;
         let orch = queueable_orchestrator(db);
         let outcome = subscribe_rebuild_once(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             fixture.job_id,
             &commit_clause(),
             "agent",
@@ -4450,9 +4500,16 @@ mod rebuild {
         let missing =
             RebuildClause::new(RebuildTarget::from_stored("cairn://p/p/99").unwrap(), "p");
         assert!(
-            subscribe_rebuild_once(&orch, fixture.job_id, &missing, "agent", None, &Graph)
-                .await
-                .is_err(),
+            subscribe_rebuild_once(
+                &cairn_core::attention_host::measurements(&orch),
+                fixture.job_id,
+                &missing,
+                "agent",
+                None,
+                &Graph
+            )
+            .await
+            .is_err(),
             "an issue that does not exist is refused, not waited on forever"
         );
 
@@ -4462,7 +4519,7 @@ mod rebuild {
         );
         assert_eq!(clause.project, "p", "an issue's own project answers");
         let outcome = subscribe_rebuild_once(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             fixture.job_id,
             &clause,
             "agent",
@@ -4520,9 +4577,16 @@ mod rebuild {
         super::seed_run(&db, &job_id).await;
         let run_id = format!("{job_id}-run");
         let orch = queueable_orchestrator(db);
-        subscribe_rebuild_once(&orch, &job_id, &commit_clause(), "agent", None, &Graph)
-            .await
-            .unwrap();
+        subscribe_rebuild_once(
+            &cairn_core::attention_host::measurements(&orch),
+            &job_id,
+            &commit_clause(),
+            "agent",
+            None,
+            &Graph,
+        )
+        .await
+        .unwrap();
 
         set_thread_status(&orch.db.local, "closed").await;
         assert_eq!(pass(&orch, Some(CONTAINING)).await.fired, 1);
@@ -4632,9 +4696,16 @@ mod rebuild {
         super::seed_run(&db, &job_id).await;
         let run_id = format!("{job_id}-run");
         let orch = queueable_orchestrator(db);
-        subscribe_rebuild_once(&orch, &job_id, &commit_clause(), "agent", None, &Graph)
-            .await
-            .unwrap();
+        subscribe_rebuild_once(
+            &cairn_core::attention_host::measurements(&orch),
+            &job_id,
+            &commit_clause(),
+            "agent",
+            None,
+            &Graph,
+        )
+        .await
+        .unwrap();
         set_thread_status(&orch.db.local, "closed").await;
         assert_eq!(pass(&orch, Some(CONTAINING)).await.fired, 1);
         let now = || chrono::Utc::now().timestamp_millis();
@@ -4758,10 +4829,16 @@ mod rebuild {
     }
 
     async fn subscribe_n0(orch: &Orchestrator, boot: Option<&RunnerBoot>) -> String {
-        let outcome =
-            subscribe_rebuild_once(orch, "n0-job", &project_clause(), "agent", boot, &Graph)
-                .await
-                .unwrap();
+        let outcome = subscribe_rebuild_once(
+            &cairn_core::attention_host::measurements(orch),
+            "n0-job",
+            &project_clause(),
+            "agent",
+            boot,
+            &Graph,
+        )
+        .await
+        .unwrap();
         if boot.is_none() {
             assert_eq!(outcome, RebuildSubscribeOutcome::NoBootRecorded);
         }
@@ -5200,12 +5277,19 @@ mod rebuild {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = notice_fixture(temp.path()).await;
         subscribe_n0(&orch, None).await;
-        subscribe_rebuild_once(&orch, "watcher", &project_clause(), "agent", None, &Graph)
-            .await
-            .unwrap();
+        subscribe_rebuild_once(
+            &cairn_core::attention_host::measurements(&orch),
+            "watcher",
+            &project_clause(),
+            "agent",
+            None,
+            &Graph,
+        )
+        .await
+        .unwrap();
         let began = chrono::Utc::now().timestamp_millis();
         let pass = evaluate_rebuild_wakes(
-            &orch,
+            &cairn_core::attention_host::measurements(&orch),
             &boot(Some(CONTAINING)),
             &Graph,
             Duration::from_secs(3),
@@ -5245,7 +5329,7 @@ mod rebuild {
             db.execute_batch(&seed).await.unwrap();
             for n in 0..threads {
                 subscribe_rebuild_once(
-                    &orch,
+                    &cairn_core::attention_host::measurements(&orch),
                     &format!("n{n}-job"),
                     &project_clause(),
                     "agent",

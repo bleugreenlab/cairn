@@ -642,9 +642,9 @@ fn hold_run_for_refusal(
     tool_in_flight: bool,
     owner: Option<&ProcessTurnOwner>,
 ) -> Result<HoldOutcome, String> {
-    use crate::orchestrator::wakes::{
-        yield_and_arm_provider_limit_hold, ProviderLimitObservation,
-        RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
+    use crate::orchestrator::wakes::yield_and_arm_provider_limit_hold;
+    use cairn_attention::wakes::provider_limits::{
+        ProviderLimitObservation, RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
         RESUME_GATE_UNDECLARED_RESET,
     };
     let now = chrono::Utc::now().timestamp();

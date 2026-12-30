@@ -58,10 +58,10 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
                 let Some((seat_epoch, _)) = boundary else {
                     return Ok(());
                 };
-                crate::orchestrator::wakes::arm_queue_hold(
+                cairn_attention::wakes::provider_limits::arm_queue_hold(
                     &db,
                     &job_id,
-                    crate::orchestrator::wakes::HoldKind::Yield,
+                    cairn_attention::wakes::provider_limits::HoldKind::Yield,
                     Some(seat_epoch),
                     orch.services.clock.now(),
                 )
@@ -103,7 +103,7 @@ pub(crate) async fn displace_at_tool_boundary(orch: &Orchestrator, run_id: &str,
         return;
     };
     if !boundary.is_some_and(|(epoch, _)| Some(epoch) == seat_epoch) {
-        if let Err(error) = crate::orchestrator::wakes::cancel_stale_queue_yield(
+        if let Err(error) = cairn_attention::wakes::provider_limits::cancel_stale_queue_yield(
             &db,
             &hold_id,
             orch.services.clock.now(),
@@ -197,7 +197,7 @@ fn park_queue_boundary_for_hold(
             crate::execution::queue::displacement_boundary(orch, &execution_id).await?;
         let Some((_, parked)) = boundary.filter(|(epoch, _)| Some(epoch) == seat_epoch.as_ref())
         else {
-            crate::orchestrator::wakes::cancel_stale_queue_yield(
+            cairn_attention::wakes::provider_limits::cancel_stale_queue_yield(
                 &db,
                 &hold_id,
                 orch.services.clock.now(),
@@ -268,7 +268,7 @@ fn park_queue_boundary_for_hold(
         let line = if parked {
             "Parked"
         } else {
-            crate::orchestrator::wakes::QUEUED
+            cairn_attention::wakes::provider_limits::QUEUED
         };
         if let Err(error) = crate::messages::transcript::insert_system_message_sync(
             orch,
@@ -1456,7 +1456,7 @@ pub(crate) async fn revoke_for_resolution(
                     let _ = cairn_db::stored_status::jobs::set_no_turn_running(conn, job, now)
                         .await?;
                 }
-                crate::orchestrator::wakes::cancel_provider_limit_holds_for_jobs_conn(
+                cairn_attention::wakes::provider_limits::cancel_provider_limit_holds_for_jobs_conn(
                     conn, jobs, now,
                 )
                 .await?;
@@ -1778,7 +1778,8 @@ fn cancel_provider_holds(orch: &Orchestrator, job_id: &str) -> Result<(), String
         let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
-        crate::orchestrator::wakes::cancel_provider_limit_holds_for_job(&db, &job_id).await
+        cairn_attention::wakes::provider_limits::cancel_provider_limit_holds_for_job(&db, &job_id)
+            .await
     })
 }
 

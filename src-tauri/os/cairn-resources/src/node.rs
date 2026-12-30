@@ -1249,7 +1249,7 @@ async fn render_held_receipts(db: &LocalDb, job_id: &str) -> String {
     let dropped = cairn_attention::wakes::dropped_receipts(
         db,
         &recipient,
-        cairn_core::internal::orchestrator::wakes::REBUILD_WAKE_KEY_PREFIX,
+        cairn_attention::wakes::rebuild::REBUILD_WAKE_KEY_PREFIX,
         now - cairn_core::routes::HELD_HORIZON_MS,
     )
     .await
@@ -1387,11 +1387,7 @@ pub(super) async fn render_job_wakes(
             Ok(_) => {}
             Err(error) => return Err(error),
         }
-        match cairn_core::internal::orchestrator::wakes::measures::list_wake_measures(
-            db, &thread_id,
-        )
-        .await
-        {
+        match cairn_attention::wakes::measures::list_wake_measures(db, &thread_id).await {
             Ok(measures) if !measures.is_empty() => {
                 out.push_str("## Measurements\n\n");
                 let stamp = |at: i64| {
@@ -1428,9 +1424,7 @@ pub(super) async fn render_job_wakes(
                     out.push_str(&format!(
                         "- `{}` {} {when}{live} source={}{issue} reason={} sql=`{}`\n",
                         measure.id,
-                        cairn_core::internal::orchestrator::wakes::measures::describe_measure_state(
-                            &measure
-                        ),
+                        cairn_attention::wakes::measures::describe_measure_state(&measure),
                         measure.source,
                         measure.reason,
                         sql
@@ -1478,8 +1472,7 @@ pub(super) async fn render_job_wakes(
     } else {
         out.push_str("## Subscriptions\n\n");
         for sub in &subscriptions {
-            if let Some(line) =
-                cairn_core::internal::orchestrator::wakes::describe_rebuild_subscription(sub)
+            if let Some(line) = cairn_attention::wakes::rebuild::describe_rebuild_subscription(sub)
             {
                 out.push_str(&line);
                 out.push('\n');

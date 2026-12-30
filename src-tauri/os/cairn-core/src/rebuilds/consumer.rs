@@ -29,9 +29,9 @@ use crate::operator_requests::registry::{
 };
 use crate::operator_requests::{recover_claimed_request, AcceptedRequestContext};
 use crate::orchestrator::Orchestrator;
-use crate::runs::branch::CommitRefusal;
 use crate::updates::UpdateInstall;
 use cairn_core_base::storage::RowExt;
+use cairn_domain::commit_refusal::CommitRefusal;
 
 #[doc(hidden)]
 pub const ACTOR_LABEL: &str = "computer.cairn.rebuild";
@@ -1032,7 +1032,7 @@ impl RebuildConsumer {
 
     async fn gather(&self, orch: &Orchestrator) -> Result<FactsInputs, String> {
         let source = self.source.resolve(orch).await?;
-        let boot = crate::orchestrator::wakes::current_boot();
+        let boot = cairn_attention::wakes::rebuild::current_boot();
         let running_source_commit = boot.and_then(|boot| boot.source_commit.clone());
         let commits_since = match &running_source_commit {
             Some(running) => self.source.commits_since(orch, &source, running).await,
@@ -1337,7 +1337,7 @@ impl RebuildConsumer {
         self.gate()?;
         let payload = self.incoming_payload(&request.payload)?;
         let id = format!("update-{}", uuid::Uuid::new_v4());
-        let from_version = crate::orchestrator::wakes::current_boot()
+        let from_version = cairn_attention::wakes::rebuild::current_boot()
             .map(|boot| boot.version.clone())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         ledger::record_update_launch(
@@ -1859,7 +1859,7 @@ impl RebuildConsumer {
                     .map_err(|error| error.to_string())?
             }
         };
-        let from = crate::orchestrator::wakes::current_boot()
+        let from = cairn_attention::wakes::rebuild::current_boot()
             .and_then(|boot| boot.build_change.as_ref())
             .map(|change| change.from_version.clone());
         self.record_version_change(

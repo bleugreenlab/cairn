@@ -852,8 +852,9 @@ async fn trigger_can_fire(
     subscription: &crate::orchestrator::wakes::WakeSubscription,
 ) -> DbResult<bool> {
     use crate::orchestrator::wakes::{
-        RebuildClause, FACT_KIND_CHECKS_SETTLED, SOURCE_KIND_CONDITION, SOURCE_KIND_PROCESS,
+        FACT_KIND_CHECKS_SETTLED, SOURCE_KIND_CONDITION, SOURCE_KIND_PROCESS,
     };
+    use cairn_attention::wakes::rebuild::RebuildClause;
     let Some(reference) = subscription.source_ref.as_deref() else {
         return Ok(false);
     };
@@ -912,9 +913,9 @@ async fn checks_unsettled(
 async fn rebuild_can_fire(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
-    clause: &crate::orchestrator::wakes::RebuildClause,
+    clause: &cairn_attention::wakes::rebuild::RebuildClause,
 ) -> DbResult<bool> {
-    let crate::orchestrator::wakes::RebuildTarget::Issue { project, number } = &clause.target
+    let cairn_attention::wakes::rebuild::RebuildTarget::Issue { project, number } = &clause.target
     else {
         return Ok(true);
     };

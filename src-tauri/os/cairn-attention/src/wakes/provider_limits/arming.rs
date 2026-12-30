@@ -1,0 +1,445 @@
+use super::*;
+use cairn_common::ids;
+use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_db::turso::params;
+
+pub async fn arm_supply_hold(
+    db: &LocalDb,
+    refused: SupplyRefusal,
+) -> Result<ProviderLimitHold, String> {
+    arm_job_hold(db, refused, None, None, None).await
+}
+
+pub async fn arm_supply_resume_hold(
+    db: &LocalDb,
+    refused: SupplyRefusal,
+    resume_json: String,
+) -> Result<ProviderLimitHold, String> {
+    arm_job_hold(db, refused, None, Some(resume_json), None).await
+}
+
+#[doc(hidden)]
+pub async fn arm_operator_supply_hold(
+    db: &LocalDb,
+    refused: SupplyRefusal,
+    resume_json: Option<String>,
+) -> Result<ProviderLimitHold, String> {
+    arm_job_hold(
+        db,
+        refused,
+        None,
+        resume_json,
+        Some(RESUME_GATE_LAUNCH_FAILED),
+    )
+    .await
+}
+
+pub(super) async fn arm_job_hold(
+    db: &LocalDb,
+    refused: SupplyRefusal,
+    boundary: Option<&'static str>,
+    resume_json: Option<String>,
+    resume_gate: Option<&'static str>,
+) -> Result<ProviderLimitHold, String> {
+    if !refused.kind.is_supply() {
+        return Err("a supply hold is a launch or a resume".into());
+    }
+    if refused.kind == HoldKind::Resume && refused.turn_id.is_none() {
+        return Err("a resume hold owns the head it rests on".into());
+    }
+    db.write(move |conn| {
+        let r = refused.clone();
+        let resume_json=resume_json.clone();
+        Box::pin(async move {
+            let source = boundary.unwrap_or(if r.refusal.retry_at.is_some() { "supply_reset" } else { "recheck" });
+            let mut rows = conn
+                .query(
+                    "SELECT id, kind FROM provider_limit_holds WHERE job_id=?1 AND state='active'",
+                    (r.job_id.as_str(),),
+                )
+                .await?;
+            let existing = match rows.next().await? {
+                Some(row) => Some((row.text(0)?, row.text(1)?)),
+                None => None,
+            };
+            drop(rows);
+            let same = existing
+                .as_ref()
+                .filter(|(_, kind)| kind == r.kind.as_str())
+                .map(|(id, _)| id.clone());
+            if let (Some((id, _)), None) = (&existing, &same) {
+                set_state_conn(conn, id, "superseded", r.now).await?;
+            }
+            let id = match same {
+                Some(id) => {
+                    conn.execute(
+                        "UPDATE provider_limit_holds SET
+                           run_id=COALESCE(?2, run_id), turn_id=COALESCE(?3, turn_id), backend=?4,
+                           retry_not_before=?5, boundary_source=?6, boundary_account_id=?7,
+                           observed_text=?8, observed_count=observed_count+1, updated_at=?9,
+                           subject=?10
+                         WHERE id=?1 AND state='active'",
+                        params![id.as_str(), r.run_id.as_deref(), r.turn_id.as_deref(), r.backend.as_str(),
+                            r.refusal.retry_at, source, r.refusal.retry_account.as_deref(),
+                            r.refusal.reason.as_str(), r.now, r.refusal.subject.as_str()],
+                    )
+                    .await?;
+                    id
+                }
+                None => {
+                    let id = ids::mint_child(&r.job_id);
+                    conn.execute(
+                        "INSERT INTO provider_limit_holds
+                         (id,job_id,run_id,turn_id,backend,retry_not_before,boundary_source,boundary_account_id,observed_text,created_at,updated_at,kind,subject)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11,?12)",
+                        params![id.as_str(), r.job_id.as_str(), r.run_id.as_deref(), r.turn_id.as_deref(),
+                            r.backend.as_str(), r.refusal.retry_at, source, r.refusal.retry_account.as_deref(),
+                            r.refusal.reason.as_str(), r.now, r.kind.as_str(), r.refusal.subject.as_str()],
+                    )
+                    .await?;
+                    id
+                }
+            };
+            conn.execute(
+                "UPDATE provider_limit_holds SET resume_json=COALESCE(?2,resume_json),
+                   resume_gate=COALESCE(?3,resume_gate) WHERE id=?1",
+                params![id.as_str(),resume_json.as_deref(),resume_gate],
+            ).await?;
+            if r.kind == HoldKind::Launch && boundary.is_none() {
+                conn.execute(
+                    "UPDATE jobs SET
+                       model = CASE WHEN ?3 IS NULL AND selection IS NOT NULL
+                                     AND COALESCE(json_extract(selection, '$.requirement.source.kind'), '') <> 'pinned'
+                                    THEN NULL ELSE model END,
+                       selection = CASE WHEN ?3 IS NULL THEN NULL ELSE selection END,
+                       status = 'pending', updated_at = ?2
+                     WHERE id = ?1 AND status IN ('pending', 'running')",
+                    params![r.job_id.as_str(), r.now, resume_gate],
+                )
+                .await?;
+            }
+            if r.kind == HoldKind::Launch && boundary.is_some() {
+                conn.execute("UPDATE jobs SET status='pending',updated_at=?2 WHERE id=?1 AND status IN ('pending','running')", params![r.job_id.as_str(),r.now]).await?;
+            }
+            let armed = load_conn(conn, &id)
+                .await?
+                .ok_or_else(|| DbError::internal("armed hold disappeared".to_string()))?;
+            store_active_standing(conn, &armed).await?;
+            Ok(armed)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub async fn arm_queue_hold(
+    db: &LocalDb,
+    job_id: &str,
+    kind: HoldKind,
+    resume_json: Option<String>,
+    now: i64,
+) -> Result<ProviderLimitHold, String> {
+    let (backend, run_id, turn_id) = db
+        .query_opt(
+            concat!(
+                "SELECT COALESCE(s.backend, 'claude'),
+                    COALESCE((SELECT run_id FROM turns WHERE id = j.current_turn_id),
+                             (SELECT r.id FROM runs r WHERE r.job_id = j.id AND NOT ",
+                cairn_db::primer_run_sql!("r"),
+                "
+                               ORDER BY r.created_at DESC LIMIT 1)),
+                    j.current_turn_id
+               FROM jobs j LEFT JOIN sessions s ON s.id = j.current_session_id
+              WHERE j.id = ?1"
+            ),
+            (job_id.to_string(),),
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "held job disappeared".to_string())?;
+    if kind == HoldKind::Yield {
+        return arm_queue_yield(db, job_id, backend, run_id, turn_id, resume_json, now).await;
+    }
+    arm_job_hold(
+        db,
+        SupplyRefusal {
+            job_id: job_id.to_string(),
+            kind,
+            backend,
+            run_id,
+            turn_id: turn_id.filter(|_| kind == HoldKind::Resume),
+            refusal: CapacityRefusal {
+                subject: "queue".to_string(),
+                reason: QUEUED.to_string(),
+                retry_at: None,
+                retry_account: None,
+            },
+            now,
+        },
+        Some("queue"),
+        resume_json,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn arm_queue_yield(
+    db: &LocalDb,
+    job_id: &str,
+    backend: String,
+    run_id: Option<String>,
+    turn_id: Option<String>,
+    seat_epoch: Option<String>,
+    now: i64,
+) -> Result<ProviderLimitHold, String> {
+    let (Some(run_id), Some(turn_id)) = (run_id, turn_id) else {
+        return Err("a queue yield owns the running head of a run".into());
+    };
+    let job = job_id.to_string();
+    db.write(move |conn| {
+        let (job, backend, run_id, turn_id) =
+            (job.clone(), backend.clone(), run_id.clone(), turn_id.clone());
+        let seat_epoch = seat_epoch.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM provider_limit_holds WHERE job_id=?1 AND state='active'",
+                    (job.as_str(),),
+                )
+                .await?;
+            let existing = rows.next().await?.map(|row| row.text(0)).transpose()?;
+            drop(rows);
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    let id = ids::mint_child(&job);
+                    let armed = conn
+                        .execute(
+                            "INSERT INTO provider_limit_holds
+                             (id,job_id,run_id,turn_id,backend,boundary_source,observed_text,created_at,updated_at,kind,subject)
+                             SELECT ?1,?2,?3,?4,?5,'queue',?6,?7,?7,'yield',?8
+                              WHERE EXISTS (SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id
+                                             WHERE j.id=?2 AND t.id=?4 AND t.state='running')",
+                            params![id.as_str(), job.as_str(), run_id.as_str(), turn_id.as_str(),
+                                backend.as_str(), QUEUED, now, seat_epoch.as_deref()],
+                        )
+                        .await?;
+                    if armed == 0 {
+                        return Err(DbError::internal(
+                            "a queue yield owns a running head, and this job's head is not running"
+                                .to_string(),
+                        ));
+                    }
+                    id
+                }
+            };
+            let _ = &job;
+            let armed = load_conn(conn, &id)
+                .await?
+                .ok_or_else(|| DbError::internal("armed hold disappeared".to_string()))?;
+            store_active_standing(conn, &armed).await?;
+            Ok(armed)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub async fn record_supply_held_start_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &str,
+    launch: Option<RefusedLaunch<'_>>,
+    hold_id: &str,
+    error: &str,
+    now: i64,
+) -> DbResult<String> {
+    let latest = match launch {
+        Some(launch) => {
+            conn.execute(
+                "UPDATE runs SET status='crashed', exit_reason=?2, error_message=?3,
+                   exited_at=COALESCE(exited_at, ?4), updated_at=?4
+                 WHERE id=?1 AND status IN ('starting', 'live')
+                   AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND id<>?5
+                                     AND state IN ('pending', 'running'))",
+                params![
+                    launch.run_id,
+                    SUPPLY_HELD_EXIT_REASON,
+                    error,
+                    now,
+                    launch.turn_id
+                ],
+            )
+            .await?;
+            None
+        }
+        None => {
+            let mut rows = conn
+                .query(
+                    concat!(
+                        "SELECT r.id FROM runs r WHERE r.job_id=?1 AND NOT ",
+                        cairn_db::primer_run_sql!("r"),
+                        " ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
+                    ),
+                    (job,),
+                )
+                .await?;
+            let latest = rows.next().await?.map(|row| row.text(0)).transpose()?;
+            drop(rows);
+            Some(latest)
+        }
+    };
+    let run_id = match (launch, latest) {
+        (Some(launch), _) => launch.run_id.to_string(),
+        (None, Some(Some(run_id))) => {
+            conn.execute(
+                "UPDATE runs SET status='crashed', exit_reason=?2, error_message=?3,
+                   exited_at=COALESCE(exited_at, ?4), updated_at=?4
+                 WHERE id=?1 AND status IN ('starting', 'live', 'crashed')",
+                params![run_id.as_str(), SUPPLY_HELD_EXIT_REASON, error, now],
+            )
+            .await?;
+            run_id
+        }
+        (None, _) => {
+            let run_id = ids::mint_child(job);
+            conn.execute(
+                "INSERT INTO runs (id, job_id, status, error_message, exit_reason, created_at, updated_at, start_mode)
+                 VALUES (?1, ?2, 'crashed', ?3, ?4, ?5, ?5, 'fresh')",
+                params![run_id.as_str(), job, error, SUPPLY_HELD_EXIT_REASON, now],
+            )
+            .await?;
+            run_id
+        }
+    };
+    let mut cancelled = conn
+        .query(
+            "UPDATE turns SET state='cancelled', end_reason='launch_refused', failure_reason=?3,
+                    ended_at=?2, updated_at=?2
+             WHERE job_id=?1
+               AND (state='pending' OR (state='running' AND start_reason='retry'))
+               AND CASE WHEN ?4 IS NULL THEN id=(SELECT current_turn_id FROM jobs WHERE id=?1)
+                        ELSE id=?4 AND run_id=?5 END
+             RETURNING id",
+            params![
+                job,
+                now,
+                error,
+                launch.map(|launch| launch.turn_id),
+                launch.map(|launch| launch.run_id)
+            ],
+        )
+        .await?;
+    let cancelled_turn = match cancelled.next().await? {
+        Some(row) => Some(row.text(0)?),
+        None => None,
+    };
+    drop(cancelled);
+    if let Some(turn_id) = cancelled_turn {
+        crate::push::revert_turn_deliveries_conn(
+            conn,
+            &turn_id,
+            crate::push::TurnDelivery::Unknown,
+        )
+        .await?;
+        let _ = cairn_db::stored_status::notifications::turn_state_written(
+            conn,
+            &turn_id,
+            cairn_db::stored_status::notifications::FailureOwner::Operator,
+        )
+        .await?;
+        let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+            conn,
+            &turn_id,
+            cairn_db::stored_status::jobs::HeadTurn::Idle,
+            now,
+        )
+        .await?;
+    }
+    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+    conn.execute(
+        "UPDATE provider_limit_holds SET run_id=COALESCE(run_id, ?2) WHERE id=?1",
+        params![hold_id, run_id.as_str()],
+    )
+    .await?;
+    Ok(run_id)
+}
+
+#[doc(hidden)]
+pub async fn rearm(
+    db: &LocalDb,
+    hold: &ProviderLimitHold,
+    at: Option<i64>,
+    account: Option<String>,
+    reason: Option<String>,
+    now: i64,
+) -> Result<(), String> {
+    log::info!(
+        "{} hold {} came due with nothing able to serve it; re-armed to {at:?}",
+        hold.kind.as_str(),
+        hold.id
+    );
+    let id = hold.id.clone();
+    let supply = hold.kind.is_supply();
+    let queue_held = hold.is_queue_held();
+    db.write(move |conn| {
+        let id = id.clone();
+        let account = account.clone();
+        let reason = reason.clone();
+        Box::pin(async move {
+            let source = if !supply && !queue_held {
+                None
+            } else if at.is_some() {
+                Some("supply_reset")
+            } else {
+                Some("recheck")
+            };
+            let rows = conn
+                .query(
+                    "UPDATE provider_limit_holds SET retry_not_before=?1, boundary_account_id=?2,
+                       boundary_source=COALESCE(?5, boundary_source),
+                       observed_text=COALESCE(?6, observed_text), updated_at=?3
+                     WHERE id=?4 AND state='active'
+                     RETURNING job_id, boundary_source, retry_not_before, resume_gate",
+                    params![at, account, now, id.as_str(), source, reason],
+                )
+                .await?;
+            store_returned_standing(conn, rows).await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[doc(hidden)]
+pub async fn hold_on_queue(
+    db: &LocalDb,
+    hold: &ProviderLimitHold,
+    reason: &str,
+    now: i64,
+) -> Result<(), String> {
+    if hold.is_queue_held() && hold.observed_text.as_deref() == Some(reason) {
+        return Ok(());
+    }
+    let (id, job_id, reason) = (hold.id.clone(), hold.job_id.clone(), reason.to_string());
+    db.write(move |conn| {
+        let (id, job_id, reason) = (id.clone(), job_id.clone(), reason.clone());
+        Box::pin(async move {
+            let queued = conn
+                .execute(
+                    "UPDATE provider_limit_holds SET boundary_source='queue', retry_not_before=NULL,
+                       boundary_account_id=NULL, observed_text=?2, updated_at=?3
+                     WHERE id=?1 AND state='active'",
+                    params![id.as_str(), reason.as_str(), now],
+                )
+                .await?;
+            if queued > 0 {
+                use cairn_db::stored_status::jobs::{set_hold_standing, HoldStanding};
+                let _ = set_hold_standing(conn, &job_id, HoldStanding::Queue).await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}

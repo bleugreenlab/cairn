@@ -145,6 +145,7 @@ pub use route_firings::{
     interrupt_delivering_firings, list_firings_for_fact, list_firings_for_facts,
     list_route_firings, settle_route_firing, NewRouteFiring, RouteFiringRecord, SNAPSHOT_CHARS,
 };
+pub use row::TypedRows;
 pub use row::{
     next_i64, next_opt_text, next_text, query_opt_i64_conn, query_opt_text_conn, query_text_conn,
     FromDbRow, QueryConn, QueryRows, RowExt,

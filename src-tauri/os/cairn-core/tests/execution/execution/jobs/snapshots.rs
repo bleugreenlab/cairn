@@ -906,7 +906,7 @@ mod host_snapshot_tests {
                     id, job_id, backend, status, terminal_reason, sequence,
                     created_at, updated_at, closed_at
                  ) VALUES ('agy-session', 'child', 'agy', 'closed', ?1, 1, 1, 1, 1)",
-                params![cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::ALREADY_TERMINAL_RECONCILED_REASON],
+                params![cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON],
             )
             .await
             .unwrap();

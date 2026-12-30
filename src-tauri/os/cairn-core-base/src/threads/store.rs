@@ -1,5 +1,5 @@
-use super::db_schema::quote_identifier;
 use crate::storage::{db_set_paths, LocalDb, MigrationRunner, RowExt};
+use cairn_db::storage::census::quote_identifier;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},

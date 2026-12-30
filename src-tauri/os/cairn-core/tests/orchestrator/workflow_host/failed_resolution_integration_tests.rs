@@ -223,7 +223,7 @@ async fn assert_live_gap_notice(mixed_action: bool) {
             assert_eq!(pending[0].key, "resolved:cairn://p/proj/2");
             assert_eq!(pending[0].wake, cairn_attention::push::Wake::Wake);
             let rendered = cairn_attention::delivery::render_push_resolved(
-                &cairn_core::internal::attention_host::runtime(&orch),
+                &cairn_core::attention_host::runtime(&orch),
                 &pending[0],
             )
             .await;
@@ -402,7 +402,7 @@ async fn failure_transaction_to_parent_resolved_replays_once_across_delivery() {
         assert_eq!(pending[0].key, "resolved:cairn://p/proj/2");
         assert_eq!(pending[0].wake, cairn_attention::push::Wake::Wake);
         let rendered = cairn_attention::delivery::render_push_resolved(
-            &cairn_core::internal::attention_host::runtime(&orch),
+            &cairn_core::attention_host::runtime(&orch),
             &pending[0],
         )
         .await;

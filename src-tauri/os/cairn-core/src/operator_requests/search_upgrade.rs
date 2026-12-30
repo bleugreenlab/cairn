@@ -238,7 +238,7 @@ struct Published {
 }
 
 fn build() -> Value {
-    match crate::orchestrator::wakes::current_boot() {
+    match cairn_attention::wakes::rebuild::current_boot() {
         Some(boot) => json!({
             "version": boot.version,
             "buildId": boot.build_id,

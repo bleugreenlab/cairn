@@ -990,7 +990,7 @@ async fn render_issue_parts(
             let node_segment = visible_job_node_segment(conn, job).await;
 
             let held =
-                cairn_core::internal::orchestrator::wakes::active_supply_hold_conn(conn, &job.id)
+                cairn_attention::wakes::provider_limits::active_supply_hold_conn(conn, &job.id)
                     .await
                     .ok()
                     .flatten()

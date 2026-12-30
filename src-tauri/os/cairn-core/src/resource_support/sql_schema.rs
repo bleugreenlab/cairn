@@ -1,4 +1,4 @@
-use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
+use cairn_db::storage::census::{quote_identifier, CATALOG_TABLE_PREDICATE};
 use cairn_db::storage::retention::is_thread_namespace;
 use cairn_db::storage::DbResult;
 

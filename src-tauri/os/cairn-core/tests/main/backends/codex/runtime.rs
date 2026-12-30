@@ -3718,9 +3718,10 @@ async fn a_delegated_agent_refused_for_capacity_retries_instead_of_failing() {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delegated_agent_whose_capacity_retries_are_spent_holds_and_its_parent_waits() {
-    use cairn_core::internal::orchestrator::wakes::{
-        load_active_provider_limit_holds, resolve_provider_limit_hold, SUPPLY_RECHECK_SECS,
+    use cairn_attention::wakes::provider_limits::{
+        load_active_provider_limit_holds, SUPPLY_RECHECK_SECS,
     };
+    use cairn_core::internal::orchestrator::wakes::resolve_provider_limit_hold;
     use cairn_core::messages::delivery::{describe_hold, Hold};
 
     let (db, orch) = persistent_codex_turn(

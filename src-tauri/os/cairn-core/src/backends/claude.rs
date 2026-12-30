@@ -229,8 +229,9 @@ fn hold_claude_provider_limit(
     host: &ClaudeReaderHost,
     report: ProviderLimitReport<'_>,
 ) -> Result<bool, String> {
-    use crate::orchestrator::wakes::{
-        yield_and_arm_provider_limit_hold, ProviderLimitObservation, RESUME_GATE_TOOL_IN_FLIGHT,
+    use crate::orchestrator::wakes::yield_and_arm_provider_limit_hold;
+    use cairn_attention::wakes::provider_limits::{
+        ProviderLimitObservation, RESUME_GATE_TOOL_IN_FLIGHT,
     };
     let ProviderLimitReport {
         result_text: text,

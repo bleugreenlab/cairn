@@ -7,7 +7,7 @@ use super::sql_values::{enter_query_only, render_sql_value};
 use crate::resource_support::paging::ReadLimits;
 use crate::threads::namespace::{SqlScope, SqlSource};
 use cairn_core_base::storage::DbResult;
-use cairn_core_base::threads::db_schema::quote_identifier;
+use cairn_db::storage::census::quote_identifier;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {

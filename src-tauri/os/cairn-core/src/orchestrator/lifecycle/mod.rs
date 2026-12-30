@@ -169,7 +169,6 @@ pub(crate) use watchdog_recovery::sweep_stranded_watchdog_jobs;
 pub(crate) use watchdog_recovery::STRANDED_WATCHDOG_LEASE_SQL;
 pub(crate) use watchdog_recovery::{
     recover_provider_watchdog, recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
-    ALREADY_TERMINAL_RECONCILED_REASON,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

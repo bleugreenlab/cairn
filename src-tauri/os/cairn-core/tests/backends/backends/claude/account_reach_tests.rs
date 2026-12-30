@@ -1,9 +1,9 @@
+use cairn_attention::wakes::provider_limits::{
+    load_active_provider_limit_holds, ProviderLimitHold, SUPPLY_RECHECK_SECS,
+};
 use cairn_core::credentials::{AccountBlock, ApiProvider, ProviderAuth};
 use cairn_core::internal::backends::claude::*;
-use cairn_core::internal::orchestrator::wakes::{
-    load_active_provider_limit_holds, resolve_provider_limit_hold, ProviderLimitHold,
-    SUPPLY_RECHECK_SECS,
-};
+use cairn_core::internal::orchestrator::wakes::resolve_provider_limit_hold;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
@@ -244,7 +244,7 @@ async fn a_limit_hold_is_live_state_and_writes_no_transcript_row() {
         "a hold on an account counts on the provider's lane"
     );
 
-    cairn_core::internal::orchestrator::wakes::cancel_provider_limit_holds_for_job(&f.db, "a")
+    cairn_attention::wakes::provider_limits::cancel_provider_limit_holds_for_job(&f.db, "a")
         .await
         .unwrap();
     assert_eq!(f.orch.job_provider_hold("a").await, None);

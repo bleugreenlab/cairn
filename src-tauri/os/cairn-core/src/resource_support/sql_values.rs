@@ -1,4 +1,5 @@
 use base64::Engine;
+use cairn_db::storage::TypedRows;
 use cairn_db::turso::Value;
 
 use crate::resource_support::paging::ReadLimits;
@@ -191,13 +192,6 @@ fn narrow_stream(
                     && start.p2 == limit.p2
             })
     })
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TypedRows {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
-    pub more: bool,
 }
 
 pub async fn read_typed_rows(

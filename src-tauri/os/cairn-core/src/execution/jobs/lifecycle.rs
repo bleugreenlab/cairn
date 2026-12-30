@@ -1037,7 +1037,7 @@ fn closed_session_refusal(session: &Session) -> Option<String> {
         SessionStatus::Open => None,
         SessionStatus::Closed
             if session.terminal_reason.as_deref()
-                == Some(crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON) =>
+                == Some(cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON) =>
         {
             None
         }
@@ -2463,7 +2463,7 @@ pub fn prepare_job(
             super::hold_refused_launch(
                 &owning_db,
                 job_id,
-                crate::orchestrator::wakes::HoldKind::Launch,
+                cairn_attention::wakes::provider_limits::HoldKind::Launch,
                 None,
                 None,
                 capacity,
@@ -2729,10 +2729,10 @@ fn held_unless_admitted(
     log::info!("[prepare_job] job {job_id} waits for a seat: {reason}");
     on_refusal()?;
     run_db_borrowed(async {
-        crate::orchestrator::wakes::arm_queue_hold(
+        cairn_attention::wakes::provider_limits::arm_queue_hold(
             owning_db,
             job_id,
-            crate::orchestrator::wakes::HoldKind::Launch,
+            cairn_attention::wakes::provider_limits::HoldKind::Launch,
             None,
             orch.services.clock.now(),
         )
@@ -4059,7 +4059,7 @@ fn continue_job_launch_locked(
             let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            crate::orchestrator::wakes::active_supply_hold(&db, job_id).await
+            cairn_attention::wakes::provider_limits::active_supply_hold(&db, job_id).await
         })?
     } else {
         None
@@ -4168,8 +4168,8 @@ fn continue_job_launch_locked(
                 let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
                     .await
                     .map_err(|e| e.to_string())?;
-                crate::orchestrator::wakes::restore_resume_hold_after_launch_failure(
-                    orch,
+                cairn_attention::wakes::provider_limits::restore_resume_hold_after_launch_failure(
+                    std::sync::Arc::new(crate::attention_host::CoreRecipients),
                     &db,
                     &hold_id,
                     orch.services.clock.now(),
@@ -4274,10 +4274,10 @@ fn continue_job_launch_locked_inner(
             cause,
         ))
         .map_err(|error| error.to_string())?;
-        run_db_borrowed(crate::orchestrator::wakes::arm_queue_hold(
+        run_db_borrowed(cairn_attention::wakes::provider_limits::arm_queue_hold(
             &owning_db,
             job_id,
-            crate::orchestrator::wakes::HoldKind::Resume,
+            cairn_attention::wakes::provider_limits::HoldKind::Resume,
             Some(subject),
             orch.services.clock.now(),
         ))?;
@@ -4296,15 +4296,15 @@ fn continue_job_launch_locked_inner(
                     cause,
                 ))
                 .map_err(|error| error.to_string())?;
-                run_db_borrowed(crate::orchestrator::wakes::arm_queue_hold(
+                run_db_borrowed(cairn_attention::wakes::provider_limits::arm_queue_hold(
                     &owning_db,
                     job_id,
-                    crate::orchestrator::wakes::HoldKind::Resume,
+                    cairn_attention::wakes::provider_limits::HoldKind::Resume,
                     Some(subject),
                     orch.services.clock.now(),
                 ))?;
                 message_custody.take();
-                return Err(crate::orchestrator::wakes::QUEUED.to_string());
+                return Err(cairn_attention::wakes::provider_limits::QUEUED.to_string());
             }
         };
 
@@ -4564,8 +4564,10 @@ fn continue_job_launch_locked_inner(
                 Some(turn),
             ) = (&refusal, precreated_turn_id.as_deref())
             {
-                if crate::orchestrator::wakes::integration_update_model_ref(&capacity.subject)
-                    .is_some()
+                if cairn_attention::wakes::provider_limits::integration_update_model_ref(
+                    &capacity.subject,
+                )
+                .is_some()
                 {
                     let held = HeldContinuation::capture(
                         own_message.as_ref(),
@@ -4577,7 +4579,7 @@ fn continue_job_launch_locked_inner(
                     super::hold_refused_launch(
                         &owning_db,
                         job_id,
-                        crate::orchestrator::wakes::HoldKind::Resume,
+                        cairn_attention::wakes::provider_limits::HoldKind::Resume,
                         None,
                         Some(turn),
                         capacity,
@@ -4718,7 +4720,7 @@ fn continue_job_launch_locked_inner(
                                 cause,
                             );
                             let json = serde_json::to_string(&held).map_err(|e| e.to_string())?;
-                            let refusal = cairn_models::supply::CapacityRefusal {
+                            let refusal = cairn_models::types::supply::CapacityRefusal {
                                 subject: format!(
                                     "agy/{}",
                                     job.model.as_deref().unwrap_or("the requested model")
@@ -4730,7 +4732,7 @@ fn continue_job_launch_locked_inner(
                             super::hold_refused_launch(
                                 &owning_db,
                                 job_id,
-                                crate::orchestrator::wakes::HoldKind::Resume,
+                                cairn_attention::wakes::provider_limits::HoldKind::Resume,
                                 None,
                                 Some(turn),
                                 &refusal,
@@ -5263,7 +5265,7 @@ fn continue_job_launch_locked_inner(
             }
             SessionStatus::Closed => {
                 if session.terminal_reason.as_deref()
-                    == Some(crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON)
+                    == Some(cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON)
                 {
                     let new_session = run_db({
                         let db = owning_db.clone();

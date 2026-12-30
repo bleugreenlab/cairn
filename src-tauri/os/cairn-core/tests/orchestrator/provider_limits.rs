@@ -1,109 +1,8 @@
+use cairn_attention::wakes::provider_limits::*;
 use cairn_core::internal::orchestrator::{wakes::*, Orchestrator};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
-use cairn_models::supply::CapacityRefusal;
-
-fn hold() -> ProviderLimitHold {
-    ProviderLimitHold {
-        id: "stable-hold".into(),
-        job_id: "j".into(),
-        run_id: Some("r".into()),
-        turn_id: Some("t".into()),
-        kind: HoldKind::Yield,
-        backend: "claude".into(),
-        account_id: None,
-        retry_not_before: Some(1000),
-        boundary_source: "result_text".into(),
-        observed_text: None,
-        observed_count: 1,
-        launch_attempts: 0,
-        launch_failures_json: "[]".into(),
-        state: "active".into(),
-        created_at: 1,
-        updated_at: 1,
-        resolved_at: None,
-        resume_gate: None,
-        boundary_account_id: None,
-        subject: None,
-        resume_json: None,
-    }
-}
-
-#[test]
-fn a_launch_backoff_is_not_immediately_due() {
-    for source in ["result_text", "account_switch", "recheck"] {
-        let mut hold = hold();
-        hold.boundary_source = source.into();
-        hold.launch_attempts = 1;
-        hold.launch_failures_json = r#"[{"at":1100,"retryable":true}]"#.into();
-        if source == "recheck" {
-            hold.retry_not_before = None;
-            hold.updated_at = 1;
-        }
-        let backoff = hold.launch_backoff_until().unwrap();
-        assert!(
-            hold.next_due_at().unwrap() >= backoff,
-            "the timer must not wake while resolve refuses launch backoff"
-        );
-        assert_eq!(hold.due_at(backoff - 1), None);
-    }
-}
-
-#[test]
-fn jitter_is_stable_bounded_and_a_gate_is_never_due() {
-    let mut hold = hold();
-    let due = hold.next_due_at().unwrap();
-    assert!((1000..=1120).contains(&due));
-    assert_eq!(hold.clone().next_due_at(), Some(due));
-    assert_eq!(hold.due_at(due - 1), None);
-    assert_eq!(hold.due_at(due), Some(due));
-    hold.boundary_source = "account_switch".into();
-    assert_eq!(
-        hold.next_due_at(),
-        Some(1000),
-        "an account switch is not jittered"
-    );
-    hold.resume_gate = Some(RESUME_GATE_TOOL_IN_FLIGHT.into());
-    assert_eq!(
-        hold.due_at(i64::MAX),
-        None,
-        "a gated hold is never due, whatever its boundary"
-    );
-    assert!(!hold.releasable(), "nor released by a supply change");
-    hold.resume_gate = Some(RESUME_GATE_LAUNCH_FAILED.into());
-    assert_eq!(hold.due_at(i64::MAX), None);
-}
-
-#[test]
-fn a_hold_with_no_reset_rechecks_on_a_bounded_clock() {
-    for kind in [HoldKind::Yield, HoldKind::Launch, HoldKind::Resume] {
-        let mut hold = hold();
-        hold.kind = kind;
-        hold.retry_not_before = None;
-        hold.boundary_source = "recheck".into();
-        hold.updated_at = 5_000;
-        assert_eq!(hold.next_due_at(), Some(5_000 + SUPPLY_RECHECK_SECS));
-        assert_eq!(hold.due_at(5_000 + SUPPLY_RECHECK_SECS - 1), None);
-        assert!(hold.releasable());
-        hold.state = "resolved".into();
-        assert_eq!(hold.next_due_at(), None);
-        assert!(!hold.releasable());
-    }
-}
-
-#[test]
-fn agy_holds_only_schedule_declared_resets() {
-    for kind in [HoldKind::Yield, HoldKind::Launch, HoldKind::Resume] {
-        let mut hold = hold();
-        hold.backend = "agy".into();
-        hold.kind = kind;
-        hold.retry_not_before = None;
-        assert_eq!(hold.next_due_at(), None);
-        assert!(hold.releasable());
-        hold.retry_not_before = Some(1000);
-        assert!((1000..=1120).contains(&hold.next_due_at().unwrap()));
-    }
-}
+use cairn_models::types::supply::CapacityRefusal;
 
 const NOW: i64 = 10_000;
 
@@ -153,7 +52,16 @@ async fn hold_writers_store_the_activity_they_leave() {
     assert_activity(&db, "e1", "active", "yield and arm").await;
     spares("with a timed provider hold armed").await;
 
-    let (claimed, successor, _) = claim(&db, &armed.id, NOW, true).await.unwrap().unwrap();
+    let (claimed, successor, _) = claim(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &armed.id,
+        NOW,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_activity(&db, "e1", "active", "claim (its successor is due)").await;
     spares("with the provider hold claimed").await;
 
@@ -209,7 +117,14 @@ async fn hold_writers_store_the_activity_they_leave() {
     assert_activity(&db, "e1", "active", "a supply hold supersedes the yield").await;
     spares("with a supply hold armed").await;
 
-    assert!(claim_supply_hold(&db, &resume, NOW).await.unwrap());
+    assert!(claim_supply_hold(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &resume,
+        NOW
+    )
+    .await
+    .unwrap());
     assert_job_facts(&db, "e1", "claim the supply hold").await;
     spares("with the supply hold claimed, before its successor owns the job").await;
     let claimed_activity = db
@@ -226,7 +141,16 @@ async fn hold_writers_store_the_activity_they_leave() {
     let restored = db
         .write(move |conn| {
             let id = id.clone();
-            Box::pin(async move { restore_resume_claim_conn(conn, &id, NOW, "boom").await })
+            Box::pin(async move {
+                restore_resume_claim_conn(
+                    &cairn_core::attention_host::CoreRecipients,
+                    conn,
+                    &id,
+                    NOW,
+                    "boom",
+                )
+                .await
+            })
         })
         .await
         .unwrap();
@@ -340,7 +264,16 @@ async fn agy_quota_hold_recovers_on_newer_positive_pinned_usage() {
     publish(NOW + 2, 50.0);
     assert!(hold_can_launch(&orch, &db, &hold, NOW + 2).await.unwrap());
 
-    let (_, successor, session) = claim(&db, &hold.id, NOW + 2, true).await.unwrap().unwrap();
+    let (_, successor, session) = claim(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &hold.id,
+        NOW + 2,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(session, "s-j1");
     assert!(
         !agy_successor_source_refused(&orch, &db, &successor, None, None, &source, NOW + 2,)
@@ -564,7 +497,14 @@ async fn a_launch_failed_gate_turns_a_working_hold_into_a_wait_on_the_operator()
     )
     .await
     .unwrap();
-    assert!(claim_supply_hold(&db, &held, NOW).await.unwrap());
+    assert!(claim_supply_hold(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &held,
+        NOW
+    )
+    .await
+    .unwrap());
     assert!(restore_resume(&db, &held.id).await);
     let hold = loaded(&db, &held.id).await;
     assert_eq!(hold.resume_gate.as_deref(), Some(RESUME_GATE_LAUNCH_FAILED));
@@ -997,7 +937,14 @@ async fn restore_resume(db: &LocalDb, id: &str) -> bool {
     db.write(move |conn| {
         let id = id.clone();
         Box::pin(async move {
-            restore_resume_claim_conn(conn, &id, NOW + 1, "temporary launch refusal").await
+            restore_resume_claim_conn(
+                &cairn_core::attention_host::CoreRecipients,
+                conn,
+                &id,
+                NOW + 1,
+                "temporary launch refusal",
+            )
+            .await
         })
     })
     .await
@@ -1157,12 +1104,22 @@ async fn a_resume_hold_rests_on_its_head_and_leaves_the_job_alone() {
             assert_eq!(replacement.retry_not_before, Some(NOW + 400));
             assert_eq!(replacement.created_at, hold.created_at);
             assert_eq!(replacement.launch_backoff_until(), Some(NOW + 301));
-            assert!(!claim_supply_hold(&db, &replacement, NOW + 300)
-                .await
-                .unwrap());
-            assert!(claim_supply_hold(&db, &replacement, NOW + 301)
-                .await
-                .unwrap());
+            assert!(!claim_supply_hold(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &replacement,
+                NOW + 300
+            )
+            .await
+            .unwrap());
+            assert!(claim_supply_hold(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &replacement,
+                NOW + 301
+            )
+            .await
+            .unwrap());
         }
         db.execute(
             "DELETE FROM provider_limit_holds WHERE id='replacement'",
@@ -1271,11 +1228,27 @@ async fn transient_failures_keep_the_queue_and_history_without_a_terminal_gate()
     {
         let now = NOW + (index as i64) * 300;
         let hold = active_supply_hold(&db, "r").await.unwrap().unwrap();
-        assert!(claim_supply_hold(&db, &hold, now).await.unwrap());
+        assert!(claim_supply_hold(
+            &db,
+            std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+            &hold,
+            now
+        )
+        .await
+        .unwrap());
         let id = held.id.clone();
         db.write(move |conn| {
             let id = id.clone();
-            Box::pin(async move { restore_resume_claim_conn(conn, &id, now, cause).await })
+            Box::pin(async move {
+                restore_resume_claim_conn(
+                    &cairn_core::attention_host::CoreRecipients,
+                    conn,
+                    &id,
+                    now,
+                    cause,
+                )
+                .await
+            })
         })
         .await
         .unwrap();
@@ -1286,7 +1259,14 @@ async fn transient_failures_keep_the_queue_and_history_without_a_terminal_gate()
         assert_eq!(restored.retry_not_before, Some(now + 300));
         assert_eq!(restored.launch_backoff_until(), Some(now + 300));
         assert!(
-            !claim_supply_hold(&db, &hold, now + 299).await.unwrap(),
+            !claim_supply_hold(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &hold,
+                now + 299
+            )
+            .await
+            .unwrap(),
             "a stale release observation cannot bypass the durable backoff"
         );
         assert_eq!(restored.created_at, held.created_at);
@@ -1298,7 +1278,14 @@ async fn transient_failures_keep_the_queue_and_history_without_a_terminal_gate()
         assert_eq!(failures.last().unwrap()["retryable"], true);
     }
     let hold = active_supply_hold(&db, "r").await.unwrap().unwrap();
-    assert!(claim_supply_hold(&db, &hold, NOW + 900).await.unwrap());
+    assert!(claim_supply_hold(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &hold,
+        NOW + 900
+    )
+    .await
+    .unwrap());
 }
 
 #[tokio::test]
@@ -1308,7 +1295,14 @@ async fn a_terminal_session_gates_with_its_actual_cause() {
         .await
         .unwrap();
     db.execute_script("UPDATE jobs SET current_session_id='session' WHERE id='r'; UPDATE sessions SET status='closed',terminal_reason='node_removed' WHERE id='session';").await.unwrap();
-    assert!(claim_supply_hold(&db, &held, NOW).await.unwrap());
+    assert!(claim_supply_hold(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &held,
+        NOW
+    )
+    .await
+    .unwrap());
     assert!(restore_resume(&db, &held.id).await);
     let restored = active_supply_hold(&db, "r").await.unwrap().unwrap();
     assert_eq!(
@@ -1349,6 +1343,7 @@ async fn a_resolved_wait_with_an_unlaunched_successor_remains_retryable() {
     .unwrap();
     assert!(restore_provider_hold_after_admission_failure(
         &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
         "cold",
         NOW,
         "session memory temporarily unavailable"

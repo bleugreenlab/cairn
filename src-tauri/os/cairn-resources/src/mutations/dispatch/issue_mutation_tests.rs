@@ -6234,9 +6234,9 @@ async fn scratch_resource_reads_synced_bytes_without_opening_or_scheduling() {
 
 #[tokio::test]
 async fn live_wake_writes_wait_latch_deliver_and_cancel_across_reopen() {
-    use cairn_core::internal::orchestrator::wakes::{
-        self, live, measures, Containment, RunnerBoot,
-    };
+    use cairn_attention::wakes::measures;
+    use cairn_attention::wakes::rebuild::{Containment, RunnerBoot};
+    use cairn_core::internal::orchestrator::wakes::{self, live};
     use serde_json::json;
 
     use cairn_core_base::storage::RowExt;
@@ -6327,9 +6327,12 @@ async fn live_wake_writes_wait_latch_deliver_and_cancel_across_reopen() {
         .await
         .unwrap();
     assert_eq!(measures::next_measure_due(db).await.unwrap(), None);
-    assert!(!measures::fire_due_measures(&orch, BOOTED + LONG_SOAK * 2)
-        .await
-        .unwrap());
+    assert!(!measures::fire_due_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        BOOTED + LONG_SOAK * 2
+    )
+    .await
+    .unwrap());
     assert!(wakes::load_active_wake_schedules(db)
         .await
         .unwrap()
@@ -6401,12 +6404,18 @@ async fn live_wake_writes_wait_latch_deliver_and_cancel_across_reopen() {
         measures::next_measure_due(db).await.unwrap(),
         Some(BOOTED + LONG_SOAK)
     );
-    assert!(!measures::fire_due_measures(&orch, BOOTED + LONG_SOAK - 1)
-        .await
-        .unwrap());
-    measures::fire_due_measures(&orch, BOOTED + LONG_SOAK)
-        .await
-        .unwrap();
+    assert!(!measures::fire_due_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        BOOTED + LONG_SOAK - 1
+    )
+    .await
+    .unwrap());
+    measures::fire_due_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        BOOTED + LONG_SOAK,
+    )
+    .await
+    .unwrap();
     let measured = measures::list_wake_measures(db, "t-checks").await.unwrap();
     assert_eq!(measured.len(), 1);
     assert_eq!(measured[0].outcome.as_deref(), Some("rows"));

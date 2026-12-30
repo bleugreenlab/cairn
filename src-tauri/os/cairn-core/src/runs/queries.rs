@@ -1201,16 +1201,16 @@ fn arm_unreachable_provider_hold(
     reason: &str,
     now: i64,
 ) -> Result<(), String> {
-    let refused = crate::orchestrator::wakes::SupplyRefusal {
+    let refused = cairn_attention::wakes::provider_limits::SupplyRefusal {
         job_id: owed.job_id.clone(),
-        kind: crate::orchestrator::wakes::HoldKind::Resume,
+        kind: cairn_attention::wakes::provider_limits::HoldKind::Resume,
         backend: backend.to_string(),
         run_id: Some(owed.cut.ledger_run_id.clone()),
         turn_id: Some(owed.head_turn_id.clone()),
-        refusal: cairn_models::supply::CapacityRefusal {
+        refusal: cairn_models::types::supply::CapacityRefusal {
             subject: format!(
                 "{}{backend}",
-                crate::orchestrator::wakes::OUTAGE_SUBJECT_PREFIX
+                cairn_attention::wakes::provider_limits::OUTAGE_SUBJECT_PREFIX
             ),
             reason: reason.to_string(),
             retry_at: None,
@@ -1220,7 +1220,7 @@ fn arm_unreachable_provider_hold(
     };
     let db = orch.db.local.clone();
     cairn_core_base::storage::run_db_blocking(move || async move {
-        crate::orchestrator::wakes::arm_supply_hold(&db, refused)
+        cairn_attention::wakes::provider_limits::arm_supply_hold(&db, refused)
             .await
             .map(|_| ())
     })?;
@@ -1267,10 +1267,14 @@ fn resume_hold(
     let db = orch.db.local.clone();
     let job_id = job_id.to_string();
     cairn_core_base::storage::run_db_blocking(move || async move {
-        Ok(crate::orchestrator::wakes::active_supply_hold(&db, &job_id)
-            .await?
-            .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)
-            .map(|hold| hold.id))
+        Ok(
+            cairn_attention::wakes::provider_limits::active_supply_hold(&db, &job_id)
+                .await?
+                .filter(|hold| {
+                    hold.kind == cairn_attention::wakes::provider_limits::HoldKind::Resume
+                })
+                .map(|hold| hold.id),
+        )
     })
 }
 

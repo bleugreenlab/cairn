@@ -11,6 +11,7 @@ cairn-common = { path = "../cairn-common" }
 cairn-uri = { path = "../cairn-uri" }
 cairn-db = { path = "../cairn-db" }
 cairn-domain = { path = "../cairn-domain" }
+cairn-models-types = { path = "../cairn-models-types" }
 cairn-platform = { path = "../cairn-platform" }
 chrono = "0.4"
 futures-util = "0.3"

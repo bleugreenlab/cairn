@@ -415,8 +415,8 @@ async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
         .and_then(|s| s.source_ref.clone())
         .expect("process source ref");
 
-    let other = wakes::route_terminal_exit_async(
-        &orch,
+    let other = cairn_core_base::terminal_wakes::route_terminal_exit_async(
+        &cairn_core::attention_host::runtime(&orch),
         "run-1",
         "cairn://p/txw/9/1/builder/terminal/run-1",
         Some(0),
@@ -437,8 +437,8 @@ async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
         "a same-slug exit in another job must not consume this subscription"
     );
 
-    let mine = wakes::route_terminal_exit_async(
-        &orch,
+    let mine = cairn_core_base::terminal_wakes::route_terminal_exit_async(
+        &cairn_core::attention_host::runtime(&orch),
         "run-1",
         &uri_a,
         Some(0),
@@ -471,8 +471,8 @@ async fn output_phrase_subscription_is_woken_by_exit_before_phrase() {
             .unwrap();
     }
 
-    let action = wakes::route_terminal_exit_async(
-        &orch,
+    let action = cairn_core_base::terminal_wakes::route_terminal_exit_async(
+        &cairn_core::attention_host::runtime(&orch),
         "run-1",
         uri,
         Some(1),

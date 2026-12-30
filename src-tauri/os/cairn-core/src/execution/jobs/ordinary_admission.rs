@@ -313,7 +313,7 @@ fn hold_unserved_launch(
     run_id: &str,
     turn_id: &str,
     start_reason: &TurnStartReason,
-    refusal: &cairn_models::supply::CapacityRefusal,
+    refusal: &cairn_models::types::supply::CapacityRefusal,
     resume_json: Option<&str>,
 ) -> Result<(), String> {
     let owning = owning_db_for_job(orch, job_id)?;
@@ -350,9 +350,11 @@ fn held_launch_kind(
     owning: &std::sync::Arc<cairn_core_base::storage::LocalDb>,
     job_id: &str,
     start_reason: &TurnStartReason,
-) -> Result<Option<crate::orchestrator::wakes::HoldKind>, String> {
+) -> Result<Option<cairn_attention::wakes::provider_limits::HoldKind>, String> {
     if *start_reason != TurnStartReason::Initial {
-        return Ok(Some(crate::orchestrator::wakes::HoldKind::Resume));
+        return Ok(Some(
+            cairn_attention::wakes::provider_limits::HoldKind::Resume,
+        ));
     }
     let db = owning.clone();
     let job_id = job_id.to_string();
@@ -366,7 +368,7 @@ fn held_launch_kind(
         .map(|row| row.is_some())
         .map_err(|error| error.to_string())
     })?;
-    Ok(placed.then_some(crate::orchestrator::wakes::HoldKind::Launch))
+    Ok(placed.then_some(cairn_attention::wakes::provider_limits::HoldKind::Launch))
 }
 
 struct OrdinaryLaunchRef<'a> {
@@ -1031,10 +1033,10 @@ pub fn pin_shared_slot(
                 }
                 Err(error) => {
                     let reason = error.to_string();
-                    let refusal = cairn_models::supply::CapacityRefusal {
+                    let refusal = cairn_models::types::supply::CapacityRefusal {
                         subject: format!(
                             "{}{backend_id}/{key}",
-                            crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX
+                            cairn_attention::wakes::provider_limits::THREAD_OWNERSHIP_HOLD_PREFIX
                         ),
                         reason: reason.clone(),
                         retry_at: Some(
@@ -1196,17 +1198,17 @@ pub fn readmit(
         if held_launch_kind(owning, &snapshot.job_id, &snapshot.reason)?.is_none() {
             return park_prepared_launch(orch, lease, "pool_drift", reason, launch_guard);
         }
-        let refused = crate::orchestrator::wakes::SupplyRefusal {
+        let refused = cairn_attention::wakes::provider_limits::SupplyRefusal {
             job_id: snapshot.job_id.clone(),
             kind: if snapshot.reason == TurnStartReason::Initial {
-                crate::orchestrator::wakes::HoldKind::Launch
+                cairn_attention::wakes::provider_limits::HoldKind::Launch
             } else {
-                crate::orchestrator::wakes::HoldKind::Resume
+                cairn_attention::wakes::provider_limits::HoldKind::Resume
             },
             backend: backend_name.to_ascii_lowercase(),
             run_id: Some(snapshot.run_id.clone()),
             turn_id: Some(snapshot.turn_id.clone()),
-            refusal: cairn_models::supply::CapacityRefusal {
+            refusal: cairn_models::types::supply::CapacityRefusal {
                 subject: format!("{backend_name}/{}", snapshot.model),
                 reason: reason.into(),
                 retry_at: None,
@@ -1217,8 +1219,12 @@ pub fn readmit(
         let resume_json = snapshot.resume_json.clone();
         let owning = owning.clone();
         run_db(async move {
-            crate::orchestrator::wakes::arm_operator_supply_hold(&owning, refused, resume_json)
-                .await
+            cairn_attention::wakes::provider_limits::arm_operator_supply_hold(
+                &owning,
+                refused,
+                resume_json,
+            )
+            .await
         })?;
         return Err(reason.into());
     }
@@ -1676,8 +1682,8 @@ pub fn terminalize_failed_start(
             };
             let preserve_hold = preserve_run || !restores_hold;
             let held = !preserve_hold
-                && crate::orchestrator::wakes::restore_provider_hold_after_admission_failure(
-                    &owning, &turn_id, now, &error,
+                && cairn_attention::wakes::provider_limits::restore_provider_hold_after_admission_failure(
+                    &owning, std::sync::Arc::new(crate::attention_host::CoreRecipients), &turn_id, now, &error,
                 ).await?;
             handed_back.store(held, std::sync::atomic::Ordering::Release);
             let published_turn_id = turn_id.clone();
@@ -1689,24 +1695,23 @@ pub fn terminalize_failed_start(
                 let event = event.clone();
                 let kept = kept.clone();
                 Box::pin(async move {
-                    use crate::orchestrator::wakes as holds;
                     let hold = if preserve_hold {
                         None
                     } else {
-                        holds::active_supply_hold_conn(conn, &job_id)
+                        cairn_attention::wakes::provider_limits::active_supply_hold_conn(conn, &job_id)
                             .await?
                             .filter(|hold| {
                                 !held
                                     || (hold.turn_id.as_deref() == Some(turn_id.as_str())
                                         && hold.resume_gate.as_deref()
-                                            == Some(holds::RESUME_GATE_LAUNCH_FAILED))
+                                            == Some(cairn_attention::wakes::provider_limits::RESUME_GATE_LAUNCH_FAILED))
                             })
                     };
                     if let Some(hold) = hold {
-                        crate::orchestrator::wakes::record_supply_held_start_conn(
+                        cairn_attention::wakes::provider_limits::record_supply_held_start_conn(
                             conn,
                             &job_id,
-                            Some(crate::orchestrator::wakes::RefusedLaunch {
+                            Some(cairn_attention::wakes::provider_limits::RefusedLaunch {
                                 run_id: &run_id,
                                 turn_id: &turn_id,
                             }),
@@ -1959,11 +1964,10 @@ pub fn start_leased_inner(
                 kind,
                 Some(&snapshot.run_id),
                 Some(&snapshot.turn_id),
-                &cairn_models::supply::CapacityRefusal {
-                    subject: crate::orchestrator::wakes::integration_update_subject(&format!(
-                        "{backend_name}/{}",
-                        snapshot.model
-                    )),
+                &cairn_models::types::supply::CapacityRefusal {
+                    subject: cairn_attention::wakes::provider_limits::integration_update_subject(
+                        &format!("{backend_name}/{}", snapshot.model),
+                    ),
                     reason: reason.clone(),
                     retry_at: None,
                     retry_account: None,

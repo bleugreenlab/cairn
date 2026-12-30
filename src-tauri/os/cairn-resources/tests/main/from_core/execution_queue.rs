@@ -160,16 +160,16 @@ async fn stored_activity_tracks_the_rule_through_a_random_sequence_of_writes() {
             }
             4 => {
                 if next(2) == 0 {
-                    let _ = cairn_core::internal::orchestrator::wakes::arm_queue_hold(
+                    let _ = cairn_attention::wakes::provider_limits::arm_queue_hold(
                         &db,
                         &job,
-                        cairn_core::internal::orchestrator::wakes::HoldKind::Launch,
+                        cairn_attention::wakes::provider_limits::HoldKind::Launch,
                         None,
                         now,
                     )
                     .await;
                 } else {
-                    cairn_core::internal::orchestrator::wakes::cancel_provider_limit_holds_for_job(
+                    cairn_attention::wakes::provider_limits::cancel_provider_limit_holds_for_job(
                         &db, &job,
                     )
                     .await

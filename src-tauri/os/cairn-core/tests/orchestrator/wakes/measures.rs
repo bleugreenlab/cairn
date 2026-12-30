@@ -1,9 +1,9 @@
-use cairn_core::internal::orchestrator::wakes::measures::*;
-use cairn_core::internal::orchestrator::wakes::rebuild::unstamped_build_wait;
-use cairn_core::internal::orchestrator::wakes::rebuild::Containment;
-use cairn_core::internal::orchestrator::wakes::rebuild::RunnerBoot;
-use cairn_core::internal::orchestrator::wakes::rebuild::STAMPED_BOOT_SOURCE;
-use cairn_core::internal::orchestrator::wakes::rebuild::UNSTAMPED_BUILD_CAUSE;
+use cairn_attention::wakes::measures::*;
+use cairn_attention::wakes::rebuild::unstamped_build_wait;
+use cairn_attention::wakes::rebuild::Containment;
+use cairn_attention::wakes::rebuild::RunnerBoot;
+use cairn_attention::wakes::rebuild::STAMPED_BOOT_SOURCE;
+use cairn_attention::wakes::rebuild::UNSTAMPED_BUILD_CAUSE;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core_base::db::DbState;
@@ -66,9 +66,13 @@ async fn fixture(name: &str) -> (Arc<DbState>, String) {
 async fn filing_refuses_writes_and_statements_that_do_not_prepare() {
     let (db, _) = fixture("measure-validate.db").await;
     let orch = orchestrator_over(db);
-    validate_measure_sql(&orch, APP_DB_SOURCE, "SELECT count(*) FROM samples;")
-        .await
-        .unwrap();
+    validate_measure_sql(
+        &cairn_core::attention_host::measurements(&orch),
+        APP_DB_SOURCE,
+        "SELECT count(*) FROM samples;",
+    )
+    .await
+    .unwrap();
     for (sql, expected) in [
         ("DELETE FROM samples", "Unsupported SQL statement 'DELETE'"),
         (
@@ -78,18 +82,26 @@ async fn filing_refuses_writes_and_statements_that_do_not_prepare() {
         ("SELECT label FROM samples WHERE", "does not prepare"),
         ("SELECT * FROM no_such_table", "does not prepare"),
     ] {
-        let error = validate_measure_sql(&orch, APP_DB_SOURCE, sql)
-            .await
-            .unwrap_err();
+        let error = validate_measure_sql(
+            &cairn_core::attention_host::measurements(&orch),
+            APP_DB_SOURCE,
+            sql,
+        )
+        .await
+        .unwrap_err();
         assert!(error.message.contains(expected), "{sql}: {error}");
     }
     let missing = |sql: &'static str| {
         let orch = &orch;
         async move {
-            validate_measure_sql(orch, APP_DB_SOURCE, sql)
-                .await
-                .unwrap_err()
-                .missing
+            validate_measure_sql(
+                &cairn_core::attention_host::measurements(orch),
+                APP_DB_SOURCE,
+                sql,
+            )
+            .await
+            .unwrap_err()
+            .missing
         }
     };
     assert_eq!(
@@ -110,17 +122,33 @@ async fn filing_refuses_writes_and_statements_that_do_not_prepare() {
     assert_eq!(missing("DELETE FROM samples").await, None);
     let search = canonical_source("cairn:@/search", "p").unwrap();
     assert_eq!(search, "cairn://p/p/search");
-    validate_measure_sql(&orch, &search, "SELECT count(*) FROM documents")
-        .await
-        .unwrap();
-    validate_measure_sql(&orch, &search, "DELETE FROM documents")
-        .await
-        .unwrap_err();
+    validate_measure_sql(
+        &cairn_core::attention_host::measurements(&orch),
+        &search,
+        "SELECT count(*) FROM documents",
+    )
+    .await
+    .unwrap();
+    validate_measure_sql(
+        &cairn_core::attention_host::measurements(&orch),
+        &search,
+        "DELETE FROM documents",
+    )
+    .await
+    .unwrap_err();
     canonical_source("cairn:~/db", "p").unwrap_err();
-    assert!(validate_measure_issue(&orch, "cairn://p/p/7").await.is_ok());
-    validate_measure_issue(&orch, "cairn://p/p/8")
-        .await
-        .unwrap_err();
+    assert!(validate_measure_issue(
+        &cairn_core::attention_host::measurements(&orch),
+        "cairn://p/p/7"
+    )
+    .await
+    .is_ok());
+    validate_measure_issue(
+        &cairn_core::attention_host::measurements(&orch),
+        "cairn://p/p/8",
+    )
+    .await
+    .unwrap_err();
 }
 
 const MERGED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -185,7 +213,7 @@ impl MergePatch for OpenPatch {
 async fn file_on_open_issue(orch: &Orchestrator) -> WakeMeasure {
     let issue = "cairn://p/p/8";
     let deferred = validate_measure_filing(
-        orch,
+        &cairn_core::attention_host::measurements(orch),
         APP_DB_SOURCE,
         UNDEPLOYED_SQL,
         Some(issue),
@@ -200,7 +228,7 @@ async fn file_on_open_issue(orch: &Orchestrator) -> WakeMeasure {
         .describe()
         .contains("waiting for p/8 to merge and reach a build"));
     let typo = validate_measure_filing(
-        orch,
+        &cairn_core::attention_host::measurements(orch),
         APP_DB_SOURCE,
         "SELECT labell FROM samples",
         Some(issue),
@@ -236,9 +264,13 @@ async fn an_open_issue_measure_waits_for_merge_and_then_validates() {
     let (orch, _) = merged_fixture("measure-open-merge.db").await;
     let measure = file_on_open_issue(&orch).await;
     assert_eq!(
-        fire_wake_measure(&orch, &measure, measure.due_at)
-            .await
-            .unwrap(),
+        fire_wake_measure(
+            &cairn_core::attention_host::measurements(&orch),
+            &measure,
+            measure.due_at
+        )
+        .await
+        .unwrap(),
         MeasureFiring::Waiting,
     );
     orch.db
@@ -250,9 +282,13 @@ async fn an_open_issue_measure_waits_for_merge_and_then_validates() {
         )
         .await
         .unwrap();
-    let pass = validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
-        .await
-        .unwrap();
+    let pass = validate_pending_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        &boot(CONTAINING),
+        &Graph,
+    )
+    .await
+    .unwrap();
     assert_eq!(pass.validated, 1);
     assert_eq!(listed(&orch).await.validation, MeasureValidation::Validated);
     assert!(validation_pushes(&orch).await.is_empty());
@@ -271,7 +307,12 @@ async fn closing_an_open_issue_cancels_its_measure_once() {
         .await
         .unwrap();
     for _ in 0..2 {
-        settle_closed_issue(&orch, "cairn://p/p/8").await.unwrap();
+        settle_closed_issue(
+            &cairn_core::attention_host::measurements(&orch),
+            "cairn://p/p/8",
+        )
+        .await
+        .unwrap();
     }
     let state = describe_measure_state(&listed(&orch).await);
     assert!(
@@ -311,7 +352,11 @@ async fn live_measure_deadline_survives_reopen_and_never_relatches() {
     let orch = orchestrator_over(db);
     let live_at = boot(CONTAINING).booted_at;
     let measure = file_live(&orch, "cairn://p/p/7", 900).await;
-    assert!(!fire_due_measures(&orch, live_at).await.unwrap());
+    assert!(
+        !fire_due_measures(&cairn_core::attention_host::measurements(&orch), live_at)
+            .await
+            .unwrap()
+    );
     assert_eq!(listed(&orch).await.state, "pending");
     drop(orch);
 
@@ -349,9 +394,17 @@ async fn live_measure_deadline_survives_reopen_and_never_relatches() {
         )
         .await
         .unwrap();
-    assert!(!fire_due_measures(&orch, due_at - 1).await.unwrap());
+    assert!(
+        !fire_due_measures(&cairn_core::attention_host::measurements(&orch), due_at - 1)
+            .await
+            .unwrap()
+    );
     assert_eq!(listed(&orch).await.state, "pending");
-    assert!(!fire_due_measures(&orch, due_at).await.unwrap());
+    assert!(
+        !fire_due_measures(&cairn_core::attention_host::measurements(&orch), due_at)
+            .await
+            .unwrap()
+    );
     assert_eq!(listed(&orch).await.fired_at, Some(due_at));
     assert_eq!(next_measure_due(&orch.db.local).await.unwrap(), None);
 }
@@ -369,7 +422,12 @@ async fn closing_live_anchor_cancels_already_validated_measure_without_comment_i
         .await
         .unwrap();
     for _ in 0..2 {
-        settle_closed_issue(&orch, "cairn://p/p/8").await.unwrap();
+        settle_closed_issue(
+            &cairn_core::attention_host::measurements(&orch),
+            "cairn://p/p/8",
+        )
+        .await
+        .unwrap();
     }
     let saved = listed(&orch).await;
     assert_eq!(saved.validation, MeasureValidation::Validated);
@@ -419,7 +477,7 @@ async fn merged_fixture(name: &str) -> (Orchestrator, String) {
 
 async fn file_pending(orch: &Orchestrator) -> WakeMeasure {
     let deferred = validate_measure_filing(
-        orch,
+        &cairn_core::attention_host::measurements(orch),
         APP_DB_SOURCE,
         UNDEPLOYED_SQL,
         Some("cairn://p/p/7"),
@@ -487,9 +545,13 @@ async fn an_undeployed_issue_s_column_is_accepted_pending_and_validated_silently
         "pending, unvalidated until a build contains p/7"
     );
 
-    let pass = validate_pending_measures(&orch, &boot(OLDER), &Graph)
-        .await
-        .unwrap();
+    let pass = validate_pending_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        &boot(OLDER),
+        &Graph,
+    )
+    .await
+    .unwrap();
     assert_eq!(pass.waiting, 1, "{pass:?}");
     assert_eq!(listed(&orch).await.validation, MeasureValidation::Pending);
 
@@ -498,9 +560,13 @@ async fn an_undeployed_issue_s_column_is_accepted_pending_and_validated_silently
         .execute("ALTER TABLE samples ADD COLUMN done_at INTEGER", ())
         .await
         .unwrap();
-    let pass = validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
-        .await
-        .unwrap();
+    let pass = validate_pending_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        &boot(CONTAINING),
+        &Graph,
+    )
+    .await
+    .unwrap();
     assert_eq!(pass.validated, 1, "{pass:?}");
     let measure = listed(&orch).await;
     assert_eq!(measure.validation, MeasureValidation::Validated);
@@ -513,9 +579,13 @@ async fn a_pending_query_that_still_fails_at_its_boot_wakes_the_filer_once() {
     let (orch, _) = merged_fixture("measure-pending-fail.db").await;
     let measure = file_pending(&orch).await;
     for _ in 0..2 {
-        validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
-            .await
-            .unwrap();
+        validate_pending_measures(
+            &cairn_core::attention_host::measurements(&orch),
+            &boot(CONTAINING),
+            &Graph,
+        )
+        .await
+        .unwrap();
     }
     let pushes = validation_pushes(&orch).await;
     assert_eq!(pushes.len(), 1, "{pushes:?}");
@@ -543,7 +613,7 @@ async fn every_other_unprepared_query_is_refused_as_before() {
         let orch = &orch;
         async move {
             validate_measure_filing(
-                orch,
+                &cairn_core::attention_host::measurements(orch),
                 APP_DB_SOURCE,
                 sql,
                 issue,
@@ -585,7 +655,7 @@ async fn a_name_the_merged_issue_does_not_add_is_refused_with_the_nearest_existi
         let orch = &orch;
         async move {
             validate_measure_filing(
-                orch,
+                &cairn_core::attention_host::measurements(orch),
                 APP_DB_SOURCE,
                 sql,
                 Some("cairn://p/p/7"),
@@ -646,7 +716,7 @@ async fn an_unstamped_build_accepts_a_table_its_merged_issue_adds_pending() {
         let (orch, unstamped) = (&orch, &unstamped);
         async move {
             validate_measure_filing(
-                orch,
+                &cairn_core::attention_host::measurements(orch),
                 APP_DB_SOURCE,
                 sql,
                 Some(issue),
@@ -717,9 +787,13 @@ async fn an_unstamped_build_accepts_a_table_its_merged_issue_adds_pending() {
     );
 
     for still_waiting in [&unstamped, &boot(OLDER)] {
-        let pass = validate_pending_measures(&orch, still_waiting, &Graph)
-            .await
-            .unwrap();
+        let pass = validate_pending_measures(
+            &cairn_core::attention_host::measurements(&orch),
+            still_waiting,
+            &Graph,
+        )
+        .await
+        .unwrap();
         assert_eq!(pass.waiting, 1, "{pass:?}");
         assert_eq!(listed(&orch).await.validation, MeasureValidation::Pending);
     }
@@ -728,9 +802,13 @@ async fn an_unstamped_build_accepts_a_table_its_merged_issue_adds_pending() {
         .execute("CREATE TABLE widgets(id INTEGER PRIMARY KEY)", ())
         .await
         .unwrap();
-    let pass = validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
-        .await
-        .unwrap();
+    let pass = validate_pending_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        &boot(CONTAINING),
+        &Graph,
+    )
+    .await
+    .unwrap();
     assert_eq!(pass.validated, 1, "{pass:?}");
     assert_eq!(listed(&orch).await.validation, MeasureValidation::Validated);
 }
@@ -815,9 +893,13 @@ async fn validation_failure_for_a_different_live_target_has_no_wall_clock_deadli
     )
     .await
     .unwrap();
-    validate_pending_measures(&orch, &boot(CONTAINING), &Graph)
-        .await
-        .unwrap();
+    validate_pending_measures(
+        &cairn_core::attention_host::measurements(&orch),
+        &boot(CONTAINING),
+        &Graph,
+    )
+    .await
+    .unwrap();
     let pushes = validation_pushes(&orch).await;
     assert_eq!(pushes.len(), 1);
     assert!(pushes[0].contains("contains p/7 now"), "{pushes:?}");

@@ -28,7 +28,7 @@ use cairn_core::internal::resource_support::values::RenderedResource;
 use cairn_core::threads::namespace::{SqlScope, SqlSource};
 use cairn_core_base::storage::DbResult;
 use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
-use cairn_core_base::threads::db_schema::quote_identifier;
+use cairn_db::storage::census::quote_identifier;
 
 const CELL_MAX_CHARS: usize = 120;
 

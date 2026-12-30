@@ -2999,7 +2999,7 @@ async fn a_message_on_a_connection_another_session_broke_stays_queued() {
 }
 #[tokio::test]
 async fn a_resume_released_from_a_queue_hold_is_retried_only_when_it_was_refused() {
-    use cairn_core::internal::orchestrator::wakes::{active_supply_hold, arm_queue_hold, HoldKind};
+    use cairn_attention::wakes::provider_limits::{active_supply_hold, arm_queue_hold, HoldKind};
     for (replies, sends, state) in [
         (vec![turn_start_refusal()], 2, "running"),
         (vec![Err("the reply was lost".into())], 1, "failed"),
@@ -3065,8 +3065,8 @@ async fn a_resume_released_from_a_queue_hold_is_retried_only_when_it_was_refused
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_start_that_reached_the_provider_fails_once_and_never_replays_its_hold() {
+    use cairn_attention::wakes::provider_limits::{active_supply_hold, arm_queue_hold, HoldKind};
     use cairn_core::internal::backends::start_attempt::{StartAttempt, StartPhase};
-    use cairn_core::internal::orchestrator::wakes::{active_supply_hold, arm_queue_hold, HoldKind};
     for (input_refused, unreadable, unwritable) in [
         (true, false, false),
         (false, false, false),

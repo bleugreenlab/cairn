@@ -1,9 +1,8 @@
-use crate::messages::queued::DeliveryUrgency;
-use crate::orchestrator::Orchestrator;
-pub use cairn_core_base::execution_outputs::RetainedNotice;
-
-use super::routing::{route_wake, route_wake_sync};
-use super::types::*;
+use crate::execution_outputs::RetainedNotice;
+use cairn_attention::runtime::AttentionRuntime;
+use cairn_attention::wakes::types::*;
+use cairn_attention::wakes::{route_wake, route_wake_sync};
+use cairn_domain::DeliveryUrgency;
 
 fn fmt_runtime(secs: i64) -> String {
     let s = secs.max(0);
@@ -116,7 +115,7 @@ pub fn terminal_exit_event_for_test(
 
 #[allow(clippy::too_many_arguments)]
 pub fn route_terminal_exit(
-    orch: &Orchestrator,
+    runtime: &AttentionRuntime,
     slug: &str,
     terminal_uri: &str,
     exit_code: Option<i32>,
@@ -126,7 +125,7 @@ pub fn route_terminal_exit(
     retained: Option<&RetainedNotice>,
 ) -> Result<WakeRouteAction, String> {
     route_wake_sync(
-        orch,
+        runtime,
         terminal_exit_event(
             slug,
             terminal_uri,
@@ -142,7 +141,7 @@ pub fn route_terminal_exit(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn route_terminal_exit_async(
-    orch: &Orchestrator,
+    runtime: &AttentionRuntime,
     slug: &str,
     terminal_uri: &str,
     exit_code: Option<i32>,
@@ -152,7 +151,7 @@ pub async fn route_terminal_exit_async(
     retained: Option<&RetainedNotice>,
 ) -> Result<WakeRouteAction, String> {
     route_terminal_exit_at(
-        orch,
+        runtime,
         slug,
         terminal_uri,
         exit_code,
@@ -167,7 +166,7 @@ pub async fn route_terminal_exit_async(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn route_terminal_exit_at(
-    orch: &Orchestrator,
+    runtime: &AttentionRuntime,
     slug: &str,
     terminal_uri: &str,
     exit_code: Option<i32>,
@@ -178,7 +177,7 @@ pub async fn route_terminal_exit_at(
     urgency: DeliveryUrgency,
 ) -> Result<WakeRouteAction, String> {
     route_wake(
-        orch,
+        runtime,
         terminal_exit_event(
             slug,
             terminal_uri,
@@ -193,7 +192,7 @@ pub async fn route_terminal_exit_at(
     .await
 }
 
-pub(crate) fn format_terminal_output_message(
+fn format_terminal_output_message(
     slug: &str,
     detail_uri: &str,
     phrase: &str,
@@ -238,7 +237,7 @@ fn terminal_output_event(
 }
 
 fn route_terminal_output(
-    orch: &Orchestrator,
+    runtime: &AttentionRuntime,
     subscriber_job_id: &str,
     subscription_id: &str,
     slug: &str,
@@ -247,7 +246,7 @@ fn route_terminal_output(
     excerpt: Option<&str>,
 ) -> Result<WakeRouteAction, String> {
     route_wake_sync(
-        orch,
+        runtime,
         terminal_output_event(
             subscriber_job_id,
             subscription_id,
@@ -260,7 +259,7 @@ fn route_terminal_output(
 }
 
 pub async fn route_terminal_output_async(
-    orch: &Orchestrator,
+    runtime: &AttentionRuntime,
     subscriber_job_id: &str,
     subscription_id: &str,
     slug: &str,
@@ -269,7 +268,7 @@ pub async fn route_terminal_output_async(
     excerpt: Option<&str>,
 ) -> Result<WakeRouteAction, String> {
     route_wake(
-        orch,
+        runtime,
         terminal_output_event(
             subscriber_job_id,
             subscription_id,
@@ -287,10 +286,8 @@ fn terminal_slug_from_uri(uri: &str) -> &str {
 }
 
 pub fn scan_and_route_terminal_output(
-    orch: &Orchestrator,
-    watchers: &std::sync::Arc<
-        std::sync::Mutex<Vec<cairn_core_base::services::TerminalOutputWatcher>>,
-    >,
+    runtime: &AttentionRuntime,
+    watchers: &std::sync::Arc<std::sync::Mutex<Vec<crate::services::TerminalOutputWatcher>>>,
     data: &str,
 ) {
     // WHY: Wake routing must not run under the terminal watcher mutex.
@@ -303,8 +300,7 @@ pub fn scan_and_route_terminal_output(
         }
         let mut matched = Vec::new();
         guard.retain_mut(|watcher| {
-            let scan =
-                cairn_core_base::services::scan_for_phrase(&watcher.carry, data, &watcher.phrase);
+            let scan = crate::services::scan_for_phrase(&watcher.carry, data, &watcher.phrase);
             match scan.matched_excerpt {
                 Some(excerpt) => {
                     matched.push((
@@ -327,7 +323,7 @@ pub fn scan_and_route_terminal_output(
     for (job_id, subscription_id, terminal_uri, phrase, excerpt) in matched {
         let slug = terminal_slug_from_uri(&terminal_uri);
         if let Err(error) = route_terminal_output(
-            orch,
+            runtime,
             &job_id,
             &subscription_id,
             slug,

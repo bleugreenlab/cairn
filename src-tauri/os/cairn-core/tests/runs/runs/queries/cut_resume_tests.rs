@@ -505,7 +505,7 @@ async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change()
         "credentials do not say the provider answers"
     );
     let mut holds: Vec<_> =
-        cairn_core::internal::orchestrator::wakes::load_active_provider_limit_holds(&db)
+        cairn_attention::wakes::provider_limits::load_active_provider_limit_holds(&db)
             .await
             .unwrap()
             .into_iter()
@@ -513,7 +513,7 @@ async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change()
             .collect();
     assert_eq!(holds.len(), 2);
     holds.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-    let due = BOOT_AT + cairn_core::internal::orchestrator::wakes::SUPPLY_RECHECK_SECS + 1;
+    let due = BOOT_AT + cairn_attention::wakes::provider_limits::SUPPLY_RECHECK_SECS + 1;
     assert!(
         !cairn_core::internal::orchestrator::wakes::resolve_provider_limit_hold(
             &orch, &holds[1], due

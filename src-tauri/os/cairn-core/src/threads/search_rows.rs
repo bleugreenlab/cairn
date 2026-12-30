@@ -10,7 +10,7 @@ use crate::resource_support::sql_rows::load_shape;
 use crate::resource_support::sql_rows::pk_segment;
 use crate::threads::db_store::ThreadStore;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
-use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
+use cairn_db::storage::census::{quote_identifier, CATALOG_TABLE_PREDICATE};
 
 const KEY_CHUNK: usize = 500;
 

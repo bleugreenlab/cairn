@@ -170,7 +170,7 @@ pub(super) async fn dispatch(
                         )
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                        wakes::metrics::scheduler_wake().notify_one();
+                        cairn_attention::wakes::metrics::scheduler_wake().notify_one();
                         format!(
                             "Scheduled one reminder {timing}: {reason} (id {})",
                             created.id
@@ -219,7 +219,8 @@ pub(super) async fn dispatch(
                         format!("A measurement belongs to a durable thread home: {error}"),
                     )
                 })?;
-                use cairn_core::internal::orchestrator::wakes::{self, measures};
+                use cairn_attention::wakes::measures;
+                use cairn_core::internal::orchestrator::wakes::{self};
                 let live = match &parsed.live {
                     Some(live) => {
                         let clause = wakes::live::resolve_target(orch, &live.contains, project)
@@ -274,7 +275,7 @@ pub(super) async fn dispatch(
                         }
                     }
                     .map_err(|error| build_failure(index, item, error))?;
-                    wakes::metrics::scheduler_wake().notify_one();
+                    cairn_attention::wakes::metrics::scheduler_wake().notify_one();
                     format!(
                         "Scheduled measurement {id} {due}: {reason} — runs on {source} and wakes this thread with the result{issue}; cancel with delete {{unsubscribe:{{kind:\"measure\",ref:\"{id}\"}}}}.{pending}",
                         id = created.id,
@@ -672,7 +673,7 @@ pub(super) async fn dispatch(
                             .await
                         }
                         HomeWakeKind::Measure => {
-                            cairn_core::internal::orchestrator::wakes::measures::delete_wake_measure(
+                            cairn_attention::wakes::measures::delete_wake_measure(
                                 db.as_ref(),
                                 &thread_id,
                                 &wake_id,
@@ -1068,9 +1069,9 @@ async fn normalize_rebuild_filter(
         return Ok(filter);
     }
     let raw = rebuild_contains(index, item, &filter)?;
-    let clause = cairn_core::internal::orchestrator::wakes::address_rebuild_clause(
-        orch,
-        &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
+    let clause = cairn_attention::wakes::rebuild::address_rebuild_clause(
+        &cairn_core::attention_host::measurements(orch),
+        &cairn_core::attention_host::StoreContainment::new(orch),
         job_id,
         raw,
         project,
@@ -1084,7 +1085,7 @@ async fn normalize_rebuild_filter(
             .map_err(|error| build_failure(index, item, error))?,
     );
     filter.fact_kinds = Some(vec![
-        cairn_core::internal::orchestrator::wakes::RUNNER_BOOTED.to_string(),
+        cairn_attention::wakes::rebuild::RUNNER_BOOTED.to_string()
     ]);
     Ok(filter)
 }
@@ -1094,7 +1095,7 @@ fn rebuild_contains<'a>(
     item: &ChangeItem,
     filter: &'a WakeFilterPayload,
 ) -> ResourceMutationResult<&'a str> {
-    use cairn_core::internal::orchestrator::wakes::REBUILD_CONTAINS_FORMS;
+    use cairn_attention::wakes::rebuild::REBUILD_CONTAINS_FORMS;
     if filter.reference.is_some() {
         return Err(build_failure(
             index,
@@ -1122,16 +1123,13 @@ async fn subscribe_rebuild_wake(
     dry_run: bool,
     project: &str,
 ) -> ResourceMutationResult<String> {
-    use cairn_core::internal::orchestrator::wakes::StoreContainment;
+    use cairn_core::attention_host::StoreContainment;
     let raw = rebuild_contains(index, item, filter)?;
     let containment = StoreContainment::new(orch);
-    let (clause, adjustment) = cairn_core::internal::orchestrator::wakes::resolve_rebuild_clause(
-        &containment,
-        raw,
-        project,
-    )
-    .await
-    .map_err(|error| build_failure(index, item, error))?;
+    let (clause, adjustment) =
+        cairn_attention::wakes::rebuild::resolve_rebuild_clause(&containment, raw, project)
+            .await
+            .map_err(|error| build_failure(index, item, error))?;
     let adjustments: Vec<_> = adjustment.into_iter().collect();
     if dry_run {
         return Ok(cairn_common::adjustment::with_summary(
@@ -1142,12 +1140,12 @@ async fn subscribe_rebuild_wake(
             &adjustments,
         ));
     }
-    let outcome = cairn_core::internal::orchestrator::wakes::subscribe_rebuild_once(
-        orch,
+    let outcome = cairn_attention::wakes::rebuild::subscribe_rebuild_once(
+        &cairn_core::attention_host::measurements(orch),
         job_id,
         &clause,
         created_by,
-        cairn_core::internal::orchestrator::wakes::current_boot(),
+        cairn_attention::wakes::rebuild::current_boot(),
         &containment,
     )
     .await
@@ -1299,9 +1297,8 @@ fn parse_measure_create(
         at: text("at")?,
         after: text("in")?,
         sql: required("sql")?,
-        source: text("source")?.unwrap_or_else(|| {
-            cairn_core::internal::orchestrator::wakes::measures::APP_DB_SOURCE.to_string()
-        }),
+        source: text("source")?
+            .unwrap_or_else(|| cairn_attention::wakes::measures::APP_DB_SOURCE.to_string()),
         reason: required("reason")?,
         issue,
         live,
@@ -1315,10 +1312,10 @@ async fn resolve_measure(
     parsed: MeasureCreate,
     project: &str,
 ) -> ResourceMutationResult<(
-    cairn_core::internal::orchestrator::wakes::measures::MeasureSpec,
-    Option<cairn_core::internal::orchestrator::wakes::measures::DeferredValidation>,
+    cairn_attention::wakes::measures::MeasureSpec,
+    Option<cairn_attention::wakes::measures::DeferredValidation>,
 )> {
-    use cairn_core::internal::orchestrator::wakes::measures;
+    use cairn_attention::wakes::measures;
     let fail = |error: String| build_failure(index, item, error);
     let due_at = if parsed.live.is_some() {
         0
@@ -1333,20 +1330,23 @@ async fn resolve_measure(
     let source = measures::canonical_source(&parsed.source, project).map_err(fail)?;
     let issue_uri = match parsed.issue.as_deref() {
         Some(issue) => Some(
-            measures::validate_measure_issue(orch, issue)
-                .await
-                .map_err(fail)?,
+            measures::validate_measure_issue(
+                &cairn_core::attention_host::measurements(orch),
+                issue,
+            )
+            .await
+            .map_err(fail)?,
         ),
         None => None,
     };
     let deferred = measures::validate_measure_filing(
-        orch,
+        &cairn_core::attention_host::measurements(orch),
         &source,
         &parsed.sql,
         issue_uri.as_deref(),
-        cairn_core::internal::orchestrator::wakes::current_boot(),
-        &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
-        &measures::StoreMergePatch::new(orch),
+        cairn_attention::wakes::rebuild::current_boot(),
+        &cairn_core::attention_host::StoreContainment::new(orch),
+        &cairn_core::attention_host::StoreMergePatch::new(orch),
     )
     .await
     .map_err(fail)?;
@@ -1414,8 +1414,7 @@ fn parse_live_timing(
         build_failure(index, item, format!("invalid live wake duration: {error}"))
     })?;
     let seconds = millis.div_ceil(1_000);
-    if seconds > cairn_core::internal::orchestrator::wakes::measures::MAX_MEASURE_DELAY_SECS as u64
-    {
+    if seconds > cairn_attention::wakes::measures::MAX_MEASURE_DELAY_SECS as u64 {
         return Err(fail("live wake soak must be at most 180d"));
     }
     Ok(Some(LiveTiming {

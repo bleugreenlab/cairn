@@ -1,9 +1,10 @@
-use super::measures::{issue_deployment, IssueDeployment};
-use super::rebuild::{
-    boot_containment, issue_exists, resolve_rebuild_clause, BootContainment, Containment,
-    RebuildClause, RebuildTarget, RunnerBoot, StoreContainment,
-};
+use crate::attention_host::StoreContainment;
 use crate::orchestrator::Orchestrator;
+use cairn_attention::wakes::measures::{issue_deployment, IssueDeployment};
+use cairn_attention::wakes::rebuild::{
+    boot_containment, issue_exists, resolve_rebuild_clause, BootContainment, Containment,
+    RebuildClause, RebuildTarget, RunnerBoot,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ pub async fn resolve_target(
 ) -> Result<RebuildClause, String> {
     let (clause, _) = resolve_rebuild_clause(&StoreContainment::new(orch), raw, project).await?;
     if let RebuildTarget::Issue { project, number } = &clause.target {
-        if !issue_exists(orch, project, *number).await? {
+        if !issue_exists(&crate::attention_host::measurements(orch), project, *number).await? {
             return Err(format!("{} does not exist", clause.target));
         }
     }
@@ -38,7 +39,14 @@ pub async fn resolve_start(
 ) -> Result<LiveStart, String> {
     match &target.target {
         RebuildTarget::Issue { .. } => {
-            match issue_deployment(orch, &target.target.canonical(), boot, containment).await? {
+            match issue_deployment(
+                &crate::attention_host::measurements(orch),
+                &target.target.canonical(),
+                boot,
+                containment,
+            )
+            .await?
+            {
                 IssueDeployment::Closed(reason) => Ok(LiveStart::Closed(reason)),
                 IssueDeployment::Deployed => Ok(boot
                     .map(|boot| LiveStart::Live(boot.booted_at))
@@ -61,14 +69,15 @@ pub async fn resolve_start(
 
 #[derive(Default)]
 struct PendingWakes {
-    measures: Vec<super::measures::WakeMeasure>,
+    measures: Vec<cairn_attention::wakes::measures::WakeMeasure>,
     schedules: Vec<super::schedules::WakeSchedule>,
 }
 
 type TargetKey = (String, String);
 
 async fn pending_wakes(orch: &Orchestrator) -> Result<BTreeMap<TargetKey, PendingWakes>, String> {
-    use super::{measures, schedules};
+    use super::schedules;
+    use cairn_attention::wakes::measures;
     let db = &orch.db.local;
     let mut targets = BTreeMap::<_, PendingWakes>::new();
     for measure in measures::pending_live_measures(db).await? {
@@ -94,14 +103,20 @@ async fn pending_wakes(orch: &Orchestrator) -> Result<BTreeMap<TargetKey, Pendin
 
 impl PendingWakes {
     async fn apply(self, orch: &Orchestrator, start: LiveStart) -> bool {
-        use super::{measures, schedules};
+        use super::schedules;
+        use cairn_attention::wakes::measures;
         let db = &orch.db.local;
         let mut changed = false;
         for measure in self.measures {
             let result = match &start {
                 LiveStart::Live(at) => measures::latch_live_measure(db, &measure.id, *at).await,
                 LiveStart::Closed(reason) => {
-                    measures::cancel_live_measure(orch, &measure, reason).await
+                    measures::cancel_live_measure(
+                        &crate::attention_host::measurements(orch),
+                        &measure,
+                        reason,
+                    )
+                    .await
                 }
                 LiveStart::Waiting => continue,
             };
@@ -301,12 +316,12 @@ impl LiveWakeResolver {
                 let changed = slot.settled;
                 drop(slot);
                 if changed {
-                    super::metrics::scheduler_wake().notify_one();
+                    cairn_attention::wakes::metrics::scheduler_wake().notify_one();
                 }
             });
         }
         if cancelled {
-            super::metrics::scheduler_wake().notify_one();
+            cairn_attention::wakes::metrics::scheduler_wake().notify_one();
         }
         Ok(())
     }

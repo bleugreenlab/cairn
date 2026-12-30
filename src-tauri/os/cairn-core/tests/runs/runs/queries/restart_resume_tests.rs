@@ -2633,7 +2633,7 @@ async fn only_the_stranded_sweeps_own_job_is_left_out_of_the_rederivation() {
         "js",
         "turn-js",
         "terminalized",
-        Some(cairn_core::internal::orchestrator::lifecycle::watchdog_recovery::ALREADY_TERMINAL_RECONCILED_REASON),
+        Some(cairn_domain::ALREADY_TERMINAL_RECONCILED_REASON),
         1,
     )
     .await;

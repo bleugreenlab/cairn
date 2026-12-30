@@ -2,7 +2,6 @@
 pub mod backend_impl;
 
 #[doc(hidden)]
-pub const THREAD_OWNERSHIP_HOLD_PREFIX: &str = "codex/thread ownership/";
 #[doc(hidden)]
 pub use backend_impl::Reattached;
 pub(crate) use backend_impl::{

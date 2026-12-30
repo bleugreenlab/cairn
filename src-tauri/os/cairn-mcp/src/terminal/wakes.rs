@@ -70,8 +70,8 @@ pub(crate) async fn reconcile_terminal_exit_wake(
         Some(row) => retained_notice(orch, row.terminal_id.as_deref(), None).await,
         None => retained_notice(orch, None, Some(uri)).await,
     };
-    cairn_core::internal::orchestrator::wakes::route_terminal_exit_at(
-        orch,
+    cairn_core_base::terminal_wakes::route_terminal_exit_at(
+        &cairn_core::attention_host::runtime(orch),
         &slug,
         uri,
         row.as_ref().and_then(|row| row.exit_code),
@@ -208,8 +208,8 @@ pub async fn subscribe_terminal_exit_wake_once(
             terminal_runtime_secs(exit_row.created_at, Some(exited), exit_row.lost_at, 0)
         });
         let retained = retained_notice(orch, exit_row.terminal_id.as_deref(), None).await;
-        cairn_core::internal::orchestrator::wakes::route_terminal_exit_async(
-            orch,
+        cairn_core_base::terminal_wakes::route_terminal_exit_async(
+            &cairn_core::attention_host::runtime(orch),
             slug,
             uri,
             exit_row.exit_code,
@@ -260,8 +260,8 @@ pub async fn subscribe_terminal_output_wake_once(
             terminal_runtime_secs(exit_row.created_at, Some(exited), exit_row.lost_at, 0)
         });
         let retained = retained_notice(orch, exit_row.terminal_id.as_deref(), None).await;
-        cairn_core::internal::orchestrator::wakes::route_terminal_exit_async(
-            orch,
+        cairn_core_base::terminal_wakes::route_terminal_exit_async(
+            &cairn_core::attention_host::runtime(orch),
             slug,
             uri,
             exit_row.exit_code,
@@ -278,8 +278,8 @@ pub async fn subscribe_terminal_output_wake_once(
     if let Some(session_id) = live_session_id {
         match register_terminal_output_watcher(orch, session_id, &sub.id, job_id, phrase, uri) {
             OutputWatchRegistration::AlreadyPresent { excerpt } => {
-                cairn_core::internal::orchestrator::wakes::route_terminal_output_async(
-                    orch,
+                cairn_core_base::terminal_wakes::route_terminal_output_async(
+                    &cairn_core::attention_host::runtime(orch),
                     job_id,
                     &sub.id,
                     slug,

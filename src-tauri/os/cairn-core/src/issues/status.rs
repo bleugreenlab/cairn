@@ -894,12 +894,15 @@ fn resolve_terminal_locked_recording<'a>(
         }
         orch.invalidate_sidebar_active_issues();
         if !criteria_nudges.is_empty() {
-            crate::orchestrator::wakes::metrics::nudge_all(orch, criteria_nudges);
+            cairn_attention::wakes::metrics::nudge_all(
+                &crate::attention_host::measurements(orch),
+                criteria_nudges,
+            );
         }
         match crate::orchestrator::wakes::hand_off_child_attention(owning_db, issue_id).await {
             Ok(handoff) => {
-                crate::orchestrator::wakes::metrics::nudge_all(
-                    orch,
+                cairn_attention::wakes::metrics::nudge_all(
+                    &crate::attention_host::measurements(orch),
                     handoff
                         .woken
                         .into_iter()
@@ -1090,10 +1093,13 @@ async fn issue_uri_of(db: &LocalDb, issue_id: &str) -> String {
 }
 
 async fn settle_measures(orch: &Orchestrator, resolution: Resolution, issue_uri: &str) {
-    crate::orchestrator::wakes::metrics::wake_scheduler();
+    cairn_attention::wakes::metrics::wake_scheduler();
     if resolution != Resolution::Merged {
-        if let Err(error) =
-            crate::orchestrator::wakes::measures::settle_closed_issue(orch, issue_uri).await
+        if let Err(error) = cairn_attention::wakes::measures::settle_closed_issue(
+            &crate::attention_host::measurements(orch),
+            issue_uri,
+        )
+        .await
         {
             log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
         }

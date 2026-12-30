@@ -1,19 +1,10 @@
 use cairn_db::turso::params;
-use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::Orchestrator;
+use cairn_attention::wakes::rebuild::{notice_identity, BuildChange};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 const RECENT_SECONDS: i64 = 48 * 60 * 60;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildChange {
-    pub from_version: String,
-    pub from_build_id: String,
-    pub to_version: String,
-    pub to_build_id: String,
-    pub booted_at: i64,
-}
 
 pub async fn record_boot(
     db: &LocalDb,
@@ -128,13 +119,6 @@ async fn active_projects(db: &LocalDb, cutoff: i64) -> DbResult<Vec<(String, Str
 pub struct Announced {
     pub minted: usize,
     pub failures: usize,
-}
-
-pub fn notice_identity(change: &BuildChange, project_id: &str) -> String {
-    format!(
-        "build-change:{}:{}:{project_id}",
-        change.from_build_id, change.to_build_id
-    )
 }
 
 pub async fn announce_project(

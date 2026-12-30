@@ -489,14 +489,14 @@ pub fn hold_at_capacity(
     if !orch.process_state.is_turn_owner_current(owner) {
         return CapacityHoldOutcome::StaleOwner;
     }
-    let refusal = cairn_models::supply::CapacityRefusal {
+    let refusal = cairn_models::types::supply::CapacityRefusal {
         subject: "the selected Codex model".to_string(),
         reason: "The selected Codex model remained at capacity after three automatic retries"
             .to_string(),
         retry_at: None,
         retry_account: None,
     };
-    let observation = crate::orchestrator::wakes::ProviderLimitObservation {
+    let observation = cairn_attention::wakes::provider_limits::ProviderLimitObservation {
         job_id: target.job_id.clone(),
         run_id: run_id.to_string(),
         turn_id: target.cairn_turn_id.clone(),

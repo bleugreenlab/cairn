@@ -8,11 +8,10 @@ use cairn_config::allotment::{
     model_ref, AllotmentEntry, BandSource, Candidate, ExpandedAllotment, ModelsConfig,
 };
 use cairn_models::interface::{BenchmarkPlacement, Catalog, CatalogProvider};
-use cairn_models::supply::{
-    self, BandCandidate, CapacityRefusal, Shortfall, SupplyAccount, SupplyInputs,
-};
+use cairn_models::supply::{self, BandCandidate, SupplyAccount, SupplyInputs};
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::types::supply::EffectiveCost;
+use cairn_models::types::supply::{CapacityRefusal, Shortfall};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{ModelSelection, RuntimeExtras};
