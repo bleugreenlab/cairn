@@ -479,7 +479,7 @@ async fn unaddressed_text_section(orch: &Orchestrator) -> String {
         },
     };
     format!(
-        "\n## Inbound text\n\nStart a message with `@project/thread` or `@project/parent/child` to send it directly to an open thread, even when replying. Without a thread address, a native reply goes to the sender of the message it replies to. Other text goes to the last agent that sent a message on that transport. With no send history, it goes to the configured default project's oldest open thread, or the operator gets a notice.\n\n- fallback thread: {fallback}\n- default project: {DEFAULT_PROJECT_HOW}\n"
+        "\n## Inbound text\n\nStart a message with `@project` to send it to that project's root thread, or with `@project/thread` or `@project/parent/child` to send it to another open thread, even when replying. Without such an address, a native reply goes to the sender of the message it replies to. Other text goes to the last agent that sent a message on that transport. With no send history, it goes to the configured default project's oldest open thread, or the operator gets a notice.\n\n- fallback thread: {fallback}\n- default project: {DEFAULT_PROJECT_HOW}\n"
     )
 }
 
@@ -2105,7 +2105,9 @@ mod tests {
         let request = operator_request("read_batch");
         let open = render_channels(&orch, &request, &[]).await.unwrap();
         assert!(
-            open.contains("Start a message with `@project/thread` or `@project/parent/child`"),
+            open.contains(
+                "Start a message with `@project` to send it to that project's root thread, or with `@project/thread` or `@project/parent/child`"
+            ),
             "{open}"
         );
         assert!(open.contains("a native reply goes to the sender"), "{open}");
