@@ -33,7 +33,7 @@ impl<'a> CommitResolver<'a> {
 }
 
 fn git_stdout(git_dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    let output = cairn_common::git_command::git()
         .current_dir(git_dir)
         .args(args)
         .output()

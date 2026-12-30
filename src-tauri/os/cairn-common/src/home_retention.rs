@@ -633,6 +633,15 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         },
     ),
     dir(
+        "toolchain-probe",
+        "cairn-checkenv version probes on a dedicated host",
+        "devops",
+        Lifecycle {
+            keyed_on: "one version probe",
+            enforcer: "cairn-checkenv removes the folder after the probe",
+        },
+    ),
+    dir(
         "uv-cache",
         "cairn-platform uv_cache_dir",
         "devops",

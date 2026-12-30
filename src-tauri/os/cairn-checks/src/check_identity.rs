@@ -247,9 +247,10 @@ pub fn content_identity(
         field(&mut hasher, "full-command");
         field(&mut hasher, full_command);
     }
-    if !check.tree.is_full() {
+    let tree = crate::inputs::tree_in_force(check);
+    if !tree.is_full() {
         field(&mut hasher, "tree");
-        field(&mut hasher, check.tree.as_str());
+        field(&mut hasher, tree.as_str());
     }
     if check.fixes {
         field(&mut hasher, "fixes");

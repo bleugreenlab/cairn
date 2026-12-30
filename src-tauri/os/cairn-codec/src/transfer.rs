@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -664,7 +664,7 @@ pub fn build_bounded_packs(
         args.extend(haves.iter().map(String::as_str));
     }
     let git_command = |args: &[&str]| {
-        let mut command = cairn_common::spawn::command("git");
+        let mut command = cairn_common::git_command::git();
         command.current_dir(repository).args(args);
         command
     };
@@ -842,7 +842,7 @@ fn build_candidate_pack(
         }
         input.push('\n');
     }
-    let mut command = cairn_common::spawn::command("git");
+    let mut command = cairn_common::git_command::git();
     command.current_dir(repository).args([
         "pack-objects",
         "--quiet",
@@ -891,7 +891,7 @@ pub fn prove_commit_closure(
     }
     let listed = plumbing_repo.path().join("closure");
     let walk = |stop_points: &[String]| {
-        let mut command = cairn_common::spawn::command("git");
+        let mut command = cairn_common::git_command::git();
         command
             .args(["rev-list", "--objects", "--missing=print", commit])
             .envs(env.iter().cloned());
@@ -1164,7 +1164,7 @@ const TRANSPORT_DELTA_DEPTH: &str = "--depth=50";
 fn build_pack_from_oids(repository: &Path, object_ids: &str) -> Result<ExecutionPack, String> {
     let scratch = pack_scratch_dir(repository)?;
     let base = scratch.path().join("range");
-    let mut child = cairn_common::spawn::command("git")
+    let mut child = cairn_common::git_command::git()
         .current_dir(repository)
         .args([
             "pack-objects",
@@ -1223,7 +1223,7 @@ fn copy_synced(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 fn run_to_file(
-    command: Command,
+    command: cairn_common::git_command::GitCommand,
     stdin: Option<&Path>,
     stdout: &Path,
     name: &str,
@@ -1270,7 +1270,7 @@ impl ChildError {
 }
 
 fn run_child(
-    mut command: Command,
+    mut command: cairn_common::git_command::GitCommand,
     input: ChildInput<'_>,
     output: ChildOutput<'_>,
     name: &str,
@@ -1296,7 +1296,7 @@ fn run_child(
     command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
     #[cfg(unix)]
     if cancel.is_some() {
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.process_group(0);
     }
     let mut child = command
         .spawn()
@@ -1415,7 +1415,7 @@ fn plumbing_repository(scratch: &Path) -> Result<tempfile::TempDir, String> {
     let repo = scratch_tempdir(scratch, ".closure-")
         .map_err(|e| format!("creating plumbing repository under {e}"))?;
     // host-default-branch: no ref in this throwaway object database is read.
-    let output = cairn_common::spawn::command("git")
+    let output = cairn_common::git_command::git()
         .args(["init", "--bare", "--quiet"])
         .arg(repo.path())
         .output()
@@ -1451,7 +1451,7 @@ fn git(
     stdin: Option<&[u8]>,
     env: &[(OsString, OsString)],
 ) -> Result<String, String> {
-    let mut command = cairn_common::spawn::command("git");
+    let mut command = cairn_common::git_command::git();
     command
         .current_dir(cwd)
         .args(args)
@@ -2283,7 +2283,7 @@ mod tests {
     fn a_cancelled_child_is_killed_with_its_whole_process_group_and_reaped() {
         let cancel = CancelToken::new();
         let pid_file = tempfile::NamedTempFile::new().unwrap();
-        let mut command = Command::new("sh");
+        let mut command = std::process::Command::new("sh");
         command.args([
             "-c",
             &format!("sleep 30 & echo $$ > {}; wait", pid_file.path().display()),
@@ -2304,7 +2304,7 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let result = run_child(
-            command,
+            cairn_common::git_command::GitCommand::from_command(command),
             ChildInput::Null,
             ChildOutput::Captured,
             "sh",

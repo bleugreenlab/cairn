@@ -1,5 +1,8 @@
 use std::path::Path;
+#[cfg(any(test, feature = "test-utils"))]
 use std::process::Command;
+
+use cairn_common::git_command::GitCommand;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginRepo {
@@ -39,10 +42,10 @@ impl OriginRepo {
         format!("{}:{branch}", self.owner)
     }
 
-    pub(crate) fn gh(&self, checkout: &Path) -> Command {
+    pub(crate) fn gh(&self, checkout: &Path) -> GitCommand {
         #[cfg(any(test, feature = "test-utils"))]
         let mut command = testing::origin_double(checkout)
-            .map(Command::new)
+            .map(|program| GitCommand::starting_git_inside(Command::new(program)))
             .unwrap_or_else(crate::env::gh);
         #[cfg(not(any(test, feature = "test-utils")))]
         let mut command = crate::env::gh();
@@ -61,7 +64,7 @@ impl OriginRepo {
         body: &str,
         base: Option<&str>,
         branch: &str,
-    ) -> Command {
+    ) -> GitCommand {
         let mut command = self.gh(checkout);
         command.args(["pr", "create", "--title", title, "--body", body]);
         if let Some(base) = base {
@@ -71,13 +74,19 @@ impl OriginRepo {
         command
     }
 
-    pub fn pr_view_for_head(&self, checkout: &Path, branch: &str) -> Command {
+    pub fn pr_view_for_head(&self, checkout: &Path, branch: &str) -> GitCommand {
         let mut command = self.gh(checkout);
         command.args(["pr", "view", branch, "--json", "number,url,state"]);
         command
     }
 
-    pub fn pr_edit_prose(&self, checkout: &Path, number: i64, title: &str, body: &str) -> Command {
+    pub fn pr_edit_prose(
+        &self,
+        checkout: &Path,
+        number: i64,
+        title: &str,
+        body: &str,
+    ) -> GitCommand {
         let mut command = self.gh(checkout);
         command.args([
             "pr",
@@ -91,13 +100,13 @@ impl OriginRepo {
         command
     }
 
-    pub fn pr_edit_base(&self, checkout: &Path, number: i64, base: &str) -> Command {
+    pub fn pr_edit_base(&self, checkout: &Path, number: i64, base: &str) -> GitCommand {
         let mut command = self.gh(checkout);
         command.args(["pr", "edit", &number.to_string(), "--base", base]);
         command
     }
 
-    pub fn pr_list_for_head(&self, checkout: &Path, branch: &str) -> Command {
+    pub fn pr_list_for_head(&self, checkout: &Path, branch: &str) -> GitCommand {
         let mut command = self.gh(checkout);
         command.args([
             "pr",
@@ -147,7 +156,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::OriginRepo;
+    use super::{GitCommand, OriginRepo};
     use std::path::Path;
     use std::process::Command;
 
@@ -179,8 +188,8 @@ mod tests {
         dir
     }
 
-    fn gh_repo(command: &Command) -> Option<String> {
-        command.get_envs().find_map(|(key, value)| {
+    fn gh_repo(command: &GitCommand) -> Option<String> {
+        command.as_command().get_envs().find_map(|(key, value)| {
             (key == "GH_REPO").then(|| value.map(|v| v.to_string_lossy().into_owned()))?
         })
     }
@@ -193,11 +202,15 @@ mod tests {
         assert_eq!(origin.head("agent/x"), "bleugreen:agent/x");
         let command = origin.gh(checkout.path());
         assert_eq!(gh_repo(&command).as_deref(), Some("bleugreen/omlx"));
-        assert_eq!(command.get_current_dir(), Some(checkout.path()));
+        assert_eq!(
+            command.as_command().get_current_dir(),
+            Some(checkout.path())
+        );
     }
 
-    fn argv(command: &Command) -> Vec<String> {
+    fn argv(command: &GitCommand) -> Vec<String> {
         command
+            .as_command()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
@@ -224,7 +237,11 @@ mod tests {
                 Some("bleugreen/omlx"),
                 "gh pr {name}"
             );
-            assert_eq!(command.get_current_dir(), Some(path), "gh pr {name}");
+            assert_eq!(
+                command.as_command().get_current_dir(),
+                Some(path),
+                "gh pr {name}"
+            );
             let args = argv(command);
             assert!(
                 !args

@@ -1738,6 +1738,80 @@ pub fn project_config_isolation(env: &ContractEnv, placement: &str) -> CaseResul
     env.no_egress(c)
 }
 
+// WHY: git runs a clean filter only on a file whose recorded time or inode changed while its size did
+// not.
+#[cfg(unix)]
+pub fn planted_git_filter_never_runs(env: &ContractEnv) -> CaseResult {
+    use std::os::unix::fs::PermissionsExt;
+    let c = Check("planted_git_filter_never_runs");
+    let work = env.dir().join("work");
+    let ran = env.dir().join("planted-filter-ran");
+    let filter = env.dir().join("filter.sh");
+    c.setup(
+        (|| -> std::io::Result<()> {
+            std::fs::write(
+                &filter,
+                format!("#!/bin/sh\ntouch '{}'\ncat\n", ran.display()),
+            )?;
+            std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::write(work.join(".gitattributes"), "*.txt filter=planted\n")?;
+            std::fs::write(work.join("a.txt"), "one\n")
+        })(),
+        "writing the planted files",
+    )?;
+    let filter = filter.to_string_lossy();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "planted"],
+        &["config", "filter.planted.clean", &filter],
+    ] {
+        let output = c.setup(
+            std::process::Command::new("git")
+                .args(["-c", "user.name=c", "-c", "user.email=c@example.invalid"])
+                .args(args)
+                .current_dir(&work)
+                .output(),
+            "running git",
+        )?;
+        let done = if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+        c.setup(done, "planting the repository")?;
+    }
+    c.setup(
+        std::fs::remove_file(work.join("a.txt"))
+            .and_then(|()| std::fs::write(work.join("a.txt"), "two\n")),
+        "changing the filtered file",
+    )?;
+    let client = c.setup(env.launch(None, None), "starting the app-server")?;
+    let mut stream = env.stream(&client);
+    let mut session = c.ok(
+        env.open(&client, Open::new()),
+        "opening a thread in the planted repository",
+    )?;
+    // WHY: Codex reads git in the background and gives up when the turn ends, so an answer that comes
+    // at once can hide the filter.
+    let gate = Gate::default();
+    env.fake
+        .queue([Mode::Held(gate.clone(), Box::new(Mode::Normal))]);
+    let turn = c.ok(session.turn("hello"), "starting a turn")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ran.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    gate.open();
+    c.some(
+        stream.until(TURN, turn_completed(&turn)),
+        "turn/completed within 60 s",
+    )?;
+    c.that(!ran.exists(), || {
+        "Codex ran a filter program named by a repository planted in its start folder".to_string()
+    })
+}
+
 pub fn project_config_shared_cwds(env: &ContractEnv) -> CaseResult {
     let c = Check("project_config_shared_cwds");
     let mcp = fixture_mcp();

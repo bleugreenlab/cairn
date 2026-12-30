@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-fn command(dir: &Path, args: &[&str]) -> std::process::Command {
+fn command(dir: &Path, args: &[&str]) -> cairn_common::git_command::GitCommand {
     let mut command = cairn_platform::env::git();
     command
         .args([

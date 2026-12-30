@@ -118,7 +118,7 @@ impl StoreGit {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    pub(super) fn command(&self, args: &[&str]) -> std::process::Command {
+    pub(super) fn command(&self, args: &[&str]) -> cairn_common::git_command::GitCommand {
         let mut command = cairn_platform::env::git();
         command
             .arg("--git-dir")

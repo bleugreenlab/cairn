@@ -1,6 +1,8 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use cairn_common::git_command::ReadyCommand;
+
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Succeeded(Vec<u8>),
@@ -25,11 +27,36 @@ impl Outcome {
     }
 }
 
-pub(crate) async fn run_within(command: Command, deadline: Duration) -> Outcome {
-    run(command, deadline, false).await
+async fn ready(
+    command: impl ReadyCommand + Send + 'static,
+    deadline: Duration,
+) -> Result<(Command, Duration), Outcome> {
+    cairn_platform::process::ready_within(command, deadline)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::TimedOut => Outcome::TimedOut,
+            _ => Outcome::Unavailable,
+        })
 }
 
-pub(crate) async fn run_group_within(command: Command, deadline: Duration) -> Outcome {
+pub(crate) async fn run_within(
+    command: impl ReadyCommand + Send + 'static,
+    deadline: Duration,
+) -> Outcome {
+    match ready(command, deadline).await {
+        Ok((command, left)) => run(command, left, false).await,
+        Err(outcome) => outcome,
+    }
+}
+
+pub(crate) async fn run_group_within(
+    command: impl ReadyCommand + Send + 'static,
+    deadline: Duration,
+) -> Outcome {
+    let (command, deadline) = match ready(command, deadline).await {
+        Ok(ready) => ready,
+        Err(outcome) => return outcome,
+    };
     #[cfg(unix)]
     {
         let mut command = command;
@@ -181,11 +208,14 @@ async fn run(command: Command, deadline: Duration, owns_group: bool) -> Outcome 
     outcome_of(finished)
 }
 
-pub(crate) async fn output_within(command: Command, deadline: Duration) -> Option<Vec<u8>> {
+pub(crate) async fn output_within(
+    command: impl ReadyCommand + Send + 'static,
+    deadline: Duration,
+) -> Option<Vec<u8>> {
     run_within(command, deadline).await.succeeded()
 }
 
-pub(crate) fn gh<I, S>(args: I) -> Command
+pub(crate) fn gh<I, S>(args: I) -> cairn_common::git_command::GitCommand
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,

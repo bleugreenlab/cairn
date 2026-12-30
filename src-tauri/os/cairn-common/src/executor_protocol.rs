@@ -12398,6 +12398,11 @@ pub struct LearnedResourceEstimate {
 /// its executor and batch, compiles from its own crate below the engine. The
 /// binding is built and checked inside the runner and is never serialized, so an
 /// older executor sends the same relay and gets the same answers.
+///
+/// Both peers start git through one command type. On a runner host with no
+/// colocated executor it refuses a repository setting that could start a program.
+/// An executor never turns that on, so its git commands and every message keep
+/// the form they had, and an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 225;
 
 #[cfg(test)]

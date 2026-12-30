@@ -76,6 +76,22 @@ fn is_hex(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// WHY: a repository's own jj settings can name programs to run, and restoring runs jj at once.
+const REPOSITORY_SETTINGS: [&str; 2] = ["config.toml", "config-id"];
+
+fn drop_repository_settings(store: &Path) -> Result<(), String> {
+    for name in REPOSITORY_SETTINGS {
+        let file = store.join(".jj/repo").join(name);
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("leave out {}: {error}", file.display()))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn classify(path: &str) -> FileClass {
     let segments: Vec<&str> = path.split('/').collect();
     let name = segments.last().copied().unwrap_or_default();
@@ -83,6 +99,7 @@ pub(crate) fn classify(path: &str) -> FileClass {
         return FileClass::Skip;
     }
     match segments.as_slice() {
+        ["jj", "repo", file] if REPOSITORY_SETTINGS.contains(file) => FileClass::Skip,
         ["jj", "repo", "index", "type"] => FileClass::Mutable,
         ["jj", "repo", "index", ..] => FileClass::Skip,
         ["jj", "repo", "op_store", "operations" | "views", _, ..] => FileClass::Immutable,
@@ -1238,6 +1255,7 @@ pub(crate) async fn restore_into(
     std::fs::create_dir_all(&store).map_err(|error| error.to_string())?;
     std::fs::rename(tree_dir.join("jj"), store.join(".jj"))
         .map_err(|error| format!("lay out the store: {error}"))?;
+    drop_repository_settings(&store)?;
     std::fs::rename(tree_dir.join("git"), &git)
         .map_err(|error| format!("lay out the git directory: {error}"))?;
     remove_tree(&tree_dir);
@@ -1504,4 +1522,24 @@ fn jj_git_object_caches_are_not_snapshot_state() {
             FileClass::Immutable
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repository_jj_settings_are_neither_backed_up_nor_kept_from_an_older_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join(".jj/repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for name in REPOSITORY_SETTINGS {
+        assert_eq!(classify(&format!("jj/repo/{name}")), FileClass::Skip);
+        std::fs::write(repo.join(name), "x").unwrap();
+    }
+    std::fs::write(repo.join("other"), "x").unwrap();
+    drop_repository_settings(root.path()).unwrap();
+    drop_repository_settings(root.path()).unwrap();
+    let left: Vec<_> = std::fs::read_dir(&repo)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["other"]);
 }

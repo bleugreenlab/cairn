@@ -387,7 +387,11 @@ pub fn command_on_path(program: &str, search_path: &str) -> Command {
     cairn_common::toolchain_path::command_on_path(program, search_path)
 }
 
-pub fn git() -> Command {
+pub fn git() -> cairn_common::git_command::GitCommand {
+    cairn_common::git_command::GitCommand::from_command(git_program())
+}
+
+fn git_program() -> Command {
     #[cfg(any(test, feature = "test-utils"))]
     if std::env::var_os(GIT_UNAVAILABLE_FOR_TEST).is_some() {
         return command("cairn-test-git-is-unavailable");
@@ -400,8 +404,8 @@ pub fn git() -> Command {
 #[cfg(any(test, feature = "test-utils"))]
 pub const GIT_UNAVAILABLE_FOR_TEST: &str = "CAIRN_TEST_GIT_UNAVAILABLE";
 
-pub fn gh() -> Command {
-    command("gh")
+pub fn gh() -> cairn_common::git_command::GitCommand {
+    cairn_common::git_command::GitCommand::starting_git_inside(command("gh"))
 }
 
 #[cfg(all(test, windows))]

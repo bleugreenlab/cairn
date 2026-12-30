@@ -478,7 +478,10 @@ fn git_capture_with_identity(
     )
 }
 
-fn capture(command: &mut std::process::Command, context: &str) -> Result<String, String> {
+fn capture(
+    command: &mut cairn_common::git_command::GitCommand,
+    context: &str,
+) -> Result<String, String> {
     let output = command
         .output()
         .map_err(|error| format!("{context}: {error}"))?;

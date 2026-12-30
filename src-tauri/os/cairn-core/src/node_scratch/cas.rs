@@ -7,6 +7,7 @@ use cairn_codec::scratch_tree::{valid_oid, ScratchRepo, SYMLINK_MODE};
 use cairn_common::executor_protocol::{
     ScratchBlob, ScratchCasEntry, ScratchPath, NODE_SCRATCH_MAX_FILE_BYTES,
 };
+use cairn_common::git_command::ReadyCommand;
 use cairn_core_base::node_scratch::merge::Tree;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
@@ -794,7 +795,7 @@ struct GitBlobReader {
 
 impl GitBlobReader {
     fn start(repo: &ScratchRepo) -> Result<Self, GitImportError> {
-        let mut child = Command::from(repo.cat_file_batch_command())
+        let mut child = Command::from(repo.cat_file_batch_command().into_ready()?)
             .kill_on_drop(true)
             .spawn()?;
         let input = child.stdin.take().expect("piped cat-file stdin");

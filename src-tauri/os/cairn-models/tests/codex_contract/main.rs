@@ -275,6 +275,25 @@ fn negative_project_config_shared_thread_trust() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn planted_git_filter_never_runs() {
+    pass(cases::planted_git_filter_never_runs(&env()));
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_planted_git_filter_without_git_dir() {
+    let result = cases::planted_git_filter_never_runs(&env().broken(Surface::GitDirUnset));
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|failure| failure.detail.starts_with("Codex ran a filter program")),
+        "without GIT_DIR the planted filter must run, or the case proves nothing: {result:?}"
+    );
+    red("planted_git_filter_never_runs", result);
+}
+
 #[test]
 fn snapshot_of_an_idle_thread() {
     pass(cases::snapshot_of_an_idle_thread(&env()));

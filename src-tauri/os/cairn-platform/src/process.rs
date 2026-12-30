@@ -4,6 +4,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cairn_common::git_command::ReadyCommand;
+
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 const PIPE_READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SLOW_SPAWN: Duration = Duration::from_millis(100);
@@ -50,7 +52,8 @@ pub fn spawn_stats() -> SpawnStats {
     }
 }
 
-pub fn observed_spawn(command: &mut Command) -> std::io::Result<Child> {
+pub fn observed_spawn<C: ReadyCommand>(command: &mut C) -> std::io::Result<Child> {
+    let command = command.ready()?;
     let program = command.get_program().to_owned();
     observed(&program, || command.spawn())
 }
@@ -93,7 +96,8 @@ pub(crate) fn observed<T>(
     result
 }
 
-pub fn observed_output(command: &mut Command) -> std::io::Result<Output> {
+pub fn observed_output<C: ReadyCommand>(command: &mut C) -> std::io::Result<Output> {
+    let command = command.ready()?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -101,7 +105,7 @@ pub fn observed_output(command: &mut Command) -> std::io::Result<Output> {
     observed_spawn(command)?.wait_with_output()
 }
 
-pub fn observed_status(command: &mut Command) -> std::io::Result<ExitStatus> {
+pub fn observed_status<C: ReadyCommand>(command: &mut C) -> std::io::Result<ExitStatus> {
     observed_spawn(command)?.wait()
 }
 
@@ -179,21 +183,86 @@ impl std::fmt::Display for BoundedCommandError {
     }
 }
 
-pub fn bounded_command_output(
-    command: &mut Command,
+pub fn bounded_command_output<C: ReadyCommand>(
+    command: &mut C,
     timeout: Duration,
     ctx: &str,
 ) -> Result<Output, String> {
-    run_bounded(command, timeout, ctx, None).map_err(|error| error.to_string())
+    ready_and_run(command, timeout, ctx, None).map_err(|error| error.to_string())
 }
 
-pub fn bounded_command_output_reaped(
-    command: &mut Command,
+pub fn bounded_command_output_reaped<C: ReadyCommand>(
+    command: &mut C,
     timeout: Duration,
     ctx: &str,
     reap_deadline: &dyn Fn() -> Instant,
 ) -> Result<Output, BoundedCommandError> {
-    run_bounded(command, timeout, ctx, Some(reap_deadline))
+    ready_and_run(command, timeout, ctx, Some(reap_deadline))
+}
+
+#[derive(Clone, Copy)]
+struct Bound {
+    timeout: Duration,
+    deadline: Instant,
+}
+
+impl Bound {
+    fn starting_now(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: Instant::now() + timeout,
+        }
+    }
+}
+
+fn ready_and_run<C: ReadyCommand>(
+    command: &mut C,
+    timeout: Duration,
+    ctx: &str,
+    reap_deadline: Option<&dyn Fn() -> Instant>,
+) -> Result<Output, BoundedCommandError> {
+    let bound = Bound::starting_now(timeout);
+    let mut stopped = None;
+    let command = command
+        .ready_with(&mut |check| {
+            run_bounded(check, bound, ctx, reap_deadline).map_err(|error| {
+                let message = error.to_string();
+                stopped = Some(error);
+                std::io::Error::other(message)
+            })
+        })
+        .map_err(|error| {
+            stopped
+                .take()
+                .unwrap_or_else(|| BoundedCommandError::Failed(format!("{ctx}: {error}")))
+        })?;
+    run_bounded(command, bound, ctx, reap_deadline)
+}
+
+// WHY: the checks wait on git, so an async caller must not run them on a runtime thread.
+pub async fn ready_within<C: ReadyCommand + Send + 'static>(
+    command: C,
+    timeout: Duration,
+) -> std::io::Result<(Command, Duration)> {
+    tokio::task::spawn_blocking(move || {
+        let bound = Bound::starting_now(timeout);
+        let command = command.into_ready_with(&mut |check| {
+            run_bounded(check, bound, "checking git's settings", None).map_err(|error| {
+                let kind = if Instant::now() >= bound.deadline {
+                    std::io::ErrorKind::TimedOut
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                std::io::Error::new(kind, error.to_string())
+            })
+        })?;
+        Ok((
+            command,
+            bound.deadline.saturating_duration_since(Instant::now()),
+        ))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 // WHY: this forces fork, which holds every malloc zone lock on macOS, so only Linux
@@ -215,11 +284,17 @@ pub fn keep_files_private(command: &mut Command) {
 
 fn run_bounded(
     command: &mut Command,
-    timeout: Duration,
+    Bound { timeout, deadline }: Bound,
     ctx: &str,
     reap_deadline: Option<&dyn Fn() -> Instant>,
 ) -> Result<Output, BoundedCommandError> {
     let failed = |error: String| BoundedCommandError::Failed(error);
+    if Instant::now() >= deadline {
+        return Err(failed(format!(
+            "{ctx} timed out after {}s and was killed before it started",
+            timeout.as_secs_f64()
+        )));
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -240,7 +315,6 @@ fn run_bounded(
     let (stdout_rx, stdout_reader) = spawn_pipe_reader(stdout, closed.clone());
     let (stderr_rx, stderr_reader) = spawn_pipe_reader(stderr, closed.clone());
 
-    let deadline = Instant::now() + timeout;
     let mut pipe_deadline = None;
     let mut poll_ms = 1;
     let mut pipes_closed_seen = false;
@@ -451,6 +525,107 @@ mod tests {
             assert!(Instant::now() < deadline, "grandchild survived the timeout");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    struct Checked {
+        check: Command,
+        command: Command,
+    }
+
+    impl Checked {
+        fn new(check: &str, marker: &std::path::Path) -> Self {
+            let shell = |script: &str| {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", script]);
+                command
+            };
+            Self {
+                check: shell(check),
+                command: shell(&format!("echo ran > '{}'; sleep 30", marker.display())),
+            }
+        }
+    }
+
+    impl ReadyCommand for Checked {
+        fn ready_with(
+            &mut self,
+            run: &mut cairn_common::git_command::RunCheck<'_>,
+        ) -> std::io::Result<&mut Command> {
+            run(&mut self.check)?;
+            Ok(&mut self.command)
+        }
+
+        fn into_ready_with(
+            mut self,
+            run: &mut cairn_common::git_command::RunCheck<'_>,
+        ) -> std::io::Result<Command> {
+            self.ready_with(run)?;
+            Ok(self.command)
+        }
+    }
+
+    #[test]
+    fn a_stalled_check_ends_at_the_commands_own_timeout_and_the_command_never_starts() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("ran");
+        let timeout = Duration::from_millis(500);
+        let started = Instant::now();
+        let plain = bounded_command_output(
+            &mut Checked::new("exec sleep 30", &marker),
+            timeout,
+            "git fetch",
+        )
+        .unwrap_err();
+        let reaped = bounded_command_output_reaped(
+            &mut Checked::new("exec sleep 30", &marker),
+            timeout,
+            "git fetch",
+            &|| Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err()
+        .to_string();
+        for error in [plain, reaped] {
+            assert_eq!(error, "git fetch timed out after 0.5s and was killed");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_check_and_its_command_share_one_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("ran");
+        let started = Instant::now();
+        let error = bounded_command_output(
+            &mut Checked::new("sleep 1", &marker),
+            Duration::from_secs(2),
+            "git fetch",
+        )
+        .unwrap_err();
+        assert_eq!(error, "git fetch timed out after 2s and was killed");
+        assert!(marker.exists());
+        assert!(
+            started.elapsed() < Duration::from_millis(2900),
+            "the command got a whole timeout of its own: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_async_caller_gets_the_time_its_checks_left_or_a_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("ran");
+        let checked = Checked::new("sleep 0.2", &marker);
+        let (_, left) = ready_within(checked, Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert!(left < Duration::from_millis(19_800), "{left:?}");
+        let stalled = Checked::new("exec sleep 30", &marker);
+        let error = ready_within(stalled, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!marker.exists());
     }
 
     #[test]

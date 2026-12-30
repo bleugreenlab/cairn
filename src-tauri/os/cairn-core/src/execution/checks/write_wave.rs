@@ -135,7 +135,7 @@ pub fn format_unpublished_fixes(
 }
 
 pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDelta) -> String {
-    cairn_common::spawn::command("git")
+    cairn_common::git_command::git()
         .args(["diff", "--binary", &delta.base_commit, &delta.delta_commit])
         .current_dir(repo)
         .output()

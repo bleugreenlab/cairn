@@ -1,4 +1,7 @@
+#[cfg(any(test, feature = "test-utils"))]
 use std::process::Command;
+
+use cairn_common::git_command::GitCommand;
 
 // WHY: upstream calls run on the host's `gh` login: the GitHub App has no
 // installation on a third party's repository.
@@ -31,25 +34,25 @@ impl UpstreamRepo {
         }
     }
 
-    pub(crate) fn pr_read(&self, number: i64) -> Command {
+    pub(crate) fn pr_read(&self, number: i64) -> GitCommand {
         let mut command = self.read_command();
         command.args(["api", &format!("repos/{}/pulls/{number}", self.full_name)]);
         command
     }
 
-    pub(crate) fn pr_reviews(&self, number: i64) -> Command {
+    pub(crate) fn pr_reviews(&self, number: i64) -> GitCommand {
         self.paginated(&format!("pulls/{number}/reviews"))
     }
 
-    pub(crate) fn pr_review_comments(&self, number: i64) -> Command {
+    pub(crate) fn pr_review_comments(&self, number: i64) -> GitCommand {
         self.paginated(&format!("pulls/{number}/comments"))
     }
 
-    pub(crate) fn issue_comments(&self, number: i64) -> Command {
+    pub(crate) fn issue_comments(&self, number: i64) -> GitCommand {
         self.paginated(&format!("issues/{number}/comments"))
     }
 
-    pub(crate) fn operator_login(&self) -> Command {
+    pub(crate) fn operator_login(&self) -> GitCommand {
         let mut command = self.read_command();
         command.args(["api", "user", "--jq", ".login"]);
         command
@@ -59,13 +62,13 @@ impl UpstreamRepo {
         &self.full_name
     }
 
-    pub(crate) fn operator_account(&self) -> Command {
+    pub(crate) fn operator_account(&self) -> GitCommand {
         let mut command = self.read_command();
         command.args(["api", "user", "--jq", "{id: .id, login: .login}"]);
         command
     }
 
-    pub(crate) fn pulls_for_head(&self, owner: &str, branch: &str) -> Command {
+    pub(crate) fn pulls_for_head(&self, owner: &str, branch: &str) -> GitCommand {
         let mut command = self.read_command();
         command.args([
             "api",
@@ -90,7 +93,7 @@ impl UpstreamRepo {
         title: &str,
         body_file: &std::path::Path,
         draft: bool,
-    ) -> Command {
+    ) -> GitCommand {
         let mut command = self.read_command();
         command.env("GH_REPO", &self.full_name).args([
             "pr",
@@ -116,7 +119,7 @@ impl UpstreamRepo {
         &self,
         number: i64,
         reply: &cairn_common::requests::ReplyTarget,
-    ) -> Command {
+    ) -> GitCommand {
         use cairn_common::requests::ReplyKind;
         let id = reply.id;
         let path = match reply.kind {
@@ -134,7 +137,7 @@ impl UpstreamRepo {
         number: i64,
         thread_root: Option<i64>,
         input: &std::path::Path,
-    ) -> Command {
+    ) -> GitCommand {
         let path = match thread_root {
             Some(root) => format!("pulls/{number}/comments/{root}/replies"),
             None => format!("issues/{number}/comments"),
@@ -142,11 +145,11 @@ impl UpstreamRepo {
         self.write_api("POST", &path, input)
     }
 
-    pub(crate) fn pr_edit(&self, number: i64, input: &std::path::Path) -> Command {
+    pub(crate) fn pr_edit(&self, number: i64, input: &std::path::Path) -> GitCommand {
         self.write_api("PATCH", &format!("pulls/{number}"), input)
     }
 
-    fn write_api(&self, method: &str, path: &str, input: &std::path::Path) -> Command {
+    fn write_api(&self, method: &str, path: &str, input: &std::path::Path) -> GitCommand {
         let mut command = self.read_command();
         command.args([
             "api",
@@ -159,7 +162,7 @@ impl UpstreamRepo {
         command
     }
 
-    fn paginated(&self, path: &str) -> Command {
+    fn paginated(&self, path: &str) -> GitCommand {
         let mut command = self.read_command();
         command.args([
             "api",
@@ -169,10 +172,10 @@ impl UpstreamRepo {
         command
     }
 
-    fn read_command(&self) -> Command {
+    fn read_command(&self) -> GitCommand {
         #[cfg(any(test, feature = "test-utils"))]
         let mut command = testing::pr_read_double(&self.full_name)
-            .map(Command::new)
+            .map(|program| GitCommand::starting_git_inside(Command::new(program)))
             .unwrap_or_else(cairn_platform::env::gh);
         #[cfg(not(any(test, feature = "test-utils")))]
         let mut command = cairn_platform::env::gh();
@@ -207,11 +210,12 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::GitCommand;
     use std::path::Path;
-    use std::process::Command;
 
-    fn argv(command: &Command) -> Vec<String> {
+    fn argv(command: &GitCommand) -> Vec<String> {
         command
+            .as_command()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()

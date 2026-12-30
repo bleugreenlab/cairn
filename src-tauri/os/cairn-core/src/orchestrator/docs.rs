@@ -109,7 +109,7 @@ impl Orchestrator {
         docs::write_doc(&repo_path, doc_path, content)?;
 
         let commit_msg = format!("Update {} via Cairn", doc_path);
-        let output = cairn_common::spawn::command("git")
+        let output = cairn_common::git_command::git()
             .current_dir(&repo_path)
             .args(["add", doc_path])
             .output()
@@ -121,7 +121,7 @@ impl Orchestrator {
             ));
         }
 
-        let output = cairn_common::spawn::command("git")
+        let output = cairn_common::git_command::git()
             .current_dir(&repo_path)
             .args(["commit", "-m", &commit_msg])
             .output()

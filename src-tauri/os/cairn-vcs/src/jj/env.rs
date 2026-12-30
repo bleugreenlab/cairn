@@ -258,9 +258,9 @@ impl JjEnv {
         cleanup
     }
 
-    pub(super) fn command_output(
+    pub(super) fn command_output<C: cairn_common::git_command::ReadyCommand>(
         &self,
-        command: &mut Command,
+        command: &mut C,
         timeout: Duration,
         ctx: &str,
     ) -> Result<std::process::Output, String> {
@@ -304,7 +304,8 @@ impl JjEnv {
             self.ledger().spawns += 1;
             let output = if self.unbounded_compute {
                 command
-                    .output()
+                    .ready()
+                    .and_then(|command| command.output())
                     .map_err(|error| format!("{ctx}: {error}"))?
             } else if self.is_budgeted() {
                 // WHY: the reap spends the cleanup allowance started at the kill: proving the
@@ -464,6 +465,16 @@ impl JjEnv {
         }
     }
 
+    fn check_settings(&self, cwd: &Path, args: &[&str], ctx: &str) -> Result<(), String> {
+        if !cairn_common::git_command::is_dedicated_host() {
+            return Ok(());
+        }
+        self.ensure_config();
+        super::settings::check(cwd, args, &self.config_path)
+            .inspect_err(|reason| log::warn!("{ctx}: {reason}"))
+            .map_err(|reason| format!("{ctx}: {reason}"))
+    }
+
     fn cmd(&self, cwd: &Path) -> Command {
         #[cfg(test)]
         COMMANDS_BUILT.with(|built| built.set(built.get() + 1));
@@ -532,6 +543,7 @@ impl JjEnv {
             .lock()
             .expect("jj subprocess test lock poisoned");
 
+        self.check_settings(cwd, args, ctx)?;
         let out = self.command_output(self.cmd(cwd).args(args), timeout, ctx)?;
         if !out.status.success() {
             return Err(format!(
@@ -559,6 +571,7 @@ impl JjEnv {
             .lock()
             .expect("jj subprocess test lock poisoned");
 
+        self.check_settings(cwd, args, ctx)?;
         let out = self.command_output(self.cmd(cwd).args(args), JJ_DEFAULT_TIMEOUT, ctx)?;
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if !out.status.success() {

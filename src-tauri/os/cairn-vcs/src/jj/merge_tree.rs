@@ -2,7 +2,7 @@ use super::StoreGit;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Seek, Write};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeBaseline {
@@ -439,7 +439,11 @@ fn git_stdout(operation: &str, output: std::io::Result<Output>) -> Result<String
         .map_err(|_| format!("git {operation} returned non-UTF-8 output"))
 }
 
-fn run_with_input(mut command: Command, operation: &str, bytes: &[u8]) -> Result<String, String> {
+fn run_with_input(
+    mut command: cairn_common::git_command::GitCommand,
+    operation: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
     let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
     input
         .write_all(bytes)

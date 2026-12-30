@@ -145,6 +145,7 @@ pub enum Surface {
     ThreadProjectTrustRemoved,
     ApprovalsReviewerDropped,
     FeatureGatesUnset,
+    GitDirUnset,
 }
 
 impl Surface {
@@ -168,6 +169,7 @@ impl Surface {
             Self::ThreadProjectTrustRemoved => "thread-project-trust-removed",
             Self::ApprovalsReviewerDropped => "approvals-reviewer-dropped",
             Self::FeatureGatesUnset => "feature-gates-unset",
+            Self::GitDirUnset => "git-dir-unset",
         }
     }
 }
@@ -468,7 +470,10 @@ impl SessionHost for ContractHost {
         Ok(wrapper.to_string_lossy().into_owned())
     }
 
-    fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
+    fn spawn(&self, mut config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
+        if matches!(self.broken, Some((Surface::GitDirUnset, _))) {
+            config.env.remove("GIT_DIR");
+        }
         self.inner.spawn(config)
     }
 

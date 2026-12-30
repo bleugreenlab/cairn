@@ -117,7 +117,7 @@ pub fn clone_reference(config_dir: &Path, reference: &ProjectReference) -> Resul
     args.push(git_url);
     args.push(clone_dir.to_str().unwrap_or_default());
 
-    let output = cairn_common::spawn::command("git")
+    let output = cairn_common::git_command::git()
         .args(&args)
         .output()
         .map_err(|e| format!("Failed to run git clone: {}", e))?;
@@ -142,7 +142,7 @@ pub fn refresh_reference(config_dir: &Path, reference: &ProjectReference) -> Res
         return Err(format!("Reference '{}' not cloned yet", reference.name));
     }
 
-    let output = cairn_common::spawn::command("git")
+    let output = cairn_common::git_command::git()
         .args(["pull"])
         .current_dir(&clone_dir)
         .output()
@@ -229,7 +229,7 @@ pub fn list_global_references(config_dir: &Path) -> Vec<GlobalReference> {
             .join(".git")
             .exists()
             .then(|| {
-                cairn_common::spawn::command("git")
+                cairn_common::git_command::git()
                     .args(["remote", "get-url", "origin"])
                     .current_dir(&path)
                     .output()

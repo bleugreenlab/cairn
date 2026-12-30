@@ -421,7 +421,7 @@ pub struct Step {
 }
 
 pub(crate) fn get_repo_remote(repo_path: &str) -> Result<String, String> {
-    let output = cairn_common::spawn::command("git")
+    let output = cairn_common::git_command::git()
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_path)
         .output()

@@ -863,7 +863,7 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
             return Err(format!("freeze output already exists: {path}"));
         }
     }
-    let clean = cairn_common::spawn::command("git")
+    let clean = cairn_common::git_command::git()
         .args(["status", "--porcelain"])
         .output()
         .map_err(|e| e.to_string())?;
@@ -886,7 +886,7 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
         serde_json::from_value(summary["outside_retained_spans"].clone())
             .map_err(|e| format!("extraction summary outside_retained_spans: {e}"))?;
     outside.validate(corpus::RunnerEventBoundary::OutsideRetainedSpansV1)?;
-    let base = cairn_common::spawn::command("git")
+    let base = cairn_common::git_command::git()
         .args(["rev-parse", "HEAD"])
         .output()
         .map_err(|e| e.to_string())?;

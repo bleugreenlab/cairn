@@ -32,7 +32,11 @@ fn host_gh(args: Vec<String>, deadline: Duration) -> impl Future<Output = Outcom
 
 fn host_git(args: Vec<String>, deadline: Duration) -> impl Future<Output = Outcome> {
     let gh = subprocess::gh(Vec::<String>::new());
-    let gh = gh.get_program().to_string_lossy().replace('\'', "'\\''");
+    let gh = gh
+        .as_command()
+        .get_program()
+        .to_string_lossy()
+        .replace('\'', "'\\''");
     let mut command = cairn_platform::env::git();
     command
         .args([

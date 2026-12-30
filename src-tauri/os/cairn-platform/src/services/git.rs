@@ -163,7 +163,7 @@ fn parse_ls_remote_symref(stdout: &str, branch: &str) -> RemoteHeads {
 pub struct RealGitClient;
 
 impl RealGitClient {
-    fn git_command(&self) -> std::process::Command {
+    fn git_command(&self) -> cairn_common::git_command::GitCommand {
         crate::env::git()
     }
 

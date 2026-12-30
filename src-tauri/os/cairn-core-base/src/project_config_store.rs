@@ -1,7 +1,8 @@
+use cairn_common::git_command::GitCommand;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -490,14 +491,14 @@ pub mod spawn_census {
     }
 }
 
-fn command(repo: &Path) -> Command {
+fn command(repo: &Path) -> GitCommand {
     #[cfg(any(test, feature = "test-utils"))]
     spawn_census::record(repo);
-    let mut cmd = cairn_common::spawn::command("git");
+    let mut cmd = cairn_common::git_command::git();
     // WHY: Check replay depends on retaining historical objects, even when user Git configuration enables maintenance.
     cmd.args([
         "-c",
-        "core.hooksPath=disabled-hooks",
+        "core.hooksPath=/dev/null",
         "-c",
         "commit.gpgSign=false",
         "-c",
@@ -520,7 +521,7 @@ fn command(repo: &Path) -> Command {
     cmd
 }
 
-fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn output(mut cmd: GitCommand, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {

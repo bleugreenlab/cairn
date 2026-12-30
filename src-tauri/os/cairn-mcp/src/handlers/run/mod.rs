@@ -3535,12 +3535,12 @@ async fn prepare_and_run_batch(
         }
     } else if has_process {
         run_context.as_ref().and_then(|ctx| {
-            let root = cairn_common::spawn::command("git")
+            let root = cairn_common::git_command::git()
                 .args(["rev-parse", "--show-toplevel"])
                 .current_dir(&cwd)
                 .output()
                 .ok()?;
-            let head = cairn_common::spawn::command("git")
+            let head = cairn_common::git_command::git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&cwd)
                 .output()

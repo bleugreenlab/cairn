@@ -431,7 +431,7 @@ fn revision_checks(repo: &str, revision: &str) -> Option<serde_yaml::Value> {
     if revision.is_empty() || revision.starts_with('-') {
         return None;
     }
-    let output = cairn_common::spawn::command("git")
+    let output = cairn_common::git_command::git()
         .args([
             "-C",
             repo,
@@ -2183,7 +2183,7 @@ mod tests {
         )
         .unwrap();
         let git = |args: &[&str]| {
-            let output = cairn_common::spawn::command("git")
+            let output = cairn_common::git_command::git()
                 .current_dir(repo)
                 .args(args)
                 .output()

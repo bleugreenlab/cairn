@@ -42,6 +42,7 @@ memchr = "2"
 # Per-file copy-on-write clones (FICLONE, clonefile, ReFS block cloning) for
 # `cow::clone_tree`, strictly: its `reflink` never falls back to a byte copy.
 reflink-copy = "0.1.30"
+tempfile = "3"
 thiserror = "2"
 zeroize = "1"
 # Reading a scheduled task's exported definition, which `service install`
@@ -106,7 +107,6 @@ pinned-tls = ["dep:rustls", "dep:aws-lc-rs"]
 [dev-dependencies]
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-tempfile = "3"
 # Integration tests see only the public API plus these, and the cross-language
 # approvals fixtures are JSON carrying base64 bytes and SHA-256 digests.
 base64 = "0.22"

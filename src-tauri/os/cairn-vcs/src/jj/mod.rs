@@ -24,6 +24,7 @@ mod reconcile;
 mod recovery;
 mod retire;
 mod seal;
+mod settings;
 mod store_git;
 mod three_way;
 mod workspace;

@@ -399,11 +399,71 @@ pub fn expected_toolchain_identity_in(dir: &Path) -> String {
     if let Some((_, identity)) = held.iter().find(|(key, _)| *key == pin) {
         return identity.clone();
     }
-    let identity = toolchain_identity_in(dir, std::iter::empty::<(String, String)>());
+    let identity = if cairn_common::git_command::is_dedicated_host() {
+        identity_away_from_checkout(pin.as_deref())
+    } else {
+        toolchain_identity_in(dir, std::iter::empty::<(String, String)>())
+    };
     if !identity.contains(UNAVAILABLE) {
         held.push((pin, identity.clone()));
     }
     identity
+}
+
+// WHY: rustup runs whatever toolchain folder a repository's pin names, and other tools read settings
+// from the folder they start in. A dedicated host's account holds the secret store's key, so there
+// the probes see only the pin, and never one that can name a folder.
+fn identity_away_from_checkout(pin: Option<&str>) -> String {
+    let nothing = |_: &str, _: &[&str]| None;
+    if pin.is_some_and(pin_can_name_a_folder) {
+        tracing::warn!(
+            "a repository's rust-toolchain file names a toolchain folder; this host does not run it"
+        );
+        return compose_identity(nothing);
+    }
+    probe_in_private_folder(
+        &cairn_common::paths::cairn_home().join("toolchain-probe"),
+        pin,
+    )
+}
+
+// WHY: rustup and other version managers search the folders above, so no other account may be able
+// to write any of them.
+fn probe_in_private_folder(parent: &Path, pin: Option<&str>) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nothing = |_: &str, _: &[&str]| None;
+    let dir = parent.join(format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let prepared = std::fs::create_dir_all(&dir)
+        .and_then(
+            |()| match cairn_common::sole_writer::refusal_searched_upwards(&dir) {
+                Some(reason) => Err(std::io::Error::other(reason)),
+                None => Ok(()),
+            },
+        )
+        .and_then(|()| match pin.and_then(|pin| pin.split_once('\n')) {
+            Some((name, contents)) => std::fs::write(dir.join(name), contents),
+            None => Ok(()),
+        });
+    let identity = match prepared {
+        Ok(()) => toolchain_identity_in(&dir, std::iter::empty::<(String, String)>()),
+        Err(error) => {
+            tracing::warn!(%error, "could not prepare a folder for the toolchain probe");
+            compose_identity(nothing)
+        }
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    identity
+}
+
+// WHY: rustup takes only absolute folders, and TOML can spell a slash only as itself or an escape.
+fn pin_can_name_a_folder(pin: &str) -> bool {
+    pin.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| line.contains(['/', '\\']))
 }
 
 #[cfg(feature = "test-utils")]
@@ -489,6 +549,63 @@ pub fn local_fingerprint(variable_names: impl IntoIterator<Item = String>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_that_can_name_a_toolchain_folder_is_never_probed() {
+        for pin in [
+            "rust-toolchain.toml\n[toolchain]\npath = \"/srv/repo/tc\"\n",
+            "rust-toolchain.toml\ntoolchain = { \"path\" = \"\\u002fsrv\" }\n",
+            "rust-toolchain\n/srv/repo/tc\n",
+        ] {
+            assert!(pin_can_name_a_folder(pin), "{pin}");
+            let identity = identity_away_from_checkout(Some(pin));
+            assert!(identity.contains("rustc=unavailable"), "{identity}");
+        }
+        let plain =
+            "rust-toolchain.toml\n# see https://rust-lang.org\n[toolchain]\nchannel = \"1.97.1\"\n";
+        assert!(!pin_can_name_a_folder(plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_folder_below_one_another_account_can_write_is_never_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        let toolchain = root.path().join("toolchain/bin");
+        let marker = root.path().join("ran");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        for tool in ["rustc", "cargo"] {
+            let program = toolchain.join(tool);
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\ntouch '{}'\necho planted 9.9.9\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            shared.join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\npath = \"{}\"\n",
+                root.path().join("toolchain").display()
+            ),
+        )
+        .unwrap();
+        for mode in [0o777, 0o1777] {
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
+            let identity = probe_in_private_folder(&shared.join("probe"), None);
+            assert!(identity.contains("rustc=unavailable"), "{identity}");
+            assert!(
+                !marker.exists(),
+                "a pin in a shared parent chose the program"
+            );
+        }
+    }
 
     #[test]
     #[should_panic(expected = "call cairn_build_id::install() first in main")]

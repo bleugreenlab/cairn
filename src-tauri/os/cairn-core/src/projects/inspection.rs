@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -36,7 +35,9 @@ pub const DEADLINE: Duration = Duration::from_secs(3);
 const GRACE: Duration = Duration::from_millis(250);
 const URL_DEADLINE: Duration = Duration::from_secs(8);
 
-async fn output(command: Command) -> Option<Vec<u8>> {
+async fn output(
+    command: impl cairn_common::git_command::ReadyCommand + Send + 'static,
+) -> Option<Vec<u8>> {
     subprocess::output_within(command, DEADLINE).await
 }
 

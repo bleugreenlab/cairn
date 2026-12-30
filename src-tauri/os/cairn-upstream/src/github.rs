@@ -7,6 +7,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 
 use crate::gh::UpstreamRepo;
+use cairn_common::git_command::GitCommand;
+use cairn_platform::process::ready_within;
 
 pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -253,14 +255,17 @@ fn read_response(
     Ok(payload)
 }
 
-async fn read(mut command: std::process::Command) -> Result<Vec<u8>, ReadError> {
+async fn read(mut command: GitCommand) -> Result<Vec<u8>, ReadError> {
     if reads_deferred() {
         return Err(ReadError::Deferred);
     }
     command.arg("--include");
+    let (command, left) = ready_within(command, READ_DEADLINE)
+        .await
+        .map_err(|error| ReadError::Unreachable(format!("gh did not run: {error}")))?;
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    let output = match tokio::time::timeout(READ_DEADLINE, command.output()).await {
+    let output = match tokio::time::timeout(left, command.output()).await {
         Err(_) => {
             return Err(ReadError::Unreachable(format!(
                 "no answer in {}s",
@@ -394,10 +399,13 @@ const CREATE_DEADLINE: Duration = Duration::from_secs(60);
 
 // WHY: `gh pr create` can open the pull request and still exit non-zero, so
 // its exit proves nothing; the caller reads GitHub back by the head.
-pub(crate) async fn create_pr(command: std::process::Command) -> Result<(), String> {
+pub(crate) async fn create_pr(command: GitCommand) -> Result<(), String> {
+    let (command, left) = ready_within(command, CREATE_DEADLINE)
+        .await
+        .map_err(|error| format!("gh did not run: {error}"))?;
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    match tokio::time::timeout(CREATE_DEADLINE, command.output()).await {
+    match tokio::time::timeout(left, command.output()).await {
         Err(_) => Err(format!(
             "gh pr create gave no answer in {}s",
             CREATE_DEADLINE.as_secs()
@@ -535,10 +543,13 @@ impl WriteError {
     }
 }
 
-async fn write(command: std::process::Command, what: &str) -> Result<Vec<u8>, WriteError> {
+async fn write(command: GitCommand, what: &str) -> Result<Vec<u8>, WriteError> {
+    let (command, left) = ready_within(command, CREATE_DEADLINE)
+        .await
+        .map_err(|error| WriteError::Refused(format!("gh did not run: {error}")))?;
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    match tokio::time::timeout(CREATE_DEADLINE, command.output()).await {
+    match tokio::time::timeout(left, command.output()).await {
         Err(_) => Err(WriteError::Unknown(format!(
             "{what} gave no answer in {}s",
             CREATE_DEADLINE.as_secs()
@@ -562,12 +573,12 @@ async fn write(command: std::process::Command, what: &str) -> Result<Vec<u8>, Wr
     }
 }
 
-pub(crate) async fn post_comment(command: std::process::Command) -> Result<Comment, WriteError> {
+pub(crate) async fn post_comment(command: GitCommand) -> Result<Comment, WriteError> {
     let output = write(command, "posting the reply").await?;
     parse_comment(&output).map_err(WriteError::Unknown)
 }
 
-pub(crate) async fn edit_pr(command: std::process::Command) -> Result<(), WriteError> {
+pub(crate) async fn edit_pr(command: GitCommand) -> Result<(), WriteError> {
     write(command, "editing the pull request").await.map(drop)
 }
 

@@ -1,6 +1,6 @@
 use std::path::Path;
-use std::process::Command;
 
+use cairn_common::git_command::GitCommand;
 use cairn_platform::process::{bounded_command_output, NETWORK_TIMEOUT};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +272,7 @@ pub fn github_full_name(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}"))
 }
 
-fn quiet(command: &mut Command) -> &mut Command {
+fn quiet(command: &mut GitCommand) -> &mut GitCommand {
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "true")

@@ -1,8 +1,9 @@
+use cairn_common::git_command::GitCommand;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -180,7 +181,7 @@ impl ScratchRepo {
             .map_err(|error| format!("stage a store in {}: {error}", parent.display()))?;
         let staged = staging.path().join("store.git");
         // host-default-branch: HEAD only marks a finished create and is never resolved to a branch.
-        let output = cairn_common::spawn::command("git")
+        let output = cairn_common::git_command::git()
             .args(["init", "--bare", "--quiet"])
             .arg(&staged)
             .stdin(Stdio::null())
@@ -214,8 +215,8 @@ impl ScratchRepo {
         self.git_dir.join("HEAD").is_file()
     }
 
-    fn command(&self) -> Command {
-        let mut command = cairn_common::spawn::command("git");
+    fn command(&self) -> GitCommand {
+        let mut command = cairn_common::git_command::git();
         command
             .args(SCRATCH_GIT_CONFIG)
             .env("GIT_DIR", &self.git_dir)
@@ -238,7 +239,7 @@ impl ScratchRepo {
         command
     }
 
-    pub fn cat_file_batch_command(&self) -> Command {
+    pub fn cat_file_batch_command(&self) -> GitCommand {
         let mut command = self.command();
         command
             .args(["cat-file", "--batch"])
@@ -258,7 +259,7 @@ impl ScratchRepo {
 
     fn run_with<I, S>(
         &self,
-        mut command: Command,
+        mut command: GitCommand,
         args: I,
         stdin: Option<&[u8]>,
     ) -> Result<Vec<u8>, String>

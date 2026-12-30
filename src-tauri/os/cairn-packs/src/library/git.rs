@@ -1,7 +1,6 @@
-use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::is_full_commit;
 
@@ -131,7 +130,7 @@ fn null_device() -> &'static str {
 }
 
 fn run_git(policy: GitPolicy, cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut command = cairn_common::spawn::command("git");
+    let mut command = cairn_common::git_command::git();
     if let Some(cwd) = cwd {
         command.arg("-C").arg(cwd);
     }
@@ -167,47 +166,16 @@ fn run_git(policy: GitPolicy, cwd: Option<&Path>, args: &[&str]) -> Result<Strin
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
-        let mut buffer = String::new();
-        let _ = stdout.read_to_string(&mut buffer);
-        buffer
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buffer = String::new();
-        let _ = stderr.read_to_string(&mut buffer);
-        buffer
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= FETCH_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "git {} timed out after {}s",
-                    args.first().unwrap_or(&""),
-                    FETCH_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => return Err(format!("Failed to wait for git: {e}")),
-        }
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    if status.success() {
-        Ok(stdout)
+        .stdin(Stdio::null());
+    let output = cairn_platform::process::bounded_command_output(
+        &mut command,
+        FETCH_TIMEOUT,
+        &format!("git {}", args.first().unwrap_or(&"")),
+    )?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(stderr.trim().to_string())
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
 }
 

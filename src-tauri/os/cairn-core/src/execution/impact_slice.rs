@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use super::checks::{
     CheckExecutionFailure, PlannedCheckBatchItem, PlannedCheckBatchRequest, SubstrateFailureShape,
 };
-use super::inputs::{impact_tree_config_error, InputSelector};
+use super::inputs::{impact_tree_config_error, tree_in_force, InputSelector};
 use super::selection::selected_entries;
 use super::wire::CheckResourceIdentityInput;
 use crate::config::project_settings::CheckTree;
@@ -33,7 +33,7 @@ pub(crate) fn runner_globs(item: &PlannedCheckBatchItem) -> Option<Vec<String>> 
     let CheckResourceIdentityInput::Configured { check, .. } = &item.resource_identity else {
         return None;
     };
-    if check.tree != CheckTree::Impact || impact_tree_config_error(check).is_some() {
+    if tree_in_force(check) != CheckTree::Impact || impact_tree_config_error(check).is_some() {
         return None;
     }
     if !cairn_common::wire_vocabulary::platforms_admit(
@@ -82,6 +82,14 @@ async fn run_lane(
     item: &PlannedCheckBatchItem,
     globs: &[String],
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
+    if cairn_common::git_command::is_dedicated_host() {
+        return Err(CheckExecutionFailure::substrate(
+            SubstrateFailureShape::Preparation,
+            "cairn-orch has no executor of its own on this host, so it runs no check in its own \
+             account"
+                .to_string(),
+        ));
+    }
     let scratch = slices_root().join(format!(
         "{}-{}",
         item.input_hash.get(..16).unwrap_or(&item.input_hash),

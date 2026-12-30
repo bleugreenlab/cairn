@@ -8,7 +8,7 @@ use crate::HISTORY_DAYS;
 const DAY_SECS: i64 = 86_400;
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = cairn_common::spawn::command("git")
+    let output = cairn_common::git_command::git()
         .current_dir(repo)
         .args(["-c", "log.showSignature=false"])
         .args(args)

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::selection::build_glob_set;
+use cairn_config::project_settings::CheckTree;
 use cairn_config::project_settings::{CheckCommand, CheckScopeSelector};
 
 const GRAPH_MEMO_CAPACITY: usize = 8;
@@ -607,8 +608,22 @@ pub fn any_check_declares_inputs<'a>(checks: impl IntoIterator<Item = &'a CheckC
         .any(|check| check.impact.is_some() || check.scope.is_some())
 }
 
+// WHY: an impact slice runs in cairn-orch's own account, so a dedicated host runs the check on an
+// executor's whole tree, under the key a full-tree check has.
+pub fn tree_in_force(check: &CheckCommand) -> CheckTree {
+    tree_on(check, cairn_common::git_command::is_dedicated_host())
+}
+
+fn tree_on(check: &CheckCommand, dedicated_host: bool) -> CheckTree {
+    if dedicated_host {
+        CheckTree::Full
+    } else {
+        check.tree
+    }
+}
+
 pub fn impact_tree_config_error(check: &CheckCommand) -> Option<String> {
-    if check.tree != cairn_config::project_settings::CheckTree::Impact {
+    if check.tree != CheckTree::Impact {
         return None;
     }
     let problem = if check.impact.as_ref().is_none_or(|globs| globs.is_empty()) {
@@ -2090,6 +2105,14 @@ version = "0.1.0"
         );
     }
     use super::*;
+
+    #[test]
+    fn a_dedicated_host_runs_an_impact_check_as_a_full_tree_check() {
+        let check: CheckCommand =
+            serde_yaml::from_str("command: x\ntree: impact\nimpact: [a]\n").unwrap();
+        assert_eq!(tree_on(&check, false), CheckTree::Impact);
+        assert_eq!(tree_on(&check, true), CheckTree::Full);
+    }
     use cairn_config::project_settings::{CheckPolicy, CheckResourceClass, CheckWhen};
 
     fn check(command: &str, impact: Option<&[&str]>, scope: Option<&[&str]>) -> CheckCommand {
