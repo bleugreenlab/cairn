@@ -180,6 +180,134 @@ pub(crate) async fn node_profile_authority(
     )
 }
 
+const ENROLLMENT_NEEDS_A_RUN: &str = "Denied: connecting a new machine is the operator's to approve, and this request comes from no run that could ask. The operator runs `cairn executor add <user@host>` in their own terminal, or an agent sends this same create, which raises their card. No connection was made.";
+
+fn unsupported_enrollment(request: &management::EnrollmentRequest) -> Option<&'static str> {
+    if request.inference_host.is_some()
+        || request.role == Some(cairn_common::executor_protocol::MachineRole::InferenceOnly)
+    {
+        return Some("Dedicated inference enrollment requires an operator-authorized executor add");
+    }
+    (request.host.trim().is_empty() || request.ssh_user.trim().is_empty())
+        .then_some("enrollment needs a host and an sshUser; everything else is derived")
+}
+
+pub(crate) async fn enrollment_authority(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    item: &ChangeItem,
+) -> Option<cairn_core::authorization::prepare::Prepared> {
+    use cairn_core::authorization::prepare::Prepared;
+    if item.mode != ChangeMode::Create {
+        return None;
+    }
+    let CairnResource::Executors = super::super::target_resource_for_request(orch, request, item)
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let enrollment: management::EnrollmentRequest =
+        serde_json::from_value(item.payload.clone()?).ok()?;
+    if unsupported_enrollment(&enrollment).is_some() {
+        return None;
+    }
+    let judged = match management::judge_enrollment(orch, enrollment).await {
+        Ok(judged) if judged.standing.enrolled => return None,
+        Ok(judged) => judged,
+        Err(refusal) => return Some(Prepared::Refused(format!("Refused: {refusal}."))),
+    };
+    if cairn_core::authorization::resolve_actor(orch, request)
+        .await
+        .is_none()
+    {
+        return Some(Prepared::Refused(ENROLLMENT_NEEDS_A_RUN.to_string()));
+    }
+    Some(
+        match management::enrollment_authority_request(orch, &judged).await {
+            Ok(authority) => Prepared::Authority(authority),
+            Err(refusal) => Prepared::Refused(format!("Refused: {refusal}.")),
+        },
+    )
+}
+
+fn created_earlier_in_this_write(
+    callback: &McpCallbackRequest,
+    index: usize,
+    ssh_user: &str,
+    host: &str,
+) -> bool {
+    let Some(changes) = callback.payload.get("changes").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    changes
+        .iter()
+        .take(index)
+        .filter_map(|change| serde_json::from_value::<ChangeItem>(change.clone()).ok())
+        .filter(|item| {
+            item.mode == ChangeMode::Create
+                && matches!(
+                    cairn_uri::parse_uri(&item.target),
+                    Some(CairnResource::Executors)
+                )
+        })
+        .filter_map(|item| {
+            serde_json::from_value::<management::EnrollmentRequest>(item.payload?).ok()
+        })
+        .any(|earlier| earlier.ssh_user == ssh_user && earlier.host == host)
+}
+
+async fn enroll_with_authority(
+    orch: &Orchestrator,
+    callback: &McpCallbackRequest,
+    index: usize,
+    enrollment: management::EnrollmentRequest,
+) -> Result<management::EnrollmentStarted, String> {
+    use cairn_common::authorization::AuthorityDecision;
+    let judged = management::judge_enrollment(orch, enrollment).await?;
+    let actor = cairn_core::authorization::resolve_actor(orch, callback).await;
+    if judged.standing.enrolled {
+        // WHY: a repair needs no approval, so an unused one for this account and address was given
+        // for a new machine. It is found by place, because the act it was bound to cannot be rebuilt
+        // from fleet settings that changed while its card waited.
+        if let Some(actor) = &actor {
+            let scope = management::enrollment_scope(orch, &judged.declaration);
+            if cairn_core::authorization::spend_one_unused_approval(actor, &scope).await? {
+                return Err(format!(
+                    "{} was enrolled while this approval waited, so no connection was made. Read cairn://executors/{} for its state",
+                    judged.name(),
+                    judged.name()
+                ));
+            }
+        }
+        // WHY: identical creates share one approval, and a write rerun after its first card raises
+        // no second one, so a later create can be left with none to find.
+        let declaration = &judged.declaration;
+        if created_earlier_in_this_write(callback, index, &declaration.ssh_user, &declaration.host)
+        {
+            return Err(format!(
+                "this write already names {:?} at {}, so no connection was made for the second create. Send it on its own to repair the machine",
+                declaration.ssh_user, declaration.host
+            ));
+        }
+        return management::enroll_judged(orch, judged);
+    }
+    let actor = actor.ok_or(ENROLLMENT_NEEDS_A_RUN)?;
+    let request = management::enrollment_authority_request(orch, &judged).await?;
+    let (decision, _event) =
+        cairn_core::authorization::authorize_recorded(&actor, &request).await?;
+    match decision {
+        AuthorityDecision::AllowedByGrant { .. } => management::enroll_judged(orch, judged),
+        AuthorityDecision::Direct => Err(
+            "Refused: enrolling a new machine was classified as direct work, which it never is; no connection was made"
+                .into(),
+        ),
+        AuthorityDecision::ApprovalRequired(reason) | AuthorityDecision::Forbidden(reason) => {
+            Err(cairn_core::authorization::refusal_message(&request, reason))
+        }
+    }
+}
+
 async fn set_node_profile(
     orch: &Orchestrator,
     callback: &McpCallbackRequest,
@@ -300,32 +428,26 @@ pub(super) async fn dispatch(
                 .map_err(|error| {
                     build_failure(index, item, format!("invalid enrollment request: {error}"))
                 })?;
-            if request.inference_host.is_some()
-                || request.role == Some(cairn_common::executor_protocol::MachineRole::InferenceOnly)
-            {
-                return Err(build_failure(
-                    index,
-                    item,
-                    "Dedicated inference enrollment requires an operator-authorized executor add",
-                ));
-            }
-            if request.host.trim().is_empty() || request.ssh_user.trim().is_empty() {
-                return Err(build_failure(
-                    index,
-                    item,
-                    "enrollment needs a host and an sshUser; everything else is derived",
-                ));
+            if let Some(refusal) = unsupported_enrollment(&request) {
+                return Err(build_failure(index, item, refusal));
             }
             if dry_run {
-                let declaration = management::build_declaration(orch, request)
+                let judged = management::judge_enrollment(orch, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 format!(
-                    "Would enroll {}@{} as cairn://executors/{}, which then dials this runner on its own",
-                    declaration.ssh_user, declaration.host, declaration.display_name,
+                    "Would {} {}@{} as cairn://executors/{}, which then dials this runner on its own",
+                    if judged.standing.enrolled {
+                        "repair"
+                    } else {
+                        "ask the operator to approve enrolling"
+                    },
+                    judged.declaration.ssh_user,
+                    judged.declaration.host,
+                    judged.declaration.display_name,
                 )
             } else {
-                let started = management::enroll(orch, request)
+                let started = enroll_with_authority(orch, callback, index, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 format!(
@@ -796,6 +918,7 @@ mod rename_tests {
         async fn add(
             &self,
             _: RemoteExecutorDeclaration,
+            _: Option<cairn_config::fleet::EnrollmentStanding>,
             _: EnrollmentProgress,
         ) -> Result<RemoteExecutorMutationResult, String> {
             unreachable!("rename must not enroll a machine")
@@ -1368,6 +1491,7 @@ mod node_profile_door_tests {
         async fn add(
             &self,
             _: RemoteExecutorDeclaration,
+            _: Option<cairn_config::fleet::EnrollmentStanding>,
             _: EnrollmentProgress,
         ) -> Result<RemoteExecutorMutationResult, String> {
             unreachable!("a node patch must not enroll")
@@ -1601,5 +1725,573 @@ mod host_memory_group_tests {
                 .host_memory_groups
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod enrollment_door_tests {
+    use super::super::issue_mutation_tests::seed_running_node;
+    use super::*;
+    use cairn_common::authorization::AuthorityLifetimeKind;
+    use cairn_common::executor_protocol::RemotePlatform;
+    use cairn_common::identity::PrincipalRef;
+    use cairn_config::fleet::{
+        EnrollmentStanding, RemoteExecutorConfig, RemoteExecutorDeclaration,
+    };
+    use cairn_core::authorization::permission::{
+        resolve_permission_request, testing::desktop_approval, PermissionAnswer, PermissionDecision,
+    };
+    use management::{EnrollmentProgress, RemoteExecutorLifecycle, RemoteExecutorMutationResult};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const PROJECT: &str = "3b0f5f0e-8a53-4f0e-9a55-3f3d5a0c1111";
+
+    #[derive(Default)]
+    struct SshStep(Mutex<Vec<(RemoteExecutorDeclaration, Option<EnrollmentStanding>)>>);
+
+    #[async_trait::async_trait]
+    impl RemoteExecutorLifecycle for SshStep {
+        async fn add(
+            &self,
+            declaration: RemoteExecutorDeclaration,
+            judged: Option<EnrollmentStanding>,
+            _: EnrollmentProgress,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            self.0.lock().unwrap().push((declaration, judged));
+            Err("recorded".into())
+        }
+        async fn remove(
+            &self,
+            _: &str,
+            _: bool,
+            _: &management::RemovalApplication,
+        ) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("an enrollment must not remove")
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<RemoteExecutorMutationResult, String> {
+            unreachable!("an enrollment must not rename")
+        }
+        async fn check_node(
+            &self,
+            _: &str,
+            _: &NodeOptions,
+            _: bool,
+        ) -> Result<node::NodeCheck, String> {
+            unreachable!("an enrollment must not check a node")
+        }
+        async fn provision_node(
+            &self,
+            _: &str,
+            _: &NodeOptions,
+            _: &PrincipalRef,
+            _: &EnrollmentProgress,
+        ) -> Result<String, String> {
+            unreachable!("an enrollment must not provision a node")
+        }
+    }
+
+    fn machine(id: &str, host: &str) -> RemoteExecutorConfig {
+        RemoteExecutorConfig {
+            host: host.into(),
+            ssh_user: "dev".into(),
+            platform: RemotePlatform::LinuxX86_64,
+            binary_path: "/home/dev/.local/bin/cairn-exec".into(),
+            cairn_home: "/home/dev/.cairn-exec".into(),
+            executor_id: id.into(),
+            device_id: format!("{id}-device"),
+            display_name: id.into(),
+            project_ids: Vec::new(),
+            bootstrapped_at_unix_ms: None,
+            legacy_retired_at_unix_ms: None,
+            legacy_tunnel_port: None,
+            extra_ssh_args: Vec::new(),
+        }
+    }
+
+    struct Door {
+        orch: Orchestrator,
+        run_id: String,
+        ssh: Arc<SshStep>,
+    }
+
+    impl Door {
+        async fn new() -> Self {
+            let orch = crate::test_support::seeded_orchestrator().await;
+            let (_number, _job, run_id) = seed_running_node(&orch).await;
+            orch.db
+                .local
+                .execute(
+                    "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
+                     VALUES (?1, 'default', 'Served', 'served', '/tmp/served', 'main', 1, 1)",
+                    (PROJECT.to_string(),),
+                )
+                .await
+                .unwrap();
+            orch.db
+                .local
+                .execute_script(
+                    "UPDATE jobs SET agent_config_id='builder' WHERE id='job-stop';
+                     UPDATE executions SET snapshot=json_set(snapshot, '$.agents.builder',
+                       json('{\"id\":\"builder\",\"name\":\"Builder\",\"description\":\"\",\"prompt\":\"\",\"fence\":\"ask\"}'))
+                       WHERE id='exec-stop';",
+                )
+                .await
+                .unwrap();
+            let ssh = Arc::new(SshStep::default());
+            orch.fleet.management().install(ssh.clone());
+            let door = Self { orch, run_id, ssh };
+            door.enroll(machine("halo-example", "halo.example"));
+            door
+        }
+
+        fn enroll(&self, config: RemoteExecutorConfig) {
+            management::mutate_fleet(&self.orch, |fleet| {
+                fleet
+                    .remote_executors
+                    .insert(config.executor_id.clone(), config);
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        async fn write_as(&self, run_id: Option<&str>, payload: &Value) -> Value {
+            self.write_all_as(run_id, &[payload]).await
+        }
+
+        async fn write_all_as(&self, run_id: Option<&str>, payloads: &[&Value]) -> Value {
+            let changes = payloads
+                .iter()
+                .map(|payload| {
+                    json!({"target": "cairn://executors", "mode": "create", "payload": payload})
+                })
+                .collect::<Vec<_>>();
+            let request: McpCallbackRequest = serde_json::from_value(json!({
+                "cwd": "/tmp", "tool": "write", "run_id": run_id,
+                "tool_use_id": uuid::Uuid::new_v4().to_string(),
+                "payload": {"changes": changes}
+            }))
+            .unwrap();
+            let answer = cairn_mcp::handlers::write::handle_write(&self.orch, &request).await;
+            serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"))
+        }
+
+        async fn write(&self, payload: &Value) -> Value {
+            self.write_as(Some(&self.run_id), payload).await
+        }
+
+        async fn cards(&self) -> i64 {
+            self.orch
+                .db
+                .local
+                .query_opt_i64("SELECT COUNT(*) FROM permission_requests", ())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn answered(
+            &self,
+            payload: &Value,
+            decision: PermissionDecision,
+            while_waiting: impl FnOnce(),
+        ) -> (Value, String) {
+            let answer = async {
+                let pending = async {
+                    loop {
+                        let card = self
+                            .orch
+                            .db
+                            .local
+                            .query_opt(
+                                "SELECT id, tool_input FROM permission_requests WHERE status='pending'",
+                                (),
+                                |row| {
+                                    use cairn_core_base::storage::RowExt;
+                                    Ok((row.text(0)?, row.text(1)?))
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        if let Some(card) = card {
+                            return card;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let (id, input) = tokio::time::timeout(Duration::from_secs(20), pending)
+                    .await
+                    .expect("the write raises a card");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    self.connected().await,
+                    0,
+                    "nothing connects before the answer"
+                );
+                while_waiting();
+                resolve_permission_request(
+                    &self.orch,
+                    &id,
+                    PermissionAnswer::from_operator(decision, desktop_approval())
+                        .with_lifetime(Some(AuthorityLifetimeKind::Once)),
+                )
+                .await
+                .unwrap();
+                let input: Value = serde_json::from_str(&input).unwrap();
+                assert_eq!(input["reason"], "executor_enrollment");
+                input["authority"]["summary"].as_str().unwrap().to_string()
+            };
+            tokio::join!(self.write(payload), answer)
+        }
+
+        fn callback(&self) -> McpCallbackRequest {
+            serde_json::from_value(json!({
+                "cwd": "/tmp", "tool": "write", "payload": {}, "run_id": self.run_id
+            }))
+            .unwrap()
+        }
+
+        async fn approve(&self, new: &ChangeItem, held_by: Option<&str>) {
+            use cairn_core::authorization::{issue_grant, resolve_actor, GrantIssue};
+            let callback = self.callback();
+            let Some(cairn_core::authorization::prepare::Prepared::Authority(request)) =
+                enrollment_authority(&self.orch, &callback, new).await
+            else {
+                panic!("a new machine raises a card");
+            };
+            let actor = resolve_actor(&self.orch, &callback).await.unwrap();
+            let mut principal = actor.principal.clone();
+            if let Some(run_id) = held_by {
+                principal.run_id = Some(run_id.into());
+            }
+            issue_grant(
+                &self.orch.db.local,
+                GrantIssue {
+                    request: request.clone(),
+                    principal,
+                    audience: actor.audience.clone(),
+                    lifetime: AuthorityLifetimeKind::Once,
+                    request_id: Some(uuid::Uuid::new_v4().to_string()),
+                    turn_id: actor.context.turn_id.clone(),
+                    session_id: actor.context.session_id.clone(),
+                    expires_at: None,
+                    provenance: cairn_common::authorization::AuthorityProvenance {
+                        issuer: "operator_prompt".into(),
+                        ..Default::default()
+                    },
+                    constraints: cairn_common::authorization::AuthorityConstraintSet::for_approval(
+                        &request,
+                        request.bind_act().as_ref(),
+                        AuthorityLifetimeKind::Once,
+                    )
+                    .unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn unused_approvals(&self) -> i64 {
+            self.orch
+                .db
+                .local
+                .query_opt_i64(
+                    "SELECT COUNT(*) FROM authority_grants WHERE consumed_at IS NULL",
+                    (),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn connected(&self) -> usize {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            self.ssh.0.lock().unwrap().len()
+        }
+    }
+
+    fn item(payload: Value) -> ChangeItem {
+        super::super::issue_mutation_tests::change_item(
+            "cairn://executors",
+            ChangeMode::Create,
+            Some(payload),
+        )
+    }
+
+    fn error(answer: &Value) -> &str {
+        answer["failures"][0]["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the write is refused: {answer}"))
+    }
+
+    #[tokio::test]
+    async fn a_new_machine_connects_only_after_the_operator_approves_exactly_it() {
+        let door = Door::new().await;
+        let every = json!({"host": "new.example", "sshUser": "dev"});
+
+        let (refused, card) = door.answered(&every, PermissionDecision::Deny, || {}).await;
+        error(&refused);
+        assert_eq!(door.connected().await, 0);
+        for shown in [
+            "\"dev\" at new.example",
+            "every project, including ones added later",
+        ] {
+            assert!(card.contains(shown), "{card}");
+        }
+        assert!(card.contains("installs its executor there"), "{card}");
+        for derived in ["executor ID", "device ID", "to ssh"] {
+            assert!(!card.contains(derived), "{card}");
+        }
+
+        let listed = json!({
+            "host": "new.example", "sshUser": "dev", "projectKeys": ["served"], "role": "explicitOnly",
+            "executorId": "chosen", "displayName": "halo-two", "deviceId": "chosen-hardware", "extraSshArgs": ["-4"]
+        });
+        let (applied, card) = door
+            .answered(&listed, PermissionDecision::Allow, || {})
+            .await;
+        assert!(applied.get("failures").is_none(), "{applied}");
+        for shown in [
+            "only the project served",
+            "explicit only",
+            "new executor halo-two",
+            "executor ID is chosen",
+            "device ID is \"chosen-hardware\"",
+            "passes -4 to ssh",
+        ] {
+            assert!(card.contains(shown), "{card}");
+        }
+        assert_eq!(door.connected().await, 1);
+        let (declaration, judged) = door.ssh.0.lock().unwrap()[0].clone();
+        assert_eq!(declaration.host, "new.example");
+        assert_eq!(declaration.project_ids, [PROJECT]);
+        assert!(!judged.unwrap().enrolled, "the manager can check it again");
+        assert_eq!(door.cards().await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_approval_covers_one_declaration_once() {
+        let door = Door::new().await;
+        let callback = door.callback();
+        let approved = item(json!({"host": "new.example", "sshUser": "dev"}));
+        door.approve(&approved, None).await;
+        let apply = |item: ChangeItem| {
+            let (orch, callback) = (&door.orch, &callback);
+            async move { dispatch(orch, callback, 0, &item, false, &CairnResource::Executors).await }
+        };
+        for other in [
+            json!({"host": "other.example", "sshUser": "dev"}),
+            json!({"host": "new.example", "sshUser": "ops"}),
+            json!({"host": "new.example", "sshUser": "dev", "projectKeys": ["served"]}),
+        ] {
+            apply(item(other)).await.unwrap_err();
+        }
+        assert_eq!(door.connected().await, 0);
+        apply(approved.clone()).await.unwrap();
+        assert_eq!(door.connected().await, 1);
+        apply(approved).await.unwrap_err();
+        assert_eq!(door.connected().await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_enrolled_machine_is_repaired_unasked_and_never_changed() {
+        let door = Door::new().await;
+        for changed in [
+            json!({"host": "other.example", "sshUser": "dev", "executorId": "halo-example"}),
+            json!({"host": "halo-example", "sshUser": "dev"}),
+            json!({"host": "halo.example", "sshUser": "Dev"}),
+            json!({"host": "halo.example", "sshUser": "ops", "executorId": "halo-example"}),
+            json!({"host": "halo.example", "sshUser": "dev", "executorId": "second"}),
+            json!({"host": "halo.example", "sshUser": "dev", "projectKeys": ["served"]}),
+            json!({"host": "halo.example", "sshUser": "dev", "deviceId": "other"}),
+            json!({"host": "new.example", "sshUser": "dev", "deviceId": "halo-example-device"}),
+            json!({"host": "halo.example", "sshUser": "dev", "displayName": "other"}),
+            json!({"host": "halo.example", "sshUser": "dev", "binaryPath": "/tmp/cairn-exec"}),
+            json!({"host": "halo.example", "sshUser": "dev", "cairnHome": "/tmp/home"}),
+            json!({"host": "halo.example", "sshUser": "dev", "extraSshArgs": ["-4"]}),
+            json!({"host": "halo.example", "sshUser": "dev", "role": "publishOnly", "publishKinds": ["desktopRelease"]}),
+        ] {
+            let answer = door.write(&changed).await;
+            assert!(
+                error(&answer).contains("no connection was made"),
+                "{answer}"
+            );
+        }
+        for hidden in [
+            json!({"host": "new.example", "sshUser": "dev@evil.example"}),
+            json!({"host": "safe@evil.example", "sshUser": "dev"}),
+            json!({"host": "new.example\nserving nothing", "sshUser": "dev"}),
+        ] {
+            error(&door.write(&hidden).await);
+        }
+        assert_eq!((door.connected().await, door.cards().await), (0, 0));
+
+        for unchanged in [
+            json!({"host": "halo.example", "sshUser": "dev"}),
+            json!({"host": "halo.example", "sshUser": "dev", "projectKeys": [], "cairnHome": "/home/dev/.cairn-exec"}),
+        ] {
+            let answer = door.write(&unchanged).await;
+            assert!(answer.get("failures").is_none(), "{answer}");
+        }
+        assert_eq!((door.connected().await, door.cards().await), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn an_approval_lapses_if_the_machine_or_its_host_is_enrolled_while_it_waits() {
+        let request = json!({"host": "new.example", "sshUser": "dev"});
+        let mut other_account = machine("ops-new", "new.example");
+        other_account.ssh_user = "ops".into();
+        for enrolled in [
+            machine("new-example", "new.example"),
+            machine("new-example", "elsewhere.example"),
+            other_account,
+        ] {
+            let door = Door::new().await;
+            let (answer, _) = door
+                .answered(&request, PermissionDecision::Allow, || {
+                    door.enroll(enrolled)
+                })
+                .await;
+            error(&answer);
+            assert_eq!(door.connected().await, 0, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_never_becomes_a_repair_when_its_neighbours_changed_too() {
+        let request = json!({"host": "new.example", "sshUser": "dev"});
+        let plain = machine("new-example", "new.example");
+        let mut unshown = plain.clone();
+        unshown.extra_ssh_args = vec!["-6".into()];
+        unshown.binary_path = "/opt/unshown/cairn-exec".into();
+        unshown.cairn_home = "/opt/unshown/home".into();
+        for enrolled in [plain, unshown] {
+            let door = Door::new().await;
+            let mut neighbour = machine("ops-new", "new.example");
+            neighbour.ssh_user = "ops".into();
+            door.enroll(neighbour);
+            let (answer, _) = door
+                .answered(&request, PermissionDecision::Allow, || {
+                    management::mutate_fleet(&door.orch, |fleet| {
+                        fleet.remote_executors.remove("ops-new");
+                        Ok(())
+                    })
+                    .unwrap();
+                    door.enroll(enrolled);
+                })
+                .await;
+            assert!(
+                error(&answer).contains("was enrolled while this approval waited"),
+                "{answer}"
+            );
+            assert_eq!(
+                (door.connected().await, door.unused_approvals().await),
+                (0, 0)
+            );
+
+            let repaired = door.write(&request).await;
+            assert!(repaired.get("failures").is_none(), "{repaired}");
+            assert_eq!((door.connected().await, door.cards().await), (1, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_create_becomes_a_repair_because_an_earlier_one_was_refused() {
+        let plain = json!({"host": "new.example", "sshUser": "dev"});
+        let explicit = json!({"host": "new.example", "sshUser": "dev", "role": "explicitOnly"});
+        for (creates, approved) in [
+            ([&plain, &explicit], vec![&plain, &explicit]),
+            ([&plain, &plain], vec![&plain]),
+        ] {
+            let door = Door::new().await;
+            for create in approved {
+                door.approve(&item(create.clone()), None).await;
+            }
+            door.enroll(machine("new-example", "new.example"));
+            let answer = door.write_all_as(Some(&door.run_id), &creates).await;
+            assert_eq!(
+                answer["failures"].as_array().map(Vec::len),
+                Some(2),
+                "{answer}"
+            );
+            assert_eq!(
+                (door.connected().await, door.unused_approvals().await),
+                (0, 0),
+                "{answer}"
+            );
+        }
+
+        let door = Door::new().await;
+        for create in [&plain, &explicit] {
+            door.approve(&item(create.clone()), None).await;
+        }
+        door.enroll(machine("new-example", "new.example"));
+        for (create, unused) in [(&plain, 1), (&explicit, 0)] {
+            error(&door.write(create).await);
+            assert_eq!(
+                (door.connected().await, door.unused_approvals().await),
+                (0, unused)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_write_may_name_two_different_machines() {
+        let known = json!({"host": "halo.example", "sshUser": "dev"});
+        let other = json!({"host": "other.example", "sshUser": "dev"});
+
+        let door = Door::new().await;
+        door.enroll(machine("other-example", "other.example"));
+        let answer = door
+            .write_all_as(Some(&door.run_id), &[&known, &other])
+            .await;
+        assert!(answer.get("failures").is_none(), "{answer}");
+        assert_eq!((door.connected().await, door.cards().await), (2, 0));
+
+        let door = Door::new().await;
+        let new = json!({"host": "new.example", "sshUser": "dev"});
+        for create in [&new, &other] {
+            door.approve(&item(create.clone()), None).await;
+        }
+        let answer = door.write_all_as(Some(&door.run_id), &[&new, &other]).await;
+        assert!(answer.get("failures").is_none(), "{answer}");
+        assert_eq!(
+            (door.connected().await, door.unused_approvals().await),
+            (2, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repair_leaves_another_runs_approval_alone() {
+        let request = json!({"host": "new.example", "sshUser": "dev"});
+        for (held_by, connected, unused) in [(Some("another-run"), 1, 1), (None, 0, 0)] {
+            let door = Door::new().await;
+            door.approve(&item(request.clone()), held_by).await;
+            door.enroll(machine("new-example", "new.example"));
+            let answer = door.write(&request).await;
+            assert_eq!(
+                (door.connected().await, door.unused_approvals().await),
+                (connected, unused),
+                "{answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_with_no_run_enrolls_nothing_and_the_operator_command_asks_nothing() {
+        let door = Door::new().await;
+        let new = json!({"host": "new.example", "sshUser": "dev"});
+        let answer = door.write_as(None, &new).await;
+        assert!(error(&answer).contains("cairn executor add"), "{answer}");
+        assert_eq!(door.connected().await, 0);
+
+        management::enroll(&door.orch, serde_json::from_value(new).unwrap())
+            .await
+            .unwrap();
+        assert_eq!((door.connected().await, door.cards().await), (1, 0));
+        assert!(door.ssh.0.lock().unwrap()[0].1.is_none());
     }
 }

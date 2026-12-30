@@ -5,6 +5,7 @@ use cairn_common::executor_protocol::{
     executor_names_match, ExecutorRuntimePolicy, RemotePlatform,
 };
 pub use cairn_config::drain::RemovalApplication;
+pub use cairn_config::fleet::EnrollmentStanding;
 use cairn_db::storage::RowExt;
 use cairn_uri::normalize_executor_name;
 use serde::{Deserialize, Serialize};
@@ -327,10 +328,7 @@ pub struct EnrollmentStarted {
     pub uri: String,
 }
 
-pub fn declaration_defaults(
-    request: &EnrollmentRequest,
-    configured: &FleetConfig,
-) -> Result<RemoteExecutorDeclaration, String> {
+fn derive_executor_id(request: &EnrollmentRequest, configured: &FleetConfig) -> String {
     let mut derived_executor_id = safe_executor_id(&request.host);
     if configured
         .remote_executors
@@ -339,6 +337,18 @@ pub fn declaration_defaults(
     {
         derived_executor_id = safe_executor_id(&format!("{}-{}", request.ssh_user, request.host));
     }
+    derived_executor_id
+}
+
+fn derive_device_id(executor_id: &str) -> String {
+    format!("{executor_id}-device")
+}
+
+pub fn declaration_defaults(
+    request: &EnrollmentRequest,
+    configured: &FleetConfig,
+) -> Result<RemoteExecutorDeclaration, String> {
+    let derived_executor_id = derive_executor_id(request, configured);
     let executor_id = request
         .executor_id
         .as_deref()
@@ -378,7 +388,7 @@ pub fn declaration_defaults(
         binary_path: None,
         cairn_home: None,
         executor_id: executor_id.clone(),
-        device_id: format!("{executor_id}-device"),
+        device_id: derive_device_id(&executor_id),
         display_name: executor_id,
         project_ids: Vec::new(),
         legacy_tunnel_port: None,
@@ -440,12 +450,12 @@ pub async fn resolve_project_ids(
     Ok(project_ids)
 }
 
-pub async fn build_declaration(
+async fn declare_against(
     orch: &Orchestrator,
     request: EnrollmentRequest,
+    configured: &FleetConfig,
 ) -> Result<RemoteExecutorDeclaration, String> {
-    let configured = crate::config::settings::load_fleet(&orch.config_dir);
-    let defaults = declaration_defaults(&request, &configured)?;
+    let defaults = declaration_defaults(&request, configured)?;
     let (role, publish_kinds) = resolve_role_and_publish_kinds(&request, &defaults)?;
     let project_ids = match request.project_keys.as_deref() {
         Some(keys) => resolve_project_ids(orch, keys).await?,
@@ -498,9 +508,181 @@ pub async fn enroll(
     orch: &Orchestrator,
     request: EnrollmentRequest,
 ) -> Result<EnrollmentStarted, String> {
-    let declaration = build_declaration(orch, request).await?;
-    let name = normalize_executor_name(&declaration.display_name)
-        .unwrap_or_else(|| declaration.display_name.clone());
+    let configured = crate::config::settings::load_fleet(&orch.config_dir);
+    let declaration = declare_against(orch, request, &configured).await?;
+    start_enrollment(orch, declaration, None)
+}
+
+#[derive(Debug, Clone)]
+pub struct JudgedEnrollment {
+    pub declaration: RemoteExecutorDeclaration,
+    pub standing: EnrollmentStanding,
+    pub derived_executor_id: String,
+}
+
+impl JudgedEnrollment {
+    pub fn name(&self) -> String {
+        declared_name(&self.declaration)
+    }
+}
+
+fn declared_name(declaration: &RemoteExecutorDeclaration) -> String {
+    normalize_executor_name(&declaration.display_name)
+        .unwrap_or_else(|| declaration.display_name.clone())
+}
+
+pub async fn judge_enrollment(
+    orch: &Orchestrator,
+    request: EnrollmentRequest,
+) -> Result<JudgedEnrollment, String> {
+    let saved = crate::config::settings::read_fleet_strict(&orch.config_dir)?;
+    let derived_executor_id = derive_executor_id(&request, &saved);
+    let declaration = declare_against(orch, request, &saved).await?;
+    let standing = saved.judge_enrollment(&declaration)?;
+    Ok(JudgedEnrollment {
+        declaration,
+        standing,
+        derived_executor_id,
+    })
+}
+
+pub fn enroll_judged(
+    orch: &Orchestrator,
+    judged: JudgedEnrollment,
+) -> Result<EnrollmentStarted, String> {
+    start_enrollment(orch, judged.declaration, Some(judged.standing))
+}
+
+pub fn enrollment_scope(
+    orch: &Orchestrator,
+    declaration: &RemoteExecutorDeclaration,
+) -> cairn_common::authorization::AuthorityScope {
+    use cairn_common::authorization::{AuthorityAction, AuthorityPlace, AuthorityScope};
+    AuthorityScope::new(
+        AuthorityPlace::SshHost {
+            runner_device_id: orch.anon_device_manager.device_id(),
+            host: declaration.host.clone(),
+            ssh_user: declaration.ssh_user.clone(),
+        },
+        AuthorityAction::Enroll,
+    )
+}
+
+pub async fn enrollment_authority_request(
+    orch: &Orchestrator,
+    judged: &JudgedEnrollment,
+) -> Result<cairn_common::authorization::AuthorityRequest, String> {
+    use cairn_common::authorization::{ActDigest, AuthorityMutation, AuthorityRequest};
+    let declaration = &judged.declaration;
+    let projects = project_keys(orch, &declaration.project_ids).await?;
+    let runner = orch.anon_device_manager.device_id();
+    let declared = serde_json::to_string(declaration).map_err(|error| error.to_string())?;
+    let act = ActDigest::of("executor.enrollment", |encoder| {
+        encoder.field("runner", &runner);
+        encoder.field("declaration", &declared);
+        encoder.field("beside", &judged.standing.beside.len().to_string());
+        for (index, held) in judged.standing.beside.iter().enumerate() {
+            encoder.field(&format!("beside[{index}]"), held);
+        }
+    });
+    Ok(AuthorityRequest::new(
+        enrollment_scope(orch, declaration),
+        AuthorityMutation::Create,
+        enrollment_summary(judged, &projects),
+    )
+    .with_act(act))
+}
+
+async fn project_keys(orch: &Orchestrator, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys = std::collections::HashMap::new();
+    for db in orch.db.all_dbs().await {
+        for project in cairn_core_base::projects::crud::list_db(&db)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            keys.insert(project.id, project.key);
+        }
+    }
+    ids.iter()
+        .map(|id| {
+            keys.get(id)
+                .cloned()
+                .ok_or_else(|| format!("project {id} is not on this runner"))
+        })
+        .collect()
+}
+
+fn enrollment_summary(judged: &JudgedEnrollment, projects: &[String]) -> String {
+    let declaration = &judged.declaration;
+    let serves = if projects.is_empty() {
+        "every project, including ones added later".to_string()
+    } else {
+        format!(
+            "{} {}",
+            if projects.len() == 1 {
+                "only the project"
+            } else {
+                "only the projects"
+            },
+            projects.join(", ")
+        )
+    };
+    let mut summary = format!(
+        "enroll the account \"{}\" at {} as the new executor {}, serving {serves}. Cairn signs in with its own account's SSH keys and installs its executor there, and the machine then receives those projects' code and commands.",
+        declaration.ssh_user,
+        declaration.host,
+        declared_name(declaration),
+    );
+    if declaration.role != crate::fleet::MachineRole::General {
+        summary.push_str(&format!(
+            " Its role is {}: it {}.",
+            declaration.role.label(),
+            declaration.role.describe_accepted()
+        ));
+    }
+    if !declaration.publish_kinds.is_empty() {
+        let kinds = declaration
+            .publish_kinds
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>();
+        summary.push_str(&format!(" It publishes {}.", kinds.join(", ")));
+    }
+    for (what, path) in [
+        ("binary", &declaration.binary_path),
+        ("home", &declaration.cairn_home),
+    ] {
+        if let Some(path) = path {
+            summary.push_str(&format!(" Its {what} goes at {path:?}."));
+        }
+    }
+    if declaration.executor_id != judged.derived_executor_id {
+        summary.push_str(&format!(" Its executor ID is {}.", declaration.executor_id));
+    }
+    if declaration.device_id != derive_device_id(&declaration.executor_id) {
+        summary.push_str(&format!(" Its device ID is {:?}.", declaration.device_id));
+    }
+    if !declaration.extra_ssh_args.is_empty() {
+        summary.push_str(&format!(
+            " Cairn passes {} to ssh.",
+            declaration.extra_ssh_args.join(" ")
+        ));
+    }
+    summary.push_str(
+        " The address is as the agent gave it; which machine answers there is not verified.",
+    );
+    summary
+}
+
+fn start_enrollment(
+    orch: &Orchestrator,
+    declaration: RemoteExecutorDeclaration,
+    judged: Option<EnrollmentStanding>,
+) -> Result<EnrollmentStarted, String> {
+    let name = declared_name(&declaration);
     let management = orch.fleet.management();
     let lifecycle = management.lifecycle()?.clone();
     let operation =
@@ -515,7 +697,7 @@ pub async fn enroll(
     };
     let emitter = orch.services.emitter.clone();
     cairn_common::task::spawn(async move {
-        let outcome = lifecycle.add(declaration, progress.clone()).await;
+        let outcome = lifecycle.add(declaration, judged, progress.clone()).await;
         match outcome {
             _ if progress
                 .current_phase()

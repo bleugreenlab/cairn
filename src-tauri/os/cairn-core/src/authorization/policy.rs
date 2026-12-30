@@ -83,6 +83,12 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
         (AuthorityPlace::Executor { .. }, AuthorityAction::Enroll) => {
             AuthorityPolicy::RequiresApproval(AuthorityReason::NodeProfile)
         }
+        (AuthorityPlace::SshHost { .. }, AuthorityAction::Enroll) => {
+            AuthorityPolicy::RequiresApproval(AuthorityReason::ExecutorEnrollment)
+        }
+        (AuthorityPlace::SshHost { .. }, _) => {
+            AuthorityPolicy::Forbidden(AuthorityReason::StructurallyInvalid)
+        }
         (AuthorityPlace::Executor { .. }, AuthorityAction::Lease) => {
             AuthorityPolicy::RequiresApproval(AuthorityReason::ExecutorLease)
         }

@@ -772,6 +772,36 @@ fn validate_public_executor_name(display_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentStanding {
+    pub enrolled: bool,
+    pub beside: Vec<String>,
+}
+
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+// WHY: ssh splits `user@host` at the last '@' and also accepts `ssh://` targets, so a looser
+// character set would let an address reach a different host than the one an approval shows.
+fn validate_shown_address(ssh_user: &str, host: &str) -> Result<(), String> {
+    let host_is_plain = host.chars().all(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, '.' | '-' | '_' | ':' | '%' | '[' | ']')
+    });
+    let user_is_plain = ssh_user.trim() == ssh_user
+        && ssh_user.chars().all(|character| {
+            (character.is_ascii_graphic() && !matches!(character, '@' | ':' | '/' | '"'))
+                || character == ' '
+        });
+    if host_is_plain && user_is_plain {
+        return Ok(());
+    }
+    Err(format!(
+        "{ssh_user:?} at {host:?} has characters an approval cannot show plainly; the operator can enroll it with `cairn executor add`"
+    ))
+}
+
 fn is_safe_executor_id(value: &str) -> bool {
     let mut characters = value.chars();
     characters
@@ -783,6 +813,94 @@ fn is_safe_executor_id(value: &str) -> bool {
 }
 
 impl FleetConfig {
+    pub fn judge_enrollment(
+        &self,
+        declaration: &RemoteExecutorDeclaration,
+    ) -> Result<EnrollmentStanding, String> {
+        declaration.validate()?;
+        if let Some(held) = self.remote_executors.get(&declaration.executor_id) {
+            let differs = [
+                ("host", held.host != declaration.host),
+                ("sshUser", held.ssh_user != declaration.ssh_user),
+                ("projectKeys", held.project_ids != declaration.project_ids),
+                ("deviceId", held.device_id != declaration.device_id),
+                ("displayName", held.display_name != declaration.display_name),
+                (
+                    "binaryPath",
+                    declaration
+                        .binary_path
+                        .as_ref()
+                        .is_some_and(|path| *path != held.binary_path),
+                ),
+                (
+                    "cairnHome",
+                    declaration
+                        .cairn_home
+                        .as_ref()
+                        .is_some_and(|path| *path != held.cairn_home),
+                ),
+                (
+                    "extraSshArgs",
+                    held.extra_ssh_args != declaration.extra_ssh_args,
+                ),
+                (
+                    "publishKinds",
+                    effective_publish_kinds(&declaration.publish_kinds)
+                        != self.publish_kinds_of(&held.executor_id),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(field, differs)| differs.then_some(field))
+            .collect::<Vec<_>>();
+            if differs.is_empty() {
+                return Ok(EnrollmentStanding {
+                    enrolled: true,
+                    beside: Vec::new(),
+                });
+            }
+            return Err(format!(
+                "{} is already enrolled as {}@{} under the executor ID {}, and this request differs in {}. These are fixed at enrollment, so no connection was made. Leave them out to repair the machine as it is enrolled, or remove it and enroll it again, which asks the operator",
+                held.display_name,
+                held.ssh_user,
+                held.host,
+                held.executor_id,
+                differs.join(", ")
+            ));
+        }
+        if let Some(held) = self
+            .remote_executors
+            .values()
+            .find(|held| held.device_id == declaration.device_id)
+        {
+            return Err(format!(
+                "the device ID {} already belongs to {}; no connection was made. Leave deviceId out to have one derived",
+                declaration.device_id, held.display_name
+            ));
+        }
+        validate_shown_address(&declaration.ssh_user, &declaration.host)?;
+        let beside = self
+            .remote_executors
+            .values()
+            .filter(|held| host_key(&held.host) == host_key(&declaration.host))
+            .collect::<Vec<_>>();
+        if let Some(held) = beside
+            .iter()
+            .find(|held| held.ssh_user == declaration.ssh_user)
+        {
+            return Err(format!(
+                "{}@{} is already enrolled as {}, so it cannot be enrolled again under the executor ID {}; no connection was made",
+                held.ssh_user, held.host, held.display_name, declaration.executor_id
+            ));
+        }
+        Ok(EnrollmentStanding {
+            enrolled: false,
+            beside: beside
+                .into_iter()
+                .map(|held| format!("{} {}@{}", held.executor_id, held.ssh_user, held.host))
+                .collect(),
+        })
+    }
+
     pub fn resolved_placement_profiles(&self) -> BTreeMap<String, PlacementProfile> {
         let mut profiles = built_in_placement_profiles();
         profiles.extend(self.placement_profiles.clone());
@@ -1053,11 +1171,7 @@ impl FleetConfig {
         executor_id: &str,
         kinds: &[PublicationKind],
     ) -> Result<bool, String> {
-        let wanted = match normalized_publish_kinds(kinds) {
-            kinds if kinds.is_empty() => PublicationKind::PUBLISHER_DEFAULT.to_vec(),
-            kinds => kinds,
-        };
-        if wanted != self.publish_kinds_of(executor_id) {
+        if effective_publish_kinds(kinds) != self.publish_kinds_of(executor_id) {
             return Err(PUBLISH_KINDS_ARE_FIXED.to_string());
         }
         Ok(false)
@@ -1490,6 +1604,13 @@ fn normalized_publish_kinds(kinds: &[PublicationKind]) -> Vec<PublicationKind> {
     kinds.sort();
     kinds.dedup();
     kinds
+}
+
+fn effective_publish_kinds(kinds: &[PublicationKind]) -> Vec<PublicationKind> {
+    match normalized_publish_kinds(kinds) {
+        kinds if kinds.is_empty() => PublicationKind::PUBLISHER_DEFAULT.to_vec(),
+        kinds => kinds,
+    }
 }
 
 fn default_capacity_wait_horizon_seconds() -> u64 {

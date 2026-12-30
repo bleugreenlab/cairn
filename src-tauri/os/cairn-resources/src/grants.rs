@@ -232,6 +232,9 @@ fn scope_label(scope: &AuthorityScope) -> String {
             _,
         ) => format!("{verb} {provider} account {account_id}"),
         (AuthorityPlace::ThreadDbRows { table, .. }, _) => format!("{verb} rows in {table}"),
+        (AuthorityPlace::SshHost { host, ssh_user, .. }, _) => {
+            format!("{verb} {ssh_user}@{host} as an executor")
+        }
         (AuthorityPlace::HostPath { canonical_path }, _) => format!("{verb} {canonical_path}"),
         (AuthorityPlace::Resource { canonical_uri }, _) => format!("{verb} {canonical_uri}"),
         (AuthorityPlace::ExecutionQueue { .. }, AuthorityAction::Write) => {

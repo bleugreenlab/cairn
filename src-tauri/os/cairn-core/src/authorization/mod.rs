@@ -627,6 +627,36 @@ pub async fn authorize_recorded(
     Ok((decision, event_id))
 }
 
+pub async fn spend_one_unused_approval(
+    actor: &AuthorityActor,
+    scope: &cairn_common::authorization::AuthorityScope,
+) -> Result<bool, String> {
+    let at = now();
+    let candidates = store::candidate_grants_for_keys(
+        &actor.db,
+        &actor.audience.workspace_id,
+        &scope.candidate_keys(),
+    )
+    .await
+    .map_err(|e| format!("could not read authority grants: {e}"))?;
+    for grant in candidates {
+        let held = grant.scope == *scope
+            && grant.audience == actor.audience
+            && matches!(grant.lifetime, AuthorityLifetime::Once { .. })
+            && grant.principal.run_id.is_some()
+            && grant.principal.run_id == actor.context.run_id
+            && !grant.is_spent(at);
+        if held
+            && store::consume_grant(&actor.db, &grant.id, at)
+                .await
+                .map_err(|e| format!("could not consume authority grant: {e}"))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn adjudicate(
     actor: &AuthorityActor,
     request: &AuthorityRequest,

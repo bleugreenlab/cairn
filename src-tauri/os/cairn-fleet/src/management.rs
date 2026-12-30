@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{executor_names_match, RemotePlatform};
 use cairn_common::identity::PrincipalRef;
-use cairn_config::fleet::{RemoteExecutorConfig, RemoteExecutorDeclaration};
+use cairn_config::fleet::{EnrollmentStanding, RemoteExecutorConfig, RemoteExecutorDeclaration};
 use serde::{Deserialize, Serialize};
 
 use crate::node_provision::{NodeCheck, NodeOptions};
@@ -109,9 +109,13 @@ impl LeftOnHost {
 
 #[async_trait]
 pub trait RemoteExecutorLifecycle: Send + Sync {
+    // WHY: an add can wait on the machine's lock while another enrollment or a removal finishes,
+    // so the implementation compares `judged` with the saved fleet under that lock, before it
+    // connects. The operator's own enrollments pass None.
     async fn add(
         &self,
         declaration: RemoteExecutorDeclaration,
+        judged: Option<EnrollmentStanding>,
         progress: EnrollmentProgress,
     ) -> Result<RemoteExecutorMutationResult, String>;
 

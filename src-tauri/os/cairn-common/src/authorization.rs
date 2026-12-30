@@ -90,6 +90,11 @@ pub enum AuthorityPlace {
         scope: String,
         name: String,
     },
+    SshHost {
+        runner_device_id: String,
+        host: String,
+        ssh_user: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -230,6 +235,16 @@ impl AuthorityScope {
                 shorthand_segment(name),
                 shorthand_segment(slot_ref)
             ),
+            AuthorityPlace::SshHost {
+                runner_device_id,
+                host,
+                ssh_user,
+            } => format!(
+                "ssh-host/{}/{}/{}",
+                shorthand_segment(runner_device_id),
+                shorthand_segment(host),
+                shorthand_segment(ssh_user)
+            ),
         };
         format!("{place}:{}", self.action.as_str())
     }
@@ -282,6 +297,7 @@ impl AuthorityScope {
             AuthorityPlace::BranchCatchUp { .. } => "branch_catch_up",
             AuthorityPlace::Messages { .. } => "messages",
             AuthorityPlace::SecretSlot { .. } => "secret_slot",
+            AuthorityPlace::SshHost { .. } => "ssh_host",
         }
     }
 }
@@ -940,7 +956,7 @@ impl AuthorityRequest {
                 (
                     AuthorityPlace::Executor { .. },
                     AuthorityAction::Write | AuthorityAction::Enroll
-                )
+                ) | (AuthorityPlace::SshHost { .. }, _)
             )
     }
 }
@@ -1708,6 +1724,7 @@ pub enum AuthorityReason {
     ProjectLibraryTrust,
     MachineServiceSelection,
     NodeProfile,
+    ExecutorEnrollment,
     ExecutorLease,
     SecretSlotUse,
     BucketAccess,
@@ -1732,6 +1749,7 @@ impl AuthorityReason {
             AuthorityReason::ProjectLibraryTrust => "project_library_trust",
             AuthorityReason::MachineServiceSelection => "machine_service_selection",
             AuthorityReason::NodeProfile => "node_profile",
+            AuthorityReason::ExecutorEnrollment => "executor_enrollment",
             AuthorityReason::ExecutorLease => "executor_lease",
             AuthorityReason::SecretSlotUse => "secret_slot_use",
             AuthorityReason::BucketAccess => "bucket_access",
