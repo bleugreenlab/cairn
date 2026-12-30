@@ -727,25 +727,62 @@ fn at_similarity(similarity: f32) -> [f32; 4] {
 }
 
 #[tokio::test]
-async fn no_tenet_above_the_similarity_floor_skips_the_judge() {
-    let db = fixture("evidence-knn-floor.db").await;
+async fn the_nearest_tenet_is_judged_however_low_its_similarity() {
+    let db = fixture("evidence-knn-distant.db").await;
     approve(&db, 1, "t-design", "LEASE rule").await;
-    let below = add_event(&db, "1", A, "BELOW work").await;
-    let above = add_event(&db, "2", A, "ABOVE work").await;
     let fake = Fake::new(A, 1_000, &db)
         .needle("LEASE", &[1.0, 0.0, 0.0, 0.0])
-        .needle("BELOW", &at_similarity(KNN_FLOOR - 0.005))
-        .needle("ABOVE", &at_similarity(KNN_FLOOR + 0.005));
-    assert_eq!(
-        worker::process(&fake, &db, &below).await,
-        Processed::Skipped("no tenet is near enough")
-    );
-    assert_eq!(event_row(&db, &below.id).await.0, "skipped");
+        .needle("FAINT", &at_similarity(0.05))
+        .needle("OPPOSED", &at_similarity(-0.5));
+    for (index, text) in ["FAINT work", "OPPOSED work"].into_iter().enumerate() {
+        let event = add_event(&db, &index.to_string(), A, text).await;
+        assert_eq!(
+            worker::process(&fake, &db, &event).await,
+            Processed::Done(0),
+            "{text}"
+        );
+        assert_eq!(fake.judges()[index].questions[0].name, "tenet-1", "{text}");
+    }
+}
 
+#[tokio::test]
+async fn a_conclusion_no_tenet_vector_compares_with_skips_the_judge() {
+    let db = fixture("evidence-knn-incomparable.db").await;
+    approve(&db, 1, "t-design", "LEASE rule").await;
+    let event = add_event(&db, "1", A, "SHORT work").await;
+    let fake = Fake::new(A, 1_000, &db).needle("SHORT", &[1.0]);
     assert_eq!(
-        worker::process(&fake, &db, &above).await,
-        Processed::Done(0)
+        worker::process(&fake, &db, &event).await,
+        Processed::Skipped("no tenet vector is comparable")
     );
+    assert_eq!(event_row(&db, &event.id).await.0, "skipped");
+    assert!(fake.judges().is_empty());
+}
+
+#[tokio::test]
+async fn a_tenet_whose_similarity_is_not_a_number_takes_no_place_among_the_nearest() {
+    let db = fixture("evidence-knn-nan.db").await;
+    approve(&db, 1, "t-design", "BROKEN rule").await;
+    let fake = Fake::new(A, 1_000, &db)
+        .needle("BROKEN", &[f32::NAN, 0.0, 0.0, 0.0])
+        .needle("VALID", &at_similarity(-0.5))
+        .needle("WORK", &[1.0, 0.0, 0.0, 0.0]);
+    let alone = add_event(&db, "1", A, "WORK").await;
+    assert_eq!(
+        worker::process(&fake, &db, &alone).await,
+        Processed::Skipped("no tenet vector is comparable")
+    );
+
+    let valid = 2..2 + KNN_K as i64;
+    for number in valid.clone() {
+        approve(&db, number, "t-design", &format!("VALID {number}")).await;
+    }
+    let event = add_event(&db, "2", A, "WORK").await;
+    worker::process(&fake, &db, &event).await;
+    let [call] = fake.judges().try_into().unwrap();
+    let names: Vec<String> = call.questions.iter().map(|q| q.name.clone()).collect();
+    let expected: Vec<String> = valid.map(|number| format!("tenet-{number}")).collect();
+    assert_eq!(names, expected);
 }
 
 #[tokio::test]
@@ -924,7 +961,8 @@ async fn with_no_decision_capable_offer_the_event_is_skipped_with_the_refusal_un
     let refused = add_event(&db, "1", A, "ABOVE work").await;
     let fake = Fake::new(A, 1_000, &db)
         .needle("LEASE", &[1.0, 0.0, 0.0, 0.0])
-        .needle("ABOVE", &[1.0, 0.0, 0.0, 0.0]);
+        .needle("ABOVE", &[1.0, 0.0, 0.0, 0.0])
+        .needle("incomparable", &[1.0]);
     fake.fail_judge(DecisionFailure::Unanswerable(REFUSAL.into()));
     assert_eq!(
         worker::process(&fake, &db, &refused).await,
@@ -940,14 +978,14 @@ async fn with_no_decision_capable_offer_the_event_is_skipped_with_the_refusal_un
     fake.now.store(1_000_000, Ordering::SeqCst);
     assert!(worker::drain_due(&fake).await.is_empty());
 
-    let mut ordinary = add_event(&db, "2", A, "unrelated work").await;
+    let mut ordinary = add_event(&db, "2", A, "incomparable work").await;
     fake.fail_call(fake.embeds(), EmbedFailure::Refused);
     worker::process(&fake, &db, &ordinary).await;
     assert!(event_row(&db, &ordinary.id).await.3.is_some());
     ordinary.attempts = 1;
     assert_eq!(
         worker::process(&fake, &db, &ordinary).await,
-        Processed::Skipped("no tenet is near enough")
+        Processed::Skipped("no tenet vector is comparable")
     );
     assert_eq!(
         event_row(&db, &ordinary.id).await.3,
@@ -1867,10 +1905,15 @@ async fn a_tenet_naming_a_deleted_file_is_judged_across_threads_whatever_its_sim
         "FARRULE: the fleet queue releases threads in rotation",
     )
     .await;
+    let nearer = 2..2 + KNN_K as i64;
+    for number in nearer.clone() {
+        approve(&db, number, "t-design", &format!("NEARRULE {number}")).await;
+    }
     let event = merged_issue(&db, 40, "t-other", Some("c0ffee"), 1, "WORK merged").await;
     let fake = Fake::new(A, 1_000, &db)
         .needle("WORK", &[1.0, 0.0, 0.0, 0.0])
-        .needle("FARRULE", &at_similarity(KNN_FLOOR - 0.2));
+        .needle("NEARRULE", &at_similarity(0.6))
+        .needle("FARRULE", &at_similarity(0.35));
     fake.set_digest(Ok(Some(rotation_digest())));
     assert_eq!(
         worker::process(&fake, &db, &event).await,
@@ -1878,10 +1921,15 @@ async fn a_tenet_naming_a_deleted_file_is_judged_across_threads_whatever_its_sim
     );
     assert_eq!(*fake.digest_calls.lock().unwrap(), ["c0ffee".to_string()]);
     let [call] = fake.judges().try_into().unwrap();
-    let [question] = call.questions.try_into().unwrap();
-    assert_eq!(question.name, "tenet-1", "reached through the deleted name");
+    let names: Vec<String> = call.questions.iter().map(|q| q.name.clone()).collect();
+    let mut expected: Vec<String> = nearer.map(|number| format!("tenet-{number}")).collect();
+    expected.push("tenet-1".into());
     assert_eq!(
-        option_values(&question),
+        names, expected,
+        "outranked by nearer tenets, and reached through the deleted name"
+    );
+    assert_eq!(
+        option_values(call.questions.last().unwrap()),
         ["supports", "contradicts", "neither", "retires"]
     );
 }

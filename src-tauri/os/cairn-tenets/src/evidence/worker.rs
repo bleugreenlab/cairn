@@ -496,7 +496,7 @@ async fn evaluate(
     let similarity = similarity(deps, db, &project_key, &approved, event, Store::Save).await?;
     let prepared = prepare(&event.text, &approved, &similarity, merge.as_ref());
     if prepared.candidates.is_empty() {
-        return Ok(Evaluation::Skip("no tenet is near enough"));
+        return Ok(Evaluation::Skip("no tenet vector is comparable"));
     }
 
     let decision = match deps

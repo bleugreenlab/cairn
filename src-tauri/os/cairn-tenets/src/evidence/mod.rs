@@ -19,7 +19,6 @@ pub use worker::{judgement, run};
 pub const EVIDENCE_TABLE: &str = "tenet_evidence";
 
 pub const KNN_K: usize = 5;
-pub const KNN_FLOOR: f32 = 0.55;
 pub const CONFIDENCE_FLOOR: f64 = 0.7;
 pub const RETIRE_FLOOR: f64 = 0.85;
 pub const RETIRE_CANDIDATES_MAX: usize = 16;

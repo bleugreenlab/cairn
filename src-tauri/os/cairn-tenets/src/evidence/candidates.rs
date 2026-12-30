@@ -5,8 +5,8 @@ use serde::Serialize;
 use super::digest::{identifiers, words, MergeDigest, Term};
 use super::judge;
 use super::{
-    utc_date, COMMON_TERM_MIN, COMMON_TERM_SHARE, DIGEST_CHARS, KNN_FLOOR, KNN_K,
-    RETIRE_CANDIDATES_MAX, TERM_REACH, TERM_REACH_ALL,
+    utc_date, COMMON_TERM_MIN, COMMON_TERM_SHARE, DIGEST_CHARS, KNN_K, RETIRE_CANDIDATES_MAX,
+    TERM_REACH, TERM_REACH_ALL,
 };
 use crate::{TenetStatus, TenetView};
 use cairn_domain::decision::DecisionNode;
@@ -88,7 +88,12 @@ pub fn prepare<'a>(
     similarity: &HashMap<String, f32>,
     merge: Option<&Merge>,
 ) -> Prepared<'a> {
-    let score = |view: &TenetView| similarity.get(&view.uri).copied();
+    let score = |view: &TenetView| {
+        similarity
+            .get(&view.uri)
+            .copied()
+            .filter(|score| score.is_finite())
+    };
     let by_similarity = |a: &&TenetView, b: &&TenetView| {
         let (left, right) = (score(a), score(b));
         right
@@ -100,7 +105,7 @@ pub fn prepare<'a>(
 
     let mut nearest: Vec<&TenetView> = approved
         .iter()
-        .filter(|view| score(view).is_some_and(|score| score >= KNN_FLOOR))
+        .filter(|view| score(view).is_some())
         .collect();
     nearest.sort_by(by_similarity);
     nearest.truncate(KNN_K);

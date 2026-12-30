@@ -4,7 +4,7 @@ use cairn_core::transitions::Resolution;
 use cairn_core_base::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 use cairn_embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
 use cairn_tenets::evidence::candidates::prepare;
-use cairn_tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
+use cairn_tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_K};
 use cairn_tenets::{TenetFilter, TenetStatus, TenetView};
 
 struct QuietEmitter;
@@ -242,9 +242,8 @@ async fn main() {
         let title = event.text.lines().next().unwrap_or_default();
         println!("{title}");
         for (score, view) in scored.iter().take(KNN_K) {
-            let mark = if *score >= KNN_FLOOR { "*" } else { " " };
             let text: String = view.row.statement.chars().take(90).collect();
-            println!("  {mark} {score:.3}  #{} {text}", view.row.number);
+            println!("  {score:.3}  #{} {text}", view.row.number);
         }
         let similarity = scored
             .iter()
@@ -286,7 +285,7 @@ async fn main() {
         quantile(&all, 0.99)
     );
     println!(
-        "KNN_FLOOR {KNN_FLOOR}: {judged_events} of {} event(s) would reach the judge, with {judged_pairs} tenet(s) in total",
+        "{judged_events} of {} event(s) would reach the judge, with {judged_pairs} tenet(s) in total",
         best.len()
     );
 }
