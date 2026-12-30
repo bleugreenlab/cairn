@@ -301,6 +301,7 @@ impl FileMount {
     }
 }
 
+#[derive(Clone)]
 pub enum ResolvedView {
     Inline(String, String),
     File {
@@ -350,6 +351,10 @@ impl AskViews {
             segments,
             segment_codec: mount.and_then(|mount| mount.codec),
         }
+    }
+
+    pub fn system(&self) -> Option<&str> {
+        self.system.as_deref()
     }
 }
 
