@@ -976,7 +976,6 @@ const SETTLED_TABLES: &[&str] = &[
 
 enum Noted {
     Here,
-    By(&'static str),
     ByAcrossFile(&'static str, &'static str),
     Never(&'static str),
 }
@@ -1004,9 +1003,9 @@ const SITES: &[Site] = &[
         noted: Noted::Here,
     },
     Site {
-        file: "cairn-mcp/src/terminal.rs",
+        file: "cairn-mcp/src/terminal/create.rs",
         function: "insert_terminal_resource",
-        noted: Noted::By("spawn_terminal_session"),
+        noted: Noted::ByAcrossFile("cairn-mcp/src/terminal/spawn.rs", "spawn_terminal_session"),
     },
     Site {
         file: "cairn-core-base/src/execution_outputs/rolling.rs",
@@ -1362,7 +1361,6 @@ fn every_settled_resource_insert_notes_its_owner() {
             used[index] = true;
             let noter = match SITES[index].noted {
                 Noted::Here => Some(function.as_str()),
-                Noted::By(caller) => Some(caller),
                 Noted::ByAcrossFile(file, caller) => {
                     cross_file.push((relative.clone(), line, file, caller));
                     None
