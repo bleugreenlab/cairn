@@ -34,6 +34,10 @@ const NOT_CHECK_SEMANTICS: &[(&str, &str)] = &[
         "one-time storage drain of legacy pass rows",
     ),
     (
+        "os/cairn-core/src/execution/check_log_retention.rs",
+        "retention cleanup of old turn-end check log directories; never plans, keys, transports or parses a verdict",
+    ),
+    (
         "os/cairn-core/src/execution/checkpoints.rs",
         "recipe DAG checkpoints, unrelated to checks",
     ),
