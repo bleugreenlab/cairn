@@ -611,8 +611,11 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "turn-checks",
         "cairn-core turn-end check logs",
         "devops",
-        Undecided {
-            issue: "cairn://p/cairn/7025",
+        Lifecycle {
+            keyed_on: "the issue or thread that owns the job",
+            enforcer: "cairn-core execution::check_log_retention remove_ended_check_logs on each \
+                       scratch maintenance pass: 7 days after both the issue's resolution and the \
+                       last write; never a held job or one with a turn-end wave in flight",
         },
     ),
     dir(

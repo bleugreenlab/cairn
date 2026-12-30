@@ -65,6 +65,16 @@ fn the_tool_cache_has_an_enforced_rule() {
 }
 
 #[test]
+fn turn_end_check_logs_have_an_enforced_rule() {
+    let entry = classify("turn-checks", None).unwrap();
+    assert!(
+        matches!(entry.rule, HomeRule::Lifecycle { enforcer, .. } if enforcer.contains("remove_ended_check_logs")),
+        "turn-checks names its cairn-core enforcer: {:?}",
+        entry.rule
+    );
+}
+
+#[test]
 fn entries_match_exact_names_and_children_refine_their_parent() {
     for unrelated in ["cairn.db.backup", "orch.err.log.2"] {
         assert_eq!(classify(unrelated, None), None, "{unrelated}");

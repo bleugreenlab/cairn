@@ -3046,6 +3046,35 @@ impl Orchestrator {
         released
     }
 
+    // WHY: `act` runs under the in-flight lock, so no wave can start, and under the
+    // job's generation lock, so no detached recorder can write; taken in slot
+    // acquisition's order. It must stay short and never re-enter either.
+    pub(crate) fn while_review_logs_idle<T>(
+        &self,
+        job_id: &str,
+        act: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let map = self
+            .turn_end_checks_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.contains_key(job_id) {
+            return None;
+        }
+        let generation = self
+            .review_log_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(job_id)
+            .cloned();
+        let _writing = generation.as_ref().map(|generation| {
+            generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        Some(act())
+    }
+
     pub fn turn_end_checks_in_flight(&self, job_id: &str) -> bool {
         self.turn_end_checks_in_flight
             .lock()

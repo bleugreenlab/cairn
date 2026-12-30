@@ -4337,7 +4337,11 @@ pub(crate) async fn resolve_job_coords(
 
 #[doc(hidden)]
 pub fn turn_end_log_dir(orch: &Orchestrator, job_id: &str) -> PathBuf {
-    orch.config_dir.join("turn-checks").join(job_id)
+    turn_end_logs_root(orch).join(job_id)
+}
+
+pub(crate) fn turn_end_logs_root(orch: &Orchestrator) -> PathBuf {
+    orch.config_dir.join("turn-checks")
 }
 
 #[doc(hidden)]

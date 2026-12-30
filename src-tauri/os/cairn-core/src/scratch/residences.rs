@@ -267,7 +267,7 @@ pub enum JobFate {
     Missing,
 }
 
-async fn job_fate(
+pub(crate) async fn job_fate(
     dbs: &DbState,
     job_id: &str,
     owners: &mut HashMap<(Option<String>, Option<String>), OwnerFate>,
@@ -297,7 +297,7 @@ async fn job_fate(
     }
 }
 
-fn held_jobs(orch: &Orchestrator) -> HashSet<String> {
+pub(crate) fn held_jobs(orch: &Orchestrator) -> HashSet<String> {
     let mut held = orch.process_state.live_job_ids();
     held.extend(
         orch.repl_state
@@ -373,7 +373,7 @@ pub fn measure(path: &Path) -> Footprint {
     footprint
 }
 
-fn remove_staged(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_staged(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
@@ -382,13 +382,17 @@ fn remove_staged(path: &Path) -> io::Result<()> {
     }
 }
 
-fn remove(root: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn stage(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let staged = root.join(format!(
         "{RECLAIMING_PREFIX}{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::rename(path, &staged)?;
-    remove_staged(&staged)
+    Ok(staged)
+}
+
+fn remove(root: &Path, path: &Path) -> io::Result<()> {
+    remove_staged(&stage(root, path)?)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -622,6 +626,7 @@ pub async fn maintain(orch: &Orchestrator) {
     })
     .await;
     remove_ended_agy_sessions(orch, &cairn_common::paths::agy_sessions_root()).await;
+    crate::execution::check_log_retention::remove_ended_check_logs(orch, now).await;
 }
 
 #[doc(hidden)]

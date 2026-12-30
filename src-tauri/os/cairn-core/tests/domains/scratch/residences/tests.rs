@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cairn_core::execution::check_log_retention::{
+    remove_ended_check_logs, remove_quiet_logs, Pass,
+};
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::node_scratch::owner::{self as scratch_owner, Replica, ScratchOwner};
 use cairn_core::scratch::residences::*;
@@ -386,6 +389,7 @@ async fn world() -> World {
              INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
                VALUES ('live-issue', 'p', 1, 'Live', 'active', 'none', 1, 1),
                       ('done-issue', 'p', 2, 'Done', 'merged', 'none', 1, 1);
+             UPDATE issues SET merged_at = 1 WHERE id = 'done-issue';
              INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, triggered_by)
                VALUES ('e1', 'r', 'live-issue', 'p', 'running', 1, 1, '{}', 'manual'),
                       ('e2', 'r', 'done-issue', 'p', 'complete', 1, 1, '{}', 'manual');
@@ -843,6 +847,193 @@ async fn an_antigravity_launch_folder_goes_with_its_job() {
     let folder = launch_folder(&torn);
     assert!(cairn_core::scratch::remove_job_scratch_dir(&torn));
     assert!(!folder.exists());
+}
+
+fn check_logs(world: &World, job: &str) -> PathBuf {
+    let dir = cairn_core::execution::checks_turn_end::turn_end_log_dir(&world.orch, job);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rust-tests.log"), b"output").unwrap();
+    dir
+}
+
+async fn resolve_done_issue(world: &World, status: &str, at_unix_ms: u64) {
+    world
+        .orch
+        .db
+        .local
+        .execute_script(format!(
+            "UPDATE issues SET status = '{status}', {status}_at = {} WHERE id = 'done-issue';",
+            at_unix_ms / 1_000
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_logs_go_a_week_after_their_owner_ended_and_stay_while_it_is_open() {
+    let world = world().await;
+    world
+        .orch
+        .db
+        .local
+        .execute(
+            "UPDATE jobs SET status = 'complete' WHERE id = 'live-job'",
+            (),
+        )
+        .await
+        .unwrap();
+    let [open_issue, open_thread] = ["live-job", "open-session"].map(|job| check_logs(&world, job));
+    let ended =
+        ["done-job", "done-task", "closed-session", "gone-job"].map(|job| check_logs(&world, job));
+    let stray = ended[0].parent().unwrap().join(".DS_Store");
+    std::fs::write(&stray, b"x").unwrap();
+
+    let early = remove_ended_check_logs(&world.orch, now() + 6 * DAY_MS).await;
+    assert_eq!(early, Pass::default());
+    assert!(ended.iter().all(|dir| dir.exists()), "written this week");
+
+    let pass = remove_ended_check_logs(&world.orch, now() + 8 * DAY_MS).await;
+    assert_eq!(
+        pass,
+        Pass {
+            removed: 4,
+            removed_bytes: 24,
+            failed: 0
+        }
+    );
+    assert!(ended.iter().all(|dir| !dir.exists()));
+    assert!(
+        open_issue.join("rust-tests.log").exists(),
+        "a complete job on an open issue can still be resumed"
+    );
+    assert!(open_thread.exists());
+    assert!(stray.exists(), "only job directories are judged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_logs_outlast_a_recent_resolution_however_old_they_are() {
+    let world = world().await;
+    let at = now() + 30 * DAY_MS;
+    // WHY: earlier resolutions stay recorded, as they do when a resolved issue moves to another.
+    for status in ["merged", "closed", "done"] {
+        let logs = check_logs(&world, "done-job");
+        resolve_done_issue(&world, status, at - 6 * DAY_MS).await;
+        remove_ended_check_logs(&world.orch, at).await;
+        assert!(logs.exists(), "{status} six days ago");
+        resolve_done_issue(&world, status, at - 8 * DAY_MS).await;
+        remove_ended_check_logs(&world.orch, at).await;
+        assert!(!logs.exists(), "{status} eight days ago");
+    }
+
+    let logs = check_logs(&world, "done-job");
+    world
+        .orch
+        .db
+        .local
+        .execute(
+            "UPDATE issues SET done_at = NULL WHERE id = 'done-issue'",
+            (),
+        )
+        .await
+        .unwrap();
+    remove_ended_check_logs(&world.orch, at).await;
+    assert!(logs.exists(), "when it was done is not recorded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_logs_written_after_their_job_was_judged_are_kept() {
+    let world = world().await;
+    let logs = check_logs(&world, "done-job");
+    let root = logs.parent().unwrap().to_path_buf();
+    let judged_at = now() + 1;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(logs.join("rust-tests.log"), b"a resumed wave").unwrap();
+
+    let kept = remove_quiet_logs(&world.orch, &root, "done-job", &logs, judged_at).unwrap();
+    assert_eq!(kept, None);
+    assert_eq!(
+        std::fs::read(logs.join("rust-tests.log")).unwrap(),
+        b"a resumed wave"
+    );
+
+    let removed =
+        remove_quiet_logs(&world.orch, &root, "done-job", &logs, now() + HOUR_MS).unwrap();
+    assert_eq!(removed, Some(14));
+    assert!(!logs.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_logs_wait_for_a_live_process_and_a_wave_in_flight() {
+    let world = world().await;
+    let [held, checking] = ["closed-held", "done-job"].map(|job| check_logs(&world, job));
+    let at = now() + 8 * DAY_MS;
+    world.hold("run-held", "closed-held");
+    let Ok(slot) = world.orch.try_begin_turn_end_checks("done-job", "attempt") else {
+        panic!("no wave holds the slot yet");
+    };
+
+    remove_ended_check_logs(&world.orch, at).await;
+    assert!(held.exists() && checking.exists());
+
+    world.release("run-held");
+    drop(slot);
+    assert!(!world.orch.turn_end_checks_in_flight("done-job"));
+    remove_ended_check_logs(&world.orch, at).await;
+    assert!(!held.exists() && !checking.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_logs_stay_when_their_owner_cannot_be_read() {
+    let world = world().await;
+    let logs = check_logs(&world, "done-job");
+    world
+        .orch
+        .db
+        .local
+        .execute_script("ALTER TABLE jobs RENAME TO jobs_unreadable;")
+        .await
+        .unwrap();
+
+    let pass = remove_ended_check_logs(&world.orch, now() + 8 * DAY_MS).await;
+
+    assert_eq!(pass, Pass::default());
+    assert!(logs.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_logs_that_cannot_be_removed_stop_nothing_else_and_are_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = world().await;
+    let jobs = ["done-job", "done-task", "closed-session"];
+    let dirs = jobs.map(|job| check_logs(&world, job));
+    let root = dirs[0].parent().unwrap().to_path_buf();
+    let stuck = dirs[1].join("stuck");
+    std::fs::create_dir_all(stuck.join("inner")).unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let interrupted = root.join(format!("{RECLAIMING_PREFIX}interrupted"));
+    std::fs::create_dir_all(interrupted.join("inner")).unwrap();
+    let at = now() + 8 * DAY_MS;
+
+    let first = remove_ended_check_logs(&world.orch, at).await;
+
+    assert_eq!((first.removed, first.failed), (2, 1));
+    assert!(!dirs[0].exists() && !dirs[2].exists());
+    assert!(!interrupted.exists(), "an interrupted removal is finished");
+    let left: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    std::fs::set_permissions(
+        left[0].join("stuck"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let second = remove_ended_check_logs(&world.orch, at).await;
+    assert_eq!(second.failed, 0);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 }
 
 fn launch_folder(job: &str) -> PathBuf {

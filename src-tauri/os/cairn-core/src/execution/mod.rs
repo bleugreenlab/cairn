@@ -10,6 +10,8 @@ pub mod canonical;
 pub use cairn_checks::check_evidence;
 pub use cairn_checks::check_identity;
 pub use cairn_checks::check_parsers;
+#[doc(hidden)]
+pub mod check_log_retention;
 pub(crate) mod check_pass_backlog;
 pub mod check_placement;
 pub mod checkpoint_runs;
