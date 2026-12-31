@@ -502,7 +502,7 @@ checks:
     command: bun run bench:test:cairn-sim:integration
     executor:
       requiredToolchains: [bun, rust]
-    when: review
+    when: handoff
     verdictPlatforms: [linux]
     timeout: 1800
     scope: rust:cairn-sim-helper
@@ -1017,7 +1017,7 @@ checks:
     - triple: aarch64-unknown-linux-gnu
       hostOs: macos
       sysrootDigest: c392b9a877b1e6762054253974aed1e12f972d6a1883c90f48c259e8b53674b7
-    when: review
+    when: handoff
     mainCadence:
       platforms:
       - linux
@@ -1561,7 +1561,7 @@ checks:
     - CAIRN_PROPTEST_CASES
     - CAIRN_SYNC_TESTS_OPTIONAL
     - CAIRN_TEST_SYNC_URL
-    when: review
+    when: handoff
     # `impact` is the lane's branch trigger; its reuse key is `impact` plus
     # `mainImpact`. `impact` is a glob list, not a `scope`, so it folds no
     # extraInputs on its own: every out-of-tree file a crate declares is
@@ -1772,7 +1772,7 @@ checks:
     verdictPlatforms:
     - linux
     - macos
-    when: review
+    when: handoff
     mainCadence:
       platforms:
       - linux
