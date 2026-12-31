@@ -90,6 +90,7 @@ pub mod docs;
 pub mod github;
 pub mod ingress;
 pub mod installation_move;
+pub mod linear;
 pub use cairn_db::models;
 pub mod output_schemas;
 pub mod references;

@@ -402,6 +402,12 @@ async fn handle_event(
             );
             EventOutcome::Skipped { reason, detail }
         }
+        super::consume::Consumed::Unrecorded { detail } => {
+            return Err(format!(
+                "relay event {} could not be written down, so the cursor stays before it: {detail}",
+                event.id
+            ));
+        }
     })
 }
 
@@ -1625,6 +1631,48 @@ mod tests {
         assert_eq!(channel.undeliverable_since_healthy, 0);
         assert!(channel.failing_event_id.is_none());
         assert!(channel.last_successful_delivery_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_linear_event_that_could_not_be_queued_is_replayed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
+        let feed = SealedFeed::new(&db).await;
+        crate::linear::tests::connect(&db, "p", "org").await;
+        let page = || {
+            let body = crate::linear::tests::body("created", "session-1");
+            let session = RelayEvent {
+                event_type: crate::linear::SESSION_EVENT.into(),
+                payload: json!(seal::seal_v1_for_test(&body.to_string(), &feed.public_key)),
+                delivery_id: Some("linear-1".into()),
+                verification: Some("linear".into()),
+                ..feed.bug_event(2, "src_p", 1)
+            };
+            vec![session, feed.bug_event(3, "src_bugs", 8)]
+        };
+        db.execute_batch("CREATE TRIGGER refuse_inbox BEFORE INSERT ON linear_inbound BEGIN SELECT RAISE(ABORT, 'disk is full'); END")
+            .await
+            .unwrap();
+
+        let error = apply_page(&orch, page(), &feed.ctx()).await.unwrap_err();
+        assert!(error.contains("disk is full"), "{error}");
+        let channel = channel::get_relay_channel(&db).await.unwrap();
+        assert_eq!(channel.last_event_sync, None);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM ingress_events").await, 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM linear_sessions").await, 0);
+
+        db.execute_batch("DROP TRIGGER refuse_inbox").await.unwrap();
+        let cursor = apply_page(&orch, page(), &feed.ctx()).await.unwrap();
+        assert_eq!(cursor.as_deref(), Some("2026-10-18T20:00:03.000Z|3"));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM linear_inbound").await, 1);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM ingress_events WHERE status = 'ok'"
+            )
+            .await,
+            2
+        );
     }
 
     #[tokio::test]

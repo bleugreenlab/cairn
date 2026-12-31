@@ -117,6 +117,9 @@ impl CairnResource {
             | ProjectMetric { project, .. }
             | ProjectRoadmaps { project }
             | ProjectRoadmap { project, .. }
+            | ProjectChannels { project }
+            | ProjectLinearChannel { project }
+            | ProjectLinearSession { project, .. }
             | NodeMetrics { project, .. }
             | ProjectTerminal { project, .. }
             | ProjectBrowser { project, .. }
@@ -299,6 +302,9 @@ impl CairnResource {
             | Self::ProjectMetric { project, .. }
             | Self::ProjectRoadmaps { project }
             | Self::ProjectRoadmap { project, .. }
+            | Self::ProjectChannels { project }
+            | Self::ProjectLinearChannel { project }
+            | Self::ProjectLinearSession { project, .. }
             | Self::NodeMetrics { project, .. }
             | Self::ProjectTerminal { project, .. }
             | Self::ProjectBrowser { project, .. }
@@ -588,6 +594,9 @@ impl CairnResource {
             | Self::ProjectMetric { .. }
             | Self::ProjectRoadmaps { .. }
             | Self::ProjectRoadmap { .. }
+            | Self::ProjectChannels { .. }
+            | Self::ProjectLinearChannel { .. }
+            | Self::ProjectLinearSession { .. }
             | Self::Packs
             | Self::Pack { .. }
             | Self::PackItem { .. }

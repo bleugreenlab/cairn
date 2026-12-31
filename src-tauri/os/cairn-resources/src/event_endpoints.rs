@@ -314,7 +314,7 @@ pub(crate) async fn delivery(
 const SECRET_REFUSAL: &str =
     "secrets never pass through an agent; this provider's secret is set by its integration";
 
-const LINEAR_REFUSAL: &str = "A linear endpoint verifies with the signing secret Linear issues for its webhook, which never passes through an agent. It is minted by the Linear integration (cairn/4056), not here.";
+const LINEAR_REFUSAL: &str = "A linear endpoint verifies with the signing secret Linear issues for its webhook, which never passes through an agent. The operator mints it by connecting Linear in the project's Settings, not here.";
 
 fn optional_int(payload: &Value, key: &str) -> Result<Option<i64>, String> {
     match payload.get(key) {

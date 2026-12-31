@@ -126,6 +126,7 @@ mod preferences;
 mod previews;
 mod progress;
 mod project;
+mod project_channels;
 mod project_map;
 mod publications;
 mod pull_requests;

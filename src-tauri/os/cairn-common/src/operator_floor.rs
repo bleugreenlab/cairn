@@ -627,6 +627,36 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Retires an ingress endpoint without an owning project",
     ),
     fixed(
+        "prepare_linear_connection",
+        OperatorCredential,
+        Evidence::Any,
+        "Creates the public webhook address a project's Linear app will call",
+    ),
+    fixed(
+        "save_linear_app",
+        OperatorCredential,
+        Evidence::Any,
+        "Stores the Linear app's credentials for one project",
+    ),
+    fixed(
+        "start_linear_sign_in",
+        OperatorCredential,
+        Evidence::Any,
+        "Issues the one-time state that lets a Linear workspace connect to a project",
+    ),
+    fixed(
+        "set_linear_handler_thread",
+        OperatorCredential,
+        Evidence::Any,
+        "Chooses which thread receives messages from a Linear workspace",
+    ),
+    fixed(
+        "disconnect_linear",
+        OperatorCredential,
+        Evidence::Any,
+        "Revokes a project's Linear sign-in and webhook address and deletes its credentials",
+    ),
+    fixed(
         "dismiss_operator_replacement",
         OperatorCredential,
         Evidence::Any,

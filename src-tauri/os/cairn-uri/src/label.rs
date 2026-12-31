@@ -359,6 +359,11 @@ impl CairnResource {
             Self::ProjectRoadmap { project, slug } => {
                 in_project(project, format!("roadmap {slug}"))
             }
+            Self::ProjectChannels { project } => in_project(project, "channels"),
+            Self::ProjectLinearChannel { project } => in_project(project, "Linear"),
+            Self::ProjectLinearSession { project, number } => {
+                in_project(project, format!("Linear session {number}"))
+            }
             Self::ProjectSymbols { project, symbol } => in_project(project, symbol_leaf(symbol)),
             Self::ProjectSearch { project } => in_project(project, "search"),
             Self::ProjectReferences { project } => in_project(project, "references"),

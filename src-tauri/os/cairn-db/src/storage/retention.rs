@@ -701,6 +701,13 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "one row per run a generation scopes, kept so erasing the run, job or issue never releases a live process from its scope",
     ),
     keep("ingress_endpoints", CONFIG),
+    keep("project_linear_connections", CONFIG),
+    keep(
+        "linear_sessions",
+        "one row per agent session someone opened in Linear, the binding that routes later prompts",
+    ),
+    owned("linear_inbound", "linear_sessions"),
+    owned("linear_outbound", "linear_sessions"),
     keep("account", IDENTITY),
     keep("anon_device", IDENTITY),
     keep("account_credential_events", IDENTITY),

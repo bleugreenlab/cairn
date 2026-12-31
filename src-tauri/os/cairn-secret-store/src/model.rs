@@ -22,7 +22,7 @@ macro_rules! families {
 
 families!(
     Mcp, McpConfig, McpOAuth, Pack, Channel, Provider, GithubApp, Relay, Ingress, Inference,
-    Account, Operator,
+    Account, Operator, Linear,
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

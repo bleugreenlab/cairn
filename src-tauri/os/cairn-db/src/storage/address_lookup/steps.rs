@@ -347,6 +347,13 @@ pub static ROADMAP_BY_SLUG: KeyStep = KeyStep::point(
     "SELECT id FROM roadmaps WHERE project_id = ?1 AND slug = ?2",
 );
 
+pub static LINEAR_SESSION_BY_NUMBER: KeyStep = KeyStep::point(
+    "Linear session by number",
+    "linear_sessions",
+    &["project_id", "number"],
+    "SELECT id FROM linear_sessions WHERE project_id = ?1 AND number = ?2",
+);
+
 pub static IMAGE_BY_ORDINAL: KeyStep = KeyStep::point(
     "image by ordinal",
     "image_refs",

@@ -137,6 +137,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectPreviews
         | K::ProjectMetrics
         | K::ProjectRoadmaps
+        | K::ProjectChannels
         | K::ProjectThreads
         | K::ThreadChildren
         | K::ThreadQueue
@@ -250,6 +251,8 @@ fn status_source(kind: K) -> StatusSource {
         | K::Logs
         | K::ChannelsProvider
         | K::ChannelsConversation
+        | K::ProjectLinearChannel
+        | K::ProjectLinearSession
         | K::ModelsAccount
         | K::ModelsUsage
         | K::ModelsSpend

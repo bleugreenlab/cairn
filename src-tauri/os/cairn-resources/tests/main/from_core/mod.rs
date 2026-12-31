@@ -30,6 +30,7 @@ mod orchestrator_typesafe;
 mod orchestrator_usage_refresh;
 mod pages;
 mod pr_seal;
+mod project_channels;
 mod project_services_machine_run;
 mod project_services_thread_db;
 mod projects_default_branch;

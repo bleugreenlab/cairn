@@ -755,6 +755,20 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             slug: DEFAULT_BROWSER_SLUG.to_string(),
         }),
+        [PROJECT_SCOPE, project, "channels"] => Some(CairnResource::ProjectChannels {
+            project: canonical_project(project),
+        }),
+        [PROJECT_SCOPE, project, "channels", "linear"] => {
+            Some(CairnResource::ProjectLinearChannel {
+                project: canonical_project(project),
+            })
+        }
+        [PROJECT_SCOPE, project, "channels", "linear", "sessions", number] => {
+            Some(CairnResource::ProjectLinearSession {
+                project: canonical_project(project),
+                number: number.parse::<i64>().ok().filter(|number| *number > 0)?,
+            })
+        }
         // WHY: stands in for a project noun added after NAMES_NEVER_FLAT_THREADS closed.
         // A real one is written the same way: exact arms here, never `rest @ ..`.
         #[cfg(test)]

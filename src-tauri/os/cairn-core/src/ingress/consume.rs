@@ -8,6 +8,7 @@ use cairn_common::identity::{
 };
 
 use super::{EndpointRecord, IngressEventRow, MAX_BODY_CHARS};
+use crate::linear::inbound::NotAccepted;
 use crate::orchestrator::Orchestrator;
 use crate::routes::RouteFact;
 use cairn_core_base::issues::authorship::IssueAuthorship;
@@ -68,6 +69,19 @@ pub enum Consumed {
         reason: &'static str,
         detail: String,
     },
+    Unrecorded {
+        detail: String,
+    },
+}
+
+// WHY: Linear does not resend a session event the relay accepted, so one Cairn failed to write
+// down must stay ahead of the cursor. A refusal is final and moves past it.
+fn write_failed(event: &EndpointEvent, detail: String) -> Consumed {
+    if event.event_type == crate::linear::SESSION_EVENT {
+        Consumed::Unrecorded { detail }
+    } else {
+        undeliverable("ingress_record_failed", detail)
+    }
 }
 
 fn undeliverable(reason: &'static str, detail: impl Into<String>) -> Consumed {
@@ -101,13 +115,13 @@ pub(crate) fn delivery_origin(
         "bearer" => "bearer_token",
         _ => return None,
     };
-    let from = |namespace: &[&str], id: &str| {
-        Some((
-            namespace
+    let from = |namespace: &[&str], id: &[&str]| {
+        let first = |pointers: &[&str]| {
+            pointers
                 .iter()
-                .find_map(|pointer| body.pointer(pointer).and_then(id_text))?,
-            body.pointer(id).and_then(id_text)?,
-        ))
+                .find_map(|pointer| body.pointer(pointer).and_then(id_text))
+        };
+        Some((first(namespace)?, first(id)?))
     };
     let signed_actor = match provider {
         "github" => from(
@@ -116,9 +130,16 @@ pub(crate) fn delivery_origin(
                 "/organization/id",
                 "/repository/owner/id",
             ],
-            "/sender/id",
+            &["/sender/id"],
         ),
-        "linear" => from(&["/organizationId"], "/actor/id"),
+        "linear" => from(
+            &["/organizationId"],
+            &[
+                "/actor/id",
+                "/agentActivity/user/id",
+                "/agentSession/creator/id",
+            ],
+        ),
         _ => None,
     };
     let author = match signed_actor {
@@ -213,17 +234,19 @@ pub async fn consume(
         .unwrap_or_else(|| event.relay_event_id.to_string());
     let endpoint = match super::get_endpoint(db, &event.endpoint_id).await {
         Ok(endpoint) => endpoint,
-        Err(error) => return undeliverable("ingress_record_failed", error),
+        Err(error) => return write_failed(&event, error),
     };
     let project_key = match endpoint.as_ref().and_then(|e| e.project_id.as_deref()) {
-        Some(project_id) => db
+        Some(project_id) => match db
             .query_text(
                 "SELECT key FROM projects WHERE id = ?1",
                 (project_id.to_string(),),
             )
             .await
-            .ok()
-            .flatten(),
+        {
+            Ok(key) => key,
+            Err(error) => return write_failed(&event, error.to_string()),
+        },
         None => None,
     };
 
@@ -306,7 +329,7 @@ pub async fn consume(
     .await;
     let (ingress_event_id, _inserted) = match recorded {
         Ok(recorded) => recorded,
-        Err(error) => return undeliverable("ingress_record_failed", error),
+        Err(error) => return write_failed(&event, error),
     };
     if let Some((reason, detail)) = refusal {
         return undeliverable(reason, detail);
@@ -331,6 +354,31 @@ pub async fn consume(
             body,
         )
     });
+    if endpoint.provider == crate::linear::PROVIDER
+        && event.event_type == crate::linear::SESSION_EVENT
+    {
+        if let (Some(project_id), Ok(body)) = (endpoint.project_id.as_deref(), &event.body) {
+            let accepted = crate::linear::inbound::accept(
+                orch,
+                project_id,
+                &project_key,
+                &endpoint.id,
+                &delivery_key,
+                origin.as_ref(),
+                body,
+            )
+            .await;
+            match accepted {
+                Ok(()) => {}
+                Err(NotAccepted::Failed(detail)) => return write_failed(&event, detail),
+                Err(NotAccepted::Refused(refusal)) => {
+                    let note = format!("{}: {}", refusal.reason, refusal.detail);
+                    let _ = super::mark_undeliverable(db, ingress_event_id, &note).await;
+                    return undeliverable(refusal.reason, refusal.detail);
+                }
+            }
+        }
+    }
     // WHY: Redelivery must retry a failed fact mint; the fact log deduplicates successful mints.
     let minted = crate::routes::mint(
         orch,

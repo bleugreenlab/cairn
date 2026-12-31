@@ -1,0 +1,1132 @@
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_secret_store::Via;
+use serde_json::{json, Value};
+
+use super::api::LinearUrls;
+use super::setup::{self, AppCredentials, ProjectRef};
+use super::store::{self, Outgoing};
+use super::{custody, inbound, milestones, outbound, sessions};
+use crate::ingress::consume::{consume, Consumed, EndpointEvent};
+use crate::ingress::EndpointRecord;
+use crate::orchestrator::Orchestrator;
+use crate::routes::fixture::orchestrator;
+use crate::security::mcp_oauth::TokenSet;
+
+const SESSION: &str = "3f2b8c1e-6d0a-4c57-9e21-7a5d4b8f0c93";
+const CLIENT_SECRET: &str = "client-secret-Zq81Lm4Xv7Rt2Nc9";
+const WEBHOOK_SECRET: &str = "webhook-secret-Hy53Kp8Wd6Bf1Js0";
+
+type Reply = (u16, Value);
+
+#[derive(Default)]
+struct Linear {
+    calls: Mutex<Vec<(String, String, Value)>>,
+    graphql: Mutex<VecDeque<Reply>>,
+    token: Mutex<VecDeque<Reply>>,
+    hang_session: Mutex<Option<String>>,
+    landed: Mutex<HashSet<String>>,
+    organization: Mutex<Option<String>>,
+    lookups: Mutex<VecDeque<Reply>>,
+    hold_token: Mutex<bool>,
+    token_asked: tokio::sync::Notify,
+    token_released: tokio::sync::Notify,
+}
+
+impl Linear {
+    fn graphql(&self, status: u16, body: Value) {
+        self.graphql.lock().unwrap().push_back((status, body));
+    }
+
+    fn create(&self, id: &str) -> Reply {
+        if self.landed.lock().unwrap().insert(id.to_string()) {
+            accepted()
+        } else {
+            (400, refused("INVALID_INPUT"))
+        }
+    }
+
+    fn look_up(&self, id: &str) -> Reply {
+        if self.landed.lock().unwrap().contains(id) {
+            (
+                200,
+                json!({ "data": { "agentActivity": { "id": id }, "comment": { "id": id } } }),
+            )
+        } else {
+            (400, refused("INVALID_INPUT"))
+        }
+    }
+
+    fn inputs(&self) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, body)| path == "/graphql" && !body["variables"]["input"].is_null())
+            .map(|(_, _, body)| body["variables"]["input"].clone())
+            .collect()
+    }
+}
+
+fn accepted() -> Reply {
+    (
+        200,
+        json!({ "data": { "agentActivityCreate": { "success": true }, "commentCreate": { "success": true } } }),
+    )
+}
+
+fn refused(code: &str) -> Value {
+    json!({ "errors": [{ "message": "no", "extensions": { "code": code } }] })
+}
+
+async fn linear() -> (LinearUrls, Arc<Linear>) {
+    use axum::{body::Bytes, http::HeaderMap, http::StatusCode, http::Uri, Router};
+    let state = Arc::new(Linear::default());
+    let served = state.clone();
+    let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let served = served.clone();
+        async move {
+            let path = uri.path().to_string();
+            let body = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body).to_string()));
+            let bearer = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            served
+                .calls
+                .lock()
+                .unwrap()
+                .push((path.clone(), bearer, body.clone()));
+            let session = body["variables"]["input"]["agentSessionId"].as_str();
+            let hangs = session.is_some() && served.hang_session.lock().unwrap().as_deref() == session;
+            if hangs {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            let held = path == "/token" && *served.hold_token.lock().unwrap();
+            if held {
+                served.token_asked.notify_one();
+                served.token_released.notified().await;
+            }
+            let query = body["query"].as_str().unwrap_or_default();
+            let (status, reply) = match path.as_str() {
+                "/token" => served.token.lock().unwrap().pop_front().unwrap_or((
+                    200,
+                    json!({ "access_token": "access-renewed-5Tg8", "refresh_token": "refresh-renewed-2Bn6", "expires_in": 86399 }),
+                )),
+                "/revoke" => (200, json!({})),
+                _ if query.contains("CairnInstallation") => (
+                    200,
+                    json!({ "data": { "viewer": { "id": "app-user" }, "organization": { "id": served.organization.lock().unwrap().as_deref().unwrap_or("org"), "name": "Acme", "urlKey": "acme" } } }),
+                ),
+                _ if query.contains("Exists") => {
+                    let scripted = served.lookups.lock().unwrap().pop_front();
+                    let id = body["variables"]["id"].as_str();
+                    scripted.unwrap_or_else(|| served.look_up(id.unwrap_or_default()))
+                }
+                _ => {
+                    let scripted = served.graphql.lock().unwrap().pop_front();
+                    let id = body["variables"]["input"]["id"].as_str();
+                    scripted.unwrap_or_else(|| served.create(id.unwrap_or_default()))
+                }
+            };
+            (StatusCode::from_u16(status).unwrap(), axum::Json(reply))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    cairn_common::task::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (
+        LinearUrls {
+            graphql: format!("{base}/graphql"),
+            authorize: format!("{base}/authorize"),
+            token: format!("{base}/token"),
+            revoke: format!("{base}/revoke"),
+        },
+        state,
+    )
+}
+
+pub(crate) async fn connect(db: &LocalDb, project_id: &str, organization: &str) {
+    crate::security::secret_store::open_for_test();
+    crate::ingress::upsert_endpoint(
+        db,
+        &EndpointRecord {
+            id: format!("src_{project_id}"),
+            channel_id: "ch-1".into(),
+            project_id: Some(project_id.into()),
+            name: "linear".into(),
+            provider: "linear".into(),
+            status: "active".into(),
+            created_at: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    store::ensure_connection(db, project_id).await.unwrap();
+    db.execute(
+        "UPDATE project_linear_connections SET status = 'connected', client_id = 'client',
+                endpoint_id = ?2, organization_id = ?3, webhook_secret_set = 1 WHERE project_id = ?1",
+        (
+            project_id.to_string(),
+            format!("src_{project_id}"),
+            organization.to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    custody::store_client_secret(project_id, CLIENT_SECRET).unwrap();
+    custody::store_tokens(
+        project_id,
+        &TokenSet {
+            access_token: "access-first-9Kd3".into(),
+            refresh_token: Some("refresh-first-7Vw1".into()),
+            expires_at: None,
+            scope: None,
+            token_type: "Bearer".into(),
+        },
+        Via::Settings,
+    )
+    .unwrap();
+}
+
+async fn thread(db: &LocalDb, id: &str, project: &str, name: &str, status: &str) {
+    db.execute(
+        "INSERT INTO threads(id, project_id, name, status, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, 1, 1)",
+        (
+            id.to_string(),
+            project.to_string(),
+            name.to_string(),
+            status.to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+async fn handle_with_ui(db: &LocalDb) {
+    setup::set_handler_thread(db, "p", Some("t")).await.unwrap();
+}
+
+pub(crate) fn body(action: &str, session: &str) -> Value {
+    json!({
+        "type": "AgentSessionEvent",
+        "action": action,
+        "organizationId": "org",
+        "oauthClientId": "client",
+        "promptContext": "<issue identifier=\"ENG-7\">Checkout is broken</issue>",
+        "agentSession": {
+            "id": session,
+            "creator": { "id": "user-1", "name": "Alice" },
+            "issue": { "id": "lin-issue", "identifier": "ENG-7", "title": "Checkout", "url": "https://linear.app/acme/issue/ENG-7" },
+        },
+    })
+}
+
+fn event(project: &str, delivery: &str, body: Value) -> EndpointEvent {
+    EndpointEvent {
+        relay_event_id: 1,
+        endpoint_id: format!("src_{project}"),
+        delivery_id: Some(delivery.into()),
+        event_type: super::SESSION_EVENT.into(),
+        verification: Some("linear".into()),
+        sender: None,
+        received_at: "2026-12-30T18:00:00.000Z".into(),
+        body: Ok(body),
+    }
+}
+
+async fn deliver(orch: &Orchestrator, delivery: &str, body: Value) {
+    let consumed = consume(orch, event("p", delivery, body), None).await;
+    assert!(
+        matches!(consumed, Consumed::Delivered { .. }),
+        "{consumed:?}"
+    );
+}
+
+fn mentioning(text: &str) -> Value {
+    let mut body = body("created", SESSION);
+    body["agentSession"]["comment"] = json!({ "body": text });
+    body
+}
+
+async fn queued(db: &LocalDb) -> Vec<Value> {
+    db.query_all(
+        "SELECT content_json FROM linear_outbound ORDER BY seq",
+        (),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|content| serde_json::from_str(content).unwrap())
+    .collect()
+}
+
+async fn messages(db: &LocalDb, thread: &str) -> Vec<(String, Option<String>)> {
+    db.query_all(
+        "SELECT content, sender_appearance_json FROM messages WHERE channel_id = ?1 ORDER BY number",
+        (thread.to_string(),),
+        |row| Ok((row.text(0)?, row.opt_text(1)?)),
+    )
+    .await
+    .unwrap()
+}
+
+async fn bound_thread(db: &LocalDb) -> Option<String> {
+    store::session(db, "p", SESSION)
+        .await
+        .unwrap()
+        .unwrap()
+        .thread_id
+}
+
+async fn attach(db: &LocalDb) {
+    db.execute(
+        "UPDATE linear_sessions SET issue_id = 'i', attached_at = 5 WHERE id = ?1",
+        (SESSION.to_string(),),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_session_is_acknowledged_and_wakes_its_thread_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    connect(&db, "p", "org").await;
+    handle_with_ui(&db).await;
+
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    inbound::process_pending(&orch).await.unwrap();
+    inbound::process_pending(&orch).await.unwrap();
+
+    let inputs = linear.inputs();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["agentSessionId"], SESSION);
+    assert_eq!(
+        inputs[0]["content"],
+        json!({ "type": "thought", "body": "Picked up by Cairn, routing to `ui`." })
+    );
+    let messages = messages(&db, "t").await;
+    assert_eq!(messages.len(), 1);
+    let (content, appearance) = &messages[0];
+    assert!(content.contains("Linear ENG-7: Checkout"), "{content}");
+    assert!(content.contains("> <issue identifier"), "{content}");
+    assert!(
+        content.contains("Session: cairn://p/cairn/channels/linear/sessions/1\n"),
+        "{content}"
+    );
+    deliver(&orch, "d-2", body("created", "second-session")).await;
+    deliver(&orch, "d-3", body("prompted", SESSION)).await;
+    for (number, id) in [(1, SESSION), (2, "second-session")] {
+        let session = store::session_numbered(&db, "p", number).await.unwrap();
+        assert_eq!(session.unwrap().id, id, "numbered in filing order");
+    }
+    let appearance = appearance.as_deref().unwrap();
+    assert!(appearance.contains("user-1") && appearance.contains("linear"));
+}
+
+#[tokio::test]
+async fn a_delivery_recorded_before_a_crash_is_still_routed_after_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    connect(&db, "p", "org").await;
+    handle_with_ui(&db).await;
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    db.execute("DELETE FROM linear_inbound", ()).await.unwrap();
+
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    inbound::process_pending(&orch).await.unwrap();
+
+    assert_eq!(messages(&db, "t").await.len(), 1);
+    assert_eq!(queued(&db).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_session_goes_to_root_unless_a_handler_or_mention_says_otherwise() {
+    for (configured, text, expected) in [
+        (None, "@Cairn fix this", Some("root")),
+        (Some("t"), "@Cairn fix this", Some("t")),
+        (Some("t"), "@Cairn @channels fix this", Some("channels")),
+        (
+            Some("t"),
+            "@Cairn @cairn/channels fix this",
+            Some("channels"),
+        ),
+        (
+            Some("t"),
+            "@Cairn @cairn/t/channels: fix this",
+            Some("channels"),
+        ),
+        (Some("t"), "@Cairn @alice fix this", Some("t")),
+        (Some("t"), "@Cairn bump @cairn/sdk", Some("t")),
+        (Some("t"), "@Cairn @shut fix this", None),
+        (Some("t"), "@Cairn @cairn/nobody fix this", None),
+        (Some("t"), "@Cairn @other/theirs fix this", None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        connect(&db, "p", "org").await;
+        db.execute_batch(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('q','w','Other','other','/tmp/other',1,1);",
+        )
+        .await
+        .unwrap();
+        thread(&db, "root", "p", "root", "active").await;
+        thread(&db, "channels", "p", "channels", "active").await;
+        thread(&db, "shut", "p", "shut", "closed").await;
+        thread(&db, "theirs", "q", "theirs", "active").await;
+        setup::set_handler_thread(&db, "p", configured)
+            .await
+            .unwrap();
+
+        deliver(&orch, "d-1", mentioning(text)).await;
+
+        assert_eq!(bound_thread(&db).await.as_deref(), expected, "{text}");
+        let kind = if expected.is_some() {
+            "thought"
+        } else {
+            "error"
+        };
+        assert_eq!(queued(&db).await[0]["type"], kind, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_project_without_an_open_handler_says_so_in_linear() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    connect(&db, "p", "org").await;
+
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+
+    assert_eq!(bound_thread(&db).await, None);
+    assert_eq!(queued(&db).await[0]["type"], "error");
+}
+
+#[tokio::test]
+async fn a_renamed_handler_thread_keeps_its_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    connect(&db, "p", "org").await;
+    handle_with_ui(&db).await;
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    db.execute("UPDATE threads SET name = 'interface' WHERE id = 't'", ())
+        .await
+        .unwrap();
+
+    let mut reply = body("prompted", SESSION);
+    reply["agentActivity"] = json!({ "content": { "type": "prompt", "body": "any news?" }, "user": { "id": "user-2", "name": "Bob" } });
+    deliver(&orch, "d-2", reply).await;
+    inbound::process_pending(&orch).await.unwrap();
+
+    let messages = messages(&db, "t").await;
+    assert_eq!(messages.len(), 2);
+    assert!(messages[1].0.contains("Bob replied in Linear"));
+    assert!(messages[1].0.contains("> any news?"));
+    let status = setup::status(
+        &orch,
+        ProjectRef {
+            id: "p",
+            key: "cairn",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status.handler_thread.as_deref(),
+        Some("cairn://p/cairn/t/interface")
+    );
+}
+
+#[tokio::test]
+async fn a_reply_also_reaches_the_attached_issue_while_it_is_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    connect(&db, "p", "org").await;
+    handle_with_ui(&db).await;
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    attach(&db).await;
+    let mut reply = body("prompted", SESSION);
+    reply["agentActivity"] = json!({ "content": { "type": "prompt", "body": "use Stripe" } });
+    deliver(&orch, "d-2", reply).await;
+    inbound::process_pending(&orch).await.unwrap();
+
+    let to_issue = db
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM messages WHERE channel_type = 'issue' AND content LIKE '%> use Stripe%'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_issue, Some(1));
+}
+
+#[tokio::test]
+async fn stop_ends_the_attached_work_and_quiets_its_progress() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    connect(&db, "p", "org").await;
+    handle_with_ui(&db).await;
+    deliver(&orch, "d-1", body("created", SESSION)).await;
+    attach(&db).await;
+    let mut stop = body("prompted", SESSION);
+    stop["agentActivity"] = json!({ "signal": "stop", "content": { "type": "prompt", "body": "stop" }, "user": { "id": "user-1", "name": "Alice" } });
+    deliver(&orch, "d-2", stop).await;
+    inbound::process_pending(&orch).await.unwrap();
+
+    let sent = queued(&db).await;
+    assert_eq!(
+        sent.last().unwrap(),
+        &json!({ "type": "response", "body": "Stopped." })
+    );
+    milestones::reconcile(&orch).await.unwrap();
+    assert_eq!(queued(&db).await.len(), sent.len(), "progress stays quiet");
+
+    db.execute("UPDATE issues SET status = 'merged' WHERE id = 'i'", ())
+        .await
+        .unwrap();
+    milestones::reconcile(&orch).await.unwrap();
+    assert_eq!(
+        queued(&db).await.last().unwrap()["body"],
+        "Merged: Target",
+        "an outcome is still told"
+    );
+}
+
+#[tokio::test]
+async fn events_from_another_workspace_app_or_project_are_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    db.execute_batch(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('q','w','Other','other','/tmp/other',1,1);",
+    )
+    .await
+    .unwrap();
+    connect(&db, "p", "org").await;
+    connect(&db, "q", "org").await;
+    handle_with_ui(&db).await;
+    let refusal = |consumed: Consumed| match consumed {
+        Consumed::Undeliverable { reason, .. } => reason,
+        other => panic!("{other:?}"),
+    };
+    for (field, delivery) in [("organizationId", "d-1"), ("oauthClientId", "d-2")] {
+        let mut foreign = body("created", SESSION);
+        foreign[field] = json!("someone-else");
+        assert_eq!(
+            refusal(consume(&orch, event("p", delivery, foreign), None).await),
+            "linear_wrong_workspace"
+        );
+    }
+    deliver(&orch, "d-3", body("created", SESSION)).await;
+    assert_eq!(
+        refusal(consume(&orch, event("q", "d-4", body("created", SESSION)), None).await),
+        "linear_foreign_session"
+    );
+    assert!(store::session(&db, "q", SESSION).await.unwrap().is_none());
+    assert!(setup::set_handler_thread(&db, "q", Some("t"))
+        .await
+        .is_err());
+}
+
+async fn opened(orch: &Orchestrator, db: &LocalDb) {
+    connect(db, "p", "org").await;
+    handle_with_ui(db).await;
+    deliver(orch, "d-1", body("created", SESSION)).await;
+}
+
+async fn retry_now(db: &LocalDb) {
+    db.execute("UPDATE linear_outbound SET next_attempt_at = NULL", ())
+        .await
+        .unwrap();
+}
+
+async fn states(db: &LocalDb) -> Vec<(String, String)> {
+    db.query_all(
+        "SELECT kind, state FROM linear_outbound ORDER BY seq",
+        (),
+        |row| Ok((row.text(0)?, row.text(1)?)),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_retry_reuses_its_id_and_accepts_that_the_first_send_landed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    linear.graphql(502, Value::Null);
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(states(&db).await[0].1, "pending");
+
+    let id = linear.inputs()[0]["id"].as_str().unwrap().to_string();
+    linear.landed.lock().unwrap().insert(id);
+    retry_now(&db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+
+    let inputs = linear.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0]["id"], inputs[1]["id"]);
+    assert_eq!(states(&db).await[0].1, "sent");
+}
+
+#[tokio::test]
+async fn a_send_that_landed_before_a_crash_is_not_sent_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    for (key, kind) in [("final", "activity"), ("told", "comment")] {
+        let outgoing = Outgoing::response(key, "Merged: Target").major();
+        store::enqueue(&db, "p", SESSION, outgoing).await.unwrap();
+        db.execute(
+            "UPDATE linear_outbound SET kind = ?2 WHERE dedupe_key = ?1",
+            (key.to_string(), kind.to_string()),
+        )
+        .await
+        .unwrap();
+    }
+    let ids = db
+        .query_all(
+            "SELECT id FROM linear_outbound WHERE attempts = 0",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 3);
+    linear.landed.lock().unwrap().extend(ids);
+
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+
+    let sent = |kind: &str| (kind.to_string(), "sent".to_string());
+    assert_eq!(
+        states(&db).await,
+        [sent("activity"), sent("activity"), sent("comment")]
+    );
+}
+
+async fn sign_in(orch: &Orchestrator, urls: &LinearUrls) {
+    let project = ProjectRef {
+        id: "p",
+        key: "cairn",
+    };
+    let authorize = setup::begin_sign_in(orch, urls, project).await.unwrap();
+    let authorize = reqwest::Url::parse(&authorize).unwrap();
+    let (_, state) = authorize
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .unwrap();
+    setup::complete_sign_in(orch, urls, &state, "code")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_work_survives_a_new_sign_in_but_not_a_new_installation() {
+    for (client, organization, same) in [
+        ("client", "org", true),
+        ("client", "elsewhere", false),
+        ("client-2", "org", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        let (urls, linear) = linear().await;
+        opened(&orch, &db).await;
+        attach(&db).await;
+        store::enqueue(&db, "p", SESSION, Outgoing::response("told", "Done"))
+            .await
+            .unwrap();
+        db.execute_batch(
+            "UPDATE linear_outbound SET kind = 'comment' WHERE dedupe_key = 'told';
+             UPDATE linear_outbound SET attempts = 1, next_attempt_at = 99999999999;",
+        )
+        .await
+        .unwrap();
+        *linear.organization.lock().unwrap() = Some(organization.into());
+        if client != "client" {
+            setup::save_app(
+                &orch,
+                "http://127.0.0.1:9",
+                ProjectRef {
+                    id: "p",
+                    key: "cairn",
+                },
+                AppCredentials {
+                    client_id: Some(client.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        sign_in(&orch, &urls).await;
+        milestones::reconcile(&orch).await.unwrap();
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+        inbound::process_pending(&orch).await.unwrap();
+
+        let case = format!("{client} in {organization}");
+        let state = if same { "sent" } else { "failed" };
+        let states = states(&db).await;
+        assert_eq!(states.len(), if same { 3 } else { 2 }, "{case}: {states:?}");
+        assert!(
+            states.iter().all(|(_, found)| found == state),
+            "{case}: {states:?}"
+        );
+        assert_eq!(linear.inputs().len(), if same { 3 } else { 0 }, "{case}");
+        assert_eq!(messages(&db, "t").await.len(), usize::from(same), "{case}");
+        let target = sessions::Target {
+            caller: sessions::Caller::Operator,
+            project_id: "p".into(),
+            session_id: SESSION.into(),
+        };
+        let said = sessions::say(&db, &target, "response", "hello", false).await;
+        assert_eq!(said.is_ok(), same, "{case}: {said:?}");
+    }
+}
+
+#[tokio::test]
+async fn stop_withdraws_progress_that_is_still_waiting_to_be_sent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    attach(&db).await;
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    milestones::reconcile(&orch).await.unwrap();
+    db.execute(
+        "UPDATE linear_outbound SET attempts = 1, next_attempt_at = 99999999999 WHERE state = 'pending'",
+        (),
+    )
+    .await
+    .unwrap();
+    let tracking = json!({ "type": "thought", "body": "Tracking this in Cairn: Target" });
+    assert_eq!(queued(&db).await.last(), Some(&tracking));
+
+    let mut stop = body("prompted", SESSION);
+    stop["agentActivity"] =
+        json!({ "signal": "stop", "content": { "type": "prompt", "body": "stop" } });
+    deliver(&orch, "d-2", stop).await;
+    inbound::process_pending(&orch).await.unwrap();
+    milestones::reconcile(&orch).await.unwrap();
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let told: Vec<Value> = linear
+        .inputs()
+        .iter()
+        .map(|input| input["content"]["body"].clone())
+        .collect();
+    assert_eq!(
+        told,
+        ["Picked up by Cairn, routing to `ui`.", "Stopped."],
+        "the answer does not wait behind withdrawn progress"
+    );
+
+    let mut reply = body("prompted", SESSION);
+    reply["agentActivity"] = json!({ "content": { "type": "prompt", "body": "go on" } });
+    deliver(&orch, "d-3", reply).await;
+    inbound::process_pending(&orch).await.unwrap();
+    milestones::reconcile(&orch).await.unwrap();
+    assert_eq!(
+        queued(&db).await.last(),
+        Some(&tracking),
+        "progress resumes with the session"
+    );
+}
+
+#[tokio::test]
+async fn progress_withdrawn_while_a_token_is_renewed_is_not_sent() {
+    const PICKED_UP: &str = "Picked up by Cairn, routing to `ui`.";
+    const TRACKING: &str = "Tracking this in Cairn: Target";
+    for (rejected_first, expected) in [
+        (false, vec![PICKED_UP, "Stopped."]),
+        (true, vec![PICKED_UP, TRACKING, "Stopped."]),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        let (urls, linear) = linear().await;
+        opened(&orch, &db).await;
+        attach(&db).await;
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+        milestones::reconcile(&orch).await.unwrap();
+        if rejected_first {
+            linear.graphql(401, refused("AUTHENTICATION_ERROR"));
+        } else {
+            store::set_token_expiry(&db, "p", Some(1)).await.unwrap();
+        }
+        *linear.hold_token.lock().unwrap() = true;
+        let sending = cairn_common::task::spawn({
+            let (orch, urls) = (orch.clone(), urls.clone());
+            async move { outbound::send_waiting(&orch, &urls).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), linear.token_asked.notified())
+            .await
+            .expect("the send waits for a token");
+
+        let mut stop = body("prompted", SESSION);
+        stop["agentActivity"] =
+            json!({ "signal": "stop", "content": { "type": "prompt", "body": "stop" } });
+        deliver(&orch, "d-2", stop).await;
+        inbound::process_pending(&orch).await.unwrap();
+        *linear.hold_token.lock().unwrap() = false;
+        linear.token_released.notify_one();
+        sending.await.unwrap().unwrap();
+
+        let told: Vec<Value> = linear
+            .inputs()
+            .iter()
+            .map(|input| input["content"]["body"].clone())
+            .collect();
+        assert_eq!(told, expected, "rejected first: {rejected_first}");
+    }
+}
+
+#[tokio::test]
+async fn an_activity_that_may_have_landed_never_becomes_a_comment() {
+    for lookup_fails in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (orch, db) = orchestrator(temp.path(), &[]).await;
+        let (urls, linear) = linear().await;
+        opened(&orch, &db).await;
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+        let outgoing = Outgoing::response("final", "Merged: Target").major();
+        store::enqueue(&db, "p", SESSION, outgoing).await.unwrap();
+        db.execute(
+            "UPDATE linear_outbound SET attempts = ?1 WHERE dedupe_key = 'final'",
+            (outbound::MAX_ATTEMPTS - 1,),
+        )
+        .await
+        .unwrap();
+        if lookup_fails {
+            linear.graphql(400, refused("INVALID_INPUT"));
+            linear.lookups.lock().unwrap().push_back((502, Value::Null));
+        } else {
+            linear.graphql(502, Value::Null);
+        }
+
+        outbound::send_waiting(&orch, &urls).await.unwrap();
+
+        let activity = |state: &str| ("activity".to_string(), state.to_string());
+        assert_eq!(
+            states(&db).await,
+            [activity("sent"), activity("failed")],
+            "lookup fails: {lookup_fails}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_rejected_major_activity_becomes_a_comment() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    store::enqueue(
+        &db,
+        "p",
+        SESSION,
+        Outgoing::response("final", "Merged: Target").major(),
+    )
+    .await
+    .unwrap();
+    linear.graphql(400, refused("INVALID_INPUT"));
+    linear.graphql(400, refused("INVALID_INPUT"));
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+
+    let states = states(&db).await;
+    let named: Vec<(&str, &str)> = states
+        .iter()
+        .map(|(kind, state)| (kind.as_str(), state.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("activity", "failed"),
+            ("activity", "failed"),
+            ("comment", "sent")
+        ]
+    );
+    let comment = linear.inputs().pop().unwrap();
+    assert_eq!(comment["issueId"], "lin-issue");
+    assert_eq!(comment["body"], "Merged: Target");
+}
+
+#[tokio::test]
+async fn a_rejected_token_is_renewed_once_and_a_dead_one_asks_for_sign_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    linear.graphql(401, refused("AUTHENTICATION_ERROR"));
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    assert_eq!(states(&db).await[0].1, "sent");
+    let bearers: Vec<String> = linear
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, ..)| path == "/graphql")
+        .map(|(_, bearer, _)| bearer.clone())
+        .collect();
+    assert_eq!(
+        bearers,
+        ["Bearer access-first-9Kd3", "Bearer access-renewed-5Tg8"]
+    );
+
+    store::enqueue(&db, "p", SESSION, Outgoing::thought("later", "later"))
+        .await
+        .unwrap();
+    linear.graphql(401, refused("AUTHENTICATION_ERROR"));
+    linear
+        .token
+        .lock()
+        .unwrap()
+        .push_back((400, json!({ "error": "invalid_grant" })));
+    outbound::send_waiting(&orch, &urls).await.unwrap();
+    let connection = store::connection(&db, "p").await.unwrap().unwrap();
+    assert_eq!(connection.status, store::NEEDS_SIGN_IN);
+    assert_eq!(
+        states(&db).await[1].1,
+        "pending",
+        "kept for the next sign-in"
+    );
+}
+
+#[tokio::test]
+async fn a_hung_session_does_not_delay_another_sessions_first_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    opened(&orch, &db).await;
+    *linear.hang_session.lock().unwrap() = Some(SESSION.into());
+    cairn_common::task::spawn(outbound::maintain(orch.clone(), urls));
+    let reached = |session: &'static str| {
+        let linear = linear.clone();
+        async move {
+            while !linear
+                .inputs()
+                .iter()
+                .any(|input| input["agentSessionId"] == session)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reached(SESSION))
+        .await
+        .expect("the hung session was tried");
+    deliver(&orch, "d-2", body("created", "second-session")).await;
+    tokio::time::timeout(Duration::from_secs(3), reached("second-session"))
+        .await
+        .expect("the second session was answered while the first hung");
+}
+
+#[tokio::test]
+async fn setup_sign_in_and_disconnect_keep_every_secret_out_of_the_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, _db) = orchestrator(temp.path(), &[]).await;
+    let (urls, linear) = linear().await;
+    let (relay, seen) = crate::ingress::endpoints::testing::relay().await;
+    crate::ingress::endpoints::testing::connect_channel(&orch).await;
+    let project = ProjectRef {
+        id: "p",
+        key: "cairn",
+    };
+
+    setup::prepare(&orch, &relay, project).await.unwrap();
+    let prepared = setup::status(&orch, project).await.unwrap();
+    assert!(prepared.webhook_url.is_some());
+    assert!(!prepared.webhook_secret_held);
+    assert!(setup::begin_sign_in(&orch, &urls, project).await.is_err());
+
+    setup::save_app(
+        &orch,
+        &relay,
+        project,
+        AppCredentials {
+            client_id: Some("client".into()),
+            client_secret: Some(CLIENT_SECRET.into()),
+            webhook_secret: Some(WEBHOOK_SECRET.into()),
+        },
+    )
+    .await
+    .unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        let rotated = seen
+            .iter()
+            .find(|(_, path, ..)| path.ends_with("/rotate"))
+            .unwrap();
+        assert_eq!(rotated.3["secret"], WEBHOOK_SECRET);
+        assert_eq!(
+            seen.iter()
+                .filter(|call| call.3["name"] == "linear")
+                .count(),
+            1,
+            "the address is minted once"
+        );
+    }
+
+    setup::begin_sign_in(&orch, &urls, project).await.unwrap();
+    let abandoned = {
+        let mut sign_ins = orch.linear.sign_ins.lock().unwrap();
+        let (state, pending) = sign_ins.iter_mut().next().unwrap();
+        pending.created_at -= setup::SIGN_IN_MAX_AGE_SECS;
+        state.clone()
+    };
+    assert!(setup::complete_sign_in(&orch, &urls, &abandoned, "code")
+        .await
+        .is_err());
+    assert!(
+        linear.calls.lock().unwrap().is_empty(),
+        "an expired state never reaches Linear"
+    );
+
+    let authorize = setup::begin_sign_in(&orch, &urls, project).await.unwrap();
+    let authorize = reqwest::Url::parse(&authorize).unwrap();
+    let query: std::collections::HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+    assert_eq!(query["actor"], "app");
+    assert!(query["scope"].contains("app:assignable"));
+    assert!(setup::complete_sign_in(&orch, &urls, "forged", "code")
+        .await
+        .is_err());
+    setup::complete_sign_in(&orch, &urls, &query["state"], "code")
+        .await
+        .unwrap();
+    assert!(
+        setup::complete_sign_in(&orch, &urls, &query["state"], "code")
+            .await
+            .is_err(),
+        "a state is spent once"
+    );
+
+    let connected = setup::status(&orch, project).await.unwrap();
+    assert_eq!(connected.status, store::CONNECTED);
+    assert_eq!(connected.organization_name.as_deref(), Some("Acme"));
+    let shown = serde_json::to_string(&connected).unwrap();
+    for secret in [
+        CLIENT_SECRET,
+        WEBHOOK_SECRET,
+        "access-renewed",
+        "refresh-renewed",
+    ] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+
+    assert_eq!(
+        setup::disconnect(&orch, &urls, &relay, project)
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(linear
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(path, ..)| path == "/revoke"));
+    assert!(seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(method, ..)| method == "DELETE"));
+    for slot in [custody::CLIENT_SECRET, custody::WEBHOOK_SECRET, "tokens"] {
+        assert!(!custody::held("p", slot).unwrap(), "{slot}");
+    }
+    let after = setup::status(&orch, project).await.unwrap();
+    assert_eq!(after.status, store::DISCONNECTED);
+    assert_eq!(after.webhook_url, None);
+}
+
+#[tokio::test]
+async fn an_attached_issue_is_told_one_phase_at_a_time_and_each_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (orch, db) = orchestrator(temp.path(), &[]).await;
+    opened(&orch, &db).await;
+    attach(&db).await;
+    let told = |sql: &'static str| {
+        let (orch, db) = (orch.clone(), db.clone());
+        async move {
+            if !sql.is_empty() {
+                db.execute_batch(sql).await.unwrap();
+            }
+            let before = queued(&db).await.len();
+            milestones::reconcile(&orch).await.unwrap();
+            milestones::reconcile(&orch).await.unwrap();
+            queued(&db).await.split_off(before)
+        }
+    };
+    let thought = |body: &str| vec![json!({ "type": "thought", "body": body })];
+    assert_eq!(told("").await, thought("Tracking this in Cairn: Target"));
+    assert_eq!(
+        told("UPDATE jobs SET started_at = 2 WHERE id = 'writer';").await,
+        thought("Work has started: Target")
+    );
+    assert_eq!(
+        told("INSERT INTO artifacts(id, job_id, artifact_type, output_name, data, version, confirmed, created_at, updated_at) VALUES('a', 'writer', 'plan', 'plan', '{}', 1, 0, 3, 3);").await,
+        thought("A plan is ready.")
+    );
+    assert_eq!(
+        told("UPDATE artifacts SET confirmed = 1 WHERE id = 'a';").await,
+        thought("The plan is settled; building it.")
+    );
+    let opened = told("INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, opened_at, updated_at, github_pr_url, head_sha) VALUES('m', 'writer', 'p', 'i', 'Fix checkout', 'b', 'main', 4, 4, 'https://github.com/acme/shop/pull/9', 'abc');").await;
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0]["type"], "action");
+    assert_eq!(opened[0]["result"], "https://github.com/acme/shop/pull/9");
+    let merged = told("UPDATE issues SET status = 'merged' WHERE id = 'i'; UPDATE merge_requests SET status = 'merged' WHERE id = 'm';").await;
+    assert_eq!(
+        merged,
+        [
+            json!({ "type": "response", "body": "Merged: Target\n\nhttps://github.com/acme/shop/pull/9" })
+        ]
+    );
+    assert!(told("").await.is_empty());
+}
+
+#[test]
+fn check_results_are_told_once_per_pushed_head() {
+    use milestones::{current, Checks, Progress, PullRequest};
+    let at = |head: &str, checks: Checks| {
+        current(&Progress {
+            number: 42,
+            title: "Target".into(),
+            status: "active".into(),
+            generation: 0,
+            attached_at: 1,
+            execution: Some(1),
+            plan_confirmed: Some(true),
+            pull_request: Some(PullRequest {
+                id: "m".into(),
+                url: Some("https://example.test/9".into()),
+                title: "Fix".into(),
+                job_id: "writer".into(),
+                head: head.into(),
+                open: true,
+                checks,
+            }),
+        })
+    };
+    let failing = at("abc", Checks::Failing);
+    assert_eq!(failing.dedupe_key, at("abc", Checks::Failing).dedupe_key);
+    assert_ne!(failing.dedupe_key, at("def", Checks::Failing).dedupe_key);
+    assert!(failing.content["body"]
+        .as_str()
+        .unwrap()
+        .contains("failing check"));
+    assert!(at("def", Checks::Green).content["body"]
+        .as_str()
+        .unwrap()
+        .contains("Checks are green"));
+}

@@ -84,6 +84,10 @@ async fn find_thread_recipient_job(
 pub enum MessageAuthor<'a> {
     Mcp(&'a McpCallbackRequest),
     Route(&'a str),
+    External {
+        name: &'a str,
+        stamp: Option<&'a cairn_attention::direct::ClientStamp>,
+    },
 }
 
 const RESOLVED_ISSUE_MESSAGE: &str =
@@ -549,6 +553,7 @@ async fn append_channel_record(
     let stamp = match author {
         MessageAuthor::Mcp(request) => client_stamp(request),
         MessageAuthor::Route(_) => None,
+        MessageAuthor::External { stamp, .. } => stamp.cloned(),
     };
     let (content, sender_run_id, sender_name, exclude_job_id) = match author {
         MessageAuthor::Mcp(request) => {
@@ -564,6 +569,7 @@ async fn append_channel_record(
         MessageAuthor::Route(route_id) => {
             (content.to_string(), None, format!("route:{route_id}"), None)
         }
+        MessageAuthor::External { name, .. } => (content.to_string(), None, name.to_string(), None),
     };
     let channel_id = resolve_channel_id(&owning_db, project_key, issue_number).await?;
 

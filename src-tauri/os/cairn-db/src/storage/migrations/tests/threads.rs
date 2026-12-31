@@ -32,6 +32,18 @@ async fn the_thread_address_migration_marks_threads_and_nothing_else() {
         ),
         ("cairn://p/cairn/root", "cairn://p/cairn/t/root"),
         (
+            "message:9f:cairn://p/cairn/devops",
+            "message:9f:cairn://p/cairn/t/devops",
+        ),
+        (
+            "cairn://p/cairn/devops:event:12",
+            "cairn://p/cairn/t/devops:event:12",
+        ),
+    ];
+    // WHY: the project noun `channels` came after this migration, so the grammar now reads
+    // these as the project's. Every row the migration met was written for the thread.
+    let claimed_since = [
+        (
             "message:9f:cairn://p/cairn/channels",
             "message:9f:cairn://p/cairn/t/channels",
         ),
@@ -56,6 +68,7 @@ async fn the_thread_address_migration_marks_threads_and_nothing_else() {
     let twin = ["cairn://p/cairn/twin", "cairn://p/cairn/t/twin"];
     for uri in rewritten
         .iter()
+        .chain(&claimed_since)
         .map(|(old, _)| *old)
         .chain(kept)
         .chain(twin)
@@ -85,6 +98,7 @@ async fn the_thread_address_migration_marks_threads_and_nothing_else() {
         .collect();
     let expected: BTreeSet<String> = rewritten
         .iter()
+        .chain(&claimed_since)
         .map(|(_, new)| *new)
         .chain(kept)
         .chain(twin)

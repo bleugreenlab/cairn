@@ -474,6 +474,9 @@ impl CairnResource {
             | Self::ProjectEventEndpoints { .. }
             | Self::ProjectEventEndpoint { .. }
             | Self::ProjectEventDelivery { .. }
+            | Self::ProjectChannels { .. }
+            | Self::ProjectLinearChannel { .. }
+            | Self::ProjectLinearSession { .. }
             | Self::ProjectMessage { .. }
             | Self::ProjectResponseHistory { .. }
             | Self::ProjectResponseHistoryEntry { .. }

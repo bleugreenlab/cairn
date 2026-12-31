@@ -92,6 +92,7 @@ pub fn lookup(kind: K) -> Lookup {
         K::ProjectTenet => rec!(PROJECT_BY_KEY, TENET_BY_NUMBER; TENET_BY_SLUG),
         K::ProjectMetric => rec!(PROJECT_BY_KEY, METRIC_BY_NAME),
         K::ProjectRoadmap => rec!(PROJECT_BY_KEY, ROADMAP_BY_SLUG),
+        K::ProjectLinearSession => rec!(PROJECT_BY_KEY, LINEAR_SESSION_BY_NUMBER),
         K::ProjectImage => rec!(PROJECT_BY_KEY, IMAGE_BY_ORDINAL),
         K::ProjectAttachment => rec!(PROJECT_BY_KEY, ATTACHMENT_BY_ORDINAL),
         K::ProjectPublication => rec!(PROJECT_BY_KEY, PUBLICATION_BY_ID),
@@ -139,6 +140,8 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectPullRequests
         | K::ProjectMetrics
         | K::ProjectRoadmaps
+        | K::ProjectChannels
+        | K::ProjectLinearChannel
         | K::ProjectThreads
         | K::ThreadChildren
         | K::ThreadQueue

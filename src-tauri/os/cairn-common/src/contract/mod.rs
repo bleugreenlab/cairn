@@ -13,6 +13,7 @@ mod pages;
 mod posts;
 mod preferences;
 mod previews;
+mod project_channels;
 mod projects;
 mod publish;
 mod registry;
@@ -194,6 +195,9 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     metrics::NODE_METRICS_CONTRACT,
     roadmaps::PROJECT_ROADMAPS_CONTRACT,
     roadmaps::PROJECT_ROADMAP_CONTRACT,
+    project_channels::PROJECT_CHANNELS_CONTRACT,
+    project_channels::PROJECT_LINEAR_CHANNEL_CONTRACT,
+    project_channels::PROJECT_LINEAR_SESSION_CONTRACT,
     issues::ISSUE_CONTRACT,
     issues::PROJECT_THREADS_CONTRACT,
     issues::THREAD_CONTRACT,

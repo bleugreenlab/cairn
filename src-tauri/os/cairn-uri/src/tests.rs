@@ -2367,6 +2367,40 @@ fn a_noun_added_later_owns_its_exact_address_and_leaves_the_rest_to_the_thread()
 }
 
 #[test]
+fn project_channels_leave_a_thread_called_channels_its_deeper_addresses() {
+    let thread = "cairn://p/cairn/t/channels";
+    assert!(!crate::thread_name::NAMES_NEVER_FLAT_THREADS.contains(&"channels"));
+    for (uri, kind) in [
+        ("cairn://p/cairn/channels", ResourceKind::ProjectChannels),
+        (
+            "cairn://p/cairn/channels/linear",
+            ResourceKind::ProjectLinearChannel,
+        ),
+        (
+            "cairn://p/cairn/channels/linear/sessions/12",
+            ResourceKind::ProjectLinearSession,
+        ),
+    ] {
+        let parsed = parse_uri(uri).unwrap();
+        assert_eq!(parsed.kind(), kind);
+        assert_eq!(parsed.to_uri(), uri);
+        assert_eq!(canonicalize_uri_identity(uri), uri);
+    }
+    for id in ["0", "3f2b8c1e-6d0a-4c57-9e21-7a5d4b8f0c93"] {
+        let uri = format!("cairn://p/cairn/channels/linear/sessions/{id}");
+        assert_eq!(parse_uri(&uri), None, "a session is addressed by number");
+    }
+    assert_eq!(parse_uri(thread).unwrap().to_uri(), thread);
+    for tail in ["/chat", "/db/journal/3", "/messages"] {
+        assert_eq!(
+            parse_uri(&format!("cairn://p/cairn/channels{tail}")),
+            parse_uri(&format!("{thread}{tail}")),
+            "{tail}"
+        );
+    }
+}
+
+#[test]
 fn metrics_addresses_parse_at_project_thread_and_node_level() {
     let uri = "cairn://p/cairn/metrics/execution.queue-wait-p95";
     let metric = parse_uri(uri).unwrap();

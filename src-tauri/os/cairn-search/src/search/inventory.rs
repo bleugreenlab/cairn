@@ -207,6 +207,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::DevPid
         | ResourceKind::Channels
         | ResourceKind::ChannelsProvider
+        | ResourceKind::ProjectChannels
+        | ResourceKind::ProjectLinearChannel
         | ResourceKind::Operator
         | ResourceKind::OperatorTransport
         | ResourceKind::Executors
@@ -262,6 +264,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ),
         ResourceKind::ProjectRoadmap => NotIndexed(
             "A project has few roadmaps, listed at its collection; the issues their slices hold are indexed.",
+        ),
+        ResourceKind::ProjectLinearSession => NotIndexed(
+            "What was said reaches the bound thread as messages, which are indexed.",
         ),
         ResourceKind::ProjectHeadlines => {
             NotIndexed("Headlines are thread-database rows, indexed as `thread_row`.")

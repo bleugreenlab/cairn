@@ -4326,6 +4326,27 @@ async fn render_resource_body(
             super::roadmaps::read_roadmap(orch, &project, &slug, &params).await
         })
         .await?,
+        CairnResource::ProjectChannels { project } => off_frame(|| async move {
+            match reject_query_params("project channels", &params) {
+                Some(error) => Err(error),
+                None => super::project_channels::read_channels(orch, &project).await,
+            }
+        })
+        .await?,
+        CairnResource::ProjectLinearChannel { project } => off_frame(|| async move {
+            match reject_query_params("a project's Linear channel", &params) {
+                Some(error) => Err(error),
+                None => super::project_channels::read_linear(orch, &project).await,
+            }
+        })
+        .await?,
+        CairnResource::ProjectLinearSession { project, number } => off_frame(|| async move {
+            match reject_query_params("a Linear session", &params) {
+                Some(error) => Err(error),
+                None => super::project_channels::read_session(orch, &project, number).await,
+            }
+        })
+        .await?,
         CairnResource::ThreadMetrics { project, home } => off_frame(|| async move {
             super::metrics::read_thread_metrics(orch, &project, &home, &params).await
         })

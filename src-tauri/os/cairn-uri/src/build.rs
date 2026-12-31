@@ -384,6 +384,21 @@ pub fn build_project_roadmap_uri(project: &str, slug: &str) -> String {
     )
 }
 
+pub fn build_project_channels_uri(project: &str) -> String {
+    format!("{}/channels", build_project_uri(project))
+}
+
+pub fn build_project_linear_channel_uri(project: &str) -> String {
+    format!("{}/linear", build_project_channels_uri(project))
+}
+
+pub fn build_project_linear_session_uri(project: &str, number: i64) -> String {
+    format!(
+        "{}/sessions/{number}",
+        build_project_linear_channel_uri(project)
+    )
+}
+
 pub fn build_issue_executions_uri(project: &str, number: i32) -> String {
     format!("{}/executions", build_issue_uri(project, number))
 }
@@ -2078,6 +2093,11 @@ impl CairnResource {
             Self::ProjectMetric { project, name } => build_project_metric_uri(project, name),
             Self::ProjectRoadmaps { project } => build_project_roadmaps_uri(project),
             Self::ProjectRoadmap { project, slug } => build_project_roadmap_uri(project, slug),
+            Self::ProjectChannels { project } => build_project_channels_uri(project),
+            Self::ProjectLinearChannel { project } => build_project_linear_channel_uri(project),
+            Self::ProjectLinearSession { project, number } => {
+                build_project_linear_session_uri(project, *number)
+            }
             Self::NodeMetrics {
                 project,
                 number,

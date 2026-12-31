@@ -1437,6 +1437,20 @@ pub enum CairnResource {
         project: String,
         slug: String,
     },
+    /// The outside channels connected to one project, as opposed to the
+    /// workspace's operator transports at `cairn://channels`.
+    ProjectChannels {
+        project: String,
+    },
+    /// The project's Linear connection.
+    ProjectLinearChannel {
+        project: String,
+    },
+    /// One Linear agent session, by its number in the project.
+    ProjectLinearSession {
+        project: String,
+        number: i64,
+    },
     /// `metrics` under an issue node (or its task, which folds to the node).
     /// An issue node owns no metrics; this address exists so `cairn:~/metrics`
     /// from a node reads an explanation rather than an artifact named metrics.
@@ -2055,6 +2069,9 @@ impl CairnResource {
             Self::ProjectMetric { .. } => ResourceKind::ProjectMetric,
             Self::ProjectRoadmaps { .. } => ResourceKind::ProjectRoadmaps,
             Self::ProjectRoadmap { .. } => ResourceKind::ProjectRoadmap,
+            Self::ProjectChannels { .. } => ResourceKind::ProjectChannels,
+            Self::ProjectLinearChannel { .. } => ResourceKind::ProjectLinearChannel,
+            Self::ProjectLinearSession { .. } => ResourceKind::ProjectLinearSession,
             Self::NodeMetrics { .. } => ResourceKind::NodeMetrics,
             Self::Issue { .. } => ResourceKind::Issue,
             Self::ProjectThreads { .. } => ResourceKind::ProjectThreads,

@@ -40,6 +40,7 @@ mod pr_actions;
 mod preferences;
 mod previews;
 mod progress;
+mod project_channels;
 mod projects;
 mod prompts;
 mod publish;
@@ -585,7 +586,18 @@ pub async fn dispatch_resource_change_under_store(
     if let Some(refusal) = tenets::edit_refusal(&resource, item) {
         return Err(build_failure(index, item, refusal));
     }
-    gate_resource_change(index, item, &resource)?;
+    if let Err(mut failure) = gate_resource_change(index, item, &resource) {
+        if let CairnResource::ProjectChannels { project } = &resource {
+            let thread =
+                off_frame(|| crate::project_channels::thread_named_like_this_page(orch, project));
+            if let Ok(Some(thread)) = thread.await {
+                failure.error.push_str(&format!(
+                    " The thread of that name is at {thread}: to message it, send this write there."
+                ));
+            }
+        }
+        return Err(failure);
+    }
     let shorthand = executor_shorthand(orch, index, item, &resource)?;
     let item = shorthand.as_ref().map_or(item, |(item, _)| item);
     if !dry_run {
@@ -760,6 +772,11 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) =
         off_frame(|| roadmaps::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    {
+        summary
+    } else if let Some(summary) =
+        off_frame(|| project_channels::dispatch(orch, request, index, item, dry_run, &resource))
+            .await?
     {
         summary
     } else if let Some(summary) = {
