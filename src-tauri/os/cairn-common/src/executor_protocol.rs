@@ -12304,6 +12304,11 @@ pub struct LearnedResourceEstimate {
 /// batch and learns from the peak the executor already reports. Both happen in
 /// the runner, and no message or field changes, so an older executor receives and
 /// runs the same batch and reports the same measurements.
+///
+/// cairn/11605 does not move the number. The executor binary's `main.rs` compiles
+/// from several files instead of one. Its session, relay, probe, bootstrap and
+/// control-frame code moved unchanged, so no frame, field or variant changes and
+/// an older peer sees the same executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]
