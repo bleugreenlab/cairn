@@ -191,81 +191,13 @@ pub(super) fn settle_turn_interruption(
                 let turn_id = turn_id.clone();
                 let end_reason = end_reason.clone();
                 Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT state
-                         FROM turns
-                         WHERE id = ?1",
-                            (turn_id.as_str(),),
-                        )
-                        .await?;
-                    let current_str = cairn_core_base::storage::next_text(&mut rows, 0).await?;
-                    let Some(current_str) = current_str else {
-                        return Err(db_internal(transition_error(
-                            "turn",
-                            &turn_id,
-                            "unknown",
-                            "interrupted",
-                            "turn not found",
-                        )));
-                    };
-
-                    let from: TurnState = current_str.parse().map_err(|_| {
-                        db_internal(transition_error(
-                            "turn",
-                            &turn_id,
-                            current_str.clone(),
-                            "interrupted",
-                            format!("unparseable current state: {}", current_str),
-                        ))
-                    })?;
-
-                    match turn::interrupt(&from) {
-                        Ok(Settle::AlreadyThere) => return Ok(()),
-                        Ok(Settle::Apply) => {}
-                        Err(reason) => {
-                            return Err(db_internal(transition_error(
-                                "turn",
-                                &turn_id,
-                                from.to_string(),
-                                "interrupted",
-                                reason,
-                            )));
-                        }
-                    }
-
-                    let now = chrono::Utc::now().timestamp();
-                    conn.execute(
-                        "UPDATE turns
-                     SET state = 'interrupted',
-                         end_reason = ?1,
-                         ended_at = ?2,
-                         updated_at = ?2
-                     WHERE id = ?3",
-                        (end_reason.as_deref(), now, turn_id.as_str()),
-                    )
-                    .await?;
-                    let failure_owner = match failure_owner {
-                        FailureOwner::Operator => {
-                            super::unowned_running::failure_owner_at_write(conn, &turn_id).await?
-                        }
-                        owed => owed,
-                    };
-                    let _ = cairn_db::stored_status::notifications::turn_state_written(
+                    settle_turn_interruption_conn(
                         conn,
                         &turn_id,
+                        end_reason.as_deref(),
                         failure_owner,
                     )
-                    .await?;
-                    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
-                        conn,
-                        &turn_id,
-                        cairn_db::stored_status::jobs::HeadTurn::Idle,
-                        chrono::Utc::now().timestamp(),
-                    )
-                    .await?;
-                    conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                    Ok(())
+                    .await
                 })
             })
             .await
@@ -274,6 +206,70 @@ pub(super) fn settle_turn_interruption(
         }
     })?;
     Ok(change)
+}
+
+pub(super) async fn settle_turn_interruption_conn(
+    conn: &TrackedConnection,
+    turn_id: &str,
+    end_reason: Option<&str>,
+    failure_owner: FailureOwner,
+) -> DbResult<Settle> {
+    let refusal = |from: String, reason: String| {
+        db_internal(transition_error(
+            "turn",
+            turn_id,
+            from,
+            "interrupted",
+            reason,
+        ))
+    };
+    let mut rows = conn
+        .query("SELECT state FROM turns WHERE id = ?1", (turn_id,))
+        .await?;
+    let current = cairn_core_base::storage::next_text(&mut rows, 0)
+        .await?
+        .ok_or_else(|| refusal("unknown".into(), "turn not found".into()))?;
+    drop(rows);
+    let from: TurnState = current.parse().map_err(|_| {
+        refusal(
+            current.clone(),
+            format!("unparseable current state: {current}"),
+        )
+    })?;
+    match turn::interrupt(&from) {
+        Ok(Settle::AlreadyThere) => return Ok(Settle::AlreadyThere),
+        Ok(Settle::Apply) => {}
+        Err(reason) => return Err(refusal(from.to_string(), reason.into())),
+    }
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "UPDATE turns
+         SET state = 'interrupted',
+             end_reason = ?1,
+             ended_at = ?2,
+             updated_at = ?2
+         WHERE id = ?3",
+        (end_reason, now, turn_id),
+    )
+    .await?;
+    let failure_owner = match failure_owner {
+        FailureOwner::Operator => {
+            super::unowned_running::failure_owner_at_write(conn, turn_id).await?
+        }
+        owed => owed,
+    };
+    let _ =
+        cairn_db::stored_status::notifications::turn_state_written(conn, turn_id, failure_owner)
+            .await?;
+    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+        conn,
+        turn_id,
+        cairn_db::stored_status::jobs::HeadTurn::Idle,
+        now,
+    )
+    .await?;
+    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+    Ok(Settle::Apply)
 }
 
 pub(super) fn transition_owned_run(

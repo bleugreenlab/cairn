@@ -1,6 +1,6 @@
 use cairn_core::credentials::store;
-use cairn_core::credentials::ProviderAccount;
 use cairn_core::credentials::{AccountOverrides, ApiProvider, ProviderAuth, RoutedProvider};
+use cairn_core::credentials::{ProviderAccount, SecretRef};
 use cairn_core::internal::orchestrator::identity::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
@@ -51,11 +51,15 @@ async fn test_builder() -> OrchestratorBuilder {
         config_dir.clone(),
         cairn_core::surface_testing::surface_ports(),
     )
+    .provider_test_custody()
     .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
 }
 
 #[derive(Default)]
-struct Generations(std::sync::Mutex<Option<String>>);
+struct Generations(
+    std::sync::Mutex<Option<String>>,
+    std::sync::atomic::AtomicUsize,
+);
 
 impl Generations {
     fn set(&self, generation: &str) {
@@ -84,14 +88,26 @@ impl cairn_models::subscription::Subscriptions for Generations {
         &self,
         host: &dyn ModelHost,
         id: &str,
-    ) -> Result<cairn_models::subscription::ClaudeSessionCredential, String> {
-        Unsubscribed.claude_session_credential(host, id)
+        access: cairn_core::credentials::CredentialAccess,
+    ) -> Result<
+        cairn_models::subscription::ClaudeSessionCredential,
+        cairn_core::credentials::LoginError,
+    > {
+        Unsubscribed.claude_session_credential(host, id, access)
     }
-    fn renew_claude_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-        Unsubscribed.renew_claude_credentials(host)
+    fn renew_claude_credentials(
+        &self,
+        host: &dyn ModelHost,
+        access: cairn_core::credentials::CredentialAccess,
+    ) -> Vec<String> {
+        Unsubscribed.renew_claude_credentials(host, access)
     }
-    fn renew_codex_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-        Unsubscribed.renew_codex_credentials(host)
+    fn renew_codex_credentials(
+        &self,
+        host: &dyn ModelHost,
+        access: cairn_core::credentials::CredentialAccess,
+    ) -> Vec<String> {
+        Unsubscribed.renew_codex_credentials(host, access)
     }
     fn claude_credential_rejected(
         &self,
@@ -102,6 +118,7 @@ impl cairn_models::subscription::Subscriptions for Generations {
         Unsubscribed.claude_credential_rejected(host, id, generation)
     }
     fn migrate_claude_homes(&self, host: &dyn ModelHost) -> Vec<String> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Unsubscribed.migrate_claude_homes(host)
     }
     fn codex_session_login(
@@ -116,11 +133,12 @@ impl cairn_models::subscription::Subscriptions for Generations {
         host: &dyn ModelHost,
         provider: RoutedProvider,
         id: Option<&str>,
+        access: cairn_core::credentials::CredentialAccess,
     ) -> (
         cairn_models::types::usage::ProviderUsageSnapshot,
         Option<String>,
     ) {
-        Unsubscribed.probe_usage(host, provider, id)
+        Unsubscribed.probe_usage(host, provider, id, access)
     }
     fn credential_generation(
         &self,
@@ -142,11 +160,12 @@ impl cairn_models::subscription::Subscriptions for Generations {
         &self,
         host: &dyn ModelHost,
         request: cairn_models::codex::tokens::CodexRefreshRequest,
+        access: cairn_models::accounts::CredentialAccess,
     ) -> Result<
-        (String, cairn_models::codex::tokens::CodexAccountRef),
+        cairn_models::codex::tokens::CodexSessionLogin,
         cairn_models::codex::tokens::CodexRefreshFailure,
     > {
-        Unsubscribed.refresh_codex(host, request)
+        Unsubscribed.refresh_codex(host, request, access)
     }
 
     fn start_sign_in(
@@ -224,8 +243,12 @@ async fn without_subscription_support_a_managed_claude_session_is_refused() {
         identity.claude_auth,
         Some(cairn_core::credentials::ClaudeAuth::ManagedProfile { ref account_id }) if account_id == &account.id
     ));
-    cairn_core::internal::backends::claude::claude_launch_credential(&orch, &identity)
-        .expect_err("no subscription support, no managed launch");
+    cairn_core::internal::backends::claude::claude_launch_credential(
+        &orch,
+        &identity,
+        cairn_core::credentials::CredentialAccess::PromptAllowed,
+    )
+    .expect_err("no subscription support, no managed launch");
 }
 
 fn usage_window(
@@ -247,7 +270,7 @@ fn usage_window(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn adding_accounts_updates_memory_and_preserves_each_persisted_profile() {
+async fn adding_accounts_preserves_each_persisted_profile() {
     let orch = test_orchestrator().await;
     let first = orch
         .add_account(
@@ -267,22 +290,10 @@ async fn adding_accounts_updates_memory_and_preserves_each_persisted_profile() {
         .unwrap();
 
     orch.record_account_health(&first.id, vec![usage_window("weekly", None, 50.0)], None)
-        .expect("the first account remains installed in memory");
-    let in_memory = orch
-        .get_credential_store()
-        .expect("identity store installed");
-    assert!(in_memory
-        .accounts
-        .iter()
-        .any(|account| account.id == first.id));
-    assert!(in_memory
-        .accounts
-        .iter()
-        .any(|account| account.id == second.id));
-
-    let persisted = store::load_credential_store(&orch.config_dir)
+        .expect("the first account remains stored");
+    let persisted = store::read_provider_metadata(&orch.config_dir)
         .unwrap()
-        .expect("identity store persisted");
+        .expect("provider metadata persisted");
     assert!(persisted
         .accounts
         .iter()
@@ -334,12 +345,10 @@ async fn removing_exhausted_claude_profile_keeps_healthy_profile_routable_after_
 
     orch.remove_account(&exhausted.id).unwrap();
 
-    let loaded = store::load_credential_store(&orch.config_dir)
-        .unwrap()
-        .expect("identity store persists");
     let db = orch.db.clone();
     let services = orch.services.clone();
     let config_dir = orch.config_dir.clone();
+    let secrets = ModelHost::account_secrets(&orch).unwrap();
     drop(orch);
     let restarted = OrchestratorBuilder::new(
         db,
@@ -347,7 +356,7 @@ async fn removing_exhausted_claude_profile_keeps_healthy_profile_routable_after_
         config_dir,
         cairn_core::surface_testing::surface_ports(),
     )
-    .credential_store(Some(loaded))
+    .provider_secrets(secrets)
     .build();
 
     assert_eq!(
@@ -465,7 +474,7 @@ async fn old_claude_probe_cannot_commit_after_credential_generation_changes() {
     )
     .expect("stale completion is ignored");
 
-    let stored = orch.get_credential_store().unwrap();
+    let stored = orch.provider_metadata().unwrap().unwrap();
     assert!(stored
         .accounts
         .iter()
@@ -544,7 +553,7 @@ async fn an_opted_in_test_orchestrator_rediscovers_its_enabled_providers() {
         None,
         0,
     );
-    orch.save_credential_store(store).unwrap();
+    orch.seed_provider_accounts(store.accounts).unwrap();
     let key = cairn_models::types::catalog::custom_key(&account.id);
     orch.update_settings(cairn_core::models::UpdateSettings {
         enabled_providers: Some(vec!["claude".to_string(), key.clone()]),
@@ -646,17 +655,19 @@ async fn a_claude_api_key_offers_models_without_probing_the_cli() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn saving_stamps_the_config_root_onto_the_in_memory_store() {
+async fn stored_provider_metadata_is_stamped_with_the_config_root() {
     let orch = test_orchestrator().await;
 
-    orch.save_credential_store(
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir),
-    )
-    .expect("saving the identity store should succeed");
+    orch.edit_provider_metadata(|metadata| {
+        metadata.config_dir = std::path::PathBuf::new();
+        Ok(((), true))
+    })
+    .expect("saving provider metadata should succeed");
 
     let stored = orch
-        .get_credential_store()
-        .expect("store is held in memory");
+        .provider_metadata()
+        .unwrap()
+        .expect("provider metadata is stored");
     assert_eq!(stored.config_dir, orch.config_dir);
 }
 
@@ -791,9 +802,10 @@ done"#,
         .any(|model| model.model == "gpt-5.6-terra"));
 }
 
-fn openai_oauth_accounts(orch: &Orchestrator) -> Vec<ProviderAccount> {
-    orch.get_credential_store()
-        .map(|store| store.accounts)
+fn openai_oauth_accounts(orch: &Orchestrator) -> Vec<ProviderAccount<SecretRef>> {
+    orch.provider_metadata()
+        .unwrap()
+        .map(|metadata| metadata.store.accounts)
         .unwrap_or_default()
         .into_iter()
         .filter(|account| {
@@ -881,13 +893,16 @@ async fn reconnecting_a_chatgpt_account_replaces_its_credential_in_place() {
         .iter()
         .find(|account| account.id == first.id)
         .expect("the reconnected account is still stored");
-    match &stored.auth {
-        ProviderAuth::OAuthToken { value } => assert_eq!(
-            value, &reconnected_json,
-            "the newly issued credential replaced the retired one"
-        ),
-        other => panic!("expected an OAuth credential, got {other:?}"),
-    }
+    let secrets = ModelHost::account_secrets(&orch).unwrap();
+    let Ok(ProviderAuth::OAuthToken { value }) = stored.resolve_brokered_auth(&*secrets, "test")
+    else {
+        panic!("expected a readable OAuth credential");
+    };
+    assert_eq!(
+        value.expose(),
+        reconnected_json,
+        "the newly issued credential replaced the retired one"
+    );
     assert_eq!(stored.email.as_deref(), Some("renamed@example.com"));
     assert_eq!(stored.plan.as_deref(), Some("pro"));
     assert!(
@@ -964,7 +979,7 @@ async fn managed_claude_reauth_preserves_identity_and_invalidates_old_generation
         ),
     );
 
-    let before = orch.get_credential_store().unwrap();
+    let before = orch.provider_metadata().unwrap().unwrap();
     let before_order = before
         .accounts
         .iter()
@@ -979,7 +994,7 @@ async fn managed_claude_reauth_preserves_identity_and_invalidates_old_generation
         .expect("profile re-authenticated");
 
     assert_eq!(connected.id, refreshed.id);
-    let after = orch.get_credential_store().unwrap();
+    let after = orch.provider_metadata().unwrap().unwrap();
     assert_eq!(after.accounts.len(), 2, "re-auth adds no duplicate");
     assert_eq!(
         after
@@ -1032,7 +1047,7 @@ async fn a_sticky_hold_survives_usage_refresh_until_explicitly_cleared() {
         "a terms re-probe never lifts a credits hold"
     );
 
-    let store = orch.get_credential_store().unwrap();
+    let store = orch.provider_metadata().unwrap().unwrap();
     assert!(store
         .accounts
         .iter()
@@ -1051,7 +1066,7 @@ async fn a_sticky_hold_survives_usage_refresh_until_explicitly_cleared() {
 
     orch.clear_account_hold(&account.id)
         .expect("operator retry clears the hold");
-    let cleared = orch.get_credential_store().unwrap();
+    let cleared = orch.provider_metadata().unwrap().unwrap();
     let health = cleared
         .accounts
         .iter()
@@ -1095,7 +1110,7 @@ async fn a_reading_carries_when_it_was_observed_even_when_nothing_changed() {
         ..Default::default()
     };
     let health = || {
-        orch.get_credential_store().unwrap().accounts[0]
+        orch.provider_metadata().unwrap().unwrap().accounts[0]
             .health
             .clone()
             .unwrap()
@@ -1160,8 +1175,10 @@ async fn usage_probe_authentication_failure_cannot_overwrite_good_health() {
     .expect("windowless probe errors are non-blocking");
 
     let health = orch
-        .get_credential_store()
+        .provider_metadata()
         .unwrap()
+        .unwrap()
+        .store
         .accounts
         .into_iter()
         .find(|candidate| candidate.id == account.id)
@@ -1182,14 +1199,12 @@ async fn usage_probe_authentication_failure_cannot_overwrite_good_health() {
 
     let expired = format!("acc_{}", uuid::Uuid::new_v4());
     let other = format!("acc_{}", uuid::Uuid::new_v4());
-    let mut store = orch.get_credential_store().unwrap();
-    store
-        .register_agy_profile(expired.clone(), "expired@example.com", None, 1)
-        .unwrap();
-    store
-        .register_agy_profile(other.clone(), "other@example.com", None, 1)
-        .unwrap();
-    orch.save_credential_store(store).unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        metadata.register_agy_profile(expired.clone(), "expired@example.com", None, 1)?;
+        metadata.register_agy_profile(other.clone(), "other@example.com", None, 1)?;
+        Ok(((), true))
+    })
+    .unwrap();
     for id in [&expired, &other] {
         orch.record_account_health(id, windows.clone(), None)
             .unwrap();
@@ -1207,7 +1222,7 @@ async fn usage_probe_authentication_failure_cannot_overwrite_good_health() {
         },
     )
     .unwrap();
-    let store = orch.get_credential_store().unwrap();
+    let store = orch.provider_metadata().unwrap().unwrap();
     for (id, expected) in [(expired, true), (other, false)] {
         let hold = store
             .accounts
@@ -1222,4 +1237,45 @@ async fn usage_probe_authentication_failure_cannot_overwrite_good_health() {
             expected.then_some(cairn_core::credentials::AccountHoldKind::SignInExpired)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_homes_are_adopted_only_when_logins_become_readable() {
+    let subscriptions = Arc::new(Generations::default());
+    let orch = test_orchestrator_with(subscriptions.clone()).await;
+    let adoptions = || subscriptions.1.load(std::sync::atomic::Ordering::SeqCst);
+    let unreadable = orch.config_dir.join("credentials.yaml");
+    std::fs::write(&unreadable, "version: 2\n").unwrap();
+    for logins_readable in [false, true] {
+        orch.advance_provider_startup(logins_readable);
+        assert_eq!(adoptions(), 0, "the accounts cannot be read");
+    }
+    std::fs::remove_file(&unreadable).unwrap();
+    for (logins_readable, adopted) in [(false, 0), (true, 1), (true, 1), (false, 1), (true, 2)] {
+        orch.advance_provider_startup(logins_readable);
+        assert_eq!(adoptions(), adopted);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_discovery_tells_unreadable_accounts_from_no_sign_in() {
+    let orch = test_orchestrator_with(Arc::new(Unsubscribed)).await;
+    let discover = || {
+        let orch = orch.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                orch.refresh_provider_model_catalog_blocking("codex").error
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        }
+    };
+    let unreadable = orch.config_dir.join("credentials.yaml");
+    std::fs::write(&unreadable, "version: 2\n").unwrap();
+    let refusal = orch.provider_metadata().err().unwrap();
+    assert_eq!(discover().await, refusal);
+    std::fs::remove_file(&unreadable).unwrap();
+    let signed_out = discover().await;
+    assert!(signed_out.contains("Sign in to Codex"), "{signed_out}");
 }

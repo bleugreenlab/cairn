@@ -2357,6 +2357,8 @@ async fn resolve_inner(
                         Some(ResumeContext {
                             suppress_user_event: true,
                             resolving_hold_id: resolving_hold_id.map(str::to_string),
+                            credential_access: resolving_hold_id
+                                .map(|_| crate::credentials::CredentialAccess::NoPrompt),
                             preclaimed_successor_turn_id: Some(turn_id),
                             answers_durable_wait: true,
                             answers_open_tool_call: true,
@@ -5484,6 +5486,7 @@ pub mod testing {
             root,
             crate::surface_testing::surface_ports(),
         )
+        .provider_test_custody()
         .build();
         let now = chrono::Utc::now().timestamp_millis();
         let record = Record {

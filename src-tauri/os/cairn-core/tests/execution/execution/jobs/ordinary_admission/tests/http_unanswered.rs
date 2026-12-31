@@ -284,15 +284,14 @@ async fn a_wake_cut_by_a_restart_is_heard_by_the_next_turn() {
     first_wake(&before, &held).await;
 
     let boot_at = chrono::Utc::now().timestamp() + 1;
-    let config = tempfile::tempdir().unwrap();
     let mut orch = crate::execution::armed(
         Orchestrator::builder(
             before.db.clone(),
             before.services.clone(),
-            config.path().to_path_buf(),
+            before.config_dir.clone(),
             cairn_core::surface_testing::surface_ports(),
         )
-        .credential_store(before.get_credential_store())
+        .provider_secrets(cairn_models::subscription::ModelHost::account_secrets(&before).unwrap())
         .boot_at(boot_at)
         .build(),
     );

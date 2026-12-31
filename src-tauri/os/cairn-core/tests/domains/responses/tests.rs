@@ -21,6 +21,7 @@ async fn test_orchestrator() -> Orchestrator {
         temp.join("config"),
         cairn_core::surface_testing::surface_ports(),
     )
+    .provider_test_custody()
     .build();
     crate::common::unit_test_defaults(&orch);
     orch
@@ -85,19 +86,15 @@ async fn codex_image_orchestrator_discovered(discovered: bool) -> Orchestrator {
     use cairn_models::types::catalog::ProviderModelCatalog;
     let orch = test_orchestrator().await;
     assert!(orch.provider_enabled("codex"));
-    let mut store = orch.get_credential_store().unwrap_or_else(|| {
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir)
-    });
-    store.add_account(
+    orch.add_account(
         cairn_core::credentials::ApiProvider::OpenAI,
         "OpenAI key".into(),
         cairn_core::credentials::ProviderAuth::ApiKey {
             value: "sk-responses-test".into(),
         },
         None,
-        0,
-    );
-    orch.save_credential_store(store).unwrap();
+    )
+    .unwrap();
     if !discovered {
         return orch;
     }

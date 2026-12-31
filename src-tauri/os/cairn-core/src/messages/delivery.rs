@@ -554,6 +554,16 @@ impl Hold {
             {
                 "it is waiting for its Codex thread to become available, and reads this once it resumes".into()
             }
+            Hold::NoSupply { subject, .. }
+                if cairn_attention::wakes::provider_limits::sign_in_wait_model_ref(subject).is_some() =>
+            {
+                "it is held because sign-ins are temporarily unavailable; it resumes by itself when they can be read, and reads this then".into()
+            }
+            Hold::NoSupply { subject, .. }
+                if cairn_attention::wakes::provider_limits::pooled_recovery_model_ref(subject).is_some() =>
+            {
+                "it lost its shared Codex server and is reconnecting; it resumes by itself and reads this then".into()
+            }
             Hold::NoSupply {
                 integration_update_reason: Some(reason),
                 ..
@@ -671,6 +681,18 @@ impl Hold {
                 ) =>
             {
                 "held: waiting for Codex thread".into()
+            }
+            Hold::NoSupply { subject, .. }
+                if cairn_attention::wakes::provider_limits::sign_in_wait_model_ref(subject)
+                    .is_some() =>
+            {
+                "held: sign-ins temporarily unavailable".into()
+            }
+            Hold::NoSupply { subject, .. }
+                if cairn_attention::wakes::provider_limits::pooled_recovery_model_ref(subject)
+                    .is_some() =>
+            {
+                "held: reconnecting to Codex".into()
             }
             Hold::NoSupply {
                 integration_update_reason: Some(reason),
@@ -1419,6 +1441,33 @@ pub fn collect_pending_for_flush(
         job_id: None,
         decline: FlushDecline::NoJob,
     })?;
+    pending_for_job(db, job_id, false)
+}
+
+pub(crate) enum HeldDelivery {
+    Ready(crate::execution::jobs::WakeCause),
+    Nothing,
+    Unreadable(String),
+}
+
+pub(crate) fn held_delivery(db: &LocalDb, job_id: &str) -> HeldDelivery {
+    match pending_for_job(db, job_id.to_string(), true) {
+        Ok(pending) => HeldDelivery::Ready(pending.cause),
+        Err(DeclinedFlush {
+            decline: FlushDecline::Unknown(error),
+            ..
+        }) => HeldDelivery::Unreadable(error),
+        Err(_) => HeldDelivery::Nothing,
+    }
+}
+
+// WHY: a hold being released backs its own launches off, so neither it nor the launch backoff may
+// decline the delivery it exists to make.
+fn pending_for_job(
+    db: &LocalDb,
+    job_id: String,
+    releasing_hold: bool,
+) -> Result<PendingFlush, DeclinedFlush> {
     let declined = |decline| DeclinedFlush {
         job_id: Some(job_id.clone()),
         decline,
@@ -1447,24 +1496,26 @@ pub fn collect_pending_for_flush(
         }
     }
 
-    match releasable_supply_hold_sync(db, &job_id) {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err(declined(FlushDecline::SupplyHeld)),
-        Err(error) => return Err(declined(FlushDecline::Unknown(error))),
-    }
+    if !releasing_hold {
+        match releasable_supply_hold_sync(db, &job_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(declined(FlushDecline::SupplyHeld)),
+            Err(error) => return Err(declined(FlushDecline::Unknown(error))),
+        }
 
-    let backoff = {
-        let job_id = job_id.clone();
-        let now = chrono::Utc::now().timestamp();
-        run_db_blocking(move || async move { launch_retry_waits(db, &job_id, now).await })
-    };
-    match backoff {
+        let backoff = {
+            let job_id = job_id.clone();
+            let now = chrono::Utc::now().timestamp();
+            run_db_blocking(move || async move { launch_retry_waits(db, &job_id, now).await })
+        };
+        match backoff {
         Ok(false) => {}
         Ok(true) => return Err(declined(FlushDecline::LaunchFailing)),
         Err(error) => log::warn!(
             "flush-on-idle: could not read job {}'s launch failures, so it is not held back: {error}",
             &job_id[..job_id.len().min(8)]
         ),
+    }
     }
 
     let queued_count =
@@ -1760,8 +1811,9 @@ pub fn flush_on_idle(
 
     let short = &pending.job_id[..pending.job_id.len().min(8)];
     let handoff_started = std::time::Instant::now();
-    let resume = expected_head.map(|turn| crate::execution::jobs::ResumeContext {
-        expected_head_turn_id: Some(turn.to_string()),
+    let resume = Some(crate::execution::jobs::ResumeContext {
+        expected_head_turn_id: expected_head.map(str::to_string),
+        delivers_queued: true,
         ..Default::default()
     });
     match crate::execution::jobs::continue_job_impl(pending.cause, orch, &pending.job_id, None, None, resume) {

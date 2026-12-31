@@ -1,3 +1,4 @@
+use cairn_core::credentials::CredentialAccess;
 use cairn_core::internal::orchestrator::usage_refresh::testing::*;
 use cairn_core::internal::orchestrator::usage_refresh::*;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -27,7 +28,11 @@ async fn a_refresh_persists_health_every_surface_reads() {
     homes.script_usage(measured(42.0), None);
 
     let refreshed = orch
-        .refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
+        .refresh_provider_usage(
+            "claude",
+            UsageRefreshTarget::Account(Some(&id)),
+            CredentialAccess::PromptAllowed,
+        )
         .await;
     assert_eq!(refreshed.len(), 1);
     assert_eq!(refreshed[0].measurement, UsageMeasurement::Probed);
@@ -57,8 +62,10 @@ async fn an_explicit_refresh_admits_a_terms_reprobe_and_nothing_else() {
     )
     .unwrap();
     let held = |id: &str| {
-        orch.get_credential_store()
+        orch.provider_metadata()
             .unwrap()
+            .unwrap()
+            .store
             .accounts
             .into_iter()
             .find(|account| account.id == id)
@@ -83,8 +90,12 @@ async fn an_explicit_refresh_admits_a_terms_reprobe_and_nothing_else() {
     assert!(!list.contains("owner@example.com"), "{list}");
 
     homes.script_usage(measured(90.0), None);
-    orch.refresh_provider_usage("claude", UsageRefreshTarget::Pool { project_id: None })
-        .await;
+    orch.refresh_provider_usage(
+        "claude",
+        UsageRefreshTarget::Pool { project_id: None },
+        CredentialAccess::PromptAllowed,
+    )
+    .await;
     assert!(held(&terms).is_none(), "the refresh admitted a re-probe");
     assert!(held(&credits).is_some(), "a refresh cannot see a top-up");
 }

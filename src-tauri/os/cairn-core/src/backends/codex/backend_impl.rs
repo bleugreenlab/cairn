@@ -4,8 +4,10 @@ use crate::agent_process::process::ActiveProcess;
 use crate::backends::run_state::{
     resolve_run_db, run_job_id, set_session_backend_id, transition_run_to_live,
 };
-use crate::credentials::CodexAuth;
-use crate::credentials::RoutedProvider;
+use crate::backends::session_login::{self, LoginRefusal};
+use crate::credentials::{
+    ApiProvider, CodexAuth, CredentialAccess, LoginError, RoutedProvider, SecretRef,
+};
 use crate::orchestrator::catalog_discovery::Discovered;
 use crate::orchestrator::session::{
     assemble_prompt_segments, base_instructions_from_segments,
@@ -14,8 +16,7 @@ use crate::orchestrator::session::{
 };
 use crate::orchestrator::Orchestrator;
 use cairn_models::codex::token_requests::renew_for_launch;
-use cairn_models::codex::tokens::CodexRefreshFailureKind;
-use cairn_models::codex::tokens::{find_codex_oauth_account_id, CodexAuthState};
+use cairn_models::codex::tokens::{CodexAuthState, CodexRefreshFailureKind};
 use cairn_models::discovery::{Deadline, DiscoveryFailure};
 use cairn_models::interface::session::{
     Cli, CodexModels, CodexNativeTools, CodexResumeLaunch, CodexServer, CodexSpec, CodexToolScope,
@@ -119,6 +120,8 @@ fn discover_signed_in(
     orch: &Orchestrator,
     deadline: Deadline,
 ) -> Result<CodexDiscovery, DiscoveryFailure> {
+    use cairn_core_base::identity::CredentialStoreExt;
+
     let codex = &orch.models_runtime().managed.codex;
     let Some(installed) = codex.installed() else {
         return Err(DiscoveryFailure::settled(match codex.status() {
@@ -131,13 +134,27 @@ fn discover_signed_in(
         }));
     };
     let auth = orch
-        .get_identity()
-        .and_then(|identity| identity.codex_auth)
+        .provider_metadata()
+        .map_err(DiscoveryFailure::transient)?
+        .and_then(|metadata| metadata.resolve(None, None).codex_auth)
         .ok_or_else(|| {
             DiscoveryFailure::settled("Codex models are not discovered yet. Sign in to Codex or add an OpenAI API key in Settings → Providers.")
         })?;
-    let (state, _) = renewed_oauth_state(orch, &auth)?;
-    let login = codex_login(orch, &auth, state.as_ref()).map_err(DiscoveryFailure::settled)?;
+    let access = CredentialAccess::NoPrompt;
+    let state = open_oauth_state(orch, &auth, access)
+        .map_err(|error| DiscoveryFailure::transient(error.to_string()))?;
+    if let Some(state) = &state {
+        renew_for_launch(orch, orch.subscriptions(), state, access).map_err(|failure| {
+            DiscoveryFailure {
+                transient: failure.kind != CodexRefreshFailureKind::Unrecoverable,
+                ..DiscoveryFailure::settled(failure.operator_message())
+            }
+        })?;
+    }
+    let login = codex_login(orch, &auth, state.as_ref(), access).map_err(|error| match error {
+        LoginError::Unavailable(reason) => DiscoveryFailure::transient(reason),
+        LoginError::Other(reason) => DiscoveryFailure::settled(reason),
+    })?;
     let found = discover_codex_models(
         &installed.path.to_string_lossy(),
         login.as_ref(),
@@ -155,49 +172,87 @@ fn discover_signed_in(
 type CodexOAuth = (Option<Arc<Mutex<CodexAuthState>>>, Option<String>);
 
 #[doc(hidden)]
-pub fn codex_oauth_state(orch: &Orchestrator, auth: &CodexAuth) -> Result<CodexOAuth, String> {
-    renewed_oauth_state(orch, auth).map_err(|failure| failure.message)
-}
-
-fn renewed_oauth_state(
+pub fn codex_oauth_state(
     orch: &Orchestrator,
-    auth: &CodexAuth,
-) -> Result<CodexOAuth, DiscoveryFailure> {
-    let CodexAuth::OAuthToken(json) = auth else {
+    auth: &CodexAuth<SecretRef>,
+    access: CredentialAccess,
+) -> Result<CodexOAuth, LoginError> {
+    let (Some(state), CodexAuth::ManagedLogin { account_id }) =
+        (open_oauth_state(orch, auth, access)?, auth)
+    else {
         return Ok((None, None));
     };
-    let account_id = orch
-        .get_credential_store()
-        .and_then(|store| find_codex_oauth_account_id(&store, json));
-    let state = CodexAuthState::new_for_account(orch, json, account_id.clone())
-        .map_err(|e| DiscoveryFailure::settled(format!("Invalid Codex OAuth tokens: {e}")))?;
-    let state = Arc::new(Mutex::new(state));
-    renew_for_launch(orch, orch.subscriptions(), &state).map_err(|failure| DiscoveryFailure {
-        transient: failure.kind != CodexRefreshFailureKind::Unrecoverable,
-        ..DiscoveryFailure::settled(failure.operator_message())
+    renew_for_launch(orch, orch.subscriptions(), &state, access).map_err(|failure| {
+        let message = failure.operator_message();
+        match failure.kind {
+            CodexRefreshFailureKind::Unavailable => LoginError::Unavailable(message),
+            _ => LoginError::Other(message),
+        }
     })?;
-    Ok((Some(state), account_id))
+    Ok((Some(state), Some(account_id.clone())))
+}
+
+fn open_oauth_state(
+    orch: &Orchestrator,
+    auth: &CodexAuth<SecretRef>,
+    access: CredentialAccess,
+) -> Result<Option<Arc<Mutex<CodexAuthState>>>, LoginError> {
+    let CodexAuth::ManagedLogin { account_id } = auth else {
+        return Ok(None);
+    };
+    CodexAuthState::open(orch, account_id, access).map(|state| Some(Arc::new(Mutex::new(state))))
+}
+
+fn refused_login(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: Option<&str>,
+    auth: &CodexAuth<SecretRef>,
+    error: LoginError,
+) -> String {
+    match &error {
+        LoginError::Unavailable(_) => {
+            let account_id = super::placement::login_account(orch, auth);
+            return session_login::refused_login(orch, run_id, LoginRefusal { account_id, error });
+        }
+        LoginError::Other(reason)
+            if reason != POOL_KEY_DRIFT && reason != super::pool::RESUME_OWNER_GONE =>
+        {
+            insert_error_event(orch, run_id, session_id, reason);
+        }
+        LoginError::Other(_) => {}
+    }
+    error.into()
 }
 
 #[doc(hidden)]
 pub fn codex_login(
     orch: &Orchestrator,
-    auth: &CodexAuth,
+    auth: &CodexAuth<SecretRef>,
     oauth_state: Option<&Arc<Mutex<CodexAuthState>>>,
-) -> Result<Option<Secret<serde_json::Value>>, String> {
+    access: CredentialAccess,
+) -> Result<Option<Secret<serde_json::Value>>, LoginError> {
     match (auth, oauth_state) {
-        (CodexAuth::OAuthToken(_), Some(state)) => {
+        (CodexAuth::ManagedLogin { .. }, Some(state)) => {
             let guard = state
                 .lock()
                 .map_err(|_| "Codex auth state lock poisoned".to_string())?;
-            orch.subscriptions()
-                .codex_session_login(orch, &guard)
-                .map(Some)
+            Ok(Some(
+                orch.subscriptions().codex_session_login(orch, &guard)?,
+            ))
         }
-        (CodexAuth::ApiKey(key), _) => Ok(Some(Secret::new(serde_json::json!({
-            "type": "apiKey",
-            "apiKey": key,
-        })))),
+        (CodexAuth::ApiKey(slot), _) => {
+            let key = orch.resolve_provider_api_key_with_access(
+                ApiProvider::OpenAI,
+                slot,
+                "Codex sign-in",
+                access,
+            )?;
+            Ok(Some(Secret::new(serde_json::json!({
+                "type": "apiKey",
+                "apiKey": key.expose(),
+            }))))
+        }
         _ => Ok(None),
     }
 }
@@ -349,11 +404,20 @@ impl AgentBackend for CodexBackend {
             );
             return Err("Missing Codex credentials".to_string());
         };
+        let refused = |error| {
+            refused_login(
+                orch,
+                &config.run_id,
+                session_id.as_deref(),
+                &codex_auth,
+                error,
+            )
+        };
+        let access = config.credential_access;
         let (oauth_state, account_id) =
-            codex_oauth_state(orch, &codex_auth).inspect_err(|error| {
-                insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
-            })?;
-        let login = codex_login(orch, &codex_auth, oauth_state.as_ref())?;
+            codex_oauth_state(orch, &codex_auth, access).map_err(refused)?;
+        let login =
+            codex_login(orch, &codex_auth, oauth_state.as_ref(), access).map_err(refused)?;
 
         let start_guard = CODEX_START_LOCK
             .lock()
@@ -636,7 +700,8 @@ impl AgentBackend for CodexBackend {
                 CompletionError::Upstream(crate::backends::codex::NO_CODEX_CREDENTIAL.to_string())
             })?;
             let (server, ticket, _) =
-                acquire_shard(orch, codex_auth, None).map_err(CompletionError::Upstream)?;
+                acquire_shard(orch, codex_auth, None, CredentialAccess::PromptAllowed)
+                    .map_err(|error| CompletionError::Upstream(error.into()))?;
             let extras = request.options.clone();
             let spec = SessionSpec {
                 start: SessionStart::New {
@@ -747,20 +812,22 @@ impl AgentBackend for CodexBackend {
     fn ordinary_placement(
         &self,
         orch: &Orchestrator,
-        identity: Option<&cairn_core_base::identity::UserIdentity>,
-    ) -> Option<crate::backends::OrdinaryPlacement> {
-        let host = self
-            .runtime_launch_capability(&crate::backends::RuntimeLaunch {
-                is_ephemeral_call: false,
-                server_instance_key: None,
-            })
-            .ok()?
-            .host_requirement;
+        identity: Option<&cairn_core_base::identity::RuntimeIdentity>,
+        access: CredentialAccess,
+    ) -> Result<Option<crate::backends::OrdinaryPlacement>, LoginRefusal> {
+        let Ok(capability) = self.runtime_launch_capability(&crate::backends::RuntimeLaunch {
+            is_ephemeral_call: false,
+            server_instance_key: None,
+        }) else {
+            return Ok(None);
+        };
+        let host = capability.host_requirement;
         let auth = identity
             .cloned()
             .or_else(|| orch.get_identity())
             .and_then(|identity| identity.codex_auth);
-        Some(super::placement::codex_placement(orch, auth.as_ref(), &host).into())
+        super::placement::codex_placement(orch, auth.as_ref(), &host, access)
+            .map(|placement| Some(placement.into()))
     }
 
     fn runtime_launch_capability(
@@ -866,7 +933,8 @@ pub(crate) fn codex_image_transport(
         .codex_auth
         .as_ref()
         .ok_or_else(|| crate::backends::codex::NO_CODEX_CREDENTIAL.to_string())?;
-    let (server, ticket, _) = acquire_shard(orch, codex_auth, None)?;
+    let (server, ticket, _) =
+        acquire_shard(orch, codex_auth, None, CredentialAccess::PromptAllowed)?;
     Ok(cairn_models::image::codex::CodexImages {
         session_host: orch.models_runtime().host.clone(),
         server: server.router(),
@@ -993,18 +1061,19 @@ thread_local! {
 #[doc(hidden)]
 pub fn acquire_shard(
     orch: &Orchestrator,
-    codex_auth: &CodexAuth,
+    codex_auth: &CodexAuth<SecretRef>,
     ticket: Option<super::pool::SlotTicket>,
+    access: CredentialAccess,
 ) -> Result<
     (
         Arc<super::pool::PooledAppServer>,
         super::pool::SlotTicket,
         Option<String>,
     ),
-    String,
+    LoginError,
 > {
     let runtime = orch.models_runtime().clone();
-    let pool_key = super::placement::pool_key(orch, codex_auth);
+    let pool_key = super::placement::pool_key(orch, codex_auth, access)?;
     let admitted = ticket
         .as_ref()
         .is_some_and(|ticket| !ticket.is_loaded_owner());
@@ -1013,15 +1082,20 @@ pub fn acquire_shard(
         Some(ticket) => ticket,
         None => orch.codex_pool.reserve_slot(&pool_key),
     };
-    let (oauth_state, account_id) = codex_oauth_state(orch, codex_auth)?;
+    let (oauth_state, account_id) = codex_oauth_state(orch, codex_auth, access)?;
     orch.collect_warm_if_needed();
 
     let codex_auth = codex_auth.clone();
-    let key_drifted = || admitted && super::placement::pool_key(orch, &codex_auth) != pool_key;
+    let key_drifted = || {
+        admitted
+            && super::placement::pool_key(orch, &codex_auth, access)
+                .is_ok_and(|current| current != pool_key)
+    };
     #[cfg(any(test, feature = "test-utils"))]
     if let Some(before_start) = BEFORE_ACQUIRE_SHARD.with(|hook| hook.borrow_mut().take()) {
         before_start();
     }
+    let login_unavailable = std::cell::Cell::new(false);
     let server = orch
         .codex_pool
         .start_shard(&mut ticket, |server_id| {
@@ -1035,7 +1109,11 @@ pub fn acquire_shard(
             if key_drifted() {
                 return Err(POOL_KEY_DRIFT.into());
             }
-            let login = codex_login(orch, &codex_auth, oauth_state.as_ref())?;
+            let login = codex_login(orch, &codex_auth, oauth_state.as_ref(), access).inspect_err(
+                |error| {
+                    login_unavailable.set(matches!(error, LoginError::Unavailable(_)));
+                },
+            )?;
             let codex_home = {
                 let _home = CODEX_START_LOCK
                     .lock()
@@ -1126,12 +1204,14 @@ pub fn acquire_shard(
             ))
         })
         .map_err(|error| {
-            if error == super::pool::RESUME_OWNER_GONE {
-                error
+            if login_unavailable.get() {
+                LoginError::Unavailable(error)
+            } else if error == super::pool::RESUME_OWNER_GONE {
+                error.into()
             } else if error == POOL_KEY_DRIFT || key_drifted() {
                 POOL_KEY_DRIFT.into()
             } else {
-                format!("Failed to start Codex app-server pool: {error}")
+                format!("Failed to start Codex app-server pool: {error}").into()
             }
         })?;
     if key_drifted() {
@@ -1155,7 +1235,7 @@ fn record_started_server(
 }
 
 pub(crate) struct PooledSessionRecovery {
-    pub(crate) codex_auth: CodexAuth,
+    pub(crate) codex_auth: CodexAuth<SecretRef>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) service_tier: Option<String>,
@@ -1212,7 +1292,7 @@ pub(crate) fn reattach_pooled_session(
     lost: &super::pool::LostAttachment,
     deadline: std::time::Instant,
     gate: &AttemptGate,
-) -> Result<Reattached, String> {
+) -> Result<Reattached, LoginError> {
     let context = lost
         .recovery
         .clone()
@@ -1228,12 +1308,13 @@ pub(crate) fn reattach_pooled_session(
         .ok_or_else(|| "a session attachment without a run".to_string())?;
     let past = || std::time::Instant::now() >= deadline;
     let start_folder = cairn_common::agent_start::ready()?;
-    let (server, ticket, _) = acquire_shard(orch, &recovery.codex_auth, None)?;
+    let (server, ticket, _) =
+        acquire_shard(orch, &recovery.codex_auth, None, CredentialAccess::NoPrompt)?;
     if server.id() == identity.server_id {
-        return Err("the lost server is still the pool's server for its key".to_string());
+        return Err("the lost server is still the pool's server for its key".into());
     }
     if past() {
-        return Err("the successor server was not ready before the deadline".to_string());
+        return Err("the successor server was not ready before the deadline".into());
     }
     let _permit = server
         .resume_permit(deadline)
@@ -1251,7 +1332,7 @@ pub(crate) fn reattach_pooled_session(
         deadline,
     )?;
     if past() {
-        return Err("the resume answered after the deadline".to_string());
+        return Err("the resume answered after the deadline".into());
     }
     let current_turn = Arc::new(Mutex::new(None));
     let (attachment, notifications) = reservation
@@ -1361,7 +1442,8 @@ fn ordinary_start(orch: &Orchestrator, config: &SessionConfig) -> Result<Ordinar
         )),
         None => {
             let pooled = CodexBackend
-                .ordinary_placement(orch, config.identity.as_ref())
+                .ordinary_placement(orch, config.identity.as_ref(), config.credential_access)
+                .map_err(|refusal| session_login::refused_login(orch, &config.run_id, refusal))?
                 .is_some_and(|placement| placement.server_instance_key.is_some());
             Ok(if pooled {
                 OrdinaryStart::Pooled(None)
@@ -1486,10 +1568,14 @@ pub fn start_pooled_thread(
         return Err(super::pool::RESUME_OWNER_GONE.to_string());
     }
     let (server, ticket, account_id) =
-        acquire_shard(orch, &codex_auth, ticket).inspect_err(|error| {
-            if error != POOL_KEY_DRIFT && error != super::pool::RESUME_OWNER_GONE {
-                insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
-            }
+        acquire_shard(orch, &codex_auth, ticket, config.credential_access).map_err(|error| {
+            refused_login(
+                orch,
+                &config.run_id,
+                session_id.as_deref(),
+                &codex_auth,
+                error,
+            )
         })?;
     if session_kind {
         prepare_native_start(orch, &run_db, &mut config)?;

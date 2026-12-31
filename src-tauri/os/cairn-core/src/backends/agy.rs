@@ -1,9 +1,11 @@
 use super::run_state::{
     resolve_run_db, run_backend_db, run_job_id, run_status, transition_run_to_live,
 };
+use super::session_login::{refused_login, LoginRefusal};
 use super::{AgentBackend, SessionConfig};
 use crate::agent_process::completion::ClaudeTurnOutcome;
 use crate::agent_process::process::ProcessTurnOwner;
+use crate::credentials::CredentialAccess;
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::common::turn_state;
 use crate::orchestrator::lifecycle::{
@@ -238,6 +240,7 @@ impl AgentBackend for AgyBackend {
                     insert_error_event(orch, &run_id, session_id.as_deref(), message)
                 })?,
                 working_dir: config.working_dir.clone(),
+                credential_access: config.credential_access,
             }),
         };
 
@@ -314,6 +317,16 @@ impl AgentBackend for AgyBackend {
                     }
                 });
                 return Ok(());
+            }
+            Err(SessionError::LoginUnavailable(reason)) => {
+                return Err(refused_login(
+                    orch,
+                    &run_id,
+                    LoginRefusal {
+                        account_id: config.account_id.clone(),
+                        error: crate::credentials::LoginError::Unavailable(reason),
+                    },
+                ));
             }
             Err(error) => {
                 if let SessionError::HandshakeTimeout { process_reaped, .. } = &error {
@@ -599,7 +612,7 @@ fn end_earlier_process(orch: &Orchestrator, run_id: &str, job_id: &str) -> Resul
 
 fn launch_env(
     run_id: &str,
-    user: Option<cairn_core_base::identity::UserIdentity>,
+    user: Option<cairn_core_base::identity::RuntimeIdentity>,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::from([("CAIRN_RUN_ID".to_string(), run_id.to_string())]);
     if let Some(user) = user {
@@ -1286,6 +1299,8 @@ pub(crate) const KEYCHAIN_UNUSABLE: &str = "macOS would not open this profile's 
 pub(crate) enum IsolatedFailure {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     KeychainUnusable,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Unavailable(String),
     Failed(String),
 }
 
@@ -1308,6 +1323,7 @@ impl From<IsolatedFailure> for SessionError {
                 refusal: ProviderRefusal::AuthenticationRequired,
                 evidence: KEYCHAIN_UNUSABLE.to_string(),
             },
+            IsolatedFailure::Unavailable(reason) => Self::LoginUnavailable(reason),
             IsolatedFailure::Failed(message) => Self::Setup(message),
         }
     }
@@ -1317,7 +1333,7 @@ impl std::fmt::Display for IsolatedFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::KeychainUnusable => KEYCHAIN_UNUSABLE,
-            Self::Failed(message) => message,
+            Self::Unavailable(message) | Self::Failed(message) => message,
         })
     }
 }
@@ -1336,13 +1352,14 @@ pub(crate) const SIGN_IN_ASKS_FOR_CODE: bool = cfg!(target_os = "linux");
 async fn isolated_program(
     orch: &Orchestrator,
     account_id: &str,
+    access: CredentialAccess,
 ) -> Result<(String, std::path::PathBuf), IsolatedFailure> {
     let home = cairn_common::paths::resolve_agy_profile_home(account_id)?;
     let host = orch.models_runtime().host.clone();
     let id = account_id.to_string();
     let program = tokio::task::spawn_blocking(move || {
         let path = host.resolve_agy().map_err(|error| error.to_string())?;
-        unlock_isolated_home(&id)?;
+        unlock_isolated_home(&id, access)?;
         Ok::<_, IsolatedFailure>(path)
     })
     .await
@@ -1354,10 +1371,11 @@ pub(crate) async fn run_isolated_operation(
     orch: &Orchestrator,
     account_id: &str,
     operation: IsolatedOperation,
+    access: CredentialAccess,
 ) -> Result<std::process::Output, IsolatedFailure> {
     use std::time::Duration;
 
-    let (program, home) = isolated_program(orch, account_id).await?;
+    let (program, home) = isolated_program(orch, account_id, access).await?;
     let (args, timeout): (&[&str], _) = match operation {
         IsolatedOperation::Status => (
             cairn_models::session::agy::launch::LOGIN_STATUS_ARGS,
@@ -1400,7 +1418,8 @@ pub(crate) async fn sign_in_isolated(
     account_id: &str,
     prompt: &SignInPrompt,
 ) -> Result<std::process::Output, LoginError> {
-    let (program, home) = isolated_program(orch, account_id).await?;
+    let (program, home) =
+        isolated_program(orch, account_id, CredentialAccess::PromptAllowed).await?;
     if !SIGN_IN_ASKS_FOR_CODE {
         return Ok(run_agy_command(
             &program,
@@ -1554,8 +1573,23 @@ pub(crate) fn require_private_files(home: &std::path::Path) -> Result<(), String
     Ok(())
 }
 
-pub(crate) fn unlock_for_session(account_id: &str) -> Result<(), SessionError> {
-    unlock_isolated_home(account_id).map_err(SessionError::from)
+pub(crate) fn unlock_for_session(
+    account_id: &str,
+    access: CredentialAccess,
+) -> Result<(), SessionError> {
+    unlock_isolated_home(account_id, access).map_err(SessionError::from)
+}
+
+pub(crate) fn sealed_login_unavailable(account_id: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        keychain::password_unavailable(account_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account_id;
+        None
+    }
 }
 
 pub(crate) fn adopt_login_named_keychain(account_id: &str) -> Result<(), IsolatedFailure> {
@@ -1586,19 +1620,20 @@ pub(crate) fn renew_isolated_keychain(
     }
 }
 
-fn unlock_isolated_home(account_id: &str) -> Result<(), IsolatedFailure> {
+fn unlock_isolated_home(account_id: &str, access: CredentialAccess) -> Result<(), IsolatedFailure> {
     #[cfg(target_os = "macos")]
     {
-        keychain::unlock(account_id)
+        keychain::unlock(account_id, access)
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = access;
         cairn_common::paths::resolve_agy_profile_home(account_id)?;
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = account_id;
+        let _ = (account_id, access);
         Err("Isolated Antigravity accounts are unavailable on this host".into())
     }
 }
@@ -2002,6 +2037,8 @@ mod tests {
             prepared_turn: None,
             is_ephemeral_call: false,
             held_at_gate: false,
+            login_account: None,
+            credential_access: crate::credentials::CredentialAccess::PromptAllowed,
         };
 
         let launch_orch = orch.clone();

@@ -46,6 +46,7 @@ async fn orchestrator_with(services: TestServicesBuilder) -> Orchestrator {
         cairn_core::surface_testing::surface_ports(),
     )
     .catalog_rediscovery(true)
+    .provider_test_custody()
     .build();
     orch.catalog_discovery
         .set_timing_for_test(timing(&[SOON], &[NEVER]));
@@ -64,11 +65,10 @@ fn enable(orch: &Orchestrator, providers: &[&str]) {
 }
 
 fn add(orch: &Orchestrator, provider: ApiProvider, auth: ProviderAuth) -> String {
-    let mut store = orch.get_credential_store().unwrap_or_else(|| {
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir)
-    });
-    let account = store.add_account(provider, "Local".into(), auth, None, 0);
-    orch.save_credential_store(store).unwrap();
+    let mut fixture =
+        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+    let account = fixture.add_account(provider, "Local".into(), auth, None, 0);
+    orch.seed_provider_accounts(fixture.accounts).unwrap();
     account.id
 }
 

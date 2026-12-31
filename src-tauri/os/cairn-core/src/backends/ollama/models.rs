@@ -1,4 +1,3 @@
-use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::orchestrator::Orchestrator;
 use cairn_models::discovery::{answered, Deadline, DiscoveryFailure};
 use cairn_models::embed::{families, local_server_limits};
@@ -70,22 +69,16 @@ pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
     deadline: Deadline,
 ) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
-    let hosts = orch
-        .get_credential_store()
-        .map(|store| {
-            store
-                .accounts_for_provider(ApiProvider::Ollama, None)
+    match super::ollama_hosts(orch, None) {
+        Ok(hosts) => discover_hosts_with_errors(
+            hosts
                 .into_iter()
-                .filter_map(|a| match &a.auth {
-                    ProviderAuth::BaseUrl { url } => {
-                        Some((a.id.clone(), a.label.clone(), url.clone()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    discover_hosts_with_errors(hosts, deadline)
+                .map(|host| (host.account_id, host.label, host.url))
+                .collect(),
+            deadline,
+        ),
+        Err(error) => (vec![], Some(DiscoveryFailure::transient(error))),
+    }
 }
 #[doc(hidden)]
 pub fn discover_hosts_with_errors(

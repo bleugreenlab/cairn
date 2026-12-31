@@ -343,6 +343,7 @@ fn spec_in(start: SessionStart, residence: &str) -> SessionSpec {
                 cairn_home: "/Users/o/.cairn".to_string(),
             },
             working_dir: "/Users/o/.cairn/scratch/job".to_string(),
+            credential_access: crate::accounts::CredentialAccess::PromptAllowed,
         }),
     }
 }

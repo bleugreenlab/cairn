@@ -83,6 +83,8 @@ pub mod parent_wake;
 #[doc(hidden)]
 pub mod pipe_floor;
 pub mod provider_pool;
+mod provider_startup;
+pub use provider_startup::ProviderReadiness;
 pub mod render_slots;
 pub mod replay_base;
 pub mod served_api;
@@ -130,7 +132,9 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::agent_process::process::AgentProcessState;
 use crate::callback::auth::McpAuthState;
-use crate::credentials::{CredentialStore, CredentialStoreHandle};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::credentials::CredentialStore;
+use crate::credentials::CredentialStoreHandle;
 use crate::effects::executor::EffectExecutor;
 use crate::effects::types::WorkflowEffect;
 use crate::gateway::McpGateway;
@@ -185,7 +189,9 @@ pub struct OrchestratorBuilder {
     trigger_events: broadcast::Sender<TriggerEvent>,
     attention_changed: broadcast::Sender<AttentionEvent>,
     containment_grants: Arc<crate::authorization::containment_grants::ContainmentGrants>,
+    #[cfg(any(test, feature = "test-utils"))]
     credential_store: Option<CredentialStore>,
+    provider_secrets: Option<Arc<dyn crate::credentials::AccountSecrets>>,
     subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     models_runtime: Option<models::ModelRuntime>,
     managed_tools: Option<cairn_models::managed::ManagedTools>,
@@ -287,6 +293,24 @@ fn default_managed_tools() -> cairn_models::managed::ManagedTools {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn test_provider_broker(
+    config_dir: &std::path::Path,
+) -> Arc<dyn crate::credentials::AccountSecrets> {
+    use cairn_secret_store::{SealedFileStore, DEFAULT_DEADLINE};
+
+    #[cfg(unix)]
+    let custody = Arc::new(cairn_secret_store::custody::KeyFileCustody::new(
+        config_dir.join("test-provider-custody").join("key"),
+    ));
+    #[cfg(not(unix))]
+    let custody = Arc::new(cairn_secret_store::custody::MemoryCustody::new());
+
+    Arc::new(crate::security::broker::store::BrokerAccountSecrets::over(
+        Arc::new(SealedFileStore::open(config_dir, custody, DEFAULT_DEADLINE)),
+    ))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 pub fn provider_test_key_store() -> CredentialStore {
     use cairn_core_base::identity::CredentialStoreExt;
     CredentialStore::from_user_identity(&cairn_core_base::identity::UserIdentity {
@@ -322,7 +346,6 @@ impl OrchestratorBuilder {
         let trigger_events = broadcast::channel(256).0;
         let attention_changed = broadcast::channel(64).0;
         let containment_grants = Arc::default();
-        let credential_store = None;
         // WHY: the emitter is wrapped here rather than in `build()` so `Notifier`
         // is bound to the wrapped one too; pending-delivery announcements use the
         // host's raw emitter, because an announcement is not a write.
@@ -424,7 +447,9 @@ impl OrchestratorBuilder {
             trigger_events,
             attention_changed,
             containment_grants,
-            credential_store,
+            #[cfg(any(test, feature = "test-utils"))]
+            credential_store: None,
+            provider_secrets: None,
             subscriptions: Arc::new(cairn_models::subscription::Unsubscribed),
             models_runtime: None,
             managed_tools: None,
@@ -581,6 +606,16 @@ impl OrchestratorBuilder {
         self
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn provider_secrets(
+        mut self,
+        secrets: Arc<dyn crate::credentials::AccountSecrets>,
+    ) -> Self {
+        self.provider_secrets = Some(secrets);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn credential_store(mut self, credential_store: Option<CredentialStore>) -> Self {
         self.credential_store = credential_store;
         self
@@ -589,6 +624,12 @@ impl OrchestratorBuilder {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn provider_test_keys(self) -> Self {
         self.credential_store(Some(provider_test_key_store()))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn provider_test_custody(self) -> Self {
+        let secrets = test_provider_broker(&self.config_dir);
+        self.provider_secrets(secrets)
     }
 
     pub fn subscriptions(
@@ -773,8 +814,20 @@ impl OrchestratorBuilder {
                 managed_tools.unwrap_or_else(default_managed_tools),
             )
         });
+        #[cfg(any(test, feature = "test-utils"))]
+        let initial_credentials = self.credential_store;
+        #[cfg(any(test, feature = "test-utils"))]
+        let provider_secrets = self.provider_secrets.or_else(|| {
+            initial_credentials
+                .as_ref()
+                .map(|_| test_provider_broker(&self.config_dir))
+        });
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let provider_secrets = self.provider_secrets;
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let initial_credentials = None;
         let credential_store =
-            CredentialStoreHandle::new(self.config_dir.clone(), self.credential_store);
+            CredentialStoreHandle::new(self.config_dir.clone(), initial_credentials.clone());
         let supply_changed = Arc::new(tokio::sync::Notify::new());
         credential_store.set_change_listener({
             let supply_changed = supply_changed.clone();
@@ -855,10 +908,9 @@ impl OrchestratorBuilder {
             trigger_events: self.trigger_events,
             attention_changed: self.attention_changed,
             containment_grants: self.containment_grants,
-            claude_feeds: cairn_models::claude::feeds::ClaudeCredentialFeeds::new(
-                credential_store.clone(),
-            ),
+            claude_feeds: cairn_models::claude::feeds::ClaudeCredentialFeeds::default(),
             credential_store,
+            provider_secrets,
             account_edits: Arc::default(),
             pending_account_sign_ins: Arc::default(),
             pending_github_connect: Arc::default(),
@@ -914,6 +966,7 @@ impl OrchestratorBuilder {
             )),
             catalog_rediscovery: self.catalog_rediscovery,
             catalog_discovery: Arc::default(),
+            provider_startup: Arc::default(),
             host_memory: self.host_memory,
             provider_usage_snapshots: self.provider_usage_snapshots,
             provider_usage_captures: self.provider_usage_captures,
@@ -989,6 +1042,37 @@ impl OrchestratorBuilder {
             ))),
             codex_pool,
         };
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(seed) = initial_credentials {
+            if matches!(orchestrator.provider_metadata(), Ok(None)) {
+                orchestrator
+                    .credential_store
+                    .update_metadata(
+                        || {
+                            let accounts = seed
+                                .accounts
+                                .into_iter()
+                                .map(|account| {
+                                    orchestrator
+                                        .seal_provider_account(account, None)
+                                        .map(|sealed| sealed.account)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok(CredentialStore {
+                                user_id: seed.user_id,
+                                accounts,
+                                git_identities: seed.git_identities,
+                                project_overrides: seed.project_overrides,
+                                retired_logins: seed.retired_logins,
+                                config_dir: orchestrator.config_dir.clone(),
+                            }
+                            .into())
+                        },
+                        |_| Ok(((), true)),
+                    )
+                    .expect("seed sealed test provider accounts");
+            }
+        }
         if let Some(handle) = tokio::runtime::Handle::try_current()
             .ok()
             .filter(|_| !quiet)
@@ -1536,6 +1620,7 @@ pub struct Orchestrator {
     pub containment_grants: Arc<crate::authorization::containment_grants::ContainmentGrants>,
 
     credential_store: CredentialStoreHandle,
+    provider_secrets: Option<Arc<dyn crate::credentials::AccountSecrets>>,
     account_edits: Arc<std::sync::Mutex<()>>,
     pub(crate) pending_account_sign_ins:
         crate::operator_requests::settings_change::PendingAccountsSignIns,
@@ -1664,6 +1749,7 @@ pub struct Orchestrator {
     pub catalog_rediscovery: bool,
     #[doc(hidden)]
     pub catalog_discovery: Arc<catalog_discovery::CatalogDiscovery>,
+    provider_startup: Arc<provider_startup::ProviderStartup>,
     pub(crate) host_memory: Arc<dyn crate::agent_process::memory::MemoryProbe>,
     pub provider_usage_snapshots: ProviderUsageSnapshots,
     #[doc(hidden)]
@@ -4128,14 +4214,9 @@ impl Orchestrator {
     pub fn spawn_process_sweep(&self) {
         const SWEEP_INTERVAL: std::time::Duration =
             std::time::Duration::from_secs(PROCESS_SWEEP_INTERVAL_SECS);
+        self.reconcile_provider_settings();
         let recover = self.clone();
-        cairn_common::task::spawn(async move {
-            if let Err(error) = recover.recover_agy_profiles().await {
-                log::warn!("Could not recover Antigravity profile operations: {error}");
-            } else {
-                recover.spawn_agy_usage_refresh();
-            }
-        });
+        cairn_common::task::spawn(async move { recover.recover_agy_startup().await });
         let orch = self.clone();
         let sign_in_notices = Arc::new(sign_in_notices::SignInExpiryNotices::new(
             self.credential_store.clone(),
@@ -4144,11 +4225,14 @@ impl Orchestrator {
         self.register_hold_source(Arc::new(account_notice::AccountSignInNotice(
             self.account_manager.clone(),
         )));
+        let starting = self.clone();
         let adopting = self.clone();
         self.register_hold_source(crate::security::secret_store::start(
             self.services.emitter.clone(),
             self.db.local.clone(),
+            move |logins_readable| starting.advance_provider_startup(logins_readable),
             move || {
+                adopting.emit_config_changed();
                 adopting.adopt_web_provider_credentials();
                 adopting.relay.notify_channel_changed();
                 adopting.relay.notify_repaired();
@@ -4198,13 +4282,6 @@ impl Orchestrator {
             });
         }
         cairn_common::task::spawn(async move {
-            {
-                let orch = orch.clone();
-                tokio::task::spawn_blocking(move || {
-                    orch.migrate_claude_homes();
-                    orch.reconcile_subscription_periods();
-                });
-            }
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
@@ -4614,6 +4691,11 @@ impl Orchestrator {
             "config-changed",
             serde_json::json!({"entity_type": "model_catalog"}),
         );
+        // WHY: the route is chosen once, so it waits until accounts that cannot be read yet can
+        // compete; their becoming readable refreshes the catalog again.
+        if self.provider_metadata().is_err() {
+            return;
+        }
         let orch = self.clone();
         let routed = crate::execution::jobs::run_db(async move {
             crate::threads::root::route_initial_provider(

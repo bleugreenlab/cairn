@@ -1,6 +1,7 @@
 use cairn_common::workspace_teardown::{ExportError, SecretLocator};
+use cairn_secret_store::{Family, SlotMeta};
 
-use crate::credentials::{CredentialStore, ProviderAuth};
+use crate::credentials::ProviderMetadata;
 use crate::orchestrator::Orchestrator;
 
 use super::scrub::ExportScrubSeed;
@@ -12,27 +13,14 @@ pub(super) async fn collect(
     let orch = orch.clone();
     tokio::task::spawn_blocking(move || {
         let mut seed = seed;
-        {
-            let cached = orch
-                .credential_store_handle()
-                .lock()
-                .map_err(|_| ExportError::scrub())?;
-            if let Some(store) = cached.as_ref() {
-                collect_provider(store, &mut seed)?;
-            }
-        }
-        if let Some(store) =
-            crate::credentials::store::read_credential_store_for_export(orch.config_dir_path())
-                .map_err(|_| ExportError::scrub())?
-        {
-            collect_provider(&store, &mut seed)?;
-        }
+        let metadata = crate::credentials::store::read_provider_metadata(orch.config_dir_path())
+            .map_err(|_| ExportError::scrub())?;
         crate::callback::auth::visit_stored_operator_secret(orch.config_dir_path(), |value| {
             seed.add_credential(&SecretLocator::OperatorSecret, value)
         })?;
         crate::security::secret_store::visit_export_secrets(
             orch.config_dir_path(),
-            |locator, value| seed.add_credential(locator, value),
+            |slot, value| seed.add_credential(&locate(metadata.as_ref(), slot), value),
         )?;
         Ok::<_, ExportError>(seed)
     })
@@ -40,53 +28,22 @@ pub(super) async fn collect(
     .map_err(|_| ExportError::scrub())?
 }
 
-fn collect_provider(
-    store: &CredentialStore,
-    seed: &mut ExportScrubSeed,
-) -> Result<(), ExportError> {
-    for account in &store.accounts {
-        let locator = SecretLocator::ProviderAccount {
+// WHY: a slot keeps the label it was sealed with, so only the account row has the current name.
+fn locate(metadata: Option<&ProviderMetadata>, slot: &SlotMeta) -> SecretLocator {
+    let account = metadata
+        .filter(|_| slot.locator.family == Family::Provider)
+        .and_then(|metadata| {
+            metadata
+                .accounts
+                .iter()
+                .find(|account| account.id == slot.locator.owner)
+        });
+    match account {
+        Some(account) => SecretLocator::ProviderAccount {
             label: account.label.clone(),
-        };
-        match &account.auth {
-            ProviderAuth::ApiKey { value } => seed.add_credential(&locator, value.as_bytes())?,
-            ProviderAuth::OAuthToken { value } => collect_oauth(&locator, value, seed)?,
-            ProviderAuth::ClaudeProfile { oauth } => {
-                if let Some(oauth) = oauth {
-                    collect_oauth(&locator, oauth, seed)?;
-                }
-            }
-            ProviderAuth::ActualTarget { api_key, .. } => {
-                if let Some(key) = api_key {
-                    seed.add_credential(&locator, key.as_bytes())?;
-                }
-            }
-            ProviderAuth::CustomEndpoint {
-                api_key, headers, ..
-            } => {
-                if let Some(key) = api_key {
-                    seed.add_credential(&locator, key.as_bytes())?;
-                }
-                for header in headers {
-                    seed.add_credential(&locator, header.value.as_bytes())?;
-                }
-            }
-            ProviderAuth::BaseUrl { .. } | ProviderAuth::AgyProfile { .. } => {}
-        }
+        },
+        None => SecretLocator::SecretStoreSlot {
+            slot: format!("{}/{}", slot.locator.owner, slot.locator.field),
+        },
     }
-    Ok(())
-}
-
-fn collect_oauth(
-    locator: &SecretLocator,
-    value: &str,
-    seed: &mut ExportScrubSeed,
-) -> Result<(), ExportError> {
-    seed.add_credential(locator, value.as_bytes())?;
-    if let Ok(tokens) = cairn_models::codex::tokens::parse_codex_oauth_tokens(value) {
-        tokens.visit_secret_values(|_, token| seed.add_credential(locator, token.as_bytes()))?;
-    } else if let Ok(oauth) = cairn_models::claude::tokens::ClaudeOAuth::parse(value) {
-        oauth.visit_secret_values(|token| seed.add_credential(locator, token.as_bytes()))?;
-    }
-    Ok(())
 }

@@ -8,8 +8,7 @@ use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHo
 use cairn_models::session::local::LocalSessionHost;
 use cairn_platform::services::process::{ChildProcess, RealProcessSpawner, SpawnConfig};
 
-use super::models::testing::config;
-use super::models::testing::seeded_orchestrator;
+use super::models::testing::{credentialed_config, seed_launch_credentials, seeded_orchestrator};
 use super::models::ModelRuntime;
 use super::Orchestrator;
 use crate::backends::{backend_for_name, launch};
@@ -74,6 +73,7 @@ async fn orchestrator() -> Launched {
         &stand_in(&codex),
     );
     let mut orch = seeded_orchestrator().await;
+    seed_launch_credentials(&orch);
     orch.models_runtime = ModelRuntime {
         host: Arc::new(StandInHost {
             local: LocalSessionHost::new(
@@ -113,7 +113,7 @@ async fn launch(launched: &Launched, backend: &'static str, ephemeral: bool) -> 
     let orch = &launched.orch;
     let (run_id, session_id) = (format!("run-{backend}"), format!("session-{backend}"));
     seed_run(orch, &run_id, &session_id).await;
-    let mut launch_config = config(&run_id, &session_id, "sonnet", ephemeral);
+    let mut launch_config = credentialed_config(orch, &run_id, &session_id, "sonnet", ephemeral);
     launch_config.working_dir = launched.work.display().to_string();
     if backend == "codex" {
         launch_config.model = Some(crate::models::Model::new("gpt-coverage"));

@@ -49,7 +49,7 @@ fn routing_falls_back_to_the_first_target_only_when_the_catalog_is_cold() {
             "high"
         );
     }
-    assert_eq!(select_priority_target(Vec::new(), None), None);
+    assert_eq!(select_priority_target(Vec::<Target>::new(), None), None);
 }
 
 #[test]

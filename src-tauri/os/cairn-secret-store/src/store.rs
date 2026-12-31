@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use crate::backend::{BrokerKey, SecretBackend, Unsealed};
+use crate::backend::{BrokerKey, CredentialAccess, SecretBackend, Unsealed};
 use crate::backup::BackupSnapshot;
 use crate::custody::{KeyCustody, KeyRead};
 use crate::escrow::{
@@ -35,6 +35,13 @@ pub enum StoreState {
     Ready,
     Locked(String),
     KeyLost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopened {
+    Open,
+    StillClosed,
+    NeedsPerson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +104,11 @@ pub struct SealedFileStore {
     pub(crate) shared: Arc<Shared>,
 }
 
+enum StillShut {
+    Closed,
+    NeedsPerson,
+}
+
 enum Outcome {
     Ready(Arc<Keys>),
     Locked(String),
@@ -155,6 +167,18 @@ impl SealedFileStore {
 
     pub fn custody_description(&self) -> String {
         self.shared.custody.describe()
+    }
+
+    pub fn open_now(&self) -> Result<(), Unavailable> {
+        self.shared.keys().map(|_| ())
+    }
+
+    pub fn reopen_without_prompting(&self) -> Reopened {
+        match self.shared.reopen_without_prompting() {
+            Ok(_) => Reopened::Open,
+            Err(StillShut::Closed) => Reopened::StillClosed,
+            Err(StillShut::NeedsPerson) => Reopened::NeedsPerson,
+        }
     }
 
     pub fn migration(&self, family: &str) -> Result<Option<MigrationState>, Unavailable> {
@@ -295,6 +319,12 @@ impl Shared {
         let ready = matches!(outcome, Outcome::Ready(_));
         let mut inner = lock(&self.inner);
         inner.loading = false;
+        // WHY: the store can be reopened from its key file while this read waits on a prompt, and
+        // the late answer must not close it.
+        if matches!(inner.phase, Phase::Ready(_)) {
+            self.changed.notify_all();
+            return;
+        }
         let changed = match outcome {
             Outcome::Ready(keys) => {
                 inner.phase = Phase::Ready(keys);
@@ -317,6 +347,67 @@ impl Shared {
         if ready {
             let _ = self.snapshot();
         }
+    }
+
+    fn keys_with_access(
+        self: &Arc<Self>,
+        access: CredentialAccess,
+    ) -> Result<Arc<Keys>, Unavailable> {
+        match access {
+            CredentialAccess::PromptAllowed => self.keys(),
+            CredentialAccess::NoPrompt => self.keys_without_prompting(),
+        }
+    }
+
+    fn keys_without_prompting(&self) -> Result<Arc<Keys>, Unavailable> {
+        if let Ok(keys) = self.reopen_without_prompting() {
+            return Ok(keys);
+        }
+        match &lock(&self.inner).phase {
+            Phase::Ready(keys) => Ok(keys.clone()),
+            Phase::Starting => Err(Unavailable::new("its data key is still being read")),
+            Phase::Locked(reason) => Err(self.locked(reason)),
+            Phase::KeyLost => Err(self.key_lost()),
+        }
+    }
+
+    fn reopen_without_prompting(&self) -> Result<Arc<Keys>, StillShut> {
+        if let Phase::Ready(keys) = &lock(&self.inner).phase {
+            return Ok(keys.clone());
+        }
+        let keys = match self.custody.load_without_prompting() {
+            None => return Err(StillShut::NeedsPerson),
+            Some(KeyRead::Present(dek)) => Arc::new(Keys::derive(&dek)),
+            Some(KeyRead::Absent | KeyRead::Unavailable(_)) => return Err(StillShut::Closed),
+        };
+        let Ok(local) = self.local_file(None) else {
+            return Err(StillShut::Closed);
+        };
+        let sealed_under_it = local
+            .metadata
+            .is_some_and(|file| file.key_id == keys.key_id);
+        let inner = lock(&self.inner);
+        let opens = match &inner.phase {
+            Phase::Ready(admitted) => return Ok(admitted.clone()),
+            Phase::Starting => false,
+            Phase::Locked(_) => sealed_under_it || !local.exists,
+            Phase::KeyLost => sealed_under_it,
+        };
+        if !opens {
+            return Err(StillShut::Closed);
+        }
+        self.admit(inner, keys.clone());
+        let _ = self.read_file(&keys);
+        Ok(keys)
+    }
+
+    fn unseal(&self, keys: &Keys, slot: &SecretRef) -> Result<Option<Unsealed>, Unavailable> {
+        let file = self.read_file(keys)?;
+        let Some(record) = file.slots.iter().find(|record| &record.slot_ref == slot) else {
+            return Ok(None);
+        };
+        let (meta, value) = self.open_record(keys, record)?;
+        Ok(Some(Unsealed { meta, value }))
     }
 
     fn load_key(&self) -> Outcome {
@@ -776,7 +867,10 @@ impl Shared {
     }
 
     fn become_ready(&self, keys: Arc<Keys>) {
-        let mut inner = lock(&self.inner);
+        self.admit(lock(&self.inner), keys);
+    }
+
+    fn admit(&self, mut inner: MutexGuard<'_, Inner>, keys: Arc<Keys>) {
         inner.phase = Phase::Ready(keys);
         let changed = self.set_health(&mut inner, None);
         drop(inner);
@@ -909,17 +1003,17 @@ fn stamp_of(meta: &std::fs::Metadata) -> Stamp {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn guidance() -> &'static str {
-    "Open the Cairn desktop app, unlock your login keychain, and approve any pending keychain access prompt; Cairn retries automatically."
+    "Unlock your login keychain and choose Try again on the secret store notice in the Cairn desktop app, then approve the keychain prompt if one appears."
 }
 
 #[cfg(target_os = "windows")]
 fn guidance() -> &'static str {
-    "Sign in to Windows as the user who runs Cairn so Credential Manager can be read; Cairn retries automatically."
+    "Sign in to Windows as the user who runs Cairn so Credential Manager can be read, then choose Try again on the secret store notice."
 }
 
 #[cfg(target_os = "linux")]
 fn guidance() -> &'static str {
-    "Check that the key file exists, is owned by you, and has mode 600 in a directory of mode 700; Cairn retries automatically."
+    "Check that the key file exists, is owned by you, and has mode 600 in a directory of mode 700. Cairn checks the file again every few minutes; choose Try again on the secret store notice to check now."
 }
 
 pub struct Transaction<'a> {
@@ -936,6 +1030,10 @@ impl Transaction<'_> {
     pub fn lookup(&self, locator: &Locator) -> Option<SlotMeta> {
         self.position(locator)
             .map(|index| self.file.slots[index].meta())
+    }
+
+    fn holds(&self, locator: &Locator, expected: &Expected) -> bool {
+        self.lookup(locator).as_ref().map(Expected::from).as_ref() == Some(expected)
     }
 
     pub fn put(&mut self, write: SlotWrite) -> Result<SlotMeta, StoreError> {
@@ -1119,8 +1217,21 @@ impl SecretBackend for SealedFileStore {
         self.shared.state()
     }
 
+    fn open_without_prompting(&self) -> Result<(), Unavailable> {
+        self.shared.keys_without_prompting().map(|_| ())
+    }
+
     fn lookup(&self, locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
-        let file = self.shared.snapshot()?;
+        self.lookup_with_access(locator, CredentialAccess::PromptAllowed)
+    }
+
+    fn lookup_with_access(
+        &self,
+        locator: &Locator,
+        access: CredentialAccess,
+    ) -> Result<Option<SlotMeta>, Unavailable> {
+        let keys = self.shared.keys_with_access(access)?;
+        let file = self.shared.read_file(&keys)?;
         let found = file
             .slots
             .iter()
@@ -1182,16 +1293,20 @@ impl SecretBackend for SealedFileStore {
 
     fn unseal_slot(
         &self,
-        _key: &BrokerKey,
+        key: &BrokerKey,
         slot: &SecretRef,
     ) -> Result<Option<Unsealed>, Unavailable> {
-        let keys = self.shared.keys()?;
-        let file = self.shared.read_file(&keys)?;
-        let Some(record) = file.slots.iter().find(|record| &record.slot_ref == slot) else {
-            return Ok(None);
-        };
-        let (meta, value) = self.shared.open_record(&keys, record)?;
-        Ok(Some(Unsealed { meta, value }))
+        self.unseal_slot_with_access(key, slot, CredentialAccess::PromptAllowed)
+    }
+
+    fn unseal_slot_with_access(
+        &self,
+        _key: &BrokerKey,
+        slot: &SecretRef,
+        access: CredentialAccess,
+    ) -> Result<Option<Unsealed>, Unavailable> {
+        let keys = self.shared.keys_with_access(access)?;
+        self.shared.unseal(&keys, slot)
     }
 
     fn put(&self, write: SlotWrite, groups: &[&str]) -> Result<SlotMeta, StoreError> {
@@ -1211,8 +1326,7 @@ impl SecretBackend for SealedFileStore {
         expected: &Expected,
     ) -> Result<Option<SlotMeta>, StoreError> {
         self.write(|tx| {
-            let current = tx.lookup(&write.locator);
-            if current.as_ref().map(Expected::from).as_ref() != Some(expected) {
+            if !tx.holds(&write.locator, expected) {
                 return Ok(None);
             }
             let meta = tx.put(write)?;
@@ -1223,21 +1337,60 @@ impl SecretBackend for SealedFileStore {
         })
     }
 
-    fn delete(&self, locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
+    fn ready_to_replace(&self, locator: &Locator, expected: &Expected) -> Result<bool, StoreError> {
         self.write(|tx| {
-            self.shared.gates.check_forgotten(locator)?;
-            let mut removed = tx.delete(locator);
-            for (source, held) in self.shared.gates.originals_of(&tx.file, locator) {
-                tx.record_deleted(source, locator);
-                removed |= held;
+            if !tx.holds(locator, expected) {
+                return Ok(false);
             }
-            if removed {
-                for group in groups {
-                    tx.bump_group(group)?;
-                }
-            }
-            Ok(removed)
+            let text = format::render(&tx.file).map_err(StoreError::Write)?;
+            stage_store(&self.shared.home, text.as_bytes())
+                .map_err(StoreError::Write)?
+                .close()
+                .map_err(|error| {
+                    StoreError::Write(format!("cannot remove a staged store: {error}"))
+                })?;
+            Ok(true)
         })
+    }
+
+    fn delete(&self, locator: &Locator, groups: &[&str]) -> Result<bool, StoreError> {
+        self.write(|tx| self.shared.gates.delete(tx, locator, groups))
+    }
+
+    fn delete_if(
+        &self,
+        locator: &Locator,
+        groups: &[&str],
+        expected: &Expected,
+    ) -> Result<bool, StoreError> {
+        self.write(|tx| {
+            if !tx.holds(locator, expected) {
+                return Ok(false);
+            }
+            self.shared.gates.delete(tx, locator, groups)
+        })
+    }
+}
+
+impl Gates {
+    fn delete(
+        &self,
+        tx: &mut Transaction<'_>,
+        locator: &Locator,
+        groups: &[&str],
+    ) -> Result<bool, StoreError> {
+        self.check_forgotten(locator)?;
+        let mut removed = tx.delete(locator);
+        for (source, held) in self.originals_of(&tx.file, locator) {
+            tx.record_deleted(source, locator);
+            removed |= held;
+        }
+        if removed {
+            for group in groups {
+                tx.bump_group(group)?;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -1262,6 +1415,14 @@ impl SealedFileStore {
             Phase::Ready(keys) => Some(keys.key_id.clone()),
             _ => None,
         }
+    }
+
+    pub(crate) fn close(&self) {
+        lock(&self.shared.inner).phase = Phase::Locked("closed by a test".into());
+    }
+
+    pub(crate) fn is_reading_key(&self) -> bool {
+        lock(&self.shared.inner).loading
     }
 
     pub(crate) fn tamper_and_retag(&self, edit: impl FnOnce(&mut StoreFile)) {

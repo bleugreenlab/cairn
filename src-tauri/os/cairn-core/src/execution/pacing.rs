@@ -6,7 +6,9 @@ use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 use serde::{Deserialize, Serialize};
 
 use super::queue::{Activity, ExecutionFact, Located, QueueState};
-use crate::credentials::{ProviderAccount, ProviderAccountHealth, RoutedProvider};
+use crate::credentials::{
+    CredentialAccess, ProviderAccount, ProviderAccountHealth, RoutedProvider,
+};
 use crate::models::{ExecutionSnapshot, RecipeNodeType};
 use crate::orchestrator::usage_refresh::{
     UsageMeasurement, UsageRefreshTarget, USAGE_FRESHNESS_FLOOR_SECS,
@@ -178,8 +180,9 @@ fn request_reading(orch: &Orchestrator, unread: &Unread, execution_id: &str, now
         return;
     }
     let account_id = unread.account_id.as_str();
-    let backend = orch.get_credential_store().and_then(|store| {
+    let backend = orch.provider_metadata().ok().flatten().and_then(|store| {
         let account = store
+            .store
             .accounts
             .into_iter()
             .find(|account| account.id == account_id)?;
@@ -207,7 +210,11 @@ async fn measure(orch: &Orchestrator, backend: &str, account_id: &str) {
     for _ in 0..2 {
         tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
         let refreshed = orch
-            .refresh_provider_usage(backend, UsageRefreshTarget::Account(Some(account_id)))
+            .refresh_provider_usage(
+                backend,
+                UsageRefreshTarget::Account(Some(account_id)),
+                CredentialAccess::NoPrompt,
+            )
             .await;
         match refreshed.first().map(|refresh| refresh.measurement) {
             Some(UsageMeasurement::Fresh { age_secs }) => {
@@ -221,7 +228,7 @@ async fn measure(orch: &Orchestrator, backend: &str, account_id: &str) {
 }
 
 pub(crate) fn reading_arrived(orch: &Orchestrator, account_id: &str) {
-    let sample_at = orch.get_credential_store().and_then(|store| {
+    let sample_at = orch.provider_metadata().ok().flatten().and_then(|store| {
         let account = store
             .accounts
             .iter()
@@ -279,8 +286,8 @@ fn is_weekly(window: &ProviderUsageWindow) -> bool {
     }
 }
 
-pub fn pace(
-    account: &ProviderAccount,
+pub fn pace<S>(
+    account: &ProviderAccount<S>,
     requested_model: Option<&str>,
     now: i64,
 ) -> Result<Behind, Refusal> {
@@ -644,7 +651,7 @@ async fn paced_agent(db: &LocalDb, execution_id: &str) -> Option<String> {
 
 struct Judge {
     now: i64,
-    accounts: HashMap<String, ProviderAccount>,
+    accounts: HashMap<String, ProviderAccount<crate::credentials::SecretRef>>,
     drains: Drains,
     holds: Vec<(Option<String>, String)>,
     host_held: bool,
@@ -655,9 +662,10 @@ impl Judge {
         Ok(Self {
             now: orch.services.clock.now(),
             accounts: orch
-                .get_credential_store()
+                .provider_metadata()?
                 .map(|store| {
                     store
+                        .store
                         .accounts
                         .into_iter()
                         .map(|account| (account.id.clone(), account))

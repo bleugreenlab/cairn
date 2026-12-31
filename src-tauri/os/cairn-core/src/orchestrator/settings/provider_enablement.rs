@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-use crate::credentials::CredentialStore;
+use crate::credentials::ProviderMetadata;
 use crate::models::{Settings, UpdateSettings};
 use crate::orchestrator::model_defaults::ModelSetting;
 use crate::orchestrator::Orchestrator;
@@ -42,7 +42,7 @@ struct ProviderEnablementSnapshot {
 }
 
 impl ProviderEnablementSnapshot {
-    fn load(orch: &Orchestrator, store: Option<&CredentialStore>) -> Result<Self, String> {
+    fn load(orch: &Orchestrator, store: Option<&ProviderMetadata>) -> Result<Self, String> {
         let (file, revision) = settings::load_settings_file_with_revision(&orch.config_dir)?;
         let mut accounts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for account in store
@@ -235,7 +235,7 @@ fn stranded_defaults(before: &Settings, after: &Settings, removed: &[&String]) -
 
 impl Orchestrator {
     pub(crate) fn provider_enablement_snapshot(&self) -> Result<(Value, String), String> {
-        let store = self.get_credential_store();
+        let store = self.provider_metadata()?;
         let snapshot = ProviderEnablementSnapshot::load(self, store.as_ref())?;
         Ok((
             json!(snapshot.settings.enabled_providers),
@@ -247,7 +247,7 @@ impl Orchestrator {
         &self,
         intent: &ProviderEnablementIntent,
     ) -> Result<ProviderEnablementCandidate, String> {
-        let store = self.get_credential_store();
+        let store = self.provider_metadata()?;
         let snapshot = ProviderEnablementSnapshot::load(self, store.as_ref())?;
         snapshot.candidate(intent).map(|(candidate, _)| candidate)
     }
@@ -260,20 +260,22 @@ impl Orchestrator {
     ) -> Result<(), String> {
         self.update_settings_under_fence_with(UpdateSettings::default(), Some(attribution), |_| {
             settings::with_settings_revision(&self.config_dir, None, || {
-                let store = self
-                    .credential_store
-                    .lock()
-                    .map_err(|_| "Identity store lock poisoned")?;
-                let snapshot = ProviderEnablementSnapshot::load(self, store.as_ref())?;
-                if snapshot.digest()? != expected_digest {
-                    return Err("Settings changed; read this section and propose again".into());
-                }
-                let (candidate, input) = snapshot.candidate(intent)?;
-                if candidate.before == candidate.after {
-                    return Ok(None);
-                }
-                settings::update_settings(&self.config_dir, input, &ProviderNames::default())
-                    .map(Some)
+                self.edit_provider_metadata(|metadata| {
+                    let snapshot = ProviderEnablementSnapshot::load(self, Some(metadata))?;
+                    if snapshot.digest()? != expected_digest {
+                        return Err("Settings changed; read this section and propose again".into());
+                    }
+                    let (candidate, input) = snapshot.candidate(intent)?;
+                    if candidate.before == candidate.after {
+                        return Ok((None, false));
+                    }
+                    let saved = settings::update_settings(
+                        &self.config_dir,
+                        input,
+                        &ProviderNames::default(),
+                    )?;
+                    Ok((Some(saved), false))
+                })
             })
         })
         .map(|_| ())

@@ -15,7 +15,7 @@ mod model;
 mod seal;
 mod store;
 
-pub use backend::{BrokerKey, SecretBackend, Unsealed};
+pub use backend::{BrokerKey, CredentialAccess, SecretBackend, Unsealed};
 pub use backup::BackupSnapshot;
 pub use escrow::{EscrowKind, EscrowStatus, IssuedBy, RecoveryCodeStatus};
 pub use migrate::{
@@ -28,7 +28,7 @@ pub use model::{
 };
 pub use seal::Dek;
 pub use store::{
-    HealthKind, HealthRecord, SealedFileStore, StoreState, Transaction, DEFAULT_DEADLINE,
+    HealthKind, HealthRecord, Reopened, SealedFileStore, StoreState, Transaction, DEFAULT_DEADLINE,
 };
 
 pub use cairn_common::auth::SECRET_STORE_FILE;

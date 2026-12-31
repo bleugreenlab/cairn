@@ -60,25 +60,18 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
     orch.account_manager
         .store_token_for_test(account_jwt, 3600)
         .await;
-    let mut credentials = cairn_core::credentials::CredentialStore {
-        user_id: "export-fixture".into(),
-        accounts: Vec::new(),
-        git_identities: Vec::new(),
-        project_overrides: Default::default(),
-        retired_logins: Vec::new(),
-        config_dir: state.path().to_path_buf(),
-    };
-    credentials.add_account(
+    orch.add_account(
         cairn_core::credentials::ApiProvider::OpenAI,
         "Live provider fixture".into(),
         cairn_core::credentials::ProviderAuth::ApiKey {
             value: live_only.into(),
         },
         None,
-        1,
-    );
-    cairn_core::credentials::store::save_credential_store(state.path(), &credentials).unwrap();
-    assert!(orch.get_credential_store().is_none());
+    )
+    .unwrap();
+    let metadata = fs::read_to_string(state.path().join("provider-accounts.yaml")).unwrap();
+    assert!(metadata.contains("Live provider fixture"));
+    assert!(!metadata.contains(live_only));
 
     let secret = "test-export-secret-seed-q9nM8kVQ02";
     let digest = format!("{:x}", Sha256::digest(secret));
@@ -587,14 +580,17 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
         1024,
     )
     .unwrap();
-    credentials.add_account(
-        cairn_core::credentials::ApiProvider::Custom,
-        "Short custom key".into(),
-        auth,
-        None,
-        1,
-    );
-    cairn_core::credentials::store::save_credential_store(state.path(), &credentials).unwrap();
+    let short = orch
+        .add_account(
+            cairn_core::credentials::ApiProvider::Custom,
+            "Name before the rename".into(),
+            auth,
+            None,
+        )
+        .unwrap()
+        .id;
+    orch.update_account(&short, Some("Short custom key".into()))
+        .unwrap();
     let spec = ExportSpec {
         destination: canonical_parent.join("unmatchable-credential"),
         sqlite: true,
@@ -613,6 +609,8 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
     assert!(!spec.destination.exists());
     assert!(collect_teardown_scrub(&orch, true).await.is_err());
     assert!(collect_teardown_scrub(&orch, false).await.is_ok());
+    orch.remove_account(&short).unwrap();
+    assert!(collect_teardown_scrub(&orch, true).await.is_ok());
 }
 
 #[derive(Clone, Default)]

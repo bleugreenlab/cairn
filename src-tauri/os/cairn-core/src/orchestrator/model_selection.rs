@@ -729,21 +729,29 @@ impl Orchestrator {
             },
             managed: &self.models_runtime().managed,
         };
-        let mut record = self.with_supply(
-            project_id,
-            role,
-            subject.job_id.as_deref(),
-            chrono::Utc::now().timestamp(),
-            |supply| {
-                let ctx = SelectionContext {
-                    models: &models,
-                    catalog: &catalog,
-                    requirements: &requirements,
-                    supply,
-                };
-                select(&ctx, allotment, verb, constraints, &TopOfAllotment)
-            },
-        )?;
+        let mut record = self
+            .with_supply(
+                project_id,
+                role,
+                subject.job_id.as_deref(),
+                chrono::Utc::now().timestamp(),
+                |supply| {
+                    let ctx = SelectionContext {
+                        models: &models,
+                        catalog: &catalog,
+                        requirements: &requirements,
+                        supply,
+                    };
+                    select(&ctx, allotment, verb, constraints, &TopOfAllotment)
+                },
+            )
+            .map_err(|reason| {
+                log::warn!("model selection waits: provider accounts cannot be read: {reason}");
+                SelectionRefusal::NoSupply(cairn_attention::wakes::provider_limits::sign_in_wait(
+                    crate::backends::CLAUDE_FAMILY_BACKEND,
+                    None,
+                ))
+            })??;
         record.subject = subject;
         Ok(record)
     }
@@ -755,8 +763,20 @@ impl Orchestrator {
         job_id: Option<&str>,
         now: i64,
         f: impl FnOnce(SupplyInputs<'_>) -> T,
+    ) -> Result<T, String> {
+        let store = self.provider_metadata()?;
+        Ok(self.with_supply_metadata(store.as_ref(), project_id, role, job_id, now, f))
+    }
+
+    pub(crate) fn with_supply_metadata<T>(
+        &self,
+        store: Option<&crate::credentials::ProviderMetadata>,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        job_id: Option<&str>,
+        now: i64,
+        f: impl FnOnce(SupplyInputs<'_>) -> T,
     ) -> T {
-        let store = self.get_credential_store();
         let orch = self.clone();
         let exclude = job_id.map(str::to_owned);
         let (model, committed, queued) = run_db_blocking(move || async move {
@@ -843,7 +863,7 @@ impl Orchestrator {
                 .map(|snapshot| (snapshot.windows.clone(), snapshot.captured_at))
         };
         f(SupplyInputs {
-            store: store.as_ref(),
+            store,
             project_id,
             model: model.as_deref(),
             role,
@@ -1009,25 +1029,37 @@ impl Orchestrator {
                 .job_id
                 .as_deref()
                 .and_then(|id| self.supply_role(id));
-            let shortfall = self.with_supply(
-                project_id,
-                role.as_deref(),
-                subject.job_id.as_deref(),
-                chrono::Utc::now().timestamp(),
-                |supply| {
-                    cairn_models::supply::rank_band(
-                        &[BandCandidate {
-                            provider,
-                            model: pin.model.as_str(),
-                            provider_order: 0,
-                        }],
-                        &supply,
+            let shortfall = self
+                .with_supply(
+                    project_id,
+                    role.as_deref(),
+                    subject.job_id.as_deref(),
+                    chrono::Utc::now().timestamp(),
+                    |supply| {
+                        cairn_models::supply::rank_band(
+                            &[BandCandidate {
+                                provider,
+                                model: pin.model.as_str(),
+                                provider_order: 0,
+                            }],
+                            &supply,
+                        )
+                        .into_iter()
+                        .next()
+                        .and_then(|ranked| ranked.supply.err())
+                    },
+                )
+                .map_err(|reason| {
+                    log::warn!(
+                        "pinned selection waits: provider accounts cannot be read: {reason}"
+                    );
+                    SelectionRefusal::NoSupply(
+                        cairn_attention::wakes::provider_limits::sign_in_wait(
+                            pin.backend.as_str(),
+                            Some(pin.model.as_str()),
+                        ),
                     )
-                    .into_iter()
-                    .next()
-                    .and_then(|ranked| ranked.supply.err())
-                },
-            );
+                })?;
             if let Some(why) = shortfall.filter(|why| why.supply) {
                 return Err(SelectionRefusal::NoSupply(
                     cairn_models::types::supply::CapacityRefusal::of(

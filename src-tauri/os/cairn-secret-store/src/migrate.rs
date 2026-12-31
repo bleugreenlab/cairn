@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::format::{GroupRecord, StoreFile};
@@ -184,16 +184,18 @@ struct Gate {
     repeats: bool,
     phase: Phase,
     listing: Option<Instant>,
+    // WHY: one per source, because a source can wait on a person and must not hold up the others.
+    running: Arc<Mutex<()>>,
 }
 
-// WHY: lock order is the store's lease, then `gates`; nothing takes the lease while holding it.
+// WHY: lock order is a source's `running`, the store's lease, then `gates`; nothing takes either of
+// the first two while holding `gates`.
 #[derive(Default)]
 pub(crate) struct Gates {
     gates: Mutex<Vec<Gate>>,
     // WHY: a pass may already have read an original that `forget` then removes. In memory is enough,
     // because the original is gone before the deletion is reported.
     forgotten: Mutex<Vec<(&'static str, Locator)>>,
-    running: Mutex<()>,
 }
 
 fn is_done(file: &StoreFile, source: &str) -> bool {
@@ -369,6 +371,14 @@ impl Gates {
             .map(|gate| apply(&mut gate.phase))
     }
 
+    fn running(&self, source: &str) -> Arc<Mutex<()>> {
+        lock(&self.gates)
+            .iter()
+            .find(|gate| gate.source == source)
+            .map(|gate| gate.running.clone())
+            .expect("a governed source")
+    }
+
     fn set_listing(&self, source: &str, since: Option<Instant>) {
         for gate in lock(&self.gates).iter_mut() {
             if gate.source == source {
@@ -459,6 +469,7 @@ impl SealedFileStore {
                     repeats: source.repeats(),
                     phase: Phase::Unlisted(None),
                     listing: None,
+                    running: Arc::default(),
                 });
             }
         }
@@ -533,10 +544,11 @@ impl SealedFileStore {
         retry_failed: bool,
         observer: &dyn MigrationObserver,
     ) -> Result<(), StoreError> {
-        let _running = lock(&self.shared.gates.running);
         self.govern(&[source]);
         let name = source.name();
         let gates = &self.shared.gates;
+        let running = gates.running(name);
+        let _running = lock(&running);
         if is_done(&*self.shared.snapshot()?, name) {
             return Ok(());
         }

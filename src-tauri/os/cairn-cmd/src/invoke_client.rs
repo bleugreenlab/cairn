@@ -139,7 +139,17 @@ impl InvokeClient {
         if let Some(token) = &credentials.operator_token {
             request = request.header(cairn_common::auth::OPERATOR_TOKEN_HEADER, token);
         }
-        let response = request.send().await.map_err(|error| error.to_string())?;
+        let response = request.send().await.map_err(|error| {
+            if error.is_connect() {
+                if self.addressed_by_environment {
+                    "Could not connect to the Cairn runner. Check that the runner named by CAIRN_CALLBACK_URL is running and reachable.".to_string()
+                } else {
+                    "Could not connect to the local Cairn runner. Start Cairn or cairn-orch for this home, then retry.".to_string()
+                }
+            } else {
+                error.to_string()
+            }
+        })?;
         let status = response.status();
         let body = response.text().await.map_err(|error| error.to_string())?;
         Ok((status, body))
@@ -210,6 +220,38 @@ pub(crate) fn invoke_error_text(command: &str, status: u16, body: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_runner_tells_sign_in_how_to_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut client = InvokeClient {
+            base_url: format!("http://{addr}"),
+            addressed_by_environment: false,
+            credentials: std::sync::Mutex::new(Credentials {
+                token: None,
+                operator_token: None,
+            }),
+            token_from_disk: false,
+            presents_operator: false,
+            operator_withheld: false,
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let error = client
+            .invoke::<Value>("connect_provider_oauth", json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Start Cairn or cairn-orch"));
+
+        client.addressed_by_environment = true;
+        let error = client
+            .invoke::<Value>("connect_provider_oauth", json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("CAIRN_CALLBACK_URL"));
+    }
 
     #[test]
     fn only_this_machine_s_own_runner_is_sent_its_operator_credential() {

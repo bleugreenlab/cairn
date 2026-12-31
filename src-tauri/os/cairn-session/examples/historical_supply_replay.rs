@@ -7,7 +7,7 @@ use cairn_analytics::task_sizes::{task_size_samples, task_sizes};
 use cairn_db::storage::{DbResult, LocalDb, RowExt};
 use cairn_models::accounts::{
     AccountSource, CredentialStore, ProviderAccount, ProviderAccountHealth, ProviderAuth,
-    RoutedProvider,
+    ProviderMetadata, RoutedProvider, SecretRef,
 };
 use cairn_models::interface::CatalogProvider;
 use cairn_models::supply::{
@@ -154,9 +154,9 @@ fn catalog(backend: &str, model: &str, metered: bool) -> Option<CatalogProvider>
 fn account(
     id: &str,
     provider: RoutedProvider,
-    auth: ProviderAuth,
+    auth: ProviderAuth<SecretRef>,
     started: i64,
-) -> ProviderAccount {
+) -> ProviderAccount<SecretRef> {
     ProviderAccount {
         id: id.into(),
         label: String::new(),
@@ -187,7 +187,7 @@ fn proxy_accounts(
     evidence: &Evidence,
     at: i64,
     types: &BTreeMap<&str, bool>,
-) -> (CredentialStore, Coverage) {
+) -> (ProviderMetadata, Coverage) {
     let mut store = CredentialStore {
         user_id: String::new(),
         accounts: Vec::new(),
@@ -196,6 +196,7 @@ fn proxy_accounts(
         retired_logins: Vec::new(),
         config_dir: PathBuf::new(),
     };
+    let slot = SecretRef::parse("secret-store/sl_00000000000000000000000000000000").unwrap();
     let mut coverage = Coverage::default();
     for (&backend, &metered) in types {
         let Some(provider) = RoutedProvider::for_backend(backend) else {
@@ -206,7 +207,7 @@ fn proxy_accounts(
                 &format!("replay-metered-{backend}"),
                 provider,
                 ProviderAuth::ApiKey {
-                    value: String::new(),
+                    value: slot.clone(),
                 },
                 at,
             ));
@@ -218,7 +219,7 @@ fn proxy_accounts(
             let auth = match backend {
                 "claude" => ProviderAuth::ClaudeProfile { oauth: None },
                 "codex" => ProviderAuth::OAuthToken {
-                    value: String::new(),
+                    value: slot.clone(),
                 },
                 _ => continue,
             };
@@ -260,7 +261,7 @@ fn proxy_accounts(
             store.accounts.push(account);
         }
     }
-    (store, coverage)
+    (ProviderMetadata::from(store), coverage)
 }
 
 fn normalized(dollars: f64, task: SizeEstimate, rates: Rates) -> Option<f64> {

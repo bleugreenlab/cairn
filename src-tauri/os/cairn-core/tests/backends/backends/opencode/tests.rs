@@ -361,6 +361,8 @@ fn config_with(
         prepared_turn: None,
         is_ephemeral_call: false,
         held_at_gate: false,
+        login_account: None,
+        credential_access: cairn_core::credentials::CredentialAccess::PromptAllowed,
     }
 }
 

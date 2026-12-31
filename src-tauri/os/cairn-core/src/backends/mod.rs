@@ -38,6 +38,8 @@ pub mod rewind_checkpoint;
 pub mod run_state;
 pub(crate) use run_state::is_task_spawned_run;
 #[doc(hidden)]
+pub mod session_login;
+#[doc(hidden)]
 pub mod start_attempt;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -188,7 +190,7 @@ pub struct SessionConfig {
     #[doc(hidden)]
     pub bidirectional: bool,
     #[doc(hidden)]
-    pub identity: Option<cairn_core_base::identity::UserIdentity>,
+    pub identity: Option<cairn_core_base::identity::RuntimeIdentity>,
     #[doc(hidden)]
     pub account_id: Option<String>,
     #[doc(hidden)]
@@ -200,6 +202,21 @@ pub struct SessionConfig {
     pub is_ephemeral_call: bool,
     #[doc(hidden)]
     pub held_at_gate: bool,
+    #[doc(hidden)]
+    pub credential_access: crate::credentials::CredentialAccess,
+    // WHY: Set only while a sign-in wait is delivered or continued. It names the account whose login
+    // could not be read, and the launch uses that account or fails.
+    #[doc(hidden)]
+    pub login_account: Option<String>,
+}
+
+impl SessionConfig {
+    pub(crate) fn login(&self) -> session_login::SessionLogin<'_> {
+        session_login::SessionLogin {
+            access: self.credential_access,
+            account_id: self.login_account.as_deref(),
+        }
+    }
 }
 
 #[cfg(feature = "test-utils")]
@@ -359,9 +376,10 @@ pub trait AgentBackend: Send + Sync {
     fn ordinary_placement(
         &self,
         _orch: &Orchestrator,
-        _identity: Option<&cairn_core_base::identity::UserIdentity>,
-    ) -> Option<OrdinaryPlacement> {
-        None
+        _identity: Option<&cairn_core_base::identity::RuntimeIdentity>,
+        _access: crate::credentials::CredentialAccess,
+    ) -> Result<Option<OrdinaryPlacement>, session_login::LoginRefusal> {
+        Ok(None)
     }
 
     fn runtime_launch_capability(

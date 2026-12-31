@@ -2163,6 +2163,7 @@ pub mod unstarted_child_tests {
             orch,
             job_id,
             "launch admission was busy: this launch waited 30 s while another admission held it",
+            crate::credentials::CredentialAccess::PromptAllowed,
         );
     }
 

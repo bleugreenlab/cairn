@@ -13,9 +13,10 @@ use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 
 use crate::backends::{AgentBackend, SessionConfig};
-use crate::credentials::{ApiProvider, ProviderAuth};
+use crate::credentials::{ApiProvider, CredentialAccess, ProviderAuth, SecretRef};
 use crate::models::decision::DecisionFailure;
 use crate::orchestrator::Orchestrator;
+use cairn_common::security::BrokeredSecret;
 use cairn_models::discovery::{answered, shown_body, DiscoveryFailure};
 use cairn_models::interface::decide::DecisionRoute;
 use cairn_models::interface::SelectedOffer;
@@ -30,6 +31,17 @@ pub use cairn_models::types::catalog::TYPESAFE_BACKEND_KEY;
 pub(crate) const TYPESAFE_BACKEND_NAME: &str = "TypeSafe";
 
 const TYPESAFE_API_BASE: &str = "https://api.typesafe.ai/v1";
+
+#[cfg(test)]
+pub(crate) static TEST_LISTING_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn listing_base() -> &'static str {
+    #[cfg(test)]
+    if let Some(base) = TEST_LISTING_BASE.get() {
+        return base;
+    }
+    TYPESAFE_API_BASE
+}
 
 const LISTING_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -67,17 +79,32 @@ const DECLARED: [(&str, &str, &str); 4] = [
 #[derive(Debug, Clone, Copy)]
 pub struct TypeSafeBackend;
 
-pub(crate) fn typesafe_api_key(orch: &Orchestrator) -> Option<String> {
-    orch.get_credential_store().and_then(|store| {
-        store
-            .accounts_for_provider(ApiProvider::TypeSafe, None)
-            .into_iter()
-            .find(|account| account.serves_backend(TYPESAFE_BACKEND_KEY))
-            .and_then(|account| match &account.auth {
-                ProviderAuth::ApiKey { value } => Some(value.clone()),
-                _ => None,
-            })
-    })
+fn typesafe_key_slot(orch: &Orchestrator) -> Result<Option<SecretRef>, String> {
+    Ok(orch.provider_metadata()?.and_then(|metadata| {
+        let account =
+            metadata.best_account_for(ApiProvider::TypeSafe, TYPESAFE_BACKEND_KEY, None, None)?;
+        match &account.auth {
+            ProviderAuth::ApiKey { value } => Some(value.clone()),
+            _ => None,
+        }
+    }))
+}
+
+fn typesafe_api_key(
+    orch: &Orchestrator,
+    access: CredentialAccess,
+) -> Result<Option<BrokeredSecret>, String> {
+    typesafe_key_slot(orch)?
+        .map(|slot| {
+            orch.resolve_provider_api_key_with_access(
+                ApiProvider::TypeSafe,
+                &slot,
+                "TypeSafe request",
+                access,
+            )
+        })
+        .transpose()
+        .map_err(String::from)
 }
 
 fn decide() -> Vec<ServedVerb> {
@@ -187,7 +214,8 @@ pub fn assemble(
     (models, None)
 }
 
-fn list_models(api_key: &str) -> Result<String, DiscoveryFailure> {
+fn list_models(key: BrokeredSecret) -> Result<String, DiscoveryFailure> {
+    let api_key = key.expose();
     let bearer = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|error| {
         DiscoveryFailure::settled(format!("invalid TypeSafe API key header: {error}"))
     })?;
@@ -200,7 +228,7 @@ fn list_models(api_key: &str) -> Result<String, DiscoveryFailure> {
     answered(
         "TypeSafe model listing",
         client
-            .get(format!("{TYPESAFE_API_BASE}/models"))
+            .get(format!("{}/models", listing_base()))
             .header(AUTHORIZATION, bearer),
         Some(cairn_models::wire::upstream_error_detail),
     )
@@ -216,8 +244,20 @@ fn list_models(api_key: &str) -> Result<String, DiscoveryFailure> {
 
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
+    previous: &[DiscoveredModel],
 ) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
-    assemble(typesafe_api_key(orch).map(|key| list_models(&key)))
+    match typesafe_api_key(orch, CredentialAccess::NoPrompt) {
+        Ok(key) => assemble(key.map(list_models)),
+        Err(error) => {
+            // WHY: a failure with no models keeps the stored ones and the time they were read.
+            let models = if previous.is_empty() {
+                declared_models()
+            } else {
+                Vec::new()
+            };
+            (models, Some(DiscoveryFailure::transient(error)))
+        }
+    }
 }
 
 pub(crate) fn decision_endpoint(api_key: &str) -> DecisionsEndpoint {
@@ -250,10 +290,11 @@ impl AgentBackend for TypeSafeBackend {
     }
 
     fn serves(&self, orch: &Orchestrator, _project_id: Option<&str>) -> Vec<ServedVerb> {
-        if typesafe_api_key(orch).is_some() {
-            decide()
-        } else {
-            Vec::new()
+        // WHY: this answer has no error to carry, so an unreadable store still offers decisions and
+        // the route refuses with the reason; an empty list would say no key is configured.
+        match typesafe_key_slot(orch) {
+            Ok(None) => Vec::new(),
+            Ok(Some(_)) | Err(_) => decide(),
         }
     }
 
@@ -266,15 +307,17 @@ impl AgentBackend for TypeSafeBackend {
     ) -> Result<(DecisionRoute, String), DecisionFailure> {
         match offer.served.wire {
             Wire::SystemOne => {
-                let api_key = typesafe_api_key(orch).ok_or_else(|| {
-                    DecisionFailure::Failed(
-                        "TypeSafe needs an API key to answer a decision".to_string(),
-                    )
-                })?;
+                let api_key = typesafe_api_key(orch, CredentialAccess::PromptAllowed)
+                    .map_err(DecisionFailure::Failed)?
+                    .ok_or_else(|| {
+                        DecisionFailure::Failed(
+                            "TypeSafe needs an API key to answer a decision".to_string(),
+                        )
+                    })?;
                 Ok((
                     DecisionRoute::SystemOne {
                         packers: Vec::new(),
-                        endpoint: decision_endpoint(&api_key),
+                        endpoint: decision_endpoint(api_key.expose()),
                         capabilities: cairn_models::types::decision::DecideCapabilities::measured(
                             MeasuredBy::Native,
                         ),

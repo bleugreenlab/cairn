@@ -542,18 +542,27 @@ fn reboot_with(
     Orchestrator,
     crate::orchestrator::session::OrchestratorTestSessionBackend,
 ) {
-    let builder = Orchestrator::builder(
+    let mut builder = Orchestrator::builder(
         predecessor.db.clone(),
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
         crate::surface_testing::surface_ports(),
-    )
-    .credential_store(predecessor.get_credential_store());
+    );
+    if let Some(secrets) = predecessor.provider_secret_backend() {
+        builder = builder.provider_secrets(secrets);
+    }
     let orch = if recovery_pending {
         builder.startup_recovery_pending().build()
     } else {
         builder.build()
     };
+    if let Some(accounts) = predecessor.provider_metadata().unwrap() {
+        orch.edit_provider_metadata(|metadata| {
+            *metadata = accounts;
+            Ok(((), true))
+        })
+        .unwrap();
+    }
     let refuse = Arc::new(std::sync::atomic::AtomicUsize::new(refused_starts));
     let swallow = Arc::new(std::sync::atomic::AtomicUsize::new(swallowed_starts));
     let backend =

@@ -3173,6 +3173,8 @@ async fn a_cold_start_that_reached_the_provider_fails_once_and_never_replays_its
                 handshake_timeout_reaped: None,
                 input_refused,
                 input_unconfirmed: None,
+                login_unavailable: false,
+                unavailable_account: None,
             }),
         );
         if unwritable {

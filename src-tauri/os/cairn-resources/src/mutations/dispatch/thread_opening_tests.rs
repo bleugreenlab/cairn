@@ -115,10 +115,10 @@ async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
         )
         .await
         .unwrap();
-    let (db, config, credentials) = (
+    let (db, config, secrets) = (
         orch.db.clone(),
         orch.config_dir.clone(),
-        orch.get_credential_store(),
+        cairn_models::subscription::ModelHost::account_secrets(&orch).unwrap(),
     );
     drop(orch);
     let orch = OrchestratorBuilder::new(
@@ -127,7 +127,7 @@ async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
         config,
         cairn_core::surface_testing::surface_ports(),
     )
-    .credential_store(credentials)
+    .provider_secrets(secrets)
     .build();
     let (replayed, _starts, _backend) = install_recording_backend(&orch);
     drain(&orch).await;

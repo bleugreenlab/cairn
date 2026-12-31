@@ -1,8 +1,8 @@
 use cairn_credentials::{ApiProvider, CredentialStore, ProviderAuth};
 use cairn_models_types::catalog::{workspace_catalog, CustomProvider, ProviderDescriptor};
 
-pub fn custom_providers_in(
-    store: &CredentialStore,
+pub fn custom_providers_in<S>(
+    store: &CredentialStore<S>,
     project_id: Option<&str>,
 ) -> Vec<CustomProvider> {
     store
@@ -16,7 +16,7 @@ pub fn custom_providers_in(
         .collect()
 }
 
-pub fn workspace_catalog_for(store: Option<&CredentialStore>) -> Vec<ProviderDescriptor> {
+pub fn workspace_catalog_for<S>(store: Option<&CredentialStore<S>>) -> Vec<ProviderDescriptor> {
     let customs = store
         .map(|store| custom_providers_in(store, None))
         .unwrap_or_default();

@@ -11,7 +11,8 @@ fn placement_key(orch: &Orchestrator, account: &str) -> String {
         )
         .expect("the pinned account is available");
     CodexBackend
-        .ordinary_placement(orch, Some(&identity))
+        .ordinary_placement(orch, Some(&identity), PromptAllowed)
+        .unwrap()
         .and_then(|placement| placement.server_instance_key)
         .expect("the pinned account pools")
 }
@@ -58,27 +59,26 @@ async fn wait_for_admission(orch: &Orchestrator, wanted: &str) -> (String, i64, 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_launch_whose_account_credential_changed_in_the_queue_starts_on_the_new_key() {
+async fn a_launch_queued_under_a_stale_key_starts_on_its_accounts_current_key() {
     use sha2::{Digest, Sha256};
 
     let (orch, _requests, scripted) = pooled_fixture().await;
     orch.run_bearers.mark_callback_socket_live();
     let account = pinned_account(&orch).await.unwrap();
-    let old_key = placement_key(&orch, &account);
-    enqueue_pinned(&orch, &account, &old_key, false).await;
-
-    let mut store = orch.get_credential_store().unwrap();
-    store
-        .accounts
-        .iter_mut()
-        .find(|entry| entry.id == account)
-        .unwrap()
-        .auth = ProviderAuth::OAuthToken {
-        value: live_subscription().replace("chatgpt-pool", "chatgpt-successor"),
-    };
-    orch.save_credential_store(store).unwrap();
+    let other = orch
+        .add_account(
+            cairn_core::credentials::ApiProvider::OpenAI,
+            "Other subscription".into(),
+            ProviderAuth::OAuthToken {
+                value: live_subscription().replace("chatgpt-pool", "chatgpt-other"),
+            },
+            None,
+        )
+        .unwrap();
+    let stale_key = placement_key(&orch, &other.id);
     let new_key = placement_key(&orch, &account);
-    assert_ne!(old_key, new_key);
+    assert_ne!(stale_key, new_key);
+    enqueue_pinned(&orch, &account, &stale_key, false).await;
 
     promote(&orch);
     let (_, seq, claim) = wait_for_admission(&orch, "active").await;

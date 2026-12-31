@@ -73,6 +73,7 @@ pub struct ProviderLimitHold {
     pub boundary_account_id: Option<String>,
     pub subject: Option<String>,
     pub resume_json: Option<String>,
+    pub login_account_id: Option<String>,
 }
 
 pub const RESUME_GATE_TOOL_IN_FLIGHT: &str = "tool_in_flight";
@@ -98,7 +99,58 @@ pub fn integration_update_model_ref(subject: &str) -> Option<&str> {
     subject.strip_prefix(INTEGRATION_UPDATE_SUBJECT_PREFIX)
 }
 
+pub const SIGN_INS_SUBJECT_PREFIX: &str = "sign_ins_unavailable:";
+
+pub const SIGN_INS_UNAVAILABLE: &str =
+    "Sign-ins are temporarily unavailable. This session resumes by itself when they can be read.";
+
+pub const SIGN_INS_UNAVAILABLE_UNHELD: &str =
+    "Sign-ins are temporarily unavailable, so this did not start. Start it again shortly.";
+
+pub const SIGN_INS_UNAVAILABLE_SUPERSEDED: &str =
+    "Sign-ins are temporarily unavailable, so this did not start. Newer work has replaced it.";
+
+#[doc(hidden)]
+pub fn sign_in_wait(backend: &str, model: Option<&str>) -> CapacityRefusal {
+    CapacityRefusal {
+        subject: format!(
+            "{SIGN_INS_SUBJECT_PREFIX}{backend}/{}",
+            model.unwrap_or("its model")
+        ),
+        reason: SIGN_INS_UNAVAILABLE.to_string(),
+        retry_at: None,
+        retry_account: None,
+    }
+}
+
+pub fn sign_in_wait_model_ref(subject: &str) -> Option<&str> {
+    subject.strip_prefix(SIGN_INS_SUBJECT_PREFIX)
+}
+
+pub const POOLED_RECOVERY_SUBJECT_PREFIX: &str = "pooled_recovery:";
+
+pub fn pooled_recovery_model_ref(subject: &str) -> Option<&str> {
+    subject.strip_prefix(POOLED_RECOVERY_SUBJECT_PREFIX)
+}
+
 impl ProviderLimitHold {
+    #[doc(hidden)]
+    pub fn recovers_pooled_session(&self) -> bool {
+        self.kind == HoldKind::Resume
+            && self
+                .subject
+                .as_deref()
+                .is_some_and(|subject| pooled_recovery_model_ref(subject).is_some())
+    }
+}
+
+impl ProviderLimitHold {
+    pub fn waits_for_sign_ins(&self) -> bool {
+        self.subject
+            .as_deref()
+            .is_some_and(|subject| sign_in_wait_model_ref(subject).is_some())
+    }
+
     #[doc(hidden)]
     pub fn launch_backoff_until(&self) -> Option<i64> {
         let failures: Vec<serde_json::Value> =
@@ -190,7 +242,7 @@ pub struct ProviderLimitObservation {
     pub now: i64,
 }
 
-pub const COLUMNS: &str = "id, job_id, run_id, turn_id, backend, account_id, retry_not_before, boundary_source, observed_text, observed_count, launch_attempts, state, created_at, updated_at, resolved_at, resume_gate, boundary_account_id, kind, subject, resume_json, launch_failures_json";
+pub const COLUMNS: &str = "id, job_id, run_id, turn_id, backend, account_id, retry_not_before, boundary_source, observed_text, observed_count, launch_attempts, state, created_at, updated_at, resolved_at, resume_gate, boundary_account_id, kind, subject, resume_json, launch_failures_json, login_account_id";
 
 pub fn from_row(row: &Row) -> DbResult<ProviderLimitHold> {
     Ok(ProviderLimitHold {
@@ -215,6 +267,7 @@ pub fn from_row(row: &Row) -> DbResult<ProviderLimitHold> {
         subject: row.opt_text(18)?,
         resume_json: row.opt_text(19)?,
         launch_failures_json: row.text(20)?,
+        login_account_id: row.opt_text(21)?,
     })
 }
 

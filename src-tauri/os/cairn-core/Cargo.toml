@@ -197,6 +197,7 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+cairn-models = { path = "../cairn-models", features = ["test-utils"] }
 cairn-buckets = { path = "../cairn-buckets", features = ["test-utils"] }
 cairn-tenets = { path = "../cairn-tenets", features = ["test-utils"] }
 cairn-checks = { path = "../cairn-checks", features = ["test-utils"] }

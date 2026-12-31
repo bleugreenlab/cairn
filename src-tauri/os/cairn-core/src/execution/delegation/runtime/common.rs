@@ -454,6 +454,7 @@ pub(super) async fn dispatch_ready_agent_jobs(
             Workload::AgentJobs {
                 jobs: ready_jobs,
                 cause: cairn_workflow::effects::types::WakeCause::System,
+                credential_prompt_allowed: true,
             },
         )
         .await

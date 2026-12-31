@@ -840,10 +840,34 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Authored("keybindings"),
     ),
     file(
-        "credentials.yaml",
+        crate::auth::LEGACY_PROVIDER_CREDENTIALS_FILE,
         "cairn-credentials store",
         "models",
-        Authored("stored credentials"),
+        Authored("provider migration refusal marker or credentials pending migration"),
+    ),
+    file(
+        crate::auth::LEGACY_IDENTITY_FILE,
+        "cairn-credentials store",
+        "models",
+        Authored("identity and credentials pending migration"),
+    ),
+    file(
+        crate::auth::PROVIDER_METADATA_FILE,
+        "cairn-credentials store",
+        "models",
+        Authored("provider account and Git identity metadata"),
+    ),
+    file(
+        crate::auth::PROVIDER_MIGRATION_FILE,
+        "cairn-credentials migration",
+        "models",
+        Authored("source witness needed to resume an interrupted provider credential migration"),
+    ),
+    dir(
+        "test-provider-custody",
+        "cairn-core provider test fixtures",
+        "testing",
+        Singleton("a synthetic custody key in the fixture's temporary home"),
     ),
     file(
         "secrets.sealed",

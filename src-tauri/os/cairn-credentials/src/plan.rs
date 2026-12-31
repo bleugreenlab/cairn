@@ -26,59 +26,64 @@ fn nonempty(value: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn claude_plan_and_tier(oauth: &str) -> (Option<String>, Option<String>) {
+    let stored: Value = serde_json::from_str(oauth).unwrap_or_default();
+    (
+        nonempty(stored.get("subscriptionType")),
+        nonempty(stored.get("rateLimitTier")),
+    )
+}
+
+pub(crate) fn codex_claimed_plan(oauth: &str) -> Option<String> {
+    let auth: Value = serde_json::from_str(oauth).ok()?;
+    let claims = jwt_claims(&nonempty(auth.pointer("/tokens/id_token"))?)?;
+    nonempty(claims.pointer(CHATGPT_PLAN_CLAIM))
+}
+
 pub fn subscription_plan(
     account: &ProviderAccount,
 ) -> Option<(SubscriptionProvider, PlanResolution)> {
-    match (&account.api_provider, &account.auth) {
-        (ApiProvider::Anthropic, ProviderAuth::ClaudeProfile { oauth }) => {
-            let stored: Option<Value> = oauth
-                .as_deref()
-                .and_then(|json| serde_json::from_str(json).ok());
-            let plan = stored
-                .as_ref()
-                .and_then(|stored| nonempty(stored.get("subscriptionType")))
-                .or_else(|| account.plan.clone());
-            let tier = stored
-                .as_ref()
-                .and_then(|stored| nonempty(stored.get("rateLimitTier")));
-            if oauth.is_none() && plan.is_none() {
-                return None;
-            }
-            Some((
-                SubscriptionProvider::Claude,
-                resolve(
-                    SubscriptionProvider::Claude,
-                    plan.as_deref(),
-                    tier.as_deref(),
-                ),
-            ))
+    let (plan, tier) = match &account.auth {
+        ProviderAuth::ClaudeProfile { oauth: Some(value) } => claude_plan_and_tier(value),
+        ProviderAuth::OAuthToken { value } if account.api_provider == ApiProvider::OpenAI => {
+            (codex_claimed_plan(value), None)
         }
-        (ApiProvider::OpenAI, ProviderAuth::OAuthToken { value }) => {
-            let claimed = serde_json::from_str::<Value>(value)
-                .ok()
-                .and_then(|auth| nonempty(auth.pointer("/tokens/id_token")))
-                .and_then(|id_token| jwt_claims(&id_token))
-                .and_then(|claims| nonempty(claims.pointer(CHATGPT_PLAN_CLAIM)));
-            let plan = claimed.or_else(|| account.plan.clone());
-            Some((
-                SubscriptionProvider::Codex,
-                resolve(SubscriptionProvider::Codex, plan.as_deref(), None),
-            ))
+        _ => (None, None),
+    };
+    plan_from_metadata(
+        account,
+        plan.as_deref().or(account.plan.as_deref()),
+        tier.as_deref(),
+    )
+}
+
+pub(crate) fn plan_from_metadata<S>(
+    account: &ProviderAccount<S>,
+    plan: Option<&str>,
+    tier: Option<&str>,
+) -> Option<(SubscriptionProvider, PlanResolution)> {
+    let (provider, plan, tier) = match (&account.api_provider, &account.auth) {
+        (ApiProvider::Anthropic, ProviderAuth::ClaudeProfile { oauth })
+            if oauth.is_some() || plan.is_some() =>
+        {
+            (SubscriptionProvider::Claude, plan, tier)
         }
-        (ApiProvider::Agy, ProviderAuth::AgyProfile { .. }) => {
-            let plan =
-                cairn_models_types::subscription::recognized_agy_plan(account.plan.as_deref()?)?;
-            Some((
-                SubscriptionProvider::Agy,
-                resolve(SubscriptionProvider::Agy, Some(plan), None),
-            ))
+        (ApiProvider::OpenAI, ProviderAuth::OAuthToken { .. }) => {
+            (SubscriptionProvider::Codex, plan, None)
         }
-        (ApiProvider::OpenCode, ProviderAuth::ApiKey { .. }) => Some((
-            SubscriptionProvider::OpenCodeGo,
-            resolve(SubscriptionProvider::OpenCodeGo, None, None),
-        )),
-        _ => None,
-    }
+        (ApiProvider::Agy, ProviderAuth::AgyProfile { .. }) => (
+            SubscriptionProvider::Agy,
+            Some(cairn_models_types::subscription::recognized_agy_plan(
+                plan?,
+            )?),
+            None,
+        ),
+        (ApiProvider::OpenCode, ProviderAuth::ApiKey { .. }) => {
+            (SubscriptionProvider::OpenCodeGo, None, None)
+        }
+        _ => return None,
+    };
+    Some((provider, resolve(provider, plan, tier)))
 }
 
 impl ProviderAccount {
@@ -105,22 +110,7 @@ impl CredentialStore {
             .iter_mut()
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
-        if let Some(choice) = choice.as_deref() {
-            let Some((_, resolution)) = subscription_plan(account) else {
-                return Err(format!("Account {id} is not a subscription"));
-            };
-            if !resolution.admits_choice(choice) {
-                let candidates = match &resolution {
-                    PlanResolution::Ambiguous { candidates, .. } => candidates.join(", "),
-                    _ => String::new(),
-                };
-                return Err(if candidates.is_empty() {
-                    format!("Account {id}'s plan is not a choice")
-                } else {
-                    format!("`{choice}` is not one of account {id}'s plans: {candidates}")
-                });
-            }
-        }
+        validate_plan_choice(id, choice.as_deref(), subscription_plan(account))?;
         account.plan_choice = choice;
         Ok(AccountInfo::from(&*account))
     }
@@ -129,6 +119,72 @@ impl CredentialStore {
         let mut cleared = false;
         for account in &mut self.accounts {
             if !account.plan_choice_is_current() {
+                account.plan_choice = None;
+                cleared = true;
+            }
+        }
+        cleared
+    }
+}
+
+fn validate_plan_choice(
+    id: &str,
+    choice: Option<&str>,
+    resolution: Option<(SubscriptionProvider, PlanResolution)>,
+) -> Result<(), String> {
+    if let Some(choice) = choice {
+        let Some((_, resolution)) = resolution else {
+            return Err(format!("Account {id} is not a subscription"));
+        };
+        if !resolution.admits_choice(choice) {
+            let candidates = match &resolution {
+                PlanResolution::Ambiguous { candidates, .. } => candidates.join(", "),
+                _ => String::new(),
+            };
+            return Err(if candidates.is_empty() {
+                format!("Account {id}'s plan is not a choice")
+            } else {
+                format!("`{choice}` is not one of account {id}'s plans: {candidates}")
+            });
+        }
+    }
+    Ok(())
+}
+
+impl crate::ProviderMetadata {
+    pub fn set_plan_choice(
+        &mut self,
+        id: &str,
+        choice: Option<String>,
+    ) -> Result<AccountInfo, String> {
+        let index = self
+            .accounts
+            .iter()
+            .position(|account| account.id == id)
+            .ok_or_else(|| format!("Account not found: {id}"))?;
+        let account = &self.accounts[index];
+        let tier = self
+            .subscriptions
+            .get(id)
+            .and_then(|sign_in| sign_in.rate_limit_tier.as_deref());
+        let resolution = plan_from_metadata(account, account.plan.as_deref(), tier);
+        validate_plan_choice(id, choice.as_deref(), resolution)?;
+        self.accounts[index].plan_choice = choice;
+        Ok(self.account_info(&self.accounts[index]))
+    }
+
+    pub fn clear_stale_plan_choices(&mut self) -> bool {
+        let mut cleared = false;
+        for account in &mut self.store.accounts {
+            let Some(choice) = account.plan_choice.as_deref() else {
+                continue;
+            };
+            let tier = self
+                .subscriptions
+                .get(&account.id)
+                .and_then(|sign_in| sign_in.rate_limit_tier.as_deref());
+            let resolution = plan_from_metadata(account, account.plan.as_deref(), tier);
+            if validate_plan_choice(&account.id, Some(choice), resolution).is_err() {
                 account.plan_choice = None;
                 cleared = true;
             }

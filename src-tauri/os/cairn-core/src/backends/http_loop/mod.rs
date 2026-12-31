@@ -28,8 +28,10 @@ use crate::agent_process::stream::TokenCounts;
 use crate::backends::run_state::{
     resolve_run_db, run_backend_db, run_job_id, set_session_backend_id, transition_run_to_live,
 };
+use crate::backends::session_login::{refused_login, LoginRefusal, SessionLogin};
 use crate::backends::{PreparedTurnReceiver, SessionConfig, SessionStart};
 use crate::callback::dispatch_types::DispatchOutput;
+use crate::credentials::LoginError;
 use crate::models::{ContextTokenEventSnapshot, ContextTokenState};
 use crate::orchestrator::lifecycle::apply_owned_turn_outcome;
 use crate::orchestrator::session::{
@@ -111,7 +113,11 @@ pub trait WireAdapter {
 
     fn default_model(&self) -> &'static str;
 
-    fn connection(&self, orch: &Orchestrator) -> Result<Connection, String>;
+    fn connection(
+        &self,
+        orch: &Orchestrator,
+        login: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal>;
 
     fn prepare_turn(
         &mut self,
@@ -222,9 +228,14 @@ where
     let session_id = config.session_start.session_id().to_string();
     let backend_key = adapter.backend_key().to_string();
     let backend_name = adapter.backend_name().to_string();
-    let connection = adapter.connection(orch).inspect_err(|error| {
-        insert_error_event(orch, &config.run_id, Some(&session_id), error);
-    })?;
+    let connection = adapter
+        .connection(orch, config.login())
+        .map_err(|refusal| {
+            if let LoginError::Other(reason) = &refusal.error {
+                insert_error_event(orch, &config.run_id, Some(&session_id), reason);
+            }
+            refused_login(orch, &config.run_id, refusal)
+        })?;
 
     let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
     let prompt_segments = assemble_prompt_segments(

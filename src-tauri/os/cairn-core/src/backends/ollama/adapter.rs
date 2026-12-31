@@ -3,6 +3,7 @@ use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::conversation;
 use crate::backends::openai_compat::http::{ChatDialect, ChatReasoning, Endpoint};
 use crate::backends::openai_compat::wire::{ChatContent, ChatMessage};
+use crate::backends::session_login::{LoginRefusal, SessionLogin};
 use crate::backends::SessionConfig;
 use crate::backends::{CompletionError, CompletionOutcome, CompletionRequest};
 use crate::orchestrator::Orchestrator;
@@ -27,7 +28,7 @@ impl OllamaAdapter {
         model: &str,
         project_id: Option<&str>,
     ) -> Result<Self, String> {
-        let (account_id, base_url) = ollama_host_for_model_in_project(orch, model, project_id)
+        let (account_id, base_url) = ollama_host_for_model_in_project(orch, model, project_id)?
             .ok_or_else(|| {
                 "Ollama host not configured. Add an Ollama host in Settings → Providers."
                     .to_string()
@@ -115,7 +116,11 @@ impl WireAdapter for OllamaAdapter {
     fn default_model(&self) -> &'static str {
         ""
     }
-    fn connection(&self, _: &Orchestrator) -> Result<Connection, String> {
+    fn connection(
+        &self,
+        _: &Orchestrator,
+        _: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
         Ok(Connection { api_key: None })
     }
     fn family(&self, _: &Connection) -> Result<ChatFamily, String> {

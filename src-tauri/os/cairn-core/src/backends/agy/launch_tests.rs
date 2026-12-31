@@ -10,6 +10,7 @@ use super::acp_pipe::{
     hold_conversation, is_real_prompt, AcpPipeHost, CONVERSATION, QUOTA_NOTICE_SECONDS,
 };
 use super::AGY_BACKEND_KEY;
+use crate::credentials::CredentialAccess;
 use crate::execution::jobs::lifecycle::continue_job_impl;
 use crate::execution::jobs::{ResumeMessage, WakeCause};
 use crate::models::{
@@ -162,11 +163,11 @@ fn sign_in(orch: &Orchestrator, email: &str) -> (String, String) {
         .create(&home)
         .unwrap();
     reserve_usage_probe(orch, &id);
-    let mut store = orch.get_credential_store().unwrap();
-    store
-        .register_agy_profile(id.clone(), email, None, chrono::Utc::now().timestamp())
-        .unwrap();
-    orch.save_credential_store(store).unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        metadata.register_agy_profile(id.clone(), email, None, chrono::Utc::now().timestamp())?;
+        Ok(((), true))
+    })
+    .unwrap();
     (id, home.to_string_lossy().into_owned())
 }
 
@@ -321,14 +322,95 @@ async fn an_unusable_keychain_holds_the_work_and_the_account_without_starting_ag
 
     assert!(host.spawned_homes().is_empty());
     let hold = orch
-        .get_credential_store()
+        .provider_metadata()
         .unwrap()
+        .unwrap()
+        .store
         .accounts
         .into_iter()
         .find(|account| account.id == pinned)
         .and_then(|account| account.health?.held)
         .unwrap();
     assert_eq!(hold.detail, super::KEYCHAIN_UNUSABLE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_launch_waits_for_a_sealed_password_and_keeps_its_account() {
+    crate::security::secret_store::open_for_test();
+    let (orch, host) = agy_job("agy-sealed-password.db").await;
+    let (pinned, home) = sign_in(&orch, "owner@example.test");
+    sign_in(&orch, "spare@example.test");
+    orch.db
+        .local
+        .execute(
+            "UPDATE sessions SET account_id=?1 WHERE id='s'",
+            (pinned.clone(),),
+        )
+        .await
+        .unwrap();
+    host.sealed_in_a_closed_store
+        .lock()
+        .unwrap()
+        .push(pinned.clone());
+
+    let launcher = orch.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        continue_job_impl(
+            WakeCause::Addressed,
+            &launcher,
+            "j",
+            Some(ResumeMessage::operator("SEALED_CANARY")),
+            None,
+            Some(crate::execution::jobs::lifecycle::ResumeContext {
+                credential_access: Some(CredentialAccess::NoPrompt),
+                ..Default::default()
+            }),
+        )
+        .map(drop)
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cairn_attention::wakes::provider_limits::active_supply_hold(&orch.db.local, "j")
+        .await
+        .unwrap()
+        .is_some_and(|hold| hold.waits_for_sign_ins())
+    {
+        assert!(Instant::now() < deadline, "{}", launch_state(&orch).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let automatic = (pinned.clone(), CredentialAccess::NoPrompt);
+    assert_eq!(*host.unlocks.lock().unwrap(), [automatic]);
+    assert!(host.spawned_homes().is_empty());
+    assert_eq!(session_pin(&orch).await.as_ref(), Some(&pinned));
+    let accounts = orch.provider_metadata().unwrap().unwrap().store.accounts;
+    assert!(accounts.iter().all(|account| account.hold().is_none()));
+
+    host.sealed_in_a_closed_store.lock().unwrap().clear();
+    let later = chrono::Utc::now().timestamp() + 3600;
+    assert_eq!(release_holds_on_supply_change(&orch, later).await, 1);
+    let prompts = until_prompted(&orch, &host, 1).await;
+    assert!(prompts[0].to_string().contains("SEALED_CANARY"));
+    assert_eq!(host.spawned_homes(), [home]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_launch_may_ask_for_a_sealed_password() {
+    let (orch, host) = agy_job("agy-sealed-asked.db").await;
+    let (account, home) = sign_in(&orch, "owner@example.test");
+    host.sealed_in_a_closed_store
+        .lock()
+        .unwrap()
+        .push(account.clone());
+
+    send(&orch, "begin").await;
+    until_prompted(&orch, &host, 1).await;
+    assert_eq!(
+        *host.unlocks.lock().unwrap(),
+        [(account, CredentialAccess::PromptAllowed)]
+    );
+    assert_eq!(host.spawned_homes(), [home]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -380,8 +462,10 @@ async fn a_conversation_pinned_before_the_fix_moves_until_an_account_can_serve_i
     let reset = until_held(&orch, Some(&same_quota)).await;
     assert!(reset >= before + QUOTA_NOTICE_SECONDS);
     let blocked_until = orch
-        .get_credential_store()
+        .provider_metadata()
         .unwrap()
+        .unwrap()
+        .store
         .accounts
         .into_iter()
         .find(|account| account.id == same_quota)
@@ -1786,8 +1870,10 @@ async fn a_silent_end_after_tool_calls_blocks_the_exhausted_account() {
     send(&orch, "begin").await;
     exhaustion_moves_the_work(&orch, &host, &fake, Some(&pinned), reset).await;
     let blocked_until = orch
-        .get_credential_store()
+        .provider_metadata()
         .unwrap()
+        .unwrap()
+        .store
         .accounts
         .into_iter()
         .find(|account| account.id == pinned)

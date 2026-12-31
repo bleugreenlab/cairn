@@ -3,6 +3,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
+#[cfg(any(test, feature = "test-utils"))]
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
@@ -15,6 +16,7 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const MIN_ENCRYPTED_LEN: usize = 1 + NONCE_LEN + TAG_LEN;
 
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn encrypt_credential(plaintext: &str, machine_id: &str) -> Result<String, String> {
     let derived_key = derive_key(machine_id);
     let cipher = ChaCha20Poly1305::new_from_slice(&derived_key)

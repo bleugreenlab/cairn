@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use cairn_platform::services::process::{ChildProcess, ProcessSpawner, SpawnConfig, SpawnPriority};
 
+use crate::accounts::CredentialAccess;
 use crate::interface::session::{Cli, CodexModels, SessionError, SessionHost};
 use crate::interface::LOCAL_HOST;
 use crate::managed::{InstallProgress, ManagedTool, ManagedTools};
 use crate::session::codex::{home, models};
 
-type AgyProfileUnlock = fn(&str) -> Result<(), SessionError>;
+type AgyProfileUnlock = fn(&str, CredentialAccess) -> Result<(), SessionError>;
 
 pub struct LocalSessionHost {
     process: Arc<dyn ProcessSpawner>,
@@ -107,6 +108,7 @@ impl SessionHost for LocalSessionHost {
         account_id: &str,
         home: &str,
         residence: &str,
+        access: CredentialAccess,
     ) -> Result<(), SessionError> {
         let unlock = self.agy_profile_unlock.ok_or_else(|| {
             SessionError::Setup("Isolated Antigravity accounts are unavailable on this host".into())
@@ -118,7 +120,7 @@ impl SessionHost for LocalSessionHost {
                 "Antigravity profile home does not match its account".into(),
             ));
         }
-        unlock(account_id)?;
+        unlock(account_id, access)?;
         crate::session::agy::launch::prepare_residence(Path::new(residence))
             .map_err(SessionError::Setup)
     }

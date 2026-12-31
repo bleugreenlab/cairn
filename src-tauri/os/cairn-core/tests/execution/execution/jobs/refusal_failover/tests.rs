@@ -58,8 +58,10 @@ async fn seeded_orchestrator(
     )
     .await;
     crate::execution::arm(&orch);
-    orch.save_credential_store(cairn_core::internal::orchestrator::provider_test_key_store())
-        .unwrap();
+    orch.seed_provider_accounts(
+        cairn_core::internal::orchestrator::provider_test_key_store().accounts,
+    )
+    .unwrap();
     orch.update_settings(UpdateSettings {
         enabled_providers: Some(providers.iter().map(|s| (*s).to_string()).collect()),
         models: Some(models),

@@ -14,6 +14,7 @@ use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::http::{ChatDialect, ChatReasoning, Endpoint};
 use crate::backends::openai_compat::wire::{ChatContent, ChatMessage};
 use crate::backends::openai_compat::{completion_body, conversation};
+use crate::backends::session_login::{LoginRefusal, SessionLogin};
 use crate::backends::{CompletionError, CompletionOutcome, CompletionRequest, SessionConfig};
 use crate::credentials::DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS;
 use crate::messages::transcript::insert_system_message_sync;
@@ -347,7 +348,11 @@ impl WireAdapter for InferenceAdapter {
         ""
     }
 
-    fn connection(&self, _: &Orchestrator) -> Result<Connection, String> {
+    fn connection(
+        &self,
+        _: &Orchestrator,
+        _: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
         Ok(Connection { api_key: None })
     }
 

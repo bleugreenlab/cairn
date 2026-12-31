@@ -60,6 +60,10 @@ impl KeyCustody for AdoptingKeyFile {
         self.file.load()
     }
 
+    fn load_without_prompting(&self) -> Option<KeyRead> {
+        self.file.load_without_prompting()
+    }
+
     fn create(&self, dek: &Dek) -> Result<(), String> {
         self.file.create(dek)
     }

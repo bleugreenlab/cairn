@@ -11,13 +11,24 @@ impl Orchestrator {
         backend: &str,
         project_id: Option<&str>,
     ) -> ProviderPoolSnapshot {
-        cairn_models::usage::pool::provider_usage_pool(
-            &self.provider_usage_snapshots,
-            self.get_credential_store().as_ref(),
-            backend,
-            project_id,
-            chrono::Utc::now().timestamp(),
-        )
+        let now = chrono::Utc::now().timestamp();
+        match self.provider_metadata() {
+            Ok(metadata) => cairn_models::usage::pool::provider_usage_pool(
+                &self.provider_usage_snapshots,
+                metadata.as_ref(),
+                backend,
+                project_id,
+                now,
+            ),
+            Err(reason) => cairn_models::types::pool::build_provider_pool(
+                backend,
+                Vec::new(),
+                None,
+                None,
+                Some(reason),
+                now,
+            ),
+        }
     }
 
     pub async fn provider_usage_pool_with_holds(
@@ -44,15 +55,23 @@ impl Orchestrator {
                     Box::pin(async move {
                         let mut found = conn
                             .query(
-                                "SELECT resume_gate, retry_not_before, account_id IS NULL FROM provider_limit_holds
+                                "SELECT resume_gate, retry_not_before, account_id IS NULL, subject FROM provider_limit_holds
                                  WHERE backend = ?1 AND state = 'active'
-                                   AND boundary_source <> 'queue'",
+                                   AND boundary_source <> 'queue'
+                                   AND COALESCE(subject, '') NOT LIKE 'pooled_recovery:%'",
                                 (backend.as_str(),),
                             )
                             .await?;
                         let mut rows = Vec::new();
                         while let Some(row) = found.next().await? {
-                            rows.push((row.opt_text(0)?, row.opt_i64(1)?, row.opt_i64(2)? == Some(1)));
+                            rows.push((
+                                hold_reason(
+                                    row.opt_text(0)?.as_deref(),
+                                    row.opt_text(3)?.as_deref(),
+                                ),
+                                row.opt_i64(1)?.filter(|_| row.opt_text(0).ok().flatten().is_none()),
+                                row.opt_i64(2)? == Some(1),
+                            ));
                         }
                         Ok(rows)
                     })
@@ -60,12 +79,11 @@ impl Orchestrator {
                 .await;
             match read {
                 Ok(found) => {
-                    for (gate, reset, unassigned) in found {
+                    for (reason, reset, unassigned) in found {
                         legacy_authentication_required |= is_agy
                             && unassigned
-                            && hold_reason(gate.as_deref())
-                                == ProviderHoldReason::AuthenticationRequired;
-                        rows.push((gate, reset));
+                            && reason == ProviderHoldReason::AuthenticationRequired;
+                        rows.push((reason, reset));
                     }
                 }
                 Err(error) => log::warn!("Could not read provider holds: {error}"),
@@ -91,15 +109,21 @@ impl Orchestrator {
                 return None;
             }
         };
+        if hold.recovers_pooled_session() {
+            return None;
+        }
         let account = hold.account_id.as_deref().and_then(|id| {
-            self.get_credential_store()?
+            self.provider_metadata()
+                .ok()
+                .flatten()?
+                .store
                 .accounts
                 .into_iter()
                 .find(|account| account.id == id)
         });
         let resumes_at = hold.retry_not_before.filter(|_| hold.resume_gate.is_none());
         Some(JobProviderHold {
-            reason: hold_reason(hold.resume_gate.as_deref()),
+            reason: hold_reason(hold.resume_gate.as_deref(), hold.subject.as_deref()),
             resumes_at,
             rechecks_at: resumes_at.is_none().then(|| hold.next_due_at()).flatten(),
             account_label: account.as_ref().map(|account| account.label.clone()),
@@ -111,11 +135,15 @@ impl Orchestrator {
     }
 }
 
-fn hold_reason(gate: Option<&str>) -> ProviderHoldReason {
+#[doc(hidden)]
+pub fn hold_reason(gate: Option<&str>, subject: Option<&str>) -> ProviderHoldReason {
     use cairn_attention::wakes::provider_limits::{
-        RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_UNDECLARED_RESET,
+        sign_in_wait_model_ref, RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_UNDECLARED_RESET,
     };
     match gate {
+        None if subject.and_then(sign_in_wait_model_ref).is_some() => {
+            ProviderHoldReason::SignInsUnavailable
+        }
         Some(RESUME_GATE_AUTHENTICATION_REQUIRED) => ProviderHoldReason::AuthenticationRequired,
         None | Some(RESUME_GATE_UNDECLARED_RESET) => ProviderHoldReason::UsageLimit,
         Some(_) => ProviderHoldReason::OperatorCheck,
@@ -123,11 +151,9 @@ fn hold_reason(gate: Option<&str>) -> ProviderHoldReason {
 }
 
 #[doc(hidden)]
-pub fn summarize_holds(rows: &[(Option<String>, Option<i64>)]) -> Vec<ProviderHold> {
+pub fn summarize_holds(rows: &[(ProviderHoldReason, Option<i64>)]) -> Vec<ProviderHold> {
     let mut holds: Vec<ProviderHold> = Vec::new();
-    for (gate, reset) in rows {
-        let reason = hold_reason(gate.as_deref());
-        let resumes_at = reset.filter(|_| gate.is_none());
+    for &(reason, resumes_at) in rows {
         match holds.iter_mut().find(|hold| hold.reason == reason) {
             Some(hold) => {
                 hold.jobs += 1;

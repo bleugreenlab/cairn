@@ -244,14 +244,16 @@ fn refusing_orchestrator(db: Arc<LocalDb>) -> (Orchestrator, Arc<Mutex<CodexAuth
     ))
     .build();
     orch.turn_end_tails.set_inline(true);
-    let login = json!({"tokens": {
-        "id_token": "id-1",
-        "access_token": "at-1",
-        "account_id": "chatgpt-1",
-    }});
-    let auth =
-        CodexAuthState::new_for_account(&orch, &login.to_string(), Some("acct-cairn".to_string()))
-            .unwrap();
+    let auth = CodexAuthState::new(
+        &orch,
+        "acct-cairn".to_string(),
+        cairn_models::codex::tokens::CodexSessionLogin {
+            slot: cairn_models::subscription::testing::codex_slot(1, 1),
+            id_token: "id-1".to_string(),
+            access_token: "at-1".to_string(),
+            chatgpt_account_id: "chatgpt-1".to_string(),
+        },
+    );
     (orch, Arc::new(Mutex::new(auth)))
 }
 #[tokio::test(flavor = "multi_thread")]

@@ -8,6 +8,7 @@ mod launch_admission;
 pub mod live;
 #[doc(hidden)]
 pub mod matching;
+mod pooled_recovery;
 mod posts;
 #[doc(hidden)]
 pub mod provider_limits;
@@ -24,6 +25,7 @@ pub use checks::*;
 pub use child::*;
 pub use launch_admission::*;
 pub use matching::*;
+pub(crate) use pooled_recovery::*;
 pub use posts::*;
 pub use provider_limits::*;
 pub use routing::*;

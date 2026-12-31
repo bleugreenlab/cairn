@@ -610,13 +610,10 @@ async fn managed_activation_commits_once_and_a_clear_retires_old_intent_after_re
         orch.config_dir.clone(),
         cairn_core::surface_testing::surface_ports(),
     )
-    .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed));
-    let config_dir = orch.config_dir.clone();
+    .subscriptions(Arc::new(cairn_models::subscription::Unsubscribed))
+    .provider_secrets(cairn_models::subscription::ModelHost::account_secrets(&orch).unwrap());
     drop(orch);
-    let credentials = cairn_core::credentials::store::load_credential_store(&config_dir)
-        .expect("read persisted credentials")
-        .expect("the custom provider persisted its credentials");
-    let mut orch = builder.credential_store(Some(credentials)).build();
+    let mut orch = builder.build();
     orch.models_runtime = cairn_core::internal::orchestrator::models::ModelRuntime {
         complete: server.clone(),
         ..orch.models_runtime.clone()

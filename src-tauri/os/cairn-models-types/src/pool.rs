@@ -28,6 +28,7 @@ pub enum ProviderHoldReason {
     AuthenticationRequired,
     UsageLimit,
     OperatorCheck,
+    SignInsUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

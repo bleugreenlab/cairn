@@ -254,6 +254,7 @@ async fn execute_effect(
                 .execute(Workload::AgentJobs {
                     jobs: jobs.clone(),
                     cause,
+                    credential_prompt_allowed: true,
                 })
                 .await
             {

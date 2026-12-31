@@ -7,6 +7,8 @@ use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHo
 use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::{json, Value};
 
+use crate::credentials::CredentialAccess;
+
 pub(crate) const CONVERSATION: &str = "5c0e5a70-3333-4444-8555-666677778888";
 pub(crate) const QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60h50m27s.\n";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -162,6 +164,8 @@ pub(crate) struct AcpPipeHost {
     pub scripted_turns: Mutex<Vec<(String, Vec<Value>)>>,
     pub cli: Mutex<Option<String>>,
     pub unusable_keychains: Mutex<Vec<String>>,
+    pub sealed_in_a_closed_store: Mutex<Vec<String>>,
+    pub unlocks: Mutex<Vec<(String, CredentialAccess)>>,
     pub agy: Mutex<Option<UnixStream>>,
     pub stopped_pipes_close_late: Mutex<Option<Unclosed>>,
 }
@@ -241,7 +245,16 @@ impl SessionHost for AcpPipeHost {
         account_id: &str,
         home: &str,
         residence: &str,
+        access: CredentialAccess,
     ) -> Result<(), SessionError> {
+        self.unlocks
+            .lock()
+            .unwrap()
+            .push((account_id.to_string(), access));
+        let sealed = self.sealed_in_a_closed_store.lock().unwrap();
+        if access == CredentialAccess::NoPrompt && sealed.iter().any(|id| id == account_id) {
+            return Err(super::IsolatedFailure::Unavailable("the store is closed".into()).into());
+        }
         if self
             .unusable_keychains
             .lock()

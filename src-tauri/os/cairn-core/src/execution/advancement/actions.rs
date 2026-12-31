@@ -48,6 +48,7 @@ async fn hand_over_claimed_jobs(orch: &Orchestrator, jobs: Vec<Job>, cause: &str
                 cairn_workflow::runtime::Workload::AgentJobs {
                     jobs: jobs.clone(),
                     cause: cairn_workflow::effects::types::WakeCause::System,
+                    credential_prompt_allowed: false,
                 },
             )
             .await

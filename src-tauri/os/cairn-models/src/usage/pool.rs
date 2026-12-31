@@ -1,4 +1,4 @@
-use cairn_credentials::CredentialStore;
+use cairn_credentials::ProviderMetadata;
 use cairn_models_types::pool::{build_provider_pool, PoolAccountInput, ProviderPoolSnapshot};
 use cairn_models_types::usage::ProviderUsageSnapshot;
 
@@ -6,7 +6,7 @@ use super::book::UsageBook;
 
 pub fn provider_usage_pool(
     book: &UsageBook,
-    store: Option<&CredentialStore>,
+    store: Option<&ProviderMetadata>,
     backend: &str,
     project_id: Option<&str>,
     now: i64,
@@ -140,15 +140,15 @@ fn ambient_cli_input(backend: &str, snapshot: &ProviderUsageSnapshot) -> Option<
 mod tests {
     use super::*;
     use cairn_credentials::{
-        AccountHold, AccountHoldKind, AccountSource, ApiProvider, ProviderAccount,
-        ProviderAccountHealth, ProviderAuth,
+        AccountHold, AccountHoldKind, AccountSource, ApiProvider, CredentialStore, ProviderAccount,
+        ProviderAccountHealth, ProviderAuth, SecretRef,
     };
     use cairn_models_types::pool::{ProviderPoolAccountState, ProviderPoolSegmentState};
     use cairn_models_types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
     const NOW: i64 = 10_000;
 
-    fn claude_account(id: &str, held: Option<AccountHold>) -> ProviderAccount {
+    fn claude_account(id: &str, held: Option<AccountHold>) -> ProviderAccount<SecretRef> {
         ProviderAccount {
             id: id.to_string(),
             label: id.to_string(),
@@ -190,7 +190,7 @@ mod tests {
             kind: AccountHoldKind::TermsAcceptance,
             detail: "Please accept the updated Consumer Terms.".to_string(),
         };
-        let store = CredentialStore {
+        let store = ProviderMetadata::from(CredentialStore {
             user_id: "u".to_string(),
             accounts: vec![
                 claude_account("open", None),
@@ -200,7 +200,7 @@ mod tests {
             project_overrides: Default::default(),
             retired_logins: Vec::new(),
             config_dir: std::path::PathBuf::from("/test-config-root"),
-        };
+        });
 
         let pool = provider_usage_pool(&UsageBook::new(), Some(&store), "claude", None, NOW);
 
@@ -257,14 +257,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        let store = CredentialStore {
+        let store = ProviderMetadata::from(CredentialStore {
             user_id: "u".to_string(),
             accounts: Vec::new(),
             git_identities: Vec::new(),
             project_overrides: Default::default(),
             retired_logins: Vec::new(),
             config_dir: std::path::PathBuf::from("/test-config-root"),
-        };
+        });
         let pool = provider_usage_pool(&book, Some(&store), "agy", None, NOW);
         assert!(pool.accounts.is_empty());
         assert!(pool.families.is_empty());

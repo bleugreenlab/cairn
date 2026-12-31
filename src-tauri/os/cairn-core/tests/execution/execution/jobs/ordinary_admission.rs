@@ -2918,6 +2918,8 @@ pub(super) mod tests {
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: false,
+            credential_access: cairn_core::credentials::CredentialAccess::PromptAllowed,
+            login_account: None,
             job_id: "j".into(),
             project_id: "p".into(),
             run_id: "cold".into(),
@@ -3122,6 +3124,7 @@ pub(super) mod tests {
             )
             .boot_at(0)
             .warm_gc(warm_gc)
+            .provider_test_custody()
             .credential_store(credentials)
             .build(),
         );
@@ -3133,6 +3136,8 @@ pub(super) mod tests {
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: false,
+ credential_prompt_allowed: true,
+ login_account_id: None,
             request_id: "req".into(), job_id: "j".into(), run_id: "cold".into(), session_id: "s".into(), turn_id: "t".into(), execution_id: "e".into(), prompt: "queued hello".into(), reason: cairn_core::models::TurnStartReason::FollowUp,
             session_start: cairn_core_base::storage::PreparedSessionStart::New { session_id: "s".into() }, model: String::new(), agent_config: serde_json::Value::Null, output_schema: None,
             runtime_capability: serde_json::from_value(serde_json::json!({"class":"dedicated_process","lane":"lane","host_requirement":{"requirement":"resident_on","host_kind":"runner"},"claim":{"resident_process_units":1,"server_instance_key":null,"logical_stream_units":1,"estimated_memory_bytes":null},"supports_warm_reuse":true})).unwrap(),
@@ -3144,26 +3149,16 @@ pub(super) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn deferred_supply_refusal_keeps_reloaded_addressed_input() {
         let (orch, request, mut snapshot) =
-            lifecycle_fixture("ordinary-deferred-supply-context.db").await;
-        let config = tempfile::tempdir().unwrap();
-        let mut store = cairn_core::credentials::CredentialStore {
-            user_id: "test-user".into(),
-            accounts: Vec::new(),
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: config.path().to_path_buf(),
-        };
-        let account = store
+            keyless_lifecycle_fixture("ordinary-deferred-supply-context.db").await;
+        let account = orch
             .add_account(
                 cairn_core::credentials::ApiProvider::Anthropic,
                 "Managed".into(),
                 cairn_core::credentials::ProviderAuth::ClaudeProfile { oauth: None },
                 None,
-                1,
             )
+            .unwrap()
             .id;
-        orch.save_credential_store(store).unwrap();
         let input =
             serde_json::json!({"cause":"addressed","message":"original-inline-input"}).to_string();
         snapshot.resume_json = Some(input.clone());
@@ -3173,16 +3168,17 @@ pub(super) mod tests {
             .unwrap();
         let db = orch.db.clone();
         let services = orch.services.clone();
-        let credentials = orch.get_credential_store();
+        let config_dir = orch.config_dir.clone();
+        let secrets = cairn_models::subscription::ModelHost::account_secrets(&orch).unwrap();
         drop(orch);
         let orch = crate::execution::armed(
             Orchestrator::builder(
                 db,
                 services,
-                config.path().to_path_buf(),
+                config_dir,
                 cairn_core::surface_testing::surface_ports(),
             )
-            .credential_store(credentials)
+            .provider_secrets(secrets)
             .boot_at(0)
             .build(),
         );
@@ -3826,18 +3822,14 @@ pub(super) mod tests {
             ..Default::default()
         })
         .unwrap();
-        orch.edit_account_store(|store| {
-            store.add_account(
-                cairn_core::credentials::ApiProvider::Anthropic,
-                "Fixture".into(),
-                cairn_core::credentials::ProviderAuth::ApiKey {
-                    value: "sk-ant-hold-fixture".into(),
-                },
-                None,
-                1,
-            );
-            Ok(())
-        })
+        orch.add_account(
+            cairn_core::credentials::ApiProvider::Anthropic,
+            "Fixture".into(),
+            cairn_core::credentials::ProviderAuth::ApiKey {
+                value: "sk-ant-hold-fixture".into(),
+            },
+            None,
+        )
         .unwrap();
         assert!(orch.set_executor(Arc::new(StartReadyJobs)).is_ok());
         orch.run_bearers.mark_callback_socket_live();
@@ -4247,11 +4239,11 @@ pub(super) mod tests {
                 }
                 "another-account" => {
                     let second = add_max(&orch, "Second");
-                    orch.edit_account_store(|store| {
-                        for account in &mut store.accounts {
+                    orch.edit_provider_metadata(|metadata| {
+                        for account in &mut metadata.accounts {
                             account.sort_order = i32::from(account.id != second);
                         }
-                        Ok(())
+                        Ok(((), true))
                     })
                     .unwrap();
                     let at = chrono::Utc::now().timestamp();
@@ -6271,6 +6263,8 @@ pub(super) mod tests {
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: false,
+            credential_access: cairn_core::credentials::CredentialAccess::PromptAllowed,
+            login_account: None,
             job_id: "j".into(),
             project_id: "p".into(),
             run_id: "cold".into(),
@@ -6410,6 +6404,42 @@ pub(super) mod tests {
                     "cold"
                 );
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stateless_launch_forgets_only_a_removed_login_account() {
+        cairn_core::security::secret_store::open_for_test();
+        for removed in [false, true] {
+            let (orch, starts, _backend) = held_launch_fixture(
+                &format!("stateless-login-account-{removed}.db"),
+                "openrouter",
+            )
+            .await;
+            std::fs::create_dir_all(&orch.config_dir).unwrap();
+            let key = |label: &str| {
+                orch.add_account(
+                    cairn_core::credentials::ApiProvider::OpenRouter,
+                    label.into(),
+                    cairn_core::credentials::ProviderAuth::ApiKey {
+                        value: format!("{label}-key"),
+                    },
+                    None,
+                )
+                .unwrap()
+                .id
+            };
+            let waited_for = key("Waited");
+            key("Other");
+            if removed {
+                orch.remove_account(&waited_for).unwrap();
+            }
+            orch.mark_startup_recovery_ready();
+            let mut prepared = stateless_prepared(&orch);
+            prepared.login_account = Some(waited_for.clone());
+            let started_now = super::enqueue_or_start(&orch, &mut prepared, None);
+            assert_eq!(started(&starts), 1, "{started_now:?}");
+            assert_eq!(prepared.login_account, (!removed).then_some(waited_for));
         }
     }
 
@@ -6881,17 +6911,14 @@ pub(super) mod tests {
 
     #[test]
     fn prepared_human_metadata_does_not_erase_rehydrated_credentials() {
+        let slot = |n| cairn_models::subscription::testing::codex_slot(n, 1).slot_ref;
         let mut identity = cairn_core_base::identity::UserIdentity {
             user_id: "credential-owner".into(),
             email: "credential@example.com".into(),
             name: "Credential Owner".into(),
-            claude_auth: Some(cairn_core::credentials::ClaudeAuth::ApiKey(
-                "anthropic-secret".into(),
-            )),
-            codex_auth: Some(cairn_core::credentials::CodexAuth::ApiKey(
-                "openai-secret".into(),
-            )),
-            github_token: Some("github-secret".into()),
+            claude_auth: Some(cairn_core::credentials::ClaudeAuth::ApiKey(slot(1))),
+            codex_auth: Some(cairn_core::credentials::CodexAuth::ApiKey(slot(2))),
+            github_token: Some(slot(3)),
         };
 
         apply_prepared_identity_metadata(
@@ -6908,13 +6935,13 @@ pub(super) mod tests {
         assert_eq!(identity.name, "Request User");
         assert!(matches!(
             identity.claude_auth,
-            Some(cairn_core::credentials::ClaudeAuth::ApiKey(ref token)) if token == "anthropic-secret"
+            Some(cairn_core::credentials::ClaudeAuth::ApiKey(ref held)) if *held == slot(1)
         ));
         assert!(matches!(
             identity.codex_auth,
-            Some(cairn_core::credentials::CodexAuth::ApiKey(ref token)) if token == "openai-secret"
+            Some(cairn_core::credentials::CodexAuth::ApiKey(ref held)) if *held == slot(2)
         ));
-        assert_eq!(identity.github_token.as_deref(), Some("github-secret"));
+        assert_eq!(identity.github_token, Some(slot(3)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7313,6 +7340,8 @@ pub(super) mod tests {
 
         let attempt = cairn_core::internal::backends::start_attempt::StartAttempt {
             input_unconfirmed: None,
+            login_unavailable: false,
+            unavailable_account: None,
             input_refused: false,
             phase: cairn_core::internal::backends::start_attempt::StartPhase::Handshake,
             handshake_started_at: Some(chrono::Utc::now().timestamp()),
@@ -7382,6 +7411,8 @@ pub(super) mod tests {
         let hold = go_offline(&orch).await;
         let attempt = cairn_core::internal::backends::start_attempt::StartAttempt {
             input_unconfirmed: None,
+            login_unavailable: false,
+            unavailable_account: None,
             input_refused: false,
             phase: cairn_core::internal::backends::start_attempt::StartPhase::Handshake,
             handshake_started_at: Some(chrono::Utc::now().timestamp()),
@@ -7487,8 +7518,10 @@ pub(super) mod tests {
         orch.record_account_health(&account.id, windows.clone(), None)
             .unwrap();
         let health = |orch: &Orchestrator| {
-            orch.get_credential_store()
+            orch.provider_metadata()
                 .unwrap()
+                .unwrap()
+                .store
                 .accounts
                 .into_iter()
                 .find(|candidate| candidate.id == account.id)
@@ -7564,24 +7597,23 @@ pub(super) mod tests {
         );
     }
 
-    fn codex_subscription(account: Option<&str>) -> String {
+    fn codex_subscription(account: &str) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         let exp = chrono::Utc::now().timestamp() + 3600;
-        let mut tokens = serde_json::json!({
+        serde_json::json!({ "tokens": {
             "id_token": "id-live",
             "access_token": format!(
                 "e30.{}.at-live",
                 URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string())
             ),
-        });
-        if let Some(account) = account {
-            tokens["account_id"] = account.into();
-        }
-        serde_json::json!({ "tokens": tokens }).to_string()
+            "account_id": account,
+        }})
+        .to_string()
     }
 
     async fn codex_route_fixture(name: &str, token: &str) -> Orchestrator {
+        cairn_core::security::secret_store::open_for_test();
         let (mut orch, _, _) = keyless_lifecycle_fixture(name).await;
         orch.startup_readiness = cairn_core::internal::orchestrator::StartupReadiness::pending();
         orch.db
@@ -7625,6 +7657,8 @@ pub(super) mod tests {
                 launch_branch: None,
                 resume_json: None,
                 initial_input_is_operator: false,
+                credential_access: cairn_core::credentials::CredentialAccess::PromptAllowed,
+                login_account: None,
                 job_id: "j".into(),
                 project_id: "p".into(),
                 run_id: "cold".into(),
@@ -7725,22 +7759,31 @@ pub(super) mod tests {
         .unwrap()
     }
 
-    fn codex_pool_key(orch: &Orchestrator, token: &str) -> String {
+    fn codex_pool_key(orch: &Orchestrator, account_id: &str) -> String {
         cairn_core::internal::backends::codex::placement::pool_key(
             orch,
-            &cairn_core::credentials::CodexAuth::OAuthToken(token.to_string()),
+            &cairn_core::credentials::CodexAuth::ManagedLogin {
+                account_id: account_id.to_string(),
+            },
+            cairn_core::credentials::CredentialAccess::PromptAllowed,
         )
+        .unwrap()
+    }
+
+    async fn session_pool_key(orch: &Orchestrator) -> String {
+        let account = text(orch, "SELECT account_id FROM sessions WHERE id='s'").await;
+        codex_pool_key(orch, &account)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_codex_launch_on_a_named_account_with_a_live_socket_is_admitted_pooled() {
-        let token = codex_subscription(Some("chatgpt-pool"));
+        let token = codex_subscription("chatgpt-pool");
         let orch = codex_route_fixture("codex-route-pooled.db", &token).await;
         orch.run_bearers.mark_callback_socket_live();
 
         enqueue_codex(&orch).await;
 
-        let key = codex_pool_key(&orch, &token);
+        let key = session_pool_key(&orch).await;
         assert_eq!(
             recorded_route(&orch).await,
             RecordedRoute {
@@ -7757,37 +7800,22 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_codex_launch_that_cannot_pool_is_admitted_dedicated_with_its_reason() {
-        for (name, account, socket_live, host, reason) in [
-            (
-                "codex-route-no-socket.db",
-                Some("chatgpt-pool"),
-                false,
-                None,
-                "no_lineage_socket",
-            ),
-            (
-                "codex-route-unknown-auth.db",
-                None,
-                true,
-                None,
-                "unknown_auth",
-            ),
+        for (name, socket_live, host, reason) in [
+            ("codex-route-no-socket.db", false, None, "no_lineage_socket"),
             (
                 "codex-route-windows.db",
-                Some("chatgpt-pool"),
                 true,
                 Some((false, true)),
                 "windows",
             ),
             (
                 "codex-route-executor.db",
-                Some("chatgpt-pool"),
                 true,
                 Some((true, false)),
                 "executor_placed",
             ),
         ] {
-            let orch = codex_route_fixture(name, &codex_subscription(account)).await;
+            let orch = codex_route_fixture(name, &codex_subscription("chatgpt-pool")).await;
             if socket_live {
                 orch.run_bearers.mark_callback_socket_live();
             }
@@ -7819,11 +7847,11 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_readmitted_codex_launch_records_each_new_route_in_its_place() {
-        let token = codex_subscription(Some("chatgpt-pool"));
+        let token = codex_subscription("chatgpt-pool");
         let mut orch = codex_route_fixture("codex-route-readmitted.db", &token).await;
         orch.run_bearers.mark_callback_socket_live();
         enqueue_codex(&orch).await;
-        let key = codex_pool_key(&orch, &token);
+        let key = session_pool_key(&orch).await;
         let admitted = recorded_route(&orch).await;
         assert_eq!(admitted.route.as_deref(), Some("pooled"));
         assert_eq!(admitted.key.as_deref(), Some(key.as_str()));
@@ -7869,7 +7897,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_readmission_racing_the_enqueue_keeps_its_route() {
-        let token = codex_subscription(Some("chatgpt-pool"));
+        let token = codex_subscription("chatgpt-pool");
         let orch = codex_route_fixture("codex-route-race.db", &token).await;
         orch.run_bearers.mark_callback_socket_live();
         exclusive_ddl(&orch, "CREATE TABLE first_route(route TEXT, reason TEXT)").await;
@@ -7909,7 +7937,7 @@ pub(super) mod tests {
 
     #[derive(Clone)]
     struct SeenStart {
-        identity: Option<cairn_core_base::identity::UserIdentity>,
+        identity: Option<cairn_core_base::identity::RuntimeIdentity>,
         session_start: String,
     }
 
@@ -8048,7 +8076,7 @@ pub(super) mod tests {
         .unwrap()
     }
 
-    fn auth_of(identity: &Option<cairn_core_base::identity::UserIdentity>) -> String {
+    fn auth_of(identity: &Option<cairn_core_base::identity::RuntimeIdentity>) -> String {
         let identity = identity.as_ref().expect("the backend received an identity");
         format!("{:?} {:?}", identity.claude_auth, identity.codex_auth)
     }
@@ -8270,8 +8298,11 @@ pub(super) mod tests {
         assert!(no_supply_hold(&orch).await);
         let seen = seen.lock().unwrap().clone();
         assert!(matches!(
-            seen[0].identity.as_ref().and_then(|identity| identity.claude_auth.as_ref()),
-            Some(cairn_core::credentials::ClaudeAuth::ApiKey(key)) if key == "sk-ant-reroute"
+            seen[0]
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.claude_auth.as_ref()),
+            Some(cairn_core::credentials::ClaudeAuth::ApiKey(_))
         ));
         assert_eq!(
             pins(&orch).await,
@@ -8335,8 +8366,8 @@ pub(super) mod tests {
         name: &str,
         socket_live: bool,
         replacement: cairn_core::credentials::ProviderAuth,
-    ) -> (Orchestrator, String, String, String) {
-        let token = codex_subscription(Some("chatgpt-pool"));
+    ) -> (Orchestrator, String, String) {
+        let token = codex_subscription("chatgpt-pool");
         let orch = codex_route_fixture(name, &token).await;
         if socket_live {
             orch.run_bearers.mark_callback_socket_live();
@@ -8353,21 +8384,20 @@ pub(super) mod tests {
             .unwrap()
             .id;
         orch.remove_account(&gone).unwrap();
-        (orch, token, gone, other)
+        (orch, gone, other)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pooled_codex_launch_whose_account_left_is_readmitted_on_the_new_shard() {
-        let other_token = codex_subscription(Some("chatgpt-other"));
-        let (orch, token, _gone, other) = codex_account_gone_after_enqueue(
+        let (orch, gone, other) = codex_account_gone_after_enqueue(
             "reroute-codex-pooled.db",
             true,
             cairn_core::credentials::ProviderAuth::OAuthToken {
-                value: other_token.clone(),
+                value: codex_subscription("chatgpt-other"),
             },
         )
         .await;
-        let old_key = codex_pool_key(&orch, &token);
+        let old_key = codex_pool_key(&orch, &gone);
         let admitted = recorded_route(&orch).await;
         assert_eq!(admitted.key, Some(old_key.clone()));
         let (seen, _backend) = record_identities(&orch, "Codex");
@@ -8383,7 +8413,7 @@ pub(super) mod tests {
             "re-admitted, not started"
         );
 
-        let new_key = codex_pool_key(&orch, &other_token);
+        let new_key = codex_pool_key(&orch, &other);
         assert_eq!(
             recorded_route(&orch).await,
             RecordedRoute {
@@ -8396,7 +8426,10 @@ pub(super) mod tests {
                 enqueue_seq: admitted.enqueue_seq,
             }
         );
-        assert_eq!(pins(&orch).await, (Some(other.clone()), Some(other)));
+        assert_eq!(
+            pins(&orch).await,
+            (Some(other.clone()), Some(other.clone()))
+        );
         assert!(no_supply_hold(&orch).await);
         assert_ne!(
             orch.codex_pool.reserve_slot(&old_key).server_id(),
@@ -8417,7 +8450,7 @@ pub(super) mod tests {
         assert_eq!(seen.len(), 1);
         assert!(matches!(
             seen[0].identity.as_ref().and_then(|identity| identity.codex_auth.as_ref()),
-            Some(cairn_core::credentials::CodexAuth::OAuthToken(token)) if *token == other_token
+            Some(cairn_core::credentials::CodexAuth::ManagedLogin { account_id }) if *account_id == other
         ));
         assert_eq!(
             recorded_route(&orch).await.claim_key,
@@ -8474,7 +8507,7 @@ pub(super) mod tests {
         use cairn_core::internal::orchestrator::wakes::{self};
         use cairn_models::managed::{codex::CODEX, testing::installed_release};
 
-        let token = codex_subscription(Some("chatgpt-pool"));
+        let token = codex_subscription("chatgpt-pool");
         let mut orch = codex_route_fixture("codex-gated-initial.db", &token).await;
         let root = tempfile::tempdir().unwrap();
         let mut runtime = orch.models_runtime().clone();
@@ -8589,7 +8622,7 @@ pub(super) mod tests {
     }
 
     async fn codex_resume_fixture(name: &str) -> (Orchestrator, String) {
-        let token = codex_subscription(Some("chatgpt-pool"));
+        let token = codex_subscription("chatgpt-pool");
         let mut orch = codex_route_fixture(name, &token).await;
         let mut runtime = orch.models_runtime().clone();
         runtime.host = Arc::new(cairn_core::internal::orchestrator::models::testing::InertHost);
@@ -8611,7 +8644,7 @@ pub(super) mod tests {
             },
         )
         .await;
-        let key = codex_pool_key(&orch, &token);
+        let key = session_pool_key(&orch).await;
         assert_eq!(
             recorded_route(&orch).await.claim_key.as_deref(),
             Some(key.as_str())
@@ -8828,7 +8861,7 @@ pub(super) mod tests {
         use cairn_core::internal::orchestrator::wakes::release_on_supply_change;
         let (orch, key) = codex_resume_fixture("codex-resume-wrong-credential.db").await;
         seed_builder_execution_snapshot(&orch).await;
-        let other_key = codex_pool_key(&orch, &codex_subscription(Some("chatgpt-other")));
+        let other_key = codex_pool_key(&orch, "acc-other");
         assert_ne!(key, other_key);
         let (owner, _stream, _) = recording_server_on(&orch.codex_pool, &other_key);
         let (attached, _) = owner
@@ -8938,7 +8971,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_codex_launch_whose_last_subscription_left_starts_on_the_api_key() {
-        let (orch, _, gone, _) = codex_account_gone_after_enqueue(
+        let (orch, gone, _) = codex_account_gone_after_enqueue(
             "reroute-codex-api-key.db",
             false,
             cairn_core::credentials::ProviderAuth::ApiKey {
@@ -8952,8 +8985,11 @@ pub(super) mod tests {
 
         let seen = seen.lock().unwrap().clone();
         assert!(matches!(
-            seen[0].identity.as_ref().and_then(|identity| identity.codex_auth.as_ref()),
-            Some(cairn_core::credentials::CodexAuth::ApiKey(key)) if key == "sk-openai-reroute"
+            seen[0]
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.codex_auth.as_ref()),
+            Some(cairn_core::credentials::CodexAuth::ApiKey(_))
         ));
         assert_eq!(pins(&orch).await, (Some(gone.clone()), Some(gone)));
         assert!(no_supply_hold(&orch).await);

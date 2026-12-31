@@ -7,7 +7,7 @@ use super::Orchestrator;
 use crate::backends::agy::{collect_agy_usage_snapshot, AGY_BACKEND_KEY};
 use crate::backends::opencode::collect_opencode_usage_snapshot;
 use crate::backends::openrouter::collect_openrouter_usage_snapshot;
-use crate::credentials::RoutedProvider;
+use crate::credentials::{CredentialAccess, RoutedProvider};
 
 // WHY: the Claude PTY probe and the Codex app-server handshake can both hang, and
 // without a backstop the caller never hears back.
@@ -112,6 +112,7 @@ impl Orchestrator {
                     orch.refresh_provider_usage(
                         AGY_BACKEND_KEY,
                         UsageRefreshTarget::Pool { project_id: None },
+                        CredentialAccess::NoPrompt,
                     )
                     .await;
                 }
@@ -162,6 +163,7 @@ impl Orchestrator {
         &self,
         backend: &str,
         target: UsageRefreshTarget<'_>,
+        access: CredentialAccess,
     ) -> Vec<UsageRefresh> {
         let accounts: Vec<Option<String>> = match target {
             UsageRefreshTarget::Account(account_id) => vec![account_id.map(ToString::to_string)],
@@ -175,9 +177,9 @@ impl Orchestrator {
 
         if backend == "openrouter" || backend == "opencode-go" {
             let snapshot = if backend == "openrouter" {
-                collect_openrouter_usage_snapshot(self).await
+                collect_openrouter_usage_snapshot(self, access).await
             } else {
-                collect_opencode_usage_snapshot(self).await
+                collect_opencode_usage_snapshot(self, access).await
             };
             let account_id = accounts.into_iter().next().flatten();
             self.store_provider_account_usage_snapshot(account_id.clone(), snapshot.clone());
@@ -217,7 +219,7 @@ impl Orchestrator {
 
         let deadline = tokio::time::Instant::now() + USAGE_REFRESH_TIMEOUT;
         let refreshes = accounts.into_iter().map(|account_id| {
-            self.refresh_subscription_account(provider, account_id, deadline, None)
+            self.refresh_subscription_account(provider, account_id, deadline, None, access)
         });
         futures_util::future::join_all(refreshes).await
     }
@@ -236,6 +238,7 @@ impl Orchestrator {
                             Some(id.to_string()),
                             tokio::time::Instant::now() + USAGE_REFRESH_TIMEOUT,
                             Some(instant),
+                            CredentialAccess::NoPrompt,
                         )
                         .await
                     }
@@ -330,6 +333,7 @@ impl Orchestrator {
         account_id: Option<String>,
         deadline: tokio::time::Instant,
         newer_than: Option<i64>,
+        access: CredentialAccess,
     ) -> UsageRefresh {
         let backend = provider.backend();
         let account_id = account_id.or_else(|| {
@@ -340,7 +344,10 @@ impl Orchestrator {
                 .map(|account| account.account_id)
         });
         let Some(account_id) = account_id else {
-            let snapshot = self.subscriptions.probe_usage(self, provider, None).0;
+            let snapshot = self
+                .subscriptions
+                .probe_usage(self, provider, None, access)
+                .0;
             self.store_provider_account_usage_snapshot(None, snapshot.clone());
             return UsageRefresh {
                 account_id: None,
@@ -406,7 +413,7 @@ impl Orchestrator {
                 parse_usage_output, run_isolated_operation, IsolatedFailure, IsolatedOperation,
             };
 
-            let probe = run_isolated_operation(self, &account_id, IsolatedOperation::Usage);
+            let probe = run_isolated_operation(self, &account_id, IsolatedOperation::Usage, access);
             let probed = tokio::time::timeout_at(deadline, probe).await;
             let unusable = matches!(&probed, Ok(Err(IsolatedFailure::KeychainUnusable)));
             let mut snapshot = match probed {
@@ -455,7 +462,7 @@ impl Orchestrator {
         let probe = tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
             orch.subscriptions
-                .probe_usage(&orch, provider, Some(&probe_account))
+                .probe_usage(&orch, provider, Some(&probe_account), access)
         });
         let (snapshot, generation) = match tokio::time::timeout_at(deadline, probe).await {
             Ok(Ok(measured)) => measured,
@@ -498,7 +505,10 @@ impl Orchestrator {
         newer_than: Option<i64>,
     ) -> Option<(i64, ProviderUsageSnapshot)> {
         let health = self
-            .get_credential_store()?
+            .provider_metadata()
+            .ok()
+            .flatten()?
+            .store
             .accounts
             .into_iter()
             .find(|account| account.id == account_id)?
@@ -523,7 +533,10 @@ impl Orchestrator {
         self.provider_usage_snapshots
             .get(backend, Some(account_id))
             .or_else(|| {
-                self.get_credential_store()?
+                self.provider_metadata()
+                    .ok()
+                    .flatten()?
+                    .store
                     .accounts
                     .into_iter()
                     .find(|account| account.id == account_id)?
@@ -575,16 +588,12 @@ pub mod testing {
             SearchIndex::open_or_create(root.join(format!("search-{}", uuid::Uuid::new_v4())))
                 .unwrap(),
         );
-        let credentials = crate::credentials::store::load_credential_store(&config_dir)
-            .ok()
-            .flatten();
         OrchestratorBuilder::new(
             Arc::new(DbState::new(Arc::new(db), search)),
             Arc::new(TestServicesBuilder::new().build()),
             config_dir,
             crate::surface_testing::surface_ports(),
         )
-        .credential_store(credentials)
         .subscriptions(Arc::new(homes.clone()))
         .build()
     }
@@ -627,8 +636,10 @@ pub mod testing {
     }
 
     pub fn health_windows(orch: &Orchestrator, id: &str) -> Vec<ProviderUsageWindow> {
-        orch.get_credential_store()
+        orch.provider_metadata()
             .unwrap()
+            .unwrap()
+            .store
             .accounts
             .into_iter()
             .find(|account| account.id == id)
@@ -652,12 +663,20 @@ mod tests {
         let orch = orchestrator_at(&root, &homes).await;
         let id = managed_claude(&orch);
         homes.script_usage(measured(42.0), None);
-        orch.refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
-            .await;
+        orch.refresh_provider_usage(
+            "claude",
+            UsageRefreshTarget::Account(Some(&id)),
+            CredentialAccess::NoPrompt,
+        )
+        .await;
         assert_eq!(homes.probe_count(), 1);
 
         let again = orch
-            .refresh_provider_usage("claude", UsageRefreshTarget::Pool { project_id: None })
+            .refresh_provider_usage(
+                "claude",
+                UsageRefreshTarget::Pool { project_id: None },
+                CredentialAccess::NoPrompt,
+            )
             .await;
         assert_eq!(homes.probe_count(), 1, "the floor held");
         assert!(matches!(
@@ -673,20 +692,26 @@ mod tests {
         let orch = orchestrator_at(&root, &homes).await;
         let id = managed_claude(&orch);
         let now = chrono::Utc::now().timestamp();
-        let mut store = orch.get_credential_store().unwrap();
-        store.accounts[0].health = Some(crate::credentials::ProviderAccountHealth {
-            windows: measured(42.0).windows,
-            captured_at: now,
-            windows_captured_at: Some(now - 3_600),
-            ..Default::default()
-        });
-        orch.save_credential_store(store).unwrap();
+        orch.edit_provider_metadata(|metadata| {
+            metadata.accounts[0].health = Some(crate::credentials::ProviderAccountHealth {
+                windows: measured(42.0).windows,
+                captured_at: now,
+                windows_captured_at: Some(now - 3_600),
+                ..Default::default()
+            });
+            Ok(((), true))
+        })
+        .unwrap();
         homes.script_usage(measured(42.0), None);
 
-        orch.refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
-            .await;
+        orch.refresh_provider_usage(
+            "claude",
+            UsageRefreshTarget::Account(Some(&id)),
+            CredentialAccess::NoPrompt,
+        )
+        .await;
         assert_eq!(homes.probe_count(), 1);
-        let health = orch.get_credential_store().unwrap().accounts[0]
+        let health = orch.provider_metadata().unwrap().unwrap().accounts[0]
             .health
             .clone()
             .unwrap();
@@ -707,7 +732,11 @@ mod tests {
         .expect("free");
 
         let refreshed = orch
-            .refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
+            .refresh_provider_usage(
+                "claude",
+                UsageRefreshTarget::Account(Some(&id)),
+                CredentialAccess::NoPrompt,
+            )
             .await;
         assert_eq!(refreshed[0].measurement, UsageMeasurement::AlreadyMeasuring);
         assert_eq!(homes.probe_count(), 0);
@@ -722,9 +751,51 @@ mod tests {
         homes.set_generation(Some("generation-after".to_string()));
 
         let refreshed = orch
-            .refresh_provider_usage("claude", UsageRefreshTarget::Account(Some(&id)))
+            .refresh_provider_usage(
+                "claude",
+                UsageRefreshTarget::Account(Some(&id)),
+                CredentialAccess::NoPrompt,
+            )
             .await;
         assert_eq!(refreshed[0].measurement, UsageMeasurement::Discarded);
         assert!(health_windows(&orch, &id).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_requested_check_may_prompt_for_the_login() {
+        let root = tempfile::tempdir().unwrap().keep();
+        let homes = TempHomes::new(root.join("homes"));
+        let orch = orchestrator_at(&root, &homes).await;
+        let id = managed_claude(&orch);
+
+        orch.capture_claude_usage_after_launch(id.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while homes.probe_count() == 0 {
+            assert!(std::time::Instant::now() < deadline, "no capture ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for access in [CredentialAccess::PromptAllowed, CredentialAccess::NoPrompt] {
+            loop {
+                let refreshed = orch
+                    .refresh_provider_usage(
+                        "claude",
+                        UsageRefreshTarget::Account(Some(&id)),
+                        access,
+                    )
+                    .await;
+                if refreshed[0].measurement != UsageMeasurement::AlreadyMeasuring {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(
+            homes.probed_with(),
+            [
+                CredentialAccess::NoPrompt,
+                CredentialAccess::PromptAllowed,
+                CredentialAccess::NoPrompt,
+            ]
+        );
     }
 }

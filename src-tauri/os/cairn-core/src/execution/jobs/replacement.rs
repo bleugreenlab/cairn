@@ -976,6 +976,7 @@ pub(crate) fn recorded_open_config(
             mcp: settings.mcp,
             mcp_bearer: Some(bearer),
             identity: Some(settings.identity),
+            credential_access: crate::credentials::CredentialAccess::PromptAllowed,
             one_shot_prompt,
             prompt_profile: Default::default(),
             system_prompt_content: None,
@@ -995,7 +996,7 @@ pub(crate) struct RecordedSettings {
     pub(crate) max_thinking_tokens: Option<i32>,
     pub(crate) service_tier: Option<String>,
     pub(crate) permissions: crate::backends::AgentPermissions,
-    pub(crate) identity: cairn_core_base::identity::UserIdentity,
+    pub(crate) identity: cairn_core_base::identity::RuntimeIdentity,
     pub(crate) mcp: cairn_models::session::mcp::McpServer,
     home_uri: String,
 }

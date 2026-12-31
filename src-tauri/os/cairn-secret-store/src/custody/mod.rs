@@ -48,6 +48,11 @@ pub trait KeyCustody: Send + Sync {
 
     fn load(&self) -> KeyRead;
 
+    // WHY: a holder answers here only if the read can never put a prompt in front of a person.
+    fn load_without_prompting(&self) -> Option<KeyRead> {
+        None
+    }
+
     fn create(&self, dek: &Dek) -> Result<(), String>;
 
     fn destroy(&self) -> Result<(), String> {

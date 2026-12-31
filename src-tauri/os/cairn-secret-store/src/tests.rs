@@ -133,6 +133,148 @@ fn rotation_keeps_the_ref_and_recreation_mints_a_new_one() {
 }
 
 #[test]
+fn a_conditional_delete_removes_only_the_exact_version_it_names() {
+    let home = tempfile::tempdir().unwrap();
+    let store = ready(home.path(), Arc::new(MemoryCustody::new()));
+    let at = locator("linear", "LINEAR_API_KEY");
+    let group = "mcp/linear";
+    let first = store.put(write(at.clone(), VALUE), &[group]).unwrap();
+    let rotated = store
+        .put(write(at.clone(), "lin_api_rotated_9Xc4Vb7Nm2Qw"), &[group])
+        .unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    assert!(!store
+        .delete_if(&at, &[group], &Expected::from(&first))
+        .unwrap());
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+
+    let counter = || store.group_generation(group).unwrap().unwrap().counter;
+    let signed_in = counter();
+    assert!(store
+        .delete_if(&at, &[group], &Expected::from(&rotated))
+        .unwrap());
+    assert_eq!(store.lookup(&at).unwrap(), None);
+    assert_eq!(counter(), signed_in + 1);
+
+    let recreated = store.put(write(at.clone(), VALUE), &[]).unwrap();
+    assert_eq!(recreated.generation, first.generation);
+    assert!(!store.delete_if(&at, &[], &Expected::from(&first)).unwrap());
+    assert_eq!(store.lookup(&at).unwrap(), Some(recreated));
+}
+
+struct Unretired;
+
+impl LegacySource for Unretired {
+    fn name(&self) -> &'static str {
+        "the unretired file"
+    }
+
+    fn families(&self) -> &'static [Family] {
+        &[Family::Mcp]
+    }
+
+    fn list(&self) -> Result<Listing, Unavailable> {
+        Ok(Listing::Entries(vec![LegacyEntry {
+            id: "linear".into(),
+            label: "linear".into(),
+            targets: vec![Target::Slot(locator("linear", "KEY"))],
+            unresolved: None,
+        }]))
+    }
+
+    fn read(&self, _entry: &LegacyEntry) -> LegacyRead {
+        LegacyRead::Value {
+            slots: vec![write(locator("linear", "KEY"), VALUE)],
+            groups: Vec::new(),
+        }
+    }
+
+    fn retire(&self, moved: &[Moved]) -> Vec<Result<(), String>> {
+        moved
+            .iter()
+            .map(|_| Err("it could not be rewritten".into()))
+            .collect()
+    }
+}
+
+impl MigrationObserver for Unretired {
+    fn sealing(&self, _write: &SlotWrite) {}
+}
+
+#[test]
+fn a_conditional_delete_is_not_undone_by_an_original_that_remains() {
+    let home = tempfile::tempdir().unwrap();
+    let custody = Arc::new(MemoryCustody::new());
+    let at = locator("linear", "KEY");
+    let migrated = || {
+        let store = ready(home.path(), custody.clone());
+        store
+            .migrate(&BrokerKey::new(), &Unretired, false, &Unretired)
+            .unwrap();
+        store
+    };
+    let store = migrated();
+    let moved = store.lookup(&at).unwrap().expect("the original moved");
+    assert!(store.delete_if(&at, &[], &Expected::from(&moved)).unwrap());
+    assert_eq!(migrated().lookup(&at).unwrap(), None);
+}
+
+#[test]
+fn a_replacement_preflight_tells_superseded_from_unavailable_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let custody = Arc::new(MemoryCustody::new());
+    let store = ready(home.path(), custody.clone());
+    let at = locator("linear", "LINEAR_API_KEY");
+    let first = Expected::from(&store.put(write(at.clone(), VALUE), &[]).unwrap());
+    let held = Expected::from(&store.put(write(at.clone(), VALUE), &[]).unwrap());
+    let before = std::fs::read_to_string(store.path()).unwrap();
+    let entries = || std::fs::read_dir(home.path()).unwrap().count();
+    let files = entries();
+
+    assert!(store.ready_to_replace(&at, &held).unwrap());
+    assert!(!store.ready_to_replace(&at, &first).unwrap());
+    assert_eq!(std::fs::read_to_string(store.path()).unwrap(), before);
+    assert_eq!(entries(), files, "the staged file is gone");
+
+    custody.stall();
+    let locked = SealedFileStore::open(home.path(), custody.clone(), QUICK);
+    assert!(matches!(
+        locked.ready_to_replace(&at, &held),
+        Err(StoreError::Unavailable(_))
+    ));
+    custody.release();
+
+    edit_store_file(&store.path(), "damaged");
+    assert!(matches!(
+        store.ready_to_replace(&at, &held),
+        Err(StoreError::Unavailable(_))
+    ));
+    edit_store_file(&store.path(), &before);
+    assert!(store.ready_to_replace(&at, &held).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_preflight_fails_when_the_home_cannot_take_a_new_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = ready(home.path(), Arc::new(MemoryCustody::new()));
+    let at = locator("linear", "LINEAR_API_KEY");
+    let held = Expected::from(&store.put(write(at.clone(), VALUE), &[]).unwrap());
+    let allow = |mode| {
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    allow(0o555);
+    let refused = store.ready_to_replace(&at, &held);
+    let readable = plaintext(&store, &held.slot_ref);
+    allow(0o755);
+    assert!(matches!(refused, Err(StoreError::Write(_))), "{refused:?}");
+    assert_eq!(readable.unwrap().as_deref(), Some(VALUE));
+    assert!(store.ready_to_replace(&at, &held).unwrap());
+}
+
+#[test]
 fn minted_refs_are_identity_credential_refs() {
     let minted = SecretRef::mint();
     assert!(minted.as_str().starts_with("secret-store/sl_"));
@@ -535,6 +677,11 @@ fn health_changes_reach_the_listener() {
     until(|| calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     assert!(store.health().unwrap().released_at.is_some());
 }
+
+#[cfg(unix)]
+mod reopen;
+
+mod access;
 
 #[cfg(unix)]
 mod key_file {

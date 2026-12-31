@@ -19,21 +19,24 @@ fn agy_source_refused(
     if hold.resume_gate.as_deref() != Some(RESUME_GATE_UNDECLARED_RESET) {
         return false;
     }
-    !orch.get_credential_store().is_some_and(|store| {
-        store.routed_account_is_available(
-            crate::credentials::RoutedProvider::Agy,
-            project_id,
-            source,
-            model,
-            now,
-        ) && store.accounts.iter().any(|account| {
-            account.id == source
-                && account
-                    .health
-                    .as_ref()
-                    .is_some_and(|health| newer_positive_quota(health, hold.created_at, model, now))
+    !orch
+        .provider_metadata()
+        .ok()
+        .flatten()
+        .is_some_and(|store| {
+            store.routed_account_is_available(
+                crate::credentials::RoutedProvider::Agy,
+                project_id,
+                source,
+                model,
+                now,
+            ) && store.accounts.iter().any(|account| {
+                account.id == source
+                    && account.health.as_ref().is_some_and(|health| {
+                        newer_positive_quota(health, hold.created_at, model, now)
+                    })
+            })
         })
-    })
 }
 
 fn newer_positive_quota(
@@ -82,6 +85,66 @@ pub async fn agy_successor_source_refused(
     Ok(hold.is_some_and(|hold| agy_source_refused(orch, &hold, project_id, model, source, now)))
 }
 
+async fn sign_ins_unreadable(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    hold: &ProviderLimitHold,
+    now: i64,
+) -> Result<bool, String> {
+    let waits = hold.waits_for_sign_ins() || hold.recovers_pooled_session();
+    let account = db
+        .query_opt(
+            "SELECT s.account_id FROM jobs j JOIN sessions s ON s.id = j.current_session_id
+              WHERE j.id = ?1",
+            (hold.job_id.clone(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let account = hold.login_account_id.clone().or(account);
+    let (probe, backend) = (orch.clone(), hold.backend.clone());
+    let unavailable = tokio::task::spawn_blocking(move || {
+        if waits {
+            probe.sign_ins_unavailable(&backend, account.as_deref())
+        } else {
+            probe.provider_metadata().err()
+        }
+    })
+    .await
+    .map_err(|error| format!("sign-in probe for hold {} failed: {error}", hold.id))?;
+    if let Some(reason) = unavailable {
+        log::info!(
+            "hold {} waits: sign-ins cannot be read yet: {reason}",
+            hold.id
+        );
+        if hold.recovers_pooled_session() {
+            crate::orchestrator::wakes::rest_recovery_on_sign_ins(db, &hold.id).await?;
+        }
+        let reset = hold.retry_not_before.filter(|at| *at > now);
+        let boundary = reset.and(hold.boundary_account_id.clone());
+        let at = match hold.kind {
+            HoldKind::Yield => reset.or(Some(now + SUPPLY_RECHECK_SECS)),
+            HoldKind::Launch | HoldKind::Resume => reset,
+        };
+        rearm(db, hold, at, boundary, None, now).await?;
+        return Ok(true);
+    }
+    // WHY: from here on, whatever still refuses the hold is not the sign-ins, so it stops saying so.
+    if let Some(model) = hold.subject.as_deref().and_then(|subject| {
+        sign_in_wait_model_ref(subject).or_else(|| pooled_recovery_model_ref(subject))
+    }) {
+        db.execute(
+            "UPDATE provider_limit_holds SET subject=?2, observed_text=NULL
+              WHERE id=?1 AND state='active'",
+            params![hold.id.as_str(), model],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(false)
+}
+
 #[doc(hidden)]
 pub async fn hold_can_launch(
     orch: &Orchestrator,
@@ -107,6 +170,9 @@ pub async fn hold_can_launch(
             return Ok(false);
         }
         return Ok(true);
+    }
+    if sign_ins_unreadable(orch, db, hold, now).await? {
+        return Ok(false);
     }
     if hold.kind == HoldKind::Launch {
         let probe_orch = orch.clone();
@@ -293,7 +359,7 @@ pub async fn hold_can_launch(
         RoutedAvailability::Now(_) | RoutedAvailability::NoCandidates => return Ok(true),
         RoutedAvailability::At(at, _) if at <= now => return Ok(true),
         RoutedAvailability::At(at, account) => (Some(at), Some(account)),
-        RoutedAvailability::Unknown => (None, None),
+        RoutedAvailability::Unknown | RoutedAvailability::Unreadable => (None, None),
     };
     let account = account.filter(|account| hold.account_id.as_deref() != Some(account.as_str()));
     rearm(db, hold, at, account, None, now).await?;
@@ -310,7 +376,7 @@ pub async fn provider_left_empty(
     let Some(provider) = crate::credentials::RoutedProvider::for_backend(backend) else {
         return Ok(false);
     };
-    let store = orch.get_credential_store();
+    let store = orch.provider_metadata()?;
     let project_id = db
         .query_opt(
             "SELECT COALESCE(j.project_id, i.project_id) FROM jobs j

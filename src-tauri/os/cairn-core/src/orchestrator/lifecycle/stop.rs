@@ -1788,11 +1788,11 @@ pub fn cancel_open_input_and_live_turns_for_job(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<(), String> {
-    cancel_provider_holds(orch, job_id)?;
     let launch_lock = orch.job_launch_lock(job_id);
     let _guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cancel_provider_holds(orch, job_id)?;
     orch.job_openings().withdraw(job_id);
     let claimed_turns = serde_json::to_string(&orch.terminal_completion_turn_ids())
         .map_err(|error| error.to_string())?;
@@ -2582,6 +2582,8 @@ pub const CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON: &str =
     "codex_pooled_interrupt_unconfirmed";
 
 pub const CODEX_POOLED_RESUME_FAILED_EXIT_REASON: &str = "codex_pooled_resume_failed";
+
+pub const CODEX_POOLED_RESUME_DEFERRED_EXIT_REASON: &str = "codex_pooled_resume_deferred";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HostShutdownStops {

@@ -12,6 +12,7 @@ use crate::orchestrator::served_api::listener;
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
 use crate::internal::orchestrator::Orchestrator;
+use crate::orchestrator::identity::PublishFailure;
 use crate::storage_settings::{self, BackupProposal};
 
 pub(crate) async fn close_stale_document_drafts(orch: &Orchestrator) -> Result<(), String> {
@@ -97,7 +98,7 @@ pub(crate) async fn close_stale_account_drafts(orch: &Orchestrator) -> Result<()
     )
     .await
     .map_err(|error| error.to_string())?;
-    let rows = account_draft_rows(orch);
+    let rows = account_draft_rows(orch)?;
     for request in open {
         if request.target_identity != "cairn://settings/accounts" {
             continue;
@@ -131,17 +132,16 @@ pub struct AccountDraftRow {
     pub auth_type: String,
 }
 
-pub fn account_draft_rows(orch: &Orchestrator) -> Vec<AccountDraftRow> {
-    orch.get_credential_store()
+pub fn account_draft_rows(orch: &Orchestrator) -> Result<Vec<AccountDraftRow>, String> {
+    Ok(orch
+        .provider_metadata()?
         .as_ref()
-        .map(account_draft_rows_from_store)
-        .unwrap_or_default()
+        .map(account_rows_in)
+        .unwrap_or_default())
 }
 
-fn account_draft_rows_from_store(
-    store: &crate::credentials::CredentialStore,
-) -> Vec<AccountDraftRow> {
-    let mut accounts: Vec<_> = store
+fn account_rows_in(metadata: &crate::credentials::ProviderMetadata) -> Vec<AccountDraftRow> {
+    let mut accounts: Vec<_> = metadata
         .accounts
         .iter()
         .filter(|account| account.project_id.is_none())
@@ -153,7 +153,7 @@ fn account_draft_rows_from_store(
             id: account.id.clone(),
             label: account.label.clone(),
             api_provider: account.api_provider,
-            auth_type: crate::credentials::AccountInfo::from(account).auth_type,
+            auth_type: metadata.account_info(account).auth_type,
         })
         .collect()
 }
@@ -778,7 +778,7 @@ pub(super) async fn dispatch_account_edits(
     keys: std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>,
 ) -> Result<(), String> {
     let mut signed_in = std::collections::BTreeMap::new();
-    let result = async {
+    let result: Result<(), AccountEditFailure> = async {
         context.recheck_claim(orch).await?;
         validate_facts(orch, facts).await?;
         let draft = AccountsDraft::parse(facts.value.clone())?;
@@ -792,16 +792,15 @@ pub(super) async fn dispatch_account_edits(
         apply_account_edits(orch, facts, keys, &signed_in)
     }
     .await;
-    if result.is_err() {
-        for id in signed_in.values() {
-            if let Err(error) = orch.remove_account(id) {
-                tracing::warn!(%error, "Could not discard account from unsettled settings sign-in");
-            }
+    let result = result.map_err(|failure| {
+        if failure.unconfirmed {
+            return failure;
         }
-    }
+        discard_sign_ins(orch, &signed_in, failure)
+    });
     let (outcome, document) = match &result {
         Ok(()) => (RequestAttemptOutcome::Done, json!({"applied": true})),
-        Err(error) => (RequestAttemptOutcome::Failed, json!({"error": error})),
+        Err(failure) => (failure.outcome(), json!({"error": failure.message})),
     };
     context
         .report(
@@ -816,7 +815,77 @@ pub(super) async fn dispatch_account_edits(
         )
         .await?;
     super::delivery::kick();
-    result
+    result.map_err(|failure| failure.message)
+}
+
+struct AccountEditFailure {
+    message: String,
+    unconfirmed: bool,
+    partial: bool,
+}
+
+impl AccountEditFailure {
+    fn outcome(&self) -> RequestAttemptOutcome {
+        if self.unconfirmed || self.partial {
+            RequestAttemptOutcome::Inconclusive
+        } else {
+            RequestAttemptOutcome::Failed
+        }
+    }
+
+    fn left_behind(mut self, what: &str, labels: &[String]) -> Self {
+        if !labels.is_empty() {
+            self.partial = true;
+            self.message = format!(
+                "{what}: {}. Check Accounts before trying again. {}",
+                labels.join(", "),
+                self.message
+            );
+        }
+        self
+    }
+}
+
+impl From<String> for AccountEditFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unconfirmed: false,
+            partial: false,
+        }
+    }
+}
+
+impl From<&str> for AccountEditFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<PublishFailure> for AccountEditFailure {
+    fn from(failure: PublishFailure) -> Self {
+        let unconfirmed = matches!(failure, PublishFailure::Unconfirmed(_));
+        Self {
+            message: failure.into(),
+            unconfirmed,
+            partial: false,
+        }
+    }
+}
+
+fn discard_sign_ins(
+    orch: &Orchestrator,
+    signed_in: &std::collections::BTreeMap<usize, String>,
+    failure: AccountEditFailure,
+) -> AccountEditFailure {
+    let mut kept = Vec::new();
+    for id in signed_in.values() {
+        if let Err(error) = orch.remove_account(id) {
+            tracing::warn!(%error, "Could not discard account from unsettled settings sign-in");
+            kept.push(id.clone());
+        }
+    }
+    failure.left_behind("These new sign-ins could not be removed", &kept)
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -958,74 +1027,181 @@ fn apply_account_edits(
     facts: &SettingsChangeFacts,
     mut keys: std::collections::BTreeMap<usize, zeroize::Zeroizing<String>>,
     signed_in: &std::collections::BTreeMap<usize, String>,
-) -> Result<(), String> {
+) -> Result<(), AccountEditFailure> {
     use crate::credentials::ProviderAuth;
 
     let draft = AccountsDraft::parse(facts.value.clone())?;
-    let validate = |store: &crate::credentials::CredentialStore| -> Result<(), String> {
-        let mut baseline = account_draft_rows_from_store(store);
-        baseline.retain(|row| !signed_in.values().any(|id| *id == row.id));
-        let (digest, diff) = draft.changes(&baseline)?;
-        if digest != facts.from_digest || diff != facts.diff {
-            return Err("Provider accounts changed; review a fresh draft".into());
+    let edit = orch.account_edit_guard()?;
+    let current = orch.provider_metadata()?;
+    reviewed_account_edits(&draft, facts, signed_in, current.as_ref())?;
+    let removed: Vec<_> = current
+        .iter()
+        .flat_map(|metadata| &metadata.accounts)
+        .filter(|account| draft.remove.contains(&account.id))
+        .cloned()
+        .collect();
+    if removed
+        .iter()
+        .any(|account| matches!(account.auth, ProviderAuth::AgyProfile { .. }))
+    {
+        return Err("Use isolated home cleanup to remove an Antigravity profile".into());
+    }
+
+    let mut added = Vec::new();
+    for (index, add) in draft.add.iter().enumerate() {
+        if matches!(add.auth, AccountAddAuth::ApiKey) {
+            let mut key = keys.remove(&index).ok_or("Missing account key")?;
+            added.push(Orchestrator::new_account(
+                add.api_provider,
+                add.label.clone(),
+                ProviderAuth::ApiKey {
+                    value: std::mem::take(&mut *key),
+                },
+                None,
+            ));
         }
-        Ok(())
-    };
-    orch.edit_accounts_after(
-        || {
-            if !draft.remove.is_empty() {
-                let store = orch.get_credential_store().ok_or("No identity store")?;
-                validate(&store)?;
-                for id in &draft.remove {
-                    orch.release_account_profile(id)?;
-                }
+    }
+    let added_ids: Vec<_> = added.iter().map(|account| account.id.clone()).collect();
+    let mut sealed = Vec::new();
+    let mut signed_out = Vec::new();
+    let mut unsealed = Vec::new();
+    let result = (|| -> Result<(), AccountEditFailure> {
+        for account in added {
+            sealed.push(orch.seal_provider_account(account, None)?);
+        }
+        for account in &removed {
+            if matches!(account.auth, ProviderAuth::ClaudeProfile { .. }) {
+                // WHY: releasing a home revokes its login before it can report a failure.
+                signed_out.push(account.label.clone());
+                orch.release_account_profile(&account.id)?;
             }
-            Ok(())
-        },
-        |store| {
-            validate(store)?;
-            for (index, add) in draft.add.iter().enumerate() {
-                if matches!(add.auth, AccountAddAuth::SignIn) {
-                    let id = signed_in
-                        .get(&index)
-                        .ok_or("Missing provider sign-in result")?;
-                    if !store.accounts.iter().any(|account| {
-                        account.id == *id
-                            && account.api_provider == add.api_provider
-                            && account.project_id.is_none()
-                    }) {
-                        return Err(
-                            "The signed-in account no longer matches the reviewed addition".into(),
-                        );
+        }
+        let leases: Vec<_> = removed
+            .iter()
+            .map(|account| (account.api_provider, account.id.clone()))
+            .collect();
+        orch.with_account_leases(&leases, || {
+            orch.publish_account_rows(
+                |metadata| {
+                    reviewed_account_edits(&draft, facts, signed_in, Some(metadata))?;
+                    let mut slots = Vec::new();
+                    for account in &metadata.accounts {
+                        if draft.remove.contains(&account.id) {
+                            if let Some(slot) = orch.account_slot(account)? {
+                                slots.push((account.label.clone(), slot));
+                            }
+                        }
                     }
-                    Orchestrator::set_account_label(store, id, Some(add.label.clone()))?;
-                    continue;
+                    let mut sealed = sealed.iter();
+                    for (index, add) in draft.add.iter().enumerate() {
+                        match add.auth {
+                            AccountAddAuth::SignIn => {
+                                let id = signed_in
+                                    .get(&index)
+                                    .ok_or("Missing provider sign-in result")?;
+                                if !metadata.accounts.iter().any(|account| {
+                                    account.id == *id
+                                        && account.api_provider == add.api_provider
+                                        && account.project_id.is_none()
+                                }) {
+                                    return Err("The signed-in account no longer matches the reviewed addition".into());
+                                }
+                                Orchestrator::set_account_label(metadata, id, add.label.clone())?;
+                            }
+                            AccountAddAuth::ApiKey => {
+                                let sealed = sealed.next().ok_or("Missing account key")?;
+                                Orchestrator::append_account(metadata, sealed.account.clone());
+                            }
+                        }
+                    }
+                    for update in &draft.update {
+                        Orchestrator::set_account_label(
+                            metadata,
+                            &update.id,
+                            update.label.clone(),
+                        )?;
+                    }
+                    for id in &draft.remove {
+                        Orchestrator::unlink_account(metadata, id)?;
+                    }
+                    if let Some(order) = &draft.order {
+                        Orchestrator::set_account_order(metadata, order.provider, &order.ids);
+                    }
+                    for (label, slot) in &slots {
+                        orch.remove_account_slot(slot)?;
+                        unsealed.push(label.clone());
+                    }
+                    Ok(())
+                },
+                |metadata| account_edits_landed(&draft, &added_ids, signed_in, metadata),
+            )
+            .map_err(AccountEditFailure::from)
+        })
+    })();
+    drop(edit);
+    if let Err(mut failure) = result {
+        if !failure.unconfirmed {
+            for (account, id) in sealed.iter().zip(&added_ids) {
+                if let Err(error) = orch.discard_sealed_account(account) {
+                    tracing::warn!(account = %id, %error, "Could not discard an unused provider key");
                 }
-                let mut key = keys.remove(&index).ok_or("Missing account key")?;
-                store.add_account(
-                    add.api_provider,
-                    add.label.clone(),
-                    ProviderAuth::ApiKey {
-                        value: std::mem::take(&mut *key),
-                    },
-                    None,
-                    chrono::Utc::now().timestamp(),
-                );
             }
-            for update in &draft.update {
-                Orchestrator::set_account_label(store, &update.id, Some(update.label.clone()))?;
-            }
-            for id in &draft.remove {
-                store.remove_account(id)?;
-            }
-            if let Some(order) = &draft.order {
-                Orchestrator::set_account_order(store, order.provider, &order.ids);
-            }
-            Ok(())
-        },
-    )?;
+        }
+        if !signed_out.is_empty() || !unsealed.is_empty() {
+            orch.account_changes_committed(&[]);
+        }
+        signed_out.append(&mut unsealed);
+        failure = failure.left_behind("These accounts may already be signed out", &signed_out);
+        return Err(failure);
+    }
     orch.account_changes_committed(&draft.remove);
     Ok(())
+}
+
+fn reviewed_account_edits(
+    draft: &AccountsDraft,
+    facts: &SettingsChangeFacts,
+    signed_in: &std::collections::BTreeMap<usize, String>,
+    metadata: Option<&crate::credentials::ProviderMetadata>,
+) -> Result<(), String> {
+    let mut baseline = metadata.map(account_rows_in).unwrap_or_default();
+    baseline.retain(|row| !signed_in.values().any(|id| *id == row.id));
+    let (digest, diff) = draft.changes(&baseline)?;
+    if digest != facts.from_digest || diff != facts.diff {
+        return Err("Provider accounts changed; review a fresh draft".into());
+    }
+    Ok(())
+}
+
+// WHY: the metadata file is replaced whole, so one reviewed row shows whether all of them
+// landed. An added ID is unique to this act; labels can also change through another edit.
+fn account_edits_landed(
+    draft: &AccountsDraft,
+    added: &[String],
+    signed_in: &std::collections::BTreeMap<usize, String>,
+    metadata: &crate::credentials::ProviderMetadata,
+) -> bool {
+    let find = |id: &str| metadata.accounts.iter().find(|account| account.id == id);
+    if !added.is_empty() {
+        return added.iter().any(|id| find(id).is_some());
+    }
+    if !draft.remove.is_empty() {
+        return draft.remove.iter().all(|id| find(id).is_none());
+    }
+    let labelled = |id: &str, label: &str| find(id).is_some_and(|account| account.label == label);
+    let ordered = draft.order.as_ref().is_none_or(|order| {
+        order.ids.iter().enumerate().all(|(index, id)| {
+            find(id).is_some_and(|account| usize::try_from(account.sort_order) == Ok(index))
+        })
+    });
+    ordered
+        && draft
+            .update
+            .iter()
+            .all(|update| labelled(&update.id, &update.label))
+        && signed_in
+            .iter()
+            .all(|(index, id)| labelled(id, &draft.add[*index].label))
 }
 
 #[derive(Clone)]
@@ -1151,7 +1327,7 @@ async fn proposed_facts(
 
     match adapter {
         SectionAdapter::Accounts => {
-            account_proposed_facts(&account_draft_rows(orch), value, from_digest, revision)
+            account_proposed_facts(&account_draft_rows(orch)?, value, from_digest, revision)
         }
         SectionAdapter::Storage => {
             let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
@@ -1344,7 +1520,7 @@ pub async fn apply_with_grant(
 
 pub fn accounts_patch_baseline(orch: &Orchestrator, value: Value) -> Result<String, String> {
     AccountsDraft::parse(value)?
-        .changes(&account_draft_rows(orch))
+        .changes(&account_draft_rows(orch)?)
         .map(|(digest, _)| digest)
 }
 
@@ -1576,7 +1752,7 @@ pub async fn revise(
         number: prior.revision + 1,
     };
     let facts = if prior.section == SettingsSection::Accounts {
-        let rows = account_draft_rows(orch);
+        let rows = account_draft_rows(orch)?;
         account_proposed_facts(
             &rows,
             prior.value,

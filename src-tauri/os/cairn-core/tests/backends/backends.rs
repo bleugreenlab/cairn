@@ -19,6 +19,7 @@ mod openrouter;
 mod relay;
 mod retention;
 mod rewind_checkpoint;
+mod sealed_accounts;
 mod tests;
 mod transcript_host;
 mod typesafe;

@@ -23,10 +23,31 @@ pub struct Unsealed {
     pub value: SlotValue,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialAccess {
+    PromptAllowed,
+    NoPrompt,
+}
+
 pub trait SecretBackend: Send + Sync {
     fn state(&self) -> StoreState;
 
+    fn open_without_prompting(&self) -> Result<(), Unavailable>;
+
     fn lookup(&self, locator: &Locator) -> Result<Option<SlotMeta>, Unavailable>;
+
+    fn lookup_with_access(
+        &self,
+        locator: &Locator,
+        access: CredentialAccess,
+    ) -> Result<Option<SlotMeta>, Unavailable> {
+        match access {
+            CredentialAccess::PromptAllowed => self.lookup(locator),
+            CredentialAccess::NoPrompt => Err(Unavailable::new(
+                "this secret backend cannot find a slot without possibly prompting",
+            )),
+        }
+    }
 
     fn lookup_ref(&self, slot: &SecretRef) -> Result<Option<SlotMeta>, Unavailable>;
 
@@ -44,6 +65,20 @@ pub trait SecretBackend: Send + Sync {
         slot: &SecretRef,
     ) -> Result<Option<Unsealed>, Unavailable>;
 
+    fn unseal_slot_with_access(
+        &self,
+        key: &BrokerKey,
+        slot: &SecretRef,
+        access: CredentialAccess,
+    ) -> Result<Option<Unsealed>, Unavailable> {
+        match access {
+            CredentialAccess::PromptAllowed => self.unseal_slot(key, slot),
+            CredentialAccess::NoPrompt => Err(Unavailable::new(
+                "this secret backend cannot read a slot without possibly prompting",
+            )),
+        }
+    }
+
     fn put(&self, write: SlotWrite, groups: &[&str]) -> Result<SlotMeta, StoreError>;
 
     fn put_if(
@@ -53,5 +88,14 @@ pub trait SecretBackend: Send + Sync {
         expected: &Expected,
     ) -> Result<Option<SlotMeta>, StoreError>;
 
+    fn ready_to_replace(&self, locator: &Locator, expected: &Expected) -> Result<bool, StoreError>;
+
     fn delete(&self, locator: &Locator, groups: &[&str]) -> Result<bool, StoreError>;
+
+    fn delete_if(
+        &self,
+        locator: &Locator,
+        groups: &[&str],
+        expected: &Expected,
+    ) -> Result<bool, StoreError>;
 }

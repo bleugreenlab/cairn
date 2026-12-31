@@ -624,6 +624,8 @@ fn start_call_run_now(orch: &Orchestrator, prepared: &PreparedCallRun) -> Result
         None,
         cairn_models::interface::session::InputAuthor::Cairn,
         None,
+        crate::credentials::CredentialAccess::PromptAllowed,
+        None,
     )?;
 
     // WHY: Calls have no database turn to mark the process busy; the Claude reader treats idle tool results as post-interrupt artifacts.

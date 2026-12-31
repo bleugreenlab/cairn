@@ -1507,6 +1507,7 @@ dependencies = [
  "url",
  "uuid",
  "whoami",
+ "zeroize",
 ]
 
 [[package]]
@@ -2597,6 +2598,7 @@ dependencies = [
  "cairn-config",
  "cairn-core",
  "cairn-core-base",
+ "cairn-credentials",
  "cairn-db",
  "cairn-domain",
  "cairn-embeddings",

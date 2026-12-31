@@ -57,6 +57,7 @@ pub async fn resume_queue_held(orch: &Orchestrator, execution_id: &str) -> Resul
 
 pub async fn recover_held_work(orch: &Orchestrator, now: i64) -> Result<(), String> {
     for db in orch.db.all_dbs().await {
+        recover_claims_cut_by_restart(orch, &db, now).await?;
         recover_undriven_resumes(orch, &db, now).await?;
         supersede_orphaned_provider_limit_holds(&db, now).await?;
     }
@@ -128,6 +129,84 @@ pub async fn release_holds_on_supply_change(orch: &Orchestrator, now: i64) -> us
         }
     }
     released
+}
+
+pub async fn recover_claims_on_startup(orch: &Orchestrator, now: i64) {
+    for db in orch.db.all_dbs().await {
+        if let Err(error) = recover_claims_cut_by_restart(orch, &db, now).await {
+            log::error!("Failed to recover provider hold claims cut by the restart: {error}");
+        }
+    }
+}
+
+// WHY: only a claim made before this boot is known to have nobody driving it. Without the hold, the
+// ordinary restart resume would launch the successor as if a person could answer a prompt.
+#[doc(hidden)]
+pub async fn recover_claims_cut_by_restart(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    now: i64,
+) -> Result<(), String> {
+    let candidates = db
+        .query_all(
+            "SELECT h.id, h.job_id FROM provider_limit_holds h JOIN jobs j ON j.id=h.job_id
+               LEFT JOIN turns t ON t.id=j.current_turn_id
+              WHERE h.state='resolved' AND h.resolved_at<?1
+                AND j.status NOT IN ('complete','failed','cancelled')
+                AND NOT EXISTS (SELECT 1 FROM provider_limit_holds other
+                     WHERE other.job_id=h.job_id AND other.id<>h.id
+                       AND (other.state='active' OR other.created_at>h.created_at))
+                AND ((h.kind IN ('yield','resume') AND t.predecessor_id=h.turn_id
+                      AND json_extract(h.resume_json,'$.durable_wait') IS NULL
+                      AND (t.state='pending' OR (t.state='cancelled' AND t.started_at IS NULL
+                           AND t.end_reason IN ('launch_refused','orphaned_pending','host_restart'))))
+                  OR (h.kind='launch' AND j.status IN ('pending','running')
+                      AND (t.id IS NULL OR (t.start_reason='initial' AND t.started_at IS NULL
+                           AND t.state IN ('pending','cancelled')))
+                      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id=h.job_id
+                           AND r.created_at>=h.resolved_at
+                           AND (r.started_at IS NOT NULL OR r.status IN ('starting','live')))))",
+            (orch.boot_at,),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    for (id, job_id) in candidates {
+        if !owns_held_job(orch, db, &job_id).await?
+            || orch.claimed_launch_run(&job_id).is_some()
+            || launch_is_queued(orch, &job_id).await?
+        {
+            continue;
+        }
+        let job = job_id.clone();
+        let restored = db
+            .write(move |conn| {
+                let (id, job_id) = (id.clone(), job_id.clone());
+                Box::pin(async move {
+                    restore_cut_claim_conn(&CoreRecipients, conn, &id, &job_id, now).await
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if restored {
+            crate::execution::advancement::recompute_job(orch, &job)?;
+        }
+    }
+    Ok(())
+}
+
+async fn launch_is_queued(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
+    orch.db
+        .local
+        .query_opt_i64(
+            "SELECT 1 FROM prepared_ordinary_launches p
+               JOIN runtime_admission_requests r ON r.request_id=p.request_id
+              WHERE p.job_id=?1 AND r.state IN ('queued','leased','starting','active') LIMIT 1",
+            (job_id.to_string(),),
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| error.to_string())
 }
 
 const FINISHED_QUEUE_WAIT_HOLD: &str = "state='active' AND kind='resume' AND boundary_source='queue'
@@ -317,6 +396,9 @@ async fn resolve(
     {
         return Ok(false);
     }
+    if crate::orchestrator::wakes::recovery_keeps_hold(orch, &db, hold).await? {
+        return Ok(false);
+    }
     if hold.is_provider_outage() {
         if trigger == Trigger::Timer && older_outage_hold(&db, hold).await? {
             rearm(&db, hold, None, None, None, now).await?;
@@ -355,7 +437,9 @@ async fn resolve_yield(
     else {
         return Ok(false);
     };
-    let note = if hold.boundary_source == "account_switch" {
+    let note = if hold.waits_for_sign_ins() {
+        "Sign-ins can be read again. Continuing the unfinished work."
+    } else if hold.boundary_source == "account_switch" {
         "Continuing the unfinished work on the replacement account."
     } else if trigger == Trigger::Queue {
         "The run queue admits this work again. Continuing the unfinished work."
@@ -395,6 +479,8 @@ async fn resolve_yield(
             suppress_user_event: true,
             suppress_self_suspend_note: true,
             unwind_preclaimed_start_as: Some(crate::models::TurnEndReason::LaunchRefused),
+            credential_access: Some(crate::credentials::CredentialAccess::NoPrompt),
+            login_account: hold.login_account_id.clone(),
             ..Default::default()
         }),
     );
@@ -413,6 +499,21 @@ async fn resolve_supply_hold(
     now: i64,
     trigger: Trigger,
 ) -> Result<bool, String> {
+    let mut cause = crate::execution::jobs::WakeCause::System;
+    if crate::orchestrator::wakes::delivers_queued(hold) {
+        use crate::messages::delivery::HeldDelivery;
+        match crate::messages::delivery::held_delivery(db, &hold.job_id) {
+            HeldDelivery::Ready(waiting) => cause = waiting,
+            HeldDelivery::Nothing => {
+                give_up_resume_hold(db, &hold.id).await?;
+                return Ok(false);
+            }
+            HeldDelivery::Unreadable(error) => {
+                rearm(db, hold, None, None, None, now).await?;
+                return Err(error);
+            }
+        }
+    }
     if !claim_supply_hold(db, Arc::new(CoreRecipients), hold, now).await? {
         return Ok(false);
     }
@@ -424,6 +525,12 @@ async fn resolve_supply_hold(
                 .is_some_and(|subject| subject.starts_with(THREAD_OWNERSHIP_HOLD_PREFIX)) =>
             {
                 "The Codex thread is available to resume."
+            }
+            _ if hold.waits_for_sign_ins() => {
+                "Sign-ins can be read again, so this session resumes now."
+            }
+            _ if hold.recovers_pooled_session() => {
+                "This session lost its shared Codex server and resumes now."
             }
             Trigger::SupplyChanged => "An account can serve this node again, so it resumes now.",
             Trigger::Queue => "The run queue admits this node again, so it resumes now.",
@@ -478,7 +585,7 @@ async fn resolve_supply_hold(
                         &hold.job_id,
                         resume_json,
                         &hold.id,
-                        crate::execution::jobs::WakeCause::System,
+                        cause,
                     )
                     .map(|_| ())
                 }
@@ -491,6 +598,7 @@ async fn resolve_supply_hold(
                     None,
                     Some(ResumeContext {
                         resolving_hold_id: Some(hold.id.clone()),
+                        credential_access: Some(crate::credentials::CredentialAccess::NoPrompt),
                         suppress_user_event: true,
                         ..Default::default()
                     }),
@@ -558,6 +666,7 @@ async fn resolve_supply_hold(
                         crate::effects::executor::Workload::AgentJobs {
                             jobs: ready,
                             cause: crate::execution::jobs::WakeCause::System,
+                            credential_prompt_allowed: false,
                         },
                     )
                     .await?;

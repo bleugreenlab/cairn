@@ -1,22 +1,28 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::{LockResult, MutexGuard};
 
 use crate::store;
-use crate::CredentialStore;
+use crate::{CredentialStore, ProviderMetadata};
 
 pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct CredentialStoreHandle {
     config_dir: PathBuf,
+    #[cfg(any(test, feature = "test-utils"))]
     cached: Arc<Mutex<Option<CredentialStore>>>,
     listener: Arc<Mutex<Option<ChangeListener>>>,
 }
 
 impl CredentialStoreHandle {
     pub fn new(config_dir: PathBuf, initial: Option<CredentialStore>) -> Self {
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let _ = initial;
         Self {
             config_dir,
+            #[cfg(any(test, feature = "test-utils"))]
             cached: Arc::new(Mutex::new(initial)),
             listener: Arc::new(Mutex::new(None)),
         }
@@ -39,21 +45,37 @@ impl CredentialStoreHandle {
         &self.config_dir
     }
 
+    pub fn metadata(&self) -> Result<Option<ProviderMetadata>, String> {
+        store::read_provider_metadata(&self.config_dir)
+    }
+
+    pub fn update_metadata<T>(
+        &self,
+        initialize: impl FnOnce() -> Result<ProviderMetadata, String>,
+        mutate: impl FnOnce(&mut ProviderMetadata) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let (outcome, changed) =
+            store::update_provider_metadata(&self.config_dir, initialize, |metadata| {
+                let (outcome, changed) = mutate(metadata)?;
+                Ok(((outcome, changed), changed))
+            })?;
+        if changed {
+            self.changed();
+        }
+        Ok(outcome)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn lock(&self) -> LockResult<MutexGuard<'_, Option<CredentialStore>>> {
         self.cached.lock()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn get(&self) -> Option<CredentialStore> {
         self.cached.lock().ok().and_then(|guard| guard.clone())
     }
 
-    pub fn persist_locked(&self, store: &mut CredentialStore) -> Result<(), String> {
-        store::save_credential_store(&self.config_dir, store)?;
-        store.config_dir = self.config_dir.clone();
-        self.changed();
-        Ok(())
-    }
-
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn save(&self, mut store: CredentialStore) -> Result<(), String> {
         let mut guard = self.lock().map_err(|_| "Identity store lock poisoned")?;
         store::save_credential_store(&self.config_dir, &store)?;
@@ -64,6 +86,7 @@ impl CredentialStoreHandle {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn update<T>(
         &self,
         mutate: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
@@ -71,6 +94,7 @@ impl CredentialStoreHandle {
         self.update_or(|| None, mutate)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn update_or<T, E: From<String>>(
         &self,
         fallback: impl FnOnce() -> Option<CredentialStore>,
@@ -89,43 +113,6 @@ impl CredentialStoreHandle {
         drop(guard);
         self.changed();
         Ok(outcome)
-    }
-
-    pub fn update_if_changed<T>(
-        &self,
-        fallback: impl FnOnce() -> CredentialStore,
-        mutate: impl FnOnce(&mut CredentialStore) -> Result<(T, bool), String>,
-    ) -> Result<T, String> {
-        let (outcome, store) = store::update_credential_store_if_changed(
-            &self.config_dir,
-            self.get(),
-            fallback,
-            mutate,
-        )?;
-        if let Some(mut store) = store {
-            store.config_dir = self.config_dir.clone();
-            if let Ok(mut guard) = self.cached.lock() {
-                *guard = Some(store);
-            }
-            self.changed();
-        }
-        Ok(outcome)
-    }
-
-    pub fn durable(&self) -> Option<CredentialStore> {
-        let mut guard = self.lock().ok()?;
-        match store::load_credential_store(&self.config_dir) {
-            Ok(Some(mut store)) => {
-                store.config_dir = self.config_dir.clone();
-                *guard = Some(store.clone());
-                Some(store)
-            }
-            Ok(None) => guard.clone(),
-            Err(e) => {
-                log::warn!("Failed to re-read credentials.yaml; using this process's copy: {e}");
-                guard.clone()
-            }
-        }
     }
 }
 
@@ -155,15 +142,33 @@ mod tests {
     }
 
     #[test]
-    fn durable_adopts_what_another_process_published() {
+    fn metadata_reads_observe_another_handles_publication() {
         let home = tempfile::tempdir().unwrap();
         let ours = CredentialStoreHandle::new(home.path().to_path_buf(), None);
-        ours.save(empty_store("ours")).unwrap();
         let theirs = CredentialStoreHandle::new(home.path().to_path_buf(), None);
-        theirs.save(empty_store("theirs")).unwrap();
-        assert_eq!(ours.get().unwrap().user_id, "ours");
-        assert_eq!(ours.durable().unwrap().user_id, "theirs");
-        assert_eq!(ours.get().unwrap().user_id, "theirs");
+        assert!(ours.metadata().unwrap().is_none());
+        let initial = ProviderMetadata::from(CredentialStore {
+            user_id: "ours".into(),
+            accounts: Vec::new(),
+            git_identities: Vec::new(),
+            project_overrides: Default::default(),
+            retired_logins: Vec::new(),
+            config_dir: home.path().into(),
+        });
+        theirs
+            .update_metadata(|| Ok(initial), |_| Ok(((), true)))
+            .unwrap();
+        assert_eq!(ours.metadata().unwrap().unwrap().user_id, "ours");
+        theirs
+            .update_metadata(
+                || unreachable!(),
+                |metadata| {
+                    metadata.user_id = "theirs".into();
+                    Ok(((), true))
+                },
+            )
+            .unwrap();
+        assert_eq!(ours.metadata().unwrap().unwrap().user_id, "theirs");
     }
 
     #[test]
@@ -199,11 +204,8 @@ mod tests {
         let clone = handle.clone();
         clone.save(empty_store("a")).unwrap();
         handle.update(|_| Ok(())).unwrap();
-        let mut store = handle.get().unwrap();
-        handle.persist_locked(&mut store).unwrap();
-        assert_eq!(heard.load(Ordering::SeqCst), 3);
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
         handle.get();
-        handle.durable();
-        assert_eq!(heard.load(Ordering::SeqCst), 3);
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
     }
 }

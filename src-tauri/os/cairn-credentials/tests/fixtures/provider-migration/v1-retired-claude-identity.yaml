@@ -1,0 +1,11 @@
+# Synthetic explicit v1 identity.yaml with retired Claude OAuth
+version: 1
+userId: "user_synthetic_v1"
+name: "Synthetic V1"
+email: "legacy-git@example.invalid"
+claudeAuth:
+  type: "o_auth_token"
+  encrypted: "AT9cad6bdVk9U6eYf200EHU1+iem2CzIavtbPLFXntLhEjIHCDU9Xtxx93Sh8urcbbZXzwqHGZXARGnwJHs="
+codexAuth:
+  type: "api_key"
+  encrypted: "AXfMHX58+nRG+wKgxGnqWivQXYQbmfepL4rLJbFI8d+zkHIzSUQvS/5c9xwagqPKYTqVInLylQ=="

@@ -130,7 +130,8 @@ pub use stop::{
     stop_session, stop_workflow, suspend_run_for_durable_wait,
     suspend_run_for_durable_wait_after_handoff, ExternalStop, HostShutdownStops, ParkSlots,
     StopOrigin, TerminalPolicy, CODEX_POOLED_INTERRUPT_UNCONFIRMED_EXIT_REASON,
-    CODEX_POOLED_RESUME_FAILED_EXIT_REASON, RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
+    CODEX_POOLED_RESUME_DEFERRED_EXIT_REASON, CODEX_POOLED_RESUME_FAILED_EXIT_REASON,
+    RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
 };
 pub(crate) use stop::{revoke_for_resolution, RevokeRoots};
 #[doc(hidden)]

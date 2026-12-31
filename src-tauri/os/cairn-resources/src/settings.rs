@@ -94,7 +94,7 @@ pub(super) async fn read_section(
             ))
         }
         cairn_uri::SettingsSection::Accounts => {
-            let rows = cairn_core::operator_requests::settings_change::account_draft_rows(orch);
+            let rows = cairn_core::operator_requests::settings_change::account_draft_rows(orch)?;
             let open_drafts = open_settings_drafts(orch, "cairn://settings/accounts").await?;
             if json {
                 return serde_json::to_string_pretty(&serde_json::json!({
@@ -399,17 +399,22 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     out.push_str(
         "`cairn auth login claude` adds a Claude subscription profile; `--account <id>` re-authenticates one listed here.\n\n",
     );
-    let accounts = orch.list_accounts(None);
-    if accounts.is_empty() {
-        out.push_str("None configured.\n\n");
-    } else {
-        for account in &accounts {
-            out.push_str(&format!(
-                "- `{}` — {} [{:?}] auth={} source={:?}\n",
-                account.id, account.label, account.api_provider, account.auth_type, account.source
-            ));
+    match orch.list_accounts(None) {
+        Err(reason) => out.push_str(&format!("Provider accounts unavailable: {reason}\n\n")),
+        Ok(accounts) if accounts.is_empty() => out.push_str("None configured.\n\n"),
+        Ok(accounts) => {
+            for account in &accounts {
+                out.push_str(&format!(
+                    "- `{}` — {} [{:?}] auth={} source={:?}\n",
+                    account.id,
+                    account.label,
+                    account.api_provider,
+                    account.auth_type,
+                    account.source
+                ));
+            }
+            out.push('\n');
         }
-        out.push('\n');
     }
 
     out.push_str("## Keybinds\n\n");

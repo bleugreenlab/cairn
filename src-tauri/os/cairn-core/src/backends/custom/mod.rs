@@ -3,15 +3,17 @@ pub mod adapter;
 #[doc(hidden)]
 pub mod models;
 
+use crate::backends::session_login::{refused_login, LoginRefusal};
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
     CompletionShape, SessionConfig,
 };
 use crate::credentials::{
-    ApiProvider, CustomEmbeddingModel, CustomModelPolicy, CustomProtocol, CustomSampling,
-    ProviderAuth,
+    ApiProvider, CredentialAccess, CustomEmbeddingModel, CustomModelPolicy, CustomProtocol,
+    CustomSampling, LoginError, ProviderAccount, ProviderAuth, SecretRef,
 };
 use crate::orchestrator::Orchestrator;
+use cairn_common::security::BrokeredSecret;
 use cairn_models::image_wire::ImagesEndpoint;
 use cairn_models::interface::decide::DecisionRoute;
 use cairn_models::interface::image::ImageRoute;
@@ -26,7 +28,7 @@ use cairn_models::wire::openai_compat::http::Endpoint;
 
 #[derive(Debug, Clone)]
 #[doc(hidden)]
-pub struct CustomProviderConfig {
+pub struct CustomProviderConfig<H = Vec<(String, String)>> {
     #[doc(hidden)]
     pub account_id: String,
     #[doc(hidden)]
@@ -36,7 +38,7 @@ pub struct CustomProviderConfig {
     #[doc(hidden)]
     pub protocol: CustomProtocol,
     #[doc(hidden)]
-    pub headers: Vec<(String, String)>,
+    pub headers: H,
     #[doc(hidden)]
     pub models: CustomModelPolicy,
     #[doc(hidden)]
@@ -49,52 +51,149 @@ pub struct CustomProviderConfig {
     pub images: Option<ImageCapabilities>,
 }
 
+fn configured_account(
+    orch: &Orchestrator,
+    account_id: &str,
+    project_id: Option<&str>,
+) -> Result<ProviderAccount<SecretRef>, LoginError> {
+    orch.provider_metadata()
+        .map_err(LoginError::Unavailable)?
+        .and_then(|metadata| {
+            metadata
+                .accounts_for_provider(ApiProvider::Custom, project_id)
+                .into_iter()
+                .find(|account| account.id == account_id)
+                .cloned()
+        })
+        .ok_or_else(|| {
+            "this custom provider is no longer configured; add it again in Settings → Providers"
+                .into()
+        })
+}
+
+// WHY: an endpoint's URL is in the metadata and its key is in the slot. Writers change both under
+// the metadata lease, so reading both under it keeps a new key from going to the old URL.
+pub(crate) fn resolve_endpoint(
+    orch: &Orchestrator,
+    provider: ApiProvider,
+    account_id: &str,
+    purpose: &str,
+    access: CredentialAccess,
+) -> Result<ProviderAuth<BrokeredSecret>, LoginError> {
+    orch.edit_provider_metadata(|metadata| {
+        let account = metadata
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id && account.api_provider == provider)
+            .ok_or("The selected provider account is no longer configured")?;
+        let auth = match orch.provider_secret_backend() {
+            Some(broker) => account
+                .resolve_brokered_auth_with_access(&*broker, purpose, access)
+                .map_err(LoginError::from),
+            None => account.auth.clone().try_map_secrets(|_, _| {
+                Err(LoginError::Unavailable(
+                    "The provider credential store is unavailable".into(),
+                ))
+            }),
+        };
+        Ok((auth, false))
+    })?
+}
+
+impl CustomProviderConfig<()> {
+    fn describe(
+        orch: &Orchestrator,
+        account_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let account = configured_account(orch, account_id, project_id)?;
+        Self::from_auth(account.id, account.label, account.auth, ())
+    }
+}
+
 impl CustomProviderConfig {
     pub(crate) fn resolve(
         orch: &Orchestrator,
         account_id: &str,
         project_id: Option<&str>,
     ) -> Result<Self, String> {
-        let store = orch
-            .get_credential_store()
-            .ok_or_else(|| "no identity store".to_string())?;
-        let account = store
-            .accounts_for_provider(ApiProvider::Custom, project_id)
-            .into_iter()
-            .find(|account| account.id == account_id)
-            .ok_or_else(|| {
-                "this custom provider is no longer configured; add it again in Settings → Providers"
-                    .to_string()
-            })?;
+        Self::resolve_with_access(
+            orch,
+            account_id,
+            project_id,
+            CredentialAccess::PromptAllowed,
+        )
+        .map_err(String::from)
+    }
+
+    pub(crate) fn resolve_with_access(
+        orch: &Orchestrator,
+        account_id: &str,
+        project_id: Option<&str>,
+        access: CredentialAccess,
+    ) -> Result<Self, LoginError> {
+        let account = configured_account(orch, account_id, project_id)?;
+        let auth = resolve_endpoint(
+            orch,
+            ApiProvider::Custom,
+            &account.id,
+            "custom provider request",
+            access,
+        )?;
+        let headers = match &auth {
+            ProviderAuth::CustomEndpoint {
+                protocol,
+                api_key,
+                headers,
+                ..
+            } => {
+                let operator: Vec<(String, String)> = headers
+                    .iter()
+                    .map(|header| (header.name.clone(), header.value.expose().to_string()))
+                    .collect();
+                request_headers(
+                    *protocol,
+                    api_key.as_ref().map(BrokeredSecret::expose),
+                    &operator,
+                )
+            }
+            _ => Vec::new(),
+        };
+        Ok(Self::from_auth(account.id, account.label, auth, headers)?)
+    }
+}
+
+impl<H> CustomProviderConfig<H> {
+    fn from_auth<S>(
+        account_id: String,
+        display_name: String,
+        auth: ProviderAuth<S>,
+        headers: H,
+    ) -> Result<Self, String> {
         let ProviderAuth::CustomEndpoint {
             base_url,
             protocol,
-            api_key,
+            models,
+            sampling,
+            max_output_tokens,
+            embeddings,
+            images,
+            ..
+        } = auth
+        else {
+            return Err(format!("account {account_id} is not a custom endpoint"));
+        };
+        Ok(Self {
+            account_id,
+            display_name,
+            base_url,
+            protocol,
             headers,
             models,
             sampling,
             max_output_tokens,
             embeddings,
-            ..
-        } = &account.auth
-        else {
-            return Err(format!("account {account_id} is not a custom endpoint"));
-        };
-        let operator: Vec<(String, String)> = headers
-            .iter()
-            .map(|header| (header.name.clone(), header.value.clone()))
-            .collect();
-        Ok(Self {
-            account_id: account.id.clone(),
-            display_name: account.label.clone(),
-            base_url: base_url.clone(),
-            protocol: *protocol,
-            headers: request_headers(*protocol, api_key.as_deref(), &operator),
-            models: models.clone(),
-            sampling: sampling.clone(),
-            max_output_tokens: *max_output_tokens,
-            embeddings: embeddings.clone(),
-            images: account.auth.image_capabilities(),
+            images: images.map(|images| *images),
         })
     }
 
@@ -174,7 +273,9 @@ impl CustomProviderConfig {
             CustomProtocol::ElevenLabs => Wire::ElevenLabsStreamInput,
         }
     }
+}
 
+impl CustomProviderConfig {
     #[doc(hidden)]
     pub fn decision_route(&self) -> Result<DecisionRoute, String> {
         let provider_name = self.display_name.clone();
@@ -297,6 +398,14 @@ impl CustomBackend {
         }
     }
 
+    fn described(
+        &self,
+        orch: &Orchestrator,
+        project_id: Option<&str>,
+    ) -> Result<CustomProviderConfig<()>, String> {
+        CustomProviderConfig::describe(orch, &self.account_id, project_id)
+    }
+
     fn config(
         &self,
         orch: &Orchestrator,
@@ -324,7 +433,7 @@ impl AgentBackend for CustomBackend {
     }
 
     fn serves(&self, orch: &Orchestrator, project_id: Option<&str>) -> Vec<ServedVerb> {
-        self.config(orch, project_id)
+        self.described(orch, project_id)
             .map(|config| config.serves())
             .unwrap_or_default()
     }
@@ -350,7 +459,7 @@ impl AgentBackend for CustomBackend {
         _provider: &str,
         _model: &str,
     ) -> Result<crate::backends::retention::ZdrMet, String> {
-        let config = self.config(orch, project_id)?;
+        let config = self.described(orch, project_id)?;
         crate::backends::retention::private_endpoint(&config.display_name, &config.base_url)
     }
 
@@ -359,7 +468,7 @@ impl AgentBackend for CustomBackend {
         orch: &Orchestrator,
         project_id: Option<&str>,
     ) -> Result<(), String> {
-        self.config(orch, project_id)?.require_turns()
+        self.described(orch, project_id)?.require_turns()
     }
 
     fn response_model_availability(
@@ -368,7 +477,7 @@ impl AgentBackend for CustomBackend {
         project_id: Option<&str>,
         model: &str,
     ) -> Result<(), String> {
-        let config = self.config(orch, project_id)?;
+        let config = self.described(orch, project_id)?;
         if let CustomModelPolicy::Explicit { ids } = &config.models {
             return if ids.iter().any(|id| id == model) {
                 Ok(())
@@ -402,7 +511,7 @@ impl AgentBackend for CustomBackend {
     ) -> Result<CompletionOutcome, CompletionFailure> {
         let config = self
             .config(orch, request.project_id.as_deref())
-            .map_err(|_| CompletionError::BackendUnavailable)?;
+            .map_err(CompletionError::Upstream)?;
         Ok(adapter::CustomAdapter::new(config)
             .complete(orch.models_runtime().complete.as_ref(), request)?)
     }
@@ -417,7 +526,19 @@ impl AgentBackend for CustomBackend {
         orch: &Orchestrator,
         _admitted: crate::backends::Admitted,
     ) -> Result<(), String> {
-        let provider = self.config(orch, Some(&config.project_id))?;
+        let provider = CustomProviderConfig::resolve_with_access(
+            orch,
+            &self.account_id,
+            Some(&config.project_id),
+            config.login().access,
+        )
+        .map_err(|error| {
+            refused_login(
+                orch,
+                &config.run_id,
+                LoginRefusal::on(&self.account_id)(error),
+            )
+        })?;
         provider.require_turns()?;
         crate::backends::http_loop::start_session(
             config,
@@ -444,7 +565,7 @@ impl AgentBackend for CustomBackend {
         project_id: Option<&str>,
         _model: Option<&str>,
     ) -> bool {
-        self.config(orch, project_id).map_or(true, |config| {
+        self.described(orch, project_id).map_or(true, |config| {
             crate::backends::endpoint_needs_host_network(&config.base_url)
         })
     }

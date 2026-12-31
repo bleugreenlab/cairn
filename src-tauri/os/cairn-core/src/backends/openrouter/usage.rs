@@ -1,4 +1,5 @@
 use super::{openrouter_api_key, OPENROUTER_BACKEND_KEY};
+use crate::credentials::CredentialAccess;
 use crate::orchestrator::Orchestrator;
 use cairn_analytics::{self as analytics, types::Scope, types::TimeRange};
 use cairn_models::types::usage::{ProviderModelUsageRow, ProviderUsageSnapshot};
@@ -6,13 +7,27 @@ use cairn_models::usage::openrouter::fetch_openrouter_credits;
 
 const OPENROUTER_USAGE_SOURCE: &str = "openrouter_generation";
 
-pub async fn collect_openrouter_usage_snapshot(orch: &Orchestrator) -> ProviderUsageSnapshot {
-    let Some(api_key) = openrouter_api_key(orch) else {
-        return ProviderUsageSnapshot::unsupported(
-            OPENROUTER_BACKEND_KEY,
-            OPENROUTER_USAGE_SOURCE,
-            "Connect an OpenRouter account to see usage.",
-        );
+pub async fn collect_openrouter_usage_snapshot(
+    orch: &Orchestrator,
+    access: CredentialAccess,
+) -> ProviderUsageSnapshot {
+    let api_key = match openrouter_api_key(orch, access) {
+        Ok(Some(api_key)) => api_key,
+        Ok(None) => {
+            return ProviderUsageSnapshot::unsupported(
+                OPENROUTER_BACKEND_KEY,
+                OPENROUTER_USAGE_SOURCE,
+                "Connect an OpenRouter account to see usage.",
+            );
+        }
+        Err(error) => {
+            return ProviderUsageSnapshot::error(
+                OPENROUTER_BACKEND_KEY,
+                OPENROUTER_USAGE_SOURCE,
+                error,
+                None,
+            );
+        }
     };
 
     let rows = match analytics::provider_model_costs(
@@ -44,7 +59,7 @@ pub async fn collect_openrouter_usage_snapshot(orch: &Orchestrator) -> ProviderU
         })
         .collect();
 
-    let (credits, raw) = fetch_openrouter_credits(&api_key).await;
+    let (credits, raw) = fetch_openrouter_credits(api_key.expose()).await;
 
     ProviderUsageSnapshot {
         backend: OPENROUTER_BACKEND_KEY.to_string(),

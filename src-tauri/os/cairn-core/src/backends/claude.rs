@@ -15,7 +15,10 @@ use super::run_state::{
     run_status, transition_run_to_live,
 };
 
-use crate::credentials::{AccountBlock, AccountHoldKind, RoutedProvider};
+use crate::credentials::{
+    AccountBlock, AccountHoldKind, ApiProvider, CredentialAccess, LoginError, RoutedProvider,
+    SecretRef,
+};
 use crate::models::{ContextTokenState, RunStatus, TurnEndReason};
 use crate::orchestrator::session::{
     assemble_prompt_segments, flatten_prompt_segments, insert_error_event,
@@ -23,6 +26,7 @@ use crate::orchestrator::session::{
     SelectionMode,
 };
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::identity::{CredentialStoreExt, RuntimeIdentity};
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::types::catalog::{
@@ -59,19 +63,13 @@ pub struct ClaudeLaunchCredential {
 #[doc(hidden)]
 pub fn claude_launch_credential(
     orch: &Orchestrator,
-    user: &cairn_core_base::identity::UserIdentity,
-) -> Result<ClaudeLaunchCredential, String> {
+    user: &RuntimeIdentity,
+    access: CredentialAccess,
+) -> Result<ClaudeLaunchCredential, LoginError> {
     use cairn_models::claude::api_key::{api_key_launch, prepare_api_key_home};
-    const ANTHROPIC_PROVIDER: &str = "anthropic";
     match &user.claude_auth {
-        Some(crate::credentials::ClaudeAuth::ApiKey(key)) => {
-            let leased = crate::security::broker::backend::agent_credential(
-                ANTHROPIC_PROVIDER,
-                user.email.as_str(),
-                crate::security::broker::backend::CLAUDE_ROLE,
-                key,
-            )?;
-            log::info!("Leased an Anthropic API key (len={})", leased.len());
+        Some(crate::credentials::ClaudeAuth::ApiKey(reference)) => {
+            let leased = lease_api_key(orch, reference, access)?;
             let home = prepare_api_key_home(orch.credential_store_handle().config_dir())?;
             Ok(ClaudeLaunchCredential {
                 secrets: api_key_launch(&leased, &home),
@@ -81,7 +79,7 @@ pub fn claude_launch_credential(
         }
         Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) => {
             let subscriptions = orch.subscriptions();
-            let credential = subscriptions.claude_session_credential(orch, account_id)?;
+            let credential = subscriptions.claude_session_credential(orch, account_id, access)?;
             let config_dir = subscriptions
                 .claude_home(orch, account_id)
                 .ok_or_else(|| format!("Claude profile {account_id} has no home"))?;
@@ -95,8 +93,45 @@ pub fn claude_launch_credential(
                 config_dir,
             })
         }
-        None => Err(NO_CLAUDE_CREDENTIAL.to_string()),
+        None => Err(NO_CLAUDE_CREDENTIAL.into()),
     }
+}
+
+fn lease_api_key(
+    orch: &Orchestrator,
+    reference: &SecretRef,
+    access: CredentialAccess,
+) -> Result<String, LoginError> {
+    use crate::security::broker::{backend, CredentialSource};
+
+    let provider = ApiProvider::Anthropic;
+    let key = orch
+        .resolve_provider_api_key_with_access(provider, reference, "claude session launch", access)
+        .map_err(|error| {
+            let reason = format!("The selected Anthropic API key could not be opened: {error}");
+            match error {
+                LoginError::Unavailable(_) => LoginError::Unavailable(reason),
+                LoginError::Other(_) => LoginError::Other(reason),
+            }
+        })?;
+    let lease = || {
+        backend::agent_credential(
+            provider.as_str(),
+            reference.as_str(),
+            backend::CLAUDE_ROLE,
+            key.expose(),
+        )
+    };
+    let leased = lease()?;
+    if leased == key.expose() {
+        return Ok(leased);
+    }
+    // WHY: a slot keeps its reference when its key is replaced, so a live lease can still hold the old key.
+    crate::security::lease::leases().revoke_source(&CredentialSource::ModelBackend {
+        provider: provider.as_str().to_string(),
+        account_id: reference.as_str().to_string(),
+    });
+    Ok(lease()?)
 }
 
 // WHY: The host can decline digest recovery; the diagnostic must not promise it.
@@ -109,10 +144,7 @@ fn session_unresolvable_message(predates_api_key_home: bool) -> &'static str {
 }
 
 #[doc(hidden)]
-pub fn claude_launch_env(
-    run_id: &str,
-    user: &cairn_core_base::identity::UserIdentity,
-) -> BTreeMap<String, String> {
+pub fn claude_launch_env(run_id: &str, user: &RuntimeIdentity) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("CAIRN_RUN_ID".to_string(), run_id.to_string()),
         ("GIT_AUTHOR_NAME".to_string(), user.name.clone()),
@@ -217,9 +249,13 @@ fn account_hold_kind(depletion: ProviderDepletion) -> Option<AccountHoldKind> {
 }
 
 fn signed_in_as(orch: &Orchestrator, account_id: &str) -> String {
-    orch.get_credential_store()
-        .and_then(|store| store.accounts.into_iter().find(|a| a.id == account_id))
-        .map(|account| account.email.unwrap_or(account.label))
+    orch.provider_metadata()
+        .ok()
+        .flatten()
+        .and_then(|metadata| {
+            let account = metadata.accounts.iter().find(|a| a.id == account_id)?;
+            Some(account.email.as_ref().unwrap_or(&account.label).clone())
+        })
         .unwrap_or_else(|| account_id.to_string())
 }
 
@@ -684,7 +720,9 @@ pub struct ClaudeOpenConfig {
     #[doc(hidden)]
     pub mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
     #[doc(hidden)]
-    pub identity: Option<cairn_core_base::identity::UserIdentity>,
+    pub identity: Option<RuntimeIdentity>,
+    #[doc(hidden)]
+    pub credential_access: CredentialAccess,
     #[doc(hidden)]
     pub one_shot_prompt: Option<String>,
     #[doc(hidden)]
@@ -713,6 +751,7 @@ impl ClaudeOpenConfig {
             mcp: config.mcp.clone(),
             mcp_bearer: config.mcp_bearer.clone(),
             identity: config.identity.clone(),
+            credential_access: config.credential_access,
             one_shot_prompt: (!config.bidirectional).then(|| config.prompt.clone()),
             prompt_profile: config.prompt_profile,
             system_prompt_content: config.system_prompt_content.clone(),
@@ -788,7 +827,12 @@ pub(crate) fn open_claude(
         .ok_or_else(|| format!("run {} has no MCP bearer to attach Cairn with", open.run_id))?;
     let mcp_credential = crate::callback::run_bearer::mcp_credential_env(&open.mcp, mcp_bearer)?;
 
-    let identity = open.identity.clone().or_else(|| orch.get_identity());
+    let identity = match &open.identity {
+        Some(identity) => Some(identity.clone()),
+        None => orch
+            .provider_metadata()?
+            .map(|metadata| metadata.resolve(None, None)),
+    };
 
     let managed_account = identity.as_ref().and_then(|user| match &user.claude_auth {
         Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) => {
@@ -813,7 +857,12 @@ pub(crate) fn open_claude(
         secrets: credential,
         generation: credential_generation,
         config_dir: claude_config_dir,
-    } = claude_launch_credential(orch, &user)?;
+    } = claude_launch_credential(orch, &user, open.credential_access).map_err(|error| {
+        if matches!(error, LoginError::Unavailable(_)) {
+            orch.start_attempts.login_was_unavailable(&open.run_id);
+        }
+        error.to_string()
+    })?;
     secrets.extend(credential);
 
     log::info!(
@@ -1398,9 +1447,10 @@ fn serve_one_shot(
     use cairn_models::interface::session::{ApprovalMode, PlacedFile, SessionStart};
     use cairn_models::session::one_shot::await_one_shot;
 
-    let secrets = claude_launch_credential(orch, &selection.identity)
-        .map_err(CompletionError::Upstream)?
-        .secrets;
+    let secrets =
+        claude_launch_credential(orch, &selection.identity, CredentialAccess::PromptAllowed)
+            .map_err(|error| CompletionError::Upstream(error.to_string()))?
+            .secrets;
     let metered = matches!(
         selection.identity.claude_auth,
         Some(crate::credentials::ClaudeAuth::ApiKey(_))
@@ -1492,11 +1542,11 @@ pub fn discover_catalog_blocking(
 fn usable_claude_credential(orch: &Orchestrator) -> Result<(), String> {
     const NO_ACCOUNT: &str =
         "No Claude account is configured. Sign in with a Claude subscription or add an API key.";
-    let store = orch.get_credential_store().ok_or(NO_ACCOUNT)?;
-    let accounts: Vec<_> = store
+    let metadata = orch.provider_metadata()?.ok_or(NO_ACCOUNT)?;
+    let accounts: Vec<_> = metadata
         .accounts
         .iter()
-        .filter(|account| account.api_provider == crate::credentials::ApiProvider::Anthropic)
+        .filter(|account| account.api_provider == ApiProvider::Anthropic)
         .collect();
     if accounts.iter().any(|account| {
         matches!(
@@ -2005,5 +2055,232 @@ fn launched_claude_runtime(
             },
             resume_predates_api_key_home,
         }),
+    }
+}
+
+#[cfg(test)]
+mod api_key_launch_tests {
+    use super::*;
+    use crate::credentials::{provider_slot, ProviderAuth};
+    use crate::orchestrator::models::testing::bare_orchestrator;
+    use cairn_secret_store::{Expected, Locator, SlotValue, Via};
+
+    fn add_key(orch: &Orchestrator, key: &str) -> String {
+        orch.add_account(
+            ApiProvider::Anthropic,
+            "Key".to_string(),
+            ProviderAuth::ApiKey {
+                value: key.to_string(),
+            },
+            None,
+        )
+        .unwrap()
+        .id
+    }
+
+    fn identity(orch: &Orchestrator, account_id: &str) -> RuntimeIdentity {
+        orch.provider_metadata()
+            .unwrap()
+            .unwrap()
+            .resolve_with_provider_account("claude", account_id)
+            .unwrap()
+    }
+
+    fn locator(orch: &Orchestrator, account_id: &str) -> Locator {
+        let metadata = orch.provider_metadata().unwrap().unwrap();
+        let account = metadata
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .unwrap();
+        provider_slot(account).unwrap().0
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_account_launches_on_its_own_key() {
+        let orch = bare_orchestrator().await;
+        let (first, second) = ("sk-ant-first-7Hq2Vx9Lm", "sk-ant-second-4Tz8Wc3Np");
+        let accounts = [
+            (add_key(&orch, first), first),
+            (add_key(&orch, second), second),
+        ];
+        for (account_id, key) in &accounts {
+            let launch = claude_launch_credential(
+                &orch,
+                &identity(&orch, account_id),
+                CredentialAccess::PromptAllowed,
+            )
+            .unwrap();
+            assert!(launch.secrets.contains_value(key));
+            assert_eq!(launch.generation, None);
+            assert!(launch.config_dir.starts_with(&orch.config_dir));
+        }
+    }
+
+    async fn restarted_on_a_closed_store() -> (
+        Orchestrator,
+        Arc<cairn_secret_store::custody::MemoryCustody>,
+        String,
+    ) {
+        use cairn_secret_store::{SealedFileStore, SecretBackend, StoreState, DEFAULT_DEADLINE};
+        cairn_common::scratch::testing::pin_private_root();
+        let root = tempfile::tempdir().unwrap().keep();
+        let home = root.join("config");
+        std::fs::create_dir_all(&home).unwrap();
+        let custody = Arc::new(cairn_secret_store::custody::MemoryCustody::new());
+        let started = |data: &'static str, store: SealedFileStore| {
+            let (data, home) = (root.join(data), home.clone());
+            async move {
+                std::fs::create_dir_all(&data).unwrap();
+                let db = LocalDb::open_migrated_for_test(data.join("orch.db"))
+                    .await
+                    .unwrap();
+                let search =
+                    cairn_core_base::storage::SearchIndex::open_or_create(data.join("search"))
+                        .unwrap();
+                crate::orchestrator::OrchestratorBuilder::new(
+                    Arc::new(cairn_core_base::db::DbState::new(
+                        Arc::new(db),
+                        Arc::new(search),
+                    )),
+                    Arc::new(
+                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                    ),
+                    home,
+                    crate::surface_testing::surface_ports(),
+                )
+                .provider_secrets(Arc::new(
+                    crate::security::broker::store::BrokerAccountSecrets::over(Arc::new(store)),
+                ))
+                .build()
+            }
+        };
+        let open = || SealedFileStore::open(&home, custody.clone(), DEFAULT_DEADLINE);
+        let account_id = add_key(&started("before", open()).await, CLOSED_STORE_KEY);
+        custody.set_unavailable(Some("the keychain is locked"));
+        let closed = open();
+        assert_ne!(closed.state(), StoreState::Ready);
+        custody.set_unavailable(None);
+        (started("after", closed).await, custody, account_id)
+    }
+
+    const CLOSED_STORE_KEY: &str = "sk-ant-closed-5Mn8Rw2Kc";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_launch_on_a_closed_store_asks_nobody_and_reports_the_wait() {
+        let (orch, custody, account_id) = restarted_on_a_closed_store().await;
+        let user = identity(&orch, &account_id);
+        let mut config =
+            crate::orchestrator::models::testing::config("run-held", "sess-held", "sonnet", false);
+        config.identity = Some(user.clone());
+        config.credential_access = CredentialAccess::NoPrompt;
+        orch.start_attempts.open("run-held");
+        let asked = custody.loads();
+
+        let refused = open_claude(
+            &orch,
+            &ClaudeOpenConfig::of(&config),
+            Vec::new(),
+            std::time::Instant::now(),
+        );
+
+        assert!(matches!(refused, Err(OpenFailure::Refused(_))));
+        assert!(orch.start_attempts.found_login_unavailable("run-held"));
+        assert_eq!(custody.loads(), asked, "nobody was asked for the key");
+
+        let launch =
+            claude_launch_credential(&orch, &user, CredentialAccess::PromptAllowed).unwrap();
+        assert!(launch.secrets.contains_value(CLOSED_STORE_KEY));
+        assert_eq!(custody.loads(), asked + 1, "a person's launch may ask");
+        claude_launch_credential(&orch, &user, CredentialAccess::NoPrompt)
+            .expect("an open store serves a held launch");
+        assert_eq!(custody.loads(), asked + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_with_no_account_is_not_reported_as_an_unreadable_login() {
+        let orch = bare_orchestrator().await;
+        let account_id = add_key(&orch, "sk-ant-unused-3Hb7");
+        let mut config =
+            crate::orchestrator::models::testing::config("run-none", "sess-none", "sonnet", false);
+        config.identity = Some(RuntimeIdentity {
+            claude_auth: None,
+            ..identity(&orch, &account_id)
+        });
+        config.credential_access = CredentialAccess::NoPrompt;
+        orch.start_attempts.open("run-none");
+
+        let refused = open_claude(
+            &orch,
+            &ClaudeOpenConfig::of(&config),
+            Vec::new(),
+            std::time::Instant::now(),
+        );
+
+        assert!(matches!(refused, Err(OpenFailure::Refused(_))));
+        assert!(!orch.start_attempts.found_login_unavailable("run-none"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_key_is_used_while_the_old_lease_is_live() {
+        let orch = bare_orchestrator().await;
+        let (old, new) = ("sk-ant-old-6Rk1Yb5Qs", "sk-ant-new-9Dw3Jf7Gt");
+        let account_id = add_key(&orch, old);
+        let user = identity(&orch, &account_id);
+        let before =
+            claude_launch_credential(&orch, &user, CredentialAccess::PromptAllowed).unwrap();
+        assert!(before.secrets.contains_value(old));
+
+        orch.provider_secret_backend()
+            .unwrap()
+            .put(
+                ApiProvider::Anthropic.as_str(),
+                locator(&orch, &account_id),
+                "Key".to_string(),
+                SlotValue::single(
+                    crate::credentials::API_KEY_FIELD,
+                    zeroize::Zeroizing::new(new.to_string()),
+                ),
+                crate::security::broker::store::from_this_machine(Via::Settings).unwrap(),
+            )
+            .unwrap();
+
+        let after =
+            claude_launch_credential(&orch, &user, CredentialAccess::PromptAllowed).unwrap();
+        assert!(after.secrets.contains_value(new));
+        assert!(!after.secrets.contains_value(old));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_slot_is_refused_as_itself_and_never_served_from_a_lease() {
+        let orch = bare_orchestrator().await;
+        let key = "sk-ant-gone-2Xv6Pn8Zk";
+        let account_id = add_key(&orch, key);
+        let user = identity(&orch, &account_id);
+        claude_launch_credential(&orch, &user, CredentialAccess::PromptAllowed).unwrap();
+
+        let locator = locator(&orch, &account_id);
+        let broker = orch.provider_secret_backend().unwrap();
+        let slot = broker.lookup(&locator).unwrap().unwrap();
+        let expected = Expected {
+            slot_ref: slot.slot_ref,
+            generation: slot.generation,
+        };
+        assert!(broker.remove_if(&locator, &expected).unwrap());
+
+        let missing = claude_launch_credential(&orch, &user, CredentialAccess::PromptAllowed)
+            .unwrap_err()
+            .to_string();
+        assert_ne!(missing, NO_CLAUDE_CREDENTIAL);
+        assert!(!missing.contains(key));
+
+        let absent = RuntimeIdentity {
+            claude_auth: None,
+            ..user
+        };
+        assert_eq!(
+            claude_launch_credential(&orch, &absent, CredentialAccess::PromptAllowed).unwrap_err(),
+            LoginError::from(NO_CLAUDE_CREDENTIAL)
+        );
     }
 }

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 struct CapturingClaudeBackend {
-    identity: Arc<std::sync::Mutex<Option<cairn_core_base::identity::UserIdentity>>>,
+    identity: Arc<std::sync::Mutex<Option<cairn_core_base::identity::RuntimeIdentity>>>,
     prompts: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     messages: Option<
         Arc<std::sync::Mutex<Vec<cairn_core::internal::agent_process::stdin::MessageContent>>>,
@@ -588,6 +588,7 @@ fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
         config_dir,
         cairn_core::internal::surface_testing::surface_ports(),
     )
+    .provider_test_custody()
     .build()
 }
 
@@ -654,6 +655,8 @@ async fn assembled_prompt_is_byte_identical_with_hostile_or_unreadable_catalogs(
             None,
             None,
             cairn_models::interface::session::InputAuthor::Operator,
+            None,
+            cairn_core::credentials::CredentialAccess::PromptAllowed,
             None,
         )
         .expect("session reaches the capturing backend without contacting MCP");
@@ -1050,22 +1053,35 @@ async fn an_empty_provider_holds_and_anything_left_in_scope_refuses() {
     let orch = test_orchestrator(Arc::new(migrated_db().await));
     let classify = |accounts: &[(ApiProvider, ProviderAuth, Option<&str>)],
                     explicit_other_project: bool| {
-        if let Some(mut store) = orch.get_credential_store() {
-            store.accounts.clear();
-            orch.save_credential_store(store).unwrap();
-        }
+        orch.edit_provider_metadata(|metadata| {
+            metadata.accounts.clear();
+            Ok(((), true))
+        })
+        .unwrap();
         let mut ids = Vec::new();
         for (provider, auth, project) in accounts {
-            ids.push(
-                orch.add_account(
+            let id = orch
+                .add_account(
                     *provider,
                     "Account".into(),
                     auth.clone(),
                     project.map(str::to_string),
                 )
                 .unwrap()
-                .id,
-            );
+                .id;
+            if let ProviderAuth::ClaudeProfile { oauth: Some(oauth) } = auth {
+                orch.edit_provider_metadata(|metadata| {
+                    metadata
+                        .subscriptions
+                        .entry(id.clone())
+                        .or_default()
+                        .sign_in_expiry =
+                        cairn_core::credentials::SignInExpiry::from_claude_oauth(oauth);
+                    Ok(((), true))
+                })
+                .unwrap();
+            }
+            ids.push(id);
         }
         let explicit = explicit_other_project.then(|| ids[0].as_str());
         routing_refusal(
@@ -1139,6 +1155,97 @@ async fn an_empty_provider_holds_and_anything_left_in_scope_refuses() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_accounts_hold_every_provider_without_asking_for_a_sign_in() {
+    use cairn_attention::wakes::provider_limits::{
+        arm_supply_hold, sign_in_wait, HoldKind, SupplyRefusal, SIGN_INS_UNAVAILABLE,
+    };
+    use cairn_core::credentials::RoutedProvider;
+    use cairn_core::internal::orchestrator::wakes::hold_can_launch;
+    let db = Arc::new(migrated_db().await);
+    seed_session(&db).await;
+    let orch = test_orchestrator(db.clone());
+    let marker = orch.config_dir.join("credentials.yaml");
+    std::fs::write(&marker, "version: 2\n").unwrap();
+    assert!(orch.provider_metadata().is_err());
+    let job = db
+        .query_opt_text("SELECT id FROM jobs LIMIT 1", ())
+        .await
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+         VALUES ('head', 'sess', ?1, 99, 'interrupted', 'initial', 1, 1)",
+        (job.clone(),),
+    )
+    .await
+    .unwrap();
+
+    for provider in [
+        RoutedProvider::Claude,
+        RoutedProvider::Codex,
+        RoutedProvider::Agy,
+    ] {
+        let wait = sign_in_wait(provider.backend(), Some("m"));
+        assert_eq!(wait.reason, SIGN_INS_UNAVAILABLE);
+        for explicit in [None, Some("acc")] {
+            assert_eq!(
+                routing_refusal(
+                    &orch,
+                    provider,
+                    Some("p"),
+                    explicit,
+                    Some("m"),
+                    "refused".into()
+                ),
+                RouteRefusal::NoSupply(wait.clone()),
+                "{provider:?}"
+            );
+        }
+        assert!(matches!(
+            resolve_routed_session_identity(&orch, provider, "sess", Some("p"), Some("m"), None),
+            Err(RouteRefusal::NoSupply(refusal)) if refusal == wait
+        ));
+        let now = chrono::Utc::now().timestamp();
+        let hold = arm_supply_hold(
+            &db,
+            SupplyRefusal {
+                job_id: job.clone(),
+                kind: HoldKind::Resume,
+                backend: provider.backend().into(),
+                run_id: None,
+                turn_id: Some("head".into()),
+                refusal: cairn_models::types::supply::CapacityRefusal {
+                    subject: format!("{}/m", provider.backend()),
+                    reason: "limited".into(),
+                    retry_at: Some(now - 1),
+                    retry_account: None,
+                },
+                now,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !hold_can_launch(&orch, &db, &hold, now).await.unwrap(),
+            "{provider:?}: an unreadable account list releases nothing"
+        );
+    }
+
+    std::fs::remove_file(&marker).unwrap();
+    assert!(matches!(
+        routing_refusal(
+            &orch,
+            RoutedProvider::Codex,
+            Some("p"),
+            None,
+            Some("m"),
+            "refused".into()
+        ),
+        RouteRefusal::NoSupply(refusal) if refusal.reason.contains("sign in")
+    ));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_provider_with_no_account_holds_its_sessions_with_the_cure() {
     use cairn_core::credentials::{ApiProvider, ProviderAuth, RoutedProvider};
@@ -1156,7 +1263,7 @@ async fn a_provider_with_no_account_holds_its_sessions_with_the_cure() {
         other => panic!("{provider:?}: {other:?}"),
     };
 
-    assert!(orch.get_credential_store().is_none());
+    assert!(orch.provider_metadata().unwrap().is_none());
     assert!(matches!(
         routing_refusal(
             &orch,
@@ -1534,12 +1641,10 @@ async fn removal_restart_and_session_start_pin_the_healthy_claude_profile() {
     .unwrap();
 
     orch.remove_account(&exhausted.id).unwrap();
-    let loaded = cairn_core::credentials::store::load_credential_store(&orch.config_dir)
-        .unwrap()
-        .unwrap();
     let db_state = orch.db.clone();
     let services = orch.services.clone();
     let config_dir = orch.config_dir.clone();
+    let secrets = cairn_models::subscription::ModelHost::account_secrets(&orch).unwrap();
     drop(orch);
     let restarted = Orchestrator::builder(
         db_state,
@@ -1547,7 +1652,7 @@ async fn removal_restart_and_session_start_pin_the_healthy_claude_profile() {
         config_dir,
         cairn_core::internal::surface_testing::surface_ports(),
     )
-    .credential_store(Some(loaded))
+    .provider_secrets(secrets)
     .build();
     let launched_identity = Arc::new(std::sync::Mutex::new(None));
     install_test_session_backend(Box::new(CapturingClaudeBackend {
@@ -1572,6 +1677,8 @@ async fn removal_restart_and_session_start_pin_the_healthy_claude_profile() {
         None,
         None,
         cairn_models::interface::session::InputAuthor::Operator,
+        None,
+        cairn_core::credentials::CredentialAccess::PromptAllowed,
         None,
     )
     .expect("session reaches the backend boundary");
@@ -1658,6 +1765,8 @@ async fn a_launch_quoting_another_projects_image_starts_without_it_and_says_so()
         None,
         None,
         cairn_models::interface::session::InputAuthor::Operator,
+        None,
+        cairn_core::credentials::CredentialAccess::PromptAllowed,
         None,
     )
     .expect("another project's image does not refuse the launch");
@@ -1768,6 +1877,8 @@ async fn automatic_balancing_session_start_logs_the_selection_without_a_transcri
         None,
         cairn_models::interface::session::InputAuthor::Operator,
         None,
+        cairn_core::credentials::CredentialAccess::PromptAllowed,
+        None,
     )
     .expect("session reaches the backend boundary");
 
@@ -1851,7 +1962,7 @@ async fn unavailable_managed_claude_profile_falls_back_to_anthropic_api_key() {
                 windows_captured_at: None,
             }),
         });
-    orch.save_credential_store(store).unwrap();
+    orch.seed_provider_accounts(store.accounts).unwrap();
 
     assert!(orch
         .select_routed_identity(
@@ -1874,7 +1985,11 @@ async fn unavailable_managed_claude_profile_falls_back_to_anthropic_api_key() {
     .identity;
     assert!(matches!(
         identity.claude_auth,
-        Some(cairn_core::credentials::ClaudeAuth::ApiKey(ref key)) if key == "sk-ant-fallback"
+        Some(cairn_core::credentials::ClaudeAuth::ApiKey(ref key))
+            if orch.provider_metadata().unwrap().unwrap().accounts.iter().any(|account| {
+                matches!(&account.auth,
+                    cairn_core::credentials::ProviderAuth::ApiKey { value } if value == key)
+            })
     ));
 }
 
@@ -1996,6 +2111,8 @@ async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration(
             None,
             None,
             cairn_models::interface::session::InputAuthor::Operator,
+            None,
+            cairn_core::credentials::CredentialAccess::PromptAllowed,
             None,
         )
         .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
@@ -2797,8 +2914,14 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
     ));
 
     use std::os::unix::fs::DirBuilderExt;
-    let mut store =
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+    let metadata = || orch.provider_metadata().unwrap().unwrap();
+    let publish = |next: cairn_core::credentials::ProviderMetadata| {
+        orch.edit_provider_metadata(|current| {
+            *current = next;
+            Ok(((), true))
+        })
+        .unwrap();
+    };
     let now = chrono::Utc::now().timestamp();
     let [first, second, third] = [
         "first@example.test",
@@ -2813,12 +2936,13 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
             .mode(0o700)
             .create(cairn_common::paths::agy_profile_home(uuid))
             .unwrap();
-        store
-            .register_agy_profile(id.clone(), email, None, now)
-            .unwrap();
+        orch.edit_provider_metadata(|metadata| {
+            metadata.register_agy_profile(id.clone(), email, None, now)?;
+            Ok(((), true))
+        })
+        .unwrap();
         id
     });
-    orch.save_credential_store(store).unwrap();
     let residence = |refused| {
         agy_residence(
             &orch,
@@ -2845,27 +2969,27 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
         AgyResidence::Replace(_)
     ));
     assert!(matches!(accountless(false), AgyResidence::Replace(_)));
-    let signed_in_here = orch.get_credential_store().unwrap();
+    let signed_in_here = metadata();
     let mut store = signed_in_here.clone();
     store.accounts[0].auth = cairn_core::credentials::ProviderAuth::AgyProfile {
         host_id: "the-mac".into(),
     };
-    orch.save_credential_store(store).unwrap();
+    publish(store);
     assert!(
         matches!(residence(false), AgyResidence::Replace(account) if account != first),
         "an account signed in elsewhere never launches here"
     );
-    orch.save_credential_store(signed_in_here).unwrap();
+    publish(signed_in_here);
     assert!(matches!(residence(true), AgyResidence::Replace(_)));
     assert!(matches!(legacy(), AgyResidence::Replace(_)));
 
-    let mut store = orch.get_credential_store().unwrap();
+    let mut store = metadata();
     store
         .project_overrides
         .entry("p".into())
         .or_default()
         .agy_account_id = Some(second.clone());
-    orch.save_credential_store(store).unwrap();
+    publish(store);
     assert_eq!(residence(false), AgyResidence::Resume);
 
     db.execute(
@@ -2877,7 +3001,7 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
     let maintenance = orch.drain_agy_profile(&first).await.unwrap();
     assert_eq!(residence(false), AgyResidence::Wait);
     assert_eq!(residence(true), AgyResidence::Wait);
-    let healthy = orch.get_credential_store().unwrap();
+    let healthy = metadata();
     let mut store = healthy.clone();
     store
         .hold_account(
@@ -2887,11 +3011,11 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
             now,
         )
         .unwrap();
-    orch.save_credential_store(store).unwrap();
+    publish(store);
     drop(maintenance);
     assert_eq!(residence(false), AgyResidence::Wait);
     assert_eq!(residence(true), AgyResidence::Wait);
-    orch.save_credential_store(healthy).unwrap();
+    publish(healthy);
     assert_eq!(residence(false), AgyResidence::Resume);
     assert_eq!(
         cairn_core::sessions::queries::get(&db, "sess")
@@ -2905,9 +3029,9 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
     orch.record_agy_quota_block(&first, now + 3600, now)
         .unwrap();
     assert_eq!(residence(false), AgyResidence::Replace(second.clone()));
-    let mut store = orch.get_credential_store().unwrap();
+    let mut store = metadata();
     store.remove_account(&first).unwrap();
-    orch.save_credential_store(store).unwrap();
+    publish(store);
     assert_eq!(residence(false), AgyResidence::Replace(second.clone()));
     orch.record_agy_quota_block(&second, now + 3600, now)
         .unwrap();
@@ -2920,10 +3044,10 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
         AgyResidence::Wait,
         "the project names an account that cannot serve"
     );
-    let named = orch.get_credential_store().unwrap();
+    let named = metadata();
     let mut store = named.clone();
     store.project_overrides.clear();
-    orch.save_credential_store(store).unwrap();
+    publish(store);
     assert_eq!(legacy(), AgyResidence::Replace(third.clone()));
     orch.record_agy_quota_block(&third, now + 3600, now)
         .unwrap();
@@ -2933,7 +3057,7 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
         AgyResidence::Wait,
         "a conversation left elsewhere waits for an account rather than resuming"
     );
-    orch.save_credential_store(named).unwrap();
+    publish(named);
 
     db.execute_script("UPDATE sessions SET account_id=NULL WHERE id='sess'")
         .await
@@ -2947,13 +3071,13 @@ async fn agy_residence_waits_for_auth_and_rolls_over_only_at_quota_or_removal() 
         None
     );
 
-    let mut store = orch.get_credential_store().unwrap();
+    let mut store = metadata();
     store
         .project_overrides
         .entry("p".into())
         .or_default()
         .agy_account_id = Some(first.clone());
-    orch.save_credential_store(store).unwrap();
+    publish(store);
     assert_eq!(residence(false), AgyResidence::Wait);
 }
 

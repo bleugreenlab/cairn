@@ -22,6 +22,7 @@ pub enum Workload {
     AgentJobs {
         jobs: Vec<crate::models::Job>,
         cause: crate::effects::types::WakeCause,
+        credential_prompt_allowed: bool,
     },
     Action {
         action_run_id: String,

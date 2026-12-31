@@ -1,0 +1,11 @@
+# Synthetic unversioned v1 identity.yaml
+userId: "user_synthetic_v1"
+name: "Synthetic V1"
+email: "legacy-git@example.invalid"
+claudeAuth:
+  type: "api_key"
+  encrypted: "AZdbTmCk8tF7TgVmvcqJRaNHkSX6xomZQVggZABECqSnehDMI77drLTdlqcz8ZyI+deN2wkZe58="
+codexAuth:
+  type: "o_auth_token"
+  encrypted: "AcHS2q/i0Ng9goDkI8QNOJmwRsi2G2Ev5JVU8kHxkCDveiX3jNwR5qpgjOCYBMcHfJ+7sj161YkWVriviteTiJI9Ofi1pyWZWzpmAiSQWU1d98eJ+cvpjpYRksjWSoLn/+5ZoBKuSXXy5kSDRssPSxQTenzVJCAcEl6hCxD54qa6mcwrcmtODGP11pOO7Fhcr3rthQVMqsL6p40OJCQd6y/g431O9DmOEZLQoZldJGDyZjljbmFwSWhxJbOhhcXxBGLlweDCTQaXUkAKLa73Y1aK4lcDcFucdjfJWhzb/gg76R7WOxJ+rHC//uPOIto+vGB8GO+sU7rG0C7kWQbLXa0QZI7LMVxWZzd46vciqtXb7RlsZEa+3/EPzMAjLDbFxb2P2y1W156m1tbQEwlDma6kicdc9YXXR1/yWV6X8yrC2s2xyaj6gKk22StXJ1f1L17Yv/5XKpfncWbH1hQsKPsZAKv83SJux+jt7lkaLuY3yXE27apZzNm+U6jEbkupqPbpuDlpxPOtMKDBlMZDazCejsvOIm89OnmgUtjbbkPHskJk5PAUod+BxNLf+TrxLExkyctC9jv2kcIWxzeX9kLBeTHr5AavpHqeuY7wVKayTAEvgwd1voEelq7nFqUJB5dmQrPOpMM="
+githubToken: "ASLLZ7Kq5v7pxMDOWi2nPn8Vrfq4ijblppilaM0ntzKkOHUo7W4e2Ofh7Kfza31HOWely79r"

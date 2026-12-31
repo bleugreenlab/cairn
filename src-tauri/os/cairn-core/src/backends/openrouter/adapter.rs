@@ -1,10 +1,12 @@
 use super::http::{openrouter_headers, provider_extras, Request, CHAT_URL};
-use super::{openrouter_api_key, OPENROUTER_BACKEND_KEY, OPENROUTER_BACKEND_NAME};
+use super::{OPENROUTER_BACKEND_KEY, OPENROUTER_BACKEND_NAME};
 use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::conversation;
 use crate::backends::openai_compat::http::{ChatDialect, ChatReasoning, Endpoint};
 use crate::backends::openai_compat::wire::ChatMessage;
+use crate::backends::session_login::{session_api_key, LoginRefusal, SessionLogin};
 use crate::backends::SessionConfig;
+use crate::credentials::{ApiProvider, LoginError};
 use crate::orchestrator::Orchestrator;
 use cairn_models::turn::ChatFamily;
 use serde_json::{Map, Value};
@@ -43,10 +45,26 @@ impl WireAdapter for OpenRouterAdapter {
         "openrouter/auto"
     }
 
-    fn connection(&self, orch: &Orchestrator) -> Result<Connection, String> {
-        openrouter_api_key(orch)
-            .map(|api_key| Connection { api_key: Some(api_key) })
-            .ok_or_else(|| "OpenRouter API key not configured. Add an OpenRouter API key in Settings → Providers.".to_string())
+    fn connection(
+        &self,
+        orch: &Orchestrator,
+        login: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
+        session_api_key(
+            orch,
+            ApiProvider::OpenRouter,
+            (OPENROUTER_BACKEND_KEY, OPENROUTER_BACKEND_NAME),
+            login,
+        )?
+        .map(|api_key| Connection {
+            api_key: Some(api_key.expose().to_string()),
+        })
+        .ok_or_else(|| {
+            LoginError::from(
+                "OpenRouter API key not configured. Add an OpenRouter API key in Settings → Providers.",
+            )
+            .into()
+        })
     }
 
     fn family(&self, connection: &Connection) -> Result<ChatFamily, String> {

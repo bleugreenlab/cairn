@@ -22,7 +22,7 @@ async fn fixture(name: &str) -> Fixture {
 }
 
 async fn fixture_with(name: &str, api_key: Option<&str>) -> Fixture {
-    use cairn_core_base::identity::CredentialStoreExt;
+    cairn_core::internal::security::secret_store::open_for_test();
     let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
     db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -47,25 +47,24 @@ async fn fixture_with(name: &str, api_key: Option<&str>) -> Fixture {
             cairn_core_base::storage::SearchIndex::open_or_create(root.join("search.db")).unwrap(),
         ),
     ));
-    let store = cairn_core::credentials::CredentialStore::from_user_identity(
-        &cairn_core_base::identity::UserIdentity {
-            user_id: "u".to_string(),
-            email: "u@example.com".to_string(),
-            name: "U".to_string(),
-            claude_auth: api_key
-                .map(|key| cairn_core::credentials::ClaudeAuth::ApiKey(key.to_string())),
-            codex_auth: None,
-            github_token: None,
-        },
-    );
     let orch = Orchestrator::builder(
         state,
         Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         root,
         cairn_core::surface_testing::surface_ports(),
     )
-    .credential_store(Some(store))
     .build();
+    if let Some(key) = api_key {
+        orch.add_account(
+            ApiProvider::Anthropic,
+            "API key".to_string(),
+            ProviderAuth::ApiKey {
+                value: key.to_string(),
+            },
+            None,
+        )
+        .unwrap();
+    }
     let [refused, other] = ["Work Max", "Personal Max"].map(|label| {
         orch.add_account(
             ApiProvider::Anthropic,
@@ -126,12 +125,13 @@ async fn limit_both(f: &Fixture) -> ProviderLimitHold {
 
 fn blocked_until(f: &Fixture, account: &str) -> Option<i64> {
     f.orch
-        .get_credential_store()
+        .provider_metadata()
+        .unwrap()
         .unwrap()
         .accounts
-        .into_iter()
+        .iter()
         .find(|candidate| candidate.id == account)
-        .and_then(|candidate| candidate.health)
+        .and_then(|candidate| candidate.health.as_ref())
         .and_then(|health| health.blocked_until)
 }
 

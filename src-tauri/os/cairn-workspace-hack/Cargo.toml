@@ -9,7 +9,7 @@
 #
 # The workspace-hack check detects changes to feature-unification inputs
 # and verifies scoped build parity on the current platform.
-# inputs-fingerprint: 101ffc37baed2b1cfcaf6aae5304711a7551f857b695d6e3096bb174362d182a
+# inputs-fingerprint: 1851e4e0e5910a8a5f87f86b40fcd59b50175c704649b311d20b09536631a30c
 
 [package]
 name = "cairn-workspace-hack"
@@ -34,6 +34,7 @@ ws-cairn-common = ["dep:cairn-common", "cairn-common/approval-verification", "ca
 ws-cairn-config = ["dep:cairn-config", "cairn-config/test-utils"]
 ws-cairn-core = ["dep:cairn-core", "cairn-core/internal-api", "cairn-core/test-utils"]
 ws-cairn-core-base = ["dep:cairn-core-base", "cairn-core-base/test-utils"]
+ws-cairn-credentials = ["dep:cairn-credentials", "cairn-credentials/test-utils"]
 ws-cairn-db = ["dep:cairn-db", "cairn-db/test-utils"]
 ws-cairn-domain = ["dep:cairn-domain", "cairn-domain/test-utils"]
 ws-cairn-embeddings = ["dep:cairn-embeddings", "cairn-embeddings/internal-api", "cairn-embeddings/test-utils"]
@@ -71,6 +72,7 @@ cairn-common = { path = "../cairn-common", optional = true, default-features = f
 cairn-config = { path = "../cairn-config", optional = true, default-features = false }
 cairn-core = { path = "../cairn-core", optional = true, default-features = false }
 cairn-core-base = { path = "../cairn-core-base", optional = true, default-features = false }
+cairn-credentials = { path = "../cairn-credentials", optional = true, default-features = false }
 cairn-db = { path = "../cairn-db", optional = true, default-features = false }
 cairn-domain = { path = "../cairn-domain", optional = true, default-features = false }
 cairn-embeddings = { path = "../cairn-embeddings", optional = true, default-features = false }

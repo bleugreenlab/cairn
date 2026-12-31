@@ -133,20 +133,29 @@ impl LaunchAdmissionWaits {
     }
 }
 
-pub async fn admit_dispatched_launch(orch: &Orchestrator, job_id: &str) -> bool {
+pub async fn admit_dispatched_launch(
+    orch: &Orchestrator,
+    job_id: &str,
+    access: crate::credentials::CredentialAccess,
+) -> bool {
     match admit_thread_launch(orch, job_id).await {
         Ok(admitted) => {
             orch.launch_admission_waits.settle(job_id);
             admitted
         }
         Err(refusal) => {
-            redrive_refused_launch(orch, job_id, &refusal);
+            redrive_refused_launch(orch, job_id, &refusal, access);
             false
         }
     }
 }
 
-pub(crate) fn redrive_refused_launch(orch: &Orchestrator, job_id: &str, refusal: &str) {
+pub(crate) fn redrive_refused_launch(
+    orch: &Orchestrator,
+    job_id: &str,
+    refusal: &str,
+    access: crate::credentials::CredentialAccess,
+) {
     let now = orch.services.clock.now();
     let redrive = orch
         .launch_admission_waits
@@ -161,7 +170,7 @@ pub(crate) fn redrive_refused_launch(orch: &Orchestrator, job_id: &str, refusal:
             );
             orch.spawn_detached(async move {
                 tokio::time::sleep(pause).await;
-                redispatch(&orch_task, &job_id).await;
+                redispatch(&orch_task, &job_id, access).await;
             });
         }
         Redrive::Exhausted(wait) => {
@@ -179,7 +188,11 @@ pub(crate) fn redrive_refused_launch(orch: &Orchestrator, job_id: &str, refusal:
     }
 }
 
-async fn redispatch(orch: &Orchestrator, job_id: &str) {
+async fn redispatch(
+    orch: &Orchestrator,
+    job_id: &str,
+    access: crate::credentials::CredentialAccess,
+) {
     orch.launch_admission_waits.begin_attempt(job_id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -220,6 +233,8 @@ async fn redispatch(orch: &Orchestrator, job_id: &str) {
             cairn_workflow::runtime::Workload::AgentJobs {
                 jobs: vec![job],
                 cause: cairn_workflow::effects::types::WakeCause::System,
+                credential_prompt_allowed: access
+                    == crate::credentials::CredentialAccess::PromptAllowed,
             },
         )
         .await;

@@ -1,59 +1,43 @@
 use crate::credentials::{
     AccountInfo, AccountOverrides, ApiProvider, CredentialStore, CredentialStoreHandle,
-    ProviderAuth, RoutedProvider,
+    ProviderAccount, ProviderAuth, ProviderMetadata, RoutedProvider, SecretRef,
 };
-use cairn_core_base::identity::{CredentialStoreExt, GitIdentity, UserIdentity};
+use cairn_core_base::identity::{CredentialStoreExt, GitIdentity, RuntimeIdentity};
 
 use super::Orchestrator;
 
-pub(super) struct ProviderUsageCaptureReservation {
-    captures: super::ProviderUsageCaptures,
-    key: (String, String),
+mod account_usage;
+
+pub(super) use account_usage::ProviderUsageCaptureReservation;
+
+pub(crate) type AccountSlot = (cairn_secret_store::Locator, cairn_secret_store::Expected);
+
+pub(crate) struct SealedAccount {
+    pub account: ProviderAccount<SecretRef>,
+    slot: Option<AccountSlot>,
+    replaced: bool,
 }
 
-impl ProviderUsageCaptureReservation {
-    pub(super) fn acquire(
-        captures: super::ProviderUsageCaptures,
-        provider: RoutedProvider,
-        account_id: &str,
-    ) -> Option<Self> {
-        Self::acquire_backend(captures, provider.backend(), account_id)
-    }
-
-    pub(super) fn acquire_backend(
-        captures: super::ProviderUsageCaptures,
-        backend: &str,
-        account_id: &str,
-    ) -> Option<Self> {
-        let key = (backend.to_string(), account_id.to_string());
-        let inserted = captures.lock().ok()?.insert(key.clone());
-        inserted.then_some(Self { captures, key })
+impl SealedAccount {
+    pub(crate) fn replaced_existing_slot(&self) -> bool {
+        self.replaced
     }
 }
 
-impl Drop for ProviderUsageCaptureReservation {
-    fn drop(&mut self) {
-        if let Ok(mut captures) = self.captures.lock() {
-            captures.remove(&self.key);
+#[derive(Debug)]
+pub(crate) enum PublishFailure {
+    Unpublished(String),
+    Unconfirmed(String),
+}
+
+impl From<PublishFailure> for String {
+    fn from(failure: PublishFailure) -> Self {
+        match failure {
+            PublishFailure::Unpublished(error) => error,
+            PublishFailure::Unconfirmed(error) => format!(
+                "Provider accounts may have changed, but the change could not be confirmed ({error}). Check Accounts before trying again."
+            ),
         }
-    }
-}
-
-fn exhausted_until(snapshot: &cairn_models::types::usage::ProviderUsageSnapshot) -> Option<i64> {
-    snapshot
-        .windows
-        .iter()
-        .filter(|window| window.remaining_percent <= 0.0)
-        .filter_map(|window| window.resets_at)
-        .max()
-}
-
-fn observed_at(snapshot: &cairn_models::types::usage::ProviderUsageSnapshot) -> i64 {
-    let now = chrono::Utc::now().timestamp();
-    if snapshot.captured_at > 0 {
-        snapshot.captured_at.min(now)
-    } else {
-        now
     }
 }
 
@@ -65,7 +49,10 @@ impl Orchestrator {
         override_id: Option<&str>,
         requested_model: Option<&str>,
     ) -> Option<String> {
-        let store = self.get_credential_store()?;
+        let store = match self.provider_metadata() {
+            Ok(store) => store?,
+            Err(error) => return Some(error),
+        };
         let diagnostics = store.routed_account_diagnostics(
             provider,
             project_id,
@@ -98,42 +85,18 @@ impl Orchestrator {
         }
     }
 
-    pub fn get_identity(&self) -> Option<UserIdentity> {
-        self.credential_store
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|store| store.resolve(None, None)))
-    }
-
-    #[doc(hidden)]
-    pub fn apply_captured_account_usage_if_current(
-        &self,
-        provider: RoutedProvider,
-        account_id: &str,
-        captured_generation: Option<String>,
-        snapshot: cairn_models::types::usage::ProviderUsageSnapshot,
-    ) -> Result<bool, String> {
-        if provider == RoutedProvider::Claude {
-            let current_generation = self
-                .subscriptions
-                .credential_generation(self, provider, account_id);
-            if current_generation != captured_generation {
-                log::debug!(
-                    "Discarding Claude usage captured across a credential rewrite for account {account_id}"
-                );
-                return Ok(false);
-            }
-        }
-        self.apply_captured_account_usage(account_id, snapshot)
-            .map(|()| true)
+    pub fn get_identity(&self) -> Option<RuntimeIdentity> {
+        self.resolve_identity_for_project(None, None)
     }
 
     pub fn resolve_provider_account(
         &self,
         backend: &str,
         account_id: &str,
-    ) -> Option<UserIdentity> {
-        self.get_credential_store()?
+    ) -> Option<RuntimeIdentity> {
+        self.provider_metadata()
+            .ok()
+            .flatten()?
             .resolve_with_provider_account(backend, account_id)
     }
 
@@ -154,26 +117,103 @@ impl Orchestrator {
         self.models_runtime = runtime;
     }
 
-    pub fn get_credential_store(&self) -> Option<CredentialStore> {
-        self.credential_store.get()
+    pub fn provider_metadata(
+        &self,
+    ) -> Result<Option<crate::credentials::ProviderMetadata>, String> {
+        self.credential_store.metadata()
+    }
+
+    pub fn edit_provider_metadata<T>(
+        &self,
+        mutate: impl FnOnce(&mut crate::credentials::ProviderMetadata) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        self.credential_store.update_metadata(
+            || {
+                Ok(
+                    cairn_core_base::identity::local::provider_metadata_from_git_config(
+                        &self.config_dir,
+                    ),
+                )
+            },
+            mutate,
+        )
+    }
+
+    pub(crate) fn provider_secret_backend(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::credentials::AccountSecrets>> {
+        self.provider_secrets
+            .clone()
+            .or_else(crate::credentials::account_secrets)
+    }
+
+    pub(crate) fn resolve_provider_api_key_with_access(
+        &self,
+        provider: ApiProvider,
+        reference: &crate::credentials::SecretRef,
+        purpose: &str,
+        access: crate::credentials::CredentialAccess,
+    ) -> Result<cairn_common::security::BrokeredSecret, crate::credentials::LoginError> {
+        use crate::credentials::LoginError;
+        let metadata = self
+            .provider_metadata()
+            .map_err(LoginError::Unavailable)?
+            .ok_or("No provider accounts")?;
+        let mut matches = metadata.accounts.iter().filter(|account| {
+            account.api_provider == provider
+                && matches!(&account.auth, ProviderAuth::ApiKey { value } if value == reference)
+        });
+        let account = matches
+            .next()
+            .ok_or("The selected provider account no longer owns its API key")?;
+        if matches.next().is_some() {
+            return Err("The selected API key belongs to more than one provider account".into());
+        }
+        let broker = self.provider_secret_backend().ok_or_else(|| {
+            LoginError::Unavailable("The provider credential store is unavailable".into())
+        })?;
+        broker
+            .resolve_with_access(
+                reference,
+                crate::credentials::API_KEY_FIELD,
+                provider.as_str(),
+                &account.id,
+                purpose,
+                access,
+            )?
+            .ok_or_else(|| {
+                LoginError::Unavailable("The selected provider API key is unavailable".into())
+            })
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
-    pub fn save_credential_store(&self, store: CredentialStore) -> Result<(), String> {
-        self.credential_store.save(store)
+    pub fn seed_provider_accounts(
+        &self,
+        accounts: Vec<ProviderAccount<String>>,
+    ) -> Result<(), String> {
+        let sealed = accounts
+            .into_iter()
+            .map(|account| {
+                self.seal_provider_account(account, None)
+                    .map(|sealed| sealed.account)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.edit_provider_metadata(|metadata| {
+            metadata.accounts.extend(sealed);
+            Ok(((), true))
+        })
     }
 
     pub(crate) fn resolve_identity_for_project(
         &self,
         project_id: Option<&str>,
         overrides: Option<&AccountOverrides>,
-    ) -> Option<UserIdentity> {
-        self.credential_store.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .map(|store| store.resolve(project_id, overrides))
-        })
+    ) -> Option<RuntimeIdentity> {
+        self.provider_metadata()
+            .ok()
+            .flatten()
+            .map(|metadata| metadata.resolve(project_id, overrides))
     }
 
     pub(crate) fn routed_availability(
@@ -184,17 +224,18 @@ impl Orchestrator {
         requested_model: Option<&str>,
         now: i64,
     ) -> crate::credentials::RoutedAvailability {
-        self.get_credential_store()
-            .map(|store| {
-                store.routed_availability(
-                    provider,
-                    project_id,
-                    explicit_account,
-                    requested_model,
-                    now,
-                )
-            })
-            .unwrap_or(crate::credentials::RoutedAvailability::NoCandidates)
+        use crate::credentials::RoutedAvailability;
+        match self.provider_metadata() {
+            Ok(Some(store)) => store.routed_availability(
+                provider,
+                project_id,
+                explicit_account,
+                requested_model,
+                now,
+            ),
+            Ok(None) => RoutedAvailability::NoCandidates,
+            Err(_) => RoutedAvailability::Unreadable,
+        }
     }
 
     #[doc(hidden)]
@@ -205,7 +246,7 @@ impl Orchestrator {
         override_id: Option<&str>,
         excluded_account_id: Option<&str>,
         requested_model: Option<&str>,
-    ) -> Option<(String, UserIdentity)> {
+    ) -> Option<(String, RuntimeIdentity)> {
         self.select_routed_identity_among(
             provider,
             project_id,
@@ -227,8 +268,8 @@ impl Orchestrator {
         requested_model: Option<&str>,
         job_id: Option<&str>,
         diagnose: bool,
-    ) -> Option<(String, UserIdentity)> {
-        let mut store = self.get_credential_store()?;
+    ) -> Option<(String, RuntimeIdentity)> {
+        let mut store = self.provider_metadata().ok().flatten()?;
         if provider == RoutedProvider::Agy {
             store
                 .accounts
@@ -289,7 +330,7 @@ impl Orchestrator {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn costed_routed_account(
         &self,
-        store: &CredentialStore,
+        store: &crate::credentials::ProviderMetadata,
         provider: RoutedProvider,
         project_id: Option<&str>,
         override_id: Option<&str>,
@@ -299,7 +340,7 @@ impl Orchestrator {
         now: i64,
     ) -> Option<String> {
         use cairn_models::interface::{ModelScope, Models};
-        use cairn_models::supply::{rank_band, rank_band_excluding, BandCandidate, SupplyInputs};
+        use cairn_models::supply::{rank_band, rank_band_excluding, BandCandidate};
 
         let eligible = store.eligible_routed_accounts(
             provider,
@@ -374,11 +415,7 @@ impl Orchestrator {
                     }),
             );
         }
-        self.with_supply(project_id, role, job_id, now, |inputs| {
-            let inputs = SupplyInputs {
-                store: Some(store),
-                ..inputs
-            };
+        self.with_supply_metadata(Some(store), project_id, role, job_id, now, |inputs| {
             let ranked = match excluded {
                 Some(id) => rank_band_excluding(&band, &inputs, id),
                 None => rank_band(&band, &inputs),
@@ -400,11 +437,11 @@ impl Orchestrator {
         project_id: Option<&str>,
         account_id: &str,
         requested_model: Option<&str>,
-    ) -> Option<UserIdentity> {
+    ) -> Option<RuntimeIdentity> {
         if provider == RoutedProvider::Agy && self.agy_profile_removal_pending(account_id) {
             return None;
         }
-        let store = self.get_credential_store()?;
+        let store = self.provider_metadata().ok().flatten()?;
         store
             .routed_account_is_available(
                 provider,
@@ -421,7 +458,9 @@ impl Orchestrator {
         project_id: Option<&str>,
     ) -> Option<(String, String)> {
         let overrides = project_id.and_then(|pid| {
-            self.get_credential_store()
+            self.provider_metadata()
+                .ok()
+                .flatten()
                 .and_then(|store| store.project_overrides.get(pid).cloned())
         });
         self.resolve_identity_for_project(project_id, overrides.as_ref())
@@ -434,78 +473,291 @@ impl Orchestrator {
             })
     }
 
-    pub fn list_accounts(&self, project_id: Option<&str>) -> Vec<AccountInfo> {
-        let store = match self.get_credential_store() {
-            Some(s) => s,
-            None => return vec![],
+    pub fn list_accounts(&self, project_id: Option<&str>) -> Result<Vec<AccountInfo>, String> {
+        let Some(metadata) = self.provider_metadata()? else {
+            return Ok(Vec::new());
         };
-
-        store
+        Ok(metadata
             .accounts
             .iter()
             .filter(|account| {
                 account.project_id.is_none() || account.project_id.as_deref() == project_id
             })
-            .map(AccountInfo::from)
-            .collect()
+            .map(|account| metadata.account_info(account))
+            .collect())
     }
 
     pub fn is_managed_claude_account(&self, id: &str, project_id: Option<&str>) -> bool {
-        self.get_credential_store().is_some_and(|store| {
-            store
-                .accounts_for_provider(ApiProvider::Anthropic, project_id)
-                .into_iter()
-                .any(|account| {
-                    account.id == id && matches!(account.auth, ProviderAuth::ClaudeProfile { .. })
-                })
+        self.provider_metadata()
+            .ok()
+            .flatten()
+            .is_some_and(|store| {
+                store
+                    .accounts_for_provider(ApiProvider::Anthropic, project_id)
+                    .into_iter()
+                    .any(|account| {
+                        account.id == id
+                            && matches!(account.auth, ProviderAuth::ClaudeProfile { .. })
+                    })
+            })
+    }
+
+    // WHY: releasing a Claude home edits provider metadata and reconciles subscriptions, so
+    // `edit_provider_metadata` must never take this lock. It comes before every account lease.
+    pub(crate) fn account_edit_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.account_edits
+            .lock()
+            .map_err(|_| "Account edit lock poisoned".to_string())
+    }
+
+    pub(crate) fn with_account_leases<T, E: From<String>>(
+        &self,
+        accounts: &[(ApiProvider, String)],
+        run: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut accounts = accounts.to_vec();
+        accounts
+            .sort_by_key(|(provider, id)| crate::credentials::account_lease_scope(*provider, id));
+        let mut run = Some(run);
+        let mut outcome = None;
+        let held = self.nest_account_leases(&accounts, &mut || {
+            let run = run.take().ok_or("The account edit already ran")?;
+            let result = run();
+            let settled = match &result {
+                Ok(_) => Ok(()),
+                Err(_) => Err("The account edit did not finish".to_string()),
+            };
+            outcome = Some(result);
+            settled
+        });
+        match (outcome, held) {
+            (Some(result), _) => result,
+            (None, Err(error)) => Err(error.into()),
+            (None, Ok(())) => Err("The account edit did not run".to_string().into()),
+        }
+    }
+
+    fn nest_account_leases(
+        &self,
+        accounts: &[(ApiProvider, String)],
+        run: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        match accounts.split_first() {
+            None => run(),
+            Some(((provider, id), rest)) => {
+                self.subscriptions
+                    .replace_login(self, *provider, id, &mut || {
+                        self.nest_account_leases(rest, run)
+                    })
+            }
+        }
+    }
+
+    pub(crate) fn seal_provider_account(
+        &self,
+        account: ProviderAccount<String>,
+        previous: Option<&ProviderAccount<SecretRef>>,
+    ) -> Result<SealedAccount, String> {
+        let (locator, label) =
+            crate::credentials::provider_slot(&account).map_err(|error| error.to_string())?;
+        let provider = account.api_provider;
+        let mut values = cairn_secret_store::SlotValue::empty();
+        let account = account.try_map_secrets(|field, value| {
+            values = std::mem::replace(&mut values, cairn_secret_store::SlotValue::empty())
+                .with(field, zeroize::Zeroizing::new(value));
+            Ok::<_, String>(())
+        })?;
+        let mut slot = None;
+        let mut replaced = false;
+        if values.field_names().next().is_some() {
+            let broker = self
+                .provider_secret_backend()
+                .ok_or_else(|| "The provider credential store is unavailable".to_string())?;
+            let provenance = crate::security::broker::store::from_this_machine(
+                cairn_secret_store::Via::Settings,
+            )?;
+            let held = previous
+                .map(|previous| self.account_slot(previous))
+                .transpose()?
+                .flatten();
+            let written = match &held {
+                Some((_, version)) => broker
+                    .put_if(
+                        provider.as_str(),
+                        locator.clone(),
+                        label,
+                        values,
+                        provenance,
+                        version,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .ok_or("The provider account credential changed; try again")?,
+                None => broker
+                    .put(
+                        provider.as_str(),
+                        locator.clone(),
+                        label,
+                        values,
+                        provenance,
+                    )
+                    .map_err(|error| error.to_string())?,
+            };
+            replaced = held.is_some();
+            slot = Some((locator, cairn_secret_store::Expected::from(&written)));
+        }
+        let account = account.try_map_secrets(|_, ()| {
+            slot.as_ref()
+                .map(|(_, version)| version.slot_ref.clone())
+                .ok_or_else(|| "The provider credential slot was not written".to_string())
+        })?;
+        Ok(SealedAccount {
+            account,
+            slot,
+            replaced,
         })
     }
 
-    #[doc(hidden)]
-    pub fn edit_account_store<T>(
+    // WHY: a replaced slot is still the one its account row names, so discarding it would
+    // sign that account out; only a slot this seal created can be taken back.
+    pub(crate) fn discard_sealed_slot(
         &self,
-        edit: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
-    ) -> Result<T, String> {
-        self.edit_identity_store(edit)
+        slot: Option<&AccountSlot>,
+        replaced: bool,
+    ) -> Result<(), String> {
+        match slot.filter(|_| !replaced) {
+            Some(slot) => self.remove_account_slot(slot),
+            None => Ok(()),
+        }
     }
 
-    pub(crate) fn edit_accounts_after<T>(
-        &self,
-        prepare: impl FnOnce() -> Result<(), String>,
-        edit: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
-    ) -> Result<T, String> {
-        self.edit_identity_store_after(prepare, edit)
+    pub(crate) fn discard_sealed_account(&self, sealed: &SealedAccount) -> Result<(), String> {
+        self.discard_sealed_slot(sealed.slot.as_ref(), sealed.replaced)
     }
 
-    fn edit_identity_store<T, E: From<String>>(
+    pub(crate) fn account_slot(
         &self,
-        edit: impl FnOnce(&mut CredentialStore) -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.edit_identity_store_after(|| Ok(()), edit)
+        account: &ProviderAccount<SecretRef>,
+    ) -> Result<Option<AccountSlot>, String> {
+        let (locator, _) =
+            crate::credentials::provider_slot(account).map_err(|error| error.to_string())?;
+        let mut slot_ref = None;
+        account.auth.clone().try_map_secrets(|_, reference| {
+            if slot_ref.as_ref().is_some_and(|known| known != &reference) {
+                return Err("This provider account has inconsistent slot references".to_string());
+            }
+            slot_ref = Some(reference);
+            Ok(())
+        })?;
+        let Some(slot_ref) = slot_ref else {
+            return Ok(None);
+        };
+        let broker = self
+            .provider_secret_backend()
+            .ok_or("The provider credential store is unavailable")?;
+        let Some(current) = broker.lookup(&locator).map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        if current.slot_ref != slot_ref {
+            return Err("The provider account credential changed; try again".into());
+        }
+        Ok(Some((
+            locator,
+            cairn_secret_store::Expected::from(&current),
+        )))
     }
 
-    fn edit_identity_store_after<T, E: From<String>>(
+    pub(crate) fn remove_account_slot(
         &self,
-        prepare: impl FnOnce() -> Result<(), E>,
-        edit: impl FnOnce(&mut CredentialStore) -> Result<T, E>,
-    ) -> Result<T, E> {
-        // WHY: Managed profile release updates the credential store itself, so it must
-        // run before the store lock while competing account edits stay excluded.
-        let _edit = self
-            .account_edits
-            .lock()
-            .map_err(|_| "Account edit lock poisoned".to_string())?;
-        prepare()?;
-        self.credential_store.update_or(
-            || {
-                Some(
-                    cairn_core_base::identity::local::credential_store_from_git_config(
-                        &self.config_dir,
-                    ),
-                )
-            },
-            edit,
-        )
+        (locator, version): &AccountSlot,
+    ) -> Result<(), String> {
+        let removed = self
+            .provider_secret_backend()
+            .ok_or_else(|| "The provider credential store is unavailable".to_string())?
+            .remove_if(locator, version)
+            .map_err(|error| error.to_string())?;
+        if !removed {
+            return Err("The provider account credential changed; try again".into());
+        }
+        Ok(())
+    }
+
+    // WHY: metadata is renamed into place before its directory is synced, so a failed write can
+    // still be visible. Only writing it again under the lease shows that it is durable.
+    pub(crate) fn publish_account_rows<T>(
+        &self,
+        edit: impl FnOnce(&mut ProviderMetadata) -> Result<T, String>,
+        landed: impl FnOnce(&ProviderMetadata) -> bool,
+    ) -> Result<T, PublishFailure> {
+        let mut edited = None;
+        let written = self.edit_provider_metadata(|metadata| {
+            edited = Some(edit(metadata)?);
+            Ok(((), true))
+        });
+        match (written, edited) {
+            (Ok(()), Some(value)) => Ok(value),
+            (Ok(()), None) => Err(PublishFailure::Unpublished(
+                "The account edit did not run".into(),
+            )),
+            (Err(error), None) => Err(PublishFailure::Unpublished(error)),
+            (Err(error), Some(value)) => {
+                match self.edit_provider_metadata(|metadata| {
+                    let landed = landed(metadata);
+                    Ok((landed, landed))
+                }) {
+                    Ok(true) => Ok(value),
+                    Ok(false) => Err(PublishFailure::Unpublished(error)),
+                    Err(_) => Err(PublishFailure::Unconfirmed(error)),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn new_account(
+        api_provider: ApiProvider,
+        label: String,
+        auth: ProviderAuth,
+        project_id: Option<String>,
+    ) -> ProviderAccount<String> {
+        ProviderAccount {
+            id: format!("acc_{}", uuid::Uuid::new_v4()),
+            label,
+            api_provider,
+            source: crate::credentials::AccountSource::Configured,
+            auth,
+            sort_order: 0,
+            project_id,
+            created_at: chrono::Utc::now().timestamp(),
+            last_used_at: None,
+            email: None,
+            plan: None,
+            plan_choice: None,
+            health: None,
+        }
+    }
+
+    pub(crate) fn append_account(
+        metadata: &mut ProviderMetadata,
+        mut account: ProviderAccount<SecretRef>,
+    ) -> AccountInfo {
+        account.sort_order = metadata
+            .accounts
+            .iter()
+            .filter(|other| {
+                other.api_provider == account.api_provider && other.project_id == account.project_id
+            })
+            .map(|other| other.sort_order)
+            .max()
+            .unwrap_or(-1)
+            .saturating_add(1);
+        let info = metadata.account_info(&account);
+        metadata.accounts.push(account);
+        info
+    }
+
+    pub(crate) fn unlink_account(metadata: &mut ProviderMetadata, id: &str) -> Result<(), String> {
+        metadata.store.remove_account(id)?;
+        metadata.subscriptions.remove(id);
+        Ok(())
     }
 
     pub fn add_account(
@@ -518,15 +770,29 @@ impl Orchestrator {
         if api_provider == ApiProvider::Agy || matches!(auth, ProviderAuth::AgyProfile { .. }) {
             return Err("Use Antigravity sign-in to register a local profile".into());
         }
-        let info = self.edit_account_store(|store| {
-            Ok(store.add_account(
-                api_provider,
-                label,
-                auth,
-                project_id,
-                chrono::Utc::now().timestamp(),
-            ))
-        })?;
+        let account = Self::new_account(api_provider, label, auth, project_id);
+        let id = account.id.clone();
+        let info = {
+            let _edit = self.account_edit_guard()?;
+            self.provider_metadata()?;
+            self.with_account_leases(&[(api_provider, id.clone())], || {
+                let sealed = self.seal_provider_account(account, None)?;
+                self.publish_account_rows(
+                    |metadata| Ok(Self::append_account(metadata, sealed.account.clone())),
+                    |metadata| metadata.accounts.iter().any(|account| account.id == id),
+                )
+                .map_err(|failure| {
+                    if matches!(failure, PublishFailure::Unpublished(_)) {
+                        if let Err(error) = self.discard_sealed_account(&sealed) {
+                            log::warn!(
+                                "Could not discard the unused key for account {id}: {error}"
+                            );
+                        }
+                    }
+                    String::from(failure)
+                })
+            })?
+        };
         self.reconcile_subscription_periods();
 
         self.emit_config_changed();
@@ -544,16 +810,133 @@ impl Orchestrator {
         project_id: Option<String>,
         target: &cairn_models::subscription::SignInTarget,
     ) -> Result<AccountInfo, cairn_models::subscription::SignInRecordError> {
-        let info = self.edit_identity_store(|store| {
-            cairn_models::subscription::store_codex_sign_in(
-                store,
-                label,
-                auth_json,
-                project_id,
-                target,
-                chrono::Utc::now().timestamp(),
+        use crate::credentials::AccountSource;
+        use cairn_models::subscription::{SignInFailureKind, SignInRecordError, SignInTarget};
+
+        let identity = cairn_models::codex::tokens::codex_account_identity(&auth_json)?;
+        let destination = |metadata: Option<&ProviderMetadata>| {
+            let project = match target {
+                SignInTarget::Account(id) => metadata
+                    .and_then(|metadata| metadata.accounts.iter().find(|account| account.id == *id))
+                    .map(|account| account.project_id.clone())
+                    .ok_or_else(|| {
+                        SignInRecordError::other(format!(
+                            "Account `{id}` no longer exists, so nothing was stored."
+                        ))
+                    })?,
+                SignInTarget::New | SignInTarget::NewOrMatching => project_id.clone(),
+            };
+            let held = metadata.and_then(|metadata| {
+                metadata.accounts.iter().find_map(|account| {
+                    (account.api_provider == ApiProvider::OpenAI
+                        && account.source == AccountSource::Configured
+                        && account.project_id == project
+                        && matches!(account.auth, ProviderAuth::OAuthToken { .. })
+                        && metadata
+                            .subscriptions
+                            .get(&account.id)
+                            .and_then(|sign_in| sign_in.chatgpt_account_id.as_deref())
+                            == Some(identity.chatgpt_account_id.as_str()))
+                    .then(|| account.id.clone())
+                })
+            });
+            target
+                .admits(held.as_deref())
+                .map_err(|message| SignInRecordError {
+                    kind: SignInFailureKind::WrongAccount,
+                    message,
+                })?;
+            Ok::<_, SignInRecordError>((project, held))
+        };
+        let info = {
+            let _edit = self.account_edit_guard()?;
+            let _sign_in_lease = crate::credentials::lease::acquire_credential_lease(
+                &self.config_dir,
+                "openai-sign-in",
+                crate::credentials::lease::DEFAULT_LEASE_WAIT,
             )
-        })?;
+            .map_err(|error| error.to_string())?;
+            let (project, held) = destination(self.provider_metadata()?.as_ref())?;
+            let fresh = Self::new_account(
+                ApiProvider::OpenAI,
+                label.clone(),
+                ProviderAuth::OAuthToken { value: auth_json },
+                project.clone(),
+            );
+            let id = held.clone().unwrap_or_else(|| fresh.id.clone());
+            let mut slot = None;
+            self.with_account_leases(&[(ApiProvider::OpenAI, id.clone())], || {
+                self.publish_account_rows(
+                    |metadata| {
+                        if destination(Some(metadata)).map_err(|error| error.message)?
+                            != (project, held)
+                        {
+                            return Err(
+                                "The destination account changed during sign-in. Try again.".into(),
+                            );
+                        }
+                        let now = chrono::Utc::now().timestamp();
+                        let index = metadata
+                            .accounts
+                            .iter()
+                            .position(|account| account.id == id);
+                        let previous = index.map(|index| metadata.accounts[index].clone());
+                        let mut account = match &previous {
+                            Some(previous) => ProviderAccount {
+                                id: previous.id.clone(),
+                                sort_order: previous.sort_order,
+                                created_at: previous.created_at,
+                                plan_choice: previous.plan_choice.clone(),
+                                health: previous.health.clone(),
+                                ..fresh
+                            },
+                            None => fresh,
+                        };
+                        account.label = identity.email.clone().unwrap_or(label);
+                        account.last_used_at = Some(now);
+                        account.email = identity.email.clone();
+                        account.plan = identity.plan.clone();
+                        if let Some(health) = account.health.as_mut() {
+                            health.held.take_if(|hold| {
+                                hold.kind == crate::credentials::AccountHoldKind::SignInExpired
+                            });
+                        }
+                        let sealed = self.seal_provider_account(account, previous.as_ref())?;
+                        slot = sealed.slot.map(|slot| (slot, sealed.replaced));
+                        let account = sealed.account;
+                        let sign_in = metadata.subscriptions.entry(id.clone()).or_default();
+                        sign_in.chatgpt_account_id = Some(identity.chatgpt_account_id.clone());
+                        sign_in.expired_slot = None;
+                        Ok(match index {
+                            Some(index) => {
+                                let info = metadata.account_info(&account);
+                                metadata.accounts[index] = account;
+                                info
+                            }
+                            None => Self::append_account(metadata, account),
+                        })
+                    },
+                    |metadata| {
+                        metadata.accounts.iter().any(|account| account.id == id)
+                            && metadata
+                                .subscriptions
+                                .get(&id)
+                                .and_then(|sign_in| sign_in.chatgpt_account_id.as_deref())
+                                == Some(identity.chatgpt_account_id.as_str())
+                    },
+                )
+                .map_err(|failure| {
+                    if let (PublishFailure::Unpublished(_), Some((slot, replaced))) =
+                        (&failure, &slot)
+                    {
+                        if let Err(error) = self.discard_sealed_slot(Some(slot), *replaced) {
+                            log::warn!("Could not discard the unused sign-in for {id}: {error}");
+                        }
+                    }
+                    SignInRecordError::from(String::from(failure))
+                })
+            })?
+        };
         self.reconcile_subscription_periods();
         self.emit_config_changed();
         self.spawn_model_catalog_refresh();
@@ -566,17 +949,23 @@ impl Orchestrator {
         email: Option<String>,
         plan: Option<String>,
     ) -> Result<AccountInfo, String> {
-        // WHY: detached probes for different accounts can finish together, and a clone
-        // taken before mutation lets the later save erase the earlier account's health
-        // update.
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let info = store.set_account_metadata(id, email, plan)?;
-        self.credential_store.persist_locked(store)?;
-        drop(guard);
+        let edit = self.account_edit_guard()?;
+        let info = self.edit_provider_metadata(|metadata| {
+            let index = metadata
+                .accounts
+                .iter()
+                .position(|account| account.id == id)
+                .ok_or_else(|| format!("Account not found: {id}"))?;
+            let account = &mut metadata.accounts[index];
+            account.plan = plan;
+            if let Some(email) = &email {
+                account.label.clone_from(email);
+            }
+            account.email = email;
+            account.health = None;
+            Ok((metadata.account_info(&metadata.accounts[index]), true))
+        })?;
+        drop(edit);
         self.clear_provider_account_usage_snapshot("claude", id);
         self.reconcile_subscription_periods();
         self.emit_config_changed();
@@ -584,482 +973,87 @@ impl Orchestrator {
         Ok(info)
     }
 
-    pub fn record_account_health(
-        &self,
-        id: &str,
-        windows: Vec<cairn_models::types::usage::ProviderUsageWindow>,
-        block: Option<crate::credentials::AccountBlock>,
-    ) -> Result<String, String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let measured_at = chrono::Utc::now().timestamp();
-        let label = self.write_account_health(store, id, windows, measured_at, block)?;
-        drop(guard);
-        self.emit_config_changed();
-        Ok(label)
-    }
-
-    #[doc(hidden)]
-    pub fn record_codex_account_usage(
-        &self,
-        id: &str,
-        snapshot: cairn_models::types::usage::ProviderUsageSnapshot,
-    ) -> Result<(), String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        if !store.accounts.iter().any(|account| account.id == id) {
-            return Err(format!("Account not found: {id}"));
-        }
-        if self.supersedes_codex_usage(id, &snapshot) {
-            return Ok(());
-        }
-        let block = exhausted_until(&snapshot).map(crate::credentials::AccountBlock::Declared);
-        let recorded = self.write_account_health(
-            store,
-            id,
-            snapshot.windows.clone(),
-            observed_at(&snapshot),
-            block,
-        );
-        self.store_provider_account_usage_snapshot(Some(id.to_string()), snapshot);
-        drop(guard);
-        self.emit_config_changed();
-        recorded?;
-        crate::execution::pacing::reading_arrived(self, id);
-        Ok(())
-    }
-
-    // WHY: one account is reported by several servers, sessions and probes, each of which can wait
-    // on the store's lock or lease, so write order is not observation order. Callers hold that lock.
-    fn supersedes_codex_usage(
-        &self,
-        id: &str,
-        snapshot: &cairn_models::types::usage::ProviderUsageSnapshot,
-    ) -> bool {
-        let backend = RoutedProvider::Codex.backend();
-        if snapshot.backend != backend {
-            return false;
-        }
-        let order = |usage: &cairn_models::types::usage::ProviderUsageSnapshot| {
-            (usage.captured_at, exhausted_until(usage).is_some())
-        };
-        self.provider_usage_snapshots
-            .get(backend, Some(id))
-            .is_some_and(|recorded| {
-                !recorded.windows.is_empty() && order(&recorded) > order(snapshot)
-            })
-    }
-
-    fn write_account_health(
-        &self,
-        store: &mut CredentialStore,
-        id: &str,
-        windows: Vec<cairn_models::types::usage::ProviderUsageWindow>,
-        measured_at: i64,
-        block: Option<crate::credentials::AccountBlock>,
-    ) -> Result<String, String> {
-        let account = store
-            .accounts
-            .iter_mut()
-            .find(|account| account.id == id)
-            .ok_or_else(|| format!("Account not found: {id}"))?;
-        let now = chrono::Utc::now().timestamp();
-        let windows_captured_at = (!windows.is_empty()).then_some(measured_at);
-        account.health = Some(crate::credentials::ProviderAccountHealth {
-            windows,
-            blocked_until: block.map(crate::credentials::AccountBlock::until),
-            blocked_until_declared: block
-                .is_some_and(crate::credentials::AccountBlock::is_declared),
-            held: account
-                .health
-                .as_ref()
-                .and_then(|health| health.held.clone()),
-            captured_at: now,
-            windows_captured_at,
-        });
-        let label = account
-            .email
-            .clone()
-            .unwrap_or_else(|| account.label.clone());
-        self.credential_store.persist_locked(store)?;
-        Ok(label)
-    }
-
-    #[doc(hidden)]
-    pub fn record_agy_quota_block(&self, id: &str, reset: i64, now: i64) -> Result<(), String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let account = store
-            .accounts
-            .iter_mut()
-            .find(|account| {
-                account.id == id && matches!(account.auth, ProviderAuth::AgyProfile { .. })
-            })
-            .ok_or("Antigravity profile is unavailable")?;
-        let initial = crate::credentials::ProviderAccountHealth {
-            captured_at: now,
-            ..Default::default()
-        };
-        let health = account.health.get_or_insert(initial);
-        if health.blocked_until_declared && health.blocked_until.is_some_and(|at| at >= reset) {
-            return Ok(());
-        }
-        health.blocked_until = Some(reset);
-        health.blocked_until_declared = true;
-        self.credential_store.persist_locked(store)?;
-        drop(guard);
-        self.emit_config_changed();
-        Ok(())
-    }
-
-    pub fn record_account_hold(
-        &self,
-        id: &str,
-        kind: crate::credentials::AccountHoldKind,
-        detail: String,
-    ) -> Result<String, String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let label = store.hold_account(id, kind, detail, chrono::Utc::now().timestamp())?;
-        self.credential_store.persist_locked(store)?;
-        drop(guard);
-        self.emit_config_changed();
-        Ok(label)
-    }
-
-    pub fn clear_account_hold(&self, id: &str) -> Result<AccountInfo, String> {
-        self.lift_account_hold(id, |_| true).map(|(info, _)| info)
-    }
-
-    #[doc(hidden)]
-    pub fn admit_terms_reprobe(&self, id: &str) -> Result<bool, String> {
-        self.lift_account_hold(id, |hold| {
-            hold.kind == crate::credentials::AccountHoldKind::TermsAcceptance
-        })
-        .map(|(_, lifted)| lifted)
-    }
-
-    fn lift_account_hold(
-        &self,
-        id: &str,
-        lifts: impl Fn(&crate::credentials::AccountHold) -> bool,
-    ) -> Result<(AccountInfo, bool), String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let account = store
-            .accounts
-            .iter_mut()
-            .find(|account| account.id == id)
-            .ok_or_else(|| format!("Account not found: {id}"))?;
-        let lifted = account
-            .health
-            .as_mut()
-            .and_then(|health| {
-                health.held.take_if(|hold| {
-                    !(matches!(account.auth, ProviderAuth::AgyProfile { .. })
-                        && hold.kind == crate::credentials::AccountHoldKind::SignInExpired)
-                        && lifts(hold)
-                })
-            })
-            .is_some();
-        let info = AccountInfo::from(&*account);
-        if lifted {
-            self.credential_store.persist_locked(store)?;
-        }
-        drop(guard);
-        if lifted {
-            self.emit_config_changed();
-        }
-        Ok((info, lifted))
-    }
-
-    pub fn capture_account_usage(&self, provider: RoutedProvider, account_id: String) {
-        let Some(capture_reservation) = ProviderUsageCaptureReservation::acquire(
-            self.provider_usage_captures.clone(),
-            provider,
-            &account_id,
-        ) else {
-            log::debug!(
-                "Skipping duplicate {} usage capture for {account_id}",
-                provider.backend()
-            );
-            return;
-        };
-        let orch = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("provider-usage-capture".to_string())
-            .spawn(move || {
-                let _capture_reservation = capture_reservation;
-                let (snapshot, credential_generation) =
-                    orch.subscriptions
-                        .probe_usage(&orch, provider, Some(&account_id));
-                if let Err(error) = orch.apply_captured_account_usage_if_current(
-                    provider,
-                    &account_id,
-                    credential_generation,
-                    snapshot,
-                ) {
-                    log::warn!(
-                        "Failed to record {} usage for {account_id}: {error}",
-                        provider.backend()
-                    );
-                }
-            });
-        if let Err(error) = spawned {
-            log::warn!("Failed to start provider usage capture: {error}");
-        }
-    }
-
-    pub(crate) fn capture_claude_usage_after_launch(&self, account_id: String) {
-        const REPROBE_INTERVAL_SECS: i64 = 5 * 60;
-
-        let now = chrono::Utc::now().timestamp();
-        let snapshot = self
-            .provider_usage_snapshots
-            .read()
-            .ok()
-            .and_then(|snapshots| {
-                snapshots
-                    .get(&("claude".to_string(), Some(account_id.clone())))
-                    .cloned()
-            });
-        let should_probe = match snapshot {
-            None => true,
-            Some(snapshot)
-                if snapshot.error_kind
-                    == Some(
-                        cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
-                    ) =>
-            {
-                true
-            }
-            Some(snapshot) if snapshot.source == "credential_generation" => true,
-            Some(snapshot) => now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS),
-        };
-        if should_probe {
-            self.capture_account_usage(RoutedProvider::Claude, account_id);
-        }
-    }
-
-    pub(crate) fn capture_agy_usage_after_launch(&self, account_id: Option<&str>) {
-        const REPROBE_INTERVAL_SECS: i64 = 5 * 60;
-        let backend = crate::backends::agy::AGY_BACKEND_KEY;
-        if let Some(id) = account_id {
-            let now = chrono::Utc::now().timestamp();
-            if self
-                .provider_usage_snapshots
-                .get(backend, Some(id))
-                .is_some_and(|snapshot| {
-                    snapshot.error.is_none()
-                        && snapshot.captured_at > 0
-                        && now.saturating_sub(snapshot.captured_at) < REPROBE_INTERVAL_SECS
-                })
-            {
-                return;
-            }
-            let id = id.to_string();
-            let orch = self.clone();
-            self.spawn_detached(async move {
-                orch.refresh_provider_usage(
-                    backend,
-                    super::usage_refresh::UsageRefreshTarget::Account(Some(&id)),
-                )
-                .await;
-            });
-            return;
-        }
-        let now = chrono::Utc::now().timestamp();
-        let snapshot = self
-            .provider_usage_snapshots
-            .read()
-            .ok()
-            .and_then(|snapshots| snapshots.get(&(backend.to_string(), None)).cloned());
-        let should_probe = match snapshot {
-            None => true,
-            Some(snapshot)
-                if snapshot.error_kind
-                    == Some(
-                        cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
-                    ) =>
-            {
-                true
-            }
-            Some(snapshot) if !snapshot.windows.is_empty() => {
-                now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS)
-            }
-            Some(snapshot) => now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS),
-        };
-        if !should_probe {
-            return;
-        }
-        let Some(reservation) = ProviderUsageCaptureReservation::acquire_backend(
-            self.provider_usage_captures.clone(),
-            backend,
-            backend,
-        ) else {
-            return;
-        };
-        let orch = self.clone();
-        // WHY: turn completion calls this from the ACP reader's std thread, which has
-        // not entered Tokio.
-        self.spawn_detached(async move {
-            let _reservation = reservation;
-            let snapshot = match tokio::time::timeout(
-                super::usage_refresh::USAGE_REFRESH_TIMEOUT,
-                crate::backends::agy::collect_agy_usage_snapshot(&orch),
-            )
-            .await
-            {
-                Ok(snapshot) => snapshot,
-                Err(_) => return,
-            };
-            orch.store_provider_account_usage_snapshot(None, snapshot);
-        });
-    }
-
-    #[doc(hidden)]
-    pub fn apply_captured_account_usage(
-        &self,
-        account_id: &str,
-        snapshot: cairn_models::types::usage::ProviderUsageSnapshot,
-    ) -> Result<(), String> {
-        // WHY: removal takes this same lock and then clears the snapshot, so a probe
-        // that started before deletion cannot publish an orphaned generation after it.
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let account = store
-            .accounts
-            .iter_mut()
-            .find(|account| account.id == account_id)
-            .ok_or_else(|| format!("Account not found: {account_id}"))?;
-        if !snapshot.windows.is_empty() && self.supersedes_codex_usage(account_id, &snapshot) {
-            return Ok(());
-        }
-        if matches!(account.auth, ProviderAuth::AgyProfile { .. })
-            && snapshot.error_kind
-                == Some(
-                    cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
-                )
-        {
-            if account
-                .health
-                .as_ref()
-                .and_then(|health| health.held.as_ref())
-                .is_none()
-            {
-                store.hold_account(
-                    account_id,
-                    crate::credentials::AccountHoldKind::SignInExpired,
-                    "Reconnect this Antigravity account to use it again".into(),
-                    chrono::Utc::now().timestamp(),
-                )?;
-                self.credential_store.persist_locked(store)?;
-            }
-        } else if !snapshot.windows.is_empty() {
-            let now = chrono::Utc::now().timestamp();
-            let declared_block = if matches!(account.auth, ProviderAuth::AgyProfile { .. }) {
-                account
-                    .health
-                    .as_ref()
-                    .filter(|health| health.blocked_until_declared)
-                    .and_then(|health| health.blocked_until)
-                    .filter(|at| *at > now)
-            } else {
-                None
-            };
-            account.health = Some(crate::credentials::ProviderAccountHealth {
-                windows: snapshot.windows.clone(),
-                blocked_until: declared_block,
-                blocked_until_declared: declared_block.is_some(),
-                held: account
-                    .health
-                    .as_ref()
-                    .and_then(|health| health.held.clone()),
-                captured_at: now,
-                windows_captured_at: Some(observed_at(&snapshot)),
-            });
-            self.credential_store.persist_locked(store)?;
-        }
-        let measured = !snapshot.windows.is_empty();
-        self.store_provider_account_usage_snapshot(Some(account_id.to_string()), snapshot);
-        drop(guard);
-        self.emit_config_changed();
-        if measured {
-            crate::execution::pacing::reading_arrived(self, account_id);
-        }
-        Ok(())
-    }
-
     pub fn update_account(&self, id: &str, label: Option<String>) -> Result<AccountInfo, String> {
-        let info = self.edit_account_store(|store| Self::set_account_label(store, id, label))?;
+        let edit = self.account_edit_guard()?;
+        let info = self.edit_provider_metadata(|metadata| {
+            let changed = match label {
+                Some(label) => Self::set_account_label(metadata, id, label)?,
+                None => false,
+            };
+            let account = metadata
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .ok_or_else(|| format!("Account not found: {id}"))?;
+            Ok((metadata.account_info(account), changed))
+        })?;
+        drop(edit);
         self.reconcile_subscription_periods();
         self.emit_config_changed();
         Ok(info)
     }
 
-    pub(crate) fn set_account_label(
-        store: &mut CredentialStore,
+    pub(crate) fn set_account_label<S>(
+        store: &mut CredentialStore<S>,
         id: &str,
-        label: Option<String>,
-    ) -> Result<AccountInfo, String> {
+        label: String,
+    ) -> Result<bool, String> {
         let account = store
             .accounts
             .iter_mut()
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
-        if let Some(label) = label {
-            account.label = label;
-        }
-        Ok(AccountInfo::from(&*account))
+        let changed = account.label != label;
+        account.label = label;
+        Ok(changed)
     }
 
     pub fn set_account_plan(&self, id: &str, plan: Option<String>) -> Result<AccountInfo, String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned".to_string())?;
-        let store = guard.as_mut().ok_or("No identity store")?;
-        let info = store.set_plan_choice(id, plan)?;
-        self.credential_store.persist_locked(store)?;
-        drop(guard);
+        let info = self.edit_provider_metadata(|metadata| {
+            let info = metadata.set_plan_choice(id, plan)?;
+            Ok((info, true))
+        })?;
         self.reconcile_subscription_periods();
         self.emit_config_changed();
         Ok(info)
     }
 
     pub fn remove_account(&self, id: &str) -> Result<(), String> {
-        self.edit_accounts_after(
-            || self.release_account_profile(id),
-            |store| store.remove_account(id).map(drop),
-        )?;
+        let edit = self.account_edit_guard()?;
+        self.release_account_profile(id)?;
+        let metadata = self.provider_metadata()?.ok_or("No provider accounts")?;
+        let api_provider = metadata
+            .accounts
+            .iter()
+            .find(|account| account.id == id)
+            .ok_or_else(|| format!("Account not found: {id}"))?
+            .api_provider;
+        self.with_account_leases(&[(api_provider, id.to_owned())], || {
+            self.publish_account_rows(
+                |metadata| {
+                    let account = metadata
+                        .accounts
+                        .iter()
+                        .find(|account| account.id == id && account.api_provider == api_provider)
+                        .ok_or_else(|| format!("Account not found: {id}"))?;
+                    let slot = self.account_slot(account)?;
+                    Self::unlink_account(metadata, id)?;
+                    slot.map_or(Ok(()), |slot| self.remove_account_slot(&slot))
+                },
+                |metadata| !metadata.accounts.iter().any(|account| account.id == id),
+            )
+            .map_err(String::from)
+        })?;
+        drop(edit);
         self.account_changes_committed(&[id.to_owned()]);
         Ok(())
     }
 
     pub(crate) fn release_account_profile(&self, id: &str) -> Result<(), String> {
-        let account = self
-            .get_credential_store()
-            .ok_or("No identity store")?
+        let metadata = self.provider_metadata()?.ok_or("No provider accounts")?;
+        let account = metadata
             .accounts
-            .into_iter()
+            .iter()
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
         if matches!(account.auth, ProviderAuth::AgyProfile { .. }) {
@@ -1086,16 +1080,18 @@ impl Orchestrator {
         api_provider: ApiProvider,
         ordered_ids: &[String],
     ) -> Result<(), String> {
-        self.edit_account_store(|store| {
+        let edit = self.account_edit_guard()?;
+        self.edit_provider_metadata(|store| {
             Self::set_account_order(store, api_provider, ordered_ids);
-            Ok(())
+            Ok(((), true))
         })?;
+        drop(edit);
         self.emit_config_changed();
         Ok(())
     }
 
-    pub(crate) fn set_account_order(
-        store: &mut CredentialStore,
+    pub(crate) fn set_account_order<S>(
+        store: &mut CredentialStore<S>,
         api_provider: ApiProvider,
         ordered_ids: &[String],
     ) {
@@ -1111,23 +1107,27 @@ impl Orchestrator {
     }
 
     pub fn list_retired_logins(&self) -> Vec<crate::credentials::RetiredLogin> {
-        self.get_credential_store()
-            .map(|store| store.retired_logins)
+        self.provider_metadata()
+            .ok()
+            .flatten()
+            .map(|metadata| metadata.store.retired_logins)
             .unwrap_or_default()
     }
 
     pub fn dismiss_retired_logins(&self) -> Result<(), String> {
-        self.edit_account_store(|store| {
+        self.edit_provider_metadata(|store| {
             store.retired_logins.clear();
-            Ok(())
+            Ok(((), true))
         })?;
         self.emit_config_changed();
         Ok(())
     }
 
     pub fn list_git_identities(&self) -> Vec<GitIdentity> {
-        self.get_credential_store()
-            .map(|s| s.git_identities)
+        self.provider_metadata()
+            .ok()
+            .flatten()
+            .map(|metadata| metadata.store.git_identities)
             .unwrap_or_default()
     }
 
@@ -1137,7 +1137,7 @@ impl Orchestrator {
         name: String,
         email: String,
     ) -> Result<GitIdentity, String> {
-        let result = self.edit_account_store(|store| {
+        let result = self.edit_provider_metadata(|store| {
             let max_sort = store
                 .git_identities
                 .iter()
@@ -1155,7 +1155,7 @@ impl Orchestrator {
 
             let result = identity.clone();
             store.git_identities.push(identity);
-            Ok(result)
+            Ok((result, true))
         })?;
         self.emit_config_changed();
         Ok(result)
@@ -1168,7 +1168,7 @@ impl Orchestrator {
         name: Option<String>,
         email: Option<String>,
     ) -> Result<GitIdentity, String> {
-        let result = self.edit_account_store(|store| {
+        let result = self.edit_provider_metadata(|store| {
             let gi = store
                 .git_identities
                 .iter_mut()
@@ -1186,41 +1186,43 @@ impl Orchestrator {
             }
 
             let result = gi.clone();
-            Ok(result)
+            Ok((result, true))
         })?;
         self.emit_config_changed();
         Ok(result)
     }
 
     pub fn remove_git_identity(&self, id: &str) -> Result<(), String> {
-        self.edit_account_store(|store| {
+        self.edit_provider_metadata(|store| {
             let initial_len = store.git_identities.len();
             store.git_identities.retain(|g| g.id != id);
 
             if store.git_identities.len() == initial_len {
                 return Err(format!("Git identity not found: {}", id));
             }
-            Ok(())
+            Ok(((), true))
         })?;
         self.emit_config_changed();
         Ok(())
     }
 
     pub fn reorder_git_identities(&self, ordered_ids: &[String]) -> Result<(), String> {
-        self.edit_account_store(|store| {
+        self.edit_provider_metadata(|store| {
             for (idx, id) in ordered_ids.iter().enumerate() {
                 if let Some(gi) = store.git_identities.iter_mut().find(|g| g.id == *id) {
                     gi.sort_order = idx as i32;
                 }
             }
-            Ok(())
+            Ok(((), true))
         })?;
         self.emit_config_changed();
         Ok(())
     }
 
     pub fn get_project_overrides(&self, project_id: &str) -> Option<AccountOverrides> {
-        self.get_credential_store()
+        self.provider_metadata()
+            .ok()
+            .flatten()
             .and_then(|store| store.project_overrides.get(project_id).cloned())
     }
 
@@ -1229,7 +1231,7 @@ impl Orchestrator {
         project_id: &str,
         overrides: Option<AccountOverrides>,
     ) -> Result<(), String> {
-        self.edit_account_store(|store| {
+        self.edit_provider_metadata(|store| {
             match overrides {
                 Some(overrides) => {
                     store
@@ -1240,7 +1242,7 @@ impl Orchestrator {
                     store.project_overrides.remove(project_id);
                 }
             }
-            Ok(())
+            Ok(((), true))
         })?;
         self.emit_config_changed();
         Ok(())
@@ -1265,6 +1267,19 @@ impl Orchestrator {
 impl cairn_models::subscription::ModelHost for Orchestrator {
     fn store(&self) -> &CredentialStoreHandle {
         &self.credential_store
+    }
+
+    fn account_secrets(
+        &self,
+    ) -> Option<std::sync::Arc<dyn cairn_models::accounts::AccountSecrets>> {
+        self.provider_secret_backend()
+    }
+
+    fn credential_provenance(
+        &self,
+        via: cairn_models::accounts::Via,
+    ) -> Result<cairn_models::accounts::Provenance, String> {
+        crate::security::broker::store::from_this_machine(via)
     }
 
     fn process_spawner(&self) -> &dyn cairn_platform::services::process::ProcessSpawner {
@@ -1391,48 +1406,4 @@ pub fn codex_auth_json(chatgpt_account_id: &str, email: &str, refresh_token: &st
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn costed_routing_judges_quota_blocks_at_the_callers_time() {
-        let orch = crate::orchestrator::models::testing::seeded_orchestrator().await;
-        let mut store =
-            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
-        let reset = chrono::Utc::now().timestamp() + 7 * 86400;
-        for label in ["First", "Second"] {
-            store.add_account(
-                ApiProvider::Anthropic,
-                label.into(),
-                ProviderAuth::ClaudeProfile { oauth: None },
-                None,
-                0,
-            );
-        }
-        for account in &mut store.accounts {
-            account.health = Some(crate::credentials::ProviderAccountHealth {
-                blocked_until: Some(reset),
-                blocked_until_declared: true,
-                ..Default::default()
-            });
-        }
-        let routed = |now| {
-            orch.costed_routed_account(
-                &store,
-                RoutedProvider::Claude,
-                None,
-                None,
-                None,
-                Some("opus"),
-                None,
-                now,
-            )
-        };
-
-        assert_eq!(routed(reset - 1), None);
-        assert!(
-            routed(reset).is_some(),
-            "eligibility and ranking both see the block lifted"
-        );
-    }
-}
+mod tests;

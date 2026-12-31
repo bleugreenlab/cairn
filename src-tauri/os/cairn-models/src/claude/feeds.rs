@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::accounts::CredentialStoreHandle;
-use crate::claude::tokens::{stored_claude_oauth, ClaudeOAuth, ClaudeSessionCredential};
+use crate::accounts::{ApiProvider, CredentialAccess, ProviderAuth, OAUTH_FIELD};
+use crate::claude::tokens::{ClaudeOAuth, ClaudeSessionCredential};
 use crate::interface::session::{SecretEnv, SharedControl, NO_SESSION_CONTROL};
 use crate::session::events::SessionEvent;
 use crate::subscription::{ModelHost, Subscriptions};
@@ -17,6 +17,67 @@ fn now_ms() -> i64 {
 
 fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
+}
+
+fn sealed_login(
+    host: &dyn ModelHost,
+    account_id: &str,
+    access: CredentialAccess,
+) -> Result<Option<ClaudeOAuth>, String> {
+    let Some(metadata) = host.store().metadata()? else {
+        return Ok(None);
+    };
+    let slot = metadata
+        .accounts
+        .iter()
+        .find(|account| account.id == account_id)
+        .and_then(|account| match (account.api_provider, &account.auth) {
+            (ApiProvider::Anthropic, ProviderAuth::ClaudeProfile { oauth }) => oauth.as_ref(),
+            _ => None,
+        });
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    let provider = ApiProvider::Anthropic.as_str();
+    let (_, mut fields) = host
+        .account_secrets()
+        .ok_or("the secret store is not available in this process")?
+        .read_slot_with_access(
+            slot,
+            &[OAUTH_FIELD],
+            provider,
+            account_id,
+            "Claude session",
+            access,
+        )
+        .map_err(|unavailable| unavailable.to_string())?
+        .ok_or("its sign-in is missing from the secret store")?;
+    let sealed = fields
+        .remove(OAUTH_FIELD)
+        .ok_or("its secret store slot holds no sign-in")?;
+    let oauth = ClaudeOAuth::parse(sealed.expose())
+        .map_err(|_| "its sealed sign-in is not a Claude credential")?;
+    // WHY: the broker registers the sealed JSON as one value, so the token a session is
+    // given is registered here before that session can print it on its own.
+    host.register_secret(
+        provider,
+        &format!("{account_id}/access"),
+        oauth.access_token(),
+    );
+    Ok(Some(oauth))
+}
+
+fn published_login(
+    host: &dyn ModelHost,
+    account_id: &str,
+    access: CredentialAccess,
+) -> Option<ClaudeOAuth> {
+    sealed_login(host, account_id, access).unwrap_or_else(|error| {
+        log::warn!(
+            "Claude account {account_id}: running sessions keep their current credential because the published one cannot be read: {error}"
+        );
+        None
+    })
 }
 
 #[derive(Debug)]
@@ -91,28 +152,18 @@ impl FedSession {
     }
 }
 
+#[derive(Default)]
 struct Inner {
-    store: CredentialStoreHandle,
     sessions: Mutex<HashMap<String, Arc<FedSession>>>,
     renewal_in_flight: AtomicBool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ClaudeCredentialFeeds {
     inner: Arc<Inner>,
 }
 
 impl ClaudeCredentialFeeds {
-    pub fn new(store: CredentialStoreHandle) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                store,
-                sessions: Mutex::new(HashMap::new()),
-                renewal_in_flight: AtomicBool::new(false),
-            }),
-        }
-    }
-
     pub fn register(
         &self,
         session_id: impl Into<String>,
@@ -166,31 +217,23 @@ impl ClaudeCredentialFeeds {
         self.inner.sessions.lock().ok()?.get(session_id).cloned()
     }
 
-    fn durable_claude_oauth(&self, account_id: &str) -> Option<ClaudeOAuth> {
-        let store = self.inner.store.durable()?;
-        let account = store.accounts.iter().find(|a| a.id == account_id)?;
-        stored_claude_oauth(account)?.ok()
-    }
-
-    pub fn reconcile(&self, account_id: Option<&str>) {
-        let fed = self.fed(account_id);
-        if fed.is_empty() {
-            return;
-        }
-        let Some(store) = self.inner.store.durable() else {
-            return;
-        };
-        for session in fed {
-            let current = store
-                .accounts
-                .iter()
-                .find(|account| account.id == session.account_id)
-                .and_then(stored_claude_oauth)
-                .and_then(Result::ok);
-            let Some(current) = current else {
-                continue;
-            };
-            session.deliver(&ClaudeSessionCredential::for_push(&current));
+    pub fn reconcile(
+        &self,
+        host: &dyn ModelHost,
+        account_id: Option<&str>,
+        access: CredentialAccess,
+    ) {
+        let mut published = HashMap::new();
+        for session in self.fed(account_id) {
+            let current = published
+                .entry(session.account_id.clone())
+                .or_insert_with(|| {
+                    published_login(host, &session.account_id, access)
+                        .map(|oauth| ClaudeSessionCredential::for_push(&oauth))
+                });
+            if let Some(current) = current {
+                session.deliver(current);
+            }
         }
     }
 
@@ -203,8 +246,9 @@ impl ClaudeCredentialFeeds {
         let Some(session) = self.session(session_id) else {
             return;
         };
+        let access = CredentialAccess::PromptAllowed;
         let held = session.feed.acknowledged();
-        if let Some(current) = self.durable_claude_oauth(&session.account_id) {
+        if let Some(current) = published_login(host, &session.account_id, access) {
             if current.generation() > held {
                 log::info!(
                     "Claude account {}: run {} was refused on superseded generation {held}, {} ms after generation {} was published",
@@ -220,7 +264,7 @@ impl ClaudeCredentialFeeds {
         match subscriptions.claude_credential_rejected(host, &session.account_id, held) {
             Ok(credential) if credential.generation > held => {
                 session.deliver(&credential);
-                self.reconcile(Some(&session.account_id));
+                self.reconcile(host, Some(&session.account_id), access);
             }
             Ok(_) => log::warn!(
                 "Claude account {}: run {} was refused on its current credential and there is no newer one to give it",
@@ -253,19 +297,20 @@ impl ClaudeCredentialFeeds {
             }
         }
         let _clear = Clear(&self.inner.renewal_in_flight);
-        let advanced = subscriptions.renew_claude_credentials(host);
+        let advanced = subscriptions.renew_claude_credentials(host, CredentialAccess::NoPrompt);
         if !advanced.is_empty() {
             log::info!("Renewed Claude credentials for {}", advanced.join(", "));
         }
-        self.reconcile(None);
+        self.reconcile(host, None, CredentialAccess::NoPrompt);
     }
 
-    pub fn published(&self) {
+    pub fn published<H: ModelHost + Clone + 'static>(&self, host: &H) {
         if self.fed(None).is_empty() {
             return;
         }
         let feeds = self.clone();
-        std::thread::spawn(move || feeds.reconcile(None));
+        let host = host.clone();
+        std::thread::spawn(move || feeds.reconcile(&host, None, CredentialAccess::NoPrompt));
     }
 
     pub fn migrate_homes(&self, host: &dyn ModelHost, subscriptions: &dyn Subscriptions) {
@@ -318,342 +363,263 @@ impl Drop for FeedRegistration {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Instant;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testing {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, MutexGuard};
 
-    use cairn_platform::services::process::{ProcessSpawner, RealProcessSpawner};
+    use cairn_common::security::{BrokeredSecret, SecretId};
 
     use crate::accounts::{
-        AccountInfo, ApiProvider, CredentialStore, ProviderAuth, RoutedProvider,
+        provider_locator, AccountSecrets, AccountSlotSnapshot, CredentialAccess, Expected, Locator,
+        Provenance, SecretRef, SlotKind, SlotMeta, SlotState, SlotValue, StoreError, Unavailable,
     };
-    use crate::interface::session::{SessionControl, SessionInput};
-    use crate::subscription::testing::RotatingClaude;
-    use crate::subscription::{SignInOutcome, SignInRecordError, SignInTarget};
-    use crate::wire::MessageContent;
 
-    const ACCOUNT: &str = "acc_claude";
-    const OTHER: &str = "acc_other";
-    const HOUR_MS: i64 = 60 * 60 * 1000;
+    #[derive(Clone)]
+    struct Slot {
+        version: Expected,
+        fields: BTreeMap<String, String>,
+    }
 
-    type Pushes = Arc<Mutex<Vec<(u64, String)>>>;
+    #[derive(Default)]
+    struct Slots {
+        by_account: BTreeMap<String, Slot>,
+        minted: u64,
+        unavailable: bool,
+        prompts: usize,
+    }
 
-    struct RecordingControl(Pushes);
+    #[derive(Clone, Default)]
+    pub struct SyntheticBroker(Arc<Mutex<Slots>>);
 
-    impl SessionControl for RecordingControl {
-        fn open_turn(
-            &mut self,
-            _content: &MessageContent,
-            _author: crate::interface::session::InputAuthor,
-        ) -> Result<(), crate::interface::session::InputError> {
+    impl SyntheticBroker {
+        fn slots(&self) -> MutexGuard<'_, Slots> {
+            self.0.lock().unwrap()
+        }
+
+        pub fn set_unavailable(&self, unavailable: bool) {
+            self.slots().unavailable = unavailable;
+        }
+
+        pub fn prompts(&self) -> usize {
+            self.slots().prompts
+        }
+
+        pub fn seal(&self, account_id: &str, field: &str, value: &str) -> SecretRef {
+            let fields = BTreeMap::from([(field.to_string(), value.to_string())]);
+            self.slots().write(account_id, fields).slot_ref
+        }
+
+        pub fn remove(&self, account_id: &str) {
+            self.slots().by_account.remove(account_id);
+        }
+    }
+
+    impl Slots {
+        fn available(&self) -> Result<(), Unavailable> {
+            if self.unavailable {
+                return Err(Unavailable::new("the synthetic broker is locked"));
+            }
             Ok(())
         }
-        fn send(
-            &mut self,
-            _input: &SessionInput<'_>,
-        ) -> Result<(), crate::interface::session::InputError> {
-            Ok(())
+
+        fn ask(&mut self) -> Result<(), Unavailable> {
+            self.prompts += usize::from(self.unavailable);
+            self.available()
         }
-        fn interrupt(
-            &mut self,
-            _cause: crate::interface::session::InterruptCause,
-        ) -> Result<crate::interface::session::InterruptDisposition, String> {
-            Ok(crate::interface::session::InterruptDisposition::SessionStays)
-        }
-        fn set_model(&mut self, _model: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn update_credential(&mut self, env: &SecretEnv, generation: u64) -> Result<(), String> {
-            assert_eq!(
-                env.names().collect::<Vec<_>>(),
-                vec![crate::claude::tokens::OAUTH_TOKEN_ENV]
-            );
-            let expected = format!("at-{generation}");
-            let token = if env.contains_value(&expected) {
-                expected
-            } else {
-                "<a token from another generation>".to_string()
+
+        fn read(
+            &self,
+            slot: &SecretRef,
+            fields: &[&str],
+            account_id: &str,
+        ) -> Result<Option<AccountSlotSnapshot>, Unavailable> {
+            let owner = provider_locator(account_id)
+                .map_err(|error| Unavailable::new(error.to_string()))?
+                .owner;
+            let Some((held_by, found)) = self
+                .by_account
+                .iter()
+                .find(|(_, held)| held.version.slot_ref == *slot)
+            else {
+                return Ok(None);
             };
-            self.0.lock().unwrap().push((generation, token));
-            Ok(())
-        }
-        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-            self
-        }
-    }
-
-    struct Host {
-        store: CredentialStoreHandle,
-        feeds: ClaudeCredentialFeeds,
-        spawner: RealProcessSpawner,
-        _root: tempfile::TempDir,
-    }
-
-    impl ModelHost for Host {
-        fn store(&self) -> &CredentialStoreHandle {
-            &self.store
-        }
-        fn process_spawner(&self) -> &dyn ProcessSpawner {
-            &self.spawner
-        }
-        fn claude_path(&self) -> Result<String, String> {
-            Err("no CLI in this test".into())
-        }
-        fn codex_path(&self) -> Result<String, String> {
-            Err("no CLI in this test".into())
-        }
-        fn credentials_published(&self) {
-            self.feeds.published();
-        }
-        fn register_secret(&self, _provider: &str, _key: &str, _value: &str) {}
-        fn is_managed_claude_account(&self, _id: &str, _project_id: Option<&str>) -> bool {
-            false
-        }
-        fn add_claude_profile_account(
-            &self,
-            _project_id: Option<String>,
-        ) -> Result<AccountInfo, String> {
-            Err("not in this test".into())
-        }
-        fn remove_account(&self, _id: &str) {}
-        fn record_claude_sign_in(
-            &self,
-            _id: &str,
-            _email: Option<String>,
-            _plan: Option<String>,
-        ) -> Result<AccountInfo, String> {
-            Err("not in this test".into())
-        }
-        fn record_codex_sign_in(
-            &self,
-            _auth_json: String,
-            _project_id: Option<String>,
-            _target: &SignInTarget,
-        ) -> Result<AccountInfo, SignInRecordError> {
-            Err(SignInRecordError::from("not in this test".to_string()))
-        }
-        fn sign_in_settled(
-            &self,
-            _sign_in_ref: &str,
-            _provider: RoutedProvider,
-            _outcome: SignInOutcome,
-        ) {
-        }
-    }
-
-    fn host() -> Host {
-        let root = tempfile::tempdir().unwrap();
-        let store = CredentialStoreHandle::new(root.path().to_path_buf(), None);
-        let first = ClaudeOAuth::parse(
-            &serde_json::json!({
-                "accessToken": "at-1",
-                "expiresAt": now_ms() + 8 * HOUR_MS,
-            })
-            .to_string(),
-        )
-        .unwrap()
-        .stamped(1, now_ms());
-        let mut accounts = CredentialStore {
-            user_id: "feeds-test".to_string(),
-            accounts: Vec::new(),
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: root.path().to_path_buf(),
-        };
-        for id in [ACCOUNT, OTHER] {
-            let added = accounts.add_account(
-                ApiProvider::Anthropic,
-                id.to_string(),
-                ProviderAuth::ClaudeProfile {
-                    oauth: Some(first.to_json()),
+            if *held_by != owner {
+                return Err(Unavailable::new("the slot belongs to another account"));
+            }
+            let values = fields
+                .iter()
+                .filter_map(|field| {
+                    let value = found.fields.get(*field)?.clone();
+                    let secret = BrokeredSecret::registered(value, SecretId::new(*field));
+                    Some((field.to_string(), secret))
+                })
+                .collect();
+            Ok(Some((
+                Expected {
+                    slot_ref: found.version.slot_ref.clone(),
+                    generation: found.version.generation,
                 },
-                None,
-                0,
-            );
-            accounts
-                .accounts
-                .iter_mut()
-                .find(|account| account.id == added.id)
-                .unwrap()
-                .id = id.to_string();
+                values,
+            )))
         }
-        store.save(accounts).unwrap();
-        Host {
-            feeds: ClaudeCredentialFeeds::new(store.clone()),
-            store,
-            spawner: RealProcessSpawner,
-            _root: root,
-        }
-    }
 
-    fn live(host: &Host, session_id: &str, account_id: &str) -> (Pushes, FeedRegistration) {
-        let pushes = Pushes::default();
-        let control: Box<dyn SessionControl> = Box::new(RecordingControl(pushes.clone()));
-        let registration = host.feeds.register(
-            session_id,
-            account_id,
-            1,
-            Arc::new(Mutex::new(Some(control))),
-        );
-        (pushes, registration)
-    }
-
-    fn wait_for(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn pushed(pushes: &Pushes) -> Vec<(u64, String)> {
-        pushes.lock().unwrap().clone()
-    }
-
-    fn rotating(due: &[&str]) -> RotatingClaude {
-        RotatingClaude {
-            due: due.iter().map(|id| id.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn a_launch_triggered_renewal_pushes_to_an_already_live_session() {
-        let host = host();
-        let (pushes, registration) = live(&host, "run-live", ACCOUNT);
-
-        let launched = rotating(&[])
-            .claude_session_credential(&host, ACCOUNT)
-            .unwrap();
-        assert_eq!(launched.generation, 2);
-
-        wait_for("the push", || !pushed(&pushes).is_empty());
-        assert_eq!(pushed(&pushes), vec![(2, "at-2".to_string())]);
-        assert_eq!(registration.feed().pushed(), 2);
-        assert_eq!(
-            registration.feed().acknowledged(),
-            1,
-            "not held until the CLI says so"
-        );
-
-        host.feeds.acknowledged("run-live", 2);
-        assert_eq!(registration.feed().acknowledged(), 2);
-    }
-
-    #[test]
-    fn a_sweep_pushes_every_session_on_a_renewed_account_once_and_no_other() {
-        let host = host();
-        let subscriptions = rotating(&[ACCOUNT]);
-        let (first, _first) = live(&host, "run-a", ACCOUNT);
-        let (second, _second) = live(&host, "run-b", ACCOUNT);
-        let (other, other_registration) = live(&host, "run-c", OTHER);
-
-        host.feeds.sweep(&host, &subscriptions);
-        std::thread::sleep(Duration::from_millis(200));
-
-        assert_eq!(pushed(&first), vec![(2, "at-2".to_string())]);
-        assert_eq!(pushed(&second), vec![(2, "at-2".to_string())]);
-        assert!(pushed(&other).is_empty());
-        assert_eq!(other_registration.feed().pushed(), 1);
-
-        host.feeds.sweep(&host, &subscriptions);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            pushed(&first),
-            vec![(2, "at-2".to_string()), (3, "at-3".to_string())]
-        );
-    }
-
-    #[test]
-    fn a_401_on_the_current_generation_renews_and_pushes_the_account() {
-        let host = host();
-        let (rejected, _rejected) = live(&host, "run-rejected", ACCOUNT);
-        let (sibling, _sibling) = live(&host, "run-sibling", ACCOUNT);
-
-        host.feeds.rejected(&host, &rotating(&[]), "run-rejected");
-        wait_for("the sibling push", || !pushed(&sibling).is_empty());
-
-        assert_eq!(pushed(&rejected), vec![(2, "at-2".to_string())]);
-        assert_eq!(pushed(&sibling), vec![(2, "at-2".to_string())]);
-    }
-
-    #[test]
-    fn a_401_on_a_superseded_generation_is_answered_without_renewing() {
-        let host = host();
-        let (pushes, registration) = live(&host, "run-behind", ACCOUNT);
-        host.store
-            .update(|store| {
-                let account = store.accounts.iter_mut().find(|a| a.id == ACCOUNT).unwrap();
-                let next = stored_claude_oauth(account).unwrap()?.rotated(
-                    "at-2",
-                    None,
-                    now_ms() + 8 * HOUR_MS,
-                    None,
-                    None,
-                    now_ms(),
-                );
-                account.auth = ProviderAuth::ClaudeProfile {
-                    oauth: Some(next.to_json()),
-                };
-                Ok(())
+        fn holds(&self, locator: &Locator, expected: &Expected) -> bool {
+            self.by_account.get(&locator.owner).is_some_and(|slot| {
+                slot.version.slot_ref == expected.slot_ref
+                    && slot.version.generation == expected.generation
             })
-            .unwrap();
+        }
 
-        host.feeds.rejected(&host, &rotating(&[]), "run-behind");
+        fn write(&mut self, account_id: &str, fields: BTreeMap<String, String>) -> Expected {
+            let version = match self.by_account.get(account_id) {
+                Some(slot) => Expected {
+                    slot_ref: slot.version.slot_ref.clone(),
+                    generation: slot.version.generation + 1,
+                },
+                None => {
+                    self.minted += 1;
+                    let slot_ref = format!("{}sl_{:032x}", SecretRef::PREFIX, self.minted);
+                    Expected {
+                        slot_ref: SecretRef::parse(&slot_ref).unwrap(),
+                        generation: 1,
+                    }
+                }
+            };
+            let slot = Slot { version, fields };
+            self.by_account.insert(account_id.to_string(), slot.clone());
+            slot.version
+        }
 
-        assert_eq!(pushed(&pushes), vec![(2, "at-2".to_string())]);
-        assert_eq!(registration.feed().pushed(), 2);
-        let store = host.store.durable().unwrap();
-        let account = store.accounts.iter().find(|a| a.id == ACCOUNT).unwrap();
-        assert_eq!(
-            stored_claude_oauth(account).unwrap().unwrap().generation(),
-            2,
-            "nothing was spent"
-        );
+        fn put(
+            &mut self,
+            locator: Locator,
+            label: String,
+            value: SlotValue,
+            provenance: Provenance,
+        ) -> SlotMeta {
+            let fields = value
+                .field_names()
+                .map(|name| (name.to_string(), value.field(name).unwrap().to_string()))
+                .collect();
+            let version = self.write(&locator.owner, fields);
+            SlotMeta {
+                slot_ref: version.slot_ref,
+                locator,
+                kind: SlotKind::Secret,
+                state: SlotState::Present,
+                generation: version.generation,
+                label,
+                provenance,
+                audience: None,
+            }
+        }
     }
 
-    #[test]
-    fn a_dropped_registration_is_no_longer_fed() {
-        let host = host();
-        let (pushes, registration) = live(&host, "run-gone", ACCOUNT);
-        drop(registration);
+    impl AccountSecrets for SyntheticBroker {
+        fn open_without_prompting(&self) -> Result<(), Unavailable> {
+            self.slots().available()
+        }
 
-        host.feeds.sweep(&host, &rotating(&[ACCOUNT]));
-        std::thread::sleep(Duration::from_millis(200));
+        fn read_slot_with_access(
+            &self,
+            slot: &SecretRef,
+            fields: &[&str],
+            _provider: &str,
+            account_id: &str,
+            _purpose: &str,
+            access: CredentialAccess,
+        ) -> Result<Option<AccountSlotSnapshot>, Unavailable> {
+            let mut slots = self.slots();
+            match access {
+                CredentialAccess::PromptAllowed => slots.ask()?,
+                CredentialAccess::NoPrompt => slots.available()?,
+            }
+            slots.read(slot, fields, account_id)
+        }
 
-        assert!(pushed(&pushes).is_empty());
-    }
+        fn resolve(
+            &self,
+            slot: &SecretRef,
+            field: &str,
+            provider: &str,
+            account_id: &str,
+            purpose: &str,
+        ) -> Result<Option<BrokeredSecret>, Unavailable> {
+            Ok(self
+                .read_slot(slot, &[field], provider, account_id, purpose)?
+                .and_then(|(_, mut values)| values.remove(field)))
+        }
 
-    #[test]
-    fn dropping_a_displaced_registration_keeps_its_successor() {
-        let host = host();
-        let (_, displaced) = live(&host, "run-again", ACCOUNT);
-        let (pushes, _successor) = live(&host, "run-again", ACCOUNT);
-        drop(displaced);
+        fn put(
+            &self,
+            _provider: &str,
+            locator: Locator,
+            label: String,
+            value: SlotValue,
+            provenance: Provenance,
+        ) -> Result<SlotMeta, StoreError> {
+            let mut slots = self.slots();
+            slots.ask()?;
+            Ok(slots.put(locator, label, value, provenance))
+        }
 
-        host.feeds.sweep(&host, &rotating(&[ACCOUNT]));
-        wait_for("the push", || !pushed(&pushes).is_empty());
+        fn read_slot(
+            &self,
+            slot: &SecretRef,
+            fields: &[&str],
+            provider: &str,
+            account_id: &str,
+            purpose: &str,
+        ) -> Result<Option<AccountSlotSnapshot>, Unavailable> {
+            self.read_slot_with_access(
+                slot,
+                fields,
+                provider,
+                account_id,
+                purpose,
+                CredentialAccess::PromptAllowed,
+            )
+        }
 
-        assert_eq!(pushed(&pushes), vec![(2, "at-2".to_string())]);
-    }
+        fn ready_to_replace(
+            &self,
+            locator: &Locator,
+            expected: &Expected,
+        ) -> Result<bool, StoreError> {
+            let mut slots = self.slots();
+            slots.ask()?;
+            Ok(slots.holds(locator, expected))
+        }
 
-    #[test]
-    fn an_observed_acknowledgement_is_recorded() {
-        let host = host();
-        let (_, registration) = live(&host, "run-ack", ACCOUNT);
+        fn put_if(
+            &self,
+            _provider: &str,
+            locator: Locator,
+            label: String,
+            value: SlotValue,
+            provenance: Provenance,
+            expected: &Expected,
+        ) -> Result<Option<SlotMeta>, StoreError> {
+            let mut slots = self.slots();
+            slots.ask()?;
+            if !slots.holds(&locator, expected) {
+                return Ok(None);
+            }
+            Ok(Some(slots.put(locator, label, value, provenance)))
+        }
 
-        host.feeds.observe(
-            &host,
-            &rotating(&[]),
-            "run-ack",
-            &SessionEvent::CredentialAcknowledged { generation: 4 },
-        );
-
-        assert_eq!(registration.feed().acknowledged(), 4);
-        assert_eq!(registration.feed().pushed(), 4);
+        fn remove_if(&self, locator: &Locator, expected: &Expected) -> Result<bool, StoreError> {
+            let mut slots = self.slots();
+            slots.ask()?;
+            if !slots.holds(locator, expected) {
+                return Ok(false);
+            }
+            slots.by_account.remove(&locator.owner);
+            Ok(true)
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

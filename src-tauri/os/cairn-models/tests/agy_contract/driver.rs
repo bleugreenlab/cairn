@@ -284,6 +284,7 @@ impl SessionHost for ContractHost {
         id: &str,
         home: &str,
         residence: &str,
+        _access: cairn_models::accounts::CredentialAccess,
     ) -> Result<(), SessionError> {
         let fixture = self
             .isolated
@@ -706,6 +707,7 @@ impl Contract {
                 instructions: residence.instructions.clone(),
                 home,
                 working_dir: residence.dir.path().to_string_lossy().into_owned(),
+                credential_access: cairn_models::accounts::CredentialAccess::PromptAllowed,
             }),
         };
 

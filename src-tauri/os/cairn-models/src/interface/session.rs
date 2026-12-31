@@ -9,6 +9,7 @@ use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::Value;
 
 pub use super::rewind::{DeliveryReceipt, NativeRewind};
+use crate::accounts::CredentialAccess;
 use crate::codex::app_server::AppServerClient;
 use crate::codex::thread_router::ThreadRouter;
 use crate::session::mcp::McpServers;
@@ -195,6 +196,7 @@ pub struct AgySpec {
     pub instructions: String,
     pub home: AgyHome,
     pub working_dir: String,
+    pub credential_access: CredentialAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +323,7 @@ pub enum SessionError {
         process_reaped: bool,
     },
     McpUnavailable(String),
+    LoginUnavailable(String),
     ProviderRefused {
         refusal: crate::wire::agy_acp::ProviderRefusal,
         evidence: String,
@@ -336,6 +339,7 @@ impl fmt::Display for SessionError {
             | Self::Spawn(text)
             | Self::Protocol(text)
             | Self::McpUnavailable(text)
+            | Self::LoginUnavailable(text)
             | Self::HandshakeTimeout { text, .. } => f.write_str(text),
             Self::ProviderRefused { evidence, .. } => f.write_str(evidence),
         }
@@ -376,6 +380,7 @@ pub trait SessionHost: Send + Sync {
         _account_id: &str,
         _home: &str,
         _residence: &str,
+        _access: CredentialAccess,
     ) -> Result<(), SessionError> {
         Err(SessionError::Setup(
             "Isolated Antigravity accounts are unavailable on this host".into(),

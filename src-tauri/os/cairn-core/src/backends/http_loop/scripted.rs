@@ -160,6 +160,8 @@ pub fn session_config(model: &str) -> SessionConfig {
         prepared_turn: None,
         is_ephemeral_call: false,
         held_at_gate: false,
+        login_account: None,
+        credential_access: crate::credentials::CredentialAccess::PromptAllowed,
     }
 }
 

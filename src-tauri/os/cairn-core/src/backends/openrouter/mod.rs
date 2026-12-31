@@ -19,14 +19,14 @@ pub(crate) fn embed_route(
     admitted: &crate::backends::Admitted,
 ) -> Result<cairn_models::interface::embed::EmbedRoute, String> {
     use cairn_models::interface::embed::EmbedRoute;
-    let api_key =
-        openrouter_api_key(orch).ok_or_else(|| "needs an OpenRouter API key".to_string())?;
+    let api_key = openrouter_api_key(orch, CredentialAccess::PromptAllowed)?
+        .ok_or_else(|| "needs an OpenRouter API key".to_string())?;
     let mut route = cairn_models::embed::openai::route_for(
         OPENROUTER_BACKEND_KEY,
         OPENROUTER_BACKEND_NAME,
         OPENROUTER_API_BASE,
         None,
-        &http::openrouter_headers(&api_key),
+        &http::openrouter_headers(api_key.expose()),
     );
     if let EmbedRoute::OpenAi(endpoint) = &mut route {
         endpoint.extras = http::provider_extras(
@@ -94,8 +94,9 @@ use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
     CompletionShape, SessionConfig,
 };
-use crate::credentials::{ApiProvider, ProviderAuth};
+use crate::credentials::{ApiProvider, CredentialAccess, ProviderAuth, SecretRef};
 use crate::orchestrator::Orchestrator;
+use cairn_common::security::BrokeredSecret;
 use cairn_models::types::catalog::{
     DiscoveredModel, OptionChoice, OptionKind, ProviderOptionDescriptor, ProviderOptionKey,
 };
@@ -106,21 +107,42 @@ pub(crate) const OPENROUTER_BACKEND_KEY: &str = "openrouter";
 #[derive(Debug, Clone, Copy)]
 pub struct OpenRouterBackend;
 
-pub(crate) fn openrouter_api_key(orch: &Orchestrator) -> Option<String> {
-    openrouter_api_account(orch).map(|(_, key)| key)
+pub(crate) fn openrouter_api_key(
+    orch: &Orchestrator,
+    access: CredentialAccess,
+) -> Result<Option<BrokeredSecret>, String> {
+    openrouter_api_account(orch)?
+        .map(|(_, slot)| resolve_api_key(orch, &slot, access))
+        .transpose()
 }
 
-pub fn openrouter_api_account(orch: &Orchestrator) -> Option<(String, String)> {
-    orch.get_credential_store().and_then(|store| {
-        store
-            .accounts_for_provider(ApiProvider::OpenRouter, None)
-            .into_iter()
-            .find(|account| account.serves_backend(OPENROUTER_BACKEND_KEY))
-            .and_then(|account| match &account.auth {
-                ProviderAuth::ApiKey { value } => Some((account.id.clone(), value.clone())),
-                _ => None,
-            })
-    })
+fn resolve_api_key(
+    orch: &Orchestrator,
+    slot: &SecretRef,
+    access: CredentialAccess,
+) -> Result<BrokeredSecret, String> {
+    orch.resolve_provider_api_key_with_access(
+        ApiProvider::OpenRouter,
+        slot,
+        "OpenRouter request",
+        access,
+    )
+    .map_err(String::from)
+}
+
+pub fn openrouter_api_account(orch: &Orchestrator) -> Result<Option<(String, SecretRef)>, String> {
+    Ok(orch.provider_metadata()?.and_then(|metadata| {
+        let account = metadata.best_account_for(
+            ApiProvider::OpenRouter,
+            OPENROUTER_BACKEND_KEY,
+            None,
+            None,
+        )?;
+        match &account.auth {
+            ProviderAuth::ApiKey { value } => Some((account.id.clone(), value.clone())),
+            _ => None,
+        }
+    }))
 }
 
 impl AgentBackend for OpenRouterBackend {
@@ -139,14 +161,17 @@ impl AgentBackend for OpenRouterBackend {
         _admitted: crate::backends::Admitted,
     ) -> Result<cairn_models::interface::relay::RelayRoute, crate::backends::relay::RelayRefusal>
     {
-        let (account_id, api_key) = openrouter_api_account(orch).ok_or_else(|| {
-            crate::backends::relay::RelayRefusal::Unavailable(
-                "OpenRouter has no API key in this workspace".to_string(),
-            )
-        })?;
+        use crate::backends::relay::RelayRefusal;
+        let (account_id, slot) = openrouter_api_account(orch)
+            .map_err(RelayRefusal::Unavailable)?
+            .ok_or_else(|| {
+                RelayRefusal::Unavailable("OpenRouter has no API key in this workspace".to_string())
+            })?;
+        let api_key = resolve_api_key(orch, &slot, CredentialAccess::PromptAllowed)
+            .map_err(RelayRefusal::Unavailable)?;
         Ok(cairn_models::interface::relay::RelayRoute {
             base_url: OPENROUTER_API_BASE.to_string(),
-            headers: http::openrouter_headers(&api_key),
+            headers: http::openrouter_headers(api_key.expose()),
             backend_key: OPENROUTER_BACKEND_KEY.to_string(),
             provider_name: OPENROUTER_BACKEND_NAME.to_string(),
             sent_model: request.model.to_string(),
@@ -161,7 +186,7 @@ impl AgentBackend for OpenRouterBackend {
         orch: &Orchestrator,
         _project_id: Option<&str>,
     ) -> Result<(), String> {
-        openrouter_api_key(orch)
+        openrouter_api_account(orch)?
             .map(|_| ())
             .ok_or_else(|| "needs an OpenRouter API key".to_string())
     }
@@ -177,10 +202,12 @@ impl AgentBackend for OpenRouterBackend {
         use cairn_models::interface::complete::{CompletionCall, CompletionReply, CompletionWire};
         use std::time::Instant;
 
-        let api_key = openrouter_api_key(orch).ok_or(CompletionError::BackendUnavailable)?;
+        let api_key = openrouter_api_key(orch, CredentialAccess::PromptAllowed)
+            .and_then(|key| key.ok_or_else(|| "needs an OpenRouter API key".to_string()))
+            .map_err(CompletionError::Upstream)?;
         let family = adapter::OpenRouterAdapter::new(orch, &admitted)
             .family(&Connection {
-                api_key: Some(api_key),
+                api_key: Some(api_key.expose().to_string()),
             })
             .map_err(CompletionError::InvalidRequest)?;
         let body = completion_body(&request, &family)?;
@@ -251,18 +278,20 @@ impl AgentBackend for OpenRouterBackend {
         use cairn_models::wire::decisions::http::DecisionsEndpoint;
         match offer.served.wire {
             Wire::SystemOne => {
-                let api_key = openrouter_api_key(orch).ok_or_else(|| {
-                    DecisionFailure::Failed(
-                        "OpenRouter needs an API key to answer a decision".to_string(),
-                    )
-                })?;
+                let api_key = openrouter_api_key(orch, CredentialAccess::PromptAllowed)
+                    .map_err(DecisionFailure::Failed)?
+                    .ok_or_else(|| {
+                        DecisionFailure::Failed(
+                            "OpenRouter needs an API key to answer a decision".to_string(),
+                        )
+                    })?;
                 let route = DecisionRoute::SystemOne {
                     packers: Vec::new(),
                     endpoint: DecisionsEndpoint {
                         provider_name: OPENROUTER_BACKEND_NAME.to_string(),
                         backend_key: OPENROUTER_BACKEND_KEY.to_string(),
                         url: format!("{OPENROUTER_DECISIONS_BASE}/decisions"),
-                        headers: http::openrouter_headers(&api_key),
+                        headers: http::openrouter_headers(api_key.expose()),
                         context_limits: None,
                         connect_timeout: None,
                         extras: http::provider_extras(

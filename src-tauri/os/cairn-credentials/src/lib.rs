@@ -2,26 +2,36 @@ mod account_secrets;
 pub mod crypto;
 mod handle;
 mod plan;
+mod provider_migration;
+mod routing;
 pub mod sign_in;
 pub mod store;
 
-pub use cairn_secret_store::lease;
+pub use cairn_secret_store::{
+    lease, CredentialAccess, Expected, Locator, Provenance, SecretRef, SlotKind, SlotMeta,
+    SlotState, SlotValue, StoreError, Unavailable, Via,
+};
 
-pub use account_secrets::{account_secrets, install_account_secrets, AccountSecrets};
+pub use account_secrets::{
+    account_secrets, install_account_secrets, AccountSecrets, AccountSlotSnapshot, LoginError,
+};
 pub use cairn_models_types::usage::{AccountHold, AccountHoldKind};
 pub use cairn_models_types::ApiProvider;
 pub use handle::{ChangeListener, CredentialStoreHandle};
 pub use plan::{jwt_claims, subscription_plan};
+pub use provider_migration::{
+    provider_locator, provider_slot, ProvenanceSource, ProviderCredentialSource,
+};
 pub use sign_in::{SignInExpiry, SignInExpirySource, SignInStage};
 
 use cairn_models_types::image::ImageCapabilities;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
-pub struct ProviderCredentials {
-    pub claude_auth: Option<ClaudeAuth>,
-    pub codex_auth: Option<CodexAuth>,
-    pub github_token: Option<String>,
+pub struct ProviderCredentials<S = String> {
+    pub claude_auth: Option<ClaudeAuth<S>>,
+    pub codex_auth: Option<CodexAuth<S>>,
+    pub github_token: Option<S>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -81,12 +91,12 @@ impl CustomSampling {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum ClaudeAuth {
-    ApiKey(String),
+pub enum ClaudeAuth<S = String> {
+    ApiKey(S),
     ManagedProfile { account_id: String },
 }
 
-impl std::fmt::Debug for ClaudeAuth {
+impl<S> std::fmt::Debug for ClaudeAuth<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClaudeAuth::ApiKey(_) => f.debug_tuple("ApiKey").field(&REDACTED).finish(),
@@ -109,25 +119,28 @@ impl ClaudeAuth {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum CodexAuth {
-    OAuthToken(String),
-    ApiKey(String),
+pub enum CodexAuth<S = String> {
+    ManagedLogin { account_id: String },
+    ApiKey(S),
 }
 
-impl std::fmt::Debug for CodexAuth {
+impl<S> std::fmt::Debug for CodexAuth<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            CodexAuth::OAuthToken(_) => "OAuthToken",
-            CodexAuth::ApiKey(_) => "ApiKey",
-        };
-        f.debug_tuple(name).field(&REDACTED).finish()
+        match self {
+            CodexAuth::ApiKey(_) => f.debug_tuple("ApiKey").field(&REDACTED).finish(),
+            CodexAuth::ManagedLogin { account_id } => f
+                .debug_struct("ManagedLogin")
+                .field("account_id", account_id)
+                .finish(),
+        }
     }
 }
 
 impl CodexAuth {
     pub fn value(&self) -> &str {
         match self {
-            CodexAuth::OAuthToken(v) | CodexAuth::ApiKey(v) => v,
+            CodexAuth::ApiKey(v) => v,
+            CodexAuth::ManagedLogin { account_id } => account_id,
         }
     }
 }
@@ -156,14 +169,14 @@ impl ActualTargetKind {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ProviderAuth {
+#[serde(tag = "type", bound(deserialize = "S: Deserialize<'de>"))]
+pub enum ProviderAuth<S = String> {
     #[serde(rename = "agy_profile", rename_all = "camelCase")]
     AgyProfile { host_id: String },
     #[serde(rename = "api_key")]
-    ApiKey { value: String },
+    ApiKey { value: S },
     #[serde(rename = "oauth_token", alias = "o_auth_token")]
-    OAuthToken { value: String },
+    OAuthToken { value: S },
     #[serde(rename = "base_url")]
     BaseUrl { url: String },
     #[serde(rename = "actual_target", rename_all = "camelCase")]
@@ -171,23 +184,23 @@ pub enum ProviderAuth {
         kind: ActualTargetKind,
         base_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        api_key: Option<String>,
+        api_key: Option<S>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_id: Option<String>,
     },
     #[serde(rename = "claude_profile")]
     ClaudeProfile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        oauth: Option<String>,
+        oauth: Option<S>,
     },
     #[serde(rename = "custom_endpoint", rename_all = "camelCase")]
     CustomEndpoint {
         base_url: String,
         protocol: CustomProtocol,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        api_key: Option<String>,
+        api_key: Option<S>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        headers: Vec<CustomHeader>,
+        headers: Vec<CustomHeader<S>>,
         models: CustomModelPolicy,
         #[serde(default, skip_serializing_if = "CustomSampling::is_empty")]
         sampling: CustomSampling,
@@ -211,9 +224,9 @@ pub struct CustomEmbeddingModel {
 
 const REDACTED: &str = "<redacted>";
 
-impl std::fmt::Debug for ProviderAuth {
+impl<S> std::fmt::Debug for ProviderAuth<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redacted = |secret: &Option<String>| secret.as_ref().map(|_| REDACTED);
+        let redacted = |secret: &Option<S>| secret.as_ref().map(|_| REDACTED);
         match self {
             ProviderAuth::AgyProfile { .. } => f.write_str("AgyProfile"),
             ProviderAuth::ApiKey { .. } => {
@@ -320,9 +333,9 @@ impl CustomProtocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CustomHeader {
+pub struct CustomHeader<S = String> {
     pub name: String,
-    pub value: String,
+    pub value: S,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +356,82 @@ impl CustomModelPolicy {
 
 const RESERVED_CUSTOM_HEADERS: &[&str] =
     &["authorization", "content-type", "content-length", "host"];
+
+// WHY: every Cairn process on the machine, including older builds, contends on these exact
+// names; changing one lets two processes spend the same single-use refresh token.
+pub fn account_lease_scope(provider: ApiProvider, account_id: &str) -> String {
+    match provider {
+        ApiProvider::Anthropic => format!("claude-oauth-{account_id}"),
+        ApiProvider::OpenAI => format!("openai-oauth-{account_id}"),
+        _ => format!("provider-account-{account_id}"),
+    }
+}
+
+pub const API_KEY_FIELD: &str = "api_key";
+pub const OAUTH_FIELD: &str = "oauth";
+
+pub fn custom_header_field(name: &str) -> String {
+    format!("header:{}", name.to_ascii_lowercase())
+}
+
+impl<S> ProviderAuth<S> {
+    pub fn try_map_secrets<T, E>(
+        self,
+        mut map: impl FnMut(&str, S) -> Result<T, E>,
+    ) -> Result<ProviderAuth<T>, E> {
+        Ok(match self {
+            Self::AgyProfile { host_id } => ProviderAuth::AgyProfile { host_id },
+            Self::ApiKey { value } => ProviderAuth::ApiKey {
+                value: map(API_KEY_FIELD, value)?,
+            },
+            Self::OAuthToken { value } => ProviderAuth::OAuthToken {
+                value: map(OAUTH_FIELD, value)?,
+            },
+            Self::BaseUrl { url } => ProviderAuth::BaseUrl { url },
+            Self::ActualTarget {
+                kind,
+                base_url,
+                api_key,
+                cluster_id,
+            } => ProviderAuth::ActualTarget {
+                kind,
+                base_url,
+                api_key: api_key.map(|value| map(API_KEY_FIELD, value)).transpose()?,
+                cluster_id,
+            },
+            Self::ClaudeProfile { oauth } => ProviderAuth::ClaudeProfile {
+                oauth: oauth.map(|value| map(OAUTH_FIELD, value)).transpose()?,
+            },
+            Self::CustomEndpoint {
+                base_url,
+                protocol,
+                api_key,
+                headers,
+                models,
+                sampling,
+                max_output_tokens,
+                embeddings,
+                images,
+            } => ProviderAuth::CustomEndpoint {
+                base_url,
+                protocol,
+                api_key: api_key.map(|value| map(API_KEY_FIELD, value)).transpose()?,
+                headers: headers
+                    .into_iter()
+                    .map(|CustomHeader { name, value }| {
+                        let value = map(&custom_header_field(&name), value)?;
+                        Ok(CustomHeader { name, value })
+                    })
+                    .collect::<Result<_, E>>()?,
+                models,
+                sampling,
+                max_output_tokens,
+                embeddings,
+                images,
+            },
+        })
+    }
+}
 
 impl ProviderAuth {
     pub fn base_url(value: &str) -> Result<Self, String> {
@@ -602,11 +691,18 @@ impl ProviderAuth {
         }
     }
 
+    #[cfg(test)]
     fn credential_value(&self) -> Option<&str> {
+        self.credential_payload().map(String::as_str)
+    }
+}
+
+impl<S> ProviderAuth<S> {
+    fn credential_payload(&self) -> Option<&S> {
         match self {
             ProviderAuth::ApiKey { value } | ProviderAuth::OAuthToken { value } => Some(value),
-            ProviderAuth::ActualTarget { api_key, .. } => api_key.as_deref(),
-            ProviderAuth::CustomEndpoint { api_key, .. } => api_key.as_deref(),
+            ProviderAuth::ActualTarget { api_key, .. } => api_key.as_ref(),
+            ProviderAuth::CustomEndpoint { api_key, .. } => api_key.as_ref(),
             ProviderAuth::BaseUrl { .. }
             | ProviderAuth::ClaudeProfile { .. }
             | ProviderAuth::AgyProfile { .. } => None,
@@ -665,6 +761,7 @@ pub enum RoutedAvailability {
     Now(String),
     At(i64, String),
     Unknown,
+    Unreadable,
     NoCandidates,
 }
 
@@ -710,12 +807,13 @@ impl ProviderAccountHealth {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProviderAccount {
+#[serde(bound(deserialize = "S: Deserialize<'de>"))]
+pub struct ProviderAccount<S = String> {
     pub id: String,
     pub label: String,
     pub api_provider: ApiProvider,
     pub source: AccountSource,
-    pub auth: ProviderAuth,
+    pub auth: ProviderAuth<S>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub sort_order: i32,
@@ -731,7 +829,50 @@ pub struct ProviderAccount {
     pub health: Option<ProviderAccountHealth>,
 }
 
-impl ProviderAccount {
+impl<S> ProviderAccount<S> {
+    pub fn try_map_secrets<T, E>(
+        self,
+        map: impl FnMut(&str, S) -> Result<T, E>,
+    ) -> Result<ProviderAccount<T>, E> {
+        self.try_map_auth(|auth| auth.try_map_secrets(map))
+    }
+
+    pub fn try_map_auth<T, E>(
+        self,
+        map: impl FnOnce(ProviderAuth<S>) -> Result<ProviderAuth<T>, E>,
+    ) -> Result<ProviderAccount<T>, E> {
+        let Self {
+            id,
+            label,
+            api_provider,
+            source,
+            auth,
+            project_id,
+            sort_order,
+            created_at,
+            last_used_at,
+            email,
+            plan,
+            plan_choice,
+            health,
+        } = self;
+        Ok(ProviderAccount {
+            id,
+            label,
+            api_provider,
+            source,
+            auth: map(auth)?,
+            project_id,
+            sort_order,
+            created_at,
+            last_used_at,
+            email,
+            plan,
+            plan_choice,
+            health,
+        })
+    }
+
     pub fn is_routed_subscription(&self) -> bool {
         [
             RoutedProvider::Claude,
@@ -756,7 +897,11 @@ impl ProviderAccount {
     }
 
     pub fn signed_in_elsewhere(&self) -> bool {
-        matches!(&self.auth, ProviderAuth::AgyProfile { host_id } if *host_id != crypto::get_machine_id())
+        let ProviderAuth::AgyProfile { host_id } = &self.auth else {
+            return false;
+        };
+        let machine_id = crypto::get_machine_id();
+        host_id != &machine_id && host_id != &crypto::machine_marker(&machine_id)
     }
 
     // WHY: being signed in on another machine is worked out here and never saved, so
@@ -780,12 +925,6 @@ impl ProviderAccount {
             held: self.hold(),
             ..self.health.clone().unwrap_or_default()
         })
-    }
-
-    fn is_available_for_model(&self, requested_model: Option<&str>, now: i64) -> bool {
-        !self.sign_in_lapsed(now)
-            && self.hold().is_none()
-            && !self.quota_blocks_model(requested_model, now)
     }
 
     pub fn compatible_backends(&self) -> Vec<String> {
@@ -824,6 +963,93 @@ impl ProviderAccount {
 
     pub fn serves_backend(&self, backend: &str) -> bool {
         self.compatible_backends().iter().any(|key| key == backend)
+    }
+}
+
+impl ProviderAccount<cairn_secret_store::SecretRef> {
+    pub fn resolve_brokered_auth(
+        &self,
+        broker: &dyn AccountSecrets,
+        purpose: &str,
+    ) -> Result<ProviderAuth<cairn_common::security::BrokeredSecret>, cairn_secret_store::Unavailable>
+    {
+        self.resolve_brokered_auth_with_access(broker, purpose, CredentialAccess::PromptAllowed)
+    }
+
+    pub fn resolve_brokered_auth_with_access(
+        &self,
+        broker: &dyn AccountSecrets,
+        purpose: &str,
+        access: CredentialAccess,
+    ) -> Result<ProviderAuth<cairn_common::security::BrokeredSecret>, Unavailable> {
+        self.resolve_brokered_auth_version_with_access(broker, purpose, access)
+            .map(|(_, auth)| auth)
+    }
+
+    pub fn resolve_brokered_auth_version(
+        &self,
+        broker: &dyn AccountSecrets,
+        purpose: &str,
+    ) -> Result<
+        (
+            Option<Expected>,
+            ProviderAuth<cairn_common::security::BrokeredSecret>,
+        ),
+        Unavailable,
+    > {
+        self.resolve_brokered_auth_version_with_access(
+            broker,
+            purpose,
+            CredentialAccess::PromptAllowed,
+        )
+    }
+
+    pub fn resolve_brokered_auth_version_with_access(
+        &self,
+        broker: &dyn AccountSecrets,
+        purpose: &str,
+        access: CredentialAccess,
+    ) -> Result<
+        (
+            Option<Expected>,
+            ProviderAuth<cairn_common::security::BrokeredSecret>,
+        ),
+        Unavailable,
+    > {
+        let mut slot = None;
+        let mut fields = Vec::new();
+        self.auth.clone().try_map_secrets(|field, reference| {
+            if slot.as_ref().is_some_and(|previous| previous != &reference) {
+                return Err(Unavailable::new(
+                    "A provider account refers to different secret slots",
+                ));
+            }
+            slot = Some(reference);
+            fields.push(field.to_owned());
+            Ok(())
+        })?;
+        let (version, mut values) = if let Some(slot) = slot {
+            let fields: Vec<_> = fields.iter().map(String::as_str).collect();
+            let (version, values) = broker
+                .read_slot_with_access(
+                    &slot,
+                    &fields,
+                    self.api_provider.as_str(),
+                    &self.id,
+                    purpose,
+                    access,
+                )?
+                .ok_or_else(|| Unavailable::new("The configured provider slot is missing"))?;
+            (Some(version), values)
+        } else {
+            (None, Default::default())
+        };
+        let auth = self.auth.clone().try_map_secrets(|field, _| {
+            values
+                .remove(field)
+                .ok_or_else(|| Unavailable::new("The configured provider slot is incomplete"))
+        })?;
+        Ok((version, auth))
     }
 }
 
@@ -870,7 +1096,7 @@ impl RoutedProvider {
         }
     }
 
-    fn routes(self, auth: &ProviderAuth) -> bool {
+    pub fn routes<S>(self, auth: &ProviderAuth<S>) -> bool {
         match self {
             Self::Claude => matches!(auth, ProviderAuth::ClaudeProfile { .. }),
             Self::Codex => matches!(auth, ProviderAuth::OAuthToken { .. }),
@@ -888,9 +1114,10 @@ pub struct OAuthLogin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CredentialStore {
+#[serde(bound(deserialize = "S: Deserialize<'de>"))]
+pub struct CredentialStore<S = String> {
     pub user_id: String,
-    pub accounts: Vec<ProviderAccount>,
+    pub accounts: Vec<ProviderAccount<S>>,
     pub git_identities: Vec<GitIdentity>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub project_overrides: std::collections::HashMap<String, AccountOverrides>,
@@ -898,6 +1125,96 @@ pub struct CredentialStore {
     pub retired_logins: Vec<RetiredLogin>,
     #[serde(skip)]
     pub config_dir: std::path::PathBuf,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMetadata {
+    #[serde(flatten)]
+    pub store: CredentialStore<cairn_secret_store::SecretRef>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub subscriptions: std::collections::BTreeMap<String, SubscriptionMetadata>,
+}
+
+impl From<CredentialStore<cairn_secret_store::SecretRef>> for ProviderMetadata {
+    fn from(store: CredentialStore<cairn_secret_store::SecretRef>) -> Self {
+        Self {
+            store,
+            subscriptions: Default::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for ProviderMetadata {
+    type Target = CredentialStore<cairn_secret_store::SecretRef>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for ProviderMetadata {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.store
+    }
+}
+
+impl<S> CredentialStore<S> {
+    pub fn lift_account_hold(&mut self, id: &str, kind: AccountHoldKind) -> bool {
+        self.accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .and_then(|account| account.health.as_mut())
+            .and_then(|health| health.held.take_if(|hold| hold.kind == kind))
+            .is_some()
+    }
+
+    pub fn hold_account(
+        &mut self,
+        id: &str,
+        kind: AccountHoldKind,
+        detail: String,
+        now: i64,
+    ) -> Result<String, String> {
+        let account = self
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or_else(|| format!("Account not found: {id}"))?;
+        let health = account
+            .health
+            .get_or_insert_with(ProviderAccountHealth::default);
+        health.held = Some(AccountHold {
+            since: now,
+            kind,
+            detail,
+        });
+        health.captured_at = now;
+        Ok(account
+            .email
+            .clone()
+            .unwrap_or_else(|| account.label.clone()))
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_expiry: Option<sign_in::SignInExpiry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_slot: Option<ProviderSlotVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSlotVersion {
+    pub slot_ref: cairn_secret_store::SecretRef,
+    pub generation: u64,
 }
 
 fn holds_oauth_login(
@@ -912,143 +1229,7 @@ fn holds_oauth_login(
         && matches!(&account.auth, ProviderAuth::OAuthToken { value } if same_login(value))
 }
 
-impl CredentialStore {
-    pub fn routed_account_diagnostics(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        override_id: Option<&str>,
-        excluded_id: Option<&str>,
-        requested_model: Option<&str>,
-        now: i64,
-    ) -> Vec<RoutedAccountDiagnostic> {
-        let backend = provider.backend();
-        self.accounts
-            .iter()
-            .filter(|account| account.api_provider == provider.api_provider())
-            .map(|account| {
-                let in_scope = account.project_id.is_none()
-                    || project_id.is_some_and(|id| account.project_id.as_deref() == Some(id));
-                let rejected = if !in_scope {
-                    Some((
-                        RejectionCause::OutOfScope,
-                        "project scope does not include this project".to_string(),
-                    ))
-                } else if override_id.is_some_and(|id| id != account.id) {
-                    Some((
-                        RejectionCause::OtherAccountSelected,
-                        "a different account is explicitly selected for this project".to_string(),
-                    ))
-                } else if excluded_id == Some(account.id.as_str()) {
-                    Some((
-                        RejectionCause::Excluded,
-                        "account was excluded from this selection attempt".to_string(),
-                    ))
-                } else if override_id.is_none() && !provider.routes(&account.auth) {
-                    Some((
-                        RejectionCause::NotRoutable,
-                        format!(
-                            "auth type '{}' is not a routable subscription profile",
-                            account.auth.auth_type_label()
-                        ),
-                    ))
-                } else if !account.serves_backend(backend) {
-                    Some((
-                        RejectionCause::IncompatibleBackend,
-                        format!("account is not compatible with backend '{backend}'"),
-                    ))
-                } else if let Some(expiry) = account
-                    .sign_in_expiry()
-                    .filter(|expiry| expiry.is_lapsed(now))
-                {
-                    let signed_in_as = account.email.as_deref().unwrap_or(&account.label);
-                    Some((
-                        RejectionCause::SignedOut,
-                        expiry.describe_lapse(signed_in_as),
-                    ))
-                } else if let Some(hold) = account
-                    .health
-                    .as_ref()
-                    .and_then(|health| health.held.as_ref())
-                {
-                    let signed_in_as = account.email.as_deref().unwrap_or(&account.label);
-                    Some((
-                        RejectionCause::Held,
-                        format!(
-                            "{} since {} ({}). {}",
-                            hold.kind.summary(),
-                            hold.since,
-                            hold.detail,
-                            hold.kind
-                                .operator_action(signed_in_as)
-                                .trim_end_matches('.')
-                        ),
-                    ))
-                } else if account
-                    .health
-                    .as_ref()
-                    .is_some_and(|health| health.is_blocked(now))
-                {
-                    Some((
-                        RejectionCause::Blocked,
-                        format!(
-                            "provider block remains active until {}",
-                            account
-                                .health
-                                .as_ref()
-                                .and_then(|health| health.blocked_until)
-                                .unwrap_or(now)
-                        ),
-                    ))
-                } else if account
-                    .health
-                    .as_ref()
-                    .and_then(|health| health.live_headroom(requested_model, now))
-                    .is_some_and(|headroom| headroom <= 0.0)
-                {
-                    Some((
-                        RejectionCause::NoHeadroom,
-                        format!(
-                            "no current headroom for {}",
-                            requested_model.unwrap_or("the requested model")
-                        ),
-                    ))
-                } else {
-                    None
-                };
-                let (cause, rejection) = match rejected {
-                    Some((cause, rejection)) => (Some(cause), Some(rejection)),
-                    None => (None, None),
-                };
-                let live_windows = account
-                    .health
-                    .as_ref()
-                    .map(|health| {
-                        health
-                            .windows
-                            .iter()
-                            .filter(|window| window.resets_at.is_none_or(|reset| reset > now))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                RoutedAccountDiagnostic {
-                    account_id: account.id.clone(),
-                    auth_type: account.auth.auth_type_label().to_string(),
-                    project_id: account.project_id.clone(),
-                    compatible_backends: account.compatible_backends(),
-                    blocked_until: account
-                        .health
-                        .as_ref()
-                        .and_then(|health| health.blocked_until),
-                    live_windows,
-                    rejection,
-                    cause,
-                }
-            })
-            .collect()
-    }
-
+impl<S> CredentialStore<S> {
     fn next_sort_order(&self, api_provider: ApiProvider, project_id: Option<&str>) -> i32 {
         self.accounts
             .iter()
@@ -1060,7 +1241,9 @@ impl CredentialStore {
             .unwrap_or(-1)
             + 1
     }
+}
 
+impl CredentialStore {
     pub fn add_account(
         &mut self,
         api_provider: ApiProvider,
@@ -1088,8 +1271,10 @@ impl CredentialStore {
         self.accounts.push(account);
         info
     }
+}
 
-    pub fn agy_account_by_email(&self, email: &str) -> Option<&ProviderAccount> {
+impl<S> CredentialStore<S> {
+    pub fn agy_account_by_email(&self, email: &str) -> Option<&ProviderAccount<S>> {
         let email = email.trim().to_lowercase();
         self.accounts.iter().find(|account| {
             account.serves_backend("agy")
@@ -1125,7 +1310,7 @@ impl CredentialStore {
             api_provider: ApiProvider::Agy,
             source: AccountSource::Configured,
             auth: ProviderAuth::AgyProfile {
-                host_id: crypto::get_machine_id(),
+                host_id: crypto::machine_marker(&crypto::get_machine_id()),
             },
             project_id: None,
             sort_order: self.next_sort_order(ApiProvider::Agy, None),
@@ -1139,11 +1324,18 @@ impl CredentialStore {
             plan_choice: None,
             health: None,
         };
-        let info = AccountInfo::from(&account);
+        let plan = plan::plan_from_metadata(&account, account.plan.as_deref(), None).map(
+            |(provider, resolution)| {
+                cairn_models_types::subscription::settle(provider, &resolution, None)
+            },
+        );
+        let info = AccountInfo::from_metadata_parts(&account, plan, None);
         self.accounts.push(account);
         Ok(info)
     }
+}
 
+impl CredentialStore {
     pub fn held_oauth_account(
         &self,
         api_provider: ApiProvider,
@@ -1220,44 +1412,10 @@ impl CredentialStore {
         }
         Ok(AccountInfo::from(&*account))
     }
+}
 
-    pub fn lift_account_hold(&mut self, id: &str, kind: AccountHoldKind) -> bool {
-        self.accounts
-            .iter_mut()
-            .find(|account| account.id == id)
-            .and_then(|account| account.health.as_mut())
-            .and_then(|health| health.held.take_if(|hold| hold.kind == kind))
-            .is_some()
-    }
-
-    pub fn hold_account(
-        &mut self,
-        id: &str,
-        kind: AccountHoldKind,
-        detail: String,
-        now: i64,
-    ) -> Result<String, String> {
-        let account = self
-            .accounts
-            .iter_mut()
-            .find(|account| account.id == id)
-            .ok_or_else(|| format!("Account not found: {id}"))?;
-        let health = account
-            .health
-            .get_or_insert_with(ProviderAccountHealth::default);
-        health.held = Some(AccountHold {
-            since: now,
-            kind,
-            detail,
-        });
-        health.captured_at = now;
-        Ok(account
-            .email
-            .clone()
-            .unwrap_or_else(|| account.label.clone()))
-    }
-
-    pub fn remove_account(&mut self, id: &str) -> Result<ProviderAccount, String> {
+impl<S> CredentialStore<S> {
+    pub fn remove_account(&mut self, id: &str) -> Result<ProviderAccount<S>, String> {
         let index = self
             .accounts
             .iter()
@@ -1281,15 +1439,11 @@ impl CredentialStore {
         Ok(removed)
     }
 
-    pub fn has_routed_accounts(&self, provider: RoutedProvider, project_id: Option<&str>) -> bool {
-        self.routes_any(provider, project_id)
-    }
-
     pub fn accounts_for_provider(
         &self,
         provider: ApiProvider,
         project_id: Option<&str>,
-    ) -> Vec<&ProviderAccount> {
+    ) -> Vec<&ProviderAccount<S>> {
         let mut private_accounts: Vec<_> = self
             .accounts
             .iter()
@@ -1321,7 +1475,7 @@ impl CredentialStore {
         accounts
     }
 
-    pub fn pool_roster(&self, backend: &str, project_id: Option<&str>) -> Vec<&ProviderAccount> {
+    pub fn pool_roster(&self, backend: &str, project_id: Option<&str>) -> Vec<&ProviderAccount<S>> {
         if let Some(provider) = RoutedProvider::for_backend(backend) {
             return self
                 .accounts_for_provider(provider.api_provider(), project_id)
@@ -1349,13 +1503,13 @@ impl CredentialStore {
         private
     }
 
-    fn best_account_for(
+    pub fn best_account_for(
         &self,
         provider: ApiProvider,
         backend: &str,
         override_id: Option<&str>,
         project_id: Option<&str>,
-    ) -> Option<&ProviderAccount> {
+    ) -> Option<&ProviderAccount<S>> {
         let accounts = self.accounts_for_provider(provider, project_id);
 
         if let Some(id) = override_id {
@@ -1367,38 +1521,9 @@ impl CredentialStore {
 
         accounts.into_iter().find(|a| a.serves_backend(backend))
     }
+}
 
-    pub fn eligible_routed_accounts(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        explicit_id: Option<&str>,
-        excluded_id: Option<&str>,
-        requested_model: Option<&str>,
-        now: i64,
-    ) -> Vec<&ProviderAccount> {
-        let explicit_id =
-            explicit_id.or_else(|| self.routed_project_override(provider, project_id));
-        self.routed_candidates(provider, project_id, explicit_id)
-            .filter(|account| excluded_id != Some(account.id.as_str()))
-            .filter(|account| account.is_available_for_model(requested_model, now))
-            .collect()
-    }
-
-    pub fn routed_account_is_available(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        account_id: &str,
-        requested_model: Option<&str>,
-        now: i64,
-    ) -> bool {
-        self.routed_candidates(provider, project_id, None)
-            .any(|account| {
-                account.id == account_id && account.is_available_for_model(requested_model, now)
-            })
-    }
-
+impl<S> CredentialStore<S> {
     pub fn routed_project_override(
         &self,
         provider: RoutedProvider,
@@ -1409,114 +1534,6 @@ impl CredentialStore {
             RoutedProvider::Claude => overrides.anthropic_account_id.as_deref(),
             RoutedProvider::Codex => overrides.openai_account_id.as_deref(),
             RoutedProvider::Agy => overrides.agy_account_id.as_deref(),
-        }
-    }
-
-    pub fn eligible_routed_api_key_fallback(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        excluded_id: Option<&str>,
-        requested_model: Option<&str>,
-        now: i64,
-    ) -> Option<&ProviderAccount> {
-        if provider == RoutedProvider::Agy
-            || self.routed_project_override(provider, project_id).is_some()
-        {
-            return None;
-        }
-        self.accounts_for_provider(provider.api_provider(), project_id)
-            .into_iter()
-            .find(|account| {
-                matches!(account.auth, ProviderAuth::ApiKey { .. })
-                    && account.serves_backend(provider.backend())
-                    && excluded_id != Some(account.id.as_str())
-                    && account.is_available_for_model(requested_model, now)
-            })
-    }
-
-    pub fn routes_any(&self, provider: RoutedProvider, project_id: Option<&str>) -> bool {
-        self.routed_candidates(provider, project_id, None)
-            .next()
-            .is_some()
-    }
-
-    fn routed_candidates<'a>(
-        &'a self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        explicit_id: Option<&str>,
-    ) -> impl Iterator<Item = &'a ProviderAccount> + 'a {
-        let mut accounts = self.accounts_for_provider(provider.api_provider(), project_id);
-        accounts.retain(|account| {
-            explicit_id.map_or_else(|| provider.routes(&account.auth), |id| account.id == id)
-                && account.serves_backend(provider.backend())
-                && Self::routed_profile_is_available(provider, account)
-        });
-        accounts.into_iter()
-    }
-
-    fn routed_profile_is_available(provider: RoutedProvider, account: &ProviderAccount) -> bool {
-        provider != RoutedProvider::Agy
-            || (cfg!(any(target_os = "macos", target_os = "linux"))
-                && !account.signed_in_elsewhere()
-                && cairn_common::paths::resolve_agy_profile_home(&account.id).is_ok())
-    }
-
-    pub fn routed_availability(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        explicit_account: Option<&str>,
-        requested_model: Option<&str>,
-        now: i64,
-    ) -> RoutedAvailability {
-        self.routed_availability_excluding(
-            provider,
-            project_id,
-            explicit_account,
-            None,
-            requested_model,
-            now,
-        )
-    }
-
-    pub fn routed_availability_excluding(
-        &self,
-        provider: RoutedProvider,
-        project_id: Option<&str>,
-        explicit_account: Option<&str>,
-        excluded_id: Option<&str>,
-        requested_model: Option<&str>,
-        now: i64,
-    ) -> RoutedAvailability {
-        let explicit =
-            explicit_account.or_else(|| self.routed_project_override(provider, project_id));
-        let mut candidates = 0usize;
-        let earliest = self
-            .routed_candidates(provider, project_id, explicit)
-            .filter(|account| excluded_id != Some(account.id.as_str()))
-            .inspect(|_| candidates += 1)
-            .filter_map(|account| {
-                if account.sign_in_lapsed(now) {
-                    return None;
-                }
-                let at = match account.health.as_ref() {
-                    Some(health) => health.available_at(requested_model, now)?,
-                    None => now,
-                };
-                Some((at, account))
-            })
-            .min_by(|(left_at, left), (right_at, right)| {
-                left_at
-                    .cmp(right_at)
-                    .then_with(|| left.sort_order.cmp(&right.sort_order))
-            });
-        match earliest {
-            Some((at, account)) if at <= now => RoutedAvailability::Now(account.id.clone()),
-            Some((at, account)) => RoutedAvailability::At(at, account.id.clone()),
-            None if candidates == 0 => RoutedAvailability::NoCandidates,
-            None => RoutedAvailability::Unknown,
         }
     }
 
@@ -1554,12 +1571,14 @@ impl CredentialStore {
             .find(|account| account.id == account_id && account.serves_backend(backend))?;
         Some(overrides)
     }
+}
 
+impl<S: Clone> CredentialStore<S> {
     pub fn resolve_auth(
         &self,
         project_id: Option<&str>,
         overrides: Option<&AccountOverrides>,
-    ) -> ProviderCredentials {
+    ) -> ProviderCredentials<S> {
         let anthropic_override = overrides.and_then(|o| o.anthropic_account_id.as_deref());
         let openai_override = overrides.and_then(|o| o.openai_account_id.as_deref());
         let github_override = overrides.and_then(|o| o.github_account_id.as_deref());
@@ -1587,7 +1606,9 @@ impl CredentialStore {
             .best_account_for(ApiProvider::OpenAI, "codex", openai_override, project_id)
             .and_then(|a| match &a.auth {
                 ProviderAuth::ApiKey { value } => Some(CodexAuth::ApiKey(value.clone())),
-                ProviderAuth::OAuthToken { value } => Some(CodexAuth::OAuthToken(value.clone())),
+                ProviderAuth::OAuthToken { .. } => Some(CodexAuth::ManagedLogin {
+                    account_id: a.id.clone(),
+                }),
                 ProviderAuth::BaseUrl { .. }
                 | ProviderAuth::ActualTarget { .. }
                 | ProviderAuth::CustomEndpoint { .. }
@@ -1605,7 +1626,7 @@ impl CredentialStore {
                     true
                 }
             })
-            .and_then(|a| a.auth.credential_value().map(|v| v.to_string()));
+            .and_then(|a| a.auth.credential_payload().cloned());
 
         ProviderCredentials {
             claude_auth,
@@ -1687,6 +1708,50 @@ impl AccountInfo {
 
 impl From<&ProviderAccount> for AccountInfo {
     fn from(account: &ProviderAccount) -> Self {
+        Self::from_metadata_parts(account, account.account_plan(), account.sign_in_expiry())
+    }
+}
+
+impl ProviderMetadata {
+    pub fn account_plan(
+        &self,
+        account: &ProviderAccount<cairn_secret_store::SecretRef>,
+    ) -> Option<cairn_models_types::subscription::AccountPlan> {
+        let tier = self
+            .subscriptions
+            .get(&account.id)
+            .and_then(|value| value.rate_limit_tier.as_deref());
+        plan::plan_from_metadata(account, account.plan.as_deref(), tier).map(
+            |(provider, resolution)| {
+                cairn_models_types::subscription::settle(
+                    provider,
+                    &resolution,
+                    account.plan_choice.as_deref(),
+                )
+            },
+        )
+    }
+
+    pub fn account_info(
+        &self,
+        account: &ProviderAccount<cairn_secret_store::SecretRef>,
+    ) -> AccountInfo {
+        AccountInfo::from_metadata_parts(
+            account,
+            self.account_plan(account),
+            self.subscriptions
+                .get(&account.id)
+                .and_then(|value| value.sign_in_expiry),
+        )
+    }
+}
+
+impl AccountInfo {
+    fn from_metadata_parts<S>(
+        account: &ProviderAccount<S>,
+        subscription: Option<cairn_models_types::subscription::AccountPlan>,
+        sign_in_expiry: Option<sign_in::SignInExpiry>,
+    ) -> Self {
         Self {
             id: account.id.clone(),
             label: account.label.clone(),
@@ -1763,9 +1828,9 @@ impl From<&ProviderAccount> for AccountInfo {
             last_used_at: account.last_used_at,
             email: account.email.clone(),
             plan: account.plan.clone(),
-            subscription: account.account_plan(),
+            subscription,
             health: account.health_with_hold(),
-            sign_in_expiry: account.sign_in_expiry(),
+            sign_in_expiry,
             reconnect_advice: account.reconnect_advice().map(str::to_string),
         }
     }
@@ -2931,7 +2996,7 @@ mod tests {
         assert_eq!(api_key_auth("x").auth_type_label(), "api_key");
         assert_eq!(oauth_auth("x").auth_type_label(), "oauth_token");
         assert_eq!(
-            ProviderAuth::ClaudeProfile { oauth: None }.auth_type_label(),
+            ProviderAuth::<String>::ClaudeProfile { oauth: None }.auth_type_label(),
             "claude_profile"
         );
     }
@@ -3014,8 +3079,8 @@ mod tests {
         }
         let account = test_account(ApiProvider::Anthropic, auths[2].clone());
         assert!(!format!("{account:?}").contains(secret));
-        assert!(!format!("{:?}", CodexAuth::OAuthToken(secret.into())).contains(secret));
-        assert!(!format!("{:?}", ClaudeAuth::ApiKey(secret.into())).contains(secret));
+        assert!(!format!("{:?}", CodexAuth::ApiKey(secret)).contains(secret));
+        assert!(!format!("{:?}", ClaudeAuth::ApiKey(secret)).contains(secret));
     }
 
     fn relay_target(api_key: &str, cluster: Option<&str>) -> ProviderAuth {

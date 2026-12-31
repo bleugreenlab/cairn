@@ -22,7 +22,7 @@ const PRIVATE_LEASE_SECONDS: i64 = 300;
 
 #[doc(hidden)]
 pub fn apply_prepared_identity_metadata(
-    identity: &mut cairn_core_base::identity::UserIdentity,
+    identity: &mut cairn_core_base::identity::RuntimeIdentity,
     metadata: cairn_core_base::storage::PreparedUserIdentity,
 ) {
     identity.user_id = metadata.user_id;
@@ -267,6 +267,14 @@ impl OrdinaryLease {
     }
 }
 
+fn prepared_credential_access(prompt_allowed: bool) -> crate::credentials::CredentialAccess {
+    if prompt_allowed {
+        crate::credentials::CredentialAccess::PromptAllowed
+    } else {
+        crate::credentials::CredentialAccess::NoPrompt
+    }
+}
+
 fn backend_for(prepared: &PreparedJob) -> std::sync::Arc<dyn crate::backends::AgentBackend> {
     crate::backends::backend_for_name(Some(&backend_key_for(prepared))).into()
 }
@@ -309,18 +317,59 @@ pub async fn recover_on_startup(orch: &Orchestrator) {
 
 fn hold_unserved_launch(
     orch: &Orchestrator,
-    job_id: &str,
-    run_id: &str,
-    turn_id: &str,
-    start_reason: &TurnStartReason,
+    launch: OrdinaryLaunchRef<'_>,
     refusal: &cairn_models::types::supply::CapacityRefusal,
-    resume_json: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    let OrdinaryLaunchRef {
+        job_id,
+        run_id,
+        turn_id,
+        start_reason,
+        resume_json,
+        login_account,
+        ..
+    } = launch;
     let owning = owning_db_for_job(orch, job_id)?;
+    let waits_for_sign_ins =
+        cairn_attention::wakes::provider_limits::sign_in_wait_model_ref(&refusal.subject).is_some();
+    // WHY: a launch its own hold released is handed back to that hold, whose history backs it off;
+    // a second hold here would start that history again.
+    if waits_for_sign_ins {
+        use cairn_attention::wakes::provider_limits::{
+            rest_claim_on_sign_ins, ClaimReturn, RefusedLaunch, SIGN_INS_UNAVAILABLE_SUPERSEDED,
+            SIGN_INS_UNAVAILABLE_UNHELD,
+        };
+        match super::run_db_borrowed(rest_claim_on_sign_ins(
+            &owning,
+            std::sync::Arc::new(crate::attention_host::CoreRecipients),
+            job_id,
+            RefusedLaunch { run_id, turn_id },
+            refusal,
+            login_account,
+            chrono::Utc::now().timestamp(),
+        ))? {
+            Some(ClaimReturn::Restored) => return Ok(refusal.reason.clone()),
+            Some(ClaimReturn::Superseded) => {
+                log::info!("job {job_id}'s refused launch was replaced by newer work");
+                return Ok(SIGN_INS_UNAVAILABLE_SUPERSEDED.to_string());
+            }
+            Some(ClaimReturn::NotRestored(why)) => {
+                log::error!(
+                    "job {job_id}'s launch could not read its sign-in, and the hold that released it could not be restored: {why}"
+                );
+                return Ok(SIGN_INS_UNAVAILABLE_UNHELD.to_string());
+            }
+            None => {}
+        }
+    }
     let Some(kind) = held_launch_kind(&owning, job_id, start_reason)? else {
-        return Ok(());
+        return Ok(if waits_for_sign_ins {
+            cairn_attention::wakes::provider_limits::SIGN_INS_UNAVAILABLE_UNHELD.to_string()
+        } else {
+            refusal.reason.clone()
+        });
     };
-    super::hold_refused_launch(
+    super::hold_unread_launch(
         &owning,
         job_id,
         kind,
@@ -328,6 +377,28 @@ fn hold_unserved_launch(
         Some(turn_id),
         refusal,
         resume_json,
+        login_account,
+    )?;
+    Ok(refusal.reason.clone())
+}
+
+fn hold_unread_login(
+    orch: &Orchestrator,
+    launch: OrdinaryLaunchRef<'_>,
+    backend_name: &str,
+    requested_model: Option<&str>,
+    refusal: crate::backends::session_login::LoginRefusal,
+) -> Result<String, String> {
+    let account = refusal.account_id.clone();
+    let error = crate::backends::session_login::refused_login(orch, launch.run_id, refusal);
+    log::warn!(
+        "job {}'s launch waits for its sign-in: {error}",
+        launch.job_id
+    );
+    hold_unserved_launch(
+        orch,
+        launch.refused_on(account.as_deref()),
+        &cairn_attention::wakes::provider_limits::sign_in_wait(backend_name, requested_model),
     )
 }
 
@@ -371,14 +442,106 @@ fn held_launch_kind(
     Ok(placed.then_some(cairn_attention::wakes::provider_limits::HoldKind::Launch))
 }
 
+#[derive(Clone, Copy)]
 struct OrdinaryLaunchRef<'a> {
     job_id: &'a str,
     run_id: &'a str,
     turn_id: &'a str,
     session_id: &'a str,
-    project_id: &'a str,
     start_reason: &'a TurnStartReason,
     resume_json: Option<&'a str>,
+    login_account: Option<&'a str>,
+}
+
+impl<'a> OrdinaryLaunchRef<'a> {
+    fn refused_on(self, account: Option<&'a str>) -> Self {
+        Self {
+            login_account: account.or(self.login_account),
+            ..self
+        }
+    }
+}
+
+impl<'a> From<&'a PreparedJob> for OrdinaryLaunchRef<'a> {
+    fn from(prepared: &'a PreparedJob) -> Self {
+        Self {
+            job_id: &prepared.job_id,
+            run_id: &prepared.run_id,
+            turn_id: &prepared.turn_id,
+            session_id: &prepared.session_id,
+            start_reason: &prepared.start_reason,
+            resume_json: prepared.resume_json.as_deref(),
+            login_account: prepared.login_account.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a cairn_core_base::storage::PreparedOrdinaryLaunch> for OrdinaryLaunchRef<'a> {
+    fn from(snapshot: &'a cairn_core_base::storage::PreparedOrdinaryLaunch) -> Self {
+        Self {
+            job_id: &snapshot.job_id,
+            run_id: &snapshot.run_id,
+            turn_id: &snapshot.turn_id,
+            session_id: &snapshot.session_id,
+            start_reason: &snapshot.reason,
+            resume_json: snapshot.resume_json.as_deref(),
+            login_account: snapshot.login_account_id.as_deref(),
+        }
+    }
+}
+
+// WHY: only a readable account list proves that a person removed the account, so an unreadable list
+// keeps the wait on it. A locked or missing secret is not a removal.
+fn configured_login_account(orch: &Orchestrator, login_account: Option<String>) -> Option<String> {
+    let account_id = login_account?;
+    let Ok(metadata) = orch.provider_metadata() else {
+        return Some(account_id);
+    };
+    let configured = metadata.is_some_and(|metadata| {
+        metadata
+            .accounts
+            .iter()
+            .any(|account| account.id == account_id)
+    });
+    if !configured {
+        log::info!(
+            "provider account {account_id} was removed, so its waiting launch routes afresh"
+        );
+    }
+    configured.then_some(account_id)
+}
+
+// WHY: an API-key fallback pins no session, so routing would choose afresh and could move a waiting
+// launch to an account it never refused. A pinned login keeps its session's own routing.
+fn waited_login_identity(
+    orch: &Orchestrator,
+    provider: crate::credentials::RoutedProvider,
+    project_id: &str,
+    login_account: Option<&str>,
+) -> Result<Option<cairn_core_base::identity::RuntimeIdentity>, String> {
+    use cairn_core_base::identity::CredentialStoreExt;
+    let (Some(account_id), Ok(metadata)) = (login_account, orch.provider_metadata()) else {
+        return Ok(None);
+    };
+    let waited = metadata.as_ref().and_then(|store| {
+        store
+            .accounts_for_provider(provider.api_provider(), Some(project_id))
+            .into_iter()
+            .find(|account| account.id == account_id)
+            .map(|account| (store, provider.routes(&account.auth)))
+    });
+    match waited {
+        None => Err(format!(
+            "The {} account this session was waiting for is no longer configured",
+            provider.backend()
+        )),
+        Some((_, true)) => Ok(None),
+        Some((store, false)) => Ok(Some(store.resolve_with_routed_account(
+            provider,
+            Some(project_id),
+            account_id,
+        ))),
+    }
 }
 
 fn route_ordinary_launch(
@@ -386,8 +549,13 @@ fn route_ordinary_launch(
     provider: crate::credentials::RoutedProvider,
     session_start: &crate::backends::SessionStart,
     launch: OrdinaryLaunchRef<'_>,
+    project_id: &str,
     requested_model: Option<&str>,
-) -> Result<Option<cairn_core_base::identity::UserIdentity>, String> {
+) -> Result<Option<cairn_core_base::identity::RuntimeIdentity>, String> {
+    if let Some(identity) = waited_login_identity(orch, provider, project_id, launch.login_account)?
+    {
+        return Ok(Some(identity));
+    }
     let routed = match (provider, session_start) {
         (
             crate::credentials::RoutedProvider::Agy,
@@ -398,14 +566,14 @@ fn route_ordinary_launch(
             orch,
             launch.session_id,
             source_backend_id,
-            Some(launch.project_id),
+            Some(project_id),
             requested_model,
         ),
         _ => crate::orchestrator::session::resolve_routed_session_identity(
             orch,
             provider,
             launch.session_id,
-            Some(launch.project_id),
+            Some(project_id),
             requested_model,
             crate::orchestrator::session::snapshot_account_override(orch, launch.run_id)?
                 .as_deref(),
@@ -414,16 +582,7 @@ fn route_ordinary_launch(
     match routed {
         Ok(identity) => Ok(identity),
         Err(crate::orchestrator::session::RouteRefusal::NoSupply(refusal)) => {
-            hold_unserved_launch(
-                orch,
-                launch.job_id,
-                launch.run_id,
-                launch.turn_id,
-                launch.start_reason,
-                &refusal,
-                launch.resume_json,
-            )?;
-            Err(refusal.reason)
+            Err(hold_unserved_launch(orch, launch, &refusal)?)
         }
         Err(refusal) => {
             let reason = String::from(refusal);
@@ -465,7 +624,7 @@ fn route_ordinary_launch(
 pub fn enqueue_or_start(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
 ) -> Result<bool, String> {
     let backend = backend_for(prepared);
     let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
@@ -489,6 +648,7 @@ pub fn enqueue_or_start(
         }
         return start_stateless_now(orch, prepared, identity_override);
     }
+    prepared.login_account = configured_login_account(orch, prepared.login_account.take());
 
     let request_id = format!("ordinary-admission:{}", prepared.run_id);
     let now = chrono::Utc::now().timestamp();
@@ -533,15 +693,8 @@ pub fn enqueue_or_start(
                 orch,
                 provider,
                 &prepared.session_start,
-                OrdinaryLaunchRef {
-                    job_id: &prepared.job_id,
-                    run_id: &prepared.run_id,
-                    turn_id: &prepared.turn_id,
-                    session_id: &prepared.session_id,
-                    project_id: &prepared.project_id,
-                    start_reason: &prepared.start_reason,
-                    resume_json: prepared.resume_json.as_deref(),
-                },
+                (&*prepared).into(),
+                &prepared.project_id,
                 prepared.job_model.as_ref().map(Model::as_str),
             )?;
         }
@@ -556,10 +709,22 @@ pub fn enqueue_or_start(
                 .map_err(|error| error.to_string())
         }
     })?;
-    let placement = backend.ordinary_placement(
+    let placement = match backend.ordinary_placement(
         orch,
         identity_override.as_ref().or(routed_identity.as_ref()),
-    );
+        prepared.credential_access,
+    ) {
+        Ok(placement) => placement,
+        Err(refusal) => {
+            return Err(hold_unread_login(
+                orch,
+                (&*prepared).into(),
+                &backend_key_for(prepared),
+                prepared.job_model.as_ref().map(Model::as_str),
+                refusal,
+            )?)
+        }
+    };
     let capability = match placement
         .as_ref()
         .and_then(|placement| placement.server_instance_key.clone())
@@ -583,6 +748,9 @@ pub fn enqueue_or_start(
         launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
         initial_input_is_operator: prepared.initial_input_is_operator,
+        credential_prompt_allowed: prepared.credential_access
+            == crate::credentials::CredentialAccess::PromptAllowed,
+        login_account_id: prepared.login_account.clone(),
         request_id: request_id.clone(),
         job_id: prepared.job_id.clone(),
         run_id: prepared.run_id.clone(),
@@ -678,8 +846,9 @@ pub fn enqueue_or_start(
 fn start_stateless_now(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
 ) -> Result<bool, String> {
+    prepared.login_account = configured_login_account(orch, prepared.login_account.take());
     // WHY: Cold continuation drops its guard before handing off here.
     let launch_lock = orch.job_launch_lock(&prepared.job_id);
     let launch_guard = launch_lock
@@ -743,11 +912,30 @@ fn start_stateless_now(
         return Ok(false);
     }
     let (publish_turn, prepared_turn) = crossbeam_channel::bounded(1);
+    orch.start_attempts.open(&prepared.run_id);
     let started =
         super::start_ordinary_session_now(orch, prepared, identity_override, prepared_turn);
+    let attempt = orch.start_attempts.take(&prepared.run_id);
     let registration = orch
         .process_state
         .capture_process_identity(&prepared.run_id);
+    if let (Err(error), None, Some(attempt)) = (&started, &registration, &attempt) {
+        if attempt.login_unavailable {
+            log::warn!(
+                "job {}'s launch waits for its sign-in: {error}",
+                prepared.job_id
+            );
+            return Err(hold_unserved_launch(
+                orch,
+                OrdinaryLaunchRef::from(&*prepared)
+                    .refused_on(attempt.unavailable_account.as_deref()),
+                &cairn_attention::wakes::provider_limits::sign_in_wait(
+                    &backend_key_for(prepared),
+                    prepared.job_model.as_ref().map(Model::as_str),
+                ),
+            )?);
+        }
+    }
     let attached = started.and_then(|()| {
         super::start_prepared_turn_and_publish(
             orch,
@@ -776,7 +964,7 @@ fn start_stateless_now(
 fn defer_stateless_start(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     needs_network: bool,
 ) {
     let claim = prepared
@@ -787,6 +975,8 @@ fn defer_stateless_start(
         launch_branch: prepared.launch_branch.clone(),
         resume_json: prepared.resume_json.clone(),
         initial_input_is_operator: prepared.initial_input_is_operator,
+        credential_access: prepared.credential_access,
+        login_account: prepared.login_account.clone(),
         job_id: prepared.job_id.clone(),
         project_id: prepared.project_id.clone(),
         run_id: prepared.run_id.clone(),
@@ -1045,15 +1235,7 @@ pub fn pin_shared_slot(
                         ),
                         retry_account: None,
                     };
-                    hold_unserved_launch(
-                        orch,
-                        &snapshot.job_id,
-                        &snapshot.run_id,
-                        &snapshot.turn_id,
-                        &snapshot.reason,
-                        &refusal,
-                        snapshot.resume_json.as_deref(),
-                    )?;
+                    hold_unserved_launch(orch, (&*snapshot).into(), &refusal)?;
                     if finish(
                         orch,
                         &OrdinaryLease::Private(lease.clone()),
@@ -1289,7 +1471,7 @@ fn reroute_unserved_pin(
     project_id: &str,
     requested_model: Option<&str>,
     pinned: &str,
-) -> Result<Option<(Option<String>, cairn_core_base::identity::UserIdentity)>, String> {
+) -> Result<Option<(Option<String>, cairn_core_base::identity::RuntimeIdentity)>, String> {
     if matches!(provider, crate::credentials::RoutedProvider::Agy) {
         return Ok(None);
     }
@@ -1932,6 +2114,7 @@ pub fn start_leased_inner(
             return Ok(false);
         }
     }
+    let credential_access = prepared_credential_access(snapshot.credential_prompt_allowed);
     let prompt = snapshot.prompt.clone();
     let session_start = session_start_of(snapshot.session_start.clone());
     let agent_config: Option<AgentConfig> =
@@ -1982,7 +2165,29 @@ pub fn start_leased_inner(
     }
     let routed_provider =
         crate::credentials::RoutedProvider::for_backend(&backend_name.to_ascii_lowercase());
+    if let Some(crate::orchestrator::session::RouteRefusal::NoSupply(wait)) = routed_provider
+        .and_then(|provider| {
+            crate::orchestrator::session::unreadable_accounts(
+                orch,
+                provider,
+                model.as_ref().map(Model::as_str),
+            )
+        })
+    {
+        return Err(hold_unserved_launch(orch, (&snapshot).into(), &wait)?);
+    }
+    snapshot.login_account_id = configured_login_account(orch, snapshot.login_account_id.take());
+    let waited = match routed_provider {
+        Some(provider) => waited_login_identity(
+            orch,
+            provider,
+            &project_id,
+            snapshot.login_account_id.as_deref(),
+        )?,
+        None => None,
+    };
     let mut identity_override = match (snapshot.provider_account_id.clone(), routed_provider) {
+        _ if waited.is_some() => waited,
         (Some(account_id), Some(provider)) => {
             let requested_model = model.as_ref().map(Model::as_str);
             if let Some(identity) = orch.resolve_available_routed_account(
@@ -2028,15 +2233,7 @@ pub fn start_leased_inner(
                         text.clone(),
                     )
                 {
-                    hold_unserved_launch(
-                        orch,
-                        &snapshot.job_id,
-                        &snapshot.run_id,
-                        &snapshot.turn_id,
-                        &snapshot.reason,
-                        &refusal,
-                        snapshot.resume_json.as_deref(),
-                    )?;
+                    hold_unserved_launch(orch, (&snapshot).into(), &refusal)?;
                 }
                 return Err(text);
             }
@@ -2050,15 +2247,8 @@ pub fn start_leased_inner(
             orch,
             provider,
             &session_start,
-            OrdinaryLaunchRef {
-                job_id: &snapshot.job_id,
-                run_id: &snapshot.run_id,
-                turn_id: &snapshot.turn_id,
-                session_id: &snapshot.session_id,
-                project_id: &project_id,
-                start_reason: &snapshot.reason,
-                resume_json: snapshot.resume_json.as_deref(),
-            },
+            (&snapshot).into(),
+            &project_id,
             model.as_ref().map(Model::as_str),
         )?,
         (None, _) => None,
@@ -2066,7 +2256,7 @@ pub fn start_leased_inner(
     if let Some(metadata) = snapshot.identity_override.clone() {
         let identity = identity_override.get_or_insert_with(|| {
             orch.resolve_identity_for_project(Some(&project_id), None)
-                .unwrap_or_else(|| cairn_core_base::identity::UserIdentity {
+                .unwrap_or_else(|| cairn_core_base::identity::RuntimeIdentity {
                     user_id: metadata.user_id.clone(),
                     email: metadata.email.clone(),
                     name: metadata.name.clone(),
@@ -2077,8 +2267,23 @@ pub fn start_leased_inner(
         });
         apply_prepared_identity_metadata(identity, metadata);
     }
-    let placement = crate::backends::backend_for_name(Some(&backend_name))
-        .ordinary_placement(orch, identity_override.as_ref());
+    let hold_unread = |refusal| {
+        hold_unread_login(
+            orch,
+            (&snapshot).into(),
+            &backend_name,
+            Some(snapshot.model.as_str()).filter(|model| !model.is_empty()),
+            refusal,
+        )
+    };
+    let placement = match crate::backends::backend_for_name(Some(&backend_name)).ordinary_placement(
+        orch,
+        identity_override.as_ref(),
+        credential_access,
+    ) {
+        Ok(placement) => placement,
+        Err(refusal) => return Err(hold_unread(refusal)?),
+    };
     if let Some(placement) = placement.as_ref() {
         if admission_drifted(private, slot.as_ref(), placement) {
             drop(slot);
@@ -2151,6 +2356,8 @@ pub fn start_leased_inner(
         ),
         snapshot.launch_branch.as_ref(),
         prepared_turn,
+        credential_access,
+        snapshot.login_account_id.clone(),
     );
     *registration = orch
         .process_state
@@ -2168,9 +2375,14 @@ pub fn start_leased_inner(
             lease.request_id(),
             lease.generation(),
         );
-        let placement = crate::backends::backend_for_name(Some(&backend_name))
-            .ordinary_placement(orch, identity_override.as_ref())
-            .ok_or_else(|| "Codex pool placement is unavailable".to_string())?;
+        let placement = match crate::backends::backend_for_name(Some(&backend_name))
+            .ordinary_placement(orch, identity_override.as_ref(), credential_access)
+        {
+            Ok(placement) => {
+                placement.ok_or_else(|| "Codex pool placement is unavailable".to_string())?
+            }
+            Err(refusal) => return Err(hold_unread(refusal)?),
+        };
         return readmit(
             orch,
             &owning,
@@ -2238,6 +2450,24 @@ pub fn start_leased_inner(
             transition(orch, lease, "starting", "active")?;
             let _ = publish_turn.send(owner);
             Ok(true)
+        }
+        Err(error)
+            if registration.is_none()
+                && orch
+                    .start_attempts
+                    .found_login_unavailable(&snapshot.run_id) =>
+        {
+            log::warn!(
+                "job {}'s launch waits for its sign-in: {error}",
+                snapshot.job_id
+            );
+            let requested = Some(snapshot.model.as_str()).filter(|model| !model.is_empty());
+            let account = orch.start_attempts.unavailable_account(&snapshot.run_id);
+            Err(hold_unserved_launch(
+                orch,
+                OrdinaryLaunchRef::from(&snapshot).refused_on(account.as_deref()),
+                &cairn_attention::wakes::provider_limits::sign_in_wait(&backend_name, requested),
+            )?)
         }
         Err(error) => Err(error),
     }

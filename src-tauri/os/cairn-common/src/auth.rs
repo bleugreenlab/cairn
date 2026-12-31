@@ -10,11 +10,20 @@ pub const SECRET_STORE_FILE: &str = "secrets.sealed";
 
 pub const BOX_SETUP_CUSTODY_FILE: &str = "box-setup.sealed";
 
-pub const CREDENTIAL_FILES: [&str; 4] = [
+pub const LEGACY_PROVIDER_CREDENTIALS_FILE: &str = "credentials.yaml";
+pub const LEGACY_IDENTITY_FILE: &str = "identity.yaml";
+pub const PROVIDER_METADATA_FILE: &str = "provider-accounts.yaml";
+pub const PROVIDER_MIGRATION_FILE: &str = "provider-migration.yaml";
+
+pub const CREDENTIAL_FILES: [&str; 8] = [
     OPERATOR_SECRET_FILE,
     MCP_SECRET_FILE,
     SECRET_STORE_FILE,
     BOX_SETUP_CUSTODY_FILE,
+    LEGACY_PROVIDER_CREDENTIALS_FILE,
+    LEGACY_IDENTITY_FILE,
+    PROVIDER_METADATA_FILE,
+    PROVIDER_MIGRATION_FILE,
 ];
 
 pub const ENROLLED_CLIENT_DIR: &str = "clients";

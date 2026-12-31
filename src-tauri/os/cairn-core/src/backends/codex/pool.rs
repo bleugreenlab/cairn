@@ -35,7 +35,12 @@ struct CorePoolHost {
 impl PoolHost for CorePoolHost {
     fn refresh_tokens(&self, client: &AppServerClient, id: &Value) {
         let orch = &self.orch;
-        let reply = token_request_reply(orch, orch.subscriptions(), self.oauth_state.as_ref());
+        let reply = token_request_reply(
+            orch,
+            orch.subscriptions(),
+            self.oauth_state.as_ref(),
+            crate::credentials::CredentialAccess::PromptAllowed,
+        );
         if let Err(e) = client.reply(id, reply) {
             log::warn!("codex pool: failed to answer token refresh: {}", e);
         }

@@ -69,6 +69,7 @@ fn chosen(record: &SelectionRecord) -> String {
 fn the_top_band_ranks_signed_costs_and_records_the_winning_account() {
     use cairn_models::accounts::{
         AccountSource, CredentialStore, ProviderAccount, ProviderAccountHealth, ProviderAuth,
+        ProviderMetadata,
     };
     use cairn_models::types::catalog::{ModelPricing, Price};
     use cairn_models::types::drain::{
@@ -95,7 +96,7 @@ fn the_top_band_ranks_signed_costs_and_records_the_winning_account() {
     let (mut weekly, _) = windows("claude").unwrap();
     weekly[0].used_percent = 99.9;
     weekly[0].remaining_percent = 0.1;
-    let store = CredentialStore {
+    let store = ProviderMetadata::from(CredentialStore {
         user_id: "operator".into(),
         accounts: vec![
             profile(
@@ -116,7 +117,7 @@ fn the_top_band_ranks_signed_costs_and_records_the_winning_account() {
         project_overrides: Default::default(),
         retired_logins: Vec::new(),
         config_dir: Default::default(),
-    };
+    });
     let mut drain = DrainFit::default();
     drain.families.insert("opus".into(), "claude".into());
     drain.windows.push(WindowFit {
@@ -821,14 +822,15 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
 
 #[test]
 fn a_signed_out_claude_gives_way_to_ollama_in_its_band_and_alone_refuses() {
-    let store = cairn_models::accounts::CredentialStore {
-        user_id: "operator".into(),
-        accounts: Vec::new(),
-        git_identities: Vec::new(),
-        project_overrides: Default::default(),
-        retired_logins: Vec::new(),
-        config_dir: std::path::PathBuf::new(),
-    };
+    let store =
+        cairn_models::accounts::ProviderMetadata::from(cairn_models::accounts::CredentialStore {
+            user_id: "operator".into(),
+            accounts: Vec::new(),
+            git_identities: Vec::new(),
+            project_overrides: Default::default(),
+            retired_logins: Vec::new(),
+            config_dir: std::path::PathBuf::new(),
+        });
     let mut catalog = catalog();
     catalog
         .providers

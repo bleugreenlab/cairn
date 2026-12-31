@@ -1,24 +1,36 @@
-use super::{opencode_api_key, DEFAULT_MODEL, OPENCODE_BACKEND_KEY, OPENCODE_BACKEND_NAME};
+use super::{DEFAULT_MODEL, OPENCODE_BACKEND_KEY, OPENCODE_BACKEND_NAME};
 use crate::backends::anthropic_messages::AnthropicMessagesAdapter;
 use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::conversation;
 use crate::backends::openai_compat::http::ChatDialect;
 use crate::backends::openai_compat::wire::ChatMessage;
 use crate::backends::openai_responses::OpenAiResponsesAdapter;
+use crate::backends::session_login::{session_api_key, LoginRefusal, SessionLogin};
 use crate::backends::SessionConfig;
+use crate::credentials::{ApiProvider, LoginError};
 use crate::orchestrator::Orchestrator;
 use cairn_models::turn::ChatFamily;
 use serde_json::Map;
 
-pub(super) fn go_connection(orch: &Orchestrator) -> Result<Connection, String> {
-    opencode_api_key(orch)
-        .map(|api_key| Connection {
-            api_key: Some(api_key),
-        })
-        .ok_or_else(|| {
-            "OpenCode Go API key not configured. Add an OpenCode key in Settings → Providers."
-                .to_string()
-        })
+pub(super) fn go_connection(
+    orch: &Orchestrator,
+    login: SessionLogin<'_>,
+) -> Result<Connection, LoginRefusal> {
+    session_api_key(
+        orch,
+        ApiProvider::OpenCode,
+        (OPENCODE_BACKEND_KEY, OPENCODE_BACKEND_NAME),
+        login,
+    )?
+    .map(|api_key| Connection {
+        api_key: Some(api_key.expose().to_string()),
+    })
+    .ok_or_else(|| {
+        LoginError::from(
+            "OpenCode Go API key not configured. Add an OpenCode key in Settings → Providers.",
+        )
+        .into()
+    })
 }
 
 pub(super) fn go_context_window(orch: &Orchestrator, model: &str) -> Option<i64> {
@@ -74,8 +86,12 @@ impl WireAdapter for OpenCodeAdapter {
         DEFAULT_MODEL
     }
 
-    fn connection(&self, orch: &Orchestrator) -> Result<Connection, String> {
-        go_connection(orch)
+    fn connection(
+        &self,
+        orch: &Orchestrator,
+        login: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
+        go_connection(orch, login)
     }
 
     fn family(&self, connection: &Connection) -> Result<ChatFamily, String> {

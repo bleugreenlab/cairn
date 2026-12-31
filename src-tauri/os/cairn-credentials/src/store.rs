@@ -1,20 +1,26 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use super::crypto::{decrypt_credential, encrypt_credential, get_machine_id};
+use super::crypto::decrypt_credential;
+#[cfg(any(test, feature = "test-utils"))]
+use super::crypto::{encrypt_credential, get_machine_id};
 use super::{
     AccountOverrides, AccountSource, ActualTargetKind, ApiProvider, CredentialStore, CustomHeader,
     CustomModelPolicy, CustomProtocol, CustomSampling, GitIdentity, ProviderAccount, ProviderAuth,
     RetiredLogin,
 };
+#[cfg(any(test, feature = "test-utils"))]
 use std::ops::Not;
 
-pub const CREDENTIALS_FILENAME: &str = "credentials.yaml";
-const LEGACY_FILENAME: &str = "identity.yaml";
-const CREDENTIAL_STORE_LEASE: &str = "identity-store";
+pub(crate) use cairn_common::auth::LEGACY_IDENTITY_FILE as LEGACY_FILENAME;
+pub use cairn_common::auth::{
+    LEGACY_PROVIDER_CREDENTIALS_FILE as CREDENTIALS_FILENAME,
+    PROVIDER_METADATA_FILE as PROVIDER_METADATA_FILENAME,
+};
+pub(crate) const CREDENTIAL_STORE_LEASE: &str = "identity-store";
 
-// WHY: the store lease is best-effort, so writers sharing one staged path could
-// interleave bytes and rename a corrupt store into place.
+use cairn_common::auth::PROVIDER_MIGRATION_FILE;
+
 static STAGE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn default_custom_max_output_tokens() -> i64 {
@@ -190,7 +196,13 @@ struct VersionProbe {
     version: Option<u32>,
 }
 
-fn file_entry_exists(path: &Path) -> Result<bool, String> {
+pub(crate) fn credential_file_version(content: &str) -> Result<Option<u32>, String> {
+    serde_yaml::from_str::<VersionProbe>(content)
+        .map(|probe| probe.version)
+        .map_err(|e| format!("Failed to parse credential file: {e}"))
+}
+
+pub(crate) fn file_entry_exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -198,61 +210,16 @@ fn file_entry_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub fn load_credential_store(config_dir: &Path) -> Result<Option<CredentialStore>, String> {
-    let canonical = config_dir.join(CREDENTIALS_FILENAME);
-    if file_entry_exists(&canonical)? {
-        let (store, needs_write) = decode_store(config_dir, &canonical)?;
-        if !needs_write {
-            return Ok(Some(store));
-        }
-    } else if !file_entry_exists(&config_dir.join(LEGACY_FILENAME))? {
-        return Ok(None);
-    }
-    let lease = store_lease(config_dir);
-    read_credential_store(config_dir, lease.is_some())
+    let _lease = store_lease(config_dir)
+        .ok_or_else(|| "Could not lock the legacy credential store".to_string())?;
+    read_credential_store(config_dir)
 }
 
-pub fn read_credential_snapshot(config_dir: &Path) -> Result<Option<CredentialStore>, String> {
-    let canonical = config_dir.join(CREDENTIALS_FILENAME);
-    if file_entry_exists(&canonical)? {
-        let (store, needs_write) = decode_store(config_dir, &canonical)?;
-        if !needs_write {
-            return Ok(Some(store));
-        }
-    } else if !file_entry_exists(&config_dir.join(LEGACY_FILENAME))? {
-        return Ok(None);
-    }
-    Err("The credential store must finish migration before use in a settings draft".into())
-}
-
-pub fn read_credential_store_for_export(
-    config_dir: &Path,
-) -> Result<Option<CredentialStore>, String> {
-    use std::io::Read;
-    const MAX_BYTES: usize = 4 * 1024 * 1024;
-    for name in [CREDENTIALS_FILENAME, LEGACY_FILENAME] {
-        let path = config_dir.join(name);
-        if file_entry_exists(&path)? {
-            let mut content = String::new();
-            std::fs::File::open(path)
-                .and_then(|file| {
-                    file.take((MAX_BYTES + 1) as u64)
-                        .read_to_string(&mut content)
-                })
-                .map_err(|_| "Could not read the credential store".to_string())?;
-            if content.len() > MAX_BYTES {
-                return Err("Credential store exceeds export inventory bounds".into());
-            }
-            return decode_store_content(config_dir, &content).map(|(store, _)| Some(store));
-        }
-    }
-    Ok(None)
-}
-
-fn read_credential_store(
-    config_dir: &Path,
-    leased: bool,
-) -> Result<Option<CredentialStore>, String> {
+#[cfg(any(test, feature = "test-utils"))]
+fn read_credential_store(config_dir: &Path) -> Result<Option<CredentialStore>, String> {
+    refuse_legacy_after_cutover(config_dir)?;
     let canonical = config_dir.join(CREDENTIALS_FILENAME);
     let legacy = config_dir.join(LEGACY_FILENAME);
     if file_entry_exists(&canonical)? {
@@ -267,9 +234,6 @@ fn read_credential_store(
     if !file_entry_exists(&legacy)? {
         return Ok(None);
     }
-    if !leased {
-        return Err("Cannot migrate identity.yaml without the credential store lease".into());
-    }
     let (store, _) = decode_store(config_dir, &legacy)?;
     write_credential_store(config_dir, &store)?;
     if let Err(error) = std::fs::remove_file(&legacy) {
@@ -278,6 +242,7 @@ fn read_credential_store(
     Ok(Some(store))
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool), String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read credential file: {}", e))?;
@@ -285,27 +250,31 @@ fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool
     decode_store_content(config_dir, &content)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn decode_store_content(
     config_dir: &Path,
     content: &str,
 ) -> Result<(CredentialStore, bool), String> {
-    let probe: VersionProbe = serde_yaml::from_str(content)
-        .map_err(|e| format!("Failed to parse credential file: {}", e))?;
+    decode_legacy_content(config_dir, content, &get_machine_id())
+}
 
-    let machine_id = get_machine_id();
-
-    match probe.version {
+pub(crate) fn decode_legacy_content(
+    config_dir: &Path,
+    content: &str,
+    machine_id: &str,
+) -> Result<(CredentialStore, bool), String> {
+    match credential_file_version(content)? {
         Some(2) => {
             let file: CredentialStoreFile = serde_yaml::from_str(content)
                 .map_err(|e| format!("Failed to parse v2 credential file: {}", e))?;
-            let (mut store, retired) = store_from_v2_file(file, &machine_id)?;
+            let (mut store, retired) = store_from_v2_file(file, machine_id)?;
             store.config_dir = config_dir.to_path_buf();
             Ok((store, retired))
         }
         None | Some(1) => {
             let file: IdentityFileV1 = serde_yaml::from_str(content)
                 .map_err(|e| format!("Failed to parse v1 credential file: {}", e))?;
-            let mut store = migrate_v1_to_store(file, &machine_id)?;
+            let mut store = migrate_v1_to_store(file, machine_id)?;
             store.config_dir = config_dir.to_path_buf();
 
             Ok((store, true))
@@ -314,11 +283,14 @@ fn decode_store_content(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub fn save_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<(), String> {
-    let _lease = store_lease(config_dir);
+    let _lease = store_lease(config_dir)
+        .ok_or_else(|| "Could not lock the credential store for save".to_string())?;
     write_credential_store(config_dir, store)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub fn update_credential_store<T, E: From<String>>(
     config_dir: &Path,
     fallback: Option<CredentialStore>,
@@ -326,36 +298,13 @@ pub fn update_credential_store<T, E: From<String>>(
 ) -> Result<(T, CredentialStore), E> {
     let lease = store_lease(config_dir)
         .ok_or_else(|| "Could not lock the credential store for update".to_string())?;
-    let mut store = read_credential_store(config_dir, true)?
+    let mut store = read_credential_store(config_dir)?
         .or(fallback)
         .ok_or_else(|| "No credential store to update".to_string())?;
     let outcome = mutate(&mut store)?;
     write_credential_store(config_dir, &store)?;
     drop(lease);
     Ok((outcome, store))
-}
-
-pub(crate) fn update_credential_store_if_changed<T>(
-    config_dir: &Path,
-    cached: Option<CredentialStore>,
-    fallback: impl FnOnce() -> CredentialStore,
-    mutate: impl FnOnce(&mut CredentialStore) -> Result<(T, bool), String>,
-) -> Result<(T, Option<CredentialStore>), String> {
-    let _lease = super::lease::acquire_credential_lease(
-        config_dir,
-        CREDENTIAL_STORE_LEASE,
-        super::lease::DEFAULT_LEASE_WAIT,
-    )
-    .map_err(|_| "Cannot lock the credential store".to_string())?;
-    let mut store = read_credential_snapshot(config_dir)
-        .map_err(|_| "Cannot read the current credential store".to_string())?
-        .or(cached)
-        .unwrap_or_else(fallback);
-    let (outcome, changed) = mutate(&mut store)?;
-    if changed {
-        write_credential_store(config_dir, &store)?;
-    }
-    Ok((outcome, changed.then_some(store)))
 }
 
 fn store_lease(config_dir: &Path) -> Option<super::lease::CredentialLease> {
@@ -372,20 +321,50 @@ fn store_lease(config_dir: &Path) -> Option<super::lease::CredentialLease> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+fn refuse_legacy_after_cutover(config_dir: &Path) -> Result<(), String> {
+    if file_entry_exists(&config_dir.join(PROVIDER_METADATA_FILENAME))?
+        || file_entry_exists(&config_dir.join(PROVIDER_MIGRATION_FILE))?
+    {
+        return Err(
+            "Legacy credentials are no longer available after sealed provider migration starts"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<(), String> {
+    refuse_legacy_after_cutover(config_dir)?;
+    let canonical = config_dir.join(CREDENTIALS_FILENAME);
+    if file_entry_exists(&canonical)? {
+        let content = std::fs::read_to_string(canonical)
+            .map_err(|_| "Could not read the current credential file".to_string())?;
+        let probe: VersionProbe = serde_yaml::from_str(&content)
+            .map_err(|_| "Could not parse the current credential file".to_string())?;
+        if !matches!(probe.version, None | Some(1 | 2)) {
+            return Err("Cannot overwrite an unsupported credential file".into());
+        }
+    }
     let machine_id = get_machine_id();
     let file = store_to_v2_file(store, &machine_id)?;
 
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("Failed to create config directory: {}", e))?;
-
     let yaml =
         serde_yaml::to_string(&file).map_err(|e| format!("Failed to serialize identity: {}", e))?;
-    let content = format!("# Cairn Credentials (v2)\n{}", yaml);
+    write_credential_file(config_dir, CREDENTIALS_FILENAME, yaml.as_bytes())
+}
 
-    let path = config_dir.join(CREDENTIALS_FILENAME);
+pub(crate) fn write_credential_file(
+    config_dir: &Path,
+    name: &str,
+    content: &[u8],
+) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("Failed to create config directory: {e}"))?;
+    let path = config_dir.join(name);
     let staged = config_dir.join(format!(
-        "{CREDENTIALS_FILENAME}.{}.{}.tmp",
+        "{name}.{}.{}.tmp",
         std::process::id(),
         STAGE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
@@ -400,7 +379,7 @@ fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<
         .open(&staged)
         .map_err(|e| format!("Failed to open credential staging file: {e}"))?;
     use std::io::Write as _;
-    let written = file.write_all(content.as_bytes());
+    let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&staged);
@@ -411,12 +390,204 @@ fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<
         let _ = std::fs::remove_file(&staged);
         return Err(format!("Failed to write credential file: {}", e));
     }
+    sync_directory(config_dir)
+}
 
+fn sync_directory(_directory: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    std::fs::File::open(_directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| format!("Failed to sync credential directory: {e}"))?;
     Ok(())
 }
 
-pub fn credential_store_exists(config_dir: &Path) -> bool {
-    config_dir.join(CREDENTIALS_FILENAME).exists() || config_dir.join(LEGACY_FILENAME).exists()
+pub(crate) fn remove_credential_file(config_dir: &Path, name: &str) -> Result<(), String> {
+    match std::fs::remove_file(config_dir.join(name)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Failed to remove {name}: {error}"))
+        }
+        _ => sync_directory(config_dir),
+    }
+}
+
+pub(crate) const METADATA_VERSION: u32 = 3;
+
+#[derive(Serialize, Deserialize)]
+struct ProviderMetadataFile {
+    version: u32,
+    #[serde(flatten)]
+    metadata: super::ProviderMetadata,
+}
+
+pub fn read_provider_metadata(
+    config_dir: &Path,
+) -> Result<Option<super::ProviderMetadata>, String> {
+    if provider_move_finished(config_dir)? {
+        return read_metadata_file(config_dir).map(Some);
+    }
+    for name in [
+        CREDENTIALS_FILENAME,
+        LEGACY_FILENAME,
+        PROVIDER_MIGRATION_FILE,
+    ] {
+        if file_entry_exists(&config_dir.join(name))? {
+            return Err("Provider credentials have not finished migration".into());
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn provider_marker_is_current(config_dir: &Path) -> bool {
+    std::fs::read_to_string(config_dir.join(CREDENTIALS_FILENAME))
+        .ok()
+        .and_then(|text| credential_file_version(&text).ok())
+        .flatten()
+        == Some(METADATA_VERSION)
+}
+
+// WHY: the migration record is written before anything is sealed and removed only once the
+// version 3 marker is durable, so metadata with no record beside it means the move finished.
+// Any other `credentials.yaml` found then was put back by an older build: its logins may already
+// be spent, so it is never read.
+pub(crate) fn provider_move_finished(config_dir: &Path) -> Result<bool, String> {
+    Ok(provider_marker_is_current(config_dir)
+        || (!file_entry_exists(&config_dir.join(PROVIDER_MIGRATION_FILE))?
+            && file_entry_exists(&config_dir.join(PROVIDER_METADATA_FILENAME))?))
+}
+
+pub(crate) fn restore_marker_under_lease(config_dir: &Path) -> Result<bool, String> {
+    if provider_marker_is_current(config_dir) || !provider_move_finished(config_dir)? {
+        return Ok(false);
+    }
+    read_metadata_file(config_dir)?;
+    if file_entry_exists(&config_dir.join(CREDENTIALS_FILENAME))? {
+        log::warn!(
+            "An older Cairn wrote {CREDENTIALS_FILENAME} after its logins were sealed; the sealed \
+             logins stay in use and that file is replaced"
+        );
+    }
+    write_provider_refusal_marker(config_dir)?;
+    Ok(true)
+}
+
+pub fn restore_provider_marker(config_dir: &Path) -> Result<bool, String> {
+    if provider_marker_is_current(config_dir) || !provider_move_finished(config_dir)? {
+        return Ok(false);
+    }
+    let _lease = store_lease(config_dir)
+        .ok_or_else(|| "Could not lock provider account metadata".to_string())?;
+    restore_marker_under_lease(config_dir)
+}
+
+pub(crate) fn read_metadata_file(config_dir: &Path) -> Result<super::ProviderMetadata, String> {
+    let content = std::fs::read_to_string(config_dir.join(PROVIDER_METADATA_FILENAME))
+        .map_err(|_| "Could not read provider account metadata".to_string())?;
+    let mut file: ProviderMetadataFile = serde_yaml::from_str(&content)
+        .map_err(|_| "Invalid provider account metadata".to_string())?;
+    if file.version != METADATA_VERSION {
+        return Err("Unsupported provider account metadata version".into());
+    }
+    file.metadata.config_dir = config_dir.to_path_buf();
+    Ok(file.metadata)
+}
+
+pub fn update_provider_metadata<T>(
+    config_dir: &Path,
+    initialize: impl FnOnce() -> Result<super::ProviderMetadata, String>,
+    mutate: impl FnOnce(&mut super::ProviderMetadata) -> Result<(T, bool), String>,
+) -> Result<T, String> {
+    let _lease = store_lease(config_dir)
+        .ok_or_else(|| "Could not lock provider account metadata".to_string())?;
+    restore_marker_under_lease(config_dir)?;
+    let current = read_provider_metadata(config_dir)?;
+    let fresh = current.is_none();
+    let mut metadata = match current {
+        Some(metadata) => metadata,
+        None => initialize()?,
+    };
+    let (outcome, changed) = mutate(&mut metadata)?;
+    if changed {
+        write_provider_metadata(config_dir, metadata)?;
+        if fresh {
+            write_provider_refusal_marker(config_dir)?;
+        }
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn write_provider_metadata(
+    config_dir: &Path,
+    metadata: super::ProviderMetadata,
+) -> Result<(), String> {
+    let bytes = serde_yaml::to_string(&ProviderMetadataFile {
+        version: METADATA_VERSION,
+        metadata,
+    })
+    .map_err(|_| "Could not serialize provider account metadata".to_string())?;
+    write_credential_file(config_dir, PROVIDER_METADATA_FILENAME, bytes.as_bytes())
+}
+
+pub(crate) fn write_provider_refusal_marker(config_dir: &Path) -> Result<(), String> {
+    write_credential_file(config_dir, CREDENTIALS_FILENAME, b"version: 3\n")
+}
+
+pub(crate) fn legacy_account_scopes(
+    content: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let invalid = || "Cannot inspect legacy provider accounts".to_string();
+    let mut scopes = std::collections::BTreeSet::new();
+    let mut add = |provider, account: &str| match provider {
+        ApiProvider::Anthropic | ApiProvider::OpenAI => {
+            scopes.insert(crate::account_lease_scope(provider, account));
+        }
+        _ => {}
+    };
+    match credential_file_version(content).map_err(|_| invalid())? {
+        None | Some(1) => {
+            let file: IdentityFileV1 = serde_yaml::from_str(content).map_err(|_| invalid())?;
+            if matches!(file.claude_auth, Some(ClaudeAuthFile::ApiKey { .. })) {
+                add(
+                    ApiProvider::Anthropic,
+                    &v1_record_id("acc", "anthropic", &file.user_id),
+                );
+            }
+            if file.codex_auth.is_some() {
+                add(
+                    ApiProvider::OpenAI,
+                    &v1_record_id("acc", "openai", &file.user_id),
+                );
+            }
+        }
+        Some(2) => {
+            let file: CredentialStoreFile = serde_yaml::from_str(content).map_err(|_| invalid())?;
+            for account in file.accounts {
+                if let ProviderFile::Current(provider) = account.api_provider {
+                    add(provider, &account.id);
+                }
+            }
+        }
+        Some(_) => return Err(invalid()),
+    }
+    Ok(scopes)
+}
+
+// WHY: a v1 file carries no record IDs, and an interrupted import decodes it again,
+// so each ID must follow from the record's role and owner and never from a credential,
+// which can rotate between attempts. Changing this derivation orphans imported records.
+fn v1_record_id(prefix: &str, role: &str, user_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in ["cairn-identity-v1-record", prefix, role, user_id] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    format!(
+        "{prefix}_{}",
+        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    )
 }
 
 fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<CredentialStore, String> {
@@ -431,7 +602,7 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
             retired_at: now,
         }),
         Some(ClaudeAuthFile::ApiKey { encrypted }) => accounts.push(ProviderAccount {
-            id: format!("acc_{}", uuid::Uuid::new_v4()),
+            id: v1_record_id("acc", "anthropic", &file.user_id),
             label: "Anthropic".to_string(),
             api_provider: ApiProvider::Anthropic,
             source: AccountSource::Configured,
@@ -460,7 +631,7 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
             },
         };
         accounts.push(ProviderAccount {
-            id: format!("acc_{}", uuid::Uuid::new_v4()),
+            id: v1_record_id("acc", "openai", &file.user_id),
             label: "OpenAI".to_string(),
             api_provider: ApiProvider::OpenAI,
             source: AccountSource::Configured,
@@ -479,7 +650,7 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
     if let Some(encrypted) = file.github_token {
         let token = decrypt_credential(&encrypted, machine_id)?;
         accounts.push(ProviderAccount {
-            id: format!("acc_{}", uuid::Uuid::new_v4()),
+            id: v1_record_id("acc", "github", &file.user_id),
             label: "GitHub".to_string(),
             api_provider: ApiProvider::GitHub,
             source: AccountSource::Configured,
@@ -495,11 +666,12 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
         });
     }
 
+    let git_identity_id = v1_record_id("gi", "default", &file.user_id);
     Ok(CredentialStore {
         user_id: file.user_id,
         accounts,
         git_identities: vec![GitIdentity {
-            id: format!("gi_{}", uuid::Uuid::new_v4()),
+            id: git_identity_id,
             label: "Default".to_string(),
             name: file.name,
             email: file.email,
@@ -678,6 +850,7 @@ fn store_from_v2_file(
     ))
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn store_to_v2_file(
     store: &CredentialStore,
     machine_id: &str,
@@ -803,1062 +976,10 @@ fn store_to_v2_file(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn roundtrip_saved<T>(
-        dir: &TempDir,
-        save: impl FnOnce(&Path) -> Result<(), String>,
-        load: impl FnOnce(&Path) -> Result<Option<T>, String>,
-    ) -> T {
-        save(dir.path()).unwrap();
-        load(dir.path()).unwrap().unwrap()
-    }
-
-    fn configured_account(
-        id: &str,
-        label: &str,
-        api_provider: ApiProvider,
-        auth: ProviderAuth,
-        sort_order: i32,
-        created_at: i64,
-        last_used_at: Option<i64>,
-    ) -> ProviderAccount {
-        ProviderAccount {
-            id: id.to_string(),
-            label: label.to_string(),
-            api_provider,
-            source: AccountSource::Configured,
-            auth,
-            project_id: None,
-            sort_order,
-            created_at,
-            last_used_at,
-            email: None,
-            plan: None,
-            plan_choice: None,
-            health: None,
-        }
-    }
-
-    fn api_key_account(
-        id: &str,
-        label: &str,
-        api_provider: ApiProvider,
-        value: &str,
-        sort_order: i32,
-        created_at: i64,
-        last_used_at: Option<i64>,
-    ) -> ProviderAccount {
-        configured_account(
-            id,
-            label,
-            api_provider,
-            ProviderAuth::ApiKey {
-                value: value.to_string(),
-            },
-            sort_order,
-            created_at,
-            last_used_at,
-        )
-    }
-
-    fn git_identity(
-        id: &str,
-        label: &str,
-        name: &str,
-        email: &str,
-        sort_order: i32,
-    ) -> GitIdentity {
-        GitIdentity {
-            id: id.to_string(),
-            label: label.to_string(),
-            name: name.to_string(),
-            email: email.to_string(),
-            sort_order,
-        }
-    }
-
-    fn credential_store(
-        user_id: &str,
-        accounts: Vec<ProviderAccount>,
-        git_identities: Vec<GitIdentity>,
-    ) -> CredentialStore {
-        CredentialStore {
-            user_id: user_id.to_string(),
-            accounts,
-            git_identities,
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: std::path::PathBuf::new(),
-        }
-    }
-
-    #[test]
-    fn agy_registry_is_host_local_and_credential_free() {
-        let mut store = credential_store("local-user", Vec::new(), Vec::new());
-        let id = format!("acc_{}", uuid::Uuid::new_v4());
-        let info = store
-            .register_agy_profile(id.clone(), " Alice@example.com ", Some("ultra".into()), 1)
-            .unwrap();
-        assert_eq!(info.auth_type, "agy_profile");
-        assert_eq!(info.email.as_deref(), Some("Alice@example.com"));
-        assert!(store
-            .register_agy_profile(
-                format!("acc_{}", uuid::Uuid::new_v4()),
-                "alice@EXAMPLE.COM",
-                None,
-                2,
-            )
-            .is_err());
-        store.project_overrides.insert(
-            "project".into(),
-            store.provider_account_overrides("agy", &id).unwrap(),
-        );
-
-        let here = get_machine_id();
-        let saved = store_to_v2_file(&store, &here).unwrap();
-        let json = serde_json::to_string(&saved).unwrap();
-        let public = serde_json::to_string(&info).unwrap();
-        assert!(json.contains(&here));
-        assert!(!public.contains(&here));
-        assert!(!public.contains("apiKey"));
-        let (remote, _) = store_from_v2_file(
-            serde_json::from_str(&json.replace(&here, "other-host")).unwrap(),
-            &here,
-        )
-        .unwrap();
-        assert!(!remote.routes_any(crate::RoutedProvider::Agy, Some("project")));
-
-        let (mut local, _) =
-            store_from_v2_file(serde_json::from_str(&json).unwrap(), &here).unwrap();
-        assert_eq!(
-            local.routed_project_override(crate::RoutedProvider::Agy, Some("project")),
-            Some(id.as_str())
-        );
-        assert!(local.accounts.iter().any(|account| account.id == id));
-        assert!(!local.routes_any(crate::RoutedProvider::Agy, Some("project")));
-        assert!(local
-            .eligible_routed_accounts(
-                crate::RoutedProvider::Agy,
-                Some("project"),
-                Some(&id),
-                None,
-                None,
-                2
-            )
-            .into_iter()
-            .next()
-            .is_none());
-        assert!(local
-            .eligible_routed_api_key_fallback(crate::RoutedProvider::Agy, None, None, None, 2)
-            .is_none());
-        local.remove_account(&id).unwrap();
-        assert_eq!(
-            local.routed_project_override(crate::RoutedProvider::Agy, Some("project")),
-            None
-        );
-
-        for auth in [
-            ProviderAuth::ApiKey {
-                value: "fake".into(),
-            },
-            ProviderAuth::OAuthToken {
-                value: "fake".into(),
-            },
-        ] {
-            local.add_account(ApiProvider::Agy, "Invalid".into(), auth, None, 2);
-            assert!(store_to_v2_file(&local, &here).is_err());
-            local.accounts.clear();
-        }
-    }
-
-    #[test]
-    fn an_account_signed_in_on_another_machine_survives_a_save_here() {
-        let dir = TempDir::new().unwrap();
-        let id = format!("acc_{}", uuid::Uuid::new_v4());
-        let mut store = credential_store("user", Vec::new(), Vec::new());
-        store
-            .register_agy_profile(id.clone(), "owner@example.test", None, 1)
-            .unwrap();
-        store.accounts[0].auth = ProviderAuth::AgyProfile {
-            host_id: "the-mac".into(),
-        };
-        save_credential_store(dir.path(), &store).unwrap();
-
-        for _ in 0..2 {
-            let loaded = load_credential_store(dir.path()).unwrap().unwrap();
-            let account = &loaded.accounts[0];
-            assert!(
-                matches!(&account.auth, ProviderAuth::AgyProfile { host_id } if host_id == "the-mac")
-            );
-            assert_eq!(
-                account.hold().unwrap().kind,
-                crate::AccountHoldKind::SignedInElsewhere
-            );
-            assert!(
-                account.health.is_none(),
-                "the state is never saved as a hold"
-            );
-            assert!(!loaded.routes_any(crate::RoutedProvider::Agy, None));
-            save_credential_store(dir.path(), &loaded).unwrap();
-        }
-
-        let mut back = load_credential_store(dir.path()).unwrap().unwrap();
-        back.accounts[0].auth = ProviderAuth::AgyProfile {
-            host_id: get_machine_id(),
-        };
-        assert!(back.accounts[0].hold().is_none());
-    }
-
-    #[test]
-    fn test_v2_save_and_load_roundtrip() {
-        let dir = TempDir::new().unwrap();
-
-        let store = credential_store(
-            "local-test-123",
-            vec![api_key_account(
-                "acc_1",
-                "Test Anthropic",
-                ApiProvider::Anthropic,
-                "sk-ant-test-key",
-                0,
-                1000,
-                None,
-            )],
-            vec![git_identity(
-                "gi_1",
-                "Personal",
-                "Test User",
-                "test@example.com",
-                0,
-            )],
-        );
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-
-        assert_eq!(loaded.accounts.len(), 1);
-        match &loaded.accounts[0].auth {
-            ProviderAuth::ApiKey { value } => assert_eq!(value, "sk-ant-test-key"),
-            other => panic!("Expected ApiKey, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_v2_base_url_roundtrip_is_plaintext() {
-        let dir = TempDir::new().unwrap();
-        let url = "http://localhost:11434";
-        let store = credential_store(
-            "local-ollama",
-            vec![configured_account(
-                "acc_ollama",
-                "Local Ollama",
-                ApiProvider::Ollama,
-                ProviderAuth::BaseUrl {
-                    url: url.to_string(),
-                },
-                0,
-                1000,
-                None,
-            )],
-            vec![],
-        );
-
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-        assert!(matches!(
-            &loaded.accounts[0].auth,
-            ProviderAuth::BaseUrl { url: loaded_url } if loaded_url == url
-        ));
-
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(raw.contains("type: base_url"), "got: {raw}");
-    }
-
-    #[test]
-    fn an_actual_relay_target_encrypts_only_its_credential_on_disk() {
-        let dir = TempDir::new().unwrap();
-        let store = credential_store(
-            "local-actual",
-            vec![configured_account(
-                "acc_actual",
-                "Actual Relay",
-                ApiProvider::Actual,
-                ProviderAuth::ActualTarget {
-                    kind: ActualTargetKind::Relay,
-                    base_url: "https://api.actual.inc".to_string(),
-                    api_key: Some("ac_live_supersecret".to_string()),
-                    cluster_id: Some("cluster-7".to_string()),
-                },
-                0,
-                1000,
-                None,
-            )],
-            vec![],
-        );
-
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-        let ProviderAuth::ActualTarget {
-            kind,
-            base_url,
-            api_key,
-            cluster_id,
-        } = &loaded.accounts[0].auth
-        else {
-            panic!(
-                "expected an Actual target, got {:?}",
-                loaded.accounts[0].auth
-            );
-        };
-        assert_eq!(*kind, ActualTargetKind::Relay);
-        assert_eq!(base_url, "https://api.actual.inc");
-        assert_eq!(api_key.as_deref(), Some("ac_live_supersecret"));
-        assert_eq!(cluster_id.as_deref(), Some("cluster-7"));
-
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(raw.contains("type: actual_target"), "got: {raw}");
-        assert!(
-            !raw.contains("ac_live_supersecret"),
-            "the relay credential must not be written in plaintext: {raw}"
-        );
-        assert!(raw.contains("encryptedApiKey:"), "got: {raw}");
-        assert!(raw.contains("clusterId: cluster-7"), "got: {raw}");
-    }
-
-    #[test]
-    fn test_v2_credentials_encrypted_on_disk() {
-        let dir = TempDir::new().unwrap();
-        let secret = "sk-ant-my-secret-token";
-
-        let store = credential_store(
-            "test",
-            vec![api_key_account(
-                "acc_1",
-                "Test",
-                ApiProvider::Anthropic,
-                secret,
-                0,
-                0,
-                None,
-            )],
-            vec![],
-        );
-
-        save_credential_store(dir.path(), &store).unwrap();
-
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(!raw.contains(secret), "Secret should be encrypted on disk");
-        assert!(raw.contains("version: 2"), "Should be v2 format");
-    }
-
-    #[test]
-    fn claude_profile_tokens_are_encrypted_on_disk_and_round_trip() {
-        let dir = TempDir::new().unwrap();
-        let oauth = r#"{"accessToken":"at-SENTINEL","refreshToken":"rt-SENTINEL"}"#;
-        let mut store = credential_store("test", vec![], vec![]);
-        store.accounts.push(ProviderAccount {
-            id: "acc_profile".into(),
-            label: "Claude".into(),
-            api_provider: ApiProvider::Anthropic,
-            source: AccountSource::Configured,
-            auth: ProviderAuth::ClaudeProfile {
-                oauth: Some(oauth.into()),
-            },
-            project_id: None,
-            sort_order: 0,
-            created_at: 0,
-            last_used_at: None,
-            email: None,
-            plan: None,
-            plan_choice: None,
-            health: None,
-        });
-        save_credential_store(dir.path(), &store).unwrap();
-
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(raw.contains("encryptedOauth"), "{raw}");
-        assert!(!raw.contains("SENTINEL"), "tokens must be encrypted: {raw}");
-
-        let loaded = load_credential_store(dir.path()).unwrap().unwrap();
-        assert!(matches!(
-            &loaded.accounts[0].auth,
-            ProviderAuth::ClaudeProfile { oauth: Some(json) } if json == oauth
-        ));
-    }
-
-    #[test]
-    fn legacy_anthropic_logins_are_retired_on_load_and_pruned_from_disk() {
-        let dir = TempDir::new().unwrap();
-        let machine_id = get_machine_id();
-        let encrypted = encrypt_credential("sk-ant-setup-token", &machine_id).unwrap();
-        let content = format!(
-            r#"# Cairn Credentials (v2)
-version: 2
-userId: test-user
-gitIdentities: []
-accounts:
-  - id: local_cli_anthropic
-    label: Claude Code
-    apiProvider: anthropic
-    source: local_cli
-    auth:
-      type: local_cli
-    sortOrder: 0
-    createdAt: 0
-  - id: acc_token
-    label: Max subscription
-    apiProvider: anthropic
-    source: configured
-    auth:
-      type: oauth_token
-      encrypted: {encrypted}
-    sortOrder: 1
-    createdAt: 0
-  - id: acc_profile
-    label: work@example.com
-    apiProvider: anthropic
-    source: configured
-    auth:
-      type: claude_profile
-    sortOrder: 2
-    createdAt: 0
-"#
-        );
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(
-            store
-                .accounts
-                .iter()
-                .map(|a| a.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["acc_profile"]
-        );
-        assert_eq!(
-            store
-                .retired_logins
-                .iter()
-                .map(|r| (r.label.as_str(), r.auth_type.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("Claude Code", "local_cli"),
-                ("Max subscription", "oauth_token"),
-            ]
-        );
-
-        let reloaded = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(reloaded.accounts.len(), 1);
-        assert_eq!(reloaded.retired_logins.len(), 2);
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(!raw.contains("type: local_cli"), "got: {raw}");
-        assert!(!raw.contains("source: local_cli"), "got: {raw}");
-        assert!(!raw.contains("type: oauth_token"), "got: {raw}");
-    }
-
-    #[test]
-    fn a_retired_bginf_account_is_dropped_on_load_and_pruned_from_disk() {
-        let dir = TempDir::new().unwrap();
-        let machine_id = get_machine_id();
-        let token = encrypt_credential("ctl-token", &machine_id).unwrap();
-        let key = encrypt_credential("gh-token", &machine_id).unwrap();
-        let content = format!(
-            r#"version: 2
-userId: test-user
-gitIdentities: []
-accounts:
-  - id: acc_ctl
-    label: bginf ctl
-    apiProvider: bginf
-    source: configured
-    auth:
-      type: api_key
-      encrypted: {token}
-    sortOrder: 0
-    createdAt: 0
-  - id: acc_gh
-    label: GitHub
-    apiProvider: github
-    source: configured
-    auth:
-      type: api_key
-      encrypted: {key}
-    sortOrder: 0
-    createdAt: 0
-"#
-        );
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(
-            store
-                .accounts
-                .iter()
-                .map(|a| a.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["acc_gh"]
-        );
-        assert!(store.retired_logins.is_empty());
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(
-            !raw.contains("bginf"),
-            "the pruned store is written back: {raw}"
-        );
-        assert!(serde_yaml::from_str::<ProviderFile>("nonsense").is_err());
-    }
-
-    #[test]
-    fn a_loaded_store_knows_the_root_it_came_from() {
-        let dir = TempDir::new().unwrap();
-        let store = credential_store("test", vec![], vec![]);
-        save_credential_store(dir.path(), &store).unwrap();
-
-        let loaded = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(loaded.config_dir, dir.path());
-    }
-
-    #[test]
-    fn an_image_endpoint_keeps_its_declared_capabilities_on_disk() {
-        let declared = cairn_models_types::image::ImageCapabilities::openai_gpt_image();
-        let auth = ProviderAuth::custom_endpoint(
-            "https://api.openai.com/v1",
-            CustomProtocol::OpenAiImages,
-            Some("sk-secret-value"),
-            &[],
-            CustomModelPolicy::Explicit {
-                ids: vec!["gpt-image-2".into()],
-            },
-            CustomSampling::default(),
-            crate::DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS,
-        )
-        .unwrap()
-        .with_image_capabilities(declared.clone());
-        let store = CredentialStore {
-            user_id: "local-1".to_string(),
-            accounts: vec![configured_account(
-                "acc_openai",
-                "OpenAI Images",
-                ApiProvider::Custom,
-                auth,
-                0,
-                0,
-                None,
-            )],
-            git_identities: vec![],
-            project_overrides: Default::default(),
-            retired_logins: vec![],
-            config_dir: std::path::PathBuf::new(),
-        };
-        let yaml = serde_yaml::to_string(&store_to_v2_file(&store, "m").unwrap()).unwrap();
-        let (restored, _) = store_from_v2_file(serde_yaml::from_str(&yaml).unwrap(), "m").unwrap();
-        assert_eq!(
-            restored.accounts[0].auth.image_capabilities(),
-            Some(declared)
-        );
-    }
-
-    #[test]
-    fn a_custom_endpoint_round_trips_with_its_secrets_sealed() {
-        let machine = "test-machine";
-        let auth = ProviderAuth::custom_endpoint(
-            "http://10.10.10.83:8000",
-            CustomProtocol::OpenAiChatCompletions,
-            Some("sk-secret-value"),
-            &[
-                ("x-tenant".to_string(), "tenant-secret".to_string()),
-                ("x-route".to_string(), "route-secret".to_string()),
-            ],
-            CustomModelPolicy::Explicit {
-                ids: vec!["qwen3.8-27b".into()],
-            },
-            CustomSampling {
-                repetition_penalty: Some(1.1),
-                ..Default::default()
-            },
-            65_536,
-        )
-        .unwrap()
-        .with_embedding_models(vec![crate::CustomEmbeddingModel {
-            id: "qwen/qwen3-embedding-4b".into(),
-            dims: 2560,
-            widths: Default::default(),
-        }])
-        .unwrap();
-        let account = configured_account(
-            "acc_spark",
-            "DGX Spark",
-            ApiProvider::Custom,
-            auth,
-            0,
-            0,
-            None,
-        );
-        let store = CredentialStore {
-            user_id: "local-1".to_string(),
-            accounts: vec![account],
-            git_identities: vec![],
-            project_overrides: Default::default(),
-            retired_logins: vec![],
-            config_dir: std::path::PathBuf::new(),
-        };
-
-        let file = store_to_v2_file(&store, machine).unwrap();
-        let yaml = serde_yaml::to_string(&file).unwrap();
-        assert!(!yaml.contains("sk-secret-value"), "{yaml}");
-        assert!(!yaml.contains("tenant-secret"), "{yaml}");
-        assert!(!yaml.contains("route-secret"), "{yaml}");
-        assert!(yaml.contains("x-tenant"), "{yaml}");
-
-        let parsed: CredentialStoreFile = serde_yaml::from_str(&yaml).unwrap();
-        let (restored, _) = store_from_v2_file(parsed, machine).unwrap();
-        let restored = &restored.accounts[0];
-        let ProviderAuth::CustomEndpoint {
-            base_url,
-            protocol,
-            api_key,
-            headers,
-            models,
-            sampling,
-            max_output_tokens,
-            embeddings,
-            images,
-        } = &restored.auth
-        else {
-            panic!("expected a custom endpoint");
-        };
-        assert_eq!(embeddings[0].dims, 2560);
-        assert_eq!(*images, None);
-        assert_eq!(base_url, "http://10.10.10.83:8000/v1");
-        assert_eq!(*protocol, CustomProtocol::OpenAiChatCompletions);
-        assert_eq!(api_key.as_deref(), Some("sk-secret-value"));
-        assert_eq!(
-            headers,
-            &[
-                CustomHeader {
-                    name: "x-tenant".into(),
-                    value: "tenant-secret".into()
-                },
-                CustomHeader {
-                    name: "x-route".into(),
-                    value: "route-secret".into()
-                },
-            ]
-        );
-        assert_eq!(
-            models,
-            &CustomModelPolicy::Explicit {
-                ids: vec!["qwen3.8-27b".into()]
-            }
-        );
-        assert_eq!(sampling.repetition_penalty, Some(1.1));
-        assert_eq!(*max_output_tokens, 65_536);
-    }
-
-    #[test]
-    fn a_tampered_custom_endpoint_refuses_to_load() {
-        let machine = "test-machine";
-        let account = configured_account(
-            "acc_spark",
-            "DGX Spark",
-            ApiProvider::Custom,
-            ProviderAuth::custom_endpoint(
-                "http://host:8000/v1",
-                CustomProtocol::OpenAiChatCompletions,
-                None,
-                &[("x-tenant".to_string(), "tenant-secret".to_string())],
-                CustomModelPolicy::Discover,
-                CustomSampling::default(),
-                super::default_custom_max_output_tokens(),
-            )
-            .unwrap(),
-            0,
-            0,
-            None,
-        );
-        let store = CredentialStore {
-            user_id: "local-1".to_string(),
-            accounts: vec![account],
-            git_identities: vec![],
-            project_overrides: Default::default(),
-            retired_logins: vec![],
-            config_dir: std::path::PathBuf::new(),
-        };
-        let mut file = store_to_v2_file(&store, machine).unwrap();
-        if let AuthFile::CustomEndpoint { header_names, .. } = &mut file.accounts[0].auth {
-            header_names.push("x-injected".to_string());
-        }
-        store_from_v2_file(file, machine).expect_err("mismatched pairing");
-    }
-
-    #[test]
-    fn test_v2_openai_local_cli_accounts_are_ignored_on_load() {
-        let dir = TempDir::new().unwrap();
-        let content = r#"# Cairn Credentials (v2)
-version: 2
-userId: test-user
-gitIdentities: []
-accounts:
-  - id: local_cli_openai
-    label: Local CLI
-    apiProvider: openai
-    source: local_cli
-    auth:
-      type: local_cli
-    sortOrder: 0
-    createdAt: 0
-"#;
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert!(store.accounts.is_empty());
-        assert!(store.retired_logins.is_empty());
-    }
-
-    #[test]
-    fn test_load_credential_store_nonexistent_returns_none() {
-        let dir = TempDir::new().unwrap();
-        let result = load_credential_store(dir.path()).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_v2_oauth_token_alias_on_disk() {
-        let dir = TempDir::new().unwrap();
-        let machine_id = get_machine_id();
-        let encrypted = encrypt_credential("my-oauth-token", &machine_id).unwrap();
-
-        let content = format!(
-            r#"# Cairn Credentials (v2)
-version: 2
-userId: test-user
-gitIdentities: []
-accounts:
-  - id: acc_1
-    label: Test
-    apiProvider: openai
-    source: configured
-    auth:
-      type: o_auth_token
-      encrypted: {encrypted}
-    sortOrder: 0
-    createdAt: 1000
-"#
-        );
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-
-        let store = load_credential_store(dir.path())
-            .expect("Failed to parse o_auth_token alias")
-            .expect("Store should not be None");
-        assert_eq!(store.accounts.len(), 1);
-        match &store.accounts[0].auth {
-            ProviderAuth::OAuthToken { value } => assert_eq!(value, "my-oauth-token"),
-            other => panic!("Expected OAuthToken, got {:?}", other),
-        }
-    }
-    #[test]
-    fn test_v1_migration_preserves_credentials() {
-        let dir = TempDir::new().unwrap();
-
-        let machine_id = get_machine_id();
-        let v1_file = IdentityFileV1 {
-            user_id: "local-v1-user".into(),
-            email: "v1@example.com".into(),
-            name: "V1 User".into(),
-            claude_auth: Some(ClaudeAuthFile::ApiKey {
-                encrypted: encrypt_credential("sk-ant-v1-key", &machine_id).unwrap(),
-            }),
-            codex_auth: Some(CodexAuthFile::OAuthToken {
-                encrypted: encrypt_credential("codex-oauth-json", &machine_id).unwrap(),
-            }),
-            github_token: Some(encrypt_credential("ghp_test_token", &machine_id).unwrap()),
-        };
-        let yaml = serde_yaml::to_string(&v1_file).unwrap();
-        let content = format!("# Cairn User Identity\n{}", yaml);
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-
-        assert_eq!(store.git_identities.len(), 1);
-        assert_eq!(store.git_identities[0].email, "v1@example.com");
-
-        assert_eq!(store.accounts.len(), 3);
-
-        let anthropic = store
-            .accounts
-            .iter()
-            .find(|a| a.api_provider == ApiProvider::Anthropic)
-            .unwrap();
-        match &anthropic.auth {
-            ProviderAuth::ApiKey { value } => assert_eq!(value, "sk-ant-v1-key"),
-            other => panic!("Expected ApiKey, got {:?}", other),
-        }
-
-        let openai = store
-            .accounts
-            .iter()
-            .find(|a| a.api_provider == ApiProvider::OpenAI)
-            .unwrap();
-        match &openai.auth {
-            ProviderAuth::OAuthToken { value } => assert_eq!(value, "codex-oauth-json"),
-            other => panic!("Expected OAuthToken, got {:?}", other),
-        }
-
-        let github = store
-            .accounts
-            .iter()
-            .find(|a| a.api_provider == ApiProvider::GitHub)
-            .unwrap();
-        match &github.auth {
-            ProviderAuth::ApiKey { value } => assert_eq!(value, "ghp_test_token"),
-            other => panic!("Expected ApiKey, got {:?}", other),
-        }
-
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(raw.contains("version: 2"));
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod migration_tests {
-    use super::*;
-    use tempfile::TempDir;
+mod provider_migration_fixture_tests;
 
-    fn legacy_v2(dir: &Path, token: &str) -> Vec<u8> {
-        let encrypted = encrypt_credential(token, &get_machine_id()).unwrap();
-        let yaml = format!(
-            r#"version: 2
-userId: local-stable
-gitIdentities:
-  - id: gi-stable
-    label: Work
-    name: Author
-    email: author@example.com
-    sortOrder: 2
-accounts:
-  - id: account-stable
-    label: Work
-    apiProvider: openai
-    source: configured
-    auth:
-      type: oauth_token
-      encrypted: {encrypted}
-    projectId: project-stable
-    sortOrder: 3
-    createdAt: 100
-projectOverrides:
-  project-stable:
-    openaiAccountId: account-stable
-"#
-        );
-        std::fs::write(dir.join(LEGACY_FILENAME), &yaml).unwrap();
-        yaml.into_bytes()
-    }
-
-    #[test]
-    fn migrates_existing_accounts_and_attribution_without_rekeying_or_reidentifying() {
-        let dir = TempDir::new().unwrap();
-        legacy_v2(dir.path(), "rotating-oauth-secret");
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(store.user_id, "local-stable");
-        assert_eq!(store.git_identities[0].email, "author@example.com");
-        assert_eq!(store.accounts[0].id, "account-stable");
-        assert_eq!(
-            store.accounts[0].project_id.as_deref(),
-            Some("project-stable")
-        );
-        assert_eq!(
-            store.project_overrides["project-stable"]
-                .openai_account_id
-                .as_deref(),
-            Some("account-stable")
-        );
-        assert_eq!(
-            store.accounts[0].auth.credential_value(),
-            Some("rotating-oauth-secret")
-        );
-        assert!(!dir.path().join(LEGACY_FILENAME).exists());
-        let bytes = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(!bytes.contains("rotating-oauth-secret"));
-        let reloaded = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(reloaded.accounts[0].id, "account-stable");
-        assert_eq!(
-            reloaded.accounts[0].auth.credential_value(),
-            Some("rotating-oauth-secret")
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(dir.path().join(CREDENTIALS_FILENAME))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-    }
-
-    #[test]
-    fn migrates_v1_filename_and_format_together() {
-        let dir = TempDir::new().unwrap();
-        let encrypted = encrypt_credential("legacy-openai-key", &get_machine_id()).unwrap();
-        std::fs::write(
-            dir.path().join(LEGACY_FILENAME),
-            format!(
-                r#"userId: v1-user
-name: Original Author
-email: original@example.com
-codexAuth:
-  type: api_key
-  encrypted: {encrypted}
-"#
-            ),
-        )
-        .unwrap();
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(store.user_id, "v1-user");
-        assert_eq!(store.git_identities[0].name, "Original Author");
-        assert_eq!(
-            store.resolve_auth(None, None).codex_auth.unwrap().value(),
-            "legacy-openai-key"
-        );
-        assert!(!dir.path().join(LEGACY_FILENAME).exists());
-        let yaml: serde_yaml::Value = serde_yaml::from_str(
-            &std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(yaml["version"].as_u64(), Some(2));
-    }
-
-    #[test]
-    fn invalid_canonical_store_does_not_resurrect_legacy_credentials() {
-        let dir = TempDir::new().unwrap();
-        let original = legacy_v2(dir.path(), "spent-token");
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), "version: 999\n").unwrap();
-        assert!(load_credential_store(dir.path()).is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join(LEGACY_FILENAME)).unwrap(),
-            original
-        );
-    }
-
-    #[test]
-    fn invalid_legacy_store_is_left_intact() {
-        let dir = TempDir::new().unwrap();
-        let original = b"version: 999\n";
-        std::fs::write(dir.path().join(LEGACY_FILENAME), original).unwrap();
-        assert!(load_credential_store(dir.path()).is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join(LEGACY_FILENAME)).unwrap(),
-            original
-        );
-        assert!(!dir.path().join(CREDENTIALS_FILENAME).exists());
-    }
-
-    #[test]
-    fn migration_and_updates_share_one_store_lease() {
-        let dir = TempDir::new().unwrap();
-        legacy_v2(dir.path(), "before-refresh");
-        let mut threads = Vec::new();
-        for index in 0..8 {
-            let path = dir.path().to_path_buf();
-            threads.push(std::thread::spawn(move || {
-                update_credential_store(&path, None, |store| -> Result<(), String> {
-                    store
-                        .project_overrides
-                        .insert(format!("project-{index}"), AccountOverrides::default());
-                    Ok(())
-                })
-                .unwrap();
-            }));
-        }
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert_eq!(store.project_overrides.len(), 9);
-        assert!(!dir.path().join(LEGACY_FILENAME).exists());
-        assert_eq!(
-            store.accounts[0].auth.credential_value(),
-            Some("before-refresh")
-        );
-    }
-
-    #[test]
-    fn failed_mutation_does_not_replace_the_published_token() {
-        let dir = TempDir::new().unwrap();
-        legacy_v2(dir.path(), "current-token");
-        load_credential_store(dir.path()).unwrap();
-        let before = std::fs::read(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        let result: Result<((), CredentialStore), String> =
-            update_credential_store(dir.path(), None, |store| {
-                store.accounts.clear();
-                Err("reject mutation".into())
-            });
-        assert!(result.is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join(CREDENTIALS_FILENAME)).unwrap(),
-            before
-        );
-    }
-    #[test]
-    fn migration_without_a_lease_does_not_publish_or_remove_the_source() {
-        let dir = TempDir::new().unwrap();
-        let before = legacy_v2(dir.path(), "current-token");
-        assert!(read_credential_store(dir.path(), false).is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join(LEGACY_FILENAME)).unwrap(),
-            before
-        );
-        assert!(!dir.path().join(CREDENTIALS_FILENAME).exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dangling_canonical_entry_does_not_fall_back_to_a_legacy_token() {
-        let dir = TempDir::new().unwrap();
-        let before = legacy_v2(dir.path(), "spent-token");
-        std::os::unix::fs::symlink("missing-store", dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(load_credential_store(dir.path()).is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join(LEGACY_FILENAME)).unwrap(),
-            before
-        );
-    }
-
-    #[test]
-    fn ordinary_reads_do_not_wait_for_a_writer_lease() {
-        let dir = TempDir::new().unwrap();
-        legacy_v2(dir.path(), "published-token");
-        load_credential_store(dir.path()).unwrap();
-        let lease = store_lease(dir.path()).unwrap();
-        let path = dir.path().to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            tx.send(load_credential_store(&path)).unwrap();
-        });
-        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
-        drop(lease);
-        reader.join().unwrap();
-        let store = result
-            .expect("read must complete while the writer lease is held")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            store.accounts[0].auth.credential_value(),
-            Some("published-token")
-        );
-    }
-}
+#[cfg(test)]
+mod migration_tests;

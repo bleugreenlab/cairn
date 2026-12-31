@@ -77,7 +77,7 @@ impl Orchestrator {
 
     pub fn migrate_enabled_providers(&self) -> Result<Option<Vec<String>>, String> {
         let mut credentialed: Vec<String> = self
-            .get_credential_store()
+            .provider_metadata()?
             .map(|store| {
                 store
                     .accounts

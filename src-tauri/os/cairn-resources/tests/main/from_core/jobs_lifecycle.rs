@@ -2512,6 +2512,8 @@ async fn rotation_refuses_a_durable_queued_launch_and_promotion_uses_the_open_se
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: false,
+ credential_prompt_allowed: true,
+ login_account_id: None,
             request_id: "req-queued".into(),
             job_id: "j".into(),
             run_id: "queued".into(),

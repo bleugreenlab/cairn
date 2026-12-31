@@ -1,0 +1,371 @@
+{
+  "machineId": "synthetic-provider-migration-machine",
+  "cases": {
+    "v1-identity.yaml": {
+      "userId": "user_synthetic_v1",
+      "gitIdentities": [
+        {
+          "label": "Default",
+          "name": "Synthetic V1",
+          "email": "legacy-git@example.invalid",
+          "sortOrder": 0
+        }
+      ],
+      "accounts": [
+        {
+          "label": "Anthropic",
+          "apiProvider": "anthropic",
+          "source": "configured",
+          "sortOrder": 0,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "api_key",
+            "value": "synthetic-v1-claude-api-key"
+          }
+        },
+        {
+          "label": "OpenAI",
+          "apiProvider": "openai",
+          "source": "configured",
+          "sortOrder": 0,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "oauth_token",
+            "value": "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImNvZGV4QGV4YW1wbGUuaW52YWxpZCIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMifX0.synthetic-invalid-signature\",\"access_token\":\"eyJhbGciOiJub25lIn0.eyJleHAiOjE5MDAwMDAwMDB9.synthetic-invalid-signature\",\"refresh_token\":\"synthetic-codex-refresh\",\"account_id\":\"synthetic-chatgpt-account\"},\"last_refresh\":\"2025-01-01T00:00:00Z\",\"cairn_refresh_generation\":7}"
+          }
+        },
+        {
+          "label": "GitHub",
+          "apiProvider": "github",
+          "source": "configured",
+          "sortOrder": 0,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "api_key",
+            "value": "synthetic-v1-github-token"
+          }
+        }
+      ],
+      "projectOverrides": {},
+      "retiredLogins": []
+    },
+    "v1-retired-claude-identity.yaml": {
+      "userId": "user_synthetic_v1",
+      "gitIdentities": [
+        {
+          "label": "Default",
+          "name": "Synthetic V1",
+          "email": "legacy-git@example.invalid",
+          "sortOrder": 0
+        }
+      ],
+      "accounts": [
+        {
+          "label": "OpenAI",
+          "apiProvider": "openai",
+          "source": "configured",
+          "sortOrder": 0,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "api_key",
+            "value": "synthetic-v1-codex-api-key"
+          }
+        }
+      ],
+      "projectOverrides": {},
+      "retiredLogins": [
+        {
+          "label": "Anthropic",
+          "authType": "oauth_token"
+        }
+      ]
+    },
+    "v2-credentials.yaml": {
+      "userId": "user_synthetic_v2",
+      "gitIdentities": [
+        {
+          "id": "gi_fixture",
+          "label": "Synthetic Git identity",
+          "name": "Synthetic V2",
+          "email": "git@example.invalid",
+          "sortOrder": 3
+        }
+      ],
+      "accounts": [
+        {
+          "id": "acc_fixture_claude",
+          "label": "Managed Claude",
+          "apiProvider": "anthropic",
+          "source": "configured",
+          "sortOrder": 1,
+          "createdAt": 1735689600,
+          "lastUsedAt": 1740000000,
+          "email": "claude@example.invalid",
+          "plan": "max",
+          "planChoice": "max_5x",
+          "health": {
+            "windows": [
+              {
+                "id": "synthetic-weekly",
+                "label": "Synthetic weekly",
+                "scope": "weekly",
+                "scopeTarget": "synthetic-model",
+                "usedPercent": 25.5,
+                "remainingPercent": 74.5,
+                "resetsAt": 1740100000,
+                "resetAtText": "Synthetic reset",
+                "windowDurationMins": 10080
+              }
+            ],
+            "blockedUntil": 1740000300,
+            "blockedUntilDeclared": true,
+            "held": {
+              "since": 1740000000,
+              "kind": "terms_acceptance",
+              "detail": "Synthetic hold"
+            },
+            "capturedAt": 1740000100,
+            "windowsCapturedAt": 1740000050
+          },
+          "auth": {
+            "type": "claude_profile",
+            "oauth": "{\"accessToken\":\"synthetic-claude-access\",\"refreshToken\":\"synthetic-claude-refresh\",\"expiresAt\":1900000000000,\"refreshTokenExpiresAt\":1901000000000,\"scopes\":[\"user:profile\",\"user:inference\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"default_claude_max_5x\",\"cairn_refresh_generation\":5,\"cairn_published_at\":1735689600000,\"cairn_refresh_expiry_source\":\"provider\"}"
+          }
+        },
+        {
+          "id": "acc_fixture_claude-keyless",
+          "label": "Signed-out Claude profile",
+          "apiProvider": "anthropic",
+          "source": "configured",
+          "sortOrder": 2,
+          "createdAt": 1735689601,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "claude_profile"
+          }
+        },
+        {
+          "id": "acc_fixture_claude-key",
+          "label": "Claude API key",
+          "apiProvider": "anthropic",
+          "source": "configured",
+          "sortOrder": 3,
+          "createdAt": 1735689602,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "api_key",
+            "value": "synthetic-claude-api-key"
+          }
+        },
+        {
+          "id": "acc_fixture_codex",
+          "label": "Codex subscription",
+          "apiProvider": "openai",
+          "source": "configured",
+          "sortOrder": 4,
+          "createdAt": 1735689603,
+          "lastUsedAt": 1740000100,
+          "projectId": "project-synthetic",
+          "email": "codex@example.invalid",
+          "plan": "plus",
+          "planChoice": "plus",
+          "health": {
+            "windows": [],
+            "capturedAt": 1740000200
+          },
+          "auth": {
+            "type": "oauth_token",
+            "value": "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImNvZGV4QGV4YW1wbGUuaW52YWxpZCIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMifX0.synthetic-invalid-signature\",\"access_token\":\"eyJhbGciOiJub25lIn0.eyJleHAiOjE5MDAwMDAwMDB9.synthetic-invalid-signature\",\"refresh_token\":\"synthetic-codex-refresh\",\"account_id\":\"synthetic-chatgpt-account\"},\"last_refresh\":\"2025-01-01T00:00:00Z\",\"cairn_refresh_generation\":7}"
+          }
+        },
+        {
+          "id": "acc_fixture_github",
+          "label": "GitHub token",
+          "apiProvider": "github",
+          "source": "server",
+          "sortOrder": 5,
+          "createdAt": 1735689604,
+          "lastUsedAt": 1740000200,
+          "auth": {
+            "type": "api_key",
+            "value": "synthetic-github-token"
+          }
+        },
+        {
+          "id": "acc_fixture_relay",
+          "label": "Actual relay",
+          "apiProvider": "actual",
+          "source": "configured",
+          "sortOrder": 6,
+          "createdAt": 1735689605,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "actual_target",
+            "kind": "relay",
+            "baseUrl": "https://relay.example.invalid",
+            "apiKey": "synthetic-actual-relay-key",
+            "clusterId": "synthetic-cluster"
+          }
+        },
+        {
+          "id": "acc_fixture_local",
+          "label": "Actual local",
+          "apiProvider": "actual",
+          "source": "configured",
+          "sortOrder": 7,
+          "createdAt": 1735689606,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "actual_target",
+            "kind": "local",
+            "baseUrl": "http://127.0.0.1:8765"
+          }
+        },
+        {
+          "id": "acc_fixture_custom",
+          "label": "Custom chat",
+          "apiProvider": "custom",
+          "source": "configured",
+          "sortOrder": 8,
+          "createdAt": 1735689607,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "custom_endpoint",
+            "baseUrl": "https://custom.example.invalid/v1/chat/completions",
+            "protocol": "openai-chat",
+            "apiKey": "synthetic-custom-key",
+            "headers": [
+              {
+                "name": "x-z-fixture",
+                "value": "synthetic-first-header"
+              },
+              {
+                "name": "x-a-fixture",
+                "value": "synthetic: second \"quoted\" header"
+              }
+            ],
+            "models": {
+              "mode": "explicit",
+              "ids": [
+                "synthetic-chat-b",
+                "synthetic-chat-a"
+              ]
+            },
+            "sampling": {
+              "repetition_penalty": 1.1,
+              "temperature": 0.4,
+              "top_p": 0.8,
+              "top_k": 27
+            },
+            "maxOutputTokens": 24576,
+            "embeddings": [
+              {
+                "id": "synthetic-embed",
+                "dims": 768,
+                "widths": "nativeOnly"
+              }
+            ]
+          }
+        },
+        {
+          "id": "acc_fixture_custom-keyless",
+          "label": "Keyless custom images",
+          "apiProvider": "custom",
+          "source": "configured",
+          "sortOrder": 9,
+          "createdAt": 1735689608,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "custom_endpoint",
+            "baseUrl": "https://images.example.invalid/v1/images/generations",
+            "protocol": "openai-images",
+            "models": {
+              "mode": "discover"
+            },
+            "maxOutputTokens": 32768,
+            "images": {
+              "maxCount": 2,
+              "shape": {
+                "auto": true,
+                "pixels": {
+                  "rule": "sizes",
+                  "sizes": [
+                    "1024x1024",
+                    "1024x1536"
+                  ]
+                },
+                "aspect": [
+                  "1:1",
+                  "2:3"
+                ],
+                "orientation": {
+                  "support": "unsupported"
+                }
+              },
+              "references": {
+                "max": 1,
+                "labels": {
+                  "support": "unsupported"
+                }
+              },
+              "edit": {
+                "base": {
+                  "support": "native"
+                },
+                "mask": {
+                  "support": "unsupported"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "acc_fixture_ollama",
+          "label": "Keyless base URL",
+          "apiProvider": "ollama",
+          "source": "configured",
+          "sortOrder": 10,
+          "createdAt": 1735689609,
+          "lastUsedAt": null,
+          "auth": {
+            "type": "base_url",
+            "url": "http://127.0.0.1:11434"
+          }
+        },
+        {
+          "id": "acc_fixture_agy",
+          "label": "Foreign Antigravity",
+          "apiProvider": "agy",
+          "source": "configured",
+          "sortOrder": 11,
+          "createdAt": 1735689610,
+          "lastUsedAt": 1740000300,
+          "email": "agy@example.invalid",
+          "plan": "ultra",
+          "auth": {
+            "type": "agy_profile",
+            "hostId": "synthetic-foreign-agy-machine"
+          }
+        }
+      ],
+      "projectOverrides": {
+        "project-synthetic": {
+          "anthropicAccountId": "acc_fixture_claude",
+          "openaiAccountId": "acc_fixture_codex",
+          "agyAccountId": "acc_fixture_agy",
+          "githubAccountId": "acc_fixture_github",
+          "gitIdentityId": "gi_fixture",
+          "gitName": "Synthetic project Git",
+          "gitEmail": "project-git@example.invalid"
+        }
+      },
+      "retiredLogins": [
+        {
+          "label": "Synthetic retired login",
+          "authType": "local_cli",
+          "retiredAt": 1730000000
+        }
+      ]
+    }
+  }
+}

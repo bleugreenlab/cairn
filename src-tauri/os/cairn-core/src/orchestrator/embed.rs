@@ -23,13 +23,12 @@ use super::{resolve_embed_token, Orchestrator};
 use crate::backends::custom::CustomProviderConfig;
 use crate::backends::launch::admit_route;
 use crate::backends::Admitted;
-use crate::credentials::{ApiProvider, ProviderAuth};
 use cairn_embeddings::embedder::{Corpus, EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
 use cairn_embeddings::{Embed, EmbedSpace, Trigger};
 
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(8);
 
-const QUERY_ROUTE_TTL: Duration = Duration::from_secs(300);
+const QUERY_PLAN_TTL: Duration = Duration::from_secs(300);
 
 struct Resolved<R> {
     ttl: Duration,
@@ -96,10 +95,11 @@ struct WorkspaceOffer {
     space: EmbedSpace,
 }
 
-pub(crate) struct QueryRoute {
-    route: EmbedRoute,
-    sent: String,
-    label: String,
+// WHY: this outlives the request, and a route carries its provider's authorization headers, so the
+// route is resolved for each send and never kept here.
+pub(crate) struct QueryPlan {
+    offer: SelectedOffer,
+    admitted: Admitted,
     capabilities: EmbeddingCapabilities,
 }
 
@@ -107,7 +107,7 @@ pub(crate) struct EmbedCaches {
     active: Mutex<Option<WorkspaceOffer>>,
     activation_error: Mutex<Option<(u64, String)>>,
     probes: Mutex<std::collections::HashMap<u64, bool>>,
-    query_route: Resolved<QueryRoute>,
+    query_plan: Resolved<QueryPlan>,
 }
 
 struct PendingWorkspaceProbe<'a> {
@@ -139,7 +139,7 @@ impl Default for EmbedCaches {
             active: Mutex::default(),
             activation_error: Mutex::default(),
             probes: Mutex::default(),
-            query_route: Resolved::new(QUERY_ROUTE_TTL),
+            query_plan: Resolved::new(QUERY_PLAN_TTL),
         }
     }
 }
@@ -702,8 +702,12 @@ impl Orchestrator {
         }) {
             space = held.clone();
         } else {
-            let route = self
-                .resolve_query_route(&exact, &request)
+            let plan = self.plan_query(&exact, &request);
+            let (plan, (route, sent)) = plan
+                .and_then(|plan| {
+                    let route = self.query_route(&plan)?;
+                    Ok((plan, route))
+                })
                 .map_err(|why| match why {
                     Once::NotReady(reason) => reason,
                     Once::Failed(error) => error.to_string(),
@@ -712,9 +716,9 @@ impl Orchestrator {
                 cairn_models::embed::embed_once(
                     self.models_runtime.complete.as_ref(),
                     EmbedCall {
-                        route: &route.route,
-                        model: &route.sent,
-                        capabilities: &route.capabilities,
+                        route: &route,
+                        model: &sent,
+                        capabilities: &plan.capabilities,
                         request,
                         timeout: ACTIVATION_TIMEOUT,
                         cancel: None,
@@ -911,23 +915,24 @@ impl Orchestrator {
         cancel: &AtomicBool,
     ) -> Result<Embeddings, Once> {
         let generation = self.embed_space.generation();
-        self.embed_caches.query_route.call(
+        self.embed_caches.query_plan.call(
             &format!("{generation}:{model}"),
-            || self.resolve_query_route(model, request),
-            |route| {
+            || self.plan_query(model, request),
+            |plan| {
+                let (route, sent) = self.query_route(plan)?;
                 cairn_models::embed::embed_once(
                     self.models_runtime.complete.as_ref(),
                     EmbedCall {
-                        route: &route.route,
-                        model: &route.sent,
-                        capabilities: &route.capabilities,
+                        route: &route,
+                        model: &sent,
+                        capabilities: &plan.capabilities,
                         request,
                         timeout: within,
                         cancel: Some(cancel),
                     },
                 )
                 .map(|mut embeddings| {
-                    embeddings.model = route.label.clone();
+                    embeddings.model = plan.offer.model.clone();
                     embeddings
                 })
                 .map_err(Once::Failed)
@@ -936,7 +941,7 @@ impl Orchestrator {
         )
     }
 
-    fn resolve_query_route(&self, model: &str, request: &EmbedRequest) -> Result<QueryRoute, Once> {
+    fn plan_query(&self, model: &str, request: &EmbedRequest) -> Result<QueryPlan, Once> {
         let scope = ModelScope::default();
         let unsupported = |why: String| Once::Failed(EmbedError::Unsupported(why));
         let catalog = self
@@ -953,23 +958,24 @@ impl Orchestrator {
             VerbKind::Embed,
         )
         .map_err(unsupported)?;
-        let (route, sent) = if offer.provider == crate::backends::inference::INFERENCE_BACKEND_KEY {
-            crate::backends::inference::embed_route_now(self, &offer.model)
-                .map_err(unsupported)?
-                .ok_or_else(|| Once::NotReady(format!("{} is not loaded", offer.model)))?
-        } else {
-            (
-                self.provider_embed_route(&scope, &offer, &admitted)
-                    .map_err(Once::Failed)?,
-                offer.model.clone(),
-            )
-        };
-        Ok(QueryRoute {
-            route,
-            sent,
-            label: offer.model,
+        Ok(QueryPlan {
+            offer,
+            admitted,
             capabilities,
         })
+    }
+
+    fn query_route(&self, plan: &QueryPlan) -> Result<(EmbedRoute, String), Once> {
+        let offer = &plan.offer;
+        if offer.provider == crate::backends::inference::INFERENCE_BACKEND_KEY {
+            return crate::backends::inference::embed_route_now(self, &offer.model)
+                .map_err(|why| Once::Failed(EmbedError::Unsupported(why)))?
+                .ok_or_else(|| Once::NotReady(format!("{} is not loaded", offer.model)));
+        }
+        let route = self
+            .provider_embed_route(&ModelScope::default(), offer, &plan.admitted)
+            .map_err(Once::Failed)?;
+        Ok((route, offer.model.clone()))
     }
 
     pub async fn embed(
@@ -1183,22 +1189,12 @@ impl Orchestrator {
             })
             .map(|known| known.serving_account_ids)
             .unwrap_or_default();
-        let store = self
-            .get_credential_store()
-            .ok_or_else(|| "has no identity store".to_string())?;
-        let hosts: Vec<(String, String)> = store
-            .accounts_for_provider(ApiProvider::Ollama, scope.project_id.as_deref())
-            .into_iter()
-            .filter_map(|account| match &account.auth {
-                ProviderAuth::BaseUrl { url } => Some((account.id.clone(), url.clone())),
-                _ => None,
-            })
-            .collect();
+        let hosts = crate::backends::ollama::ollama_hosts(self, scope.project_id.as_deref())?;
         let url = serving
             .iter()
-            .find_map(|id| hosts.iter().find(|(host, _)| host == id))
+            .find_map(|id| hosts.iter().find(|host| host.account_id == *id))
             .or_else(|| hosts.first())
-            .map(|(_, url)| url.clone())
+            .map(|host| host.url.clone())
             .ok_or_else(|| "has no host configured".to_string())?;
         Ok(openai::route_for(
             "ollama",
@@ -1207,6 +1203,85 @@ impl Orchestrator {
             None,
             &[],
         ))
+    }
+}
+
+#[cfg(test)]
+mod query_credential_tests {
+    use super::testing::{hub_reply, workspace_with_hub};
+    use super::*;
+    use cairn_models::interface::complete::{
+        Complete, CompletionCall, CompletionReply, CompletionWire,
+    };
+    use cairn_secret_store::{Expected, SlotValue};
+
+    #[derive(Default)]
+    struct Authorizations(Mutex<Vec<String>>);
+
+    impl Complete for Authorizations {
+        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let CompletionWire::Embeddings(endpoint) = call.wire else {
+                panic!("a hub embeds over the OpenAI wire");
+            };
+            let sent = endpoint
+                .headers
+                .iter()
+                .find(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.clone());
+            self.0.lock().unwrap().push(sent.unwrap_or_default());
+            Ok(CompletionReply::Embeddings(
+                serde_json::from_value(hub_reply(1)).unwrap(),
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_query_sends_the_key_its_slot_holds_now() {
+        let (mut orch, _, key) = workspace_with_hub(Vec::new()).await;
+        let sent = Arc::new(Authorizations::default());
+        orch.models_runtime.complete = sent.clone();
+        let ask = |orch: &Orchestrator| {
+            orch.embed_query_once(
+                &format!("{key}/qwen/qwen3-embedding-4b"),
+                &EmbedRequest {
+                    texts: vec!["what is cairn".into()],
+                    purpose: Purpose::Query,
+                    width: Width::Native,
+                },
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+            )
+        };
+        ask(&orch).unwrap();
+
+        let metadata = orch.provider_metadata().unwrap().unwrap();
+        let account = &metadata.accounts[0];
+        let (locator, label) = crate::credentials::provider_slot(account).unwrap();
+        let secrets = orch.provider_secret_backend().unwrap();
+        let held = secrets.lookup(&locator).unwrap().unwrap();
+        let rotated = secrets
+            .put(
+                account.api_provider.as_str(),
+                locator.clone(),
+                label,
+                SlotValue::single(
+                    crate::credentials::API_KEY_FIELD,
+                    zeroize::Zeroizing::new("sk-hub-replaced".into()),
+                ),
+                held.provenance,
+            )
+            .unwrap();
+        ask(&orch).unwrap();
+        assert_eq!(
+            *sent.0.lock().unwrap(),
+            ["Bearer sk-hub", "Bearer sk-hub-replaced"]
+        );
+
+        assert!(secrets
+            .remove_if(&locator, &Expected::from(&rotated))
+            .unwrap());
+        assert!(ask(&orch).is_err(), "an earlier key is not reused");
+        assert_eq!(sent.0.lock().unwrap().len(), 2);
     }
 }
 

@@ -82,19 +82,56 @@ fn database_source() -> Option<&'static dyn LegacySource> {
     None
 }
 
-// WHY: the database first, because the keychain can wait on a person and the database never does.
-pub(crate) fn sources() -> &'static [&'static dyn LegacySource] {
-    static SOURCES: std::sync::OnceLock<Vec<&'static dyn LegacySource>> =
+#[cfg(test)]
+pub(super) static TEST_PROVIDER: std::sync::OnceLock<crate::credentials::ProviderCredentialSource> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(super) static TEST_OTHER: std::sync::OnceLock<Box<dyn LegacySource>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(any(test, feature = "test-utils")))]
+pub(crate) fn provider() -> Option<&'static dyn LegacySource> {
+    static PROVIDER: std::sync::OnceLock<crate::credentials::ProviderCredentialSource> =
         std::sync::OnceLock::new();
-    SOURCES.get_or_init(|| {
-        let keychain = keychain().iter().flat_map(|keychain| {
-            [
-                &keychain.credentials as &'static dyn LegacySource,
-                &keychain.inference,
-            ]
-        });
-        database_source().into_iter().chain(keychain).collect()
-    })
+    Some(PROVIDER.get_or_init(|| {
+        crate::credentials::ProviderCredentialSource::new(
+            cairn_common::paths::cairn_home(),
+            Box::new(|| {
+                super::broker::store::from_this_machine(cairn_secret_store::Via::Migration)
+            }),
+        )
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn provider() -> Option<&'static dyn LegacySource> {
+    TEST_PROVIDER
+        .get()
+        .map(|source| source as &'static dyn LegacySource)
+}
+
+#[cfg(all(not(test), feature = "test-utils"))]
+pub(crate) fn provider() -> Option<&'static dyn LegacySource> {
+    None
+}
+
+// WHY: the database first, because the keychain can wait on a person and the database never does.
+pub(crate) fn others() -> impl Iterator<Item = &'static dyn LegacySource> {
+    let keychain = keychain().iter().flat_map(|keychain| {
+        [
+            &keychain.credentials as &'static dyn LegacySource,
+            &keychain.inference,
+        ]
+    });
+    let others = database_source().into_iter().chain(keychain);
+    #[cfg(test)]
+    let others = others.chain(TEST_OTHER.get().map(|source| &**source));
+    others
+}
+
+pub(crate) fn sources() -> Vec<&'static dyn LegacySource> {
+    provider().into_iter().chain(others()).collect()
 }
 
 pub(crate) fn left_behind(store: &SealedFileStore) -> Vec<String> {

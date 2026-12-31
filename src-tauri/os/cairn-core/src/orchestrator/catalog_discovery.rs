@@ -220,6 +220,11 @@ impl CatalogDiscovery {
         *self.timing.write().unwrap() = timing;
     }
 
+    #[cfg(test)]
+    pub(crate) fn misses_for_test(&self, provider: &str) -> usize {
+        self.slot(provider).state().misses
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn stub_for_test<D: Into<Discovered>>(
         &self,
@@ -458,30 +463,38 @@ impl Orchestrator {
             }
         }
         if let Some(account_id) = custom_account_id(provider) {
-            return match crate::backends::custom::CustomProviderConfig::resolve(
-                self, account_id, None,
+            return match crate::backends::custom::CustomProviderConfig::resolve_with_access(
+                self,
+                account_id,
+                None,
+                crate::credentials::CredentialAccess::NoPrompt,
             ) {
                 Ok(config) => crate::backends::custom::models::discover_blocking(&config),
                 Err(error) => (Vec::new(), Some(DiscoveryFailure::settled(error))),
             }
             .into();
         }
+        let previous = || {
+            self.stored_catalog(provider)
+                .map(|entry| entry.models)
+                .unwrap_or_default()
+        };
         match provider {
             "claude" => crate::backends::claude::discover_catalog_blocking(self),
             "codex" => return crate::backends::codex::discover_catalog_blocking(self, deadline),
             "ollama" => crate::backends::ollama::models::discover_catalog_blocking(self, deadline),
             crate::backends::actual::ACTUAL_BACKEND_KEY => {
-                crate::backends::actual::models::discover_catalog_blocking(self, deadline)
+                crate::backends::actual::models::discover_catalog_blocking(
+                    self,
+                    &previous(),
+                    deadline,
+                )
             }
             INFERENCE_BACKEND_KEY => {
                 crate::backends::inference::discover_catalog_blocking(self, deadline)
             }
             crate::backends::openrouter::OPENROUTER_BACKEND_KEY => {
-                let previous = self
-                    .stored_catalog(provider)
-                    .map(|entry| entry.models)
-                    .unwrap_or_default();
-                crate::backends::openrouter::discover_catalog_blocking(&previous, deadline)
+                crate::backends::openrouter::discover_catalog_blocking(&previous(), deadline)
             }
             crate::backends::opencode::OPENCODE_BACKEND_KEY => {
                 match crate::backends::opencode::models::discover_models_blocking(deadline) {
@@ -490,7 +503,7 @@ impl Orchestrator {
                 }
             }
             crate::backends::typesafe::TYPESAFE_BACKEND_KEY => {
-                crate::backends::typesafe::discover_catalog_blocking(self)
+                crate::backends::typesafe::discover_catalog_blocking(self, &previous())
             }
             _ => match backend_for_name(Some(provider)).discover_models() {
                 Ok(models) => (models, None),

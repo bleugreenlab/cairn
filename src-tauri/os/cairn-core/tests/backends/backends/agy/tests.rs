@@ -671,6 +671,8 @@ async fn open_time_provider_refused_arms_hold_after_prepared_turn_attachment() {
         prepared_turn: None,
         is_ephemeral_call: false,
         held_at_gate: false,
+        login_account: None,
+        credential_access: cairn_core::credentials::CredentialAccess::PromptAllowed,
     };
 
     let orch_clone = orch.clone();

@@ -1687,6 +1687,7 @@ impl tracing::Subscriber for AccountsTrace {
 
 #[tokio::test(flavor = "current_thread")]
 async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request() {
+    cairn_core::security::secret_store::open_for_test();
     let orch = fixture().await;
     let traces = AccountsTrace::default();
     let _subscriber = tracing::subscriber::set_default(traces.clone());
@@ -1767,7 +1768,9 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     )
     .await
     .is_err());
-    assert!(settings_change::account_draft_rows(&orch).is_empty());
+    assert!(settings_change::account_draft_rows(&orch)
+        .unwrap()
+        .is_empty());
 
     let stored = accepted(
         confirm_accounts_settings_change(
@@ -1783,15 +1786,11 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     )
     .unwrap();
     assert_eq!(stored.state, RequestState::Done);
-    let credentials = orch.get_credential_store().unwrap();
-    let account = credentials
-        .accounts
-        .iter()
-        .find(|account| account.label == "Routing")
-        .unwrap();
-    assert!(
-        matches!(&account.auth, cairn_core::credentials::ProviderAuth::ApiKey { value } if value == KEY)
-    );
+    let account = saved_account(&orch, "Routing");
+    assert_eq!(sealed_key(&account).as_deref(), Some(KEY));
+    for name in ["credentials.yaml", PROVIDER_METADATA] {
+        assert_secret_free(&std::fs::read(orch.config_dir.join(name)).unwrap());
+    }
     assert_secret_free(&serde_json::to_vec(&stored).unwrap());
 
     let add_google = json!([{"apiProvider": "google", "label": "Research", "auth": "api_key"}]);
@@ -1879,6 +1878,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     assert_secret_free(&serde_json::to_vec(&recovered.report).unwrap());
     assert_eq!(
         settings_change::account_draft_rows(&orch)
+            .unwrap()
             .iter()
             .filter(|account| account.label == "Interrupted")
             .count(),
@@ -1899,10 +1899,26 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     .unwrap()
     .unwrap()
     .request;
-    let credentials_path = orch.config_dir.join("credentials.yaml");
-    let saved_credentials = orch.config_dir.join("test-credentials-backup.yaml");
-    std::fs::rename(&credentials_path, &saved_credentials).unwrap();
-    std::fs::create_dir(&credentials_path).unwrap();
+    let metadata_path = orch.config_dir.join(PROVIDER_METADATA);
+    let saved_metadata = orch.config_dir.join("test-metadata-backup.yaml");
+    std::fs::rename(&metadata_path, &saved_metadata).unwrap();
+    std::fs::create_dir(&metadata_path).unwrap();
+    assert!(settings_change::account_draft_rows(&orch).is_err());
+    assert!(
+        settings_change::propose(
+            &orch,
+            &callback("run"),
+            cairn_uri::SettingsSection::Accounts,
+            &json!({
+                "wait": false,
+                "value": {"add": [{"apiProvider": "google", "label": "Blind", "auth": "api_key"}]}
+            }),
+            false,
+        )
+        .await
+        .is_err(),
+        "unreadable accounts must not be drafted against as if there were none"
+    );
     let refused = confirm_accounts_settings_change(
         &orch,
         &refused_draft.id,
@@ -1913,14 +1929,53 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
         vec![input(0)],
     )
     .await;
-    std::fs::remove_dir(&credentials_path).unwrap();
-    std::fs::rename(saved_credentials, credentials_path).unwrap();
-    assert_secret_free(refused.unwrap_err().as_bytes());
+    std::fs::remove_dir(&metadata_path).unwrap();
+    std::fs::rename(saved_metadata, metadata_path).unwrap();
+    let Ok(AcceptOutcome::Changed { summary, .. }) = &refused else {
+        panic!("a draft over unreadable accounts must not be claimed");
+    };
+    assert!(
+        summary.contains("Could not read provider account metadata"),
+        "{summary}"
+    );
+    assert_secret_free(&serde_json::to_vec(refused.as_ref().unwrap()).unwrap());
     let refused_request = require_request(&orch, &refused_draft.id).await.unwrap();
+    assert_eq!(refused_request.state, RequestState::Open);
+    assert!(refused_request.attempts.is_empty());
+
+    let unsealed_draft = settings_change::propose(
+        &orch,
+        &callback("run"),
+        cairn_uri::SettingsSection::Accounts,
+        &json!({
+            "wait": false,
+            "value": {"add": [{"apiProvider": "google", "label": "Not saved", "auth": "api_key"}]}
+        }),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    let damaged = cairn_core::security::secret_store::break_for_test();
+    let refused = confirm_accounts_settings_change(
+        &orch,
+        &unsealed_draft.id,
+        unsealed_draft.revision,
+        unsealed_draft.facts.as_ref().unwrap().version,
+        &principal,
+        &appearance,
+        vec![input(0)],
+    )
+    .await;
+    drop(damaged);
+    assert_secret_free(refused.unwrap_err().as_bytes());
+    let refused_request = require_request(&orch, &unsealed_draft.id).await.unwrap();
     let attempt = &refused_request.attempts[0];
     assert_eq!(attempt.outcome, Some(RequestAttemptOutcome::Failed));
     assert_secret_free(&serde_json::to_vec(attempt.report.as_ref().unwrap()).unwrap());
     assert!(!settings_change::account_draft_rows(&orch)
+        .unwrap()
         .iter()
         .any(|account| account.label == "Not saved"));
 
@@ -1961,6 +2016,7 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
         Err(error) => assert_secret_free(error.as_bytes()),
     }
     assert!(!settings_change::account_draft_rows(&orch)
+        .unwrap()
         .iter()
         .any(|account| account.label == "Stale"));
 
@@ -2011,6 +2067,180 @@ async fn accounts_confirmation_stores_the_key_without_putting_it_in_the_request(
     }
 }
 
+const PROVIDER_METADATA: &str = "provider-accounts.yaml";
+
+type SavedAccount = cairn_core::credentials::ProviderAccount<cairn_core::credentials::SecretRef>;
+
+fn saved_account(orch: &Orchestrator, label: &str) -> SavedAccount {
+    orch.provider_metadata()
+        .unwrap()
+        .unwrap()
+        .accounts
+        .iter()
+        .find(|account| account.label == label)
+        .unwrap()
+        .clone()
+}
+
+fn sealed_key(account: &SavedAccount) -> Option<String> {
+    let cairn_core::credentials::ProviderAuth::ApiKey { value } = &account.auth else {
+        panic!("{} has no API key", account.label);
+    };
+    cairn_core::credentials::account_secrets()
+        .unwrap()
+        .resolve(
+            value,
+            "api_key",
+            account.api_provider.as_str(),
+            &account.id,
+            "account draft test",
+        )
+        .unwrap()
+        .map(|key| key.expose().to_string())
+}
+
+fn add_key_account(
+    orch: &Orchestrator,
+    provider: cairn_core::credentials::ApiProvider,
+    label: &str,
+) -> SavedAccount {
+    orch.add_account(
+        provider,
+        label.into(),
+        cairn_core::credentials::ProviderAuth::ApiKey {
+            value: format!("synthetic-{label}"),
+        },
+        None,
+    )
+    .unwrap();
+    saved_account(orch, label)
+}
+
+async fn confirm_account_draft(
+    orch: &Orchestrator,
+    value: serde_json::Value,
+    keys: Vec<AccountKeyInput>,
+) -> (Result<AcceptOutcome, String>, OperatorRequest) {
+    let filed = settings_change::propose(
+        orch,
+        &callback("run"),
+        cairn_uri::SettingsSection::Accounts,
+        &json!({"wait": false, "value": value}),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    let (principal, appearance) = operator();
+    let outcome = confirm_accounts_settings_change(
+        orch,
+        &filed.id,
+        filed.revision,
+        filed.facts.as_ref().unwrap().version,
+        &principal,
+        &appearance,
+        keys,
+    )
+    .await;
+    (outcome, require_request(orch, &filed.id).await.unwrap())
+}
+
+#[tokio::test]
+async fn a_mixed_account_draft_applies_every_reviewed_change_together() {
+    use cairn_core::credentials::ApiProvider;
+
+    cairn_core::security::secret_store::open_for_test();
+    let orch = fixture().await;
+    let removed = add_key_account(&orch, ApiProvider::OpenRouter, "Removed");
+    let first = add_key_account(&orch, ApiProvider::OpenRouter, "First");
+    let second = add_key_account(&orch, ApiProvider::OpenRouter, "Second");
+    let renamed = add_key_account(&orch, ApiProvider::Anthropic, "Before");
+
+    let (outcome, _) = confirm_account_draft(
+        &orch,
+        json!({
+            "add": [{"apiProvider": "google", "label": "New", "auth": "api_key"}],
+            "update": [{"id": renamed.id, "label": "After"}],
+            "remove": [removed.id],
+            "order": {"provider": "openrouter", "ids": [second.id, first.id]},
+        }),
+        vec![AccountKeyInput {
+            add_index: 0,
+            key: zeroize::Zeroizing::new("synthetic-new".into()),
+        }],
+    )
+    .await;
+    assert_eq!(accepted(outcome).unwrap().state, RequestState::Done);
+
+    let rows = settings_change::account_draft_rows(&orch).unwrap();
+    let routed: Vec<_> = rows
+        .iter()
+        .filter(|row| row.api_provider == ApiProvider::OpenRouter)
+        .map(|row| row.label.as_str())
+        .collect();
+    assert_eq!(routed, ["Second", "First"]);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        sealed_key(&saved_account(&orch, "New")).as_deref(),
+        Some("synthetic-new")
+    );
+    assert_eq!(
+        sealed_key(&saved_account(&orch, "After")).as_deref(),
+        Some("synthetic-Before")
+    );
+    assert_eq!(sealed_key(&removed), None);
+}
+
+#[tokio::test]
+async fn a_removal_that_cannot_finish_is_inconclusive_and_adds_nothing() {
+    use cairn_core::credentials::{ApiProvider, ProviderAuth};
+    use cairn_models::subscription::testing::TempHomes;
+
+    cairn_core::security::secret_store::open_for_test();
+    let folder = tempfile::tempdir().unwrap();
+    let homes = Arc::new(TempHomes::new(folder.path()));
+    let (orch, _) = capturing_fixture_with_model_tools(homes.clone(), None).await;
+    let claude = orch
+        .add_account(
+            ApiProvider::Anthropic,
+            "Claude work".into(),
+            ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap();
+    let kept = add_key_account(&orch, ApiProvider::OpenRouter, "Kept");
+    std::fs::write(homes.home(&claude.id), "not a directory").unwrap();
+
+    let (outcome, request) = confirm_account_draft(
+        &orch,
+        json!({
+            "add": [{"apiProvider": "google", "label": "New", "auth": "api_key"}],
+            "remove": [kept.id, claude.id],
+        }),
+        vec![AccountKeyInput {
+            add_index: 0,
+            key: zeroize::Zeroizing::new("synthetic-new".into()),
+        }],
+    )
+    .await;
+    let error = outcome.unwrap_err();
+    assert!(error.contains("Claude work"), "{error}");
+    assert!(!error.contains("Kept"), "{error}");
+    assert_eq!(
+        request.attempts[0].outcome,
+        Some(RequestAttemptOutcome::Inconclusive)
+    );
+    let mut labels: Vec<_> = settings_change::account_draft_rows(&orch)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.label)
+        .collect();
+    labels.sort();
+    assert_eq!(labels, ["Claude work", "Kept"]);
+    assert_eq!(sealed_key(&kept).as_deref(), Some("synthetic-Kept"));
+}
+
 async fn accounts_after_sign_in(orch: &Orchestrator, id: &str) -> OperatorRequest {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -2028,6 +2258,7 @@ async fn accounts_after_sign_in(orch: &Orchestrator, id: &str) -> OperatorReques
 #[cfg(unix)]
 #[tokio::test]
 async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_in() {
+    cairn_core::security::secret_store::open_for_test();
     use cairn_core::internal::orchestrator::identity::fixture_codex_credentials;
     use cairn_models::managed::{
         codex::CODEX,
@@ -2174,7 +2405,9 @@ async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_i
                 "{error}"
             );
             assert!(codex.installed().is_none());
-            assert!(settings_change::account_draft_rows(&orch).is_empty());
+            assert!(settings_change::account_draft_rows(&orch)
+                .unwrap()
+                .is_empty());
             assert!(settings_change::pending_accounts_sign_in(&orch, &id)
                 .unwrap()
                 .is_none());
@@ -2211,7 +2444,7 @@ async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_i
             accounts_after_sign_in(&orch, &id).await.state,
             RequestState::Done
         );
-        let rows = settings_change::account_draft_rows(&orch);
+        let rows = settings_change::account_draft_rows(&orch).unwrap();
         assert_eq!(rows[0].id, account.id);
         assert_eq!(rows[0].label, "Codex work");
     }
@@ -2219,6 +2452,7 @@ async fn accounts_confirmation_enables_codex_and_waits_for_its_cli_before_sign_i
 
 #[tokio::test]
 async fn accounts_sign_in_waits_for_the_bound_provider_session() {
+    cairn_core::security::secret_store::open_for_test();
     use cairn_models::subscription::{testing::TempHomes, SubmitCodeResult};
 
     let folder = tempfile::tempdir().unwrap();
@@ -2287,7 +2521,9 @@ async fn accounts_sign_in_waits_for_the_bound_provider_session() {
             let report = reopened.report.unwrap();
             let error = report["evidence"]["error"].as_str().unwrap();
             assert!(error.contains("cancelled"), "{error}");
-            assert!(settings_change::account_draft_rows(&orch).is_empty());
+            assert!(settings_change::account_draft_rows(&orch)
+                .unwrap()
+                .is_empty());
         } else {
             let submitted = orch
                 .subscriptions()
@@ -2303,7 +2539,7 @@ async fn accounts_sign_in_waits_for_the_bound_provider_session() {
             };
             let finished = accounts_after_sign_in(&orch, &id).await;
             assert_eq!(finished.state, RequestState::Done);
-            let rows = settings_change::account_draft_rows(&orch);
+            let rows = settings_change::account_draft_rows(&orch).unwrap();
             assert_eq!(rows[0].id, account.id);
             assert_eq!(rows[0].label, "Reviewed work");
         }
@@ -7226,6 +7462,10 @@ mod secret_slot_supply {
         fn state(&self) -> cairn_secret_store::StoreState {
             self.inner.state()
         }
+        fn open_without_prompting(&self) -> Result<(), cairn_secret_store::Unavailable> {
+            self.gate()?;
+            self.inner.open_without_prompting()
+        }
         fn lookup(
             &self,
             locator: &cairn_secret_store::Locator,
@@ -7276,6 +7516,22 @@ mod secret_slot_supply {
             expected: &cairn_secret_store::Expected,
         ) -> Result<Option<cairn_secret_store::SlotMeta>, cairn_secret_store::StoreError> {
             self.inner.put_if(write, groups, expected)
+        }
+        fn ready_to_replace(
+            &self,
+            locator: &cairn_secret_store::Locator,
+            expected: &cairn_secret_store::Expected,
+        ) -> Result<bool, cairn_secret_store::StoreError> {
+            self.gate()?;
+            self.inner.ready_to_replace(locator, expected)
+        }
+        fn delete_if(
+            &self,
+            locator: &cairn_secret_store::Locator,
+            groups: &[&str],
+            expected: &cairn_secret_store::Expected,
+        ) -> Result<bool, cairn_secret_store::StoreError> {
+            self.inner.delete_if(locator, groups, expected)
         }
         fn unseal_slot(
             &self,

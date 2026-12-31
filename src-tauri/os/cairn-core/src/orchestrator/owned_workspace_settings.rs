@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::Orchestrator;
-use crate::credentials::CredentialStore;
+use crate::credentials::{CredentialStore, ProviderMetadata};
 
 pub struct WorkspacePreview {
     pub from_digest: String,
@@ -105,7 +105,7 @@ fn git_projection(identities: &[GitIdentity]) -> Value {
     json!({"identities": fields, "precedence": precedence})
 }
 
-fn git_references(store: &CredentialStore) -> BTreeMap<&str, &str> {
+fn git_references<S>(store: &CredentialStore<S>) -> BTreeMap<&str, &str> {
     store
         .project_overrides
         .iter()
@@ -123,37 +123,36 @@ fn git_references(store: &CredentialStore) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-fn git_baseline(store: &CredentialStore) -> Result<(Value, String), String> {
+fn git_baseline<S>(store: &CredentialStore<S>) -> Result<(Value, String), String> {
     let projection = git_projection(&store.git_identities);
     let dependency = json!([projection, git_references(store)]);
     safe(&dependency)?;
     Ok((projection, digest(&dependency)))
 }
 
-fn read_git_store(orch: &Orchestrator) -> Result<CredentialStore, String> {
-    crate::credentials::store::read_credential_snapshot(&orch.config_dir)
-        .map_err(|_| "Cannot read workspace Git identities".to_string())?
-        .or_else(|| orch.get_credential_store())
-        .map_or_else(|| Ok(empty_git_store(orch)), Ok)
+fn read_git_store(orch: &Orchestrator) -> Result<ProviderMetadata, String> {
+    Ok(orch
+        .provider_metadata()?
+        .unwrap_or_else(|| empty_git_store(orch)))
 }
 
-fn empty_git_store(orch: &Orchestrator) -> CredentialStore {
-    CredentialStore {
+fn empty_git_store(orch: &Orchestrator) -> ProviderMetadata {
+    ProviderMetadata::from(CredentialStore {
         user_id: format!("local-{}", uuid::Uuid::new_v4()),
         accounts: Vec::new(),
         git_identities: Vec::new(),
         project_overrides: Default::default(),
         retired_logins: Vec::new(),
         config_dir: orch.config_dir.clone(),
-    }
+    })
 }
 
 pub fn git_snapshot(orch: &Orchestrator) -> Result<(Value, String), String> {
-    git_baseline(&read_git_store(orch)?)
+    git_baseline(&read_git_store(orch)?.store)
 }
 
-fn git_candidate(
-    store: &CredentialStore,
+fn git_candidate<S>(
+    store: &CredentialStore<S>,
     value: &Value,
     expected: Option<&str>,
 ) -> Result<(WorkspacePreview, Vec<GitIdentity>), String> {
@@ -298,7 +297,7 @@ pub fn preview_git(
     value: &Value,
     expected: Option<&str>,
 ) -> Result<WorkspacePreview, String> {
-    git_candidate(&read_git_store(orch)?, value, expected).map(|(preview, _)| preview)
+    git_candidate(&read_git_store(orch)?.store, value, expected).map(|(preview, _)| preview)
 }
 
 pub fn apply_git(
@@ -307,10 +306,10 @@ pub fn apply_git(
     expected: &str,
     attribution: Value,
 ) -> Result<(), String> {
-    let changed = orch.credential_store_handle().update_if_changed(
-        || empty_git_store(orch),
+    let changed = orch.credential_store_handle().update_metadata(
+        || Ok(empty_git_store(orch)),
         |store| {
-            let (preview, next) = git_candidate(store, value, Some(expected))?;
+            let (preview, next) = git_candidate(&store.store, value, Some(expected))?;
             let changed = preview.before != preview.after;
             if changed {
                 store.git_identities = next;
@@ -711,7 +710,7 @@ mod tests {
 
     #[test]
     fn git_order_must_match_final_identities_and_updates_the_default() {
-        let store = CredentialStore {
+        let store: CredentialStore = CredentialStore {
             user_id: "test".into(),
             accounts: vec![],
             git_identities: ["a", "b"]

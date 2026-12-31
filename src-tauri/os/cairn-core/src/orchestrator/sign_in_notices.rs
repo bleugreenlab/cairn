@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use crate::credentials::sign_in::{utc, SIGN_IN_FINAL_WARNING_SECS, SIGN_IN_WARNING_SECS};
 use crate::credentials::{
-    AccountHoldKind, CredentialStore, CredentialStoreHandle, ProviderAccount, SignInExpirySource,
-    SignInStage,
+    AccountHoldKind, CredentialStoreHandle, ProviderAccount, ProviderMetadata, SignInExpiry,
+    SignInExpirySource, SignInStage,
 };
 use crate::notifications::{Hold, HoldSource};
 
@@ -25,7 +25,9 @@ impl SignInExpiryNotices {
     pub(crate) fn changed(&self, now: i64) -> bool {
         let current: Vec<String> = self
             .store
-            .get()
+            .metadata()
+            .ok()
+            .flatten()
             .map(|store| notices(&store, now))
             .unwrap_or_default()
             .into_iter()
@@ -49,13 +51,15 @@ impl HoldSource for SignInExpiryNotices {
 
     fn holds(&self, _project_id: &str) -> Vec<Hold> {
         self.store
-            .get()
+            .metadata()
+            .ok()
+            .flatten()
             .map(|store| notices(&store, chrono::Utc::now().timestamp()))
             .unwrap_or_default()
     }
 }
 
-fn provider_name(account: &ProviderAccount) -> &'static str {
+fn provider_name<S>(account: &ProviderAccount<S>) -> &'static str {
     match account.api_provider {
         crate::credentials::ApiProvider::Anthropic => "Claude",
         crate::credentials::ApiProvider::OpenAI => "ChatGPT",
@@ -77,15 +81,31 @@ pub fn time_left(now: i64, at: i64) -> String {
     }
 }
 
-pub(crate) fn notices(store: &CredentialStore, now: i64) -> Vec<Hold> {
-    store
+fn notices(metadata: &ProviderMetadata, now: i64) -> Vec<Hold> {
+    metadata
         .accounts
         .iter()
-        .filter_map(|account| notice(account, now))
+        .filter_map(|account| {
+            let expiry = metadata
+                .subscriptions
+                .get(&account.id)
+                .and_then(|subscription| subscription.sign_in_expiry);
+            notice(
+                account,
+                expiry,
+                metadata.holds_a_replaced_login(account),
+                now,
+            )
+        })
         .collect()
 }
 
-fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
+fn notice<S>(
+    account: &ProviderAccount<S>,
+    expiry: Option<SignInExpiry>,
+    replaced_login: bool,
+    now: i64,
+) -> Option<Hold> {
     let who = account.email.as_deref().unwrap_or(&account.label);
     let provider = provider_name(account);
     let source_uri = Some(format!("cairn://models/accounts/{}", account.id));
@@ -110,7 +130,7 @@ fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
         .health
         .as_ref()
         .and_then(|health| health.held.as_ref())
-        .filter(|held| held.kind == AccountHoldKind::SignInExpired)
+        .filter(|held| !replaced_login && held.kind == AccountHoldKind::SignInExpired)
     {
         return Some(hold(
             format!("{}:refused:{}", account.id, refused.since),
@@ -135,7 +155,7 @@ fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
             account.created_at,
         ));
     }
-    let expiry = account.sign_in_expiry()?;
+    let expiry = expiry?;
     let inferred = if expiry.source == SignInExpirySource::Inferred {
         " (inferred: the sign-in declared no deadline, so Cairn assumes 30 days)"
     } else {
@@ -179,7 +199,14 @@ fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
 mod tests {
     use super::*;
     use crate::credentials::sign_in::CLAUDE_REFRESH_EXPIRES_AT_FIELD;
-    use crate::credentials::{AccountHold, AccountSource, ApiProvider, ProviderAuth};
+    use crate::credentials::{
+        AccountHold, AccountSource, ApiProvider, CredentialStore, ProviderAuth,
+        SubscriptionMetadata,
+    };
+
+    fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
+        super::notice(account, account.sign_in_expiry(), false, now)
+    }
 
     const DAY: i64 = 24 * 60 * 60;
 
@@ -254,32 +281,48 @@ mod tests {
             }),
             ..Default::default()
         });
-        let notice = notice(&refused, 60).unwrap();
+        let refusal = notice(&refused, 60).unwrap();
         assert!(
-            notice.reason.contains("Refresh token expired"),
+            refusal.reason.contains("Refresh token expired"),
             "{}",
-            notice.reason
+            refusal.reason
         );
-        assert_eq!(notice.opened_at, 50);
-        assert!(super::notice(&account(None), 60).is_none());
+        assert_eq!(refusal.opened_at, 50);
+        assert!(notice(&account(None), 60).is_none());
     }
 
     #[test]
     fn a_change_is_reported_once() {
         let root = tempfile::tempdir().unwrap();
-        let mut store = CredentialStore {
+        let account = account(Some(10 * DAY));
+        let expiry = account.sign_in_expiry().unwrap();
+        let account = account
+            .try_map_secrets(|_, _| {
+                cairn_secret_store::SecretRef::parse(
+                    "secret-store/sl_0123456789abcdef0123456789abcdef",
+                )
+            })
+            .unwrap();
+        let mut metadata = ProviderMetadata::from(CredentialStore {
             user_id: "u".into(),
-            accounts: vec![account(Some(10 * DAY))],
+            accounts: vec![account],
             git_identities: Vec::new(),
             project_overrides: Default::default(),
             retired_logins: Vec::new(),
             config_dir: root.path().to_path_buf(),
-        };
-        store.config_dir = root.path().to_path_buf();
-        let notices = SignInExpiryNotices::new(CredentialStoreHandle::new(
-            root.path().to_path_buf(),
-            Some(store),
-        ));
+        });
+        metadata.subscriptions.insert(
+            "acc_d2db".into(),
+            SubscriptionMetadata {
+                sign_in_expiry: Some(expiry),
+                ..Default::default()
+            },
+        );
+        let store = CredentialStoreHandle::new(root.path().to_path_buf(), None);
+        store
+            .update_metadata(|| Ok(metadata), |_| Ok(((), true)))
+            .unwrap();
+        let notices = SignInExpiryNotices::new(store);
         assert!(!notices.changed(DAY), "nothing to announce yet");
         assert!(notices.changed(8 * DAY), "entered the window");
         assert!(!notices.changed(8 * DAY + 60));

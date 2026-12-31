@@ -1,3 +1,4 @@
+use cairn_models::accounts::CredentialAccess;
 use cairn_models::claude::feeds::ClaudeCredentialFeeds;
 
 use super::Orchestrator;
@@ -21,14 +22,16 @@ impl Orchestrator {
     }
 
     pub(crate) fn keep_codex_logins_alive(&self) {
-        let renewed = self.subscriptions().renew_codex_credentials(self);
+        let renewed = self
+            .subscriptions()
+            .renew_codex_credentials(self, CredentialAccess::NoPrompt);
         if !renewed.is_empty() {
             log::info!("Kept idle Codex logins alive: {}", renewed.join(", "));
         }
     }
 
     pub(crate) fn claude_credentials_published(&self) {
-        self.claude_feeds.published();
+        self.claude_feeds.published(self);
     }
 
     pub(crate) fn migrate_claude_homes(&self) {
@@ -43,6 +46,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cairn_models::accounts::{ApiProvider, ProviderAuth};
+    use cairn_models::claude::feeds::testing::SyntheticBroker;
     use cairn_models::claude::tokens::ClaudeOAuth;
     use cairn_models::interface::session::{SecretEnv, SessionControl, SessionInput};
     use cairn_models::subscription::testing::RotatingClaude;
@@ -101,7 +105,7 @@ mod tests {
         chrono::Utc::now().timestamp_millis()
     }
 
-    async fn orchestrator() -> (Orchestrator, String) {
+    async fn orchestrator(broker: &SyntheticBroker) -> (Orchestrator, String) {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -116,6 +120,7 @@ mod tests {
             crate::surface_testing::surface_ports(),
         )
         .subscriptions(Arc::new(RotatingClaude::default()))
+        .provider_secrets(Arc::new(broker.clone()))
         .build();
         let first = ClaudeOAuth::parse(
             &serde_json::json!({
@@ -146,7 +151,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_process_is_fed_while_its_handle_is_registered() {
-        let (orch, account) = orchestrator().await;
+        let (orch, account) = orchestrator(&SyntheticBroker::default()).await;
         let pushes = Pushes::default();
         let control: ControlHandle = Arc::new(Mutex::new(Some(Box::new(RecordingControl(
             pushes.clone(),
@@ -176,6 +181,23 @@ mod tests {
         orch.sweep_claude_credentials();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(pushed(&pushes), vec![2], "a removed process is not fed");
-        assert_eq!(ModelHost::store(&orch).durable().unwrap().accounts.len(), 1);
+        let metadata = ModelHost::store(&orch).metadata().unwrap().unwrap();
+        assert_eq!(metadata.accounts.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_process_sweep_never_asks_for_a_locked_store() {
+        let broker = SyntheticBroker::default();
+        let (orch, account) = orchestrator(&broker).await;
+        let _feed = orch
+            .claude_feeds()
+            .register(RUN, &account, 1, Arc::new(Mutex::new(None)));
+        broker.set_unavailable(true);
+
+        for _ in 0..3 {
+            orch.sweep_claude_credentials();
+            orch.keep_codex_logins_alive();
+        }
+        assert_eq!(broker.prompts(), 0);
     }
 }

@@ -6,39 +6,41 @@ use cairn_models::accounts::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserIdentity {
+#[serde(rename_all = "camelCase", bound(deserialize = "S: Deserialize<'de>"))]
+pub struct UserIdentity<S = String> {
     pub user_id: String,
     pub email: String,
     pub name: String,
-    pub claude_auth: Option<ClaudeAuth>,
-    pub codex_auth: Option<CodexAuth>,
-    pub github_token: Option<String>,
+    pub claude_auth: Option<ClaudeAuth<S>>,
+    pub codex_auth: Option<CodexAuth<S>>,
+    pub github_token: Option<S>,
 }
 
-pub trait CredentialStoreExt {
-    fn from_user_identity(identity: &UserIdentity) -> Self;
+pub type RuntimeIdentity = UserIdentity<SecretRef>;
+
+pub trait CredentialStoreExt<S = String> {
+    fn from_user_identity(identity: &UserIdentity<S>) -> Self;
     fn resolve_with_routed_account(
         &self,
         provider: RoutedProvider,
         project_id: Option<&str>,
         account_id: &str,
-    ) -> UserIdentity;
+    ) -> UserIdentity<S>;
     fn resolve_with_provider_account(
         &self,
         backend: &str,
         account_id: &str,
-    ) -> Option<UserIdentity>;
+    ) -> Option<UserIdentity<S>>;
     fn default_git_identity(&self) -> Option<&GitIdentity>;
     fn resolve(
         &self,
         project_id: Option<&str>,
         overrides: Option<&AccountOverrides>,
-    ) -> UserIdentity;
+    ) -> UserIdentity<S>;
 }
 
-impl CredentialStoreExt for CredentialStore {
-    fn from_user_identity(identity: &UserIdentity) -> Self {
+impl<S: Clone> CredentialStoreExt<S> for CredentialStore<S> {
+    fn from_user_identity(identity: &UserIdentity<S>) -> Self {
         let mut accounts = Vec::new();
         let now = chrono::Utc::now().timestamp();
 
@@ -63,10 +65,9 @@ impl CredentialStoreExt for CredentialStore {
                 health: None,
             });
         }
-        if let Some(auth) = &identity.codex_auth {
-            let provider_auth = match auth {
-                CodexAuth::ApiKey(v) => ProviderAuth::ApiKey { value: v.clone() },
-                CodexAuth::OAuthToken(v) => ProviderAuth::OAuthToken { value: v.clone() },
+        if let Some(CodexAuth::ApiKey(value)) = &identity.codex_auth {
+            let provider_auth = ProviderAuth::ApiKey {
+                value: value.clone(),
             };
             accounts.push(ProviderAccount {
                 id: format!("server_{}", uuid::Uuid::new_v4()),
@@ -124,7 +125,7 @@ impl CredentialStoreExt for CredentialStore {
         provider: RoutedProvider,
         project_id: Option<&str>,
         account_id: &str,
-    ) -> UserIdentity {
+    ) -> UserIdentity<S> {
         let mut overrides = project_id
             .and_then(|id| self.project_overrides.get(id).cloned())
             .unwrap_or_default();
@@ -140,7 +141,7 @@ impl CredentialStoreExt for CredentialStore {
         &self,
         backend: &str,
         account_id: &str,
-    ) -> Option<UserIdentity> {
+    ) -> Option<UserIdentity<S>> {
         let (provider, overrides) = match backend {
             "claude" => (
                 ApiProvider::Anthropic,
@@ -172,7 +173,7 @@ impl CredentialStoreExt for CredentialStore {
         &self,
         project_id: Option<&str>,
         overrides: Option<&AccountOverrides>,
-    ) -> UserIdentity {
+    ) -> UserIdentity<S> {
         let ProviderCredentials {
             claude_auth,
             codex_auth,
@@ -421,7 +422,7 @@ mod tests {
         let identity = store.resolve_with_routed_account(RoutedProvider::Codex, None, "second");
 
         assert!(
-            matches!(identity.codex_auth, Some(CodexAuth::OAuthToken(ref json)) if json == "second-auth-json"),
+            matches!(identity.codex_auth, Some(CodexAuth::ManagedLogin { ref account_id }) if account_id == "second"),
             "got {:?}",
             identity.codex_auth
         );
@@ -668,7 +669,7 @@ mod tests {
 
     #[test]
     fn default_git_identity_picks_min_sort_order() {
-        let store = CredentialStore {
+        let store: CredentialStore = CredentialStore {
             user_id: "test".to_string(),
             accounts: vec![],
             git_identities: vec![

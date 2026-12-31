@@ -29,7 +29,8 @@ use cairn_core::internal::backends::{
     CompletionRole, SessionStart,
 };
 use cairn_core::internal::orchestrator::models::testing::{
-    config, identity, seeded_orchestrator, InertHost, CLAUDE_KEY, CODEX_KEY, PROJECT_DOCTRINE,
+    credentialed_config, identity, seed_launch_credentials, seeded_orchestrator, InertHost,
+    CLAUDE_KEY, CODEX_KEY, PROJECT_DOCTRINE,
 };
 use cairn_core::internal::orchestrator::models::ModelRuntime;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -639,6 +640,7 @@ fn plan(key: &str) -> Plan {
 
 async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
     let mut orch = seeded_orchestrator().await;
+    seed_launch_credentials(&orch);
     orch.turn_end_tails.set_inline(true);
     orch.models_runtime = ModelRuntime {
         complete: Arc::new(RecordingComplete(recorder.clone())),
@@ -725,6 +727,7 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
     );
     let custom = orch
         .list_accounts(None)
+        .unwrap()
         .into_iter()
         .find(|account| account.label == "DGX Spark")
         .expect("the seeded custom provider")
@@ -944,7 +947,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
             let backend = backend_for_name(Some(key));
             let (launch_orch, launch_config, launch_key) = (
                 orch.clone(),
-                config(&run_id, &session_id, plan.model, false),
+                credentialed_config(&orch, &run_id, &session_id, plan.model, false),
                 key.clone(),
             );
             let refused = tokio::task::spawn_blocking(move || {
@@ -976,7 +979,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
         let backend = backend_for_name(Some(key));
         let (launch_orch, launch_config, launch_key) = (
             orch.clone(),
-            config(&run_id, &session_id, plan.model, false),
+            credentialed_config(&orch, &run_id, &session_id, plan.model, false),
             key.clone(),
         );
         tokio::task::spawn_blocking(move || {
@@ -1163,7 +1166,13 @@ async fn every_catalog_provider_launches_through_the_facet() {
     seed_run(&orch, "run-codex-call", "session-codex-call").await;
     let (call_orch, call_config) = (
         orch.clone(),
-        config("run-codex-call", "session-codex-call", "gpt-coverage", true),
+        credentialed_config(
+            &orch,
+            "run-codex-call",
+            "session-codex-call",
+            "gpt-coverage",
+            true,
+        ),
     );
     tokio::task::spawn_blocking(move || {
         launch::start_session(
@@ -1188,7 +1197,7 @@ async fn every_catalog_provider_launches_through_the_facet() {
     ] {
         let session = format!("session-{run}");
         seed_run(&orch, run, &session).await;
-        let mut held = config(run, &session, "gpt-coverage", ephemeral);
+        let mut held = credentialed_config(&orch, run, &session, "gpt-coverage", ephemeral);
         held.held_at_gate = true;
         let held_orch = orch.clone();
         tokio::task::spawn_blocking(move || {
@@ -1659,7 +1668,9 @@ fn terms_hold(
     orch: &Orchestrator,
     account_id: &str,
 ) -> Option<cairn_core::credentials::AccountHold> {
-    orch.get_credential_store()?
+    orch.provider_metadata()
+        .unwrap()?
+        .store
         .accounts
         .into_iter()
         .find(|account| account.id == account_id)?
@@ -2094,7 +2105,10 @@ async fn settled_run(
 
 async fn launch_claude(orch: &Orchestrator, run_id: &str, session_id: &str) {
     seed_run(orch, run_id, session_id).await;
-    let (launch_orch, launch_config) = (orch.clone(), config(run_id, session_id, "sonnet", false));
+    let (launch_orch, launch_config) = (
+        orch.clone(),
+        credentialed_config(orch, run_id, session_id, "sonnet", false),
+    );
     tokio::task::spawn_blocking(move || {
         launch::start_session(
             &launch_orch,
@@ -2491,7 +2505,7 @@ async fn claude_launch_never_installs_and_refuses_typed_after_a_digest_mismatch(
         async move {
             seed_claude_session(&orch, session_id).await;
             seed_run(&orch, run_id, session_id).await;
-            let launch_config = config(run_id, session_id, "sonnet", false);
+            let launch_config = credentialed_config(&orch, run_id, session_id, "sonnet", false);
             tokio::task::spawn_blocking(move || {
                 launch::start_session(
                     &orch,
@@ -2553,7 +2567,7 @@ async fn a_launch_stopped_while_its_cli_installs_never_spawns() {
     let launch = tokio::task::spawn_blocking({
         let (orch, config) = (
             orch.clone(),
-            config("run-stop", "sess-stop", "sonnet", false),
+            credentialed_config(&orch, "run-stop", "sess-stop", "sonnet", false),
         );
         move || {
             launch::start_session(
@@ -2780,7 +2794,7 @@ async fn installed_held_replacement(
 }
 
 async fn start_claude_run(orch: &Orchestrator, run: &str, session: &str, first_input: &str) {
-    let mut launch_config = config(run, session, "sonnet", false);
+    let mut launch_config = credentialed_config(orch, run, session, "sonnet", false);
     launch_config.prompt = first_input.to_string();
     launch_config.message_content = MessageContent::text(first_input);
     let launch_orch = orch.clone();
@@ -3012,9 +3026,10 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
             max_thinking_tokens: None,
             permissions: AgentPermissions::new(Fence::Allow),
             output_schema: None,
-            mcp: config(run, "unused", "sonnet", false).mcp,
-            mcp_bearer: config(run, "unused", "sonnet", false).mcp_bearer,
-            identity: Some(identity()),
+            mcp: credentialed_config(&orch, run, "unused", "sonnet", false).mcp,
+            mcp_bearer: credentialed_config(&orch, run, "unused", "sonnet", false).mcp_bearer,
+            identity: Some(identity(&orch)),
+            credential_access: cairn_core::credentials::CredentialAccess::PromptAllowed,
             one_shot_prompt: None,
             prompt_profile: Default::default(),
             system_prompt_content: None,

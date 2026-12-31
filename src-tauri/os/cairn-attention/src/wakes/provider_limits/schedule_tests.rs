@@ -23,6 +23,7 @@ fn hold() -> ProviderLimitHold {
         boundary_account_id: None,
         subject: None,
         resume_json: None,
+        login_account_id: None,
     }
 }
 

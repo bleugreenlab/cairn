@@ -2,11 +2,14 @@
 pub mod adapter;
 pub mod models;
 
+use crate::backends::session_login::{account_removed, refused_login, SessionLogin};
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
     CompletionShape, SessionConfig,
 };
-use crate::credentials::{ActualTargetKind, ApiProvider, ProviderAuth};
+use crate::credentials::{
+    ActualTargetKind, ApiProvider, CredentialAccess, LoginError, ProviderAuth, SecretRef,
+};
 use crate::orchestrator::Orchestrator;
 use cairn_models::types::catalog::DiscoveredModel;
 
@@ -22,7 +25,7 @@ pub struct ActualBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct Target {
+pub struct Target<K = String> {
     #[doc(hidden)]
     pub account_id: String,
     #[doc(hidden)]
@@ -32,9 +35,30 @@ pub struct Target {
     #[doc(hidden)]
     pub base_url: String,
     #[doc(hidden)]
-    pub api_key: Option<String>,
+    pub api_key: Option<K>,
     #[doc(hidden)]
     pub cluster_id: Option<String>,
+}
+
+impl<K> Target<K> {
+    fn from_auth(account_id: String, label: String, auth: ProviderAuth<K>) -> Option<Self> {
+        match auth {
+            ProviderAuth::ActualTarget {
+                kind,
+                base_url,
+                api_key,
+                cluster_id,
+            } => Some(Self {
+                account_id,
+                label,
+                kind,
+                base_url,
+                api_key,
+                cluster_id,
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl Target {
@@ -68,41 +92,64 @@ impl Target {
     }
 }
 
-pub(crate) fn targets_in_project(orch: &Orchestrator, project_id: Option<&str>) -> Vec<Target> {
-    let Some(store) = orch.get_credential_store() else {
-        return Vec::new();
+pub(crate) fn targets_in_project(
+    orch: &Orchestrator,
+    project_id: Option<&str>,
+) -> Result<Vec<Target<SecretRef>>, String> {
+    let Some(metadata) = orch.provider_metadata()? else {
+        return Ok(Vec::new());
     };
-    store
+    Ok(metadata
         .accounts_for_provider(ApiProvider::Actual, project_id)
         .into_iter()
-        .filter_map(|account| match &account.auth {
-            ProviderAuth::ActualTarget {
-                kind,
-                base_url,
-                api_key,
-                cluster_id,
-            } => Some(Target {
-                account_id: account.id.clone(),
-                label: account.label.clone(),
-                kind: *kind,
-                base_url: base_url.clone(),
-                api_key: api_key.clone(),
-                cluster_id: cluster_id.clone(),
-            }),
-            _ => None,
+        .filter_map(|account| {
+            Target::from_auth(
+                account.id.clone(),
+                account.label.clone(),
+                account.auth.clone(),
+            )
         })
-        .collect()
+        .collect())
+}
+
+pub(crate) fn resolve_target(
+    orch: &Orchestrator,
+    selected: &Target<SecretRef>,
+    access: CredentialAccess,
+) -> Result<Target, LoginError> {
+    let auth = crate::backends::custom::resolve_endpoint(
+        orch,
+        ApiProvider::Actual,
+        &selected.account_id,
+        "Actual request",
+        access,
+    )?
+    .try_map_secrets(|_, key| Ok::<_, LoginError>(key.expose().to_string()))?;
+    Target::from_auth(selected.account_id.clone(), selected.label.clone(), auth)
+        .ok_or_else(|| format!("{} is no longer an Actual target", selected.label).into())
+}
+
+fn target_named(
+    orch: &Orchestrator,
+    account_id: &str,
+    project_id: Option<&str>,
+) -> Result<Target<SecretRef>, LoginError> {
+    targets_in_project(orch, project_id)
+        .map_err(LoginError::Unavailable)?
+        .into_iter()
+        .find(|target| target.account_id == account_id)
+        .ok_or_else(|| account_removed(ACTUAL_BACKEND_NAME))
 }
 
 pub(crate) fn target_for_model(
     orch: &Orchestrator,
     model: &str,
     project_id: Option<&str>,
-) -> Result<Target, String> {
-    let targets = targets_in_project(orch, project_id);
+) -> Result<Target<SecretRef>, LoginError> {
+    let targets = targets_in_project(orch, project_id).map_err(LoginError::Unavailable)?;
     if targets.is_empty() {
         return Err("No Actual target configured. Add a local instance or a Private Relay target under Settings, Providers, Actual."
-            .to_string());
+            .into());
     }
     let serving = orch
         .get_model_catalog()
@@ -121,11 +168,15 @@ pub(crate) fn target_for_model(
              Actual targets that are not configured here; add that target, or refresh the \
              model list if the model has moved."
         )
+        .into()
     })
 }
 
 #[doc(hidden)]
-pub fn select_priority_target(targets: Vec<Target>, serving: Option<&[String]>) -> Option<Target> {
+pub fn select_priority_target<K>(
+    targets: Vec<Target<K>>,
+    serving: Option<&[String]>,
+) -> Option<Target<K>> {
     let Some(serving) = serving.filter(|ids| !ids.is_empty()) else {
         return targets.into_iter().next();
     };
@@ -165,7 +216,7 @@ impl AgentBackend for ActualBackend {
         orch: &Orchestrator,
         project_id: Option<&str>,
     ) -> Result<(), String> {
-        if targets_in_project(orch, project_id).is_empty() {
+        if targets_in_project(orch, project_id)?.is_empty() {
             return Err("needs a configured Actual instance or Private Relay target".to_string());
         }
         Ok(())
@@ -178,7 +229,8 @@ impl AgentBackend for ActualBackend {
         model: &str,
     ) -> Result<(), String> {
         self.response_completion_availability(orch, project_id)?;
-        target_for_model(orch, model, project_id).map(|_| ())
+        target_for_model(orch, model, project_id)?;
+        Ok(())
     }
 
     fn complete(
@@ -187,9 +239,16 @@ impl AgentBackend for ActualBackend {
         orch: &Orchestrator,
         _admitted: crate::backends::Admitted,
     ) -> Result<CompletionOutcome, CompletionFailure> {
-        let adapter =
-            adapter::ActualAdapter::new(orch, &request.model, request.project_id.as_deref())
-                .map_err(|_| CompletionError::BackendUnavailable)?;
+        let adapter = adapter::ActualAdapter::new(
+            orch,
+            &request.model,
+            request.project_id.as_deref(),
+            SessionLogin {
+                access: CredentialAccess::PromptAllowed,
+                account_id: None,
+            },
+        )
+        .map_err(|refusal| CompletionError::Upstream(refusal.error.into()))?;
         Ok(adapter.complete(orch.models_runtime().complete.as_ref(), request)?)
     }
 
@@ -208,7 +267,9 @@ impl AgentBackend for ActualBackend {
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_default();
-        let adapter = adapter::ActualAdapter::new(orch, &model, Some(&config.project_id))?;
+        let adapter =
+            adapter::ActualAdapter::new(orch, &model, Some(&config.project_id), config.login())
+                .map_err(|refusal| refused_login(orch, &config.run_id, refusal))?;
         crate::backends::http_loop::start_session(config, orch, adapter)
     }
 

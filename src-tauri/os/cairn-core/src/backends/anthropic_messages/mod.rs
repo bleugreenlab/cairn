@@ -4,6 +4,7 @@ pub(crate) mod http;
 pub(crate) use cairn_models::wire::anthropic_messages::wire;
 
 use crate::backends::http_loop::{Connection, WireAdapter};
+use crate::backends::session_login::{LoginRefusal, SessionLogin};
 use crate::backends::SessionConfig;
 use crate::orchestrator::Orchestrator;
 use cairn_models::turn::MessagesFamily;
@@ -15,7 +16,7 @@ pub struct AnthropicMessagesAdapter {
     pub(crate) backend_key: &'static str,
     pub(crate) backend_name: &'static str,
     pub(crate) default_model: &'static str,
-    pub(crate) connect: fn(&Orchestrator) -> Result<Connection, String>,
+    pub(crate) connect: fn(&Orchestrator, SessionLogin<'_>) -> Result<Connection, LoginRefusal>,
     pub(crate) endpoint: fn(&str) -> MessagesEndpoint,
     pub(crate) context_window: fn(&Orchestrator, &str) -> Option<i64>,
 }
@@ -35,8 +36,12 @@ impl WireAdapter for AnthropicMessagesAdapter {
         self.default_model
     }
 
-    fn connection(&self, orch: &Orchestrator) -> Result<Connection, String> {
-        (self.connect)(orch)
+    fn connection(
+        &self,
+        orch: &Orchestrator,
+        login: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
+        (self.connect)(orch, login)
     }
 
     fn family(&self, connection: &Connection) -> Result<MessagesFamily, String> {

@@ -119,7 +119,7 @@ pub fn model_capabilities(
     let catalog = orch.get_model_catalog();
     let mut backends = Vec::new();
     let enabled = orch.installed_providers();
-    let inventory = orch.provider_catalog();
+    let inventory = orch.provider_catalog().unwrap_or_default();
     for backend_name in enabled.iter().map(String::as_str) {
         let backend = backend_for_name(Some(backend_name));
         let provider = orch.catalog_provider(backend_name, project_id);

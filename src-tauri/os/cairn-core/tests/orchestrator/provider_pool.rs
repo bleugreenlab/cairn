@@ -14,12 +14,16 @@ use std::sync::Arc;
 
 #[test]
 fn holds_group_by_why_and_resume_only_on_a_printed_reset() {
+    let signed_out = hold_reason(Some("authentication_required"), None);
+    let limited = hold_reason(None, Some("codex/gpt"));
+    let waiting = cairn_attention::wakes::provider_limits::sign_in_wait("codex", None);
     let rows = [
-        (Some("authentication_required".to_string()), None),
-        (None, Some(200)),
-        (None, Some(100)),
-        (Some("authentication_required".to_string()), None),
-        (Some("tool_in_flight".to_string()), Some(50)),
+        (signed_out, None),
+        (limited, Some(200)),
+        (limited, Some(100)),
+        (signed_out, None),
+        (hold_reason(Some("tool_in_flight"), None), None),
+        (hold_reason(None, Some(&waiting.subject)), None),
     ];
     let holds = summarize_holds(&rows);
     assert_eq!(
@@ -40,11 +44,16 @@ fn holds_group_by_why_and_resume_only_on_a_printed_reset() {
                 jobs: 1,
                 resumes_at: None,
             },
+            ProviderHold {
+                reason: ProviderHoldReason::SignInsUnavailable,
+                jobs: 1,
+                resumes_at: None,
+            },
         ]
     );
     let mixed = summarize_holds(&[
-        (None, Some(100)),
-        (Some("undeclared_reset".to_string()), None),
+        (limited, Some(100)),
+        (hold_reason(Some("undeclared_reset"), None), None),
     ]);
     assert_eq!(mixed[0].resumes_at, None);
     assert!(summarize_holds(&[]).is_empty());
@@ -64,6 +73,7 @@ async fn test_orchestrator() -> Orchestrator {
         config_dir,
         cairn_core::surface_testing::surface_ports(),
     )
+    .provider_test_custody()
     .build()
 }
 

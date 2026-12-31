@@ -25,6 +25,7 @@ mod tests {
                 config_dir,
                 cairn_core::surface_testing::surface_ports(),
             )
+            .provider_test_custody()
             .build(),
         )
     }

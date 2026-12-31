@@ -345,7 +345,7 @@ fn try_launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) -> R
     let identity_override = launch.identity_override.clone().map(|metadata| {
         let mut identity = orch
             .resolve_identity_for_project(Some(&project_id), None)
-            .unwrap_or_else(|| cairn_core_base::identity::UserIdentity {
+            .unwrap_or_else(|| cairn_core_base::identity::RuntimeIdentity {
                 user_id: metadata.user_id.clone(),
                 email: metadata.email.clone(),
                 name: metadata.name.clone(),
@@ -416,6 +416,8 @@ impl Restored {
             launch_branch: launch.launch_branch,
             resume_json: launch.resume_json,
             initial_input_is_operator: launch.initial_input_is_operator,
+            credential_access: prepared_credential_access(launch.credential_prompt_allowed),
+            login_account: launch.login_account_id,
             job_id: launch.job_id,
             project_id,
             run_id,

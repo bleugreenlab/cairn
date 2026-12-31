@@ -120,7 +120,7 @@ fn usage_backend(account: &AccountInfo) -> Option<String> {
 }
 
 fn workspace_account(orch: &Orchestrator, id: &str) -> Result<AccountInfo, String> {
-    orch.list_accounts(None)
+    orch.list_accounts(None)?
         .into_iter()
         .find(|account| account.id == id)
         .ok_or_else(|| {

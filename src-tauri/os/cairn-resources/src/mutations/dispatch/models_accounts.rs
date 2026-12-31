@@ -11,7 +11,7 @@ use cairn_core::internal::orchestrator::usage_refresh::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_models::accounts::RoutedProvider;
+use cairn_models::accounts::{CredentialAccess, RoutedProvider};
 use cairn_models::subscription::{SignInStart, SignInTarget, SubmitCodeResult};
 use cairn_uri::CairnResource;
 
@@ -166,6 +166,14 @@ fn refreshed(what: &str, refreshes: &[UsageRefresh], read: &str) -> String {
     out
 }
 
+fn usage_access(request: &McpCallbackRequest) -> CredentialAccess {
+    if request.run_id.is_some() {
+        CredentialAccess::NoPrompt
+    } else {
+        CredentialAccess::PromptAllowed
+    }
+}
+
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -269,7 +277,11 @@ pub(super) async fn dispatch(
                 return Ok(Some(format!("Would re-measure every `{backend}` account now.")));
             }
             let refreshes = orch
-                .refresh_provider_usage(&backend, UsageRefreshTarget::Pool { project_id: None })
+                .refresh_provider_usage(
+                    &backend,
+                    UsageRefreshTarget::Pool { project_id: None },
+                    usage_access(request),
+                )
                 .await;
             if refreshes.is_empty() {
                 format!("`{backend}` has no account to measure. Accounts are listed at cairn://models/accounts.")
@@ -348,7 +360,11 @@ pub(super) async fn dispatch(
                 return Ok(Some(format!("Would re-measure account `{account_id}` now.")));
             }
             let refreshes = orch
-                .refresh_provider_usage(&backend, UsageRefreshTarget::Account(Some(&account_id)))
+                .refresh_provider_usage(
+                    &backend,
+                    UsageRefreshTarget::Account(Some(&account_id)),
+                    usage_access(request),
+                )
                 .await;
             refreshed(
                 &format!("account `{account_id}`"),

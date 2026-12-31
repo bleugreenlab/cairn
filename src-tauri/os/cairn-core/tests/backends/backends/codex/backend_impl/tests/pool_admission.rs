@@ -27,7 +27,8 @@ async fn launch_start(orch: &Orchestrator, config: SessionConfig) -> Result<(), 
 
 fn admit_slot(orch: &Orchestrator, config: &SessionConfig) -> (String, impl Sized) {
     let key = CodexBackend
-        .ordinary_placement(orch, config.identity.as_ref())
+        .ordinary_placement(orch, config.identity.as_ref(), PromptAllowed)
+        .unwrap()
         .and_then(|placement| placement.server_instance_key)
         .expect("the fixture's identity pools");
     let slot = orch.codex_pool.reserve_slot(&key);
@@ -225,7 +226,8 @@ async fn current_pool_key(orch: &Orchestrator) -> String {
         )
         .unwrap();
     CodexBackend
-        .ordinary_placement(orch, Some(&identity))
+        .ordinary_placement(orch, Some(&identity), PromptAllowed)
+        .unwrap()
         .unwrap()
         .server_instance_key
         .unwrap()
@@ -792,16 +794,10 @@ async fn a_resume_whose_thread_is_gone_starts_fresh_on_the_same_slot() {
         },
     )
     .await;
-    let auth = config
-        .identity
-        .as_ref()
-        .unwrap()
-        .codex_auth
-        .clone()
-        .unwrap();
+    let auth = pinned_auth(&orch).await;
     let (server, ticket, _) = {
         let orch = orch.clone();
-        tokio::task::spawn_blocking(move || acquire_shard(&orch, &auth, None))
+        tokio::task::spawn_blocking(move || acquire_shard(&orch, &auth, None, PromptAllowed))
             .await
             .unwrap()
             .unwrap()
@@ -1469,10 +1465,10 @@ async fn late_pool_drift_replaces_the_slot_and_holds_under_churn() {
         orch.run_bearers.mark_callback_socket_live();
         let old_key = current_pool_key(&orch).await;
         let old_server = {
+            let auth = pinned_auth(&orch).await;
             let orch = orch.clone();
             tokio::task::spawn_blocking(move || {
-                let auth = CodexAuth::OAuthToken(live_subscription());
-                let (server, ticket, _) = acquire_shard(&orch, &auth, None).unwrap();
+                let (server, ticket, _) = acquire_shard(&orch, &auth, None, PromptAllowed).unwrap();
                 drop(ticket);
                 server.id().to_string()
             })

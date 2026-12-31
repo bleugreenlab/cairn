@@ -62,7 +62,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
-test-utils = ["cairn-platform/test-utils"]
+test-utils = ["cairn-platform/test-utils", "cairn-credentials/test-utils"]
 # The real-binary Codex contract suite (tests/codex_contract). Only
 # `bun run codex:contract` enables it, so no ordinary test, lint, or
 # full-suite run builds or selects the target.

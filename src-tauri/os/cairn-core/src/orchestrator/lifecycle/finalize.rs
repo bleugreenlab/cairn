@@ -1544,9 +1544,12 @@ fn finalize_run_inner(
     if !claimed && orch.has_terminal_completion_claim(run_id) {
         return Ok(());
     }
-    let retry_terminal = run_exit_reason(orch, run_id)
+    let exit_reason = run_exit_reason(orch, run_id);
+    let retry_terminal = exit_reason
         .as_deref()
         .and_then(CodexRetryTerminal::from_exit_reason);
+    let session_waits =
+        exit_reason.as_deref() == Some(super::CODEX_POOLED_RESUME_DEFERRED_EXIT_REASON);
     let status = if retry_terminal.is_some() {
         RunStatus::Crashed
     } else {
@@ -1595,7 +1598,7 @@ fn finalize_run_inner(
     } else {
         false
     };
-    if provider_held {
+    if provider_held || session_waits {
         if !matches!(
             run_status(orch, run_id).as_deref(),
             Some("exited" | "crashed")

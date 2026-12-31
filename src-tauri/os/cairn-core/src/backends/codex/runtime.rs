@@ -753,7 +753,7 @@ pub(super) fn record_account_usage(
 ) {
     let account_id = oauth_state
         .and_then(|state| state.lock().ok())
-        .and_then(|guard| guard.cairn_account_id());
+        .map(|guard| guard.cairn_account_id().to_string());
     let Some(account_id) = account_id else {
         orch.store_provider_account_usage_snapshot(None, snapshot);
         return;
@@ -867,7 +867,12 @@ impl CodexHost for CodexReaderHost {
         let orch = &self.session.orch;
         client.reply(
             id_value,
-            token_request_reply(orch, orch.subscriptions(), self.oauth_state.as_ref()),
+            token_request_reply(
+                orch,
+                orch.subscriptions(),
+                self.oauth_state.as_ref(),
+                crate::credentials::CredentialAccess::PromptAllowed,
+            ),
         )
     }
     fn capture_output(&self, value: Value) {

@@ -100,7 +100,7 @@ fn backend_for_session(
 pub struct RoutedSelection {
     pub(crate) account_id: Option<String>,
     #[doc(hidden)]
-    pub identity: cairn_core_base::identity::UserIdentity,
+    pub identity: cairn_core_base::identity::RuntimeIdentity,
     subscription: bool,
 }
 
@@ -148,7 +148,7 @@ impl AccountPolicy {
         project_id: Option<&str>,
         snapshot_account: Option<&str>,
     ) -> Self {
-        let store = orch.get_credential_store();
+        let store = orch.provider_metadata().ok().flatten();
         let project_account = store
             .as_ref()
             .and_then(|store| store.routed_project_override(provider, project_id))
@@ -242,7 +242,7 @@ fn provider_name(provider: crate::credentials::RoutedProvider) -> &'static str {
 }
 
 pub(crate) fn provider_has_no_account_in_scope(
-    store: Option<&crate::credentials::CredentialStore>,
+    store: Option<&crate::credentials::ProviderMetadata>,
     provider: crate::credentials::RoutedProvider,
     project_id: Option<&str>,
     explicit_account: Option<&str>,
@@ -264,6 +264,21 @@ pub(crate) fn provider_has_no_account_in_scope(
             .all(|account| account.cause == Some(crate::credentials::RejectionCause::OutOfScope))
 }
 
+pub(crate) fn unreadable_accounts(
+    orch: &Orchestrator,
+    provider: crate::credentials::RoutedProvider,
+    requested_model: Option<&str>,
+) -> Option<RouteRefusal> {
+    let reason = orch.provider_metadata().err()?;
+    log::warn!(
+        "{} routing waits: provider accounts cannot be read: {reason}",
+        provider.backend()
+    );
+    Some(RouteRefusal::NoSupply(
+        cairn_attention::wakes::provider_limits::sign_in_wait(provider.backend(), requested_model),
+    ))
+}
+
 #[doc(hidden)]
 pub fn routing_refusal(
     orch: &Orchestrator,
@@ -274,6 +289,9 @@ pub fn routing_refusal(
     text: String,
 ) -> RouteRefusal {
     use crate::credentials::{RejectionCause, RoutedAvailability};
+    if let Some(wait) = unreadable_accounts(orch, provider, requested_model) {
+        return wait;
+    }
     if provider == crate::credentials::RoutedProvider::Agy {
         let now = chrono::Utc::now().timestamp();
         let (retry_at, retry_account) = match orch.routed_availability(
@@ -293,7 +311,7 @@ pub fn routing_refusal(
             retry_account,
         });
     }
-    let store = orch.get_credential_store();
+    let store = orch.provider_metadata().ok().flatten();
     let subject = format!(
         "{}/{}",
         provider.backend(),
@@ -430,7 +448,7 @@ fn no_credential_cure(provider: crate::credentials::RoutedProvider) -> &'static 
 }
 
 enum SessionRoute {
-    Pinned(cairn_core_base::identity::UserIdentity),
+    Pinned(cairn_core_base::identity::RuntimeIdentity),
     Selected(RoutedSelection),
 }
 
@@ -498,7 +516,14 @@ pub(crate) fn resolve_agy_fork_identity(
     source_backend_id: &str,
     project_id: Option<&str>,
     requested_model: Option<&str>,
-) -> Result<Option<cairn_core_base::identity::UserIdentity>, RouteRefusal> {
+) -> Result<Option<cairn_core_base::identity::RuntimeIdentity>, RouteRefusal> {
+    if let Some(wait) = unreadable_accounts(
+        orch,
+        crate::credentials::RoutedProvider::Agy,
+        requested_model,
+    ) {
+        return Err(wait);
+    }
     let (session, parent) = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let session_id = session_id.to_string();
@@ -583,7 +608,7 @@ pub fn agy_residence(
     } else {
         AgyResidence::Wait
     };
-    let Some(mut store) = orch.get_credential_store() else {
+    let Some(mut store) = orch.provider_metadata()? else {
         return Ok(unmoved);
     };
     let lives_here = lives_here
@@ -647,7 +672,10 @@ pub fn resolve_routed_session_identity(
     project_id: Option<&str>,
     requested_model: Option<&str>,
     snapshot_account_id: Option<&str>,
-) -> Result<Option<cairn_core_base::identity::UserIdentity>, RouteRefusal> {
+) -> Result<Option<cairn_core_base::identity::RuntimeIdentity>, RouteRefusal> {
+    if let Some(wait) = unreadable_accounts(orch, provider, requested_model) {
+        return Err(wait);
+    }
     let session = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let session_id = session_id.to_string();
@@ -834,8 +862,8 @@ pub fn persist_routed_account_and_resolve_identity(
     requested_model: Option<&str>,
     observed_account_id: Option<String>,
     account_id: String,
-    identity: cairn_core_base::identity::UserIdentity,
-) -> Result<Option<cairn_core_base::identity::UserIdentity>, String> {
+    identity: cairn_core_base::identity::RuntimeIdentity,
+) -> Result<Option<cairn_core_base::identity::RuntimeIdentity>, String> {
     if observed_account_id.as_deref() != Some(account_id.as_str()) {
         cairn_core_base::storage::run_db_blocking({
             let db = orch.db.local.clone();
@@ -898,7 +926,7 @@ fn account_selection_diagnostic(
     let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot_override.as_deref());
     let effective_override = policy.explicit_id();
     let candidates = orch
-        .get_credential_store()
+        .provider_metadata()?
         .map(|store| {
             store.routed_account_diagnostics(
                 provider,
@@ -989,6 +1017,9 @@ pub fn resolve_routed_fallback(
     explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
 ) -> Result<RoutedSelection, RouteRefusal> {
+    if let Some(wait) = unreadable_accounts(orch, provider, requested_model) {
+        return Err(wait);
+    }
     let provider_name = provider_name(provider);
     let model_name = requested_model.unwrap_or("the requested model");
     let explicit_id = explicit.map(|explicit| explicit.id.as_str());
@@ -1011,7 +1042,7 @@ pub fn resolve_routed_fallback(
         ));
     }
 
-    let store = orch.get_credential_store();
+    let store = orch.provider_metadata().map_err(RouteRefusal::Refused)?;
     if let Some((account_id, identity)) = store.as_ref().and_then(|store| {
         let account = store.eligible_routed_api_key_fallback(
             provider,
@@ -3805,10 +3836,13 @@ pub fn start_agent_session(
     constrain_output_natively: bool,
     _is_job_level: bool,
     _execution_id: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     opening_author: cairn_models::interface::session::InputAuthor,
     prepared_launch_branch: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
+    credential_access: crate::credentials::CredentialAccess,
+    login_account: Option<String>,
 ) -> Result<(), String> {
+    orch.provider_metadata()?;
     log::debug!("start_agent_session: entered");
     let start_time = std::time::Instant::now();
     let session_id_for_timing = session_start.session_id().to_string();
@@ -4069,7 +4103,9 @@ pub fn start_agent_session(
         )?
     } else {
         let project_overrides = session_project_id.as_ref().and_then(|pid| {
-            orch.get_credential_store()
+            orch.provider_metadata()
+                .ok()
+                .flatten()
                 .and_then(|store| store.project_overrides.get(pid).cloned())
         });
         orch.resolve_identity_for_project(session_project_id.as_deref(), project_overrides.as_ref())
@@ -4215,6 +4251,8 @@ pub fn start_agent_session(
         prompt_profile,
         is_ephemeral_call: constrain_output_natively,
         held_at_gate,
+        credential_access,
+        login_account,
     };
 
     let mut event =

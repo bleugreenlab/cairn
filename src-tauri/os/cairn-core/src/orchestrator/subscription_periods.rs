@@ -1,19 +1,19 @@
 use std::sync::{Arc, Mutex};
 
 use cairn_analytics::subscriptions::{reconcile_periods, HeldSubscription};
-use cairn_models::accounts::{ApiProvider, CredentialStore, ProviderAuth};
+use cairn_models::accounts::{ApiProvider, ProviderAuth, ProviderMetadata};
 use cairn_models::types::subscription::{resolve, settle, SubscriptionProvider};
 
 use super::Orchestrator;
 
 pub(crate) type ReconciledSubscriptions = Arc<Mutex<Option<Vec<HeldSubscription>>>>;
 
-pub(crate) fn held_subscriptions(store: &CredentialStore) -> Vec<HeldSubscription> {
+pub(crate) fn held_subscriptions(store: &ProviderMetadata) -> Vec<HeldSubscription> {
     store
         .accounts
         .iter()
         .filter_map(|account| {
-            let plan = account.account_plan()?;
+            let plan = store.account_info(account).subscription().cloned()?;
             Some(HeldSubscription {
                 account_id: account.id.clone(),
                 account_label: account
@@ -41,30 +41,28 @@ impl Orchestrator {
         let Some(plan) = cairn_models::types::subscription::recognized_agy_plan(name) else {
             return;
         };
-        let Ok(mut guard) = self.credential_store.lock() else {
-            return;
-        };
-        let Some(mut store) = guard.as_ref().cloned() else {
-            return;
-        };
-        let Some(account) = store.accounts.iter_mut().find(|account| {
-            account.id == account_id
-                && account.api_provider == ApiProvider::Agy
-                && matches!(account.auth, ProviderAuth::AgyProfile { .. })
-        }) else {
-            return;
-        };
-        if account.plan.as_deref() == Some(plan) {
-            return;
+        match self.edit_provider_metadata(|metadata| {
+            let Some(account) = metadata.accounts.iter_mut().find(|account| {
+                account.id == account_id
+                    && account.api_provider == ApiProvider::Agy
+                    && matches!(account.auth, ProviderAuth::AgyProfile { .. })
+            }) else {
+                return Ok((false, false));
+            };
+            if account.plan.as_deref() == Some(plan) {
+                return Ok((false, false));
+            }
+            account.plan = Some(plan.into());
+            metadata.clear_stale_plan_choices();
+            Ok((true, true))
+        }) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                log::warn!("Could not persist Antigravity tier: {error}");
+                return;
+            }
         }
-        account.plan = Some(plan.into());
-        store.clear_stale_plan_choices();
-        if let Err(error) = self.credential_store.persist_locked(&mut store) {
-            log::warn!("Could not persist Antigravity tier: {error}");
-            return;
-        }
-        *guard = Some(store);
-        drop(guard);
         self.reconcile_subscription_periods();
         self.emit_config_changed();
     }
@@ -74,19 +72,16 @@ impl Orchestrator {
             return;
         };
         let now = chrono::Utc::now().timestamp();
-        let mut held = {
-            let Ok(mut guard) = self.credential_store.lock() else {
+        let mut held = match self.edit_provider_metadata(|metadata| {
+            let changed = metadata.clear_stale_plan_choices();
+            Ok((held_subscriptions(metadata), changed))
+        }) {
+            Ok(held) => held,
+            Err(error) => {
+                log::warn!(
+                    "Provider subscriptions are unavailable for billing reconciliation: {error}"
+                );
                 return;
-            };
-            if let Some(store) = guard.as_mut() {
-                if store.clear_stale_plan_choices() {
-                    if let Err(error) = self.credential_store.persist_locked(store) {
-                        log::warn!("Could not drop stale plan choices: {error}");
-                    }
-                }
-                held_subscriptions(store)
-            } else {
-                Vec::new()
             }
         };
         let dedicated_billing = held.iter().any(|account| account.provider == "agy");
@@ -211,22 +206,20 @@ mod tests {
         orch.reconcile_subscription_periods();
         assert_eq!(plan_periods(&local).await.unwrap(), original);
 
-        let mut store = CredentialStore {
-            user_id: "agy-billing-test".into(),
-            accounts: Vec::new(),
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir,
-        };
         let first = "acc_00000000-0000-4000-8000-000000000001";
         let second = "acc_00000000-0000-4000-8000-000000000002";
         for (id, email) in [(first, "one@example.com"), (second, "two@example.com")] {
-            store
-                .register_agy_profile(id.into(), email, Some("Google OAuth".into()), 100)
-                .unwrap();
+            orch.edit_provider_metadata(|metadata| {
+                metadata.register_agy_profile(
+                    id.into(),
+                    email,
+                    Some("Google OAuth".into()),
+                    100,
+                )?;
+                Ok(((), true))
+            })
+            .unwrap();
         }
-        ModelHost::store(&orch).save(store).unwrap();
         ModelHost::credentials_published(&orch);
         assert_eq!(plan_periods(&local).await.unwrap(), original);
 
@@ -257,12 +250,11 @@ mod tests {
             period.account_id == second && period.plan_key.as_deref() == Some("pro")
         }));
 
-        ModelHost::store(&orch)
-            .update(|store| {
-                store.accounts.clear();
-                Ok(())
-            })
-            .unwrap();
+        orch.edit_provider_metadata(|metadata| {
+            metadata.accounts.clear();
+            Ok(((), true))
+        })
+        .unwrap();
         ModelHost::credentials_published(&orch);
         *orch.reconciled_subscriptions.lock().unwrap() = None;
         orch.reconcile_subscription_periods();
@@ -286,36 +278,35 @@ mod tests {
         let orch = OrchestratorBuilder::new(
             Arc::new(DbState::new(local.clone(), search)),
             Arc::new(TestServicesBuilder::new().build()),
-            config_dir.clone(),
+            config_dir,
             crate::surface_testing::surface_ports(),
         )
+        .provider_test_custody()
         .build();
         let created_at = chrono::Utc::now().timestamp() - 86_400;
-        let mut store = CredentialStore {
-            user_id: "subscription-history-test".into(),
-            accounts: Vec::new(),
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir,
-        };
-        let account = store.add_account(
+        let mut account = Orchestrator::new_account(
             ApiProvider::Anthropic,
             "Claude subscription".into(),
             ProviderAuth::ClaudeProfile {
-                oauth: Some(
-                    serde_json::json!({
-                        "accessToken": "fixture-access-token",
-                        "subscriptionType": "max",
-                        "rateLimitTier": "default_claude_max_5x",
-                    })
-                    .to_string(),
-                ),
+                oauth: Some(serde_json::json!({"accessToken": "fixture-access-token"}).to_string()),
             },
             None,
-            created_at,
         );
-        ModelHost::store(&orch).save(store).unwrap();
+        account.created_at = created_at;
+        account.plan = Some("max".into());
+        orch.seed_provider_accounts(vec![account.clone()]).unwrap();
+        let record_tier = |tier: &str| {
+            orch.edit_provider_metadata(|metadata| {
+                metadata
+                    .subscriptions
+                    .entry(account.id.clone())
+                    .or_default()
+                    .rate_limit_tier = Some(tier.into());
+                Ok(((), true))
+            })
+            .unwrap();
+        };
+        record_tier("default_claude_max_5x");
         ModelHost::credentials_published(&orch);
         let initial = plan_periods(&local).await.unwrap();
         assert_eq!(
@@ -331,27 +322,7 @@ mod tests {
             }]
         );
 
-        let update_metadata = || {
-            ModelHost::store(&orch)
-                .update(|store| {
-                    let account = store
-                        .accounts
-                        .iter_mut()
-                        .find(|stored| stored.id == account.id)
-                        .unwrap();
-                    let ProviderAuth::ClaudeProfile { oauth: Some(oauth) } = &mut account.auth
-                    else {
-                        panic!("expected stored Claude OAuth");
-                    };
-                    let mut metadata: serde_json::Value = serde_json::from_str(oauth).unwrap();
-                    metadata["subscriptionType"] = "max".into();
-                    metadata["rateLimitTier"] = "default_claude_max_20x".into();
-                    *oauth = metadata.to_string();
-                    Ok(())
-                })
-                .unwrap();
-        };
-        update_metadata();
+        record_tier("default_claude_max_20x");
         assert_eq!(plan_periods(&local).await.unwrap(), initial);
         let before_publication = chrono::Utc::now().timestamp();
         ModelHost::credentials_published(&orch);
@@ -375,7 +346,7 @@ mod tests {
             }
         );
 
-        update_metadata();
+        record_tier("default_claude_max_20x");
         ModelHost::credentials_published(&orch);
         ModelHost::credentials_published(&orch);
         assert_eq!(plan_periods(&local).await.unwrap(), periods);

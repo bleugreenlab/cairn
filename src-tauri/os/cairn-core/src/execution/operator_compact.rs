@@ -248,7 +248,7 @@ pub enum CompactResult {
 pub fn compact_job(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     consent: ColdCompact,
 ) -> Result<CompactResult, String> {
     compact_job_attributed(orch, job_id, identity_override, consent, None)
@@ -257,7 +257,7 @@ pub fn compact_job(
 pub fn compact_job_attributed(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     consent: ColdCompact,
     remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
 ) -> Result<CompactResult, String> {

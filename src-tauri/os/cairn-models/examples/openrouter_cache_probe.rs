@@ -1,4 +1,3 @@
-use cairn_models::accounts::{store::load_credential_store, ApiProvider, ProviderAuth};
 use cairn_models::complete::HttpComplete;
 use cairn_models::interface::complete::{Complete, CompletionCall, CompletionWire};
 use cairn_models::turn::{ChatFamily, FamilyTurn, ToolDispatch, TurnEffects};
@@ -51,25 +50,8 @@ fn prompt(kind: &str, nonce: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = match std::env::var("OPENROUTER_API_KEY") {
-        Ok(key) => key,
-        Err(_) => {
-            let dir = std::env::args()
-                .nth(1)
-                .ok_or("set OPENROUTER_API_KEY or pass the credential config directory")?;
-            let store =
-                load_credential_store(std::path::Path::new(&dir))?.ok_or("no credential store")?;
-            store
-                .accounts_for_provider(ApiProvider::OpenRouter, None)
-                .into_iter()
-                .find(|account| account.serves_backend("openrouter"))
-                .and_then(|account| match &account.auth {
-                    ProviderAuth::ApiKey { value } => Some(value.clone()),
-                    _ => None,
-                })
-                .ok_or("no OpenRouter API key")?
-        }
-    };
+    let key = std::env::var("OPENROUTER_API_KEY")
+        .map_err(|_| "Provide a dedicated probe key through OPENROUTER_API_KEY")?;
     let family = ChatFamily {
         endpoint: Endpoint {
             provider_name: "OpenRouter".into(),

@@ -53,6 +53,7 @@ pub mod test_hooks {
         BeforeOpeningTurnBinds,
         BeforePriorPromptWait,
         BeforeReaderStoresRow,
+        PooledLoss(&'static str),
     }
 
     #[doc(hidden)]

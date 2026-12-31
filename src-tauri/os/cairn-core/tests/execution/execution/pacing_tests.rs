@@ -352,8 +352,8 @@ async fn a_missing_reading_is_asked_for_once_and_the_work_is_judged_when_it_land
         homes.script_usage(week_reading(&orch, 10.0), None);
         let now = orch.services.clock.now();
         measure(&orch, &account, 10.0, 300);
-        let mut store = orch.get_credential_store().unwrap();
-        let health = store.accounts[0].health.as_mut().unwrap();
+        let mut paced = orch.provider_metadata().unwrap().unwrap();
+        let health = paced.accounts[0].health.as_mut().unwrap();
         match case {
             "old" => health.windows_captured_at = Some(now - SAMPLE_MAX_AGE_SECS - 60),
             "none" => health.windows_captured_at = None,
@@ -371,7 +371,11 @@ async fn a_missing_reading_is_asked_for_once_and_the_work_is_judged_when_it_land
                     .unwrap();
             }
         }
-        orch.credential_store_handle().save(store).unwrap();
+        orch.edit_provider_metadata(|metadata| {
+            *metadata = paced;
+            Ok(((), true))
+        })
+        .unwrap();
 
         for _ in 0..3 {
             cairn_core::execution::queue::read(&orch).await.unwrap();
@@ -503,21 +507,23 @@ async fn paced_fixture_on(orch: Orchestrator, used: f64) -> (Orchestrator, Strin
 
 fn measure(orch: &Orchestrator, account: &str, used: f64, ago: i64) {
     let now = orch.services.clock.now();
-    let mut store = orch.get_credential_store().unwrap();
-    let row = store
-        .accounts
-        .iter_mut()
-        .find(|row| row.id == account)
-        .unwrap();
     let mut week = window("weekly_all", ProviderUsageScope::Weekly, None, used, 0);
     week.resets_at = Some(now + 84 * HOUR);
-    row.health = Some(ProviderAccountHealth {
-        windows: vec![week],
-        captured_at: now,
-        windows_captured_at: Some(now - ago),
-        ..Default::default()
-    });
-    orch.credential_store_handle().save(store).unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        let row = metadata
+            .accounts
+            .iter_mut()
+            .find(|row| row.id == account)
+            .unwrap();
+        row.health = Some(ProviderAccountHealth {
+            windows: vec![week],
+            captured_at: now,
+            windows_captured_at: Some(now - ago),
+            ..Default::default()
+        });
+        Ok(((), true))
+    })
+    .unwrap();
 }
 
 async fn grant_of(orch: &Orchestrator, execution: &str) -> Option<Grant> {

@@ -457,7 +457,9 @@ impl Orchestrator {
         self.provider_record(
             key,
             project_id,
-            &self.provider_catalog(),
+            &self
+                .provider_catalog()
+                .unwrap_or_else(|_| catalog::workspace_catalog(&[])),
             self.provider_installed(key),
         )
     }
@@ -560,7 +562,7 @@ impl Orchestrator {
 
 impl Models for Orchestrator {
     fn catalog(&self, scope: &ModelScope) -> Result<Catalog, String> {
-        let descriptors = self.provider_catalog();
+        let descriptors = self.provider_catalog()?;
         let enabled = self.installed_providers();
 
         let mut providers: Vec<CatalogProvider> = enabled
@@ -586,7 +588,7 @@ impl Models for Orchestrator {
     }
 
     fn accounts(&self, scope: &ModelScope) -> Result<Vec<AccountInfo>, String> {
-        Ok(self.list_accounts(scope.project_id.as_deref()))
+        self.list_accounts(scope.project_id.as_deref())
     }
 
     fn usage(
@@ -762,7 +764,7 @@ pub mod testing {
     use crate::models::{Fence, Model, UpdateSettings};
     use crate::orchestrator::OrchestratorBuilder;
     use cairn_core_base::db::DbState;
-    use cairn_core_base::identity::UserIdentity;
+    use cairn_core_base::identity::RuntimeIdentity;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{LocalDb, SearchIndex};
     use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHost};
@@ -818,7 +820,9 @@ pub mod testing {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
+        let broker = crate::orchestrator::test_provider_broker(&config_dir);
         OrchestratorBuilder::new(db_state, services, config_dir, resources)
+            .provider_secrets(broker)
             .subscriptions(subscriptions)
             .build()
     }
@@ -985,15 +989,55 @@ pub mod testing {
     }
 
     #[doc(hidden)]
-    pub fn identity() -> UserIdentity {
-        UserIdentity {
+    pub fn seed_launch_credentials(orch: &Orchestrator) {
+        for (provider, label, key) in [
+            (ApiProvider::Anthropic, "Coverage Claude", CLAUDE_KEY),
+            (ApiProvider::OpenAI, "Coverage Codex", CODEX_KEY),
+        ] {
+            orch.add_account(
+                provider,
+                label.into(),
+                ProviderAuth::ApiKey { value: key.into() },
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn identity(orch: &Orchestrator) -> RuntimeIdentity {
+        let metadata = orch.provider_metadata().unwrap().unwrap();
+        let key = |label| {
+            metadata
+                .accounts
+                .iter()
+                .find_map(|account| match &account.auth {
+                    ProviderAuth::ApiKey { value } if account.label == label => Some(value.clone()),
+                    _ => None,
+                })
+                .expect("the coverage key was sealed")
+        };
+        RuntimeIdentity {
             user_id: "coverage-user".into(),
             email: "coverage@example.com".into(),
             name: "Coverage".into(),
-            claude_auth: Some(ClaudeAuth::ApiKey(CLAUDE_KEY.into())),
-            codex_auth: Some(CodexAuth::ApiKey(CODEX_KEY.into())),
+            claude_auth: Some(ClaudeAuth::ApiKey(key("Coverage Claude"))),
+            codex_auth: Some(CodexAuth::ApiKey(key("Coverage Codex"))),
             github_token: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn credentialed_config(
+        orch: &Orchestrator,
+        run_id: &str,
+        session_id: &str,
+        model: &str,
+        ephemeral: bool,
+    ) -> SessionConfig {
+        let mut config = config(run_id, session_id, model, ephemeral);
+        config.identity = Some(identity(orch));
+        config
     }
 
     #[doc(hidden)]
@@ -1039,13 +1083,15 @@ pub mod testing {
             service_tier: None,
             permissions: AgentPermissions::new(Fence::Allow),
             bidirectional: true,
-            identity: Some(identity()),
+            identity: None,
             account_id: None,
             output_schema: None,
             prompt_profile: Default::default(),
             prepared_turn: None,
             is_ephemeral_call: ephemeral,
             held_at_gate: false,
+            login_account: None,
+            credential_access: crate::credentials::CredentialAccess::PromptAllowed,
         }
     }
 }

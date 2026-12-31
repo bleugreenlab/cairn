@@ -442,7 +442,7 @@ mod tests {
                 None,
                 1,
             );
-            orch.save_credential_store(credentials).unwrap();
+            orch.seed_provider_accounts(credentials.accounts).unwrap();
 
             let db = &orch.db.local;
             db.execute(

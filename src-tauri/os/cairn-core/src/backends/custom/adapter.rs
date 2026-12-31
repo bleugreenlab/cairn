@@ -3,6 +3,7 @@ use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::http::{ChatDialect, ChatReasoning, Endpoint};
 use crate::backends::openai_compat::wire::{ChatContent, ChatMessage};
 use crate::backends::openai_compat::{completion_body, conversation};
+use crate::backends::session_login::{LoginRefusal, SessionLogin};
 use crate::backends::SessionConfig;
 use crate::backends::{CompletionError, CompletionOutcome, CompletionRequest};
 use crate::credentials::CustomSampling;
@@ -133,7 +134,11 @@ impl WireAdapter for CustomAdapter {
         ""
     }
 
-    fn connection(&self, _: &Orchestrator) -> Result<Connection, String> {
+    fn connection(
+        &self,
+        _: &Orchestrator,
+        _: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
         Ok(Connection { api_key: None })
     }
 

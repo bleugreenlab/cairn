@@ -139,6 +139,7 @@ async fn grant_new_sign_ins(f: &Fixture, lifetime: AuthorityLifetimeKind) {
 fn account_id(f: &Fixture, label: &str) -> String {
     f.orch
         .list_accounts(None)
+        .unwrap()
         .into_iter()
         .find(|account| account.label == label)
         .unwrap_or_else(|| panic!("no account {label}"))
@@ -189,7 +190,7 @@ use cairn_core_base::storage::RowExt;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_start_without_a_grant_is_refused_naming_the_scope() {
     let f = fixture().await;
-    let before = f.orch.list_accounts(None).len();
+    let before = f.orch.list_accounts(None).unwrap().len();
     act(
         &f,
         "cairn://models/accounts",
@@ -199,7 +200,11 @@ async fn a_sign_in_start_without_a_grant_is_refused_naming_the_scope() {
     .await
     .unwrap_err();
     assert!(f.orch.subscriptions().pending_sign_ins().is_empty());
-    assert_eq!(f.orch.list_accounts(None).len(), before, "nothing started");
+    assert_eq!(
+        f.orch.list_accounts(None).unwrap().len(),
+        before,
+        "nothing started"
+    );
     assert!(journal(&f).await.is_empty(), "no start was recorded");
 }
 
@@ -337,6 +342,7 @@ async fn cancelling_drops_a_new_row_and_keeps_a_re_authenticated_one() {
     assert!(f
         .orch
         .list_accounts(None)
+        .unwrap()
         .iter()
         .all(|account| account.id != provisional));
 
@@ -371,6 +377,7 @@ async fn cancelling_drops_a_new_row_and_keeps_a_re_authenticated_one() {
     assert!(f
         .orch
         .list_accounts(None)
+        .unwrap()
         .iter()
         .any(|account| account.id == existing));
 
@@ -415,7 +422,7 @@ async fn a_failed_new_sign_in_is_explained_where_the_reply_said_to_look() {
     let f = fixture_on(seeded_orchestrator_with(Arc::new(homes.clone())).await).await;
     grant_new_sign_ins(&f, AuthorityLifetimeKind::Standing).await;
     for provider in ["claude", "codex"] {
-        let before = f.orch.list_accounts(None).len();
+        let before = f.orch.list_accounts(None).unwrap().len();
         let reply = act(
             &f,
             "cairn://models/accounts",
@@ -427,7 +434,7 @@ async fn a_failed_new_sign_in_is_explained_where_the_reply_said_to_look() {
         assert!(!reply.contains("browser opened"), "{reply}");
         homes.fail_pending(&f.orch, OUTPUT);
         assert_eq!(
-            f.orch.list_accounts(None).len(),
+            f.orch.list_accounts(None).unwrap().len(),
             before,
             "the account is gone"
         );
@@ -754,6 +761,7 @@ async fn no_account_action_or_read_reveals_a_secret() {
     uris.extend(
         f.orch
             .list_accounts(None)
+            .unwrap()
             .into_iter()
             .map(|account| format!("cairn://models/accounts/{}", account.id)),
     );
@@ -897,13 +905,11 @@ async fn set_plan_settles_an_ambiguous_plan_and_its_periods_follow() {
     let f = fixture().await;
     let pro = f
         .orch
-        .add_account(
-            ApiProvider::OpenAI,
+        .upsert_codex_oauth_account(
             "Pro seat".into(),
-            ProviderAuth::OAuthToken {
-                value: chatgpt_auth("pro"),
-            },
+            chatgpt_auth("pro"),
             None,
+            &cairn_models::subscription::SignInTarget::New,
         )
         .unwrap()
         .id;
@@ -1098,11 +1104,11 @@ async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
     let f = fixture_on(seeded_orchestrator_with(Arc::new(homes.clone())).await).await;
     let seat = |label: &str, auth: String| {
         f.orch
-            .add_account(
-                ApiProvider::OpenAI,
+            .upsert_codex_oauth_account(
                 label.into(),
-                ProviderAuth::OAuthToken { value: auth },
+                auth,
                 None,
+                &cairn_models::subscription::SignInTarget::New,
             )
             .unwrap()
             .id
@@ -1278,4 +1284,46 @@ async fn the_catalog_says_where_discovery_stands_and_refresh_runs_it() {
             .await
             .unwrap_err();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_usage_refresh_may_prompt_only_when_no_agent_run_asked_for_it() {
+    use cairn_models::accounts::CredentialAccess;
+    let homes = TempHomes::new(tempfile::tempdir().unwrap().keep());
+    let f = fixture_on(seeded_orchestrator_with(Arc::new(homes.clone())).await).await;
+    let account = f
+        .orch
+        .add_account(
+            ApiProvider::Anthropic,
+            "Max".to_string(),
+            ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap()
+        .id;
+    let by_agent = as_run(&f.run_id);
+    let by_person = McpCallbackRequest {
+        run_id: None,
+        ..as_run(&f.run_id)
+    };
+    for request in [&by_agent, &by_person] {
+        dispatch_resource_change(
+            &f.orch,
+            request,
+            0,
+            &change_item(
+                &format!("cairn://models/accounts/{account}"),
+                ChangeMode::Patch,
+                Some(json!({"action": "refresh_usage"})),
+            ),
+            false,
+        )
+        .await
+        .map_err(|failure| failure.error)
+        .unwrap();
+    }
+    assert_eq!(
+        homes.probed_with(),
+        [CredentialAccess::NoPrompt, CredentialAccess::PromptAllowed]
+    );
 }

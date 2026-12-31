@@ -1,4 +1,5 @@
 use super::{opencode_api_key, OPENCODE_BACKEND_KEY};
+use crate::credentials::CredentialAccess;
 use crate::orchestrator::Orchestrator;
 use cairn_analytics::{self as analytics, types::Scope, types::TimeRange};
 use cairn_models::types::usage::{ProviderModelUsageRow, ProviderUsageSnapshot};
@@ -6,16 +7,31 @@ use cairn_models::usage::opencode::fetch_usage_windows;
 
 const OPENCODE_USAGE_SOURCE: &str = "opencode_go_usage";
 
-pub async fn collect_opencode_usage_snapshot(orch: &Orchestrator) -> ProviderUsageSnapshot {
-    let Some(api_key) = opencode_api_key(orch) else {
-        return ProviderUsageSnapshot::unsupported(
-            OPENCODE_BACKEND_KEY,
-            OPENCODE_USAGE_SOURCE,
-            "Connect an OpenCode account to see usage.",
-        );
+pub async fn collect_opencode_usage_snapshot(
+    orch: &Orchestrator,
+    access: CredentialAccess,
+) -> ProviderUsageSnapshot {
+    let api_key = match opencode_api_key(orch, access) {
+        Ok(Some(api_key)) => api_key,
+        Ok(None) => {
+            return ProviderUsageSnapshot::unsupported(
+                OPENCODE_BACKEND_KEY,
+                OPENCODE_USAGE_SOURCE,
+                "Connect an OpenCode account to see usage.",
+            );
+        }
+        Err(error) => {
+            return ProviderUsageSnapshot::error(
+                OPENCODE_BACKEND_KEY,
+                OPENCODE_USAGE_SOURCE,
+                error,
+                None,
+            );
+        }
     };
 
-    let windows = match tokio::task::spawn_blocking(move || fetch_usage_windows(&api_key)).await {
+    let fetched = tokio::task::spawn_blocking(move || fetch_usage_windows(api_key.expose())).await;
+    let windows = match fetched {
         Ok(Ok(windows)) => windows,
         Ok(Err(error)) => {
             log::warn!("OpenCode Go live usage unavailable: {error}");

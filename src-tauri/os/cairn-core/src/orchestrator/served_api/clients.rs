@@ -198,7 +198,7 @@ fn new_minted_client(name: String, source: &str) -> (ServedApiClient, String) {
 }
 
 pub fn remote_account(orch: &crate::orchestrator::Orchestrator) -> Result<String, String> {
-    crate::backends::openrouter::openrouter_api_account(orch)
+    crate::backends::openrouter::openrouter_api_account(orch)?
         .map(|(account, _)| account)
         .ok_or_else(|| "remote use spends the workspace's OpenRouter account, and none is configured; add one at cairn://models/accounts first".to_string())
 }

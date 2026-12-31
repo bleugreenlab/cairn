@@ -439,12 +439,16 @@ async fn the_scheduled_pass_covers_the_shared_home_and_every_profile() {
         .mode(0o700)
         .create(&profile)
         .unwrap();
-    let mut store =
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
-    store
-        .register_agy_profile(format!("acc_{account}"), "profile@example.test", None, NOW)
-        .unwrap();
-    orch.save_credential_store(store).unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        metadata.register_agy_profile(
+            format!("acc_{account}"),
+            "profile@example.test",
+            None,
+            NOW,
+        )?;
+        Ok(((), true))
+    })
+    .unwrap();
     let shared = cairn_common::paths::agy_home();
     for (n, home) in [(1, &shared), (2, &profile)] {
         for (n, status, reason) in [

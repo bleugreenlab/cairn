@@ -16,6 +16,7 @@ use rand::{rngs::OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use super::IsolatedFailure;
+use crate::credentials::CredentialAccess;
 use crate::security::broker::{store, CredentialSource};
 
 const FIELD: &str = "password";
@@ -54,7 +55,9 @@ pub(super) fn install(account_id: &str, writer: PrincipalRef) -> Result<(), Stri
         .lock()
         .map_err(|_| "Antigravity Keychain operation failed")?;
     let paths = paths(account_id, true)?;
-    let password = match stored_password(account_id)? {
+    let password = match stored_password(account_id, CredentialAccess::PromptAllowed)
+        .map_err(|error| error.to_string())?
+    {
         Some(password) => password,
         None => mint_password(account_id, writer)?,
     };
@@ -69,13 +72,20 @@ pub(super) fn renew(account_id: &str, writer: PrincipalRef, unusable: bool) -> R
     Ok(())
 }
 
-pub(super) fn unlock(account_id: &str) -> Result<(), IsolatedFailure> {
+pub(super) fn unlock(account_id: &str, access: CredentialAccess) -> Result<(), IsolatedFailure> {
     let _guard = OPERATIONS
         .lock()
         .map_err(|_| "Antigravity Keychain operation failed")?;
     let paths = paths(account_id, false)?;
-    let password = stored_password(account_id)?.ok_or(IsolatedFailure::KeychainUnusable)?;
+    let password = stored_password(account_id, access)?.ok_or(IsolatedFailure::KeychainUnusable)?;
     unlock_container(&paths, password.expose(), login_named_opens())
+}
+
+pub(super) fn password_unavailable(account_id: &str) -> Option<String> {
+    match stored_password(account_id, CredentialAccess::NoPrompt) {
+        Err(IsolatedFailure::Unavailable(reason)) => Some(reason),
+        _ => None,
+    }
 }
 
 pub(super) fn adopt_login_named(account_id: &str) -> Result<(), IsolatedFailure> {
@@ -87,7 +97,8 @@ pub(super) fn adopt_login_named(account_id: &str) -> Result<(), IsolatedFailure>
         return Ok(());
     }
     move_login_named(&paths)?;
-    let password = stored_password(account_id)?.ok_or(IsolatedFailure::KeychainUnusable)?;
+    let password = stored_password(account_id, CredentialAccess::PromptAllowed)?
+        .ok_or(IsolatedFailure::KeychainUnusable)?;
     unlock_ordinary(&paths.installed, password.expose())?;
     keep_unlocked(&paths.installed).map_err(IsolatedFailure::from)
 }
@@ -102,12 +113,14 @@ pub(super) fn forget_password(account_id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn stored_password(account_id: &str) -> Result<Option<BrokeredSecret>, String> {
+fn stored_password(
+    account_id: &str,
+    access: CredentialAccess,
+) -> Result<Option<BrokeredSecret>, IsolatedFailure> {
     let (locator, source) = password_slot(account_id)?;
-    let Some(meta) = store::lookup(&locator).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    store::resolve(&source, &meta.slot_ref, FIELD, PURPOSE).map_err(|e| e.to_string())
+    store::read_named_with_access(&locator, &[FIELD], &|_| source.clone(), PURPOSE, access)
+        .map(|values| values.and_then(|mut values| values.remove(FIELD)))
+        .map_err(|error| IsolatedFailure::Unavailable(error.to_string()))
 }
 
 fn mint_password(account_id: &str, writer: PrincipalRef) -> Result<BrokeredSecret, String> {
@@ -136,7 +149,8 @@ fn mint_password(account_id: &str, writer: PrincipalRef) -> Result<BrokeredSecre
         &[],
     )
     .map_err(|e| e.to_string())?;
-    stored_password(account_id)?
+    stored_password(account_id, CredentialAccess::PromptAllowed)
+        .map_err(|error| error.to_string())?
         .ok_or_else(|| "Antigravity Keychain password is unavailable".to_string())
 }
 
@@ -706,7 +720,7 @@ mod tests {
         assert!(private_file(&paths.installed).unwrap());
         assert!(!paths.staging.exists());
         lock(&paths);
-        unlock(&id).unwrap();
+        unlock(&id, CredentialAccess::PromptAllowed).unwrap();
 
         let status = super::super::run_agy_command(
             &program,
@@ -738,7 +752,7 @@ mod tests {
         renew(&id, writer, false).unwrap();
         assert!(private_file(&paths.installed).unwrap() && !paths.login_named.exists());
         lock(&paths);
-        unlock(&id).unwrap();
+        unlock(&id, CredentialAccess::PromptAllowed).unwrap();
 
         super::super::finish_isolated_cleanup(&id).unwrap();
         assert!(!home.exists());

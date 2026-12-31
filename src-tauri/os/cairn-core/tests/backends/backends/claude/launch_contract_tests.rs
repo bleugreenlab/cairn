@@ -1,7 +1,7 @@
-use cairn_core::credentials::ClaudeAuth;
+use cairn_core::credentials::{ClaudeAuth, SecretRef};
 use cairn_core::internal::backends::claude::claude_launch_env;
 use cairn_core::internal::backends::SessionStart;
-use cairn_core_base::identity::UserIdentity;
+use cairn_core_base::identity::RuntimeIdentity;
 use cairn_models::claude::api_key::api_key_launch;
 use cairn_models::interface::session::{
     ApprovalMode, ClaudeMode, ClaudeSpec, PlacedFile, ProviderSpec, SecretEnv, SessionSpec,
@@ -13,8 +13,8 @@ use cairn_models::session::mcp::{McpServer, McpServers};
 use cairn_session::backends::claude::{sanitize_mcp_diagnostic, validate_claude_init};
 use std::collections::{BTreeMap, HashMap};
 
-fn identity(auth: ClaudeAuth) -> UserIdentity {
-    UserIdentity {
+fn identity(auth: ClaudeAuth<SecretRef>) -> RuntimeIdentity {
+    RuntimeIdentity {
         user_id: "user-1".to_string(),
         email: "agent@example.com".to_string(),
         name: "Cairn Agent".to_string(),
@@ -29,7 +29,8 @@ fn mcp() -> McpServers {
 }
 
 fn spec(start: SessionStart, mode: ClaudeMode, credential: SecretEnv) -> SessionSpec {
-    let user = identity(ClaudeAuth::ApiKey("stored-key".to_string()));
+    let slot = format!("{}sl_{}", SecretRef::PREFIX, "0".repeat(32));
+    let user = identity(ClaudeAuth::ApiKey(SecretRef::parse(&slot).unwrap()));
     let mut secrets = SecretEnv::new().with("CAIRN_MCP_SECRET", "mcp-secret");
     secrets.extend(credential);
     SessionSpec {

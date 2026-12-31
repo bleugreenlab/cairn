@@ -317,8 +317,34 @@ pub(crate) fn hold_refused_launch(
     refusal: &cairn_models::types::supply::CapacityRefusal,
     resume_json: Option<&str>,
 ) -> Result<(), String> {
+    hold_unread_launch(
+        owning_db,
+        job_id,
+        kind,
+        run_id,
+        turn_id,
+        refusal,
+        resume_json,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hold_unread_launch(
+    owning_db: &Arc<LocalDb>,
+    job_id: &str,
+    kind: cairn_attention::wakes::provider_limits::HoldKind,
+    run_id: Option<&str>,
+    turn_id: Option<&str>,
+    refusal: &cairn_models::types::supply::CapacityRefusal,
+    resume_json: Option<&str>,
+    login_account: Option<&str>,
+) -> Result<(), String> {
     let subject =
         cairn_attention::wakes::provider_limits::integration_update_model_ref(&refusal.subject)
+            .or_else(|| {
+                cairn_attention::wakes::provider_limits::sign_in_wait_model_ref(&refusal.subject)
+            })
             .unwrap_or(&refusal.subject);
     let backend = subject
         .split_once('/')
@@ -338,14 +364,15 @@ pub(crate) fn hold_refused_launch(
     };
     let db = owning_db.clone();
     let resume_json = resume_json.map(str::to_string);
+    let login_account = login_account.map(str::to_string);
     let hold = run_db(async move {
-        match resume_json {
-            Some(json) => {
-                cairn_attention::wakes::provider_limits::arm_supply_resume_hold(&db, refused, json)
-                    .await
-            }
-            None => cairn_attention::wakes::provider_limits::arm_supply_hold(&db, refused).await,
-        }
+        cairn_attention::wakes::provider_limits::arm_refused_launch(
+            &db,
+            refused,
+            resume_json,
+            login_account,
+        )
+        .await
     })?;
     log::info!(
         "[supply] job {job_id}: {} hold {} armed, retry at {:?}: {}",
@@ -529,10 +556,12 @@ fn start_ordinary_session(
     agent_config: Option<&AgentConfig>,
     artifact_schema_info: Option<&OutputSchemaInfo>,
     execution_id: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     opening_author: cairn_models::interface::session::InputAuthor,
     launch_branch: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
     prepared_turn: crate::backends::PreparedTurnReceiver,
+    credential_access: crate::credentials::CredentialAccess,
+    login_account: Option<String>,
 ) -> Result<(), String> {
     crate::orchestrator::session::start_agent_session(
         orch,
@@ -549,13 +578,15 @@ fn start_ordinary_session(
         identity_override,
         opening_author,
         launch_branch,
+        credential_access,
+        login_account,
     )
 }
 
 pub fn start_prepared_job_session(
     orch: &Orchestrator,
     mut prepared: PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
 ) -> Result<bool, String> {
     let (run_id, turn_id) = (prepared.run_id.clone(), prepared.turn_id.clone());
     let admitted = match prepared.execution_id.as_deref() {
@@ -586,7 +617,7 @@ pub fn start_prepared_job_session(
 fn start_ordinary_session_now(
     orch: &Orchestrator,
     prepared: &PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     prepared_turn: crate::backends::PreparedTurnReceiver,
 ) -> Result<(), String> {
     start_ordinary_session(
@@ -605,6 +636,8 @@ fn start_ordinary_session_now(
         ),
         prepared.launch_branch.as_ref(),
         prepared_turn,
+        prepared.credential_access,
+        prepared.login_account.clone(),
     )
 }
 
@@ -657,6 +690,8 @@ pub struct PreparedJob {
     pub launch_branch: Option<cairn_core_base::storage::PreparedLaunchBranch>,
     pub resume_json: Option<String>,
     pub initial_input_is_operator: bool,
+    pub credential_access: crate::credentials::CredentialAccess,
+    pub login_account: Option<String>,
     pub job_id: String,
     pub project_id: String,
     pub run_id: String,

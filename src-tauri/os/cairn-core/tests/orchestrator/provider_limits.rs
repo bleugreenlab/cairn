@@ -198,31 +198,34 @@ async fn agy_quota_hold_recovers_on_newer_positive_pinned_usage() {
         .mode(0o700)
         .create(cairn_common::paths::agy_profile_home(uuid))
         .unwrap();
-    let mut store =
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
-    store
-        .register_agy_profile(source.clone(), "pinned@example.test", None, NOW)
+    orch.edit_provider_metadata(|metadata| {
+        metadata.register_agy_profile(source.clone(), "pinned@example.test", None, NOW)?;
+        Ok(((), true))
+    })
+    .unwrap();
+    let publish = |measured_at, remaining_percent| {
+        orch.edit_provider_metadata(|metadata| {
+            metadata.accounts[0].health = Some(cairn_core::credentials::ProviderAccountHealth {
+                windows: vec![ProviderUsageWindow {
+                    id: "weekly".into(),
+                    label: "Week".into(),
+                    scope: ProviderUsageScope::Weekly,
+                    scope_target: None,
+                    used_percent: 100.0 - remaining_percent,
+                    remaining_percent,
+                    resets_at: None,
+                    reset_at_text: None,
+                    window_duration_mins: None,
+                }],
+                blocked_until: None,
+                blocked_until_declared: false,
+                held: None,
+                captured_at: measured_at,
+                windows_captured_at: Some(measured_at),
+            });
+            Ok(((), true))
+        })
         .unwrap();
-    let mut publish = |measured_at, remaining_percent| {
-        store.accounts[0].health = Some(cairn_core::credentials::ProviderAccountHealth {
-            windows: vec![ProviderUsageWindow {
-                id: "weekly".into(),
-                label: "Week".into(),
-                scope: ProviderUsageScope::Weekly,
-                scope_target: None,
-                used_percent: 100.0 - remaining_percent,
-                remaining_percent,
-                resets_at: None,
-                reset_at_text: None,
-                window_duration_mins: None,
-            }],
-            blocked_until: None,
-            blocked_until_declared: false,
-            held: None,
-            captured_at: measured_at,
-            windows_captured_at: Some(measured_at),
-        });
-        orch.save_credential_store(store.clone()).unwrap();
     };
     publish(NOW, 50.0);
     orch.recover_agy_profiles().await.unwrap();
@@ -306,12 +309,11 @@ async fn holds_on_legacy_agy_conversations_release_by_residence() {
         .mode(0o700)
         .create(cairn_common::paths::agy_profile_home(uuid))
         .unwrap();
-    let mut healthy =
-        cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
-    healthy
-        .register_agy_profile(account.clone(), "profile@example.test", None, NOW)
-        .unwrap();
-    orch.save_credential_store(healthy.clone()).unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        metadata.register_agy_profile(account.clone(), "profile@example.test", None, NOW)?;
+        Ok(((), true))
+    })
+    .unwrap();
     orch.record_agy_quota_block(&account, NOW + 3600, NOW)
         .unwrap();
     let here = this_machine();
@@ -395,7 +397,11 @@ async fn holds_on_legacy_agy_conversations_release_by_residence() {
     std::fs::write(&current, ready_manifest).unwrap();
     assert!(hold_can_launch(&orch, &db, &held, reset).await.unwrap());
 
-    orch.save_credential_store(healthy).unwrap();
+    orch.edit_provider_metadata(|metadata| {
+        metadata.accounts[0].health = None;
+        Ok(((), true))
+    })
+    .unwrap();
     assert!(
         hold_can_launch(&orch, &db, &held, NOW).await.unwrap(),
         "the refusal was the legacy home's, so the profile can take over at once"
@@ -591,6 +597,7 @@ fn managed_hold_orch(
         root.to_path_buf(),
         cairn_core::surface_testing::surface_ports(),
     )
+    .provider_test_custody()
     .build();
     let mut runtime = orch.models_runtime().clone();
     runtime.managed.claude = tool;
@@ -606,20 +613,16 @@ fn add_managed_hold_account(orch: &Orchestrator) -> String {
         ..Default::default()
     })
     .unwrap();
-    orch.edit_account_store(|store| {
-        Ok(store
-            .add_account(
-                ApiProvider::Anthropic,
-                "Fixture".into(),
-                ProviderAuth::ApiKey {
-                    value: "sk-ant-hold-fixture".into(),
-                },
-                None,
-                NOW,
-            )
-            .id)
-    })
+    orch.add_account(
+        ApiProvider::Anthropic,
+        "Fixture".into(),
+        ProviderAuth::ApiKey {
+            value: "sk-ant-hold-fixture".into(),
+        },
+        None,
+    )
     .unwrap()
+    .id
 }
 
 fn stale_claude_release(root: &std::path::Path) -> cairn_models::managed::ManagedTool {
@@ -872,8 +875,7 @@ async fn managed_resume_hold_records_retrying_and_terminal_install_reasons() {
         .unwrap());
     assert_eq!(loaded(&db, &launch.id).await.state, "resolved");
 
-    orch.edit_account_store(|store| store.remove_account(&account).map(drop))
-        .unwrap();
+    orch.remove_account(&account).unwrap();
     assert!(provider_left_empty(&orch, &db, &hold, "claude")
         .await
         .unwrap());
@@ -1411,4 +1413,456 @@ async fn each_kind_is_orphaned_by_its_own_rule() {
         .collect();
     assert!(!active.contains(&launch.id) && !active.contains(&resume.id));
     assert!(active_supply_hold(&db, "a").await.unwrap().is_none());
+}
+
+async fn claimed(db: &LocalDb, kind: HoldKind) -> (ProviderLimitHold, &'static str, String) {
+    let job = if kind == HoldKind::Launch { "a" } else { "r" };
+    let (hold, successor) = match kind {
+        HoldKind::Yield => {
+            db.execute_script(
+                "UPDATE jobs SET status='running' WHERE id='r';
+                 UPDATE turns SET state='yielded',yield_reason='provider_limit' WHERE id='head';
+                 INSERT INTO provider_limit_holds(id,job_id,run_id,turn_id,kind,backend,boundary_source,retry_not_before,state,created_at,updated_at)
+                   VALUES('limited','r','run','head','yield','claude','rate_limit_event',5000,'active',5000,5000);",
+            )
+            .await
+            .unwrap();
+            let (hold, successor, _) = claim(
+                db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                "limited",
+                NOW,
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (hold, successor)
+        }
+        HoldKind::Resume => {
+            let hold = arm_supply_hold(db, refused("r", kind, None)).await.unwrap();
+            assert!(claim_supply_hold(
+                db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &hold,
+                NOW
+            )
+            .await
+            .unwrap());
+            db.execute_script(
+                "INSERT INTO turns(id,session_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at)
+                   VALUES('next','session','r',2,'head','pending','follow_up',10001,10001);
+                 UPDATE jobs SET status='running',current_turn_id='next' WHERE id='r';",
+            )
+            .await
+            .unwrap();
+            (hold, "next".into())
+        }
+        HoldKind::Launch => {
+            let hold = arm_supply_hold(db, refused("a", kind, None)).await.unwrap();
+            assert!(claim_supply_hold(
+                db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &hold,
+                NOW
+            )
+            .await
+            .unwrap());
+            db.execute_script(
+                "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+                   VALUES('cold-session','a','claude','open',1,1,1);
+                 INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,start_mode,created_at,updated_at)
+                   VALUES('cold-run','p','i','a','cold-session','starting','fresh',10001,10001);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                   VALUES('cold','cold-session','cold-run','a',1,'pending','initial',10001,10001);
+                 UPDATE jobs SET status='running',model='claude/opus',selection='{\"chosen\":1}',
+                   current_session_id='cold-session',current_turn_id='cold' WHERE id='a';",
+            )
+            .await
+            .unwrap();
+            (hold, "cold".into())
+        }
+    };
+    (hold, job, successor)
+}
+
+async fn head(db: &LocalDb, job: &str) -> Option<String> {
+    db.query_opt_text(
+        "SELECT current_turn_id FROM jobs WHERE id=?1",
+        (job.to_string(),),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_unreadable_login_returns_every_claim_uncharged() {
+    for kind in [HoldKind::Yield, HoldKind::Resume, HoldKind::Launch] {
+        let db = seeded("unread-login-claim").await;
+        let (hold, job_id, successor) = claimed(&db, kind).await;
+        let run = if kind == HoldKind::Launch {
+            "cold-run"
+        } else {
+            "run"
+        };
+        let wait = sign_in_wait("claude", Some("opus"));
+        let launch = RefusedLaunch {
+            run_id: run,
+            turn_id: &successor,
+        };
+        let at = NOW + 2;
+        assert_eq!(
+            rest_claim_on_sign_ins(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                job_id,
+                launch,
+                &wait,
+                Some("chosen"),
+                at
+            )
+            .await
+            .unwrap(),
+            Some(ClaimReturn::Restored)
+        );
+        let rested = loaded(&db, &hold.id).await;
+        assert_eq!(rested.state, "active", "{kind:?}");
+        assert!(rested.waits_for_sign_ins());
+        assert_eq!(rested.launch_attempts, 0);
+        assert_eq!(
+            rested.launch_backoff_until(),
+            None,
+            "readable releases it at once"
+        );
+        assert_eq!(rested.resume_gate, None);
+        assert_eq!(rested.login_account_id.as_deref(), Some("chosen"));
+        assert_eq!(rested.turn_id, hold.turn_id);
+        assert_eq!(rested.created_at, hold.created_at);
+        assert!(rested.next_due_at().is_some());
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT state || '/' || end_reason FROM turns WHERE id=?1",
+                (successor.clone(),)
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("cancelled/launch_refused")
+        );
+        if kind == HoldKind::Launch {
+            let (status, model, selection) = job(&db, "a").await;
+            assert_eq!(status, "pending");
+            assert_eq!(model.as_deref(), Some("claude/opus"));
+            assert!(selection.is_some(), "the wait keeps the route it chose");
+            assert_eq!(
+                launch_login_account(&db, "a").await.unwrap().as_deref(),
+                Some("chosen")
+            );
+            db.execute_script("UPDATE runs SET started_at=10003 WHERE id='cold-run'")
+                .await
+                .unwrap();
+            assert_eq!(
+                launch_login_account(&db, "a").await.unwrap(),
+                None,
+                "a launch after the wait was served chooses afresh"
+            );
+            continue;
+        }
+        assert_eq!(head(&db, job_id).await.as_deref(), Some("head"));
+        assert!(
+            restore_provider_hold_after_admission_failure(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &successor,
+                at,
+                "failed start"
+            )
+            .await
+            .unwrap(),
+            "the failed start finds its claim already handed back"
+        );
+        assert_eq!(loaded(&db, &hold.id).await.launch_attempts, 0);
+    }
+}
+
+async fn rest(db: &LocalDb, job: &str, turn_id: &str) -> Option<ClaimReturn> {
+    rest_claim_on_sign_ins(
+        db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        job,
+        RefusedLaunch {
+            run_id: if job == "a" { "cold-run" } else { "run" },
+            turn_id,
+        },
+        &sign_in_wait("claude", Some("opus")),
+        Some("chosen"),
+        NOW + 2,
+    )
+    .await
+    .unwrap()
+}
+
+async fn failed_start_is_held(db: &LocalDb, turn_id: &str) -> bool {
+    restore_provider_hold_after_admission_failure(
+        db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        turn_id,
+        NOW + 3,
+        "failed start",
+    )
+    .await
+    .unwrap()
+}
+
+async fn turn_state(db: &LocalDb, id: &str) -> Option<String> {
+    db.query_opt_text("SELECT state FROM turns WHERE id=?1", (id.to_string(),))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_launch_newer_work_replaced_leaves_that_work_alone() {
+    for kind in [HoldKind::Yield, HoldKind::Resume, HoldKind::Launch] {
+        let db = seeded("unread-login-overtaken").await;
+        let (hold, job_id, successor) = claimed(&db, kind).await;
+        db.execute(
+            "INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               SELECT 'newer',session_id,job_id,sequence+1,'running','user',created_at,created_at
+                 FROM turns WHERE id=?1",
+            (successor.clone(),),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET current_turn_id='newer' WHERE id=?1",
+            (job_id,),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rest(&db, job_id, &successor).await,
+            Some(ClaimReturn::Superseded),
+            "{kind:?}"
+        );
+        assert!(
+            failed_start_is_held(&db, &successor).await,
+            "{kind:?}: a replaced launch is not failed work"
+        );
+        assert_eq!(loaded(&db, &hold.id).await.state, "resolved", "{kind:?}");
+        assert_eq!(head(&db, job_id).await.as_deref(), Some("newer"));
+        assert_eq!(turn_state(&db, "newer").await.as_deref(), Some("running"));
+        assert_ne!(job(&db, job_id).await.0, "pending", "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_hold_that_cannot_be_restored_is_not_reported_as_waiting() {
+    for kind in [HoldKind::Yield, HoldKind::Resume, HoldKind::Launch] {
+        let db = seeded("unread-login-ended").await;
+        let (hold, job_id, successor) = claimed(&db, kind).await;
+        db.execute("UPDATE issues SET closed_at=10002 WHERE id='i'", ())
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(
+                rest(&db, job_id, &successor).await,
+                Some(ClaimReturn::NotRestored(_))
+            ),
+            "{kind:?}"
+        );
+        assert!(
+            !failed_start_is_held(&db, &successor).await,
+            "{kind:?}: the failed start is left to be recorded"
+        );
+        assert_eq!(loaded(&db, &hold.id).await.state, "resolved", "{kind:?}");
+        assert_eq!(head(&db, job_id).await.as_deref(), Some(successor.as_str()));
+        assert_eq!(
+            turn_state(&db, &successor).await.as_deref(),
+            Some("pending")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_yield_whose_suspended_turn_moved_on_cannot_be_restored() {
+    let db = seeded("unread-login-yield-gone").await;
+    let (hold, job_id, successor) = claimed(&db, HoldKind::Yield).await;
+    db.execute(
+        "UPDATE turns SET state='completed',yield_reason=NULL WHERE id='head'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rest(&db, job_id, &successor).await,
+        Some(ClaimReturn::NotRestored(_))
+    ));
+    assert!(!failed_start_is_held(&db, &successor).await);
+    assert_eq!(loaded(&db, &hold.id).await.state, "resolved");
+}
+
+#[tokio::test]
+async fn a_resume_whose_wait_has_another_successor_changes_nothing() {
+    let db = seeded("unread-login-wait-gone").await;
+    let (hold, job_id, successor) = claimed(&db, HoldKind::Resume).await;
+    db.execute_script(
+        "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,successor_turn_id,result_stored_at)
+           VALUES('wait','r','run','session','head','call','{}','resolving',1,'head',1);
+         UPDATE provider_limit_holds SET resume_json='{\"durable_wait\":\"wait\"}' WHERE job_id='r';
+         UPDATE runs SET status='starting' WHERE id='run';
+         UPDATE turns SET run_id='run' WHERE id='next';",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rest(&db, job_id, &successor).await,
+        Some(ClaimReturn::NotRestored(_))
+    ));
+    assert_eq!(loaded(&db, &hold.id).await.state, "resolved");
+    assert_eq!(
+        db.query_opt_text("SELECT status FROM runs WHERE id='run'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("starting"),
+        "a refused restore leaves the launch for its failure to settle"
+    );
+}
+
+#[tokio::test]
+async fn a_launch_no_hold_released_has_no_claim_to_return() {
+    let db = seeded("unread-login-unclaimed").await;
+    assert_eq!(rest(&db, "r", "head").await, None);
+    let (_, job_id, successor) = claimed(&db, HoldKind::Resume).await;
+    assert_eq!(
+        rest(&db, job_id, &successor).await,
+        Some(ClaimReturn::Restored)
+    );
+    assert_eq!(
+        rest(&db, job_id, &successor).await,
+        None,
+        "a claim is returned once"
+    );
+}
+
+#[tokio::test]
+async fn a_login_refused_twice_backs_off_without_an_attempt() {
+    let db = seeded("unread-login-twice").await;
+    let (hold, _, mut successor) = claimed(&db, HoldKind::Yield).await;
+    for (at, backoff) in [
+        (NOW, None),
+        (NOW + 5, Some(NOW + 305)),
+        (NOW + 400, Some(NOW + 700)),
+    ] {
+        if at > NOW {
+            successor = claim(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                &hold.id,
+                at,
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        }
+        let launch = RefusedLaunch {
+            run_id: "run",
+            turn_id: &successor,
+        };
+        let wait = sign_in_wait("claude", None);
+        assert_eq!(
+            rest_claim_on_sign_ins(
+                &db,
+                std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+                "r",
+                launch,
+                &wait,
+                None,
+                at
+            )
+            .await
+            .unwrap(),
+            Some(ClaimReturn::Restored)
+        );
+        let rested = loaded(&db, &hold.id).await;
+        assert_eq!(rested.launch_attempts, 0);
+        assert_eq!(rested.launch_backoff_until(), backoff);
+        let history: Vec<serde_json::Value> =
+            serde_json::from_str(&rested.launch_failures_json).unwrap();
+        assert_eq!(history.len(), 1, "repeats do not grow the history");
+    }
+    assert!(claim(
+        &db,
+        std::sync::Arc::new(cairn_core::attention_host::CoreRecipients),
+        &hold.id,
+        NOW + 699,
+        true
+    )
+    .await
+    .unwrap()
+    .is_none());
+}
+
+#[tokio::test]
+async fn a_restart_returns_a_claim_nobody_drove() {
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
+    use std::sync::Arc;
+
+    for kind in [HoldKind::Yield, HoldKind::Resume, HoldKind::Launch] {
+        for (settled, booted_after) in [
+            ("pending", true),
+            ("orphaned_pending", true),
+            ("host_restart", true),
+            ("pending", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let db = Arc::new(seeded("cut-claim").await);
+            let (hold, job_id, successor) = claimed(&db, kind).await;
+            db.execute("UPDATE runs SET status='crashed' WHERE id='cold-run'", ())
+                .await
+                .unwrap();
+            if settled != "pending" {
+                db.execute(
+                    "UPDATE turns SET state='cancelled',end_reason=?2 WHERE id=?1",
+                    params![successor.as_str(), settled],
+                )
+                .await
+                .unwrap();
+            }
+            let orch = Orchestrator::builder(
+                Arc::new(DbState::new(
+                    db.clone(),
+                    Arc::new(SearchIndex::open_or_create(root.path().join("search")).unwrap()),
+                )),
+                Arc::new(TestServicesBuilder::new().build()),
+                root.path().to_path_buf(),
+                cairn_core::surface_testing::surface_ports(),
+            )
+            .boot_at(if booted_after { NOW + 10 } else { NOW - 10 })
+            .build();
+            recover_claims_cut_by_restart(&orch, &db, NOW + 20)
+                .await
+                .unwrap();
+            let found = loaded(&db, &hold.id).await;
+            let case = format!("{kind:?} {settled} {booted_after}");
+            if !booted_after {
+                assert_eq!(
+                    found.state, "resolved",
+                    "{case}: this boot may be launching it"
+                );
+                continue;
+            }
+            assert_eq!(found.state, "active", "{case}");
+            assert!(!found.waits_for_sign_ins(), "{case}: nothing was read yet");
+            if kind != HoldKind::Launch {
+                assert_eq!(head(&db, job_id).await.as_deref(), Some("head"), "{case}");
+            }
+        }
+    }
 }

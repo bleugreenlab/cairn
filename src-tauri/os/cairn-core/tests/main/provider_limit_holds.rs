@@ -1114,7 +1114,7 @@ async fn cold_process_spawn_refusal_restores_the_held_head() {
 async fn a_provider_left_without_accounts_holds_until_one_is_added() {
     let (_temp, db, orch, recorder) = fixture().await;
     stop_job(&orch, "a").unwrap();
-    for account in orch.get_credential_store().unwrap().accounts {
+    for account in orch.provider_metadata().unwrap().unwrap().store.accounts {
         orch.remove_account(&account.id).unwrap();
     }
     let runs = |db: Arc<LocalDb>| async move {

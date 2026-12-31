@@ -2,7 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::accounts::{ApiProvider, CredentialStore, ProviderAccount, ProviderAuth};
+use crate::accounts::{
+    account_lease_scope, ApiProvider, CredentialAccess, LoginError, ProviderAuth,
+    ProviderSlotVersion, OAUTH_FIELD,
+};
 use crate::subscription::ModelHost;
 
 pub const GENERATION_FIELD: &str = "cairn_refresh_generation";
@@ -34,62 +37,127 @@ impl CodexOAuthTokens {
     }
 }
 
+// WHY: deliberately not Debug, and it has no refresh token: a session holds only
+// what it presents, and the renewer alone reads the token it spends.
+#[derive(Clone)]
+pub struct CodexSessionLogin {
+    pub slot: ProviderSlotVersion,
+    pub id_token: String,
+    pub access_token: String,
+    pub chatgpt_account_id: String,
+}
+
+impl CodexSessionLogin {
+    pub fn new(slot: ProviderSlotVersion, tokens: &CodexOAuthTokens) -> Result<Self, String> {
+        Ok(Self {
+            slot,
+            id_token: tokens.id_token.clone(),
+            access_token: tokens.access_token.clone(),
+            chatgpt_account_id: tokens
+                .chatgpt_account_id
+                .clone()
+                .ok_or_else(|| "Missing ChatGPT account id in Codex auth tokens".to_string())?,
+        })
+    }
+}
+
 pub struct CodexAuthState {
-    account_id: Option<String>,
-    tokens: CodexOAuthTokens,
+    account_id: String,
+    login: CodexSessionLogin,
     refusal: Option<String>,
 }
 
-fn register_codex_tokens(
-    host: &dyn ModelHost,
-    account_id: Option<&str>,
-    tokens: &CodexOAuthTokens,
-) {
-    let account = account_id.unwrap_or("default");
-    let Ok(()) = tokens.visit_secret_values(|suffix, value| {
-        host.register_secret(CODEX_PROVIDER, &format!("{account}/{suffix}"), value);
-        Ok::<_, std::convert::Infallible>(())
-    });
+fn register_codex_token(host: &dyn ModelHost, account_id: &str, name: &str, value: &str) {
+    host.register_secret(CODEX_PROVIDER, &format!("{account_id}/{name}"), value);
 }
 
 impl CodexAuthState {
-    pub fn new_for_account(
-        host: &dyn ModelHost,
-        raw_json: &str,
-        account_id: Option<String>,
-    ) -> Result<Self, String> {
-        let tokens = parse_codex_oauth_tokens(raw_json)?;
-        register_codex_tokens(host, account_id.as_deref(), &tokens);
-        Ok(Self {
+    pub fn new(host: &dyn ModelHost, account_id: String, login: CodexSessionLogin) -> Self {
+        let state = Self {
             account_id,
-            tokens,
+            login,
             refusal: None,
-        })
+        };
+        state.register_login(host);
+        state
     }
 
-    pub fn tokens(&self) -> CodexOAuthTokens {
-        self.tokens.clone()
+    pub fn open(
+        host: &dyn ModelHost,
+        account_id: &str,
+        access: CredentialAccess,
+    ) -> Result<Self, LoginError> {
+        let not_connected =
+            || format!("Cairn account {account_id} is no longer a connected OpenAI OAuth account");
+        let metadata = host
+            .store()
+            .metadata()
+            .map_err(LoginError::Unavailable)?
+            .ok_or_else(not_connected)?;
+        let account = metadata
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .ok_or_else(not_connected)?;
+        let (ApiProvider::OpenAI, ProviderAuth::OAuthToken { value: slot }) =
+            (&account.api_provider, &account.auth)
+        else {
+            return Err(not_connected().into());
+        };
+        let (stored, mut fields) = host
+            .account_secrets()
+            .ok_or_else(|| {
+                LoginError::Unavailable(
+                    "The secret store is not available in this process".to_string(),
+                )
+            })?
+            .read_slot_with_access(
+                slot,
+                &[OAUTH_FIELD],
+                account.api_provider.as_str(),
+                account_id,
+                "Codex session",
+                access,
+            )?
+            .ok_or_else(|| format!("The sealed login for Cairn account {account_id} is missing"))?;
+        let sealed = fields.remove(OAUTH_FIELD).ok_or_else(|| {
+            format!("The sealed login for Cairn account {account_id} is incomplete")
+        })?;
+        let tokens = parse_codex_oauth_tokens(sealed.expose())?;
+        // WHY: the broker registers the sealed JSON as one value, so each token in
+        // it is registered here before anything can print one on its own.
+        let Ok(()) = tokens.visit_secret_values(|name, value| {
+            register_codex_token(host, account_id, name, value);
+            Ok::<_, std::convert::Infallible>(())
+        });
+        let slot = ProviderSlotVersion {
+            slot_ref: stored.slot_ref,
+            generation: stored.generation,
+        };
+        Ok(Self::new(
+            host,
+            account_id.to_string(),
+            CodexSessionLogin::new(slot, &tokens)?,
+        ))
     }
 
-    pub fn id_access_pair(&self) -> (String, String) {
-        (
-            self.tokens.id_token.clone(),
-            self.tokens.access_token.clone(),
-        )
+    fn register_login(&self, host: &dyn ModelHost) {
+        register_codex_token(host, &self.account_id, "id", &self.login.id_token);
+        register_codex_token(host, &self.account_id, "access", &self.login.access_token);
     }
 
-    pub fn chatgpt_account_id(&self) -> Option<String> {
-        self.tokens.chatgpt_account_id.clone()
+    pub fn login(&self) -> &CodexSessionLogin {
+        &self.login
     }
 
     pub fn access_token_expires_at(&self) -> Option<i64> {
-        crate::accounts::jwt_claims(&self.tokens.access_token)?
+        crate::accounts::jwt_claims(&self.login.access_token)?
             .get("exp")?
             .as_i64()
     }
 
-    pub fn cairn_account_id(&self) -> Option<String> {
-        self.account_id.clone()
+    pub fn cairn_account_id(&self) -> &str {
+        &self.account_id
     }
 
     pub fn token_refusal(&self) -> Option<String> {
@@ -103,59 +171,74 @@ impl CodexAuthState {
     pub fn refresh_request(&self) -> CodexRefreshRequest {
         CodexRefreshRequest {
             cairn_account_id: self.account_id.clone(),
-            chatgpt_account_id: self.tokens.chatgpt_account_id.clone(),
-            spending: self.tokens.refresh_token.clone(),
+            slot: self.login.slot.clone(),
         }
     }
 
-    pub fn adopt(&mut self, host: &dyn ModelHost, published_json: &str) -> Result<(), String> {
-        let tokens = parse_codex_oauth_tokens(published_json)?;
-        register_codex_tokens(host, self.account_id.as_deref(), &tokens);
-        self.tokens = tokens;
-        Ok(())
+    fn adopt(
+        &mut self,
+        host: &dyn ModelHost,
+        asked: &ProviderSlotVersion,
+        answer: CodexSessionLogin,
+    ) {
+        if supersedes(&answer.slot, asked, &self.login.slot) {
+            self.login = answer;
+            self.register_login(host);
+        }
     }
 }
 
-#[derive(Clone, Default)]
+// WHY: a renewed token that is still being saved arrives under the version it was
+// minted from, so an answer to the version still held replaces it. A recreated slot
+// restarts its generations, so versions of different slots have no order: whichever
+// slot differs from the one asked about is the later one.
+fn supersedes(
+    answer: &ProviderSlotVersion,
+    asked: &ProviderSlotVersion,
+    held: &ProviderSlotVersion,
+) -> bool {
+    if answer.slot_ref == held.slot_ref {
+        answer.generation > held.generation || (answer == held && held == asked)
+    } else {
+        held.slot_ref == asked.slot_ref
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexRefreshRequest {
-    pub cairn_account_id: Option<String>,
-    pub chatgpt_account_id: Option<String>,
-    pub spending: Option<String>,
-}
-
-impl std::fmt::Debug for CodexRefreshRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodexRefreshRequest")
-            .field("cairn_account_id", &self.cairn_account_id)
-            .field("chatgpt_account_id", &self.chatgpt_account_id)
-            .field("has_spending_token", &self.spending.is_some())
-            .finish()
-    }
+    pub cairn_account_id: String,
+    pub slot: ProviderSlotVersion,
 }
 
 pub fn refresh_session_tokens(
     host: &dyn ModelHost,
-    state_arc: &Arc<Mutex<CodexAuthState>>,
-    refresh: impl FnOnce(CodexRefreshRequest) -> Result<(String, CodexAccountRef), CodexRefreshFailure>,
-) -> Result<CodexOAuthTokens, CodexRefreshFailure> {
-    let request = state_arc
-        .lock()
-        .map_err(|_| CodexRefreshFailure::transient(None, "auth state lock poisoned"))?
-        .refresh_request();
-    let (published, account) = refresh(request)?;
-    let mut guard = state_arc
-        .lock()
-        .map_err(|_| CodexRefreshFailure::transient(Some(&account), "auth state lock poisoned"))?;
-    guard
-        .adopt(host, &published)
-        .map_err(|e| CodexRefreshFailure::transient(Some(&account), e))?;
-    Ok(guard.tokens())
+    state: &Arc<Mutex<CodexAuthState>>,
+    refresh: impl FnOnce(CodexRefreshRequest) -> Result<CodexSessionLogin, CodexRefreshFailure>,
+) -> Result<CodexSessionLogin, CodexRefreshFailure> {
+    let lock = || {
+        state
+            .lock()
+            .map_err(|_| CodexRefreshFailure::transient(None, "auth state lock poisoned"))
+    };
+    let request = lock()?.refresh_request();
+    let asked = request.slot.clone();
+    let outcome = refresh(request);
+    let mut state = lock()?;
+    match outcome {
+        Ok(answer) => state.adopt(host, &asked, answer),
+        Err(failure) if state.login.slot == asked => return Err(failure),
+        Err(failure) => log::debug!(
+            "Codex renewal for Cairn account {} failed ({}) after a newer login was adopted",
+            state.account_id,
+            failure.kind.as_str()
+        ),
+    }
+    Ok(state.login.clone())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexAccountRef {
     pub cairn_account_id: String,
-    pub chatgpt_account_id: Option<String>,
     pub label: String,
     pub email: Option<String>,
 }
@@ -174,10 +257,8 @@ impl CodexAccountRef {
         }
     }
 
-    // WHY: every Cairn process on the machine contends on this exact name;
-    // renaming it splits the single-spender lock.
     pub fn lease_scope(&self) -> String {
-        format!("openai-oauth-{}", self.cairn_account_id)
+        account_lease_scope(ApiProvider::OpenAI, &self.cairn_account_id)
     }
 }
 
@@ -185,6 +266,7 @@ impl CodexAccountRef {
 pub enum CodexRefreshFailureKind {
     Busy,
     Transient,
+    Unavailable,
     Unrecoverable,
 }
 
@@ -193,6 +275,7 @@ impl CodexRefreshFailureKind {
         match self {
             Self::Busy => "busy",
             Self::Transient => "transient",
+            Self::Unavailable => "unavailable",
             Self::Unrecoverable => "unrecoverable",
         }
     }
@@ -240,7 +323,7 @@ impl CodexRefreshFailure {
                 "{who} is being renewed by another Cairn process and did not finish in time ({}). Cairn will retry.",
                 self.detail
             ),
-            CodexRefreshFailureKind::Transient => format!(
+            CodexRefreshFailureKind::Transient | CodexRefreshFailureKind::Unavailable => format!(
                 "Renewing {who} failed: {}. Cairn will retry on the next request.",
                 self.detail
             ),
@@ -273,37 +356,6 @@ pub fn codex_credential_refresh_token(auth_json: &str) -> Option<String> {
     parse_codex_oauth_tokens(auth_json)
         .ok()
         .and_then(|tokens| tokens.refresh_token)
-}
-
-pub fn openai_oauth_json(account: &ProviderAccount) -> Option<String> {
-    match (&account.api_provider, &account.auth) {
-        (ApiProvider::OpenAI, ProviderAuth::OAuthToken { value }) => Some(value.clone()),
-        _ => None,
-    }
-}
-
-pub fn stored_chatgpt_account_id(auth_json: &str) -> Option<String> {
-    parse_codex_oauth_tokens(auth_json)
-        .ok()
-        .and_then(|tokens| tokens.chatgpt_account_id)
-}
-
-pub fn find_codex_oauth_account_id(store: &CredentialStore, auth_json: &str) -> Option<String> {
-    if let Some(wanted) = stored_chatgpt_account_id(auth_json) {
-        if let Some(account) = store.accounts.iter().find(|account| {
-            openai_oauth_json(account)
-                .and_then(|json| stored_chatgpt_account_id(&json))
-                .as_deref()
-                == Some(wanted.as_str())
-        }) {
-            return Some(account.id.clone());
-        }
-    }
-    store
-        .accounts
-        .iter()
-        .find(|account| openai_oauth_json(account).as_deref() == Some(auth_json))
-        .map(|account| account.id.clone())
 }
 
 pub fn parse_codex_oauth_tokens(auth_json: &str) -> Result<CodexOAuthTokens, String> {
@@ -381,21 +433,18 @@ mod tests {
     }
 
     #[test]
-    fn refresh_request_debug_never_prints_the_token() {
-        let token = "fixture-refresh-secret";
-        let mut request = CodexRefreshRequest {
-            cairn_account_id: Some("cairn-123".to_string()),
-            chatgpt_account_id: Some("chatgpt-456".to_string()),
-            spending: Some(token.to_string()),
+    fn a_refresh_request_debug_names_only_the_cairn_account_and_slot_version() {
+        let request = CodexRefreshRequest {
+            cairn_account_id: "cairn-123".to_string(),
+            slot: crate::subscription::testing::codex_slot(1, 7),
         };
-        let debug = format!("{request:?}");
-        assert!(!debug.contains(token));
-        assert!(debug.contains("cairn-123"));
-        assert!(debug.contains("chatgpt-456"));
-        assert!(debug.contains("has_spending_token: true"));
-
-        request.spending = None;
-        assert!(format!("{request:?}").contains("has_spending_token: false"));
+        assert_eq!(
+            format!("{request:?}"),
+            format!(
+                "CodexRefreshRequest {{ cairn_account_id: \"cairn-123\", slot: {:?} }}",
+                request.slot
+            )
+        );
     }
 
     #[test]

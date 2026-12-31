@@ -2620,6 +2620,9 @@ pub fn prepare_job(
     crate::scratch::ensure_job_scratch_dir(job_id, None);
 
     let job_model = job.model.as_ref().map(Model::new);
+    let login_account = run_db_borrowed(
+        cairn_attention::wakes::provider_limits::launch_login_account(&owning_db, job_id),
+    )?;
 
     record_reseed_markers(
         orch,
@@ -2680,6 +2683,8 @@ pub fn prepare_job(
         launch_branch,
         resume_json: None,
         initial_input_is_operator,
+        credential_access: crate::credentials::CredentialAccess::PromptAllowed,
+        login_account,
         job_id: job_id.to_string(),
         project_id: job.project_id,
         run_id,
@@ -2927,7 +2932,7 @@ pub struct OperatorBoundary {
 pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     boundary: Option<OperatorBoundary>,
     launch_guard: std::sync::MutexGuard<'a, ()>,
     held_resume_json: Option<String>,
@@ -3061,7 +3066,7 @@ pub(crate) fn compose_replacement_seed_at(
 pub fn resume_job_from_digest(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
 ) -> Result<Run, String> {
     resume_job_from_digest_attributed(orch, job_id, identity_override, None)
 }
@@ -3069,7 +3074,7 @@ pub fn resume_job_from_digest(
 pub(crate) fn resume_job_from_digest_attributed(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
 ) -> Result<Run, String> {
     force_digest_reseed(
@@ -3100,7 +3105,7 @@ fn force_digest_reseed(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     reason: Option<&'static str>,
     remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
 ) -> Result<Run, String> {
@@ -3189,7 +3194,7 @@ pub fn continue_job_or_enqueue(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     request_id: Option<&str>,
 ) -> Result<Option<Run>, String> {
     continue_job_or_enqueue_inner(
@@ -3207,7 +3212,7 @@ pub fn continue_job_or_enqueue_as_operator(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     request_id: Option<&str>,
     operator: &cairn_common::identity::PrincipalRef,
 ) -> Result<Option<Run>, String> {
@@ -3226,7 +3231,7 @@ pub fn continue_job_or_enqueue_as_remote(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     remote: &cairn_db::remote_lifecycle::RemoteActor,
 ) -> Result<Option<Run>, String> {
     continue_job_or_enqueue_inner(
@@ -3267,7 +3272,7 @@ fn continue_job_or_enqueue_inner(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     request_id: Option<&str>,
     operator: Option<(
         &cairn_common::identity::PrincipalRef,
@@ -3418,6 +3423,19 @@ pub struct ResumeContext {
     pub expected_head_turn_id: Option<String>,
     pub remote_action: Option<(&'static str, cairn_db::remote_lifecycle::RemoteActor)>,
     pub message_custody: MessageCustody,
+    pub delivers_queued: bool,
+    // WHY: a hold's own delivery says NoPrompt here even for input a person wrote, because nobody
+    // is at the machine when it runs. Unset is a caller that is not a hold's delivery.
+    pub credential_access: Option<crate::credentials::CredentialAccess>,
+    pub login_account: Option<String>,
+}
+
+impl ResumeContext {
+    fn credential_access(context: Option<&Self>) -> crate::credentials::CredentialAccess {
+        context
+            .and_then(|context| context.credential_access)
+            .unwrap_or(crate::credentials::CredentialAccess::PromptAllowed)
+    }
 }
 
 #[doc(hidden)]
@@ -3464,6 +3482,8 @@ pub struct HeldContinuation {
     reporter_uri: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     leave_goal_untouched: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivers_queued: bool,
 }
 impl HeldContinuation {
     #[doc(hidden)]
@@ -3509,6 +3529,7 @@ impl HeldContinuation {
             carried_thread_message_id: c.carried_thread_message_id,
             reporter_uri: c.reporter_uri,
             leave_goal_untouched: c.leave_goal_untouched,
+            delivers_queued: c.delivers_queued && message.is_none(),
         }
     }
 
@@ -3584,6 +3605,8 @@ pub(crate) fn resume_held_continuation(
             carried_thread_message_id: held.carried_thread_message_id,
             reporter_uri: held.reporter_uri,
             leave_goal_untouched: held.leave_goal_untouched,
+            delivers_queued: held.delivers_queued,
+            credential_access: Some(crate::credentials::CredentialAccess::NoPrompt),
             ..Default::default()
         }),
         intent,
@@ -3703,7 +3726,7 @@ pub fn continue_job_impl(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     prompt_resume: Option<ResumeContext>,
 ) -> Result<Run, String> {
     continue_job_impl_with_intent(
@@ -3722,7 +3745,7 @@ fn continue_job_impl_with_intent(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
 ) -> Result<Run, String> {
@@ -3890,12 +3913,22 @@ pub fn continue_job_launch_locked_for_recovery<'a>(
     prompt_resume: Option<ResumeContext>,
     launch_guard: std::sync::MutexGuard<'a, ()>,
 ) -> Result<RecoveryContinuation, String> {
+    continue_job_launch_locked_as(WakeCause::System, orch, job_id, prompt_resume, launch_guard)
+}
+
+pub(crate) fn continue_job_launch_locked_as<'a>(
+    cause: WakeCause,
+    orch: &Orchestrator,
+    job_id: &str,
+    prompt_resume: Option<ResumeContext>,
+    launch_guard: std::sync::MutexGuard<'a, ()>,
+) -> Result<RecoveryContinuation, String> {
     let ContinuationLaunch {
         run,
         turn_id,
         started,
     } = continue_job_launch_locked(
-        WakeCause::System,
+        cause,
         orch,
         job_id,
         None,
@@ -4029,7 +4062,7 @@ fn continue_job_launch_locked(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
     trace: ResumeTrace<'_>,
@@ -4125,9 +4158,34 @@ fn continue_job_launch_locked(
     } else {
         continuation_intent
     };
+    let prompt_resume = prompt_resume.map(|context| ResumeContext {
+        delivers_queued: context.delivers_queued
+            && old_input.as_ref().is_none_or(|held| held.delivers_queued),
+        ..context
+    });
     let hold_id = prompt_resume
         .as_ref()
         .and_then(|c| c.resolving_hold_id.clone());
+    let login_account = match prompt_resume
+        .as_ref()
+        .and_then(|context| context.login_account.clone())
+    {
+        Some(account) => Some(account),
+        None => run_db_borrowed(
+            cairn_attention::wakes::provider_limits::continued_login_account(
+                &owning_db_for_intent,
+                job_id,
+                hold_id.as_deref(),
+            ),
+        )?,
+    };
+    let prompt_resume = match login_account {
+        Some(account) => Some(ResumeContext {
+            login_account: Some(account),
+            ..prompt_resume.unwrap_or_default()
+        }),
+        None => prompt_resume,
+    };
     if let Some(hold_id) = &hold_id {
         let matches=run_db_borrowed(async {
             let db=cairn_core_base::routing::owning_db_for_job(&orch.db,job_id).await.map_err(|e|e.to_string())?;
@@ -4224,7 +4282,7 @@ fn continue_job_launch_locked_inner(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::RuntimeIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
     trace: ResumeTrace<'_>,
@@ -4567,6 +4625,11 @@ fn continue_job_launch_locked_inner(
                 if cairn_attention::wakes::provider_limits::integration_update_model_ref(
                     &capacity.subject,
                 )
+                .or_else(|| {
+                    cairn_attention::wakes::provider_limits::sign_in_wait_model_ref(
+                        &capacity.subject,
+                    )
+                })
                 .is_some()
                 {
                     let held = HeldContinuation::capture(
@@ -4692,26 +4755,48 @@ fn continue_job_launch_locked_inner(
                     source,
                 ))?;
                 agy_conversation_missing = !lives_here;
-                match agy_residence(
-                    orch,
-                    job_id,
-                    Some(&project_id),
-                    job.model.as_deref(),
-                    AgyConversation {
-                        account: source,
-                        refused: source_refused,
-                        lives_here,
-                    },
-                    i64::from(now),
-                )? {
+                let sign_in_wait = orch.provider_metadata().is_err().then(|| {
+                    cairn_attention::wakes::provider_limits::sign_in_wait(
+                        "agy",
+                        job.model.as_deref(),
+                    )
+                });
+                let residence = if sign_in_wait.is_some() {
+                    AgyResidence::Wait
+                } else {
+                    agy_residence(
+                        orch,
+                        job_id,
+                        Some(&project_id),
+                        job.model.as_deref(),
+                        AgyConversation {
+                            account: source,
+                            refused: source_refused,
+                            lives_here,
+                        },
+                        i64::from(now),
+                    )?
+                };
+                match residence {
                     AgyResidence::Resume => None,
                     AgyResidence::Replace(account) => Some(account),
                     AgyResidence::Wait => {
-                        let reason = if agy_conversation_missing {
-                            "Antigravity has no copy of this conversation on this machine. Cairn will continue it from its own history as soon as a signed-in Antigravity account can serve it."
-                        } else {
-                            "The Antigravity conversation cannot resume on an available account yet."
-                        };
+                        let refusal = sign_in_wait.unwrap_or_else(|| {
+                            cairn_models::types::supply::CapacityRefusal {
+                                subject: format!(
+                                    "agy/{}",
+                                    job.model.as_deref().unwrap_or("the requested model")
+                                ),
+                                reason: if agy_conversation_missing {
+                                    "Antigravity has no copy of this conversation on this machine. Cairn will continue it from its own history as soon as a signed-in Antigravity account can serve it."
+                                } else {
+                                    "The Antigravity conversation cannot resume on an available account yet."
+                                }
+                                .into(),
+                                retry_at: None,
+                                retry_account: None,
+                            }
+                        });
                         if let Some(turn) = precreated_turn_id.as_deref() {
                             let held = HeldContinuation::capture(
                                 message.as_ref(),
@@ -4720,15 +4805,6 @@ fn continue_job_launch_locked_inner(
                                 cause,
                             );
                             let json = serde_json::to_string(&held).map_err(|e| e.to_string())?;
-                            let refusal = cairn_models::types::supply::CapacityRefusal {
-                                subject: format!(
-                                    "agy/{}",
-                                    job.model.as_deref().unwrap_or("the requested model")
-                                ),
-                                reason: reason.into(),
-                                retry_at: None,
-                                retry_account: None,
-                            };
                             super::hold_refused_launch(
                                 &owning_db,
                                 job_id,
@@ -4742,7 +4818,7 @@ fn continue_job_launch_locked_inner(
                             pending_launch_turn.turn_id = None;
                             pending_launch_turn.wrote_running_job_id = None;
                         }
-                        return Err(reason.into());
+                        return Err(refusal.reason);
                     }
                 }
             }
@@ -6082,6 +6158,10 @@ fn continue_job_launch_locked_inner(
             orch,
             PreparedJob {
                 initial_input_is_operator: false,
+                credential_access: ResumeContext::credential_access(prompt_resume.as_ref()),
+                login_account: prompt_resume
+                    .as_ref()
+                    .and_then(|context| context.login_account.clone()),
                 launch_branch: None,
                 resume_json: {
                     let mut held = HeldContinuation::capture(

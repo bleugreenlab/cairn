@@ -423,7 +423,10 @@ async fn an_export_waits_for_the_first_listing_and_then_scrubs_a_moved_token() {
 
     assert_eq!(pass(&store, &from), vec![]);
     let mut seed = ExportScrubSeed::default();
-    visit_export_secrets_in(&store, |at, value| seed.add_credential(at, value)).unwrap();
+    let locator = cairn_common::workspace_teardown::SecretLocator::SecretStoreSlot {
+        slot: "account-token".into(),
+    };
+    visit_export_secrets_in(&store, |_, value| seed.add_credential(&locator, value)).unwrap();
     let text = seed
         .finish()
         .unwrap()

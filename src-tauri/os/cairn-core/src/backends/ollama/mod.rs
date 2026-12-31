@@ -19,24 +19,41 @@ pub const OLLAMA_BACKEND_NAME: &str = "Ollama";
 #[derive(Debug, Clone, Copy)]
 pub struct OllamaBackend;
 
-#[allow(dead_code)]
-pub(crate) fn ollama_host_for_model(orch: &Orchestrator, model: &str) -> Option<(String, String)> {
-    ollama_host_for_model_in_project(orch, model, None)
+pub(crate) struct OllamaHost {
+    pub(crate) account_id: String,
+    pub(crate) label: String,
+    pub(crate) url: String,
+}
+
+pub(crate) fn ollama_hosts(
+    orch: &Orchestrator,
+    project_id: Option<&str>,
+) -> Result<Vec<OllamaHost>, String> {
+    let Some(metadata) = orch.provider_metadata()? else {
+        return Ok(Vec::new());
+    };
+    Ok(metadata
+        .accounts_for_provider(ApiProvider::Ollama, project_id)
+        .into_iter()
+        .filter_map(|account| match &account.auth {
+            ProviderAuth::BaseUrl { url } => Some(OllamaHost {
+                account_id: account.id.clone(),
+                label: account.label.clone(),
+                url: url.clone(),
+            }),
+            _ => None,
+        })
+        .collect())
 }
 
 fn ollama_host_for_model_in_project(
     orch: &Orchestrator,
     model: &str,
     project_id: Option<&str>,
-) -> Option<(String, String)> {
-    let store = orch.get_credential_store()?;
-    let accounts: Vec<_> = store
-        .accounts_for_provider(ApiProvider::Ollama, project_id)
+) -> Result<Option<(String, String)>, String> {
+    let accounts = ollama_hosts(orch, project_id)?
         .into_iter()
-        .filter_map(|account| match &account.auth {
-            ProviderAuth::BaseUrl { url } => Some((account.id.clone(), url.clone())),
-            _ => None,
-        })
+        .map(|host| (host.account_id, host.url))
         .collect();
     let served_ids = orch
         .get_model_catalog()
@@ -49,7 +66,7 @@ fn ollama_host_for_model_in_project(
                 .find(|entry| entry.model == model || entry.id == model)
         })
         .map(|entry| entry.serving_account_ids);
-    select_priority_host(accounts, served_ids.as_deref())
+    Ok(select_priority_host(accounts, served_ids.as_deref()))
 }
 
 #[doc(hidden)]
@@ -110,19 +127,10 @@ impl AgentBackend for OllamaBackend {
         orch: &Orchestrator,
         project_id: Option<&str>,
     ) -> Result<(), String> {
-        let configured = orch
-            .get_credential_store()
-            .map(|store| {
-                store
-                    .accounts_for_provider(ApiProvider::Ollama, project_id)
-                    .into_iter()
-                    .any(|account| matches!(account.auth, ProviderAuth::BaseUrl { .. }))
-            })
-            .unwrap_or(false);
-        if configured {
-            Ok(())
-        } else {
+        if ollama_hosts(orch, project_id)?.is_empty() {
             Err("needs a configured Ollama host".to_string())
+        } else {
+            Ok(())
         }
     }
     fn response_model_availability(
@@ -131,15 +139,10 @@ impl AgentBackend for OllamaBackend {
         project_id: Option<&str>,
         model: &str,
     ) -> Result<(), String> {
-        self.response_completion_availability(orch, project_id)?;
-        let store = orch
-            .get_credential_store()
-            .ok_or_else(|| "needs a configured Ollama host".to_string())?;
-        let scoped_accounts: Vec<_> = store
-            .accounts_for_provider(ApiProvider::Ollama, project_id)
-            .into_iter()
-            .map(|account| account.id.as_str())
-            .collect();
+        let hosts = ollama_hosts(orch, project_id)?;
+        if hosts.is_empty() {
+            return Err("needs a configured Ollama host".to_string());
+        }
         let discovered = orch
             .get_model_catalog()
             .into_iter()
@@ -152,9 +155,10 @@ impl AgentBackend for OllamaBackend {
             });
         match discovered {
             Some(entry)
-                if entry.serving_account_ids.iter().any(|account_id| {
-                    scoped_accounts.iter().any(|scoped| *scoped == account_id)
-                }) =>
+                if entry
+                    .serving_account_ids
+                    .iter()
+                    .any(|account_id| hosts.iter().any(|host| host.account_id == *account_id)) =>
             {
                 Ok(())
             }
@@ -171,7 +175,7 @@ impl AgentBackend for OllamaBackend {
     ) -> Result<CompletionOutcome, CompletionFailure> {
         let adapter =
             adapter::OllamaAdapter::new(orch, &request.model, request.project_id.as_deref())
-                .map_err(|_| CompletionError::BackendUnavailable)?;
+                .map_err(CompletionError::Upstream)?;
         Ok(adapter.complete(orch.models_runtime().complete.as_ref(), request)?)
     }
     fn completion_shape(&self) -> CompletionShape {
@@ -215,6 +219,8 @@ impl AgentBackend for OllamaBackend {
         model: Option<&str>,
     ) -> bool {
         ollama_host_for_model_in_project(orch, model.unwrap_or_default(), project_id)
+            .ok()
+            .flatten()
             .is_none_or(|(_, url)| crate::backends::endpoint_needs_host_network(&url))
     }
     fn call_batch_capability(&self) -> crate::backends::CallBatchCapability {

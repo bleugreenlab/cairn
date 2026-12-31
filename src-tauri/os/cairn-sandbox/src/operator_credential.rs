@@ -329,10 +329,10 @@ impl OperatorCredentialFloor {
         if !(self.in_home_family(dir) || self.homes.iter().any(|home| same_path(home, dir))) {
             return false;
         }
-        same_name(name, OPERATOR_SECRET_FILE)
-            || same_name(name, SECRET_STORE_FILE)
-            || same_name(name, BOX_SETUP_CUSTODY_FILE)
-            || (same_name(name, MCP_SECRET_FILE) && !self.is_another_installs_dev_home(dir))
+        CREDENTIAL_FILES.into_iter().any(|file| {
+            same_name(name, file)
+                && (file != MCP_SECRET_FILE || !self.is_another_installs_dev_home(dir))
+        })
     }
 
     fn is_another_installs_dev_home(&self, dir: &Path) -> bool {
@@ -607,8 +607,6 @@ impl OperatorCredentialFloor {
         if let Some(os_home) = &self.os_home {
             let base = regex_literal(&os_home.to_string_lossy());
             let family = regex_literal(HOME_FAMILY_PREFIX);
-            let operator = regex_literal(OPERATOR_SECRET_FILE);
-            credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{operator}$\")"));
             credentials.push(format!(
                 "(regex #\"{}\")",
                 machine_secret_family_regex(&base)
@@ -624,9 +622,12 @@ impl OperatorCredentialFloor {
                     })
                     .map(|home| literal_rule(&home.join(MCP_SECRET_FILE))),
             );
-            for sealed in [SECRET_STORE_FILE, BOX_SETUP_CUSTODY_FILE] {
-                let sealed = regex_literal(sealed);
-                credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{sealed}$\")"));
+            for file in CREDENTIAL_FILES
+                .into_iter()
+                .filter(|file| *file != MCP_SECRET_FILE)
+            {
+                let file = regex_literal(file);
+                credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{file}$\")"));
             }
             home_nodes.push(format!("(regex #\"^{base}/{family}[^/]*$\")"));
             // WHY: a symlink planted at a family name would relocate a future home past every rule
@@ -738,8 +739,10 @@ fn credential_label(file: &str) -> &'static str {
         "the sealed secret store secrets.sealed"
     } else if file == BOX_SETUP_CUSTODY_FILE {
         "the box setup tokens box-setup.sealed"
-    } else {
+    } else if file == MCP_SECRET_FILE {
         "the machine secret mcp_auth_secret"
+    } else {
+        "the private provider account or migration file"
     }
 }
 
@@ -1718,12 +1721,17 @@ mod tests {
             [PathBuf::from("/opt/cairn/home")],
         );
         let rules = floor.sbpl_rules();
-        assert!(rules.contains(
-            r#"(deny file-read-data file-write* (regex #"^/Users/x/\.cairn[^/]*/operator_auth_secret$") (regex #"^/Users/x/\.cairn("#
-        ));
-        assert!(rules.contains(
-            r#"(literal "/opt/cairn/home/operator_auth_secret") (literal "/opt/cairn/home/mcp_auth_secret") (literal "/opt/cairn/home/secrets.sealed") (literal "/opt/cairn/home/box-setup.sealed")"#
-        ));
+        let credential_denial = rules
+            .lines()
+            .find(|line| line.starts_with("(deny file-read-data file-write* "))
+            .expect("credential data and writes are denied");
+        assert!(credential_denial
+            .contains(r#"(regex #"^/Users/x/\.cairn[^/]*/operator_auth_secret$")"#));
+        for file in CREDENTIAL_FILES {
+            assert!(
+                credential_denial.contains(&literal_rule(&Path::new("/opt/cairn/home").join(file)))
+            );
+        }
         assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/box-setup\.sealed$")"#));
         assert!(rules.contains(r#"(regex #"^/Users/x/\.cairn[^/]*/secrets\.sealed$")"#));
         assert!(floor.names_credential(Path::new("/Users/x/.cairn-dev-feature/secrets.sealed")));

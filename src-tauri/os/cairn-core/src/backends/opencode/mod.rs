@@ -13,8 +13,9 @@ use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
     CompletionRole, CompletionShape, SessionConfig,
 };
-use crate::credentials::{ApiProvider, ProviderAuth};
+use crate::credentials::{ApiProvider, CredentialAccess, ProviderAuth, SecretRef};
 use crate::orchestrator::Orchestrator;
+use cairn_common::security::BrokeredSecret;
 use cairn_models::types::catalog::{
     DiscoveredModel, OptionChoice, OptionKind, ProviderOptionDescriptor, ProviderOptionKey,
     VerbKind, Wire,
@@ -29,17 +30,32 @@ pub(crate) const DEFAULT_MODEL: &str = "glm-5.2";
 #[derive(Debug, Clone, Copy)]
 pub struct OpenCodeBackend;
 
-pub(crate) fn opencode_api_key(orch: &Orchestrator) -> Option<String> {
-    orch.get_credential_store().and_then(|store| {
-        store
-            .accounts_for_provider(ApiProvider::OpenCode, None)
-            .into_iter()
-            .find(|account| account.serves_backend(OPENCODE_BACKEND_KEY))
-            .and_then(|account| match &account.auth {
-                ProviderAuth::ApiKey { value } => Some(value.clone()),
-                _ => None,
-            })
-    })
+fn opencode_key_slot(orch: &Orchestrator) -> Result<Option<SecretRef>, String> {
+    Ok(orch.provider_metadata()?.and_then(|metadata| {
+        let account =
+            metadata.best_account_for(ApiProvider::OpenCode, OPENCODE_BACKEND_KEY, None, None)?;
+        match &account.auth {
+            ProviderAuth::ApiKey { value } => Some(value.clone()),
+            _ => None,
+        }
+    }))
+}
+
+pub(crate) fn opencode_api_key(
+    orch: &Orchestrator,
+    access: CredentialAccess,
+) -> Result<Option<BrokeredSecret>, String> {
+    opencode_key_slot(orch)?
+        .map(|slot| {
+            orch.resolve_provider_api_key_with_access(
+                ApiProvider::OpenCode,
+                &slot,
+                "OpenCode Go request",
+                access,
+            )
+        })
+        .transpose()
+        .map_err(String::from)
 }
 
 fn catalog_entry(orch: &Orchestrator, model: &str) -> Option<DiscoveredModel> {
@@ -306,7 +322,7 @@ impl AgentBackend for OpenCodeBackend {
         orch: &Orchestrator,
         _project_id: Option<&str>,
     ) -> Result<(), String> {
-        opencode_api_key(orch)
+        opencode_key_slot(orch)?
             .map(|_| ())
             .ok_or_else(|| "needs an OpenCode Go API key".to_string())
     }
@@ -339,15 +355,18 @@ impl AgentBackend for OpenCodeBackend {
             )
             .into());
         }
-        let api_key = opencode_api_key(orch).ok_or(CompletionError::BackendUnavailable)?;
         let protocol = model_wire(orch, &request.model, VerbKind::Complete)
             .map_err(CompletionError::InvalidRequest)?;
+        let api_key = opencode_api_key(orch, CredentialAccess::PromptAllowed)
+            .and_then(|key| key.ok_or_else(|| "needs an OpenCode Go API key".to_string()))
+            .map_err(CompletionError::Upstream)?;
+        let api_key = api_key.expose();
         let started = std::time::Instant::now();
         let llm = orch.models_runtime().complete.as_ref();
         let outcome = match protocol {
-            Wire::OpenAiChatCompletions => complete_chat(llm, &api_key, request, started),
-            Wire::AnthropicMessages => complete_messages(llm, &api_key, request, started),
-            Wire::OpenAiResponses => complete_responses(llm, &api_key, request, started),
+            Wire::OpenAiChatCompletions => complete_chat(llm, api_key, request, started),
+            Wire::AnthropicMessages => complete_messages(llm, api_key, request, started),
+            Wire::OpenAiResponses => complete_responses(llm, api_key, request, started),
             _ => Err(CompletionError::InvalidRequest(format!(
                 "{} is served over an endpoint family Cairn has no mapping for.",
                 request.model

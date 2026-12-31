@@ -93,7 +93,13 @@ impl ProfileCli for IsolatedCli {
         id: &str,
         op: IsolatedOperation,
     ) -> Result<Output, IsolatedFailure> {
-        agy::run_isolated_operation(orch, id, op).await
+        agy::run_isolated_operation(
+            orch,
+            id,
+            op,
+            crate::credentials::CredentialAccess::PromptAllowed,
+        )
+        .await
     }
 
     async fn adopt(&self, id: &str) -> Result<(), IsolatedFailure> {
@@ -198,7 +204,9 @@ async fn sign_out(orch: &Orchestrator, cli: &dyn ProfileCli, id: &str) -> Result
     match cli.run(orch, id, IsolatedOperation::Logout).await {
         Ok(output) if output.status.success() => Ok(true),
         Ok(_) => Err("Antigravity could not sign this account out; try again".into()),
-        Err(IsolatedFailure::Failed(message)) => Err(message),
+        Err(IsolatedFailure::Unavailable(message) | IsolatedFailure::Failed(message)) => {
+            Err(message)
+        }
         Err(IsolatedFailure::KeychainUnusable) => {
             log::warn!("Antigravity profile {id} was not signed out: {KEYCHAIN_UNUSABLE}");
             Ok(false)
@@ -288,8 +296,10 @@ fn verified_login(login: Output, status: Output) -> Result<(String, Option<Strin
 }
 
 impl Orchestrator {
-    fn agy_account(&self, id: &str) -> Option<ProviderAccount> {
-        self.get_credential_store()?
+    fn agy_account(&self, id: &str) -> Option<ProviderAccount<crate::credentials::SecretRef>> {
+        self.provider_metadata()
+            .ok()
+            .flatten()?
             .accounts
             .iter()
             .find(|account| {
@@ -324,7 +334,11 @@ impl Orchestrator {
     }
 
     pub(super) fn agy_profile_homes(&self) -> Vec<(String, std::path::PathBuf)> {
-        let accounts = self.get_credential_store().map(|store| store.accounts);
+        let accounts = self
+            .provider_metadata()
+            .ok()
+            .flatten()
+            .map(|metadata| metadata.store.accounts);
         accounts
             .unwrap_or_default()
             .into_iter()
@@ -1002,14 +1016,16 @@ impl Orchestrator {
             }
             account.health = None;
             account.auth = ProviderAuth::AgyProfile {
-                host_id: cairn_models::accounts::crypto::get_machine_id(),
+                host_id: cairn_models::accounts::crypto::machine_marker(
+                    &cairn_models::accounts::crypto::get_machine_id(),
+                ),
             };
             store.clear_stale_plan_choices();
             store
                 .accounts
                 .iter()
                 .find(|account| account.id == id)
-                .map(AccountInfo::from)
+                .map(|account| store.account_info(account))
                 .ok_or_else(|| "Antigravity profile no longer exists".to_string())
         })?;
         self.emit_config_changed();
@@ -1028,6 +1044,7 @@ impl Orchestrator {
     }
 
     async fn remove_agy_profile(&self, cli: &dyn ProfileCli, id: &str) -> Result<(), String> {
+        self.provider_metadata()?;
         cli.qualify()?;
         let _operation = self
             .agy_profiles
@@ -1075,6 +1092,7 @@ impl Orchestrator {
     }
 
     async fn recover_agy_profiles_with(&self, cli: &dyn ProfileCli) -> Result<(), String> {
+        self.provider_metadata()?;
         let _operation = self.agy_profiles.operations.lock().await;
         let pending = self
             .db
@@ -1154,8 +1172,10 @@ impl Orchestrator {
     // process can hold a keychain while it is renamed here.
     async fn adopt_login_named_keychains(&self, cli: &dyn ProfileCli) {
         let ids: Vec<String> = self
-            .get_credential_store()
-            .map(|store| store.accounts)
+            .provider_metadata()
+            .ok()
+            .flatten()
+            .map(|metadata| metadata.store.accounts)
             .unwrap_or_default()
             .into_iter()
             .filter(|account| {
@@ -1174,7 +1194,7 @@ impl Orchestrator {
                 Err(IsolatedFailure::KeychainUnusable) => {
                     self.hold_agy_profile_with_unusable_keychain(&id)
                 }
-                Err(IsolatedFailure::Failed(error)) => {
+                Err(IsolatedFailure::Unavailable(error) | IsolatedFailure::Failed(error)) => {
                     log::warn!("Could not prepare Antigravity profile {id}: {error}")
                 }
             }
@@ -1297,19 +1317,9 @@ impl Orchestrator {
 
     fn edit_agy_store<T>(
         &self,
-        edit: impl FnOnce(&mut crate::credentials::CredentialStore) -> Result<T, String>,
+        edit: impl FnOnce(&mut crate::credentials::ProviderMetadata) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut guard = self
-            .credential_store
-            .lock()
-            .map_err(|_| "Identity store lock poisoned")?;
-        let mut updated = guard.clone().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
-        });
-        let result = edit(&mut updated)?;
-        self.credential_store.persist_locked(&mut updated)?;
-        *guard = Some(updated);
-        Ok(result)
+        self.edit_provider_metadata(|metadata| edit(metadata).map(|result| (result, true)))
     }
 
     async fn agy_phase(&self, id: &str) -> Result<Option<String>, String> {
@@ -1717,7 +1727,6 @@ mod tests {
             orch.config_dir.clone(),
             crate::surface_testing::surface_ports(),
         )
-        .credential_store(orch.credential_store.durable())
         .build();
         drop(orch);
         let orch = restarted;

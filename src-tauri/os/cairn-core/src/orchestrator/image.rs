@@ -90,10 +90,14 @@ impl Orchestrator {
         let unavailable = |why: String| format!("{provider} {why}");
         match offer.served.wire {
             Wire::OpenRouterImages => {
-                let api_key = crate::backends::openrouter::openrouter_api_key(self)
-                    .ok_or_else(|| unavailable("needs an OpenRouter API key to draw".into()))?;
+                let api_key = crate::backends::openrouter::openrouter_api_key(
+                    self,
+                    crate::credentials::CredentialAccess::PromptAllowed,
+                )
+                .map_err(unavailable)?
+                .ok_or_else(|| unavailable("needs an OpenRouter API key to draw".into()))?;
                 Ok(Drawer::Http(cairn_models::image::openrouter::endpoint(
-                    &api_key,
+                    api_key.expose(),
                     &cairn_models::openrouter::Attribution::cairn(),
                 )))
             }

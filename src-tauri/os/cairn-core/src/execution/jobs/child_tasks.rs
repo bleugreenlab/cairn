@@ -184,6 +184,8 @@ fn create_child_task_inner(
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: operator.is_some(),
+            credential_access: crate::credentials::CredentialAccess::PromptAllowed,
+            login_account: None,
             job_id: job_id.clone(),
             project_id,
             run_id: run_id.clone(),

@@ -1,5 +1,5 @@
-use cairn_core::credentials::CodexAuth;
-use cairn_core::credentials::RoutedProvider;
+use cairn_core::credentials::CredentialAccess::PromptAllowed;
+use cairn_core::credentials::{CodexAuth, RoutedProvider, SecretRef};
 use cairn_core::internal::backends::codex::backend_impl::*;
 use cairn_core::internal::backends::codex::CodexBackend;
 use cairn_core::internal::backends::AgentBackend;
@@ -31,6 +31,7 @@ async fn launching_orchestrator(
     name: &str,
     subscriptions: RenewingCodex,
 ) -> (Orchestrator, RecordingProcessSpawner) {
+    cairn_core::security::secret_store::open_for_test();
     let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
     let root = tempfile::tempdir().unwrap().keep();
     let state = Arc::new(DbState::new(
@@ -54,7 +55,7 @@ async fn launching_orchestrator(
     (orch, spawner)
 }
 
-fn expired_subscription() -> CodexAuth {
+fn expired_subscription(orch: &Orchestrator) -> CodexAuth<SecretRef> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     let exp = chrono::Utc::now().timestamp() - 60;
@@ -62,15 +63,25 @@ fn expired_subscription() -> CodexAuth {
         "e30.{}.at-1",
         URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string())
     );
-    CodexAuth::OAuthToken(
-        serde_json::json!({"tokens": {
-            "id_token": "id-1",
-            "access_token": access_token,
-            "refresh_token": "rt-1",
-            "account_id": "chatgpt-1",
-        }})
-        .to_string(),
-    )
+    let login = serde_json::json!({"tokens": {
+        "id_token": "id-1",
+        "access_token": access_token,
+        "refresh_token": "rt-1",
+        "account_id": "chatgpt-1",
+    }});
+    let account = orch
+        .add_account(
+            cairn_core::credentials::ApiProvider::OpenAI,
+            "Expired subscription".into(),
+            cairn_core::credentials::ProviderAuth::OAuthToken {
+                value: login.to_string(),
+            },
+            None,
+        )
+        .unwrap();
+    CodexAuth::ManagedLogin {
+        account_id: account.id,
+    }
 }
 
 fn live_subscription() -> String {
@@ -94,15 +105,19 @@ fn live_subscription() -> String {
 async fn a_launch_on_an_expired_access_token_signs_in_on_the_renewed_one() {
     let authority = RenewingCodex::default();
     let (orch, _) = launching_orchestrator("codex-launch-renews", authority.clone()).await;
-    let auth = expired_subscription();
+    let auth = expired_subscription(&orch);
 
-    let (state, _) = codex_oauth_state(&orch, &auth).expect("the launch goes ahead");
-    let login = codex_login(&orch, &auth, state.as_ref())
+    let (state, account) =
+        codex_oauth_state(&orch, &auth, PromptAllowed).expect("the launch goes ahead");
+    let login = codex_login(&orch, &auth, state.as_ref(), PromptAllowed)
         .unwrap()
         .expect("a subscription is signed in");
 
     assert_eq!(authority.asked().len(), 1, "renewed once, before login");
-    assert_eq!(authority.asked()[0].spending.as_deref(), Some("rt-1"));
+    assert_eq!(
+        Some(&authority.asked()[0].cairn_account_id),
+        account.as_ref()
+    );
     let login = login.expose();
     assert_eq!(login["accessToken"], "at-2");
     assert!(
@@ -115,15 +130,15 @@ async fn a_launch_on_an_expired_access_token_signs_in_on_the_renewed_one() {
 async fn an_unrecoverable_renewal_refuses_the_launch_before_codex_starts() {
     let (orch, spawner) =
         launching_orchestrator("codex-launch-refused", RenewingCodex::refusing()).await;
-    let auth = expired_subscription();
+    let auth = expired_subscription(&orch);
 
-    let Err(_) = acquire_shard(&orch, &auth, None) else {
+    let Err(_) = acquire_shard(&orch, &auth, None, PromptAllowed) else {
         panic!("a launch on dead tokens must be refused");
     };
 
     assert_eq!(spawner.spawn_count(), 0, "Codex was never spawned");
     assert!(
-        codex_oauth_state(&orch, &auth).is_err(),
+        codex_oauth_state(&orch, &auth, PromptAllowed).is_err(),
         "the dedicated host refuses through the same seam"
     );
     assert_eq!(spawner.spawn_count(), 0);
@@ -528,6 +543,7 @@ fn codex_rewind(turn: &str) -> cairn_models::interface::rewind::NativeRewind {
 }
 
 async fn pooled_fixture() -> (Orchestrator, Requests, Arc<ScriptedAppServer>) {
+    cairn_core::security::secret_store::open_for_test();
     let requests: Requests = Arc::default();
     let scripted = Arc::new(ScriptedAppServer::new(requests.clone()));
     let mut orch = cairn_core::internal::orchestrator::models::testing::seeded_orchestrator_with(
@@ -563,7 +579,7 @@ async fn pooled_fixture() -> (Orchestrator, Requests, Arc<ScriptedAppServer>) {
             )
             .await
             .unwrap();
-    for seeded in orch.list_accounts(None) {
+    for seeded in orch.list_accounts(None).unwrap() {
         if seeded.api_provider == cairn_core::credentials::ApiProvider::OpenAI {
             orch.remove_account(&seeded.id).unwrap();
         }
@@ -601,6 +617,12 @@ async fn pinned_account(orch: &Orchestrator) -> Option<String> {
         .await
         .unwrap()
         .flatten()
+}
+
+async fn pinned_auth(orch: &Orchestrator) -> CodexAuth<SecretRef> {
+    CodexAuth::ManagedLogin {
+        account_id: pinned_account(orch).await.unwrap(),
+    }
 }
 
 async fn start_pooled(
@@ -801,13 +823,13 @@ async fn usage_announced_on_a_pooled_server_is_recorded_for_the_account_it_is_si
         .expect("the pinned account signs in");
     let host = orch.clone();
     let (server, _ticket, signed_in) =
-        tokio::task::spawn_blocking(move || acquire_shard(&host, &auth, None))
+        tokio::task::spawn_blocking(move || acquire_shard(&host, &auth, None, PromptAllowed))
             .await
             .unwrap()
             .unwrap();
     assert_eq!(signed_in.as_deref(), Some(account.as_str()));
     let health = |id: &str| {
-        let store = orch.get_credential_store().unwrap();
+        let store = orch.provider_metadata().unwrap().unwrap();
         let account = store.accounts.iter().find(|account| account.id == id);
         account.unwrap().health.clone()
     };
@@ -871,7 +893,7 @@ async fn an_older_observation_recorded_last_leaves_the_accounts_newer_usage() {
         .resolve_provider_account("codex", &account)
         .and_then(|identity| identity.codex_auth)
         .expect("the pinned account signs in");
-    let (state, _) = codex_oauth_state(&orch, &auth).unwrap();
+    let (state, _) = codex_oauth_state(&orch, &auth, PromptAllowed).unwrap();
     let shard = || cairn_core::internal::backends::codex::pool::pool_host(&orch, state.clone());
     let (behind, ahead) = (shard(), shard());
     let now = chrono::Utc::now().timestamp();
@@ -894,7 +916,7 @@ async fn an_older_observation_recorded_last_leaves_the_accounts_newer_usage() {
         ..Default::default()
     };
     let recorded = || {
-        let store = orch.get_credential_store().unwrap();
+        let store = orch.provider_metadata().unwrap().unwrap();
         let health = store
             .accounts
             .iter()
@@ -1052,7 +1074,9 @@ async fn a_suspended_codex_session_restarts_on_account_and_model_changes() {
                     &CodexBackend,
                     &orch,
                     Some(&identity),
+                    PromptAllowed,
                 )
+                .unwrap()
                 .unwrap()
                 .server_instance_key
                 .unwrap(),
@@ -1641,19 +1665,15 @@ async fn an_ordinary_session_starts_where_it_was_admitted() {
     let (orch, _requests, scripted) = pooled_fixture().await;
     orch.run_bearers.mark_callback_socket_live();
     let pooled = config(&orch).await;
-    let auth = pooled
-        .identity
-        .as_ref()
-        .unwrap()
-        .codex_auth
-        .clone()
-        .unwrap();
+    let auth = pinned_auth(&orch).await;
     let placement = CodexBackend
-        .ordinary_placement(&orch, pooled.identity.as_ref())
+        .ordinary_placement(&orch, pooled.identity.as_ref(), PromptAllowed)
+        .unwrap()
         .unwrap();
     assert_eq!(
-        placement.server_instance_key.as_deref(),
-        Some(cairn_core::internal::backends::codex::placement::pool_key(&orch, &auth).as_str()),
+        placement.server_instance_key,
+        cairn_core::internal::backends::codex::placement::pool_key(&orch, &auth, PromptAllowed)
+            .ok(),
         "admission keys the launch as the live pool keys its server"
     );
     assert_eq!(placement.pool_ineligible_reason, None);
@@ -1768,7 +1788,10 @@ async fn a_launch_whose_placement_changed_is_readmitted_before_it_starts() {
     orch.run_bearers.mark_callback_socket_live();
     let (lease, snapshot) = leased_launch(&orch, Some("codex:stale@codex-0.0.1")).await;
     assert!(!start(&orch, lease, snapshot).await, "nothing started");
-    let now = CodexBackend.ordinary_placement(&orch, None).unwrap();
+    let now = CodexBackend
+        .ordinary_placement(&orch, None, PromptAllowed)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         admission_row(&orch).await,
         ("queued".to_string(), 1, now.server_instance_key.clone()),
@@ -1867,15 +1890,18 @@ async fn a_shard_it_cannot_record_is_never_published() {
         })
         .await
         .unwrap();
-    let auth = CodexAuth::OAuthToken(live_subscription());
+    let auth = pinned_auth(&orch).await;
     let refused = {
         let orch = orch.clone();
-        tokio::task::spawn_blocking(move || acquire_shard(&orch, &auth, None).err())
+        tokio::task::spawn_blocking(move || acquire_shard(&orch, &auth, None, PromptAllowed).err())
             .await
             .unwrap()
     }
     .expect("the open is refused");
-    assert!(refused.contains("could not record"), "{refused}");
+    assert!(
+        matches!(&refused, cairn_core::credentials::LoginError::Other(reason) if reason.contains("could not record")),
+        "{refused:?}"
+    );
     assert_eq!(scripted.servers_started(), 1, "it was started, then let go");
     assert!(
         orch.codex_pool.snapshot().servers.is_empty(),
@@ -1904,6 +1930,8 @@ async fn enqueue_numbered_pooled_launch(orch: &Orchestrator, key: &str, n: u32) 
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: false,
+            credential_prompt_allowed: true,
+            login_account_id: None,
             request_id: format!("req-{n}"),
             job_id: format!("job-{n}"),
             run_id: format!("run-{n}"),
@@ -1955,7 +1983,8 @@ async fn two_ordinary_codex_sessions_publish_one_server_then_release_one() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     orch.run_bearers.mark_callback_socket_live();
     let key = CodexBackend
-        .ordinary_placement(&orch, None)
+        .ordinary_placement(&orch, None, PromptAllowed)
+        .unwrap()
         .and_then(|placement| placement.server_instance_key)
         .expect("the fixture's identity pools");
     published_provider_admission(&orch).await.unwrap();
@@ -2082,7 +2111,8 @@ async fn a_hundred_admitted_launches_fill_two_shards_charged_two_units() {
     })
     .unwrap();
     let key = CodexBackend
-        .ordinary_placement(&orch, None)
+        .ordinary_placement(&orch, None, PromptAllowed)
+        .unwrap()
         .and_then(|placement| placement.server_instance_key)
         .expect("the fixture's identity pools");
     const LAUNCHES: u32 = 100;
@@ -2228,14 +2258,15 @@ async fn a_hundred_admitted_launches_fill_two_shards_charged_two_units() {
 async fn a_hundred_sessions_on_one_key_fill_two_shards_charged_two_units() {
     let (orch, _requests, scripted) = pooled_fixture().await;
     orch.run_bearers.mark_callback_socket_live();
-    let auth = CodexAuth::OAuthToken(live_subscription());
+    let auth = pinned_auth(&orch).await;
     let held = {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
             (0..100)
                 .map(|_| {
                     let began = std::time::Instant::now();
-                    let (server, ticket, _) = acquire_shard(&orch, &auth, None).unwrap();
+                    let (server, ticket, _) =
+                        acquire_shard(&orch, &auth, None, PromptAllowed).unwrap();
                     (server.id().to_string(), ticket, began.elapsed())
                 })
                 .collect::<Vec<_>>()
@@ -2332,6 +2363,8 @@ mod pool_admission;
 
 mod pool_rollout;
 
+mod sign_in_wait;
+
 async fn install_replacement(
     db: &cairn_core_base::storage::LocalDb,
     id: &str,
@@ -2409,8 +2442,10 @@ async fn a_prepared_native_start_resumes_once_and_every_other_start_is_seeded_fr
     });
     is_locked.recv().unwrap();
 
+    cairn_core::internal::orchestrator::models::testing::seed_launch_credentials(&orch);
     let start = |run: &str, session: &str, text: &str| {
-        let mut config = cairn_core::internal::orchestrator::models::testing::config(
+        let mut config = cairn_core::internal::orchestrator::models::testing::credentialed_config(
+            &orch,
             run,
             session,
             "gpt-coverage",

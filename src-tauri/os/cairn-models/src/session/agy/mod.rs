@@ -230,15 +230,17 @@ impl SessionProvider for AgyCli {
         host: &dyn SessionHost,
         spec: SessionSpec,
     ) -> Result<LaunchedSession, SessionError> {
-        if !matches!(spec.provider, ProviderSpec::Agy(_)) {
+        let ProviderSpec::Agy(agy) = &spec.provider else {
             return Err(SessionError::Setup(
                 "the Antigravity CLI opens only Antigravity sessions".to_string(),
             ));
-        }
+        };
         let cli_path = host.resolve_agy()?;
         let launch = Self::plan(&cli_path, &spec)?;
         match spec.account_id.as_deref() {
-            Some(id) => host.prepare_isolated_agy(id, &launch.home, &spec.cwd)?,
+            Some(id) => {
+                host.prepare_isolated_agy(id, &launch.home, &spec.cwd, agy.credential_access)?
+            }
             None => host.prepare_agy(&launch.home, &spec.cwd)?,
         }
         for file in &launch.files {

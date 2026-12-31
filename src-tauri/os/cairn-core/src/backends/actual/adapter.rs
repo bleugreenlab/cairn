@@ -1,8 +1,11 @@
-use super::{target_for_model, Target, ACTUAL_BACKEND_KEY, ACTUAL_BACKEND_NAME};
+use super::{
+    resolve_target, target_for_model, target_named, Target, ACTUAL_BACKEND_KEY, ACTUAL_BACKEND_NAME,
+};
 use crate::backends::http_loop::{Connection, WireAdapter};
 use crate::backends::openai_compat::http::{ChatDialect, ChatReasoning, Endpoint};
 use crate::backends::openai_compat::wire::{ChatContent, ChatMessage};
 use crate::backends::openai_compat::{completion_body, conversation};
+use crate::backends::session_login::{LoginRefusal, SessionLogin};
 use crate::backends::SessionConfig;
 use crate::backends::{CompletionError, CompletionOutcome, CompletionRequest};
 use crate::orchestrator::Orchestrator;
@@ -24,8 +27,15 @@ impl ActualAdapter {
         orch: &Orchestrator,
         model: &str,
         project_id: Option<&str>,
-    ) -> Result<Self, String> {
-        Ok(Self::for_target(target_for_model(orch, model, project_id)?))
+        login: SessionLogin<'_>,
+    ) -> Result<Self, LoginRefusal> {
+        let selected = match login.account_id {
+            Some(id) => target_named(orch, id, project_id)?,
+            None => target_for_model(orch, model, project_id)?,
+        };
+        resolve_target(orch, &selected, login.access)
+            .map(Self::for_target)
+            .map_err(LoginRefusal::on(&selected.account_id))
     }
 
     #[doc(hidden)]
@@ -143,7 +153,11 @@ impl WireAdapter for ActualAdapter {
         ""
     }
 
-    fn connection(&self, _: &Orchestrator) -> Result<Connection, String> {
+    fn connection(
+        &self,
+        _: &Orchestrator,
+        _: SessionLogin<'_>,
+    ) -> Result<Connection, LoginRefusal> {
         Ok(Connection { api_key: None })
     }
 

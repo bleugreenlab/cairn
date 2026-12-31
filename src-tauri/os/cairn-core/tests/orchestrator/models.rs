@@ -27,7 +27,7 @@ async fn the_facet_reads_exactly_what_the_providers_page_reads() {
         installed,
         enabled.iter().map(String::as_str).collect::<Vec<_>>()
     );
-    let page_catalog = orch.provider_catalog();
+    let page_catalog = orch.provider_catalog().unwrap();
     for provider in &catalog.providers {
         let page = page_catalog
             .iter()
@@ -63,7 +63,7 @@ async fn the_facet_reads_exactly_what_the_providers_page_reads() {
 
     assert_eq!(
         json(&orch.accounts(&scope).unwrap()),
-        json(&orch.list_accounts(None))
+        json(&orch.list_accounts(None).unwrap())
     );
     let usage = orch.usage(&scope, None).unwrap();
     let page_usage: Vec<ProviderPoolSnapshot> = enabled

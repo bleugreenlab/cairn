@@ -3,11 +3,13 @@ use std::time::{Duration, Instant};
 
 use crate::backends::codex::pool::{LostAttachment, ServerLossCause};
 use crate::backends::codex::{AttemptGate, Reattached};
+use crate::credentials::LoginError;
 use crate::models::TurnEndReason;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, RowExt};
+use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
+use cairn_workflow_core::turn::Settle;
 
-use super::common::{job_id_for_run, settle_turn_interruption, FailureOwner};
+use super::common::{job_id_for_run, settle_turn_interruption_conn, FailureOwner};
 use super::unanswered_calls::{open_call_names, settle_unanswered_calls, InterruptCause};
 
 pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_secs(60);
@@ -34,6 +36,9 @@ pub enum SessionRecovery {
         interrupted: Interrupted,
         continued: bool,
     },
+    Deferred {
+        interrupted: Interrupted,
+    },
     Failed {
         reason: String,
     },
@@ -44,6 +49,15 @@ pub(crate) struct Settled {
     run_id: String,
     job_id: Option<String>,
     interrupted: Interrupted,
+    hold: Option<String>,
+}
+
+fn reach(_orch: &Orchestrator, _step: &'static str) {
+    #[cfg(any(test, feature = "test-utils"))]
+    super::watchdog_recovery::test_hooks::reach(
+        &_orch.db.local,
+        super::watchdog_recovery::test_hooks::Seam::PooledLoss(_step),
+    );
 }
 
 pub fn recover_pooled_sessions(
@@ -91,7 +105,7 @@ pub fn recover_session_with(
     cause: ServerLossCause,
     lost: &LostAttachment,
     deadline: Instant,
-    attempt: impl FnOnce(&AttemptGate) -> Result<Reattached, String> + Send + 'static,
+    attempt: impl FnOnce(&AttemptGate) -> Result<Reattached, LoginError> + Send + 'static,
 ) -> SessionRecovery {
     match settle_loss(orch, lost) {
         Some(settled) => resume_settled(orch, cause, lost, settled, deadline, attempt),
@@ -103,7 +117,7 @@ fn settle_loss(orch: &Orchestrator, lost: &LostAttachment) -> Option<Settled> {
     let run_id = lost.identity.run_id.clone()?;
     let job_id = job_id_for_run(orch, &run_id);
     let launch_lock = job_id.as_deref().map(|job| orch.job_launch_lock(job));
-    let interrupted = {
+    let (interrupted, hold) = {
         let _guard = launch_lock
             .as_ref()
             .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
@@ -114,11 +128,12 @@ fn settle_loss(orch: &Orchestrator, lost: &LostAttachment) -> Option<Settled> {
         if !holds {
             return None;
         }
-        let interrupted = settle_interrupted_turn(orch, &run_id);
+        let settled = settle_interrupted_turn(orch, &run_id, job_id.as_deref());
         orch.process_state
             .fence_pooled_registration(&run_id, &lost.identity);
-        interrupted
+        settled
     };
+    reach(orch, "settled");
     if let (Interrupted::Turn { .. }, Some(job_id)) = (&interrupted, job_id.as_deref()) {
         if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
             log::warn!(
@@ -140,6 +155,7 @@ fn settle_loss(orch: &Orchestrator, lost: &LostAttachment) -> Option<Settled> {
         run_id,
         job_id,
         interrupted,
+        hold,
     })
 }
 
@@ -149,7 +165,7 @@ fn resume_settled(
     lost: &LostAttachment,
     settled: Settled,
     deadline: Instant,
-    attempt: impl FnOnce(&AttemptGate) -> Result<Reattached, String> + Send + 'static,
+    attempt: impl FnOnce(&AttemptGate) -> Result<Reattached, LoginError> + Send + 'static,
 ) -> SessionRecovery {
     let gate = Arc::new(AttemptGate::default());
     let (answer, answered) = crossbeam_channel::bounded(1);
@@ -162,55 +178,50 @@ fn resume_settled(
     let outcome = match answered.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(outcome) => outcome,
         Err(_) if gate.abandon() => {
-            Err(format!("no resume within {}s", RECOVERY_DEADLINE.as_secs()))
+            Err(format!("no resume within {}s", RECOVERY_DEADLINE.as_secs()).into())
         }
         Err(_) => answered
             .recv()
-            .unwrap_or_else(|_| Err("the resume ended without an answer".to_string())),
+            .unwrap_or_else(|_| Err("the resume ended without an answer".into())),
     };
-    let Settled {
-        run_id,
-        job_id,
-        interrupted,
-    } = settled;
+    let outcome = match outcome {
+        Err(LoginError::Unavailable(error)) => match rest_on_sign_ins(orch, lost, &settled) {
+            Ok(recovery) => {
+                log::warn!(
+                    "run {}'s session waits for its sign-in: {error}",
+                    settled.run_id
+                );
+                return recovery;
+            }
+            Err(unheld) => Err(format!("{error}; its wait could not be recorded: {unheld}")),
+        },
+        outcome => outcome.map_err(String::from),
+    };
+    let run_id = settled.run_id.as_str();
+    let job_id = settled.job_id.as_deref();
     match outcome {
         Ok(Reattached::Superseded) => SessionRecovery::Stale,
         Ok(Reattached::Resumed { attachment, .. }) => {
-            let continued = match (&interrupted, job_id.as_deref()) {
-                (
-                    Interrupted::Turn {
+            reach(orch, "reattached");
+            let successor = continue_once(orch, &settled, Some(&attachment));
+            match (&settled.interrupted, job_id) {
+                (Interrupted::Turn { turn_id, .. }, Some(job_id))
+                    if successor == Successor::Refused =>
+                {
+                    tell_waiting(
+                        orch,
+                        job_id,
                         turn_id,
-                        tool_outstanding: false,
-                    },
-                    Some(job_id),
-                ) => match continue_once(orch, job_id, &run_id, turn_id, &attachment) {
-                    Successor::Launched => true,
-                    Successor::StoodDown => false,
-                    Successor::Refused => {
-                        tell_waiting(
-                            orch,
-                            job_id,
-                            turn_id,
-                            "its shared Codex server was lost mid-turn; its session was resumed, but the automatic continuation was refused, so it waits for Continue.",
-                        );
-                        false
-                    }
-                },
-                (Interrupted::Idle, Some(_)) => {
-                    if let Err(error) =
-                        crate::messages::delivery::flush_pending_directs_on_idle(orch, &run_id)
-                    {
-                        log::warn!(
-                            "could not deliver what waited for run {run_id} while its pooled server was lost: {error}"
-                        );
-                    }
-                    false
+                        "its shared Codex server was lost mid-turn; its session was resumed, but the automatic continuation was refused, so it waits for Continue.",
+                    );
+                    retire_wait(orch, &settled);
                 }
-                _ => false,
-            };
+                (Interrupted::Idle, Some(_)) => deliver_waiting(orch, run_id),
+                _ => {}
+            }
             SessionRecovery::Resumed {
-                interrupted,
-                continued,
+                continued: successor == Successor::Launched,
+                interrupted: settled.interrupted,
             }
         }
         Err(error) => {
@@ -218,18 +229,294 @@ fn resume_settled(
                 "Its shared Codex server was lost ({}) and the session could not be resumed on a successor: {error}. Continue it to start again.",
                 cause.as_str()
             );
-            fail_unresumed(orch, &run_id, lost, &reason);
-            if let (Interrupted::Turn { turn_id, .. }, Some(job_id)) =
-                (&interrupted, job_id.as_deref())
-            {
-                tell_waiting(orch, job_id, turn_id, &reason);
+            fail_unresumed(orch, run_id, lost, &reason);
+            reach(orch, "failed");
+            match (&settled.interrupted, job_id) {
+                (Interrupted::Turn { turn_id, .. }, Some(job_id)) => {
+                    tell_waiting(orch, job_id, turn_id, &reason);
+                    if retire_wait(orch, &settled) {
+                        deliver_waiting(orch, run_id);
+                    }
+                }
+                (Interrupted::Idle, Some(_)) => {
+                    continue_once(orch, &settled, None);
+                }
+                _ => {}
             }
             SessionRecovery::Failed { reason }
         }
     }
 }
 
-fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
+fn deliver_waiting(orch: &Orchestrator, run_id: &str) {
+    if let Err(error) = crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id) {
+        log::warn!(
+            "could not deliver what waited for run {run_id} while its pooled server was lost: {error}"
+        );
+    }
+}
+
+fn retire_wait(orch: &Orchestrator, settled: &Settled) -> bool {
+    let (Some(job_id), Some(hold_id)) = (settled.job_id.as_deref(), settled.hold.as_deref()) else {
+        return false;
+    };
+    let retired = owning_db(orch, job_id).and_then(|db| {
+        let hold_id = hold_id.to_string();
+        run_db_blocking(move || async move {
+            cairn_attention::wakes::provider_limits::give_up_resume_hold(&db, &hold_id).await
+        })
+    });
+    if let Err(error) = retired {
+        log::error!("could not retire job {job_id}'s recovery wait {hold_id}: {error}");
+        return false;
+    }
+    true
+}
+
+pub(crate) fn tell_unresumed(
+    orch: &Orchestrator,
+    hold: &cairn_attention::wakes::provider_limits::ProviderLimitHold,
+) {
+    if let Some(turn_id) = hold.turn_id.as_deref() {
+        tell_waiting(
+            orch,
+            &hold.job_id,
+            turn_id,
+            "Its shared Codex server was lost and the session could not be resumed on a successor. Continue it to start again.",
+        );
+    }
+}
+
+fn rest_on_sign_ins(
+    orch: &Orchestrator,
+    lost: &LostAttachment,
+    settled: &Settled,
+) -> Result<SessionRecovery, String> {
+    let run_id = settled.run_id.as_str();
+    let job_id = settled
+        .job_id
+        .as_deref()
+        .ok_or_else(|| "the session has no job".to_string())?;
+    let launch_lock = orch.job_launch_lock(job_id);
+    let guard = launch_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !still_lost(orch, run_id, lost) {
+        return Ok(SessionRecovery::Stale);
+    }
+    let hold = match (&settled.hold, &settled.interrupted) {
+        (Some(hold), _) => Some(hold.clone()),
+        (None, Interrupted::Idle) => hold_queued_delivery(orch, job_id, run_id)?,
+        (None, Interrupted::Turn { .. }) => None,
+    };
+    if let Some(hold) = hold {
+        let db = owning_db(orch, job_id)?;
+        run_db_blocking(move || async move {
+            crate::orchestrator::wakes::rest_recovery_on_sign_ins(&db, &hold).await
+        })?;
+    }
+    drop(guard);
+    reach(orch, "resting");
+    if let Err(error) = super::kill_session_with_reason(
+        orch,
+        run_id,
+        super::CODEX_POOLED_RESUME_DEFERRED_EXIT_REASON,
+        super::TerminalPolicy::Keep,
+    ) {
+        log::error!("could not end run {run_id} while its session waits: {error}");
+    }
+    reach(orch, "ended");
+    if let Err(error) = crate::execution::advancement::recompute_job(orch, job_id) {
+        log::warn!("failed to recompute job {job_id} while its session waits: {error}");
+    }
+    orch.notifier.emit_change("provider_limit_holds");
+    // WHY: sign-ins that became readable while the run still named its lost server released nothing.
+    orch.supply_changed().notify_one();
+    if settled.interrupted == Interrupted::Idle {
+        deliver_waiting(orch, run_id);
+    }
+    Ok(SessionRecovery::Deferred {
+        interrupted: settled.interrupted.clone(),
+    })
+}
+
+fn owning_db(orch: &Orchestrator, job_id: &str) -> Result<Arc<LocalDb>, String> {
+    let dbs = orch.db.clone();
+    let job_id = job_id.to_string();
+    run_db_blocking(move || async move {
+        cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            .await
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn held_continuation(context: &crate::execution::jobs::ResumeContext) -> Result<String, String> {
+    use crate::execution::jobs::lifecycle::{ContinuationIntent, HeldContinuation};
+    serde_json::to_string(&HeldContinuation::capture(
+        None,
+        Some(context),
+        &ContinuationIntent::Normal,
+        crate::execution::jobs::WakeCause::System,
+    ))
+    .map_err(|error| error.to_string())
+}
+
+fn hold_queued_delivery(
+    orch: &Orchestrator,
+    job_id: &str,
+    run_id: &str,
+) -> Result<Option<String>, String> {
+    let db = owning_db(orch, job_id)?;
+    if crate::messages::delivery::collect_pending_for_flush(&db, run_id).is_err() {
+        return Ok(None);
+    }
+    let Some(turn_id) = head_turn(orch, job_id)? else {
+        return Ok(None);
+    };
+    let continuation = held_continuation(&delivery_context())?;
+    let (job_id, run_id) = (job_id.to_string(), run_id.to_string());
+    run_db_blocking(move || async move {
+        db.write(|conn| {
+            let (job_id, run_id) = (job_id.clone(), run_id.clone());
+            let (turn_id, continuation) = (turn_id.clone(), continuation.clone());
+            Box::pin(async move {
+                crate::orchestrator::wakes::arm_pooled_recovery_conn(
+                    conn,
+                    &job_id,
+                    &run_id,
+                    &turn_id,
+                    &continuation,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })
+}
+
+fn settle_lost_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    turn_id: &str,
+    waiting_job: Option<&str>,
+    reason: TurnEndReason,
+) -> Result<Option<String>, String> {
+    let wait = waiting_job
+        .map(|job_id| {
+            held_continuation(&successor_context()).map(|json| (job_id.to_string(), json))
+        })
+        .transpose()?;
+    let (change, hold) = run_db_blocking({
+        let dbs = orch.db.clone();
+        let (run_id, turn_id) = (run_id.to_string(), turn_id.to_string());
+        let reason = reason.to_string();
+        move || async move {
+            let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let hold = db
+                .write(|conn| {
+                    let (run_id, turn_id) = (run_id.clone(), turn_id.clone());
+                    let (reason, wait) = (reason.clone(), wait.clone());
+                    Box::pin(async move {
+                        let settled = settle_turn_interruption_conn(
+                            conn,
+                            &turn_id,
+                            Some(&reason),
+                            FailureOwner::Operator,
+                        )
+                        .await?;
+                        match (settled, wait) {
+                            (Settle::Apply, Some((job_id, continuation))) => {
+                                crate::orchestrator::wakes::arm_pooled_recovery_conn(
+                                    conn,
+                                    &job_id,
+                                    &run_id,
+                                    &turn_id,
+                                    &continuation,
+                                    chrono::Utc::now().timestamp(),
+                                )
+                                .await
+                            }
+                            _ => Ok(None),
+                        }
+                    })
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let change = crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await;
+            Ok::<_, String>((change, hold))
+        }
+    })?;
+    let _ = orch.services.emitter.emit("db-change", change);
+    Ok(hold)
+}
+
+fn still_lost(orch: &Orchestrator, run_id: &str, lost: &LostAttachment) -> bool {
+    orch.process_state
+        .pooled_attachment(run_id)
+        .is_some_and(|current| current.identity() == &lost.identity)
+}
+
+fn head_turn(orch: &Orchestrator, job_id: &str) -> Result<Option<String>, String> {
+    run_db_blocking({
+        let dbs = orch.db.clone();
+        let job_id = job_id.to_string();
+        move || async move {
+            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            db.query_opt(
+                "SELECT current_turn_id FROM jobs WHERE id = ?1",
+                (job_id,),
+                |row| row.opt_text(0),
+            )
+            .await
+            .map(Option::flatten)
+            .map_err(|error| error.to_string())
+        }
+    })
+}
+
+fn successor_context() -> crate::execution::jobs::ResumeContext {
+    crate::execution::jobs::ResumeContext {
+        suppress_user_event: true,
+        suppress_self_suspend_note: true,
+        leave_goal_untouched: true,
+        ..Default::default()
+    }
+}
+
+fn delivery_context() -> crate::execution::jobs::ResumeContext {
+    crate::execution::jobs::ResumeContext {
+        delivers_queued: true,
+        ..Default::default()
+    }
+}
+
+fn settle_idle(
+    orch: &Orchestrator,
+    run_id: &str,
+    job_id: Option<&str>,
+) -> (Interrupted, Option<String>) {
+    let hold = job_id.and_then(|job_id| {
+        hold_queued_delivery(orch, job_id, run_id).unwrap_or_else(|error| {
+            log::error!(
+                "could not record what waits for run {run_id} while its pooled server is lost: {error}"
+            );
+            None
+        })
+    });
+    (Interrupted::Idle, hold)
+}
+
+fn settle_interrupted_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    job_id: Option<&str>,
+) -> (Interrupted, Option<String>) {
     if orch
         .process_state
         .get_occupancy(run_id)
@@ -237,10 +524,10 @@ fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
             matches!(occupancy, crate::agent_process::process::RunOccupancy::Idle)
         })
     {
-        return Interrupted::Idle;
+        return settle_idle(orch, run_id, job_id);
     }
     let Some(turn_id) = orch.process_state.get_current_turn_id(run_id) else {
-        return Interrupted::Idle;
+        return settle_idle(orch, run_id, job_id);
     };
     let owner = orch.process_state.capture_turn_owner(run_id, &turn_id);
     let tool_outstanding = run_db_blocking({
@@ -272,96 +559,148 @@ fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
     } else {
         TurnEndReason::CodexServerLost
     };
-    match settle_turn_interruption(orch, &turn_id, Some(reason), FailureOwner::Operator) {
-        Ok(change) => {
-            let _ = orch.services.emitter.emit("db-change", change);
-        }
-        Err(error) => log::error!(
+    let waiting_job = job_id.filter(|_| !tool_outstanding);
+    let hold = settle_lost_turn(orch, run_id, &turn_id, waiting_job, reason).unwrap_or_else(|error| {
+        log::error!(
             "could not settle turn {turn_id} interrupted by run {run_id}'s lost pooled server: {error}"
-        ),
-    }
+        );
+        None
+    });
     if let Some(owner) = owner {
         orch.process_state.transition_to_warm_if_owned(&owner);
     }
-    Interrupted::Turn {
-        turn_id,
-        tool_outstanding,
-    }
+    (
+        Interrupted::Turn {
+            turn_id,
+            tool_outstanding,
+        },
+        hold,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Successor {
     Launched,
     StoodDown,
+    Held,
     Refused,
 }
 
 fn continue_once(
     orch: &Orchestrator,
-    job_id: &str,
-    run_id: &str,
-    turn_id: &str,
-    attachment: &crate::backends::codex::pool::AttachmentIdentity,
+    settled: &Settled,
+    attachment: Option<&crate::backends::codex::pool::AttachmentIdentity>,
 ) -> Successor {
+    let (Some(job_id), Some(hold_id)) = (settled.job_id.as_deref(), settled.hold.as_deref()) else {
+        return Successor::StoodDown;
+    };
     let launch_lock = orch.job_launch_lock(job_id);
     let guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let head = run_db_blocking({
-        let dbs = orch.db.clone();
-        let job_id = job_id.to_string();
-        move || async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            db.query_opt(
-                "SELECT current_turn_id FROM jobs WHERE id = ?1",
-                (job_id,),
-                |row| row.opt_text(0),
-            )
-            .await
-            .map(Option::flatten)
-            .map_err(|error| error.to_string())
-        }
+    let superseded = attachment.is_some_and(|attachment| {
+        orch.process_state
+            .pooled_attachment(&settled.run_id)
+            .is_none_or(|current| current.identity() != attachment)
     });
-    let holds = orch
-        .process_state
-        .pooled_attachment(run_id)
-        .is_some_and(|current| current.identity() == attachment);
-    let head_is_turn = head
-        .as_ref()
-        .ok()
-        .and_then(|head| head.as_deref())
-        .is_some_and(|head| head == turn_id);
-    if !head_is_turn || !holds {
+    if superseded {
         return Successor::StoodDown;
     }
-    match crate::execution::jobs::continue_job_launch_locked_for_recovery(
+    let claimed = claim_wait(orch, job_id, hold_id, &settled.interrupted);
+    let (db, cause) = match claimed {
+        Ok(Some(claimed)) => claimed,
+        Ok(None) => return Successor::StoodDown,
+        Err(error) => {
+            log::error!("could not claim job {job_id}'s recovery wait {hold_id}: {error}");
+            return Successor::StoodDown;
+        }
+    };
+    reach(orch, "claimed");
+    let context = match settled.interrupted {
+        Interrupted::Idle => delivery_context(),
+        Interrupted::Turn { .. } => successor_context(),
+    };
+    let launched = crate::execution::jobs::lifecycle::continue_job_launch_locked_as(
+        cause,
         orch,
         job_id,
         Some(crate::execution::jobs::ResumeContext {
-            suppress_user_event: true,
-            leave_goal_untouched: true,
-            ..Default::default()
+            resolving_hold_id: Some(hold_id.to_string()),
+            credential_access: Some(crate::credentials::CredentialAccess::NoPrompt),
+            ..context
         }),
         guard,
-    ) {
-        Ok(_) => Successor::Launched,
-        Err(error) => {
-            log::warn!(
-                "job {job_id}'s automatic continuation after its pooled server was lost was refused: {error}"
-            );
-            Successor::Refused
-        }
+    );
+    let Err(error) = launched else {
+        return Successor::Launched;
+    };
+    log::warn!(
+        "job {job_id}'s automatic continuation after its pooled server was lost was refused: {error}"
+    );
+    let resumes_itself = active_wait(&db, job_id).is_ok_and(|hold| {
+        hold.is_some_and(|hold| hold.waits_for_sign_ins() || hold.is_queue_held())
+    });
+    if resumes_itself || settled.interrupted == Interrupted::Idle {
+        Successor::Held
+    } else {
+        Successor::Refused
     }
 }
 
+fn active_wait(
+    db: &Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<cairn_attention::wakes::provider_limits::ProviderLimitHold>, String> {
+    let (db, job_id) = (db.clone(), job_id.to_string());
+    run_db_blocking(move || async move {
+        cairn_attention::wakes::provider_limits::active_supply_hold(&db, &job_id).await
+    })
+}
+
+fn claim_wait(
+    orch: &Orchestrator,
+    job_id: &str,
+    hold_id: &str,
+    interrupted: &Interrupted,
+) -> Result<Option<(Arc<LocalDb>, crate::execution::jobs::WakeCause)>, String> {
+    use crate::messages::delivery::HeldDelivery;
+    let db = owning_db(orch, job_id)?;
+    let Some(hold) = active_wait(&db, job_id)?
+        .filter(|hold| hold.id == hold_id && hold.recovers_pooled_session())
+    else {
+        return Ok(None);
+    };
+    let cause = match interrupted {
+        Interrupted::Turn { .. } => crate::execution::jobs::WakeCause::System,
+        Interrupted::Idle => match crate::messages::delivery::held_delivery(&db, job_id) {
+            HeldDelivery::Ready(cause) => cause,
+            HeldDelivery::Nothing => {
+                run_db_blocking(move || async move {
+                    cairn_attention::wakes::provider_limits::give_up_resume_hold(&db, &hold.id)
+                        .await
+                })?;
+                return Ok(None);
+            }
+            HeldDelivery::Unreadable(error) => return Err(error),
+        },
+    };
+    let claimed = run_db_blocking({
+        let db = db.clone();
+        move || async move {
+            cairn_attention::wakes::provider_limits::claim_supply_hold(
+                &db,
+                Arc::new(crate::attention_host::CoreRecipients),
+                &hold,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+        }
+    })?;
+    Ok(claimed.then_some((db, cause)))
+}
+
 fn fail_unresumed(orch: &Orchestrator, run_id: &str, lost: &LostAttachment, reason: &str) {
-    let holds = orch
-        .process_state
-        .pooled_attachment(run_id)
-        .is_some_and(|current| current.identity() == &lost.identity);
-    if !holds {
+    if !still_lost(orch, run_id, lost) {
         return;
     }
     super::record_run_cause_if_active(orch, run_id, reason);

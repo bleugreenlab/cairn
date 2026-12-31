@@ -1715,18 +1715,14 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        orch.edit_account_store(|store| {
-            store.add_account(
-                cairn_core::credentials::ApiProvider::Anthropic,
-                "Fixture".into(),
-                cairn_core::credentials::ProviderAuth::ApiKey {
-                    value: "sk-ant-hold-fixture".into(),
-                },
-                None,
-                1,
-            );
-            Ok(())
-        })
+        orch.add_account(
+            cairn_core::credentials::ApiProvider::Anthropic,
+            "Fixture".into(),
+            cairn_core::credentials::ProviderAuth::ApiKey {
+                value: "sk-ant-hold-fixture".into(),
+            },
+            None,
+        )
         .unwrap();
         orch.run_bearers.mark_callback_socket_live();
         use cairn_models::types::catalog::{claude_models, ProviderModelCatalog};
@@ -5399,6 +5395,8 @@ mod tests {
             launch_branch: None,
             resume_json: None,
             initial_input_is_operator: false,
+ credential_prompt_allowed: true,
+ login_account_id: None,
             request_id: "req-overtaken".into(),
             job_id: "j".into(),
             run_id: relaunch_run.clone(),

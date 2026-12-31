@@ -955,7 +955,7 @@ async fn a_lost_server_ends_the_turn_in_flight_and_an_unresumable_session_waits_
         move |gate| {
             std::thread::sleep(std::time::Duration::from_millis(900));
             let _ = late.send(gate.commit(|| true));
-            Err("answered too late".to_string())
+            Err("answered too late".into())
         },
     );
 
@@ -1004,6 +1004,52 @@ async fn a_lost_server_ends_the_turn_in_flight_and_an_unresumable_session_waits_
         "the run was ended"
     );
     assert!(!server.is_closed(), "the shared server is never stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_other_than_unreadable_sign_ins_is_not_waited_out() {
+    use cairn_core::internal::orchestrator::lifecycle::pooled_loss::{
+        recover_session_with, SessionRecovery,
+    };
+    use cairn_core::internal::orchestrator::ProviderReadiness;
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-pooled", "job-pooled", "turn-pooled", "none").await;
+    let orch = test_orchestrator(db);
+    let (server, _stream, _requests) =
+        cairn_core::internal::backends::codex::pool::testing::recording_server(&orch.codex_pool);
+    let identity =
+        register_pooled_session(&orch, &server, "run-pooled", "job-pooled", "thread-lost");
+    orch.process_state
+        .set_current_turn_id("run-pooled", Some("turn-pooled"));
+    orch.advance_provider_startup(true);
+    assert_eq!(
+        *orch.provider_readiness().borrow(),
+        ProviderReadiness::Logins
+    );
+
+    let outcome = recover_session_with(
+        &orch,
+        cairn_core::internal::backends::codex::pool::ServerLossCause::Exited,
+        &cairn_core::internal::backends::codex::pool::LostAttachment {
+            identity,
+            live_turn: Some("provider-turn".into()),
+            recovery: None,
+        },
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+        |_| Err("the provider could not be reached".into()),
+    );
+
+    assert!(
+        matches!(&outcome, SessionRecovery::Failed { reason } if reason.contains("could not be reached")),
+        "{outcome:?}"
+    );
+    assert!(cairn_attention::wakes::provider_limits::active_supply_hold(
+        &orch.db.local,
+        "job-pooled"
+    )
+    .await
+    .unwrap()
+    .is_none());
 }
 
 #[tokio::test]

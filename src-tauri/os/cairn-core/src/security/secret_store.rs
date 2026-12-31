@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use cairn_secret_store::custody::{KeyCustody, KeyRead};
 use cairn_secret_store::{
-    Dek, HealthKind, HealthRecord, LegacySource, Outstanding, OutstandingState, SealedFileStore,
-    SecretBackend, StoreState, Unavailable, DEFAULT_DEADLINE,
+    Dek, HealthKind, HealthRecord, LegacySource, Outstanding, OutstandingState, Reopened,
+    SealedFileStore, SecretBackend, StoreState, Unavailable, DEFAULT_DEADLINE,
 };
 use tokio::sync::watch;
 
@@ -22,17 +22,28 @@ const RECOVERY_HOLD: &str = "secret-store:recovery-code";
 const RECOVERY_LABEL: &str = "Set up a recovery code";
 const MIGRATION_HOLD: &str = "secret-store:migration";
 const READ_HEALTH_FILE: &str = "keychain-read-health.json";
-const MIGRATION_LABEL: &str = "Try again";
+const RETRY_LABEL: &str = "Try again";
 const DESKTOP_ONLY: &str = "This is done in the Cairn desktop app, which asks for Touch ID: open Settings, then Secret store.";
 
 static STORE: OnceLock<Arc<SealedFileStore>> = OnceLock::new();
 static ANNOUNCER: OnceLock<Arc<dyn EventEmitter>> = OnceLock::new();
 static RECOVERY_NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
 static MIGRATION_NOTICE: Mutex<Option<MigrationNotice>> = Mutex::new(None);
-static RUNNER: Mutex<Runner> = Mutex::new(Runner {
+static PROVIDER_RUNNER: Mutex<Runner> = Mutex::new(Runner {
     active: false,
     again: None,
 });
+static OTHERS_RUNNER: Mutex<Runner> = Mutex::new(Runner {
+    active: false,
+    again: None,
+});
+static PROVIDER_RETRY: Mutex<Runner> = Mutex::new(Runner {
+    active: false,
+    again: None,
+});
+const FIRST_PROVIDER_RETRY: Duration = Duration::from_secs(1);
+const LONGEST_PROVIDER_RETRY: Duration = Duration::from_secs(5 * 60);
+static PROVIDER_PASS: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
 static AFTER_MIGRATION: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 struct Runner {
@@ -70,7 +81,7 @@ pub(crate) fn forget_original(
     };
     let mut forgotten = false;
     for source in migration::sources() {
-        forgotten |= store.forget_original(*source, locator)?;
+        forgotten |= store.forget_original(source, locator)?;
     }
     Ok(forgotten)
 }
@@ -85,7 +96,67 @@ pub(crate) fn nudge_migration() {
 }
 
 fn start_migration(retry_failed: bool) {
-    run_passes(&RUNNER, retry_failed, migrate_once, || {
+    start_provider_passes(retry_failed);
+    start_passes(&OTHERS_RUNNER, retry_failed, migrate_others);
+}
+
+fn start_provider_passes(retry_failed: bool) {
+    start_passes(&PROVIDER_RUNNER, retry_failed, migrate_providers);
+    run_passes(
+        &PROVIDER_RETRY,
+        true,
+        |_| retry_providers_until_moved(),
+        || None,
+    );
+}
+
+// WHY: starts the provider's runner and no other: a retry nobody asked for must not raise a
+// keychain prompt.
+fn retry_providers_until_moved() {
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    let mut delay = FIRST_PROVIDER_RETRY;
+    loop {
+        std::thread::sleep(delay);
+        if store.state() != StoreState::Ready {
+            delay = match store.reopen_without_prompting() {
+                Reopened::Open => FIRST_PROVIDER_RETRY,
+                Reopened::StillClosed => (delay * 2).min(LONGEST_PROVIDER_RETRY),
+                Reopened::NeedsPerson => return,
+            };
+            continue;
+        }
+        if !provider_move_unfinished() {
+            return;
+        }
+        // WHY: a pass can wait a long time for a lease; asking for another meanwhile would run it
+        // straight after, with no pause.
+        if lock(&PROVIDER_RUNNER).active {
+            continue;
+        }
+        start_passes(&PROVIDER_RUNNER, true, migrate_providers);
+        delay = (delay * 2).min(LONGEST_PROVIDER_RETRY);
+    }
+}
+
+// WHY: the state is checked first because reading a locked store asks for its key, which can prompt.
+// A store that opens later starts a new pass itself.
+fn provider_move_unfinished() -> bool {
+    let (Some(store), Some(source)) = (STORE.get(), migration::provider()) else {
+        return false;
+    };
+    store.state() == StoreState::Ready
+        && store.outstanding().map_or(true, |left| {
+            left.iter().any(|left| {
+                left.source == source.name()
+                    && !matches!(left.state, OutstandingState::NeedsReentry(_))
+            })
+        })
+}
+
+fn start_passes(runner: &'static Mutex<Runner>, retry_failed: bool, pass: fn(bool)) {
+    run_passes(runner, retry_failed, pass, || {
         watch_for_stalls(DEFAULT_DEADLINE, current_reason, || {
             if let Some(emitter) = ANNOUNCER.get() {
                 announce(&**emitter);
@@ -170,20 +241,62 @@ fn current_reason() -> Option<String> {
     )
 }
 
-fn migrate_once(retry_failed: bool) {
+fn migrate_source(store: &SealedFileStore, source: &dyn LegacySource, retry_failed: bool) {
+    let moved = super::broker::store::migrate(store, source, retry_failed, &|| {
+        announce_change();
+    });
+    if let Err(error) = moved {
+        log::warn!(
+            "credentials in {} are not in the secret store yet: {error}",
+            source.name()
+        );
+    }
+}
+
+// WHY: reported before the move as well, because the move can wait on another process's lease and
+// an installation that has already moved has nothing to wait for.
+fn migrate_providers(retry_failed: bool) {
     let Some(store) = STORE.get() else {
         return;
     };
-    for source in migration::sources() {
-        let moved = super::broker::store::migrate(store, &**source, retry_failed, &|| {
-            announce_change();
-        });
-        if let Err(error) = moved {
-            log::warn!(
-                "credentials in {} are not in the secret store yet: {error}",
-                source.name()
-            );
+    let report = || {
+        if let Some(pass) = PROVIDER_PASS.get() {
+            pass(provider_logins_readable(store));
         }
+    };
+    report();
+    if store.state() == StoreState::Ready {
+        if let Some(source) = migration::provider() {
+            migrate_source(store, source, retry_failed);
+            report();
+        }
+    }
+    announce_change();
+}
+
+fn provider_logins_readable(store: &SealedFileStore) -> bool {
+    let Some(source) = migration::provider() else {
+        return store.state() == StoreState::Ready;
+    };
+    store.state() == StoreState::Ready
+        && store.outstanding().is_ok_and(|left| {
+            left.iter()
+                .filter(|left| left.source == source.name())
+                .all(|left| {
+                    matches!(
+                        left.state,
+                        OutstandingState::NeedsReentry(_) | OutstandingState::OriginalRemains(_)
+                    )
+                })
+        })
+}
+
+fn migrate_others(retry_failed: bool) {
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    for source in migration::others() {
+        migrate_source(store, source, retry_failed);
     }
     if store.state() == StoreState::Ready {
         if let Some(after) = AFTER_MIGRATION.get() {
@@ -236,7 +349,7 @@ pub(crate) fn sealed() -> Result<Arc<SealedFileStore>, String> {
 pub(crate) fn visit_export_secrets(
     home: &std::path::Path,
     visit: impl FnMut(
-        &cairn_common::workspace_teardown::SecretLocator,
+        &cairn_secret_store::SlotMeta,
         &[u8],
     ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
 ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
@@ -258,7 +371,7 @@ pub(crate) fn visit_export_secrets(
 pub(crate) fn visit_export_secrets_in(
     store: &SealedFileStore,
     visit: impl FnMut(
-        &cairn_common::workspace_teardown::SecretLocator,
+        &cairn_secret_store::SlotMeta,
         &[u8],
     ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
 ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
@@ -283,9 +396,11 @@ pub(crate) fn announce_change() {
 pub fn start(
     emitter: Arc<dyn EventEmitter>,
     db: Arc<LocalDb>,
+    provider_pass: impl Fn(bool) + Send + Sync + 'static,
     after_migration: impl Fn() + Send + Sync + 'static,
 ) -> Arc<dyn HoldSource> {
     let _ = ANNOUNCER.set(emitter.clone());
+    let _ = PROVIDER_PASS.set(Box::new(provider_pass));
     let _ = AFTER_MIGRATION.set(Box::new(after_migration));
     migration::set_database(db.clone());
     let runtime = tokio::runtime::Handle::current();
@@ -296,8 +411,9 @@ pub fn start(
             let store = STORE.get_or_init(|| Arc::new(open()));
             let refresh = move || {
                 let db = db.clone();
+                start_provider_passes(false);
                 if store.state() == StoreState::Ready {
-                    start_migration(false);
+                    start_passes(&OTHERS_RUNNER, false, migrate_others);
                 }
                 cairn_common::task::spawn_on(&runtime, async move {
                     secret_store_escrow::refresh_confirmation(&db, store).await;
@@ -311,7 +427,7 @@ pub fn start(
         log::error!("the secret store could not be opened: {error}");
     }
     cairn_models::accounts::install_account_secrets(Arc::new(
-        super::broker::store::BrokerAccountSecrets,
+        super::broker::store::BrokerAccountSecrets::default(),
     ));
     Arc::new(Health { _emitter: emitter })
 }
@@ -329,13 +445,13 @@ pub fn open_for_move() {
         log::error!("the secret store could not be opened: {error}");
     }
     cairn_models::accounts::install_account_secrets(Arc::new(
-        super::broker::store::BrokerAccountSecrets,
+        super::broker::store::BrokerAccountSecrets::default(),
     ));
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn open_for_test() -> Arc<SealedFileStore> {
-    STORE
+    let store = STORE
         .get_or_init(|| {
             let home = tempfile::tempdir().expect("a temporary home").keep();
             Arc::new(SealedFileStore::open(
@@ -344,7 +460,11 @@ pub fn open_for_test() -> Arc<SealedFileStore> {
                 DEFAULT_DEADLINE,
             ))
         })
-        .clone()
+        .clone();
+    cairn_models::accounts::install_account_secrets(Arc::new(
+        super::broker::store::BrokerAccountSecrets::default(),
+    ));
+    store
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -380,11 +500,7 @@ fn open_sealed() -> SealedFileStore {
 
 fn open() -> SealedFileStore {
     let store = open_sealed();
-    let sources: Vec<&dyn LegacySource> = migration::sources()
-        .iter()
-        .map(|source| &**source as &dyn LegacySource)
-        .collect();
-    store.govern(&sources);
+    store.govern(&migration::sources());
     store
 }
 
@@ -454,8 +570,34 @@ impl HoldSource for Health {
             start_migration(true);
             return Ok(());
         }
+        if let Some(store) = STORE.get() {
+            let locked = store.health().is_some_and(|record| {
+                record.kind == HealthKind::Locked && hold_id == health_hold_id(&record)
+            });
+            if locked {
+                return open_on_request(store.clone());
+            }
+        }
         Err(DESKTOP_ONLY.into())
     }
+}
+
+// WHY: a thread of its own: the key read can wait on a person's keychain prompt. Whatever waits for
+// the store hears of its opening through the health listener.
+fn open_on_request(store: Arc<SealedFileStore>) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("secret-store-open".into())
+        .spawn(move || {
+            if let Err(error) = store.open_now() {
+                log::warn!("the secret store did not open when asked: {error}");
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| format!("The secret store could not be asked to open: {error}"))
+}
+
+fn health_hold_id(record: &HealthRecord) -> String {
+    format!("{HOLD_PREFIX}{}", record.id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,7 +682,7 @@ fn migration_notice(
         override_label: notice
             .released_at
             .is_none()
-            .then(|| MIGRATION_LABEL.to_string()),
+            .then(|| RETRY_LABEL.to_string()),
         source_uri: None,
         opened_at: notice.opened_at,
         released_at: notice.released_at,
@@ -619,13 +761,26 @@ fn hold_for(record: &HealthRecord, now: i64) -> Option<Hold> {
         HealthKind::KeyLost => "After the key is restored or the secret store is reset",
         HealthKind::Corrupt => "After the secret store file is repaired or restored",
     };
-    let resettable = record.kind == HealthKind::KeyLost && record.released_at.is_none();
+    let reason = match record.kind {
+        HealthKind::Locked => format!(
+            "Sign-ins and other stored secrets are unavailable because the secret store is locked: {} Sessions waiting for a sign-in continue by themselves once it opens.",
+            record.reason
+        ),
+        HealthKind::KeyLost | HealthKind::Corrupt => record.reason.clone(),
+    };
+    let label = match record.kind {
+        HealthKind::Locked => Some(RETRY_LABEL),
+        HealthKind::KeyLost => Some(RESET_LABEL),
+        HealthKind::Corrupt => None,
+    };
     Some(Hold {
-        id: format!("{HOLD_PREFIX}{}", record.id),
+        id: health_hold_id(record),
         project_id: None,
-        reason: record.reason.clone(),
+        reason,
         expected_release: Some(ExpectedRelease::Text(release.into())),
-        override_label: resettable.then(|| RESET_LABEL.to_string()),
+        override_label: label
+            .filter(|_| record.released_at.is_none())
+            .map(str::to_string),
         source_uri: None,
         opened_at: record.opened_at,
         released_at: record.released_at,
@@ -647,268 +802,7 @@ pub(crate) fn reset_after_key_loss(store: &SealedFileStore) -> Result<std::path:
     Ok(orphan)
 }
 
+#[cfg(all(test, unix))]
+mod reopen_tests;
 #[cfg(test)]
-mod tests {
-    use cairn_secret_store::custody::MemoryCustody;
-    use cairn_secret_store::StoreState;
-
-    use super::*;
-
-    fn lost_key_store(home: &std::path::Path) -> SealedFileStore {
-        let custody = Arc::new(MemoryCustody::new());
-        drop(SealedFileStore::open(
-            home,
-            custody.clone(),
-            DEFAULT_DEADLINE,
-        ));
-        custody.forget();
-        let store = SealedFileStore::open(home, custody, DEFAULT_DEADLINE);
-        assert_eq!(store.state(), StoreState::KeyLost);
-        store
-    }
-
-    #[tokio::test]
-    async fn an_opened_store_without_its_key_is_unavailable_for_the_slot_list() {
-        use crate::object_storage::{eligible_backend_slots_in, EligibleSlots};
-        let home = tempfile::tempdir().unwrap();
-        let store = lost_key_store(home.path());
-        let db = Arc::new(
-            cairn_core_base::storage::LocalDb::open_migrated_for_test(home.path().join("slots.db"))
-                .await
-                .unwrap(),
-        );
-        let listed = eligible_backend_slots_in(&db, None, unavailable_in(&store))
-            .await
-            .unwrap();
-        assert!(
-            matches!(&listed, EligibleSlots::Unavailable(reason) if reason.contains("key is lost")),
-            "{listed:?}"
-        );
-        reset_after_key_loss(&store).unwrap();
-        assert_eq!(
-            eligible_backend_slots_in(&db, None, unavailable_in(&store))
-                .await
-                .unwrap(),
-            EligibleSlots::Ready(Vec::new())
-        );
-    }
-
-    #[test]
-    fn a_lost_key_is_a_workspace_hold_reset_only_from_the_desktop() {
-        let home = tempfile::tempdir().unwrap();
-        let store = lost_key_store(home.path());
-        let record = store.health().unwrap();
-        let hold = hold_for(&record, record.opened_at).unwrap();
-        assert_eq!(hold.project_id, None);
-        assert_eq!(hold.override_label.as_deref(), Some(RESET_LABEL));
-        assert!(
-            hold.reason.contains("reset the secret store"),
-            "{}",
-            hold.reason
-        );
-
-        struct Silent;
-        impl EventEmitter for Silent {
-            fn emit(&self, _event: &str, _payload: serde_json::Value) -> Result<(), String> {
-                Ok(())
-            }
-            fn emit_empty(&self, _event: &str) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let health = Health {
-            _emitter: Arc::new(Silent),
-        };
-        assert_eq!(health.override_hold(&hold.id).unwrap_err(), DESKTOP_ONLY);
-        assert_eq!(store.state(), StoreState::KeyLost);
-
-        reset_after_key_loss(&store).unwrap();
-        assert_eq!(store.state(), StoreState::Ready);
-        let released = hold_for(&store.health().unwrap(), record.opened_at).unwrap();
-        assert!(released.released_at.is_some());
-        assert_eq!(released.override_label, None, "no reset once resolved");
-        assert!(reset_after_key_loss(&store).is_err());
-    }
-
-    #[test]
-    fn the_recovery_notice_opens_releases_and_reopens() {
-        let mut state = None;
-        use RecoveryCodeConfirmation::*;
-        let opened = recovery_notice(&mut state, Missing, 100).unwrap();
-        assert_eq!(opened.id, RECOVERY_HOLD);
-        assert_eq!(opened.override_label.as_deref(), Some(RECOVERY_LABEL));
-        assert_eq!(
-            recovery_notice(&mut state, Pending, 150).unwrap().opened_at,
-            100,
-            "stays one notice while open"
-        );
-        let pending = recovery_notice(&mut state, Pending, 160).unwrap();
-        assert!(pending.reason.contains("not confirmed as saved"));
-        assert!(pending.released_at.is_none());
-        let released = recovery_notice(&mut state, Confirmed, 200).unwrap();
-        assert_eq!(released.released_at, Some(200));
-        assert_eq!(released.override_label, None);
-        assert!(recovery_notice(&mut state, Confirmed, 201 + RECENT_WINDOW_SECS).is_none());
-        let reopened = recovery_notice(&mut state, Pending, 300 + RECENT_WINDOW_SECS).unwrap();
-        assert_eq!(reopened.opened_at, 300 + RECENT_WINDOW_SECS);
-        assert!(recovery_notice(&mut None, NotRecorded, 1).is_none());
-    }
-
-    #[test]
-    fn the_migration_notice_names_what_is_left_and_releases_when_nothing_is() {
-        let left = |label: &str, state| Outstanding {
-            source: "keychain",
-            label: Some(label.into()),
-            state,
-        };
-        let stalled = std::time::Instant::now()
-            .checked_sub(DEFAULT_DEADLINE)
-            .unwrap();
-        let ordinary = [
-            left("queued", OutstandingState::Waiting),
-            left(
-                "in progress",
-                OutstandingState::Reading {
-                    since: std::time::Instant::now(),
-                },
-            ),
-            left("being removed", OutstandingState::OriginalRemains(None)),
-        ];
-        assert_eq!(
-            migration_reason(&ordinary, &[]),
-            None,
-            "progress is no notice"
-        );
-
-        let reason = migration_reason(
-            &[
-                left("KEY for linear", OutstandingState::Failed("denied".into())),
-                left(
-                    "KEY for github",
-                    OutstandingState::Reading { since: stalled },
-                ),
-            ],
-            &["notion".into()],
-        )
-        .unwrap();
-        for named in ["KEY for linear", "KEY for github", "notion"] {
-            assert!(reason.contains(named), "{reason}");
-        }
-
-        let listing = |since, last_error: Option<&str>| {
-            migration_reason(
-                &[Outstanding {
-                    source: "keychain",
-                    label: None,
-                    state: OutstandingState::Listing {
-                        since,
-                        last_error: last_error.map(str::to_string),
-                    },
-                }],
-                &[],
-            )
-        };
-        let now = std::time::Instant::now();
-        assert_eq!(listing(now, None), None);
-        assert!(listing(now, Some("locked")).unwrap().contains("locked"));
-        assert!(listing(stalled, None)
-            .unwrap()
-            .contains("approve its prompt"));
-
-        let mut state = None;
-        let opened = migration_notice(&mut state, Some(reason), 100).unwrap();
-        assert_eq!(opened.override_label.as_deref(), Some(MIGRATION_LABEL));
-        let fewer = migration_notice(&mut state, Some("one left".into()), 150).unwrap();
-        assert_eq!((fewer.opened_at, fewer.reason.as_str()), (100, "one left"));
-        let released = migration_notice(&mut state, None, 200).unwrap();
-        assert_eq!(
-            (released.released_at, released.override_label),
-            (Some(200), None)
-        );
-        assert!(migration_notice(&mut state, None, 201 + RECENT_WINDOW_SECS).is_none());
-    }
-
-    #[tokio::test]
-    async fn a_source_that_blocks_on_async_work_holds_up_only_its_own_thread() {
-        static TEST_RUNNER: Mutex<Runner> = Mutex::new(Runner {
-            active: false,
-            again: None,
-        });
-        const LIMIT: Duration = Duration::from_secs(30);
-        let runtime = tokio::runtime::Handle::current();
-        let (answer, answered) = watch::channel(false);
-        let (passed, mut passes) = tokio::sync::mpsc::unbounded_channel();
-        let (announced, mut announcements) = tokio::sync::mpsc::unbounded_channel();
-        let stalled = Arc::new(Mutex::new(None));
-        let reading = stalled.clone();
-        let pass = move |retry| {
-            let mut answered = answered.clone();
-            *lock(&reading) = Some("waiting".to_string());
-            runtime
-                .block_on(async { answered.wait_for(|done| *done).await.map(|_| ()) })
-                .unwrap();
-            *lock(&reading) = None;
-            passed.send(retry).unwrap();
-        };
-        run_passes(&TEST_RUNNER, false, pass, || {
-            watch_for_stalls(
-                Duration::from_millis(5),
-                move || lock(&stalled).clone(),
-                move || {
-                    let _ = announced.send(());
-                },
-            )
-        });
-        run_passes(&TEST_RUNNER, true, |_| unreachable!(), || unreachable!());
-        tokio::time::timeout(LIMIT, announcements.recv())
-            .await
-            .expect("the stall is announced")
-            .unwrap();
-        assert!(passes.try_recv().is_err());
-
-        answer.send(true).unwrap();
-        for retry in [false, true] {
-            let ran = tokio::time::timeout(LIMIT, passes.recv()).await.unwrap();
-            assert_eq!(ran, Some(retry));
-        }
-    }
-
-    #[test]
-    fn a_stall_that_begins_before_the_watcher_runs_is_announced_once() {
-        let (checked, events) = mpsc::channel();
-        let announced = checked.clone();
-        let _running = watch_for_stalls(
-            Duration::from_millis(1),
-            move || {
-                let _ = checked.send("checked");
-                Some("waiting".to_string())
-            },
-            move || {
-                let _ = announced.send("announced");
-            },
-        )
-        .expect("the watcher starts");
-        let seen: Vec<_> = (0..4)
-            .map(|_| events.recv_timeout(Duration::from_secs(30)).unwrap())
-            .collect();
-        assert_eq!(seen, ["checked", "announced", "checked", "checked"]);
-    }
-
-    #[test]
-    fn a_locked_key_offers_no_override_and_ages_out_once_released() {
-        let record = HealthRecord {
-            id: "h".into(),
-            kind: HealthKind::Locked,
-            reason: "keychain did not answer".into(),
-            opened_at: 100,
-            released_at: None,
-        };
-        assert_eq!(hold_for(&record, 200).unwrap().override_label, None);
-        let released = HealthRecord {
-            released_at: Some(200),
-            ..record
-        };
-        assert!(hold_for(&released, 300).is_some());
-        assert!(hold_for(&released, 201 + RECENT_WINDOW_SECS).is_none());
-    }
-}
+mod tests;

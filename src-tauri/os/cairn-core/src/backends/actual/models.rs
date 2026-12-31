@@ -1,5 +1,5 @@
 use super::Target;
-use crate::credentials::ActualTargetKind;
+use crate::credentials::{ActualTargetKind, SecretRef};
 use crate::orchestrator::Orchestrator;
 use cairn_models::discovery::{Deadline, DiscoveryFailure};
 use cairn_models::types::catalog::{DiscoveredModel, ACTUAL_BACKEND_KEY};
@@ -18,6 +18,7 @@ pub enum TargetState {
     Unauthorized,
     Unreachable,
     DiscoveryUnsupported,
+    CredentialUnavailable,
 }
 
 impl TargetState {
@@ -42,6 +43,7 @@ impl TargetState {
             (TargetState::DiscoveryUnsupported, _) => {
                 "Reachable, but it does not list models, so its inventory is unknown."
             }
+            (TargetState::CredentialUnavailable, _) => "Saved credential can't be read right now.",
         }
     }
 }
@@ -78,15 +80,55 @@ struct ModelEntry {
 pub fn probe_targets_blocking(
     orch: &Orchestrator,
     project_id: Option<&str>,
-) -> Vec<ActualTargetStatus> {
-    super::targets_in_project(orch, project_id)
-        .into_iter()
-        .map(|target| probe_target(&target))
-        .collect()
+) -> Result<Vec<ActualTargetStatus>, String> {
+    Ok(super::targets_in_project(orch, project_id)?
+        .iter()
+        .map(|target| probe_configured(orch, target, Deadline::after(DISCOVERY_TIMEOUT)).status)
+        .collect())
 }
 
-pub(crate) fn probe_target(target: &Target) -> ActualTargetStatus {
-    probe_target_with_models(target, Deadline::after(DISCOVERY_TIMEOUT)).status
+fn probe_configured(
+    orch: &Orchestrator,
+    configured: &Target<SecretRef>,
+    deadline: Deadline,
+) -> Probe {
+    match super::resolve_target(
+        orch,
+        configured,
+        crate::credentials::CredentialAccess::NoPrompt,
+    ) {
+        Ok(target) => probe_target_with_models(&target, deadline),
+        Err(reason) => Probe {
+            status: status_of(
+                configured,
+                TargetState::CredentialUnavailable,
+                Some(reason.into()),
+                &[],
+            ),
+            models: Vec::new(),
+            transient: true,
+            retry_after: None,
+        },
+    }
+}
+
+fn status_of<K>(
+    target: &Target<K>,
+    state: TargetState,
+    detail: Option<String>,
+    models: &[(String, Option<i64>)],
+) -> ActualTargetStatus {
+    ActualTargetStatus {
+        account_id: target.account_id.clone(),
+        label: target.label.clone(),
+        kind: target.kind.as_str(),
+        base_url: target.base_url.clone(),
+        cluster_id: target.cluster_id.clone(),
+        state,
+        summary: state.summary(target.kind).to_string(),
+        detail,
+        models: models.iter().map(|(id, _)| id.clone()).collect(),
+    }
 }
 
 struct Probe {
@@ -109,19 +151,8 @@ fn probe_target_with_models(target: &Target, deadline: Deadline) -> Probe {
             failure.retry_after,
         ),
     };
-    let status = ActualTargetStatus {
-        account_id: target.account_id.clone(),
-        label: target.label.clone(),
-        kind: target.kind.as_str(),
-        base_url: target.base_url.clone(),
-        cluster_id: target.cluster_id.clone(),
-        state,
-        summary: state.summary(target.kind).to_string(),
-        detail,
-        models: models.iter().map(|(id, _)| id.clone()).collect(),
-    };
     Probe {
-        status,
+        status: status_of(target, state, detail, &models),
         models,
         transient,
         retry_after,
@@ -256,9 +287,13 @@ pub fn detail_of(body: &str) -> Option<String> {
 
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
+    previous: &[DiscoveredModel],
     deadline: Deadline,
 ) -> (Vec<DiscoveredModel>, Option<DiscoveryFailure>) {
-    let targets = super::targets_in_project(orch, None);
+    let targets = match super::targets_in_project(orch, None) {
+        Ok(targets) => targets,
+        Err(error) => return (vec![], Some(DiscoveryFailure::transient(error))),
+    };
     if targets.is_empty() {
         return (
             vec![],
@@ -271,26 +306,58 @@ pub(crate) fn discover_catalog_blocking(
     let mut failures = Vec::new();
     let mut context_windows: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for target in &targets {
-        let probe = probe_target_with_models(target, deadline);
+        let probe = probe_configured(orch, target, deadline);
         for (id, window) in probe.models {
             context_windows.entry(id).or_insert(window);
         }
         if probe.status.state != TargetState::Ready {
+            let reason = match (probe.status.state, &probe.status.detail) {
+                (TargetState::CredentialUnavailable, Some(detail)) => detail,
+                _ => &probe.status.summary,
+            };
             failures.push(DiscoveryFailure {
                 transient: probe.transient,
                 retry_after: probe.retry_after,
-                ..DiscoveryFailure::settled(format!(
-                    "{}: {}",
-                    probe.status.label, probe.status.summary
-                ))
+                ..DiscoveryFailure::settled(format!("{}: {reason}", probe.status.label))
             });
         }
         statuses.push(probe.status);
     }
-    (
-        merge_targets(&statuses, &context_windows),
-        DiscoveryFailure::joined(failures),
-    )
+    let mut models = merge_targets(&statuses, &context_windows);
+    if !models.is_empty() {
+        keep_unread_targets(&mut models, previous, &statuses);
+    }
+    (models, DiscoveryFailure::joined(failures))
+}
+
+fn keep_unread_targets(
+    models: &mut Vec<DiscoveredModel>,
+    previous: &[DiscoveredModel],
+    statuses: &[ActualTargetStatus],
+) {
+    let unread = |id: &String| {
+        statuses.iter().any(|status| {
+            status.state == TargetState::CredentialUnavailable && status.account_id == *id
+        })
+    };
+    for known in previous {
+        let serving: Vec<String> = known
+            .serving_account_ids
+            .iter()
+            .filter(|id| unread(id))
+            .cloned()
+            .collect();
+        if serving.is_empty() {
+            continue;
+        }
+        match models.iter_mut().find(|model| model.id == known.id) {
+            Some(model) => model.serving_account_ids.extend(serving),
+            None => models.push(DiscoveredModel {
+                serving_account_ids: serving,
+                ..known.clone()
+            }),
+        }
+    }
 }
 
 #[doc(hidden)]

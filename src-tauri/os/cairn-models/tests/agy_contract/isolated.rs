@@ -100,6 +100,7 @@ fn isolated_home_contract() {
                 instructions: "Fixture instructions".into(),
                 home,
                 working_dir: "/fixture/job".into(),
+                credential_access: cairn_models::accounts::CredentialAccess::PromptAllowed,
             }),
         };
         let result = AgyCli.open(&host, spec);

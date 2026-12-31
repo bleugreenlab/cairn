@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cairn_credentials::{
-    CredentialStore, ProviderAccount, ProviderAuth, RoutedAvailability, RoutedProvider,
+    ProviderAccount, ProviderAuth, ProviderMetadata, RoutedAvailability, RoutedProvider, SecretRef,
 };
 use cairn_models_types::catalog::{ModelPricing, ProviderCategory, OPENCODE_BACKEND_KEY};
 use cairn_models_types::drain::{
@@ -60,7 +60,7 @@ pub struct WaitingDemand<'a> {
 }
 
 pub struct SupplyInputs<'a> {
-    pub store: Option<&'a CredentialStore>,
+    pub store: Option<&'a ProviderMetadata>,
     pub project_id: Option<&'a str>,
     pub role: Option<&'a str>,
     pub model: Option<&'a SupplyModel>,
@@ -88,16 +88,16 @@ pub struct RankedSupply {
 }
 
 enum Eligible<'a> {
-    Metered(Option<&'a ProviderAccount>),
+    Metered(Option<&'a ProviderAccount<SecretRef>>),
     Subscription(
-        Option<&'a ProviderAccount>,
+        Option<&'a ProviderAccount<SecretRef>>,
         Vec<ProviderUsageWindow>,
         Option<i64>,
     ),
 }
 
 impl Eligible<'_> {
-    fn account(&self) -> Option<&ProviderAccount> {
+    fn account(&self) -> Option<&ProviderAccount<SecretRef>> {
         match self {
             Self::Metered(account) | Self::Subscription(account, _, _) => *account,
         }
@@ -317,11 +317,15 @@ fn metered_rates(pricing: &ModelPricing, basis: &mut Vec<String>) -> Option<Rate
 
 fn plan_for(
     backend: &str,
-    account: Option<&ProviderAccount>,
+    store: Option<&ProviderMetadata>,
+    account: Option<&ProviderAccount<SecretRef>>,
     drain: Option<&DrainFit>,
     basis: &mut Vec<String>,
 ) -> (Option<String>, Option<f64>) {
-    if let Some(plan) = account.and_then(ProviderAccount::account_plan) {
+    if let Some(plan) = store
+        .zip(account)
+        .and_then(|(store, account)| store.account_plan(account))
+    {
         if plan.key.is_some() {
             return (plan.key, plan.monthly_usd);
         }
@@ -702,7 +706,7 @@ fn prepare(
         }
         Eligible::Subscription(account, windows, captured_at) => {
             let fit = inputs.model.map(|model| model.drain.as_ref());
-            let (plan, monthly_usd) = plan_for(backend, account, fit, &mut basis);
+            let (plan, monthly_usd) = plan_for(backend, inputs.store, account, fit, &mut basis);
             let account_created_at = account.map(|account| account.created_at);
             let account = AccountRef {
                 id: account.map_or("", |account| account.id.as_str()),
@@ -1344,16 +1348,20 @@ mod tests {
         assert!(refusal.supply.as_ref().unwrap_err().supply);
     }
 
-    #[test]
-    fn a_routed_provider_without_credentials_is_not_a_supply_shortfall() {
-        let store = CredentialStore {
+    fn metadata(accounts: Vec<ProviderAccount<SecretRef>>) -> ProviderMetadata {
+        ProviderMetadata::from(cairn_credentials::CredentialStore {
             user_id: "operator".into(),
-            accounts: Vec::new(),
+            accounts,
             git_identities: Vec::new(),
             project_overrides: Default::default(),
             retired_logins: Vec::new(),
             config_dir: Default::default(),
-        };
+        })
+    }
+
+    #[test]
+    fn a_routed_provider_without_credentials_is_not_a_supply_shortfall() {
+        let store = metadata(Vec::new());
         for key in ["claude", "codex", "agy"] {
             let provider = provider(key);
             let candidate = BandCandidate {
@@ -1599,7 +1607,7 @@ mod tests {
         );
     }
 
-    fn claude_profile(id: &str, sort_order: i32, remaining: f64) -> ProviderAccount {
+    fn claude_profile(id: &str, sort_order: i32, remaining: f64) -> ProviderAccount<SecretRef> {
         use cairn_credentials::{AccountSource, ProviderAccountHealth};
         use cairn_models_types::usage::ProviderUsageScope;
 
@@ -1608,7 +1616,11 @@ mod tests {
             label: id.into(),
             api_provider: ApiProvider::Anthropic,
             source: AccountSource::Configured,
-            auth: ProviderAuth::ClaudeProfile { oauth: None },
+            auth: ProviderAuth::ClaudeProfile {
+                oauth: Some(
+                    SecretRef::parse("secret-store/sl_0123456789abcdef0123456789abcdef").unwrap(),
+                ),
+            },
             project_id: None,
             sort_order,
             created_at: 50,
@@ -1662,6 +1674,109 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_only_account_is_priced_by_its_recorded_tier() {
+        use cairn_credentials::SubscriptionMetadata;
+
+        let mut account = claude_profile("profile", 0, 90.0);
+        account.plan_choice = None;
+        let mut store = metadata(vec![account]);
+        for (tier, expected) in [
+            ("default_claude_max_5x", ("max_5x", 100.0)),
+            ("default_claude_max_20x", ("max_20x", 200.0)),
+        ] {
+            store.subscriptions.insert(
+                "profile".into(),
+                SubscriptionMetadata {
+                    rate_limit_tier: Some(tier.into()),
+                    ..Default::default()
+                },
+            );
+            let mut basis = Vec::new();
+            let (key, price) = plan_for(
+                "claude",
+                Some(&store),
+                store.accounts.first(),
+                None,
+                &mut basis,
+            );
+            assert_eq!(
+                (key.as_deref(), price),
+                (Some(expected.0), Some(expected.1))
+            );
+            assert!(basis.is_empty(), "{basis:?}");
+        }
+    }
+
+    #[test]
+    fn a_lapsed_sign_in_in_metadata_is_refused_and_the_next_account_ranks() {
+        use cairn_credentials::sign_in::{SignInExpiry, SignInExpirySource};
+        use cairn_credentials::SubscriptionMetadata;
+
+        let mut store = metadata(vec![
+            claude_profile("lapsed", 0, 90.0),
+            claude_profile("current", 1, 90.0),
+        ]);
+        store.subscriptions.insert(
+            "lapsed".into(),
+            SubscriptionMetadata {
+                sign_in_expiry: Some(SignInExpiry {
+                    expires_at: 150,
+                    source: SignInExpirySource::Provider,
+                }),
+                ..Default::default()
+            },
+        );
+        let claude = provider("claude");
+        let candidate = BandCandidate {
+            provider: &claude,
+            model: "opus",
+            provider_order: 0,
+        };
+        let inputs = SupplyInputs {
+            store: Some(&store),
+            ..no_fit_inputs()
+        };
+        let supply = rank_routed_account(candidate, &inputs, None, None).unwrap();
+        assert_eq!(supply.account.unwrap().id, "current");
+        assert!(supply.other_accounts.is_empty());
+
+        let refusal = rank_routed_account(candidate, &inputs, None, Some("current")).unwrap_err();
+        assert!(refusal.reason.contains("lapsed: "), "{refusal}");
+        assert_eq!(refusal.resets_at, None);
+    }
+
+    #[test]
+    fn a_project_account_ranks_only_inside_its_project() {
+        let mut private = claude_profile("private", 0, 90.0);
+        private.project_id = Some("project".into());
+        let store = metadata(vec![private]);
+        let claude = provider("claude");
+        let candidate = BandCandidate {
+            provider: &claude,
+            model: "opus",
+            provider_order: 0,
+        };
+        let rank_in = |project_id| {
+            rank_routed_account(
+                candidate,
+                &SupplyInputs {
+                    store: Some(&store),
+                    project_id,
+                    ..no_fit_inputs()
+                },
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            rank_in(Some("project")).unwrap().account.unwrap().id,
+            "private"
+        );
+        assert!(!rank_in(Some("other")).unwrap_err().supply);
+        assert!(!rank_in(None).unwrap_err().supply);
+    }
+
+    #[test]
     fn same_model_prefers_roomy_account_over_exhausted_first_account() {
         assert_roomy_subscription_wins(false);
     }
@@ -1690,14 +1805,7 @@ mod tests {
                 });
             }
         }
-        let store = CredentialStore {
-            user_id: "operator".into(),
-            accounts: vec![exhausted, roomy],
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: Default::default(),
-        };
+        let store = metadata(vec![exhausted, roomy]);
         let mut drain = fit(&DrainInputs {
             now: 200,
             readings: vec![Reading {
@@ -1795,17 +1903,10 @@ mod tests {
     fn weighted_waiting_drain_uses_joint_fit_after_committed_work_and_respects_pins() {
         use cairn_models_types::drain::{Components, SizeSample};
 
-        let store = CredentialStore {
-            user_id: "operator".into(),
-            accounts: vec![
-                claude_profile("roomy", 1, 9.0),
-                claude_profile("sliver", 0, 3.0),
-            ],
-            git_identities: Vec::new(),
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: Default::default(),
-        };
+        let store = metadata(vec![
+            claude_profile("roomy", 1, 9.0),
+            claude_profile("sliver", 0, 3.0),
+        ]);
         let rates = Rates {
             output: 1.0,
             ..Default::default()

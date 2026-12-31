@@ -764,3 +764,73 @@ fn a_moved_inference_key_is_scrubbed_under_its_own_identity_before_it_is_ever_re
         )]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_runner_broker_migrates_provider_slots_and_reopens_them_with_file_custody() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use cairn_common::security::registry::{registry, Detections};
+    use cairn_secret_store::custody::KeyFileCustody;
+    use cairn_secret_store::Via;
+
+    use crate::credentials::store::{read_provider_metadata, save_credential_store};
+    use crate::credentials::{
+        provider_slot, ProviderAuth, ProviderCredentialSource, API_KEY_FIELD,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let keys = home.path().join("keys");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&keys)
+        .unwrap();
+    let key = keys.join("test.key");
+    let open = || {
+        SealedFileStore::open(
+            home.path(),
+            Arc::new(KeyFileCustody::new(key.clone())),
+            DEFAULT_DEADLINE,
+        )
+    };
+    let mut fixture = crate::orchestrator::provider_test_key_store();
+    fixture.accounts.truncate(1);
+    let synthetic = format!("synthetic-provider-{}", uuid::Uuid::new_v4());
+    fixture.accounts[0].auth = ProviderAuth::ApiKey {
+        value: synthetic.clone(),
+    };
+    let id = fixture.accounts[0].id.clone();
+    save_credential_store(home.path(), &fixture).unwrap();
+    drop(fixture);
+    let source = ProviderCredentialSource::new(
+        home.path().to_path_buf(),
+        Box::new(|| {
+            Ok(crate::security::broker::store::from_installation(
+                "dev_provider_migration_test".into(),
+                Via::Migration,
+            ))
+        }),
+    );
+    let store = open();
+    store.govern(&[&source]);
+    run(&store, &source);
+
+    let mut found = Detections::new();
+    assert!(registry()
+        .snapshot()
+        .scrub_str(&synthetic, &mut found)
+        .is_some());
+    let metadata = read_provider_metadata(home.path()).unwrap().unwrap();
+    assert_eq!(metadata.accounts[0].id, id);
+    let (locator, _) = provider_slot(&metadata.accounts[0]).unwrap();
+    let before = store.lookup(&locator).unwrap().unwrap();
+    drop(store);
+
+    let reopened = open();
+    reopened.govern(&[&source]);
+    run(&reopened, &source);
+    let after = reopened.lookup(&locator).unwrap().unwrap();
+    assert_eq!(after.slot_ref, before.slot_ref);
+    assert_eq!(after.generation, before.generation);
+    assert!(text(&reopened, &locator, API_KEY_FIELD).as_deref() == Some(synthetic.as_str()));
+}

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -6,6 +7,7 @@ use cairn_common::identity::PrincipalRef;
 use zeroize::Zeroizing;
 
 use crate::custody::MemoryCustody;
+use crate::lease::acquire_credential_lease;
 use crate::*;
 
 const SOURCE: &str = "the test keychain";
@@ -54,6 +56,7 @@ struct Legacy {
     reads: Mutex<Vec<String>>,
     unlistable: Mutex<bool>,
     no_store: Mutex<bool>,
+    lists: AtomicUsize,
     list_waits: Mutex<Option<mpsc::Receiver<()>>>,
     keeps: bool,
     repeats: bool,
@@ -118,6 +121,7 @@ impl LegacySource for Legacy {
     }
 
     fn list(&self) -> Result<Listing, Unavailable> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         if let Some(answered) = self.list_waits.lock().unwrap().take() {
             answered.recv().unwrap();
         }
@@ -192,6 +196,72 @@ impl LegacySource for Legacy {
                 Ok(())
             })
             .collect()
+    }
+}
+
+const ACCOUNTS: &str = "the test provider file";
+const ACCOUNTS_GROUP: &str = "provider-accounts/import";
+
+fn account() -> Locator {
+    Locator::new(Family::Provider, Scope::Workspace, "account", "credential").unwrap()
+}
+
+struct Accounts {
+    home: std::path::PathBuf,
+    damaged: AtomicBool,
+    retired: AtomicBool,
+}
+
+impl LegacySource for Accounts {
+    fn name(&self) -> &'static str {
+        ACCOUNTS
+    }
+
+    fn families(&self) -> &'static [Family] {
+        &[Family::Provider]
+    }
+
+    fn group_prefixes(&self) -> &'static [&'static str] {
+        &["provider-accounts/"]
+    }
+
+    fn lock(&self) -> Result<SourceGuard, Unavailable> {
+        acquire_credential_lease(&self.home, "credentials", Duration::from_secs(10))
+            .map(|lease| Box::new(lease) as SourceGuard)
+            .map_err(|error| Unavailable::new(error.to_string()))
+    }
+
+    fn list(&self) -> Result<Listing, Unavailable> {
+        Ok(Listing::Entries(vec![LegacyEntry {
+            id: "accounts".into(),
+            label: "Provider accounts".into(),
+            targets: vec![
+                Target::Slot(account()),
+                Target::Group(ACCOUNTS_GROUP.into()),
+            ],
+            unresolved: None,
+        }]))
+    }
+
+    fn read(&self, _entry: &LegacyEntry) -> LegacyRead {
+        if self.damaged.load(Ordering::SeqCst) {
+            return LegacyRead::Unavailable("it cannot be read".into());
+        }
+        LegacyRead::Value {
+            slots: vec![SlotWrite {
+                locator: account(),
+                ..write("account", "login")
+            }],
+            groups: vec![GroupSeed {
+                group: ACCOUNTS_GROUP.into(),
+                generation: legacy_generation(),
+            }],
+        }
+    }
+
+    fn retire(&self, moved: &[Moved]) -> Vec<Result<(), String>> {
+        self.retired.store(true, Ordering::SeqCst);
+        moved.iter().map(|_| Ok(())).collect()
     }
 }
 
@@ -744,6 +814,109 @@ fn a_blocked_listing_is_reported_while_it_waits() {
     });
     assert!(done(&store));
     assert_eq!(store.outstanding().unwrap(), Vec::new());
+}
+
+#[test]
+fn a_failed_source_is_retried_while_an_unrelated_one_waits_on_a_person() {
+    for stage in ["list", "read"] {
+        let fixture = Fixture::new();
+        let legacy = Legacy::holding(&["linear"]);
+        let accounts = Accounts {
+            home: fixture.home.path().into(),
+            damaged: AtomicBool::new(true),
+            retired: AtomicBool::new(false),
+        };
+        let store = fixture.open(&legacy);
+        store.govern(&[&accounts]);
+        store
+            .migrate(&BrokerKey::new(), &accounts, false, &Quiet)
+            .unwrap();
+        assert!(store.lookup(&account()).is_err(), "{stage}");
+        accounts.damaged.store(false, Ordering::SeqCst);
+
+        let (reading, _started) = mpsc::channel();
+        let (answer, answered) = mpsc::channel();
+        match stage {
+            "list" => *legacy.list_waits.lock().unwrap() = Some(answered),
+            _ => *legacy.read_waits.lock().unwrap() = Some((reading, answered)),
+        }
+        let entered = || match stage {
+            "list" => legacy.lists.load(Ordering::SeqCst) == 1,
+            _ => !legacy.reads.lock().unwrap().is_empty(),
+        };
+        let (finished, retried) = mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| run(&store, &legacy));
+            let started = std::time::Instant::now();
+            while !entered() && started.elapsed() < Duration::from_secs(30) {
+                std::thread::yield_now();
+            }
+            threads.spawn(|| {
+                let moved = store.migrate(&BrokerKey::new(), &accounts, true, &Quiet);
+                finished.send(moved).unwrap();
+            });
+            let retried = retried.recv_timeout(Duration::from_secs(30));
+            let login = store.lookup(&account());
+            let waiting = store.lookup(&at("linear"));
+            // WHY: answered before anything is asserted, or a failure would leave the scope waiting.
+            answer.send(()).unwrap();
+            retried
+                .expect("the retry finished while the other source waited")
+                .unwrap();
+            assert!(login.unwrap().is_some(), "{stage}");
+            assert!(waiting.is_err(), "{stage}: still waiting, not absent");
+        });
+
+        assert!(accounts.retired.load(Ordering::SeqCst), "{stage}");
+        assert_eq!(
+            value(&store, "linear").unwrap().as_deref(),
+            Some("value-of-linear"),
+            "{stage}"
+        );
+        assert!(store.lookup(&account()).unwrap().is_some(), "{stage}");
+        assert_eq!(
+            store.group_generation(ACCOUNTS_GROUP).unwrap(),
+            Some(legacy_generation()),
+            "{stage}"
+        );
+        assert!(done(&store), "{stage}");
+        assert_eq!(
+            store.migration(ACCOUNTS).unwrap(),
+            Some(MigrationState::Done),
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn a_second_pass_over_one_source_waits_for_the_first() {
+    let fixture = Fixture::new();
+    let legacy = Legacy::holding(&["linear"]);
+    let (reading, started) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    *legacy.read_waits.lock().unwrap() = Some((reading, resumed));
+    let store = fixture.open(&legacy);
+    let (finished, second) = mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(|| run(&store, &legacy));
+        started.recv().unwrap();
+        threads.spawn(|| {
+            run(&store, &legacy);
+            finished.send(()).unwrap();
+        });
+        let early = second.recv_timeout(Duration::from_millis(500));
+        let lists = legacy.lists.load(Ordering::SeqCst);
+        resume.send(()).unwrap();
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(lists, 1);
+    });
+    assert_eq!(
+        legacy.lists.load(Ordering::SeqCst),
+        1,
+        "the second pass finds the first one's work done"
+    );
+    assert_eq!(*legacy.reads.lock().unwrap(), ["linear"]);
+    assert!(done(&store));
 }
 
 #[test]

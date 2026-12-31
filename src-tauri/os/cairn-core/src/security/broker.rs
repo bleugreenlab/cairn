@@ -1570,6 +1570,7 @@ pub mod slot {
             Some(meta.generation),
             &|field| source(scope, name, field),
             purpose,
+            cairn_secret_store::CredentialAccess::PromptAllowed,
         )
         .map_err(|error| SlotUseError::StoreUnavailable(unavailable(name, &error)))?
         {
@@ -2194,6 +2195,7 @@ pub mod slot {
                 None,
                 &|field| source(&row.scope, &row.name, field),
                 "startup registration",
+                cairn_secret_store::CredentialAccess::PromptAllowed,
             ) {
                 Ok(store::SlotFields::Resolved { values, .. }) => registered += values.len(),
                 Ok(_) => {}
@@ -2288,9 +2290,9 @@ pub mod store {
     use std::sync::{Arc, OnceLock};
 
     use cairn_secret_store::{
-        BrokerKey, Expected, Family, GroupGeneration, LegacySource, Locator, MigrationObserver,
-        Presence, Provenance, SealedFileStore, SecretBackend, SecretRef, SlotKind, SlotMeta,
-        SlotValue, SlotWrite, StoreError, Unavailable, Via,
+        BrokerKey, CredentialAccess, Expected, Family, GroupGeneration, LegacySource, Locator,
+        MigrationObserver, Presence, Provenance, SealedFileStore, SecretBackend, SecretRef,
+        SlotKind, SlotMeta, SlotValue, SlotWrite, StoreError, Unavailable, Unsealed, Via,
     };
 
     use super::{register, CredentialSource, Declared, Unregistered};
@@ -2309,11 +2311,11 @@ pub mod store {
     pub(crate) fn visit_export_secrets(
         backend: &dyn SecretBackend,
         mut visit: impl FnMut(
-            &cairn_common::workspace_teardown::SecretLocator,
+            &SlotMeta,
             &[u8],
         ) -> Result<(), cairn_common::workspace_teardown::ExportError>,
     ) -> Result<(), cairn_common::workspace_teardown::ExportError> {
-        use cairn_common::workspace_teardown::{ExportError, SecretLocator};
+        use cairn_common::workspace_teardown::ExportError;
         use cairn_secret_store::SlotState;
 
         let mut slots = 0;
@@ -2334,12 +2336,22 @@ pub mod store {
                     .map_err(|_| ExportError::scrub())?
                     .ok_or(ExportError::scrub())?;
                 for field in unsealed.value.field_names() {
-                    let locator = SecretLocator::SecretStoreSlot {
-                        slot: format!("{}/{}", meta.locator.owner, meta.locator.field),
-                    };
                     let value = unsealed.value.field(field).ok_or(ExportError::scrub())?;
-                    if declared(meta.kind, field, value) == Declared::Secret {
-                        visit(&locator, value.as_bytes())?;
+                    if declared(meta.kind, field, value) != Declared::Secret {
+                        continue;
+                    }
+                    visit(&meta, value.as_bytes())?;
+                    if family == Family::Provider && field == cairn_models::accounts::OAUTH_FIELD {
+                        if let Ok(tokens) =
+                            cairn_models::codex::tokens::parse_codex_oauth_tokens(value)
+                        {
+                            tokens
+                                .visit_secret_values(|_, token| visit(&meta, token.as_bytes()))?;
+                        } else if let Ok(oauth) =
+                            cairn_models::claude::tokens::ClaudeOAuth::parse(value)
+                        {
+                            oauth.visit_secret_values(|token| visit(&meta, token.as_bytes()))?;
+                        }
                     }
                 }
             }
@@ -2519,19 +2531,52 @@ pub mod store {
         source_of: &dyn Fn(&str) -> CredentialSource,
         purpose: &str,
     ) -> Result<Option<BTreeMap<String, BrokeredSecret>>, Unavailable> {
-        let backend = backend()?;
-        let Some(meta) = backend.lookup(locator)? else {
+        read_named_with_access(
+            locator,
+            fields,
+            source_of,
+            purpose,
+            CredentialAccess::PromptAllowed,
+        )
+    }
+
+    pub(crate) fn read_named_with_access(
+        locator: &Locator,
+        fields: &[&str],
+        source_of: &dyn Fn(&str) -> CredentialSource,
+        purpose: &str,
+        access: CredentialAccess,
+    ) -> Result<Option<BTreeMap<String, BrokeredSecret>>, Unavailable> {
+        read_named_from(&*backend()?, locator, fields, source_of, purpose, access)
+    }
+
+    fn read_named_from(
+        backend: &dyn SecretBackend,
+        locator: &Locator,
+        fields: &[&str],
+        source_of: &dyn Fn(&str) -> CredentialSource,
+        purpose: &str,
+        access: CredentialAccess,
+    ) -> Result<Option<BTreeMap<String, BrokeredSecret>>, Unavailable> {
+        let Some(meta) = backend.lookup_with_access(locator, access)? else {
             return Ok(None);
         };
         if meta.state == cairn_secret_store::SlotState::Unrecoverable {
             return Ok(None);
         }
-        Ok(
-            match resolve_with(&*backend, &meta.slot_ref, fields, None, source_of, purpose)? {
-                SlotFields::Resolved { values, .. } => Some(values),
-                SlotFields::Absent | SlotFields::Moved { .. } => None,
-            },
-        )
+        let read = resolve_with(
+            backend,
+            &meta.slot_ref,
+            fields,
+            None,
+            source_of,
+            purpose,
+            access,
+        )?;
+        Ok(match read {
+            SlotFields::Resolved { values, .. } => Some(values),
+            SlotFields::Absent | SlotFields::Moved { .. } => None,
+        })
     }
 
     pub fn resolve_fields(
@@ -2541,7 +2586,15 @@ pub mod store {
         source_of: &dyn Fn(&str) -> CredentialSource,
         purpose: &str,
     ) -> Result<SlotFields, Unavailable> {
-        resolve_with(&*backend()?, slot, fields, generation, source_of, purpose)
+        resolve_with(
+            &*backend()?,
+            slot,
+            fields,
+            generation,
+            source_of,
+            purpose,
+            CredentialAccess::PromptAllowed,
+        )
     }
 
     fn put_with(
@@ -2575,12 +2628,19 @@ pub mod store {
         field: &str,
         purpose: &str,
     ) -> Result<Option<BrokeredSecret>, Unavailable> {
-        Ok(
-            match resolve_with(backend, slot, &[field], None, &|_| source.clone(), purpose)? {
-                SlotFields::Resolved { mut values, .. } => values.remove(field),
-                SlotFields::Absent | SlotFields::Moved { .. } => None,
-            },
-        )
+        let read = resolve_with(
+            backend,
+            slot,
+            &[field],
+            None,
+            &|_| source.clone(),
+            purpose,
+            CredentialAccess::PromptAllowed,
+        )?;
+        Ok(match read {
+            SlotFields::Resolved { mut values, .. } => values.remove(field),
+            SlotFields::Absent | SlotFields::Moved { .. } => None,
+        })
     }
 
     pub(super) fn resolve_with(
@@ -2590,14 +2650,27 @@ pub mod store {
         generation: Option<u64>,
         source_of: &dyn Fn(&str) -> CredentialSource,
         purpose: &str,
+        access: CredentialAccess,
     ) -> Result<SlotFields, Unavailable> {
-        let Some(unsealed) = backend.unseal_slot(broker_key(), slot)? else {
+        let Some(unsealed) = backend.unseal_slot_with_access(broker_key(), slot, access)? else {
             return Ok(SlotFields::Absent);
         };
         let held = unsealed.meta.generation;
         if generation.is_some_and(|wanted| wanted != held) {
             return Ok(SlotFields::Moved { generation: held });
         }
+        Ok(SlotFields::Resolved {
+            generation: held,
+            values: brokered_fields(&unsealed, fields, source_of, purpose),
+        })
+    }
+
+    fn brokered_fields(
+        unsealed: &Unsealed,
+        fields: &[&str],
+        source_of: &dyn Fn(&str) -> CredentialSource,
+        purpose: &str,
+    ) -> BTreeMap<String, BrokeredSecret> {
         let mut values = BTreeMap::new();
         for field in fields {
             let Some(value) = unsealed.value.field(field) else {
@@ -2615,10 +2688,7 @@ pub mod store {
                 BrokeredSecret::registered(value.to_string(), id),
             );
         }
-        Ok(SlotFields::Resolved {
-            generation: held,
-            values,
-        })
+        values
     }
 
     #[cfg(test)]
@@ -2635,7 +2705,29 @@ pub mod store {
             .map(str::to_string)
     }
 
-    pub struct BrokerAccountSecrets;
+    #[derive(Default)]
+    pub struct BrokerAccountSecrets {
+        injected: Option<Arc<dyn SecretBackend>>,
+    }
+
+    impl BrokerAccountSecrets {
+        #[cfg(any(test, feature = "test-utils"))]
+        pub fn over(backend: Arc<dyn SecretBackend>) -> Self {
+            Self {
+                injected: Some(backend),
+            }
+        }
+
+        fn backend(&self) -> Result<Arc<dyn SecretBackend>, Unavailable> {
+            self.injected.clone().map_or_else(backend, Ok)
+        }
+
+        fn nudge_migration(&self) {
+            if self.injected.is_none() {
+                crate::security::secret_store::nudge_migration();
+            }
+        }
+    }
 
     pub(crate) struct BrokerAccountTokens;
 
@@ -2836,7 +2928,43 @@ pub mod store {
         }
     }
 
+    fn account_source(provider: &str, account_id: &str) -> CredentialSource {
+        CredentialSource::ModelBackend {
+            provider: provider.to_string(),
+            account_id: account_id.to_string(),
+        }
+    }
+
+    fn check_account_locator(locator: &Locator) -> Result<(), StoreError> {
+        if *locator == cairn_models::accounts::provider_locator(&locator.owner)? {
+            return Ok(());
+        }
+        Err(StoreError::Invalid(
+            "this slot does not hold a provider account's credential".into(),
+        ))
+    }
+
+    fn account_write(
+        locator: Locator,
+        label: String,
+        value: SlotValue,
+        provenance: Provenance,
+    ) -> SlotWrite {
+        SlotWrite {
+            locator,
+            kind: SlotKind::Secret,
+            label,
+            provenance,
+            audience: None,
+            value,
+        }
+    }
+
     impl cairn_models::accounts::AccountSecrets for BrokerAccountSecrets {
+        fn open_without_prompting(&self) -> Result<(), Unavailable> {
+            self.backend()?.open_without_prompting()
+        }
+
         fn resolve(
             &self,
             slot: &SecretRef,
@@ -2845,11 +2973,14 @@ pub mod store {
             account_id: &str,
             purpose: &str,
         ) -> Result<Option<BrokeredSecret>, Unavailable> {
-            let source = CredentialSource::ModelBackend {
-                provider: provider.to_string(),
-                account_id: account_id.to_string(),
-            };
-            resolve(&source, slot, field, purpose)
+            self.resolve_with_access(
+                slot,
+                field,
+                provider,
+                account_id,
+                purpose,
+                CredentialAccess::PromptAllowed,
+            )
         }
 
         fn put(
@@ -2860,19 +2991,98 @@ pub mod store {
             value: SlotValue,
             provenance: Provenance,
         ) -> Result<SlotMeta, StoreError> {
-            let source = CredentialSource::ModelBackend {
-                provider: provider.to_string(),
-                account_id: locator.owner.clone(),
+            check_account_locator(&locator)?;
+            let source = account_source(provider, &locator.owner);
+            let stored = put_with(
+                &*self.backend()?,
+                &|_| source.clone(),
+                account_write(locator, label, value, provenance),
+                &[],
+            );
+            self.nudge_migration();
+            stored
+        }
+
+        fn read_slot(
+            &self,
+            slot: &SecretRef,
+            fields: &[&str],
+            provider: &str,
+            account_id: &str,
+            purpose: &str,
+        ) -> Result<Option<cairn_models::accounts::AccountSlotSnapshot>, Unavailable> {
+            self.read_slot_with_access(
+                slot,
+                fields,
+                provider,
+                account_id,
+                purpose,
+                CredentialAccess::PromptAllowed,
+            )
+        }
+
+        fn read_slot_with_access(
+            &self,
+            slot: &SecretRef,
+            fields: &[&str],
+            provider: &str,
+            account_id: &str,
+            purpose: &str,
+            access: CredentialAccess,
+        ) -> Result<Option<cairn_models::accounts::AccountSlotSnapshot>, Unavailable> {
+            let own = cairn_models::accounts::provider_locator(account_id)
+                .map_err(|error| Unavailable::new(error.to_string()))?;
+            let Some(unsealed) =
+                self.backend()?
+                    .unseal_slot_with_access(broker_key(), slot, access)?
+            else {
+                return Ok(None);
             };
-            let write = SlotWrite {
-                locator,
-                kind: SlotKind::Secret,
-                label,
-                provenance,
-                audience: None,
-                value,
-            };
-            put(&source, write, &[])
+            if unsealed.meta.locator != own {
+                return Err(Unavailable::new(format!(
+                    "provider account {account_id} names a slot that is not its own"
+                )));
+            }
+            let source = account_source(provider, account_id);
+            let values = brokered_fields(&unsealed, fields, &|_| source.clone(), purpose);
+            Ok(Some((Expected::from(&unsealed.meta), values)))
+        }
+
+        fn lookup(&self, locator: &Locator) -> Result<Option<SlotMeta>, Unavailable> {
+            check_account_locator(locator).map_err(|error| Unavailable::new(error.to_string()))?;
+            self.backend()?.lookup(locator)
+        }
+
+        fn ready_to_replace(
+            &self,
+            locator: &Locator,
+            expected: &Expected,
+        ) -> Result<bool, StoreError> {
+            check_account_locator(locator)?;
+            self.backend()?.ready_to_replace(locator, expected)
+        }
+
+        fn remove_if(&self, locator: &Locator, expected: &Expected) -> Result<bool, StoreError> {
+            check_account_locator(locator)?;
+            let removed = self.backend()?.delete_if(locator, &[], expected);
+            self.nudge_migration();
+            removed
+        }
+
+        fn put_if(
+            &self,
+            provider: &str,
+            locator: Locator,
+            label: String,
+            value: SlotValue,
+            provenance: Provenance,
+            expected: &Expected,
+        ) -> Result<Option<SlotMeta>, StoreError> {
+            check_account_locator(&locator)?;
+            let source = account_source(provider, &locator.owner);
+            let write = account_write(locator, label, value, provenance);
+            register_fields(&|_| source.clone(), &write);
+            self.backend()?.put_if(write, &[], expected)
         }
     }
 
@@ -2988,6 +3198,378 @@ pub mod store {
             );
         }
 
+        fn isolated() -> (
+            tempfile::TempDir,
+            Arc<SealedFileStore>,
+            BrokerAccountSecrets,
+        ) {
+            let home = tempfile::tempdir().unwrap();
+            let store = Arc::new(SealedFileStore::open(
+                home.path(),
+                Arc::new(MemoryCustody::new()),
+                Duration::from_secs(10),
+            ));
+            let secrets = BrokerAccountSecrets::over(store.clone());
+            (home, store, secrets)
+        }
+
+        #[test]
+        fn injected_account_secrets_share_nothing_with_another_home() {
+            use cairn_models::accounts::{provider_locator, AccountSecrets};
+
+            let (_first_home, _, first) = isolated();
+            let (_second_home, _, second) = isolated();
+            let account = "acct-broker-same-id";
+            let at = provider_locator(account).unwrap();
+            let template = write(account, "fixture-injected-key-4Rk7", SlotKind::Secret);
+            let held = first
+                .put(
+                    "anthropic",
+                    at.clone(),
+                    template.label,
+                    template.value,
+                    template.provenance,
+                )
+                .unwrap();
+            assert_eq!(first.lookup(&at).unwrap(), Some(held.clone()));
+            assert_eq!(second.lookup(&at).unwrap(), None);
+            assert!(second
+                .resolve(&held.slot_ref, "apiKey", "anthropic", account, "test")
+                .unwrap()
+                .is_none());
+            assert!(is_registered(&format!("model-backend:anthropic:{account}")));
+        }
+
+        fn login(access: &str, refresh: &str) -> SlotValue {
+            SlotValue::single("access", Zeroizing::new(access.to_string()))
+                .with("renewal", Zeroizing::new(refresh.to_string()))
+        }
+
+        #[test]
+        fn a_rotation_replaces_only_the_exact_login_it_read() {
+            use cairn_models::accounts::AccountSecrets;
+
+            let (_home, _, secrets) = isolated();
+            let account = "acct-broker-rotation";
+            let at = cairn_models::accounts::provider_locator(account).unwrap();
+            let from = write(account, "unused", SlotKind::Secret).provenance;
+            let read = |slot: &SecretRef| {
+                secrets
+                    .read_slot(
+                        slot,
+                        &["access", "renewal", "missing"],
+                        "anthropic",
+                        account,
+                        "test",
+                    )
+                    .unwrap()
+                    .map(|(version, values)| {
+                        let values: Vec<_> = values
+                            .iter()
+                            .map(|(name, secret)| (name.clone(), secret.expose().to_string()))
+                            .collect();
+                        (version, values)
+                    })
+            };
+            let publish = |access: &str, refresh: &str, expected: &Expected| {
+                secrets
+                    .put_if(
+                        "anthropic",
+                        at.clone(),
+                        "Login".into(),
+                        login(access, refresh),
+                        from.clone(),
+                        expected,
+                    )
+                    .unwrap()
+            };
+            let sign_in = |access: &str, refresh: &str| {
+                secrets
+                    .put(
+                        "anthropic",
+                        at.clone(),
+                        "Login".into(),
+                        login(access, refresh),
+                        from.clone(),
+                    )
+                    .unwrap()
+            };
+            let pair = |access: &str, refresh: &str| {
+                vec![
+                    ("access".to_string(), access.to_string()),
+                    ("renewal".to_string(), refresh.to_string()),
+                ]
+            };
+
+            let first = sign_in("fixture-access-one-7Hq2", "fixture-refresh-one-7Hq2");
+            let (started, values) = read(&first.slot_ref).unwrap();
+            assert_eq!(started, Expected::from(&first));
+            assert_eq!(
+                values,
+                pair("fixture-access-one-7Hq2", "fixture-refresh-one-7Hq2")
+            );
+            assert!(secrets.ready_to_replace(&at, &started).unwrap());
+            assert_eq!(
+                read(&first.slot_ref).unwrap().0,
+                started,
+                "the preflight rotates nothing"
+            );
+
+            let second = publish(
+                "fixture-access-two-8Jw3",
+                "fixture-refresh-two-8Jw3",
+                &started,
+            )
+            .expect("the login it read is still current");
+            assert_eq!(second.slot_ref, first.slot_ref);
+            assert_eq!(second.generation, first.generation + 1);
+
+            assert!(!secrets.ready_to_replace(&at, &started).unwrap());
+            assert!(publish(
+                "fixture-access-late-9Kx4",
+                "fixture-refresh-late-9Kx4",
+                &started
+            )
+            .is_none());
+            assert_eq!(
+                read(&second.slot_ref).unwrap(),
+                (
+                    Expected::from(&second),
+                    pair("fixture-access-two-8Jw3", "fixture-refresh-two-8Jw3")
+                )
+            );
+            let registered = registry()
+                .metadata()
+                .into_iter()
+                .find(|entry| entry.id.as_str() == format!("model-backend:anthropic:{account}"))
+                .unwrap();
+            assert_eq!(
+                registered.values, 6,
+                "every token is scrubbed, even a superseded one"
+            );
+
+            assert!(!secrets.remove_if(&at, &started).unwrap());
+            assert!(secrets.remove_if(&at, &Expected::from(&second)).unwrap());
+            assert!(read(&second.slot_ref).is_none());
+            let recreated = sign_in("fixture-access-new-1Lz5", "fixture-refresh-new-1Lz5");
+            assert_eq!(recreated.generation, started.generation);
+            assert!(!secrets.ready_to_replace(&at, &started).unwrap());
+            assert!(
+                publish(
+                    "fixture-access-late-9Kx4",
+                    "fixture-refresh-late-9Kx4",
+                    &started
+                )
+                .is_none(),
+                "a new sign-in restarts at the same generation under another ref"
+            );
+        }
+
+        #[test]
+        fn a_no_prompt_read_of_a_closed_store_asks_no_holder_and_returns_no_value() {
+            use cairn_models::accounts::{provider_locator, AccountSecrets};
+
+            const KEY: &str = "fixture-no-prompt-key-8Vd3";
+            let home = tempfile::tempdir().unwrap();
+            let custody = Arc::new(MemoryCustody::new());
+            let open =
+                || SealedFileStore::open(home.path(), custody.clone(), Duration::from_secs(10));
+            let account = "acct-broker-no-prompt";
+            let mut slot = write(account, KEY, SlotKind::Secret);
+            slot.locator = provider_locator(account).unwrap();
+            let held = open().put(slot, &[]).unwrap();
+
+            custody.set_unavailable(Some("the keychain is locked"));
+            let store = Arc::new(open());
+            assert_ne!(store.state(), cairn_secret_store::StoreState::Ready);
+            custody.set_unavailable(None);
+            let secrets = BrokerAccountSecrets::over(store);
+            let id = format!("model-backend:anthropic:{account}");
+            let resolve = |access| {
+                secrets.resolve_with_access(
+                    &held.slot_ref,
+                    "apiKey",
+                    "anthropic",
+                    account,
+                    "test",
+                    access,
+                )
+            };
+            let read = |access| {
+                secrets.read_slot_with_access(
+                    &held.slot_ref,
+                    &["apiKey"],
+                    "anthropic",
+                    account,
+                    "test",
+                    access,
+                )
+            };
+
+            let asked = custody.loads();
+            let refused = [
+                resolve(CredentialAccess::NoPrompt).map(|_| ()).unwrap_err(),
+                read(CredentialAccess::NoPrompt).map(|_| ()).unwrap_err(),
+            ];
+            assert_eq!(custody.loads(), asked, "nobody was asked for the key");
+            assert!(!format!("{refused:?}").contains(KEY));
+            assert!(!is_registered(&id));
+
+            let allowed = resolve(CredentialAccess::PromptAllowed).unwrap().unwrap();
+            assert_eq!(allowed.expose(), KEY);
+            assert_eq!(custody.loads(), asked + 1, "an explicit read may ask");
+
+            let (version, values) = read(CredentialAccess::NoPrompt).unwrap().unwrap();
+            assert_eq!(custody.loads(), asked + 1);
+            assert_eq!(version, Expected::from(&held));
+            assert_eq!(values["apiKey"].expose(), KEY);
+            assert_eq!(values["apiKey"].id().as_str(), id);
+            assert!(is_registered(&id));
+        }
+
+        #[test]
+        fn a_named_read_tells_a_closed_store_from_a_value_that_needs_re_entry() {
+            const PASSWORD: &str = "fixture-named-password-6Hc2";
+            let home = tempfile::tempdir().unwrap();
+            let custody = Arc::new(MemoryCustody::new());
+            let open =
+                || SealedFileStore::open(home.path(), custody.clone(), Duration::from_secs(10));
+            let at = |name: &str| {
+                Locator::new(Family::Account, Scope::Workspace, name, "apiKey").unwrap()
+            };
+            let [held, lost, missing] = ["named-held", "named-lost", "named-missing"].map(at);
+            let mut slot = write("named-held", PASSWORD, SlotKind::Secret);
+            slot.locator = held.clone();
+            let from = slot.provenance.clone();
+            let first = open();
+            first.put(slot, &[]).unwrap();
+            first
+                .write(|tx| {
+                    tx.put_unrecoverable(&lost, SlotKind::Secret, "lost".into(), from);
+                    Ok(())
+                })
+                .unwrap();
+
+            custody.set_unavailable(Some("the keychain is locked"));
+            let store = open();
+            assert_ne!(store.state(), cairn_secret_store::StoreState::Ready);
+            custody.set_unavailable(None);
+            let read = |locator: &Locator, access| {
+                read_named_from(
+                    &store,
+                    locator,
+                    &["apiKey"],
+                    &|_| source("named-read"),
+                    "test",
+                    access,
+                )
+                .map(|values| values.map(|values| values["apiKey"].expose().to_string()))
+            };
+
+            let asked = custody.loads();
+            for locator in [&held, &lost, &missing] {
+                assert!(read(locator, CredentialAccess::NoPrompt).is_err());
+            }
+            assert_eq!(custody.loads(), asked, "nobody was asked for the key");
+
+            let allowed = read(&held, CredentialAccess::PromptAllowed).unwrap();
+            assert_eq!(allowed.as_deref(), Some(PASSWORD));
+            assert_eq!(custody.loads(), asked + 1);
+
+            let again = read(&held, CredentialAccess::NoPrompt).unwrap();
+            assert_eq!(again.as_deref(), Some(PASSWORD));
+            for locator in [&lost, &missing] {
+                assert_eq!(read(locator, CredentialAccess::NoPrompt).unwrap(), None);
+            }
+            assert_eq!(custody.loads(), asked + 1);
+        }
+
+        #[test]
+        fn a_slot_that_is_not_the_accounts_own_is_refused_before_it_is_registered() {
+            use cairn_models::accounts::{provider_locator, AccountSecrets};
+
+            let (_home, store, secrets) = isolated();
+            let account = "acct-broker-own-slot";
+            let own = provider_locator(account).unwrap();
+            let elsewhere =
+                |family, scope, field: &str| Locator::new(family, scope, account, field).unwrap();
+            let foreign = [
+                (provider_locator("acct-broker-other-slot").unwrap(), true),
+                (
+                    elsewhere(Family::Account, Scope::Workspace, &own.field),
+                    false,
+                ),
+                (
+                    elsewhere(Family::Provider, Scope::Workspace, "another-field"),
+                    false,
+                ),
+                (
+                    elsewhere(
+                        Family::Provider,
+                        Scope::project("project-fixture").unwrap(),
+                        &own.field,
+                    ),
+                    false,
+                ),
+            ];
+            for (at, is_an_account) in foreign {
+                let mut slot = write(account, "fixture-foreign-key-5Tn8", SlotKind::Secret);
+                slot.locator = at.clone();
+                let from = slot.provenance.clone();
+                let held = store.put(slot, &[]).unwrap();
+                let version = Expected::from(&held);
+
+                assert!(secrets
+                    .resolve(&held.slot_ref, "apiKey", "anthropic", account, "test")
+                    .is_err());
+                assert!(secrets
+                    .read_slot(&held.slot_ref, &["apiKey"], "anthropic", account, "test")
+                    .is_err());
+                assert!(secrets
+                    .read_slot_with_access(
+                        &held.slot_ref,
+                        &["apiKey"],
+                        "anthropic",
+                        account,
+                        "test",
+                        CredentialAccess::NoPrompt,
+                    )
+                    .is_err());
+                assert!(!is_registered(&format!(
+                    "model-backend:anthropic:{account}"
+                )));
+
+                if is_an_account {
+                    assert_eq!(secrets.lookup(&at).unwrap(), Some(held));
+                    continue;
+                }
+                assert!(secrets.lookup(&at).is_err());
+                let value =
+                    || SlotValue::single("apiKey", Zeroizing::new("fixture-new-key-6Wp9".into()));
+                let label = || "API key".to_string();
+                let refused = [
+                    secrets
+                        .put("anthropic", at.clone(), label(), value(), from.clone())
+                        .map(|_| ()),
+                    secrets
+                        .put_if("anthropic", at.clone(), label(), value(), from, &version)
+                        .map(|_| ()),
+                    secrets.ready_to_replace(&at, &version).map(|_| ()),
+                    secrets.remove_if(&at, &version).map(|_| ()),
+                ];
+                for outcome in refused {
+                    assert!(
+                        matches!(outcome, Err(StoreError::Invalid(_))),
+                        "{outcome:?}"
+                    );
+                }
+                assert_eq!(store.lookup(&at).unwrap(), Some(held));
+                assert!(!is_registered(&format!(
+                    "model-backend:anthropic:{account}"
+                )));
+            }
+        }
+
         #[test]
         fn configuration_slots_resolve_without_registering() {
             let home = tempfile::tempdir().unwrap();
@@ -3043,705 +3625,4 @@ pub mod store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::security::secret_store::open_for_test;
-    use crate::security::{registry, Sanitizer};
-
-    fn authored(secrets: &[&str]) -> McpServerConfig {
-        serde_json::from_value(serde_json::json!({ "secrets": secrets })).unwrap()
-    }
-
-    fn is_registered(id: &str) -> bool {
-        registry()
-            .metadata()
-            .iter()
-            .any(|entry| entry.id.as_str() == id)
-    }
-
-    #[test]
-    fn an_unavailable_store_refuses_even_with_an_environment_value() {
-        open_for_test();
-        let server = "broker-unavailable-env";
-        let var = "CAIRN_TEST_UNAVAILABLE_STORE_TOKEN";
-        // SAFETY: this test alone owns this unique name, which is never removed.
-        unsafe { std::env::set_var(var, "must-not-reach-the-server") };
-        let mut config = authored(&[var]);
-        config.env.insert(var.to_string(), format!("${{{var}}}"));
-        let _broken = crate::security::secret_store::break_for_test();
-        let refused = futures_util::FutureExt::now_or_never(mcp_server(
-            server,
-            &config,
-            &HashMap::new(),
-            "test",
-        ))
-        .expect("expansion without a slot completes at once")
-        .err()
-        .expect("an unavailable store must not connect using the environment");
-        let unavailable = "Secret store unavailable";
-        assert!(refused.contains(unavailable), "{refused}");
-        for error in [
-            crate::config::secrets::has_stored_value(server, var).unwrap_err(),
-            mcp_secret_is_set(server, var).unwrap_err(),
-            web_provider_key(server, var, "test").err().unwrap(),
-        ] {
-            assert!(error.contains(unavailable), "{error}");
-        }
-        assert!(!is_registered(&format!("mcp-server:{server}:{var}")));
-    }
-
-    #[test]
-    fn a_declared_environment_value_is_registered() {
-        open_for_test();
-        let (server, var) = ("broker-declared-server", "CAIRN_TEST_DECLARED_TOKEN");
-        let value = "env-Rt48Km19Zc03Qb";
-        // SAFETY: a process-unique variable name, set once and never removed, so
-        // no concurrent test observes a different value for it.
-        unsafe { std::env::set_var(var, value) };
-
-        let resolved = resolve_mcp_var(server, &authored(&[var]), &HashMap::new(), var, "test");
-        assert_eq!(resolved.unwrap().as_deref(), Some(value));
-        assert!(is_registered(&format!("mcp-server:{server}:{var}")));
-
-        let mut sanitizer = Sanitizer::exact();
-        assert!(!sanitizer
-            .text(&format!("the server echoed {value}"))
-            .contains(value));
-    }
-
-    #[test]
-    fn an_undeclared_environment_value_resolves_without_being_registered() {
-        open_for_test();
-        let (server, var) = ("broker-plain-server", "CAIRN_TEST_UNDECLARED_PATH");
-        let value = "/Users/somebody/Documents";
-        // SAFETY: a process-unique variable name, set once and never removed.
-        unsafe { std::env::set_var(var, value) };
-
-        let resolved = resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test");
-        assert_eq!(
-            resolved.unwrap().as_deref(),
-            Some(value),
-            "expansion must still work"
-        );
-        assert!(
-            !is_registered(&format!("mcp-server:{server}:{var}")),
-            "an undeclared environment value must not become a process-global scrub target"
-        );
-    }
-
-    #[test]
-    fn a_declared_configuration_value_is_never_registered_whatever_the_disk_says() {
-        open_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("matlab-mcp-server");
-        let (server, var) = ("broker-path-server", "MATLAB_MCP_SERVER");
-        let value = executable.to_string_lossy().to_string();
-        let id = format!("mcp-server:{server}:{var}");
-        crate::config::secrets::set_config_value(server, var, &value).unwrap();
-
-        let resolve = || resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test");
-
-        assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
-        assert!(!is_registered(&id), "absent target: still not a credential");
-
-        std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
-        assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
-        assert!(
-            !is_registered(&id),
-            "present target: still not a credential"
-        );
-
-        std::fs::remove_file(&executable).unwrap();
-        assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
-        assert!(
-            !is_registered(&id),
-            "vanished target: still not a credential"
-        );
-        std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
-        assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
-        assert!(
-            !is_registered(&id),
-            "restored target: still not a credential"
-        );
-    }
-
-    #[test]
-    fn a_stored_secret_is_protected_even_when_it_looks_like_a_path() {
-        open_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("looks-like-config");
-        std::fs::write(&file, b"x").unwrap();
-        let (server, var) = ("broker-pathy-secret-server", "PATHY_TOKEN");
-        let value = file.to_string_lossy().to_string();
-        crate::config::secrets::set_secret(server, var, &value).unwrap();
-
-        resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test").unwrap();
-        assert!(
-            is_registered(&format!("mcp-server:{server}:{var}")),
-            "the secret store's declaration must never be second-guessed"
-        );
-    }
-
-    #[test]
-    fn a_secret_wins_over_a_configuration_value_of_the_same_name() {
-        open_for_test();
-        let (server, var) = ("broker-both-server", "CONTESTED");
-        crate::config::secrets::set_secret(server, var, "secret-Zx91Qw82Lm").unwrap();
-        crate::config::secrets::set_config_value(server, var, "/opt/thing").unwrap();
-
-        let resolved = resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test");
-        assert_eq!(resolved.unwrap().as_deref(), Some("secret-Zx91Qw82Lm"));
-        assert!(is_registered(&format!("mcp-server:{server}:{var}")));
-    }
-
-    #[test]
-    fn an_override_keeps_every_resolved_value_scrubbed() {
-        open_for_test();
-        let (server, var) = ("broker-rotation-server", "ROTATION_TOKEN");
-        let stored = "stored-Rq83Lx27Vb";
-        let typed = "typed-Mw46Tz19Kc";
-        crate::config::secrets::set_secret(server, var, stored).unwrap();
-        let overrides = HashMap::from([(var.to_string(), typed.to_string())]);
-        let resolve = |overrides: &HashMap<String, String>| {
-            resolve_mcp_var(server, &authored(&[]), overrides, var, "test")
-                .unwrap()
-                .unwrap()
-        };
-
-        assert_eq!(resolve(&HashMap::new()), stored);
-        assert_eq!(resolve(&overrides), typed);
-        assert_eq!(resolve(&HashMap::new()), stored);
-
-        let mut sanitizer = Sanitizer::exact();
-        let late_echo = format!("late echo: {stored} and {typed}");
-        let echoed = sanitizer.text(&late_echo);
-        assert!(!echoed.contains(stored), "stored value leaked: {echoed}");
-        assert!(!echoed.contains(typed), "override value leaked: {echoed}");
-    }
-
-    #[tokio::test]
-    async fn a_substituted_secret_is_named_by_its_field_even_when_too_short_to_register() {
-        open_for_test();
-        let server = "broker-listed-field";
-        let short = HashMap::from([("PIN".to_string(), "4821".to_string())]);
-        for (config, field) in [
-            (
-                serde_json::json!({"command": "/srv/${PIN}"}),
-                Some("command"),
-            ),
-            (
-                serde_json::json!({"command": "srv", "args": ["--pin=${PIN}"]}),
-                Some("args"),
-            ),
-            (
-                serde_json::json!({"command": "srv", "cwd": "/srv/${PIN}"}),
-                Some("cwd"),
-            ),
-            (
-                serde_json::json!({"command": "srv", "env": {"PIN": "${PIN}"}}),
-                None,
-            ),
-        ] {
-            let config = serde_json::from_value(config).unwrap();
-            let brokered = mcp_server(server, &config, &short, "test").await.unwrap();
-            assert_eq!(brokered.secret_in_listed_field(), field, "{config:?}");
-        }
-        assert!(!is_registered(&format!("mcp-server:{server}:PIN")));
-
-        crate::config::secrets::set_secret(server, "STORED_PIN", "7315").unwrap();
-        crate::config::secrets::set_config_value(server, "ROOT", "/opt/srv").unwrap();
-        for (command, field) in [
-            ("/srv/${STORED_PIN}", Some("command")),
-            ("${ROOT}/run", None),
-        ] {
-            let config = serde_json::from_value(serde_json::json!({ "command": command })).unwrap();
-            let brokered = mcp_server(server, &config, &HashMap::new(), "test")
-                .await
-                .unwrap();
-            assert_eq!(brokered.secret_in_listed_field(), field, "{command}");
-        }
-    }
-
-    #[test]
-    fn a_pack_credential_is_scrubbed_before_use_and_blank_is_unset() {
-        open_for_test();
-        let (pack, credential, var) = ("broker-pack", "api-key", "BROKER_PACK_KEY");
-        let key = crate::config::secrets::pack_credential_key(pack, credential);
-        assert_eq!(key, "pack:broker-pack/api-key");
-        assert!(pack_credential(pack, credential, var, "test")
-            .unwrap()
-            .is_none());
-
-        crate::config::secrets::set_secret(&key, var, "   ").unwrap();
-        assert!(pack_credential(pack, credential, var, "test")
-            .unwrap()
-            .is_none());
-
-        let value = "pk-Qe71Ws38Ux";
-        crate::config::secrets::set_secret(&key, var, value).unwrap();
-        let resolved = pack_credential(pack, credential, var, "test")
-            .unwrap()
-            .unwrap();
-        assert_eq!(resolved.expose(), value);
-        let echo = format!("provider said: bad key {value}");
-        let mut sanitizer = Sanitizer::exact();
-        let scrubbed = sanitizer.text(&echo);
-        assert!(!scrubbed.contains(value), "{scrubbed}");
-    }
-
-    #[tokio::test]
-    async fn a_pack_oauth_token_is_scrubbed_before_use() {
-        open_for_test();
-        let (pack, credential) = ("broker-oauth-pack", "login");
-        assert!(pack_oauth_token(pack, credential, "test")
-            .await
-            .unwrap()
-            .is_none());
-        let token = "oa-Ty62Nb17Kc";
-        crate::security::mcp_oauth::store::save(
-            &crate::web_providers::oauth::account(pack, credential),
-            &crate::security::mcp_oauth::store::StoredAuth {
-                issuer: None,
-                resource: String::new(),
-                authorization_endpoint: "https://login.test/a".into(),
-                token_endpoint: "https://login.test/t".into(),
-                registration_endpoint: None,
-                revocation_endpoint: None,
-                client_id: "c".into(),
-                client_secret: None,
-                access_token: token.into(),
-                refresh_token: None,
-                expires_at: None,
-                scopes: Vec::new(),
-                needs_scopes: Vec::new(),
-                rejected_at: None,
-            },
-        )
-        .unwrap();
-        let resolved = pack_oauth_token(pack, credential, "test")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(resolved.expose(), token);
-        assert!(is_registered("pack-oauth:broker-oauth-pack/login"));
-        let mut sanitizer = Sanitizer::exact();
-        let echo = format!("Authorization: Bearer {token}");
-        let scrubbed = sanitizer.text(&echo);
-        assert!(!scrubbed.contains(token), "{scrubbed}");
-    }
-
-    #[test]
-    fn a_legacy_provider_key_moves_once_and_never_overwrites() {
-        open_for_test();
-        let (owner, var) = ("broker-legacy", "BROKER_LEGACY_KEY");
-        let target = crate::config::secrets::pack_credential_key(owner, "api-key");
-        assert_eq!(
-            adopt_legacy_key(owner, owner, "api-key", var).unwrap(),
-            LegacyKeyAdoption::Absent
-        );
-        crate::config::secrets::set_secret(owner, var, "old-Ka82").unwrap();
-        assert_eq!(
-            adopt_legacy_key(owner, owner, "api-key", var).unwrap(),
-            LegacyKeyAdoption::Moved
-        );
-        assert!(!crate::config::secrets::has_secret(owner, var).unwrap());
-        assert!(crate::config::secrets::has_secret(&target, var).unwrap());
-
-        crate::config::secrets::set_secret(owner, var, "stale-Zp19").unwrap();
-        assert_eq!(
-            adopt_legacy_key(owner, owner, "api-key", var).unwrap(),
-            LegacyKeyAdoption::Superseded
-        );
-        assert!(!crate::config::secrets::has_secret(owner, var).unwrap());
-        let kept = pack_credential(owner, "api-key", var, "test")
-            .unwrap()
-            .unwrap();
-        assert_eq!(kept.expose(), "old-Ka82");
-    }
-
-    #[test]
-    fn the_scope_names_the_resolved_target() {
-        let source = CredentialSource::McpVar {
-            credential_key: "linear".into(),
-            var: "API_KEY".into(),
-        };
-        assert!(
-            source.scope().shorthand().contains("linear"),
-            "{}",
-            source.scope().shorthand()
-        );
-    }
-
-    #[test]
-    fn every_credential_source_has_its_own_identity() {
-        let sources = [
-            CredentialSource::WebProvider {
-                provider: "tavily".into(),
-                var: "TAVILY_API_KEY".into(),
-            },
-            CredentialSource::PackCredential {
-                pack: "tavily".into(),
-                credential: "api-key".into(),
-                var: "TAVILY_API_KEY".into(),
-            },
-            CredentialSource::GitHubApp { app_id: 42 },
-            CredentialSource::GitHubInstallation {
-                installation_id: 42,
-            },
-            CredentialSource::ModelBackend {
-                provider: "anthropic".into(),
-                account_id: "someone@example.com".into(),
-            },
-            CredentialSource::AccountDevice,
-        ];
-        let ids: std::collections::HashSet<_> = sources
-            .iter()
-            .map(|source| source.secret_id().as_str().to_string())
-            .collect();
-        assert_eq!(
-            ids.len(),
-            sources.len(),
-            "credential sources must not share a registry identity: {ids:?}"
-        );
-    }
-
-    mod github_operations {
-        use super::*;
-        use cairn_common::security::LeaseAudience;
-        use cairn_core_base::services::testing::MockHttpClient;
-        use cairn_core_base::services::HttpResponse;
-
-        const TEST_KEY: &str = include_str!("../../tests/fixtures/test_rsa_key.pem");
-
-        fn assert_no_credential_left_github(http: &MockHttpClient) {
-            for request in http.requests() {
-                if request.url.starts_with("https://api.github.com") {
-                    continue;
-                }
-                assert!(
-                    !request.is_authenticated(),
-                    "a credential was sent to {} — {:?}",
-                    request.url,
-                    request.authorization(),
-                );
-            }
-        }
-
-        #[test]
-        fn a_signed_app_jwt_is_leased_and_scrubbed() {
-            let app = github::app_authority_from_key(918_273, TEST_KEY).unwrap();
-            assert_eq!(app.app_id(), 918_273);
-
-            let lease = crate::security::lease::leases()
-                .live(
-                    &CredentialSource::GitHubApp { app_id: 918_273 },
-                    &LeaseAudience::https("api.github.com"),
-                    chrono::Utc::now().timestamp(),
-                )
-                .expect("the signature is leased");
-            let jwt = {
-                let presented = lease
-                    .present(&LeaseAudience::https("api.github.com"))
-                    .expect("a fresh signature is presentable");
-                presented.expose().to_string()
-            };
-
-            let mut sanitizer = crate::security::Sanitizer::exact();
-            assert!(!sanitizer.text(&format!("echoed {jwt}")).contains(&jwt));
-        }
-
-        #[tokio::test]
-        async fn a_redirect_off_github_is_followed_without_the_credential() {
-            let http = MockHttpClient::new()
-                .respond_to(
-                    "api.github.com/repos/o/r/actions/runs/7/logs",
-                    HttpResponse::redirect(
-                        302,
-                        "https://productionresultssa.blob.core.windows.net/actions/7?sig=signed",
-                    ),
-                )
-                .respond_to(
-                    "blob.core.windows.net",
-                    HttpResponse::new(200, b"log bytes".to_vec()),
-                );
-
-            let app = github::app_authority_from_key(515_151, TEST_KEY).unwrap();
-            let response = app
-                .get(
-                    &http,
-                    "https://api.github.com/repos/o/r/actions/runs/7/logs",
-                )
-                .await
-                .expect("the redirect is followed to storage");
-
-            assert_eq!(response.status, 200);
-            assert_eq!(response.body, b"log bytes");
-
-            let requests = http.requests();
-            assert_eq!(requests.len(), 2, "one hop to GitHub, one to storage");
-            assert!(
-                requests[0].is_authenticated(),
-                "the request to GitHub authenticates"
-            );
-            assert!(
-                !requests[1].is_authenticated(),
-                "the request to storage must carry no credential"
-            );
-            assert_no_credential_left_github(&http);
-        }
-
-        #[tokio::test]
-        async fn a_redirect_targets_signature_never_reaches_an_error() {
-            const SENTINEL: &str = "s1gnatur3-that-must-not-appear";
-
-            let signed = format!("https://storage.example.com/actions/7?sig={SENTINEL}");
-            let http = MockHttpClient::new()
-                .respond_to(
-                    "api.github.com/repos/o/r/actions/runs/7/logs",
-                    HttpResponse::redirect(302, &signed),
-                )
-                .respond_to("storage.example.com", HttpResponse::redirect(302, &signed));
-
-            let app = github::app_authority_from_key(515_155, TEST_KEY).unwrap();
-            let Err(error) = app
-                .get(
-                    &http,
-                    "https://api.github.com/repos/o/r/actions/runs/7/logs",
-                )
-                .await
-            else {
-                panic!("an endless redirect chain must not resolve");
-            };
-
-            assert!(
-                !error.contains(SENTINEL),
-                "a signed redirect target reached an error: {error}"
-            );
-            assert!(
-                error.contains("storage.example.com"),
-                "the host is still named, so the error says where: {error}"
-            );
-
-            let carrier = format!("{:?}", HttpResponse::redirect(302, &signed));
-            assert!(
-                !carrier.contains(SENTINEL),
-                "a signed redirect target reached a Debug rendering: {carrier}"
-            );
-
-            assert_no_credential_left_github(&http);
-        }
-
-        #[tokio::test]
-        async fn a_redirect_downgrading_to_plain_http_is_refused() {
-            let http = MockHttpClient::new().respond_to(
-                "https://api.github.com/app/installations",
-                HttpResponse::redirect(302, "http://api.github.com/app/installations"),
-            );
-
-            let app = github::app_authority_from_key(515_152, TEST_KEY).unwrap();
-            let Err(_) = app
-                .get(&http, "https://api.github.com/app/installations")
-                .await
-            else {
-                panic!("a downgrade to cleartext must not be followed");
-            };
-
-            let requests = http.requests();
-            assert_eq!(requests.len(), 1, "the downgraded hop is never sent");
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| !request.url.starts_with("http:")),
-                "nothing was sent over cleartext"
-            );
-            assert_no_credential_left_github(&http);
-        }
-
-        #[tokio::test]
-        async fn a_redirect_within_github_is_revalidated_and_followed() {
-            let http = MockHttpClient::new()
-                .respond_to(
-                    "/repos/old/name",
-                    HttpResponse::redirect(301, "https://api.github.com/repos/new/name"),
-                )
-                .respond_to(
-                    "/repos/new/name",
-                    HttpResponse::new(200, br#"{"full_name":"new/name"}"#.to_vec()),
-                );
-
-            let app = github::app_authority_from_key(515_153, TEST_KEY).unwrap();
-            let response = app
-                .get(&http, "https://api.github.com/repos/old/name")
-                .await
-                .expect("a rename still resolves");
-            assert_eq!(response.status, 200);
-
-            let requests = http.requests();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1].url, "https://api.github.com/repos/new/name");
-            assert!(
-                requests[1].is_authenticated(),
-                "a hop that passed the audience check again may authenticate"
-            );
-        }
-
-        #[tokio::test]
-        async fn a_redirect_on_a_write_is_refused() {
-            let http = MockHttpClient::new().respond_to(
-                "/app/hook/config",
-                HttpResponse::redirect(307, "https://api.github.com/elsewhere"),
-            );
-
-            let app = github::app_authority_from_key(515_154, TEST_KEY).unwrap();
-            let Err(_) = app
-                .patch(
-                    &http,
-                    "https://api.github.com/app/hook/config",
-                    serde_json::json!({"url": "https://example.com"}),
-                )
-                .await
-            else {
-                panic!("a mutation must not be replayed at a redirect target");
-            };
-            assert_eq!(http.requests().len(), 1, "the redirect is not followed");
-        }
-
-        #[tokio::test]
-        async fn an_authority_refuses_a_request_addressed_elsewhere() {
-            let app = github::app_authority_from_key(424_242, TEST_KEY).unwrap();
-            let http = MockHttpClient::new();
-
-            let Err(error) = app
-                .get(&http, "https://attacker.example.com/app/installations")
-                .await
-            else {
-                panic!("a GitHub credential must not be sent to another host");
-            };
-            assert!(error.contains("unusable"), "{error}");
-            assert!(
-                !error.contains("Bearer"),
-                "the refusal must not carry the credential: {error}"
-            );
-        }
-
-        #[tokio::test]
-        async fn an_authority_refuses_to_authenticate_over_plain_http() {
-            use cairn_core_base::services::testing::MockHttpClient;
-
-            let app = github::app_authority_from_key(424_243, TEST_KEY).unwrap();
-            let http = MockHttpClient::new();
-
-            let Err(error) = app
-                .get(&http, "http://api.github.com/app/installations")
-                .await
-            else {
-                panic!("a GitHub credential must not be sent in cleartext");
-            };
-            assert!(error.contains("refusing to send"), "{error}");
-        }
-
-        #[test]
-        fn an_unusable_signing_key_fails_in_the_broker() {
-            let Err(_) = github::app_authority_from_key(1, "not a pem") else {
-                panic!("an unusable signing key must not yield an authority");
-            };
-        }
-
-        #[test]
-        fn revoking_an_installation_stops_a_token_already_minted() {
-            let installation_id = 5_150;
-            let source = CredentialSource::GitHubInstallation { installation_id };
-            let audience = LeaseAudience::https("api.github.com");
-            let token = crate::security::lease::leases().issue(
-                crate::security::lease::LeaseTerms {
-                    source: &source,
-                    audience: audience.clone(),
-                    expires_at: chrono::Utc::now().timestamp() + 3600,
-                    purpose: "revocation test",
-                },
-                "ghs-Rv71Dm35Kp09Ez".to_string(),
-            );
-            assert!(token.present(&audience).is_ok());
-
-            assert_eq!(github::revoke_installation(installation_id), 1);
-            assert!(
-                token.present(&audience).is_err(),
-                "a token already handed out must stop working when its installation is removed"
-            );
-        }
-    }
-
-    mod no_leaking_impls {
-        macro_rules! absence_probe {
-            ($module:ident, $target:ty, $bound:path, $test:ident, $message:literal) => {
-                mod $module {
-                    use std::marker::PhantomData;
-
-                    pub struct Probe<T>(PhantomData<T>);
-
-                    pub trait Absent {
-                        fn implements() -> bool {
-                            false
-                        }
-                    }
-                    impl<T> Absent for Probe<T> {}
-
-                    impl<T: $bound> Probe<T> {
-                        fn implements() -> bool {
-                            true
-                        }
-                    }
-
-                    #[test]
-                    fn $test() {
-                        assert!(!Probe::<$target>::implements(), $message);
-                        assert!(Probe::<String>::implements(), "probe is inert");
-                    }
-                }
-            };
-        }
-
-        absence_probe!(
-            secret_debug,
-            crate::security::BrokeredSecret,
-            std::fmt::Debug,
-            brokered_secret_has_no_debug,
-            "BrokeredSecret must not be formattable"
-        );
-        absence_probe!(
-            secret_serialize,
-            crate::security::BrokeredSecret,
-            serde::Serialize,
-            brokered_secret_has_no_serde,
-            "BrokeredSecret must not be serializable"
-        );
-        absence_probe!(
-            secret_clone,
-            crate::security::BrokeredSecret,
-            Clone,
-            brokered_secret_cannot_be_cloned,
-            "BrokeredSecret must not be cloneable into an un-zeroized copy"
-        );
-        absence_probe!(
-            config_debug,
-            crate::security::broker::BrokeredMcpConfig,
-            std::fmt::Debug,
-            brokered_config_has_no_debug,
-            "an expanded MCP config must not be formattable"
-        );
-        absence_probe!(
-            config_serialize,
-            crate::security::broker::BrokeredMcpConfig,
-            serde::Serialize,
-            brokered_config_has_no_serde,
-            "an expanded MCP config must not be serializable into a durable row"
-        );
-        absence_probe!(
-            config_clone,
-            crate::security::broker::BrokeredMcpConfig,
-            Clone,
-            brokered_config_cannot_be_cloned,
-            "an expanded MCP config must not be cloneable into a persisted struct"
-        );
-    }
-}
+mod tests;

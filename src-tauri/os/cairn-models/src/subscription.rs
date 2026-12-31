@@ -3,10 +3,13 @@ use std::sync::Arc;
 
 use cairn_platform::services::process::ProcessSpawner;
 
-use crate::accounts::{AccountInfo, CredentialStoreHandle, RoutedProvider};
+use crate::accounts::{
+    AccountInfo, CredentialAccess, CredentialStoreHandle, LoginError, RoutedProvider,
+};
 pub use crate::claude::tokens::ClaudeSessionCredential;
-use crate::codex::tokens::CodexAuthState;
-use crate::codex::tokens::{CodexAccountRef, CodexRefreshFailure, CodexRefreshRequest};
+use crate::codex::tokens::{
+    CodexAuthState, CodexRefreshFailure, CodexRefreshRequest, CodexSessionLogin,
+};
 use crate::interface::session::{Secret, SecretEnv};
 pub use crate::sign_in::{
     store_codex_sign_in, PendingSignIn, SignInError, SignInFailureKind, SignInFuture,
@@ -20,6 +23,15 @@ pub const NO_SUBSCRIPTION_SUPPORT: &str = "this build of Cairn has no subscripti
 
 pub trait ModelHost: Send + Sync {
     fn store(&self) -> &CredentialStoreHandle;
+    fn account_secrets(&self) -> Option<Arc<dyn crate::accounts::AccountSecrets>> {
+        None
+    }
+    fn credential_provenance(
+        &self,
+        _via: crate::accounts::Via,
+    ) -> Result<crate::accounts::Provenance, String> {
+        Err("this host cannot write a sign-in".into())
+    }
     fn process_spawner(&self) -> &dyn ProcessSpawner;
     fn claude_path(&self) -> Result<String, String>;
     fn codex_path(&self) -> Result<String, String>;
@@ -60,6 +72,24 @@ pub trait Subscriptions: Send + Sync {
     ) -> Result<(), String> {
         Err("this build cannot show that no login is being renewed".into())
     }
+    // WHY: a renewed login that is not saved yet keeps its account lease, so only the
+    // implementation that renewed it can let a new sign-in take its place. `publish` runs
+    // under the lease; the unsaved login is dropped if it succeeds and kept if it fails.
+    fn replace_login(
+        &self,
+        host: &dyn ModelHost,
+        provider: crate::accounts::ApiProvider,
+        account_id: &str,
+        publish: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _lease = crate::accounts::lease::acquire_credential_lease(
+            host.store().config_dir(),
+            &crate::accounts::account_lease_scope(provider, account_id),
+            crate::accounts::lease::DEFAULT_LEASE_WAIT,
+        )
+        .map_err(|error| error.to_string())?;
+        publish()
+    }
     // WHY: callers release before removing the account row, because revoking the
     // refresh token needs the credential the row removal deletes.
     fn release_claude_home(&self, host: &dyn ModelHost, account_id: &str) -> Result<(), String>;
@@ -67,9 +97,18 @@ pub trait Subscriptions: Send + Sync {
         &self,
         host: &dyn ModelHost,
         account_id: &str,
-    ) -> Result<ClaudeSessionCredential, String>;
-    fn renew_claude_credentials(&self, host: &dyn ModelHost) -> Vec<String>;
-    fn renew_codex_credentials(&self, host: &dyn ModelHost) -> Vec<String>;
+        access: CredentialAccess,
+    ) -> Result<ClaudeSessionCredential, LoginError>;
+    fn renew_claude_credentials(
+        &self,
+        host: &dyn ModelHost,
+        access: CredentialAccess,
+    ) -> Vec<String>;
+    fn renew_codex_credentials(
+        &self,
+        host: &dyn ModelHost,
+        access: CredentialAccess,
+    ) -> Vec<String>;
     fn claude_credential_rejected(
         &self,
         host: &dyn ModelHost,
@@ -83,6 +122,7 @@ pub trait Subscriptions: Send + Sync {
         host: &dyn ModelHost,
         provider: RoutedProvider,
         account_id: Option<&str>,
+        access: CredentialAccess,
     ) -> (ProviderUsageSnapshot, Option<String>);
     fn credential_generation(
         &self,
@@ -109,7 +149,8 @@ pub trait Subscriptions: Send + Sync {
         &self,
         host: &dyn ModelHost,
         request: CodexRefreshRequest,
-    ) -> Result<(String, CodexAccountRef), CodexRefreshFailure>;
+        access: crate::accounts::CredentialAccess,
+    ) -> Result<CodexSessionLogin, CodexRefreshFailure>;
 
     fn start_sign_in(
         &self,
@@ -165,19 +206,28 @@ impl Subscriptions for Unsubscribed {
         &self,
         host: &dyn ModelHost,
         account_id: &str,
-    ) -> Result<ClaudeSessionCredential, String> {
-        self.prepare_claude_home(host, account_id)
-            .map(|_| ClaudeSessionCredential {
-                env: SecretEnv::new(),
-                generation: 0,
-            })
+        _access: CredentialAccess,
+    ) -> Result<ClaudeSessionCredential, LoginError> {
+        self.prepare_claude_home(host, account_id)?;
+        Ok(ClaudeSessionCredential {
+            env: SecretEnv::new(),
+            generation: 0,
+        })
     }
 
-    fn renew_claude_credentials(&self, _host: &dyn ModelHost) -> Vec<String> {
+    fn renew_claude_credentials(
+        &self,
+        _host: &dyn ModelHost,
+        _access: CredentialAccess,
+    ) -> Vec<String> {
         Vec::new()
     }
 
-    fn renew_codex_credentials(&self, _host: &dyn ModelHost) -> Vec<String> {
+    fn renew_codex_credentials(
+        &self,
+        _host: &dyn ModelHost,
+        _access: CredentialAccess,
+    ) -> Vec<String> {
         Vec::new()
     }
 
@@ -201,6 +251,7 @@ impl Subscriptions for Unsubscribed {
         _host: &dyn ModelHost,
         provider: RoutedProvider,
         _account_id: Option<&str>,
+        _access: CredentialAccess,
     ) -> (ProviderUsageSnapshot, Option<String>) {
         (unsupported_usage(provider), None)
     }
@@ -239,7 +290,8 @@ impl Subscriptions for Unsubscribed {
         &self,
         _host: &dyn ModelHost,
         _request: CodexRefreshRequest,
-    ) -> Result<(String, CodexAccountRef), CodexRefreshFailure> {
+        _access: crate::accounts::CredentialAccess,
+    ) -> Result<CodexSessionLogin, CodexRefreshFailure> {
         Err(CodexRefreshFailure::unrecoverable(
             None,
             NO_SUBSCRIPTION_SUPPORT,
@@ -300,9 +352,12 @@ pub mod testing {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
-    use crate::accounts::ProviderAuth;
-    use crate::claude::tokens::{stored_claude_oauth, ClaudeOAuth};
-    use crate::codex::tokens::CodexRefreshFailureKind;
+    use crate::accounts::{
+        provider_locator, ApiProvider, Expected, ProviderAuth, ProviderSlotVersion, SlotValue, Via,
+        OAUTH_FIELD,
+    };
+    use crate::claude::tokens::ClaudeOAuth;
+    use crate::codex::tokens::{CodexAccountRef, CodexRefreshFailureKind};
 
     #[derive(Debug, Clone)]
     pub struct TempHomes {
@@ -310,7 +365,7 @@ pub mod testing {
         sign_ins: Arc<Mutex<BTreeMap<String, ScriptedSignIn>>>,
         usage: Arc<Mutex<Option<ScriptedUsage>>>,
         generation: Arc<Mutex<Option<String>>>,
-        probes: Arc<std::sync::atomic::AtomicUsize>,
+        probes: Arc<Mutex<Vec<CredentialAccess>>>,
         reset_outcome: Arc<Mutex<Option<String>>>,
         resets_spent: Arc<Mutex<Vec<String>>>,
     }
@@ -335,42 +390,59 @@ pub mod testing {
     impl RotatingClaude {
         pub fn rotate(host: &dyn ModelHost, account_id: &str) -> ClaudeOAuth {
             let now = chrono::Utc::now().timestamp_millis();
-            let next = host
-                .store()
-                .update(|store| {
-                    let account = store
-                        .accounts
-                        .iter_mut()
-                        .find(|account| account.id == account_id)
-                        .ok_or("no such account")?;
-                    let current = stored_claude_oauth(account).ok_or("not harvested")??;
-                    let generation = current.generation() + 1;
-                    let next = current.rotated(
-                        &format!("at-{generation}"),
-                        None,
-                        now + 8 * 60 * 60 * 1000,
-                        None,
-                        None,
-                        now,
-                    );
-                    account.auth = ProviderAuth::ClaudeProfile {
-                        oauth: Some(next.to_json()),
-                    };
-                    Ok(next)
-                })
-                .expect("rotate a stored Claude credential");
+            let (version, current) =
+                Self::sealed(host, account_id).expect("read a sealed Claude credential");
+            let next = current.rotated(
+                &format!("at-{}", current.generation() + 1),
+                None,
+                now + 8 * 60 * 60 * 1000,
+                None,
+                None,
+                now,
+            );
+            host.account_secrets()
+                .expect("a secret store")
+                .put_if(
+                    ApiProvider::Anthropic.as_str(),
+                    provider_locator(account_id).unwrap(),
+                    "Claude".to_string(),
+                    SlotValue::single(OAUTH_FIELD, next.to_json().into()),
+                    host.credential_provenance(Via::Refresh).unwrap(),
+                    &version,
+                )
+                .expect("seal a rotated Claude credential")
+                .expect("the slot did not change while it was rotated");
             host.credentials_published();
             next
         }
 
-        fn current(host: &dyn ModelHost, account_id: &str) -> Result<ClaudeOAuth, String> {
-            let store = host.store().durable().ok_or("no store")?;
-            let account = store
+        fn sealed(
+            host: &dyn ModelHost,
+            account_id: &str,
+        ) -> Result<(Expected, ClaudeOAuth), String> {
+            let metadata = host.store().metadata()?.ok_or("no provider accounts")?;
+            let account = metadata
                 .accounts
                 .iter()
                 .find(|account| account.id == account_id)
                 .ok_or("no such account")?;
-            stored_claude_oauth(account).ok_or("not harvested")?
+            let ProviderAuth::ClaudeProfile { oauth: Some(slot) } = &account.auth else {
+                return Err("not signed in".to_string());
+            };
+            let (version, fields) = host
+                .account_secrets()
+                .ok_or("no secret store")?
+                .read_slot(
+                    slot,
+                    &[OAUTH_FIELD],
+                    ApiProvider::Anthropic.as_str(),
+                    account_id,
+                    "test rotation",
+                )
+                .map_err(|error| error.to_string())?
+                .ok_or("the slot is missing")?;
+            let sealed = fields.get(OAUTH_FIELD).ok_or("the slot has no login")?;
+            Ok((version, ClaudeOAuth::parse(sealed.expose())?))
         }
     }
 
@@ -403,21 +475,30 @@ pub mod testing {
             &self,
             host: &dyn ModelHost,
             account_id: &str,
-        ) -> Result<ClaudeSessionCredential, String> {
+            _access: CredentialAccess,
+        ) -> Result<ClaudeSessionCredential, LoginError> {
             Ok(ClaudeSessionCredential::for_push(&Self::rotate(
                 host, account_id,
             )))
         }
 
-        fn renew_claude_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
+        fn renew_claude_credentials(
+            &self,
+            host: &dyn ModelHost,
+            _access: CredentialAccess,
+        ) -> Vec<String> {
             for account_id in &self.due {
                 Self::rotate(host, account_id);
             }
             self.due.clone()
         }
 
-        fn renew_codex_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-            Unsubscribed.renew_codex_credentials(host)
+        fn renew_codex_credentials(
+            &self,
+            host: &dyn ModelHost,
+            access: CredentialAccess,
+        ) -> Vec<String> {
+            Unsubscribed.renew_codex_credentials(host, access)
         }
 
         fn claude_credential_rejected(
@@ -426,7 +507,7 @@ pub mod testing {
             account_id: &str,
             generation: u64,
         ) -> Result<ClaudeSessionCredential, String> {
-            let current = Self::current(host, account_id)?;
+            let (_, current) = Self::sealed(host, account_id)?;
             let current = if current.generation() == generation {
                 Self::rotate(host, account_id)
             } else {
@@ -444,8 +525,9 @@ pub mod testing {
             host: &dyn ModelHost,
             provider: RoutedProvider,
             account_id: Option<&str>,
+            access: CredentialAccess,
         ) -> (ProviderUsageSnapshot, Option<String>) {
-            Unsubscribed.probe_usage(host, provider, account_id)
+            Unsubscribed.probe_usage(host, provider, account_id, access)
         }
 
         fn credential_generation(
@@ -478,8 +560,9 @@ pub mod testing {
             &self,
             host: &dyn ModelHost,
             request: CodexRefreshRequest,
-        ) -> Result<(String, CodexAccountRef), CodexRefreshFailure> {
-            Unsubscribed.refresh_codex(host, request)
+            access: crate::accounts::CredentialAccess,
+        ) -> Result<CodexSessionLogin, CodexRefreshFailure> {
+            Unsubscribed.refresh_codex(host, request, access)
         }
 
         fn start_sign_in(
@@ -510,6 +593,14 @@ pub mod testing {
         fn pending_sign_ins(&self) -> Vec<PendingSignIn> {
             Unsubscribed.pending_sign_ins()
         }
+    }
+
+    pub fn codex_slot(slot: u8, generation: u64) -> ProviderSlotVersion {
+        serde_json::from_value(serde_json::json!({
+            "slotRef": format!("secret-store/sl_{slot:032x}"),
+            "generation": generation,
+        }))
+        .expect("a well-formed slot version")
     }
 
     #[derive(Debug, Clone, Default)]
@@ -564,16 +655,25 @@ pub mod testing {
             &self,
             host: &dyn ModelHost,
             account_id: &str,
-        ) -> Result<ClaudeSessionCredential, String> {
-            Unsubscribed.claude_session_credential(host, account_id)
+            access: CredentialAccess,
+        ) -> Result<ClaudeSessionCredential, LoginError> {
+            Unsubscribed.claude_session_credential(host, account_id, access)
         }
 
-        fn renew_claude_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-            Unsubscribed.renew_claude_credentials(host)
+        fn renew_claude_credentials(
+            &self,
+            host: &dyn ModelHost,
+            access: CredentialAccess,
+        ) -> Vec<String> {
+            Unsubscribed.renew_claude_credentials(host, access)
         }
 
-        fn renew_codex_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-            Unsubscribed.renew_codex_credentials(host)
+        fn renew_codex_credentials(
+            &self,
+            host: &dyn ModelHost,
+            access: CredentialAccess,
+        ) -> Vec<String> {
+            Unsubscribed.renew_codex_credentials(host, access)
         }
 
         fn claude_credential_rejected(
@@ -594,8 +694,9 @@ pub mod testing {
             host: &dyn ModelHost,
             provider: RoutedProvider,
             account_id: Option<&str>,
+            access: CredentialAccess,
         ) -> (ProviderUsageSnapshot, Option<String>) {
-            Unsubscribed.probe_usage(host, provider, account_id)
+            Unsubscribed.probe_usage(host, provider, account_id, access)
         }
 
         fn credential_generation(
@@ -621,11 +722,11 @@ pub mod testing {
             _host: &dyn ModelHost,
             auth: &CodexAuthState,
         ) -> Result<Secret<Value>, String> {
-            let (id_token, access_token) = auth.id_access_pair();
+            let login = auth.login();
             Ok(Secret::new(serde_json::json!({
-                "idToken": id_token,
-                "accessToken": access_token,
-                "chatgptAccountId": auth.chatgpt_account_id(),
+                "idToken": login.id_token,
+                "accessToken": login.access_token,
+                "chatgptAccountId": login.chatgpt_account_id,
             })))
         }
 
@@ -633,33 +734,34 @@ pub mod testing {
             &self,
             _host: &dyn ModelHost,
             request: CodexRefreshRequest,
-        ) -> Result<(String, CodexAccountRef), CodexRefreshFailure> {
+            _access: crate::accounts::CredentialAccess,
+        ) -> Result<CodexSessionLogin, CodexRefreshFailure> {
             let renewal = {
                 let mut asked = self.asked.lock().unwrap();
                 asked.push(request.clone());
                 asked.len() + 1
             };
-            let account = CodexAccountRef {
-                cairn_account_id: request
-                    .cairn_account_id
-                    .unwrap_or_else(|| "codex-test".to_string()),
-                chatgpt_account_id: request.chatgpt_account_id.clone(),
-                label: "Renewing Codex".to_string(),
-                email: None,
-            };
             if let Some(kind) = self.refuse {
+                let account = CodexAccountRef {
+                    cairn_account_id: request.cairn_account_id,
+                    label: "Renewing Codex".to_string(),
+                    email: None,
+                };
                 return Err(CodexRefreshFailure::new(
                     Some(&account),
                     kind,
                     "the scripted authority renews nothing",
                 ));
             }
-            let published = serde_json::json!({"tokens": {
-                "id_token": format!("id-{renewal}"),
-                "access_token": format!("at-{renewal}"),
-                "account_id": request.chatgpt_account_id,
-            }});
-            Ok((published.to_string(), account))
+            Ok(CodexSessionLogin {
+                slot: ProviderSlotVersion {
+                    generation: request.slot.generation + 1,
+                    ..request.slot
+                },
+                id_token: format!("id-{renewal}"),
+                access_token: format!("at-{renewal}"),
+                chatgpt_account_id: "chatgpt-1".to_string(),
+            })
         }
 
         fn start_sign_in(
@@ -745,7 +847,11 @@ pub mod testing {
         }
 
         pub fn probe_count(&self) -> usize {
-            self.probes.load(std::sync::atomic::Ordering::SeqCst)
+            self.probed_with().len()
+        }
+
+        pub fn probed_with(&self) -> Vec<CredentialAccess> {
+            self.probes.lock().unwrap().clone()
         }
 
         pub fn fail_pending(&self, host: &dyn ModelHost, output: &str) {
@@ -854,7 +960,8 @@ pub mod testing {
             &self,
             host: &dyn ModelHost,
             account_id: &str,
-        ) -> Result<ClaudeSessionCredential, String> {
+            _access: CredentialAccess,
+        ) -> Result<ClaudeSessionCredential, LoginError> {
             let home = self.prepare_claude_home(host, account_id)?;
             Ok(ClaudeSessionCredential {
                 env: SecretEnv::new().with("CLAUDE_CONFIG_DIR", home.to_string_lossy()),
@@ -862,12 +969,20 @@ pub mod testing {
             })
         }
 
-        fn renew_claude_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-            Unsubscribed.renew_claude_credentials(host)
+        fn renew_claude_credentials(
+            &self,
+            host: &dyn ModelHost,
+            access: CredentialAccess,
+        ) -> Vec<String> {
+            Unsubscribed.renew_claude_credentials(host, access)
         }
 
-        fn renew_codex_credentials(&self, host: &dyn ModelHost) -> Vec<String> {
-            Unsubscribed.renew_codex_credentials(host)
+        fn renew_codex_credentials(
+            &self,
+            host: &dyn ModelHost,
+            access: CredentialAccess,
+        ) -> Vec<String> {
+            Unsubscribed.renew_codex_credentials(host, access)
         }
 
         fn claude_credential_rejected(
@@ -888,12 +1003,12 @@ pub mod testing {
             host: &dyn ModelHost,
             provider: RoutedProvider,
             account_id: Option<&str>,
+            access: CredentialAccess,
         ) -> (ProviderUsageSnapshot, Option<String>) {
-            self.probes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.probes.lock().unwrap().push(access);
             match self.usage.lock().unwrap().clone() {
                 Some(scripted) => scripted,
-                None => Unsubscribed.probe_usage(host, provider, account_id),
+                None => Unsubscribed.probe_usage(host, provider, account_id, access),
             }
         }
 
@@ -938,8 +1053,9 @@ pub mod testing {
             &self,
             host: &dyn ModelHost,
             request: CodexRefreshRequest,
-        ) -> Result<(String, CodexAccountRef), CodexRefreshFailure> {
-            Unsubscribed.refresh_codex(host, request)
+            access: crate::accounts::CredentialAccess,
+        ) -> Result<CodexSessionLogin, CodexRefreshFailure> {
+            Unsubscribed.refresh_codex(host, request, access)
         }
 
         fn start_sign_in(

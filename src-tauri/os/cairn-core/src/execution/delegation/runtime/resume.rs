@@ -1799,31 +1799,20 @@ pub mod background_completion_testing {
         let root = temp.keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        cairn_core_base::identity::local::save_local_identity(
-            &config_dir,
-            &cairn_core_base::identity::UserIdentity {
-                user_id: "test-user".into(),
-                email: "test@example.com".into(),
-                name: "Test User".into(),
-                claude_auth: Some(crate::credentials::ClaudeAuth::ApiKey("test-key".into())),
-                codex_auth: Some(crate::credentials::CodexAuth::ApiKey("test-key".into())),
-                github_token: None,
-            },
-        )
-        .unwrap();
-        let credential_store =
-            crate::credentials::store::load_credential_store(&config_dir).unwrap();
+        let broker = crate::orchestrator::test_provider_broker(&config_dir);
         let search_index = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
         let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(
+        let orch = OrchestratorBuilder::new(
             db_state,
             services,
             config_dir,
             crate::surface_testing::surface_ports(),
         )
-        .credential_store(credential_store)
-        .build()
+        .provider_secrets(broker)
+        .build();
+        crate::orchestrator::models::testing::seed_launch_credentials(&orch);
+        orch
     }
 
     pub fn snapshot_json(children: &[(&str, &str, bool)]) -> String {

@@ -39,6 +39,10 @@ impl KeyCustody for KeyFileCustody {
         }
     }
 
+    fn load_without_prompting(&self) -> Option<KeyRead> {
+        Some(self.load())
+    }
+
     fn create(&self, dek: &Dek) -> Result<(), String> {
         self.file.create(&dek.to_text())
     }

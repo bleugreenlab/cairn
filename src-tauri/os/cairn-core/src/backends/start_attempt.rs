@@ -27,6 +27,8 @@ pub struct StartAttempt {
     pub handshake_timeout_reaped: Option<bool>,
     pub input_refused: bool,
     pub input_unconfirmed: Option<String>,
+    pub login_unavailable: bool,
+    pub unavailable_account: Option<String>,
 }
 
 impl StartAttempt {
@@ -72,8 +74,35 @@ impl StartAttempts {
                     handshake_timeout_reaped: None,
                     input_refused: false,
                     input_unconfirmed: None,
+                    login_unavailable: false,
+                    unavailable_account: None,
                 },
             );
+    }
+
+    pub(crate) fn login_was_unavailable(&self, run_id: &str) {
+        self.with(run_id, |attempt| attempt.login_unavailable = true);
+    }
+
+    pub(crate) fn login_was_unavailable_for(&self, run_id: &str, account_id: &str) {
+        self.with(run_id, |attempt| {
+            attempt.login_unavailable = true;
+            attempt.unavailable_account = Some(account_id.to_string());
+        });
+    }
+
+    pub(crate) fn unavailable_account(&self, run_id: &str) -> Option<String> {
+        let mut account = None;
+        self.with(run_id, |attempt| {
+            account = attempt.unavailable_account.clone();
+        });
+        account
+    }
+
+    pub(crate) fn found_login_unavailable(&self, run_id: &str) -> bool {
+        let mut unavailable = false;
+        self.with(run_id, |attempt| unavailable = attempt.login_unavailable);
+        unavailable
     }
 
     #[doc(hidden)]

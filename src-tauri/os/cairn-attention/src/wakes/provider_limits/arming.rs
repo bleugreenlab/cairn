@@ -34,6 +34,41 @@ pub async fn arm_operator_supply_hold(
     .await
 }
 
+pub async fn arm_refused_launch(
+    db: &LocalDb,
+    refused: SupplyRefusal,
+    resume_json: Option<String>,
+    login_account: Option<String>,
+) -> Result<ProviderLimitHold, String> {
+    check_supply_refusal(&refused)?;
+    db.write(move |conn| {
+        let (r, resume_json, account) =
+            (refused.clone(), resume_json.clone(), login_account.clone());
+        Box::pin(async move {
+            let armed = arm_job_hold_conn(conn, &r, None, resume_json.as_deref(), None).await?;
+            conn.execute(
+                "UPDATE provider_limit_holds SET login_account_id=COALESCE(?2,login_account_id)
+                  WHERE id=?1",
+                params![armed.id.as_str(), account.as_deref()],
+            )
+            .await?;
+            Ok(armed)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+fn check_supply_refusal(refused: &SupplyRefusal) -> Result<(), String> {
+    if !refused.kind.is_supply() {
+        return Err("a supply hold is a launch or a resume".into());
+    }
+    if refused.kind == HoldKind::Resume && refused.turn_id.is_none() {
+        return Err("a resume hold owns the head it rests on".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn arm_job_hold(
     db: &LocalDb,
     refused: SupplyRefusal,
@@ -41,54 +76,76 @@ pub(super) async fn arm_job_hold(
     resume_json: Option<String>,
     resume_gate: Option<&'static str>,
 ) -> Result<ProviderLimitHold, String> {
-    if !refused.kind.is_supply() {
-        return Err("a supply hold is a launch or a resume".into());
-    }
-    if refused.kind == HoldKind::Resume && refused.turn_id.is_none() {
-        return Err("a resume hold owns the head it rests on".into());
-    }
+    check_supply_refusal(&refused)?;
     db.write(move |conn| {
         let r = refused.clone();
-        let resume_json=resume_json.clone();
+        let resume_json = resume_json.clone();
         Box::pin(async move {
-            let source = boundary.unwrap_or(if r.refusal.retry_at.is_some() { "supply_reset" } else { "recheck" });
-            let mut rows = conn
-                .query(
-                    "SELECT id, kind FROM provider_limit_holds WHERE job_id=?1 AND state='active'",
-                    (r.job_id.as_str(),),
-                )
-                .await?;
-            let existing = match rows.next().await? {
-                Some(row) => Some((row.text(0)?, row.text(1)?)),
-                None => None,
-            };
-            drop(rows);
-            let same = existing
-                .as_ref()
-                .filter(|(_, kind)| kind == r.kind.as_str())
-                .map(|(id, _)| id.clone());
-            if let (Some((id, _)), None) = (&existing, &same) {
-                set_state_conn(conn, id, "superseded", r.now).await?;
-            }
-            let id = match same {
-                Some(id) => {
-                    conn.execute(
-                        "UPDATE provider_limit_holds SET
+            arm_job_hold_conn(conn, &r, boundary, resume_json.as_deref(), resume_gate).await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub async fn arm_job_hold_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    r: &SupplyRefusal,
+    boundary: Option<&'static str>,
+    resume_json: Option<&str>,
+    resume_gate: Option<&'static str>,
+) -> DbResult<ProviderLimitHold> {
+    let source = boundary.unwrap_or(if r.refusal.retry_at.is_some() {
+        "supply_reset"
+    } else {
+        "recheck"
+    });
+    let mut rows = conn
+        .query(
+            "SELECT id, kind FROM provider_limit_holds WHERE job_id=?1 AND state='active'",
+            (r.job_id.as_str(),),
+        )
+        .await?;
+    let existing = match rows.next().await? {
+        Some(row) => Some((row.text(0)?, row.text(1)?)),
+        None => None,
+    };
+    drop(rows);
+    let same = existing
+        .as_ref()
+        .filter(|(_, kind)| kind == r.kind.as_str())
+        .map(|(id, _)| id.clone());
+    if let (Some((id, _)), None) = (&existing, &same) {
+        set_state_conn(conn, id, "superseded", r.now).await?;
+    }
+    let id = match same {
+        Some(id) => {
+            conn.execute(
+                "UPDATE provider_limit_holds SET
                            run_id=COALESCE(?2, run_id), turn_id=COALESCE(?3, turn_id), backend=?4,
                            retry_not_before=?5, boundary_source=?6, boundary_account_id=?7,
                            observed_text=?8, observed_count=observed_count+1, updated_at=?9,
                            subject=?10
                          WHERE id=?1 AND state='active'",
-                        params![id.as_str(), r.run_id.as_deref(), r.turn_id.as_deref(), r.backend.as_str(),
-                            r.refusal.retry_at, source, r.refusal.retry_account.as_deref(),
-                            r.refusal.reason.as_str(), r.now, r.refusal.subject.as_str()],
-                    )
-                    .await?;
-                    id
-                }
-                None => {
-                    let id = ids::mint_child(&r.job_id);
-                    conn.execute(
+                params![
+                    id.as_str(),
+                    r.run_id.as_deref(),
+                    r.turn_id.as_deref(),
+                    r.backend.as_str(),
+                    r.refusal.retry_at,
+                    source,
+                    r.refusal.retry_account.as_deref(),
+                    r.refusal.reason.as_str(),
+                    r.now,
+                    r.refusal.subject.as_str()
+                ],
+            )
+            .await?;
+            id
+        }
+        None => {
+            let id = ids::mint_child(&r.job_id);
+            conn.execute(
                         "INSERT INTO provider_limit_holds
                          (id,job_id,run_id,turn_id,backend,retry_not_before,boundary_source,boundary_account_id,observed_text,created_at,updated_at,kind,subject)
                          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11,?12)",
@@ -97,16 +154,28 @@ pub(super) async fn arm_job_hold(
                             r.refusal.reason.as_str(), r.now, r.kind.as_str(), r.refusal.subject.as_str()],
                     )
                     .await?;
-                    id
-                }
-            };
-            conn.execute(
-                "UPDATE provider_limit_holds SET resume_json=COALESCE(?2,resume_json),
-                   resume_gate=COALESCE(?3,resume_gate) WHERE id=?1",
-                params![id.as_str(),resume_json.as_deref(),resume_gate],
-            ).await?;
-            if r.kind == HoldKind::Launch && boundary.is_none() {
-                conn.execute(
+            id
+        }
+    };
+    conn.execute(
+        "UPDATE provider_limit_holds SET resume_json=COALESCE(?2,resume_json),
+                   resume_gate=COALESCE(?3,resume_gate),
+                   login_account_id=COALESCE(login_account_id,
+                     (SELECT earlier.login_account_id FROM provider_limit_holds earlier WHERE earlier.id=?4))
+          WHERE id=?1",
+        params![
+            id.as_str(),
+            resume_json,
+            resume_gate,
+            existing.as_ref().map(|(earlier, _)| earlier.as_str())
+        ],
+    )
+    .await?;
+    // WHY: a login that cannot be read says nothing about the route, so the launch keeps its choice.
+    let keeps_route = resume_gate
+        .or_else(|| sign_in_wait_model_ref(&r.refusal.subject).map(|_| SIGN_INS_SUBJECT_PREFIX));
+    if r.kind == HoldKind::Launch && boundary.is_none() {
+        conn.execute(
                     "UPDATE jobs SET
                        model = CASE WHEN ?3 IS NULL AND selection IS NOT NULL
                                      AND COALESCE(json_extract(selection, '$.requirement.source.kind'), '') <> 'pinned'
@@ -114,22 +183,18 @@ pub(super) async fn arm_job_hold(
                        selection = CASE WHEN ?3 IS NULL THEN NULL ELSE selection END,
                        status = 'pending', updated_at = ?2
                      WHERE id = ?1 AND status IN ('pending', 'running')",
-                    params![r.job_id.as_str(), r.now, resume_gate],
+                    params![r.job_id.as_str(), r.now, keeps_route],
                 )
                 .await?;
-            }
-            if r.kind == HoldKind::Launch && boundary.is_some() {
-                conn.execute("UPDATE jobs SET status='pending',updated_at=?2 WHERE id=?1 AND status IN ('pending','running')", params![r.job_id.as_str(),r.now]).await?;
-            }
-            let armed = load_conn(conn, &id)
-                .await?
-                .ok_or_else(|| DbError::internal("armed hold disappeared".to_string()))?;
-            store_active_standing(conn, &armed).await?;
-            Ok(armed)
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())
+    }
+    if r.kind == HoldKind::Launch && boundary.is_some() {
+        conn.execute("UPDATE jobs SET status='pending',updated_at=?2 WHERE id=?1 AND status IN ('pending','running')", params![r.job_id.as_str(),r.now]).await?;
+    }
+    let armed = load_conn(conn, &id)
+        .await?
+        .ok_or_else(|| DbError::internal("armed hold disappeared".to_string()))?;
+    store_active_standing(conn, &armed).await?;
+    Ok(armed)
 }
 
 pub async fn arm_queue_hold(

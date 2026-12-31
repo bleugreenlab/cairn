@@ -1,9 +1,11 @@
-use cairn_models::codex::tokens::parse_codex_oauth_tokens;
 use cairn_models::session::mcp::McpServer;
 use sha2::{Digest, Sha256};
 
+use crate::backends::session_login::LoginRefusal;
 use crate::backends::{RuntimeHostKind, RuntimeHostRequirement};
-use crate::credentials::CodexAuth;
+use crate::credentials::{
+    ApiProvider, CodexAuth, CredentialAccess, LoginError, ProviderAuth, SecretRef,
+};
 use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,10 +80,25 @@ pub(crate) fn decide(facts: PlacementFacts) -> CodexPlacement {
 
 pub(crate) fn codex_placement(
     orch: &Orchestrator,
-    auth: Option<&CodexAuth>,
+    auth: Option<&CodexAuth<SecretRef>>,
     host: &RuntimeHostRequirement,
-) -> CodexPlacement {
+    access: CredentialAccess,
+) -> Result<CodexPlacement, LoginRefusal> {
     let attachment = super::backend_impl::pooled_mcp_attachment(orch);
+    let pool_key = match auth.map(|auth| (auth, pool_key_with(orch, auth, &attachment, access))) {
+        None => None,
+        Some((_, Ok(key))) => Some(key),
+        Some((auth, Err(error @ LoginError::Unavailable(_)))) => {
+            return Err(LoginRefusal {
+                account_id: login_account(orch, auth),
+                error,
+            })
+        }
+        Some((_, Err(error))) => {
+            log::warn!("No Codex pool for this launch: {error}");
+            None
+        }
+    };
     let unix = cfg!(unix);
     let runner_resident = !matches!(
         host,
@@ -89,14 +106,28 @@ pub(crate) fn codex_placement(
     );
     #[cfg(any(test, feature = "test-utils"))]
     let (unix, runner_resident) = test_host::facts(orch).unwrap_or((unix, runner_resident));
-    decide(PlacementFacts {
+    Ok(decide(PlacementFacts {
         unix,
         serves_lineage_roots: orch.run_bearers.serves_lineage_roots(),
         runner_resident,
-        pool_key: auth
-            .filter(|auth| auth_identity(auth).is_some())
-            .map(|auth| pool_key_with(orch, auth, &attachment)),
-    })
+        pool_key,
+    }))
+}
+
+pub(super) fn login_account(orch: &Orchestrator, auth: &CodexAuth<SecretRef>) -> Option<String> {
+    let slot = match auth {
+        CodexAuth::ManagedLogin { account_id } => return Some(account_id.clone()),
+        CodexAuth::ApiKey(slot) => slot,
+    };
+    let metadata = orch.provider_metadata().ok().flatten()?;
+    metadata
+        .accounts
+        .iter()
+        .find(|account| {
+            account.api_provider == ApiProvider::OpenAI
+                && matches!(&account.auth, ProviderAuth::ApiKey { value } if value == slot)
+        })
+        .map(|account| account.id.clone())
 }
 
 // WHY: Admission tests override host facts to exercise Windows and executor placement on a Unix runner.
@@ -145,23 +176,28 @@ pub mod test_host {
 }
 
 #[doc(hidden)]
-pub fn pool_key(orch: &Orchestrator, auth: &CodexAuth) -> String {
+pub fn pool_key(
+    orch: &Orchestrator,
+    auth: &CodexAuth<SecretRef>,
+    access: CredentialAccess,
+) -> Result<String, LoginError> {
     pool_key_with(
         orch,
         auth,
         &super::backend_impl::pooled_mcp_attachment(orch),
+        access,
     )
 }
 
-fn pool_key_with(orch: &Orchestrator, auth: &CodexAuth, attachment: &McpServer) -> String {
-    let identity = auth_identity(auth).unwrap_or_else(|| match auth {
-        CodexAuth::OAuthToken(json) | CodexAuth::ApiKey(json) => {
-            format!("opaque:{}", hex::encode(Sha256::digest(json.as_bytes())))
-        }
-    });
+fn pool_key_with(
+    orch: &Orchestrator,
+    auth: &CodexAuth<SecretRef>,
+    attachment: &McpServer,
+    access: CredentialAccess,
+) -> Result<String, LoginError> {
     let mut hasher = Sha256::new();
     for part in [
-        identity,
+        auth_identity(orch, auth, access)?,
         super::cairn_codex_home().to_string_lossy().into_owned(),
         format!("{attachment:?}"),
     ] {
@@ -175,20 +211,36 @@ fn pool_key_with(orch: &Orchestrator, auth: &CodexAuth, attachment: &McpServer) 
         .codex
         .installed()
         .map(|installed| installed.version);
-    super::pool::versioned_key(&format!("codex:{fingerprint}"), release.as_deref())
+    Ok(super::pool::versioned_key(
+        &format!("codex:{fingerprint}"),
+        release.as_deref(),
+    ))
 }
 
-fn auth_identity(auth: &CodexAuth) -> Option<String> {
+// WHY: a sign-in to a different ChatGPT account is refused or gets its own Cairn
+// account, so the Cairn account alone says whose login a pooled server holds. An API
+// key can be replaced inside its slot, and a running server keeps the key it signed
+// in with, so a key is known by its digest rather than by its slot.
+fn auth_identity(
+    orch: &Orchestrator,
+    auth: &CodexAuth<SecretRef>,
+    access: CredentialAccess,
+) -> Result<String, LoginError> {
     match auth {
-        CodexAuth::OAuthToken(json) => parse_codex_oauth_tokens(json)
-            .ok()?
-            .chatgpt_account_id
-            .map(|account| format!("chatgpt:{account}")),
-        CodexAuth::ApiKey(key) => Some(format!(
-            "apikey:{}",
-            hex::encode(Sha256::digest(key.as_bytes()))
-        )),
+        CodexAuth::ManagedLogin { account_id } => Ok(format!("account:{account_id}")),
+        CodexAuth::ApiKey(slot) => orch
+            .resolve_provider_api_key_with_access(
+                ApiProvider::OpenAI,
+                slot,
+                "Codex placement",
+                access,
+            )
+            .map(|key| key_identity(key.expose())),
     }
+}
+
+fn key_identity(key: &str) -> String {
+    format!("apikey:{}", hex::encode(Sha256::digest(key.as_bytes())))
 }
 
 #[cfg(test)]
@@ -233,22 +285,9 @@ mod tests {
     }
 
     #[test]
-    fn a_subscription_is_known_by_its_chatgpt_account_and_a_key_by_its_digest() {
-        let subscription = CodexAuth::OAuthToken(
-            serde_json::json!({"tokens": {
-                "id_token": "id", "access_token": "at", "account_id": "chatgpt-7"
-            }})
-            .to_string(),
-        );
-        assert_eq!(
-            auth_identity(&subscription).as_deref(),
-            Some("chatgpt:chatgpt-7")
-        );
-        let key = auth_identity(&CodexAuth::ApiKey("sk-secret".to_string())).unwrap();
-        assert!(key.starts_with("apikey:") && !key.contains("sk-secret"));
-        let unnamed = CodexAuth::OAuthToken(
-            serde_json::json!({"tokens": {"id_token": "id", "access_token": "at"}}).to_string(),
-        );
-        assert_eq!(auth_identity(&unnamed), None);
+    fn a_replaced_key_has_a_new_identity_that_does_not_show_the_key() {
+        let key = key_identity("sk-secret");
+        assert!(!key.contains("sk-secret"));
+        assert_ne!(key, key_identity("sk-replaced"));
     }
 }
