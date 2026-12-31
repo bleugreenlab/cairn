@@ -4712,6 +4712,120 @@ async fn a_delayed_advance_keeps_a_request_whose_patch_a_carry_preserved() {
 }
 
 #[tokio::test]
+async fn only_an_edit_outside_declared_regenerated_paths_supersedes_a_request() {
+    use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
+    use cairn_core_base::jj::testing::git;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture_from(
+        &bin,
+        |repo| {
+            std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+            commit(
+                repo,
+                &[
+                    (
+                        ".cairn/config.yaml",
+                        "landing:\n  regenerate:\n  - paths: [\"*.gen\"]\n    regenerate: echo generate\n    check: echo check\n",
+                    ),
+                    ("out.gen", "seed\n"),
+                ],
+                "declare a generated file",
+            );
+        },
+        |repo| {
+            let branch = |name: &str, from: &str, files: &[(&str, &str)]| {
+                git(repo, &["checkout", "-q", "-b", name, from]);
+                commit(repo, files, name);
+            };
+            branch("regenerated", AGENT_BRANCH, &[("out.gen", "agent\n")]);
+            branch("resealed", "regenerated", &[("out.gen", "again\n")]);
+            branch("edited", "resealed", &[("edit.rs", "edit\n")]);
+            branch("clashing", "regenerated", &[("base.rs", "agent\n")]);
+            git(repo, &["checkout", "-q", "main"]);
+            commit(
+                repo,
+                &[("out.gen", "main\n"), ("base.rs", "base\n")],
+                "advance main",
+            );
+            git(repo, &["checkout", "-q", "-b", "carried"]);
+            git(repo, &["cherry-pick", AGENT_BRANCH]);
+            branch("carried-regenerated", "carried", &[("out.gen", "both\n")]);
+            branch("carried-edited", "carried", &[("edit.rs", "edit\n")]);
+            branch("carried-resolved", "carried", &[("base.rs", "both\n")]);
+            git(repo, &["checkout", "-q", "main"]);
+        },
+        "",
+    )
+    .await;
+    let orch = &fixture.orch;
+    for (filed, advanced, state) in [
+        ("regenerated", "resealed", "queued"),
+        ("regenerated", "edited", "cancelled"),
+        ("regenerated", "carried", "queued"),
+        ("regenerated", "carried-regenerated", "queued"),
+        ("carried", "carried-regenerated", "queued"),
+        ("resealed", "carried-edited", "cancelled"),
+        ("clashing", "carried-resolved", "cancelled"),
+    ] {
+        let old = advance_agent(&bin, &fixture, filed).await;
+        let mut ids = Vec::new();
+        for (form, set) in [
+            ("implicit", format!("filing_sha='{old}',commit_sha='{old}'")),
+            (
+                "explicit",
+                format!("revision_spec='{old}',filed_at_own_head=1,commit_sha='{old}'"),
+            ),
+        ] {
+            let name = format!("{filed} to {advanced}, {form}");
+            ids.push((unplaced(orch, &name, &set).await, name));
+        }
+        advance_agent(&bin, &fixture, advanced).await;
+        cancel_stale_review_on_branch_advance(orch, "j", BranchAdvance::Commit).await;
+        for (id, name) in ids {
+            let row = row(orch, &id).await;
+            assert_eq!(row.state, state, "{name}: {:?}", row.evidence);
+            assert_eq!(
+                row.cancel_requested_by.is_some(),
+                state == "cancelled",
+                "{name}"
+            );
+        }
+    }
+
+    orch.db
+        .local
+        .execute(
+            "UPDATE projects SET config_source='workspace' WHERE id='p'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cairn_core_base::project_source_context::ProjectSourceContext::load_in(
+            &orch.db.local,
+            &orch.config_dir,
+            "p",
+        )
+        .await
+        .is_err(),
+        "the workspace config store is unavailable"
+    );
+    let old = advance_agent(&bin, &fixture, "resealed").await;
+    let id = unplaced(
+        orch,
+        "edited without a readable config",
+        &format!("filing_sha='{old}',commit_sha='{old}'"),
+    )
+    .await;
+    advance_agent(&bin, &fixture, "edited").await;
+    cancel_stale_review_on_branch_advance(orch, "j", BranchAdvance::Commit).await;
+    let row = row(orch, &id).await;
+    assert_eq!(row.state, "cancelled", "{:?}", row.evidence);
+}
+
+#[tokio::test]
 async fn a_commit_withdraws_only_unplaced_requests_for_the_superseded_own_head() {
     use cairn_core::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
     use cairn_core_base::jj::testing::git;

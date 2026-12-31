@@ -7,7 +7,7 @@ pub struct StoreGit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeTree {
     Clean { tree: String },
-    Conflicted { paths: Vec<String> },
+    Conflicted { tree: String, paths: Vec<String> },
 }
 
 impl StoreGit {
@@ -44,22 +44,23 @@ impl StoreGit {
             .split('\0')
             .map(|field| field.trim_matches('\n'))
             .filter(|field| !field.is_empty());
+        let mut tree = || {
+            fields
+                .next()
+                .map(str::to_string)
+                .ok_or_else(|| format!("git {} wrote no tree", args.join(" ")))
+        };
         match output.status.code() {
-            Some(0) => Ok(MergeTree::Clean {
-                tree: fields
-                    .next()
-                    .ok_or_else(|| format!("git {} wrote no tree", args.join(" ")))?
-                    .to_string(),
-            }),
+            Some(0) => Ok(MergeTree::Clean { tree: tree()? }),
             Some(1) => {
-                fields.next();
+                let tree = tree()?;
                 let mut paths: Vec<String> = Vec::new();
                 for path in fields {
                     if !paths.iter().any(|seen| seen == path) {
                         paths.push(path.to_string());
                     }
                 }
-                Ok(MergeTree::Conflicted { paths })
+                Ok(MergeTree::Conflicted { tree, paths })
             }
             _ => Err(format!(
                 "git {}: {}",
@@ -67,6 +68,23 @@ impl StoreGit {
                 String::from_utf8_lossy(&output.stderr).trim()
             )),
         }
+    }
+
+    pub fn changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .output(&[
+                "diff-tree",
+                "-r",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                from,
+                to,
+            ])?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     pub fn commit_tree(

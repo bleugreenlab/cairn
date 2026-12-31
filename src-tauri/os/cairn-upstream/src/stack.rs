@@ -36,7 +36,7 @@ fn replay(git: &StoreGit, onto: &str, commits: &[String]) -> Result<Replayed, St
                 commit = git.commit_tree(&merged, &commit, &message, date.trim())?;
                 tree = merged;
             }
-            MergeTree::Conflicted { paths } => {
+            MergeTree::Conflicted { paths, .. } => {
                 return Ok(Replayed::Conflict {
                     at: landing.clone(),
                     paths,

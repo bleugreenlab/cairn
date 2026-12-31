@@ -342,7 +342,10 @@ async fn superseded_requests(
 
 const LINEAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone)]
 struct BranchLineage {
+    config: Option<Arc<cairn_core_base::project_source_context::ProjectSourceContext>>,
+    jj: cairn_core_base::jj::JjEnv,
     store: std::path::PathBuf,
     head: String,
     base: String,
@@ -364,7 +367,25 @@ impl BranchLineage {
         let base = cairn_vcs::resolve_coordinate(&store, &base_branch)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(Self { store, head, base })
+        let config = cairn_core_base::project_source_context::ProjectSourceContext::load_in(
+            db,
+            &orch.config_dir,
+            &coords.project_id,
+        )
+        .await
+        .map_err(|error| {
+            log::warn!("check requests of {job_id} are judged with no regenerated paths: {error}")
+        })
+        .ok();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+            .with_operation_budget(LINEAGE_BUDGET);
+        Ok(Self {
+            config: config.map(Arc::new),
+            jj,
+            store,
+            head,
+            base,
+        })
     }
 
     // WHY: Naming the base from a branch with no commits of its own also marks the request as filed
@@ -376,34 +397,14 @@ impl BranchLineage {
     }
 
     // WHY: A sweep can run late, after further advances, so which advance started it says nothing
-    // about this commit. Only a carry moves the fork point, so an unmoved one means new commits. A
-    // moved one is a carry alone when the commit merged onto it gives exactly the head's tree;
-    // comparing patch text instead cannot tell two edits apart when their context is identical.
+    // about this commit; only the content does. Cairn itself rewrites the paths the base declares
+    // under `landing.regenerate`, during a carry or in a commit after it, so a difference there is
+    // not the filer's edit.
     async fn superseded(&self, commit: &str) -> bool {
-        let (store, commit, head, base) = (
-            self.store.clone(),
-            commit.to_string(),
-            self.head.clone(),
-            self.base.clone(),
-        );
+        let (lineage, commit) = (self.clone(), commit.to_string());
         let judged = tokio::time::timeout(
             LINEAGE_BUDGET,
-            tokio::task::spawn_blocking(move || {
-                let git = cairn_vcs::jj::StoreGit::of(&store)?;
-                let fork = |tip: &str| {
-                    git.merge_base(tip, &base)?
-                        .ok_or_else(|| format!("{tip} shares no history with {base}"))
-                };
-                let (from, onto) = (fork(&commit)?, fork(&head)?);
-                if from == onto {
-                    return Ok(true);
-                }
-                let head_tree = git.output(&["rev-parse", &format!("{head}^{{tree}}")])?;
-                Ok::<_, String>(match git.merge_tree(&from, &commit, &onto)? {
-                    cairn_vcs::jj::MergeTree::Clean { tree } => tree != head_tree.trim(),
-                    cairn_vcs::jj::MergeTree::Conflicted { .. } => true,
-                })
-            }),
+            tokio::task::spawn_blocking(move || lineage.edited_since(&commit)),
         )
         .await;
         match judged {
@@ -413,5 +414,35 @@ impl BranchLineage {
                 false
             }
         }
+    }
+
+    // WHY: Comparing patch text instead of merged trees cannot tell two edits apart when their
+    // context is identical.
+    fn edited_since(&self, commit: &str) -> Result<bool, String> {
+        use cairn_vcs::jj::MergeTree;
+        let git = cairn_vcs::jj::StoreGit::of(&self.store)?;
+        let fork = |tip: &str| {
+            git.merge_base(tip, &self.base)?
+                .ok_or_else(|| format!("{tip} shares no history with {}", self.base))
+        };
+        let (from, onto) = (fork(commit)?, fork(&self.head)?);
+        let (carried, mut differing) = match git.merge_tree(&from, commit, &onto)? {
+            MergeTree::Clean { tree } => (tree, Vec::new()),
+            MergeTree::Conflicted { tree, paths } => (tree, paths),
+        };
+        differing.extend(git.changed_paths(&carried, &self.head)?);
+        if differing.is_empty() {
+            return Ok(false);
+        }
+        let Some(config) = &self.config else {
+            return Ok(true);
+        };
+        let regenerated = crate::orchestrator::base_advance::preparation::regenerate_rules_at(
+            config,
+            &self.jj,
+            &self.store,
+            &onto,
+        );
+        Ok(differing.iter().any(|path| !regenerated.covers(path)))
     }
 }
