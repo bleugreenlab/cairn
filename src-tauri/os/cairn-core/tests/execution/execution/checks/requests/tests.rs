@@ -557,6 +557,11 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         ("not-declared", seat::SeatReason::NotABranchReviewSuite),
         ("main-only", seat::SeatReason::NotABranchReviewSuite),
         ("outside-impact", seat::SeatReason::NotApplicable),
+        (
+            "windows-main",
+            seat::SeatReason::MissingVerdictOnHandedOffHead,
+        ),
+        ("windows-elsewhere", seat::SeatReason::NotApplicable),
     ] {
         let mut filed = pinned.clone();
         filed.suite = suite.into();
@@ -825,6 +830,110 @@ async fn judged_reason(
         .decide(orch, commit)
         .await
         .reason
+}
+
+#[tokio::test]
+async fn an_os_bound_main_suite_fills_a_handed_off_heads_missing_verdict() {
+    use seat::SeatReason::*;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = declared_behind_base_fixture(&bin).await;
+    let orch = &fixture.orch;
+    let agent = fixture.agent.as_str();
+    let (revision, coordinate) = accepted_revision(orch, SUBJECT_JOB, Some(agent))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for requester in ["first", "second"] {
+        let mut filing = spec("windows-main", Some(agent));
+        filing.requester_ref = requester.into();
+        let accepted = accept(&orch.db.local, &filing, "windows-main", &coordinate)
+            .await
+            .unwrap();
+        rows.push(row(orch, &accepted.id).await);
+    }
+    let (first, second) = (&rows[0], &rows[1]);
+    let judge = |row: CheckRequestRow| {
+        let revision = &revision;
+        async move { judged_reason(orch, &row, revision, false, agent).await }
+    };
+    assert_eq!(judge(first.clone()).await, NodeNotHandedOff);
+    hand_off(orch).await;
+
+    let sql = |statement: String| async move {
+        orch.db.local.execute_script(&statement).await.unwrap();
+    };
+    sql(format!(
+        "UPDATE check_requests SET commit_sha='{agent}' WHERE suite='windows-main'"
+    ))
+    .await;
+    assert_eq!(judge(first.clone()).await, MissingVerdictOnHandedOffHead);
+    assert_eq!(
+        judge(second.clone()).await,
+        AnswerInFlight,
+        "the earlier request answers, and does not defer to the later one"
+    );
+    for (change, expected) in [
+        ("seat='deferred'", MissingVerdictOnHandedOffHead),
+        ("state='running'", AnswerInFlight),
+        ("state='cancelled'", MissingVerdictOnHandedOffHead),
+    ] {
+        sql(format!(
+            "UPDATE check_requests SET {change} WHERE id='{}'",
+            first.id
+        ))
+        .await;
+        assert_eq!(judge(second.clone()).await, expected, "{change}");
+    }
+
+    sql(format!(
+        "UPDATE check_requests SET state='queued', seat=NULL WHERE id='{}'",
+        first.id
+    ))
+    .await;
+    for (state, expected) in [
+        ("granted", AnswerInFlight),
+        ("running", AnswerInFlight),
+        ("queued", MissingVerdictOnHandedOffHead),
+    ] {
+        sql(format!(
+            "UPDATE check_requests SET state='{state}' WHERE id='{}'",
+            second.id
+        ))
+        .await;
+        assert_eq!(
+            judge(first.clone()).await,
+            expected,
+            "the later one is {state}"
+        );
+    }
+    sql(format!(
+        "UPDATE check_requests SET state='cancelled' WHERE id='{}'",
+        first.id
+    ))
+    .await;
+
+    let mut by_thread = second.clone();
+    by_thread.subject_job_id = Some("a-thread-job".into());
+    assert_eq!(judge(by_thread.clone()).await, NotANodeHead);
+    sql(format!(
+        "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,
+                                    status,opened_at,updated_at,head_sha)
+         SELECT 'mr',id,project_id,issue_id,'T','{AGENT_BRANCH}','main','open',1,1,'{agent}'
+           FROM jobs WHERE id='{SUBJECT_JOB}'"
+    ))
+    .await;
+    assert_eq!(
+        judge(by_thread.clone()).await,
+        MissingVerdictOnHandedOffHead,
+        "a thread names the head by its commit"
+    );
+    let mut review_by_thread = by_thread.clone();
+    review_by_thread.suite = "unit".into();
+    assert_eq!(judge(review_by_thread).await, NotANodeHead);
+    sql("UPDATE merge_requests SET status='closed'".into()).await;
+    assert_eq!(judge(by_thread).await, NotANodeHead);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1133,7 +1242,7 @@ fn declare_suites(repo: &std::path::Path, first: &str, second: &str) {
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(
         repo.join(".cairn/config.yaml"),
-        format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n    mainCadence: {{platforms: [linux], notify: testing}}\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
+        format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n    mainCadence: {{platforms: [linux], notify: testing}}\n  windows-main:\n    command: echo windows\n    when: main\n    executor: {{os: windows}}\n    verdictPlatforms: [windows]\n    mainCadence: {{platforms: [windows], notify: testing}}\n  windows-elsewhere:\n    command: echo elsewhere\n    when: main\n    executor: {{os: windows}}\n    verdictPlatforms: [windows]\n    mainCadence: {{platforms: [windows], notify: testing}}\n    impact: [outside/**]\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
     )
     .unwrap();
     git(repo, &["add", "."]);

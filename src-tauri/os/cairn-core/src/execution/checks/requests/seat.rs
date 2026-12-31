@@ -61,7 +61,7 @@ seat_reasons! {
     NotANodeHead => ("not-a-node-head", "the revision does not name a node's head"),
     NodeNotHandedOff => ("node-not-handed-off", "the node has not handed off a pull request"),
     NodeResolved => ("node-resolved", "the node's issue is resolved"),
-    NotABranchReviewSuite => ("not-a-branch-review-suite", "the suite is not declared for write or review"),
+    NotABranchReviewSuite => ("not-a-branch-review-suite", "the suite is not declared for write or review, nor a main suite bound to one operating system"),
     NotApplicable => ("not-applicable", "the suite does not apply to the change"),
     VerdictOnHead => ("verdict-on-head", "the head already has a verdict or main owns the result"),
     AnswerInFlight => ("answer-in-flight", "an answer is already queued or running"),
@@ -126,6 +126,7 @@ pub struct SeatJudge {
 enum JudgeTarget {
     Decided(SeatReason),
     Job(String),
+    NamedByCommit(String),
 }
 
 #[doc(hidden)]
@@ -182,12 +183,67 @@ async fn target(
         }
         _ => revision,
     };
-    if names_exact_commit(filed, revision)
-        && super::owns_managed_branch(orch, subject).await == Ok(true)
-    {
-        return JudgeTarget::Job(subject.to_string());
+    if names_exact_commit(filed, revision) {
+        if super::owns_managed_branch(orch, subject).await == Ok(true) {
+            return JudgeTarget::Job(subject.to_string());
+        }
+        if let ManualCheckRevision::Captured(captured) = revision {
+            if let Some(job_id) = open_pull_request_at(orch, row, &captured.commit_id).await {
+                return JudgeTarget::NamedByCommit(job_id);
+            }
+        }
     }
     JudgeTarget::Decided(SeatReason::NotANodeHead)
+}
+
+async fn open_pull_request_at(
+    orch: &Orchestrator,
+    row: &CheckRequestRow,
+    commit: &str,
+) -> Option<String> {
+    super::request_db(orch, &row.project_id)
+        .await
+        .ok()?
+        .query_opt_text(
+            "SELECT job_id FROM merge_requests
+              WHERE project_id=?1 AND status='open' AND head_sha=?2
+              ORDER BY opened_at, id LIMIT 1",
+            (row.project_id.clone(), commit.to_string()),
+        )
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn another_request_answers(
+    orch: &Orchestrator,
+    row: &CheckRequestRow,
+    commit: &str,
+) -> Result<bool, String> {
+    // WHY: Between waiting requests only the earlier counts, or each would defer to the other;
+    // one still waiting in the deferred seat is no answer to wait for.
+    super::request_db(orch, &row.project_id)
+        .await?
+        .query_opt_i64(
+            format!(
+                "SELECT 1 FROM check_requests
+                  WHERE project_id=?1 AND suite=?2 AND commit_sha=?3 AND number<>?4
+                    AND state IN {} AND cancel_requested_by IS NULL
+                    AND (state IN ('granted','running')
+                         OR (number<?4 AND COALESCE(seat,'')<>'deferred'))
+                  LIMIT 1",
+                super::OPEN_STATES
+            ),
+            cairn_db::turso::params![
+                row.project_id.as_str(),
+                row.suite.as_str(),
+                commit,
+                i64::try_from(row.number).unwrap_or(i64::MAX)
+            ],
+        )
+        .await
+        .map(|found| found.is_some())
+        .map_err(|error| error.to_string())
 }
 
 impl SeatJudge {
@@ -198,7 +254,14 @@ impl SeatJudge {
             JudgeTarget::Job(job_id) => {
                 bounded_reason(
                     LANE_SNAPSHOT_BOUND,
-                    reason_at_head(orch, &self.row, job_id, judged_commit),
+                    reason_at_head(orch, &self.row, job_id, judged_commit, false),
+                )
+                .await
+            }
+            JudgeTarget::NamedByCommit(job_id) => {
+                bounded_reason(
+                    LANE_SNAPSHOT_BOUND,
+                    reason_at_head(orch, &self.row, job_id, judged_commit, true),
                 )
                 .await
             }
@@ -221,6 +284,7 @@ async fn reason_at_head(
     row: &CheckRequestRow,
     job_id: &str,
     judged_commit: &str,
+    os_bound_only: bool,
 ) -> SeatReason {
     use SeatReason::*;
     let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
@@ -260,22 +324,43 @@ async fn reason_at_head(
     else {
         return ProjectionUnreadable;
     };
-    if !matches!(
-        checks.get(&row.suite).map(|check| check.when),
-        Some(CheckWhen::Write | CheckWhen::Review)
-    ) {
-        return NotABranchReviewSuite;
+    let os_bound_main = match checks.get(&row.suite) {
+        Some(check) if matches!(check.when, CheckWhen::Write | CheckWhen::Review) => false,
+        Some(check)
+            if check.when == CheckWhen::Main
+                && check.executor.as_ref().is_some_and(|on| on.os.is_some()) =>
+        {
+            true
+        }
+        _ => return NotABranchReviewSuite,
+    };
+    if os_bound_only && !os_bound_main {
+        return NotANodeHead;
     }
     if applicable.is_some_and(|names| !names.contains(&row.suite)) {
         return NotApplicable;
     }
-    let Some(status) = checks_status::node_check_statuses_at_head(orch, job_id, &head)
+    let Some(mut status) = checks_status::node_check_statuses_at_head(orch, job_id, &head)
         .await
         .and_then(|lanes| lanes.into_iter().find(|lane| lane.name == row.suite))
     else {
         return ProjectionUnreadable;
     };
-    lane_reason(status, row.request_id.as_deref())
+    if os_bound_main && status.state == NodeCheckState::NotApplicable {
+        // WHY: A node's own status calls every unanswered main lane not applicable, and the diff
+        // was already found to apply above.
+        status.state = NodeCheckState::Pending;
+    }
+    let reason = lane_reason(status, row.request_id.as_deref());
+    if os_bound_main && reason == MissingVerdictOnHandedOffHead {
+        // WHY: A node's own status never shows a requested main lane in flight.
+        return match another_request_answers(orch, row, &head).await {
+            Ok(false) => reason,
+            Ok(true) => AnswerInFlight,
+            Err(_) => ProjectionUnreadable,
+        };
+    }
+    reason
 }
 
 pub(super) fn lane_reason(mut status: NodeCheckStatus, own_request: Option<&str>) -> SeatReason {

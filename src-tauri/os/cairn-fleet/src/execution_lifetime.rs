@@ -6276,6 +6276,7 @@ mod waiting_report_tests {
                         machine.to_string(),
                         Candidate {
                             need: need.clone(),
+                            os: String::new(),
                             warm: false,
                             preference: Default::default(),
                             key: Default::default(),

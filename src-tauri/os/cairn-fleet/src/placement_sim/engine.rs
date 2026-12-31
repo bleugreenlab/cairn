@@ -574,6 +574,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 }),
             away: host.away,
             executor_id: id,
+            os: &source.machine.os,
             scratch_holder_executor_id: entry.home_machine.as_deref(),
             publication: false,
             work_class: entry.work_class,

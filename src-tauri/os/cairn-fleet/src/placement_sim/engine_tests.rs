@@ -361,6 +361,165 @@ fn reserved_delivery_waits_for_room_instead_of_starting_over_capacity() {
 }
 
 #[derive(Default)]
+struct OsBlind(DispatcherPolicy);
+impl PlacementPolicy for OsBlind {
+    fn apply(&mut self, mut command: PolicyCommand, now: u64) -> Effects {
+        if let PolicyCommand::Enqueue(Waiting { candidates, .. })
+        | PolicyCommand::Candidates(_, candidates) = &mut command
+        {
+            for candidate in candidates.values_mut() {
+                candidate.os.clear();
+            }
+        }
+        self.0.apply(command, now)
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.0.next_deadline()
+    }
+    fn stranded(&self, now: u64) -> usize {
+        self.0.stranded(now)
+    }
+    fn reserved_on_link(&self, machine: &str, generation: u64) -> Vec<String> {
+        self.0.reserved_on_link(machine, generation)
+    }
+}
+
+const GIB: u64 = 1 << 30;
+// WHY: Off the ten-millisecond arrival grid: the engine audits an arrival before a deadline due
+// at the same instant, and would report the entry just entitled as stranded.
+const ENTITLED_MS: u64 = 1_001;
+const LAST_ARRIVAL_MS: u64 = 12_000;
+
+fn one_scarce_and_two_linux(scarce: &str) -> (Corpus, Arrival) {
+    let mut corpus = fixture();
+    let mut machine = corpus.machines[0].clone();
+    machine.cores = 16;
+    machine.concurrency_limit = 16;
+    machine.compile_slots = 2;
+    machine.colocated = false;
+    corpus.machines = [("m01", scarce), ("m02", "linux"), ("m03", "linux")]
+        .map(|(id, os)| {
+            let mut machine = machine.clone();
+            machine.id = id.into();
+            machine.os = os.into();
+            machine
+        })
+        .into();
+    let trace = &mut corpus.traces[0];
+    trace.duration_ms = 30_000;
+    trace.initially_attached = ["m01", "m02", "m03"].map(String::from).into();
+    let mut template = trace.arrivals.remove(0);
+    trace.arrivals.clear();
+    template.horizon_ms = 200_000;
+    template.reservation.memory_bytes = 12 * GIB;
+    template.reservation.concurrency_units = 4;
+    template.observed_duration_ms = Some(200);
+    (corpus, template)
+}
+
+fn arriving(template: &Arrival, id: String, at_ms: u64, sequence: u64) -> Arrival {
+    let mut arrival = template.clone();
+    arrival.id = id;
+    arrival.at_ms = at_ms;
+    arrival.waiting_since_ms = at_ms;
+    arrival.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + at_ms;
+    arrival.sequence = sequence;
+    arrival.reserve_from_ms = at_ms + ENTITLED_MS;
+    arrival
+}
+
+#[test]
+fn movable_work_keeps_running_under_constant_load_bound_to_each_os() {
+    let (mut corpus, template) = one_scarce_and_two_linux("macos");
+    let trace = &mut corpus.traces[0];
+    let mut sequence = 0;
+    for (kind, every_ms, os) in [
+        ("mac", 70, Some("macos")),
+        ("linux", 80, Some("linux")),
+        ("movable", 400, None),
+    ] {
+        for index in 0..=LAST_ARRIVAL_MS / every_ms {
+            sequence += 1;
+            let id = format!("{kind}-{index}");
+            let mut arrival = arriving(&template, id, index * every_ms, sequence);
+            arrival.verdict_platforms = os.map(String::from).into_iter().collect();
+            trace.arrivals.push(arrival);
+        }
+    }
+    trace.arrivals.sort_by_key(|arrival| arrival.at_ms);
+    let model = ServiceModel::build(&corpus);
+    let trace = &corpus.traces[0];
+    let run = run_trace(&corpus, trace, &model, 0, 1.0).unwrap();
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    let longest = run.placements.iter().map(|p| p.service_ms).max().unwrap();
+    let mut movable = 0;
+    for placement in &run.placements {
+        if !placement.entry_id.starts_with("movable") {
+            continue;
+        }
+        movable += 1;
+        let arrived = trace
+            .arrivals
+            .iter()
+            .find(|arrival| arrival.id == placement.entry_id)
+            .unwrap()
+            .at_ms;
+        assert!(
+            placement.start_ms - arrived <= ENTITLED_MS + 2 * longest,
+            "{} waited {} ms",
+            placement.entry_id,
+            placement.start_ms - arrived
+        );
+    }
+    assert_eq!(movable, LAST_ARRIVAL_MS / 400 + 1);
+}
+
+#[test]
+fn scarce_os_work_starts_in_bounded_time_under_continuous_movable_load() {
+    for scarce in ["macos", "windows"] {
+        let (mut corpus, template) = one_scarce_and_two_linux(scarce);
+        let trace = &mut corpus.traces[0];
+        for index in 0..=LAST_ARRIVAL_MS / 40 {
+            let mut batch = arriving(&template, format!("batch-{index}"), index * 40, index);
+            batch.priority = CellPriority::AgentInteractive;
+            batch.work_class = PlacementWorkClass::AgentSessions;
+            trace.arrivals.push(batch);
+        }
+        let mut bound = arriving(&template, "bound".into(), 500, 1_000);
+        bound.reservation.memory_bytes = 24 * GIB;
+        bound.verdict_platforms = vec![scarce.into()];
+        trace.arrivals.push(bound);
+        trace.arrivals.sort_by_key(|arrival| arrival.at_ms);
+
+        let model = ServiceModel::build(&corpus);
+        let trace = &corpus.traces[0];
+        let start_of = |run: &TraceRun| {
+            run.placements
+                .iter()
+                .find(|placement| placement.entry_id == "bound")
+                .map(|placement| placement.start_ms)
+                .expect("the bound work runs in the end")
+        };
+        let blind = run_with_policy(&corpus, trace, &model, 0, 1.0, OsBlind::default()).unwrap();
+        assert!(
+            start_of(&blind) > LAST_ARRIVAL_MS,
+            "{scarce}: without the rule it outwaits every arrival, started {}",
+            start_of(&blind)
+        );
+        let run = run_trace(&corpus, trace, &model, 0, 1.0).unwrap();
+        assert!(run.violations.is_empty(), "{:?}", run.violations);
+        let longest = run.placements.iter().map(|p| p.service_ms).max().unwrap();
+        let bound_ms = 500 + ENTITLED_MS + longest + 10 * trace.offer_latency_ms;
+        assert!(
+            start_of(&run) <= bound_ms,
+            "{scarce}: started {} past {bound_ms}",
+            start_of(&run)
+        );
+        assert!(run.entries.iter().all(|entry| entry.completed));
+    }
+}
+
+#[derive(Default)]
 struct StarveInteractive {
     production: DispatcherPolicy,
     checks: std::collections::BTreeSet<String>,

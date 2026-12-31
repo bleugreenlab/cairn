@@ -1241,6 +1241,7 @@ fn figure_candidate(input: FigureCandidate<'_>) -> FiguredCandidate {
         away,
         idle_fallback,
         executor_id,
+        os: &machine.advertisement.capabilities.os,
         scratch_holder_executor_id: request
             .scratch_sync
             .as_ref()
@@ -5000,6 +5001,7 @@ mod tests {
         );
         let candidate = |need| Candidate {
             need,
+            os: String::new(),
             warm: false,
             preference: Default::default(),
             key: Default::default(),
@@ -5898,6 +5900,7 @@ mod candidate_assembly_tests {
                     key: HardKey::default(),
                     away: false,
                     executor_id: "machine",
+                    os: "linux",
                     scratch_holder_executor_id: None,
                     publication: false,
                     work_class: PlacementWorkClass::ReviewChecks,
@@ -6012,6 +6015,7 @@ mod candidate_assembly_tests {
                         key,
                         away,
                         executor_id: "machine",
+                        os: "linux",
                         scratch_holder_executor_id: holder,
                         publication,
                         work_class: class,
@@ -6030,6 +6034,7 @@ mod candidate_assembly_tests {
                             Some("project"),
                             slots,
                         ),
+                        os: "linux".to_string(),
                         warm,
                         preference: Preference {
                             restart_demoted: false,
@@ -6043,6 +6048,7 @@ mod candidate_assembly_tests {
                     };
                     let Candidate {
                         need,
+                        os,
                         warm,
                         preference,
                         key,
@@ -6050,6 +6056,7 @@ mod candidate_assembly_tests {
                         idle_fallback,
                         hosted,
                     } = actual;
+                    assert_eq!(os, expected.os);
                     assert_eq!(idle_fallback, expected.idle_fallback);
                     assert_eq!(hosted, expected.hosted);
                     assert_eq!(need, expected.need);
@@ -6182,6 +6189,7 @@ mod parked_tests {
                 "bbs".to_string(),
                 Candidate {
                     need,
+                    os: String::new(),
                     warm: false,
                     preference: Default::default(),
                     key: Default::default(),

@@ -67,6 +67,7 @@ pub struct CandidateInputs<'a> {
     pub away: bool,
     pub idle_fallback: super::dispatcher::IdleFallback,
     pub executor_id: &'a str,
+    pub os: &'a str,
     pub scratch_holder_executor_id: Option<&'a str>,
     pub publication: bool,
     pub work_class: PlacementWorkClass,
@@ -86,6 +87,7 @@ pub fn assemble_candidate(input: CandidateInputs<'_>) -> Candidate {
             input.provisions,
             input.slots,
         ),
+        os: input.os.to_string(),
         warm: input.warm,
         preference: super::dispatcher::Preference {
             restart_demoted: false,

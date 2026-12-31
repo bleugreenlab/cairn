@@ -12309,6 +12309,12 @@ pub struct LearnedResourceEstimate {
 /// from several files instead of one. Its session, relay, probe, bootstrap and
 /// control-frame code moved unchanged, so no frame, field or variant changes and
 /// an older peer sees the same executor.
+///
+/// The runner's dispatcher ranks work that has more machines on another operating
+/// system behind work that can only run on this one, and stops offering it room
+/// held for that work. Offers and releases keep their form, and an executor still
+/// admits each one by its own rules, so an older executor only sees a different
+/// choice of offers.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+#[path = "dispatcher/guests.rs"]
+mod guests;
 #[path = "dispatcher/shared_room.rs"]
 pub mod shared_room;
 
@@ -21,6 +23,7 @@ const WARM_HANDOFF_MS: u64 = 15_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub need: Need,
+    pub os: String,
     pub warm: bool,
     pub preference: Preference,
     pub key: HardKey,
@@ -79,6 +82,10 @@ impl HardKey {
 
     fn disfavoured(&self) -> bool {
         self.deferred || self.clamped
+    }
+
+    fn no_less_safe_than(&self, other: &Self) -> bool {
+        self.deferred <= other.deferred && self.clamped <= other.clamped
     }
 }
 
@@ -348,6 +355,7 @@ struct Entry {
     turned_away: HashMap<MachineId, u64>,
     reserved_on: Option<Reservation>,
     hold_lost: HashMap<MachineId, u64>,
+    guest_on: HashSet<MachineId>,
 }
 
 impl Entry {
@@ -800,7 +808,7 @@ impl Dispatcher {
         now_unix_ms: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
-        let mut behind: Vec<((u8, QueueRank), EntryId)> = self
+        let mut behind: Vec<((u8, bool, QueueRank), EntryId)> = self
             .eligible
             .get(executor_id)
             .into_iter()
@@ -816,7 +824,12 @@ impl Dispatcher {
                         .candidates
                         .values()
                         .any(|other| (other.key.order(), other.preference.order()) > here))
-                .then(|| (entry.waiting.rank(now_unix_ms), entry_id.clone()))
+                .then(|| {
+                    (
+                        self.rank_on(entry, executor_id, now_unix_ms),
+                        entry_id.clone(),
+                    )
+                })
             })
             .collect();
         behind.sort_by(|a, b| b.cmp(a));
@@ -1022,10 +1035,12 @@ impl Dispatcher {
             },
         );
         self.forget_refusals(executor_id);
+        let guests_changed = self.refresh_guests(executor_id);
         let mut effects = self.drop_reservations_on(executor_id, now_unix_ms, admit);
         if replaced {
             effects.absorb(self.place_behind(executor_id, now_unix_ms, admit));
         }
+        effects.absorb(self.reconsider_guests(guests_changed, now_unix_ms, admit));
         effects
     }
 
@@ -1086,8 +1101,10 @@ impl Dispatcher {
         }
         self.machines.remove(executor_id);
         self.forget_refusals(executor_id);
+        let guests_changed = self.refresh_guests(executor_id);
         let mut effects = self.drop_reservations_on(executor_id, now_unix_ms, admit);
         effects.absorb(self.place_behind(executor_id, now_unix_ms, admit));
+        effects.absorb(self.reconsider_guests(guests_changed, now_unix_ms, admit));
         effects
     }
 
@@ -1124,6 +1141,7 @@ impl Dispatcher {
             }
             let mut effects = Effects::default();
             for entry_id in adopted {
+                effects.absorb(self.release_yielding_holds(&entry_id, now_unix_ms, admit));
                 effects.absorb(self.reserve(&entry_id, now_unix_ms, admit));
             }
             if lost {
@@ -1188,9 +1206,18 @@ impl Dispatcher {
             }
             announced.recharge();
         }
+        let capacity_changed = machine
+            .room
+            .as_ref()
+            .is_none_or(|held| held.capacity != announced.capacity);
         machine.room = Some(announced);
+        let mut guests_changed = Vec::new();
+        if capacity_changed {
+            guests_changed = self.refresh_guests(executor_id);
+        }
         self.ask_admit_again(executor_id, admit);
         for entry_id in adopted {
+            effects.absorb(self.release_yielding_holds(&entry_id, now_unix_ms, admit));
             effects.absorb(self.reserve(&entry_id, now_unix_ms, admit));
         }
         effects.absorb(self.walk(executor_id, now_unix_ms, admit));
@@ -1198,6 +1225,7 @@ impl Dispatcher {
         if spill_may_change {
             effects.absorb(self.place_behind(executor_id, now_unix_ms, admit));
         }
+        effects.absorb(self.reconsider_guests(guests_changed, now_unix_ms, admit));
         effects
     }
 
@@ -1270,7 +1298,7 @@ impl Dispatcher {
         now_unix_ms: u64,
         admit: &mut impl FnMut(&str, &str) -> bool,
     ) -> Effects {
-        let mut asking: Vec<((u8, QueueRank), EntryId)> = self
+        let mut asking: Vec<((u8, bool, QueueRank), EntryId)> = self
             .eligible
             .get(executor_id)
             .into_iter()
@@ -1358,6 +1386,7 @@ impl Dispatcher {
         self.deadlines
             .insert((prefer_until_unix_ms, entry_id.clone()));
         let machines: Vec<MachineId> = waiting.candidates.keys().cloned().collect();
+        let guest_on = self.guest_machines(&waiting);
         self.entries.insert(
             entry_id.clone(),
             Entry {
@@ -1369,6 +1398,7 @@ impl Dispatcher {
                 turned_away: HashMap::new(),
                 reserved_on: None,
                 hold_lost: HashMap::new(),
+                guest_on,
             },
         );
         effects.absorb(self.release_yielding_holds(&entry_id, now_unix_ms, admit));
@@ -1421,6 +1451,9 @@ impl Dispatcher {
         }
         let mut effects = self.release_yielding_holds(entry_id, now_unix_ms, admit);
         effects.absorb(self.place(entry_id, now_unix_ms, admit));
+        if let Some(held) = self.reserved_on(entry_id).map(str::to_string) {
+            effects.absorb(self.place_guests_on(&held, now_unix_ms, admit));
+        }
         effects
     }
 
@@ -1444,14 +1477,14 @@ impl Dispatcher {
         }
     }
 
-    fn rank_on(&self, entry: &Entry, executor_id: &str, now: u64) -> (u8, QueueRank) {
+    fn rank_on(&self, entry: &Entry, executor_id: &str, now: u64) -> (u8, bool, QueueRank) {
         let (tier, queue) = entry.waiting.rank(now);
         let tier = if tier < 4 && self.pinned_compile_on(entry, executor_id) {
             7
         } else {
             tier * 2
         };
-        (tier, queue)
+        (tier, !entry.guest_on.contains(executor_id), queue)
     }
 
     fn pinned_contest(&self, executor_id: &str) -> bool {
@@ -1517,7 +1550,9 @@ impl Dispatcher {
                     now,
                 );
         }
-        seat.yields(now) && other_seat.tier(now) > seat.tier(now)
+        (seat.yields(now) && other_seat.tier(now) > seat.tier(now))
+            || (other.reserved_here(executor_id)
+                && entry.yields_as_guest_to(other, executor_id, now))
     }
 
     fn precedence_waits(
@@ -1566,7 +1601,10 @@ impl Dispatcher {
     }
 
     fn hold_yields_on(&self, entry: &Entry, executor_id: &str, now_unix_ms: u64) -> bool {
-        if !entry.waiting.seat.yields(now_unix_ms) && !self.pinned_contest(executor_id) {
+        if !entry.waiting.seat.yields(now_unix_ms)
+            && !entry.guest_on.contains(executor_id)
+            && !self.pinned_contest(executor_id)
+        {
             return false;
         }
         self.eligible
@@ -1599,7 +1637,8 @@ impl Dispatcher {
                 if other_id != entry_id
                     && other.standing == Standing::Waiting
                     && other.reserved_here(executor_id)
-                    && other.waiting.seat.yields(now_unix_ms)
+                    && (other.waiting.seat.yields(now_unix_ms)
+                        || other.guest_on.contains(executor_id))
                     && self.yields_to(other, entry, executor_id, now_unix_ms)
                     && (!self.pinned_contest(executor_id) || admit(entry_id, executor_id))
                 {
@@ -1716,6 +1755,10 @@ impl Dispatcher {
                 .entry(executor_id.clone())
                 .or_default()
                 .insert(entry_id.to_string());
+        }
+        let guest_on = self.guest_machines(&self.entries[entry_id].waiting);
+        if let Some(entry) = self.entries.get_mut(entry_id) {
+            entry.guest_on = guest_on;
         }
         effects.absorb(self.release_yielding_holds(entry_id, now_unix_ms, admit));
         effects.absorb(self.place(entry_id, now_unix_ms, admit));
@@ -1857,12 +1900,17 @@ impl Dispatcher {
             return Effects::default();
         }
         let standing = std::mem::replace(&mut entry.standing, Standing::Waiting);
+        let mut unheld = None;
         if let Standing::Assigned { executor_id, .. } = &standing {
-            entry.reserved_on.take_if(|reservation| {
+            unheld = entry.reserved_on.take_if(|reservation| {
                 reservation.executor_id == *executor_id && reservation.settles_after.is_none()
             });
         }
-        self.offer_ended(entry_id, standing, now_unix_ms, admit)
+        let mut effects = self.offer_ended(entry_id, standing, now_unix_ms, admit);
+        if let Some(reservation) = unheld {
+            effects.absorb(self.place_guests_on(&reservation.executor_id, now_unix_ms, admit));
+        }
+        effects
     }
 
     fn offer_ended(
@@ -1955,6 +2003,7 @@ impl Dispatcher {
         let returned = self.give_back(previous, entry.standing);
         let mut effects = self.enqueue(waiting, now_unix_ms, admit);
         if let Some(reserved) = entry.reserved_on {
+            effects.absorb(self.place_guests_on(&reserved.executor_id, now_unix_ms, admit));
             effects.released.push((
                 previous.to_string(),
                 reserved.executor_id,
@@ -2027,7 +2076,8 @@ impl Dispatcher {
                     && self.entries.get(*entry_id).is_some_and(|entry| {
                         entry.standing == Standing::Waiting
                             && entry.reserved_on.is_none()
-                            && entry.waiting.seat.yields(now_unix_ms)
+                            && (entry.waiting.seat.yields(now_unix_ms)
+                                || !entry.guest_on.is_empty())
                     })
             })
             .cloned()
@@ -2174,7 +2224,10 @@ impl Dispatcher {
                 .idle_fallback_need(entry, executor_id, now_unix_ms)
                 .is_some()
             {
-                fallback.push((entry.waiting.rank(now_unix_ms), entry_id.clone()));
+                fallback.push((
+                    self.rank_on(entry, executor_id, now_unix_ms),
+                    entry_id.clone(),
+                ));
             }
         }
         fitting.sort_by(|a, b| b.cmp(a));
@@ -2235,7 +2288,7 @@ impl Dispatcher {
                 }
                 continue;
             }
-            effects.absorb(self.assign(
+            let assigned = self.assign(
                 &entry_id,
                 executor_id,
                 generation,
@@ -2243,7 +2296,8 @@ impl Dispatcher {
                 &need,
                 false,
                 now_unix_ms,
-            ));
+            );
+            effects.absorb(self.then_place_guests(assigned, now_unix_ms, admit));
         }
         for entry_id in turned {
             effects.absorb(self.place(&entry_id, now_unix_ms, admit));
@@ -2299,17 +2353,17 @@ impl Dispatcher {
         let holder = self.entries.get(&hold.entry_id)?;
         let hold_need = &holder.waiting.candidates.get(executor_id)?.need;
         let waiting = &entry.waiting;
-        let passes = hold.entry_id == waiting.entry_id || {
-            let entitled = entry.reserved_here(executor_id)
-                && waiting.horizon_unix_ms > now_unix_ms
-                && self.reserve_from_on(entry, executor_id) <= now_unix_ms;
-            passes_protected_hold(
-                need.interactive,
-                entitled && !need.interactive && fits(&left.drained(), need).is_ok(),
-                (waiting.queued_at_unix_ms, &waiting.entry_id),
-                (holder.waiting.queued_at_unix_ms, &hold.entry_id),
-            )
-        };
+        let entitled = entry.reserved_here(executor_id)
+            && waiting.horizon_unix_ms > now_unix_ms
+            && self.reserve_from_on(entry, executor_id) <= now_unix_ms;
+        let passes = hold.entry_id == waiting.entry_id
+            || (!entry.yields_as_guest_to(holder, executor_id, now_unix_ms)
+                && passes_protected_hold(
+                    need.interactive,
+                    entitled && !need.interactive && fits(&left.drained(), need).is_ok(),
+                    (waiting.queued_at_unix_ms, &waiting.entry_id),
+                    (holder.waiting.queued_at_unix_ms, &hold.entry_id),
+                ));
         passes.then_some((hold, hold_need))
     }
 
@@ -2469,7 +2523,7 @@ impl Dispatcher {
                 continue;
             }
             if admit(entry_id, &executor_id) {
-                return self.assign(
+                let assigned = self.assign(
                     entry_id,
                     &executor_id,
                     generation,
@@ -2478,6 +2532,7 @@ impl Dispatcher {
                     false,
                     now_unix_ms,
                 );
+                return self.then_place_guests(assigned, now_unix_ms, admit);
             }
             self.turn_away(entry_id, &executor_id);
         }
@@ -2539,7 +2594,7 @@ impl Dispatcher {
                 continue;
             }
             if admit(entry_id, &executor_id) {
-                return Some(self.assign(
+                let assigned = self.assign(
                     entry_id,
                     &executor_id,
                     generation,
@@ -2547,14 +2602,15 @@ impl Dispatcher {
                     &need,
                     false,
                     now_unix_ms,
-                ));
+                );
+                return Some(self.then_place_guests(assigned, now_unix_ms, admit));
             }
             self.turn_away(entry_id, &executor_id);
         }
         None
     }
 
-    fn reserve(
+    fn choose_reservation(
         &mut self,
         entry_id: &str,
         now_unix_ms: u64,
@@ -3217,6 +3273,7 @@ pub(crate) mod tests {
                         (*machine).to_string(),
                         Candidate {
                             need: need.clone(),
+                            os: String::new(),
                             warm: false,
                             preference: Preference::default(),
                             key: HardKey::default(),
@@ -3829,6 +3886,7 @@ pub(crate) mod tests {
                     away: false,
                     idle_fallback: IdleFallback::Ineligible,
                     executor_id: name,
+                    os: "",
                     scratch_holder_executor_id: None,
                     publication: false,
                     work_class: cairn_common::executor_protocol::PlacementWorkClass::AgentSessions,
@@ -5637,9 +5695,200 @@ pub(crate) mod tests {
         assert!(alone.stranded(0).is_empty());
     }
 
+    fn os_of(machine: &str) -> &'static str {
+        match machine {
+            "a" | "b" => "linux",
+            _ => "macos",
+        }
+    }
+
+    fn on_os(mut w: Waiting, scarce: &str) -> Waiting {
+        for (machine, candidate) in &mut w.candidates {
+            candidate.os = if machine == "a" { scarce } else { "linux" }.to_string();
+        }
+        w
+    }
+
+    fn one_scarce_machine(rooms: [AnnouncedRoom; 3]) -> Dispatcher {
+        let mut d = Dispatcher::default();
+        for (machine, figures) in ["a", "b", "c"].into_iter().zip(rooms) {
+            d.attach(machine, 1);
+            d.set_room(machine, 1, 1, figures, 0, &mut yes());
+        }
+        d
+    }
+
+    #[test]
+    fn a_guest_gives_its_hold_to_work_that_can_only_run_there() {
+        let each = need(8, 16);
+        for scarce in ["macos", "windows"] {
+            for (seat, gives_up) in [(Seat::Ordinary, true), (Seat::Deferred, false)] {
+                let mut d = one_scarce_machine([busy(8, 64), busy(8, 64), busy(8, 64)]);
+                let mut guest = on_os(waiting(0, &["a", "b", "c"], &each), scarce);
+                guest.reserve_from_unix_ms = 0;
+                let held = d.enqueue(guest, 10, &mut yes());
+                assert_eq!(assigned_to(&held), [("e0", "a")]);
+                d.decline("e0", "a", 1, 10, &mut yes());
+                assert_eq!(d.reserved_on("e0"), Some("a"));
+
+                let mut bound = on_os(waiting(1, &["a"], &each), scarce);
+                bound.seat = seat;
+                bound.reserve_from_unix_ms = 0;
+                let joined = d.enqueue(bound, 20, &mut yes());
+                if gives_up {
+                    assert_eq!(joined.released, [("e0".to_string(), "a".to_string(), 1)]);
+                    assert_eq!(d.reserved_on("e1"), Some("a"));
+                    assert_eq!(d.reserved_on("e0"), Some("b"));
+                } else {
+                    assert_eq!(d.reserved_on("e0"), Some("a"), "a lower seat waits");
+                    assert_eq!(d.reserved_on("e1"), None);
+                }
+                assert!(d.stranded(20).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_holds_room_no_other_work_there_can_take() {
+        let each = need(8, 16);
+        let guest = || {
+            let mut guest = on_os(waiting(0, &["a", "b", "c"], &each), "macos");
+            guest.reserve_from_unix_ms = 0;
+            guest
+        };
+        let mut bound = on_os(waiting(1, &["a"], &each), "macos");
+        bound.reserve_from_unix_ms = 0;
+        let full = || [busy(8, 64), busy(8, 64), busy(8, 64)];
+
+        let mut elsewhere = one_scarce_machine(full());
+        elsewhere.attach("d", 1);
+        elsewhere.set_room("d", 1, 1, room(8, 64), 0, &mut yes());
+        let mut either = bound.clone();
+        let on_a = either.candidates["a"].clone();
+        either.candidates.insert("d".into(), on_a);
+        let offered_d = elsewhere.enqueue(either, 10, &mut yes());
+        assert_eq!(assigned_to(&offered_d), [("e1", "d")]);
+        let held = elsewhere.enqueue(guest(), 20, &mut yes());
+        assert_eq!(assigned_to(&held), [("e0", "a")]);
+
+        let mut refused = one_scarce_machine(full());
+        refused.enqueue(bound, 10, &mut yes());
+        refused.decline("e1", "a", 1, 10, &mut yes());
+        refused.set_room("a", 1, 2, busy(8, 63), 20, &mut yes());
+        assert_eq!(refused.reserved_on("e1"), None, "the machine kept no hold");
+        let held = refused.enqueue(guest(), 30, &mut yes());
+        assert_eq!(assigned_to(&held), [("e0", "a")]);
+        refused.decline("e0", "a", 2, 30, &mut yes());
+        assert!(refused.stranded(30).is_empty());
+
+        let figures = holding(busy(8, 62), 0, &each);
+        refused.set_room("a", 1, 3, figures, 40, &mut yes());
+        assert_eq!(refused.reserved_on("e1"), Some("a"), "it can ask again");
+        assert_eq!(refused.reserved_on("e0"), Some("b"));
+    }
+
+    #[test]
+    fn an_interactive_guest_cannot_pass_a_hold_but_uses_the_room_beside_it() {
+        let each = need(8, 16);
+        let mut compile = need(8, 16);
+        compile.compile = true;
+        compile.interactive = true;
+        for (cores, scarce, takes) in [(8, "macos", false), (8, "linux", true), (16, "macos", true)]
+        {
+            let mut d = one_scarce_machine([busy(cores, 64), busy(8, 64), busy(8, 64)]);
+            let mut bound = on_os(waiting(1, &["a"], &each), scarce);
+            bound.reserve_from_unix_ms = 0;
+            d.enqueue(bound, 10, &mut yes());
+            d.decline("e1", "a", 1, 10, &mut yes());
+            let mut guest = on_os(waiting(0, &["a", "b", "c"], &compile), scarce);
+            guest.priority = CellPriority::AgentInteractive;
+            d.enqueue(guest, 20, &mut yes());
+            let mut full = holding(room(cores, 64), 1, &each);
+            full.closures
+                .push(cairn_common::executor_protocol::RoomClosure {
+                    scope: cairn_common::executor_protocol::RoomScope::NonInteractive,
+                    reason: cairn_common::executor_protocol::DeclineReason::Pressure,
+                    detail: None,
+                    disk: None,
+                    conditions: Vec::new(),
+                });
+            let opened = d.set_room("a", 1, 2, full, 30, &mut yes());
+            assert_eq!(
+                offered(&opened).contains(&"e0"),
+                takes,
+                "{cores} cores on {scarce}"
+            );
+        }
+    }
+
+    #[test]
+    fn freed_scarce_room_goes_to_the_work_that_can_only_run_there() {
+        let each = need(8, 16);
+        for (scarce, first) in [("macos", "e1"), ("windows", "e1"), ("linux", "e0")] {
+            let mut d = one_scarce_machine([busy(8, 64), busy(8, 64), busy(8, 64)]);
+            d.enqueue(
+                on_os(waiting(0, &["a", "b", "c"], &each), scarce),
+                10_000,
+                &mut yes(),
+            );
+            d.enqueue(on_os(waiting(1, &["a"], &each), scarce), 10_000, &mut yes());
+            let freed = d.set_room("a", 1, 2, room(8, 64), 20_000, &mut yes());
+            assert_eq!(offered(&freed), [first], "{scarce}");
+        }
+        let mut d = one_scarce_machine([busy(8, 64), busy(8, 64), busy(8, 64)]);
+        d.enqueue(
+            on_os(waiting(0, &["a", "b", "c"], &each), "macos"),
+            10_000,
+            &mut yes(),
+        );
+        let freed = d.set_room("a", 1, 2, room(8, 64), 20_000, &mut yes());
+        assert_eq!(offered(&freed), ["e0"], "idle scarce room is never wasted");
+    }
+
+    #[test]
+    fn work_that_can_run_somewhere_is_never_a_guest_everywhere() {
+        let machines = ["a", "b", "c", "d", "e", "f"];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let mut guests = 0;
+        for case in 0..2_000 {
+            let mut d = Dispatcher::default();
+            for machine in machines {
+                if rng.gen_bool(0.8) {
+                    d.attach(machine, 1);
+                    let figures = room(rng.gen_range(4..33), rng.gen_range(16..128));
+                    d.set_room(machine, 1, 1, figures, 0, &mut yes());
+                }
+            }
+            let mut w = waiting(0, &machines, &need(4, 32));
+            for candidate in w.candidates.values_mut() {
+                *candidate = random_candidate(&mut rng, false, candidate.need.clone());
+                candidate.os = ["linux", "macos", "windows"][rng.gen_range(0..3)].to_string();
+            }
+            let guest_on = d.guest_machines(&w);
+            guests += guest_on.len();
+            let hosting: Vec<&MachineId> = w
+                .candidates
+                .iter()
+                .filter(|(id, candidate)| {
+                    !candidate.away
+                        && d.room(id).is_some_and(|(_, figures, _)| {
+                            fits(&figures.capacity(), &candidate.need).is_ok()
+                        })
+                })
+                .map(|(id, _)| id)
+                .collect();
+            assert!(
+                hosting.is_empty() || hosting.iter().any(|id| !guest_on.contains(*id)),
+                "case {case}: a guest on every one of {hosting:?}"
+            );
+        }
+        assert!(guests > 0);
+    }
+
     fn random_candidate(rng: &mut rand::rngs::StdRng, compile: bool, need: Need) -> Candidate {
         Candidate {
             need,
+            os: String::new(),
             warm: rng.gen_bool(0.3),
             preference: Preference {
                 restart_demoted: rng.gen_bool(0.3),
@@ -5834,9 +6083,10 @@ pub(crate) mod tests {
                         };
                         w.may_spill = rng.gen_bool(0.9);
                         let compile = rng.gen_bool(0.3);
-                        for candidate in w.candidates.values_mut() {
+                        for (on, candidate) in &mut w.candidates {
                             *candidate =
                                 random_candidate(&mut rng, compile, candidate.need.clone());
+                            candidate.os = os_of(on).to_string();
                         }
                         next_entry += 1;
                         dispatcher.enqueue(w, now, &mut admit);
@@ -5883,10 +6133,9 @@ pub(crate) mod tests {
                         for m in machines {
                             if rng.gen_bool(0.5) {
                                 let need = need(rng.gen_range(1..17), rng.gen_range(1..64));
-                                candidates.insert(
-                                    m.to_string(),
-                                    random_candidate(&mut rng, compile, need),
-                                );
+                                let mut candidate = random_candidate(&mut rng, compile, need);
+                                candidate.os = os_of(m).to_string();
+                                candidates.insert(m.to_string(), candidate);
                             }
                         }
                         dispatcher.set_candidates(&id, candidates, now, &mut admit);
