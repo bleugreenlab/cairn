@@ -109,6 +109,69 @@ async fn a_recorded_landing_retires_only_its_issue_generation() {
 }
 
 #[tokio::test]
+async fn an_unsettled_merge_refuses_commits_without_calling_the_issue_merged() {
+    let db = authority_db("waiting", "running").await;
+    db.execute_script(
+        r#"INSERT INTO merge_requests
+               (id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                status, opened_at, updated_at)
+             VALUES ('mr', 'job-1', 'p-1', 'issue-1', 'PR', 'agent/proj-7-builder-0', 'main',
+                     'open', 1, 1);
+           INSERT INTO merge_attempt_events
+               (event_id, attempt_id, sequence, project_id, merge_request_id, job_id, state,
+                target_ref, source_ref, policy_json, detail, created_at)
+             VALUES ('e1', 'a', 1, 'p-1', 'mr', 'job-1', 'executing', 't', 's', '{}',
+                     '{"publication":{},"pullRequest":{"head":"h1"}}', 1),
+                    ('e2', 'a', 2, 'p-1', 'mr', 'job-1', 'indeterminate', 't', 's', '{}',
+                     'lost', 2);"#
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let refusal = || async {
+        match publication_authority_in(&db, "job-1", None, None).await {
+            PublicationAuthority::Unsettled(unsettled) => unsettled.to_string(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let waiting = refusal().await;
+    for wrong in ["was merged", "end your turn", "Retrying will not"] {
+        assert!(!waiting.contains(wrong), "{waiting}");
+    }
+    assert!(waiting.contains("same commit again"), "{waiting}");
+
+    db.execute_script(
+        "INSERT INTO landing_head_seals
+               (project_id, branch, sealed_head, source_head, base_commit, tree, sealed_at,
+                retires_head, retire_error)
+             VALUES ('p-1', 'agent/proj-7-builder-0', 'r', 'h1', 'b', 't', 1, 'h1',
+                     'branch is protected');"
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let blocked = refusal().await;
+    assert!(
+        blocked.contains("branch is protected") && blocked.contains("on GitHub"),
+        "{blocked}"
+    );
+
+    db.execute(
+        "INSERT INTO merge_attempt_events
+               (event_id, attempt_id, sequence, project_id, merge_request_id, job_id, state,
+                target_ref, source_ref, policy_json, created_at)
+             VALUES ('e3', 'a', 3, 'p-1', 'mr', 'job-1', 'failed', 't', 's', '{}', 3)",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        publication_authority_in(&db, "job-1", None, None).await,
+        PublicationAuthority::Authorized
+    );
+}
+
+#[tokio::test]
 async fn a_cancelled_job_on_an_open_issue_is_refused() {
     let db = authority_db("active", "cancelled").await;
     let PublicationAuthority::Retired(retired) =

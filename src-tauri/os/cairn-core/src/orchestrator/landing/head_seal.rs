@@ -10,6 +10,7 @@ pub struct HeadSeal {
     pub source_head: String,
     pub base_commit: String,
     pub tree: String,
+    pub retires_head: Option<String>,
 }
 
 pub async fn record(
@@ -24,8 +25,9 @@ pub async fn record(
         Box::pin(async move {
             conn.execute(
                 "INSERT INTO landing_head_seals
-                   (project_id, branch, sealed_head, source_head, base_commit, tree, sealed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                   (project_id, branch, sealed_head, source_head, base_commit, tree, sealed_at,
+                    retires_head)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(project_id, branch, sealed_head) DO NOTHING",
                 params![
                     project.as_str(),
@@ -35,15 +37,19 @@ pub async fn record(
                     seal.base_commit.as_str(),
                     seal.tree.as_str(),
                     chrono::Utc::now().timestamp(),
+                    seal.retires_head.as_deref(),
                 ],
             )
             .await?;
+            // WHY: a retirement is the only record that a lost merge names its head, so it outlives
+            // the ordinary seals.
             conn.execute(
                 "DELETE FROM landing_head_seals
-                  WHERE project_id = ?1 AND branch = ?2
+                  WHERE project_id = ?1 AND branch = ?2 AND retires_head IS NULL
                     AND sealed_head NOT IN (
                         SELECT kept.sealed_head FROM landing_head_seals kept
                          WHERE kept.project_id = ?1 AND kept.branch = ?2
+                           AND kept.retires_head IS NULL
                          ORDER BY kept.sealed_at DESC, kept.rowid DESC LIMIT ?3)",
                 params![project.as_str(), branch.as_str(), SEALS_KEPT_PER_BRANCH],
             )
@@ -61,7 +67,7 @@ pub async fn recorded(
     branch: &str,
 ) -> Result<Vec<HeadSeal>, String> {
     db.query_all(
-        "SELECT sealed_head, source_head, base_commit, tree FROM landing_head_seals
+        "SELECT sealed_head, source_head, base_commit, tree, retires_head FROM landing_head_seals
           WHERE project_id = ?1 AND branch = ?2
           ORDER BY sealed_at DESC, rowid DESC",
         params![project_id.to_string(), branch.to_string()],
@@ -71,6 +77,7 @@ pub async fn recorded(
                 source_head: row.text(1)?,
                 base_commit: row.text(2)?,
                 tree: row.text(3)?,
+                retires_head: row.opt_text(4)?,
             })
         },
     )
@@ -89,6 +96,30 @@ pub async fn source_of(
         .into_iter()
         .find(|seal| seal.sealed_head == head)
         .map(|seal| seal.source_head))
+}
+
+pub fn is_retired(seals: &[HeadSeal], head: &str) -> bool {
+    seals
+        .iter()
+        .any(|seal| seal.retires_head.as_deref() == Some(head))
+}
+
+pub async fn note_retire_error(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    sealed_head: &str,
+    error: Option<&str>,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE landing_head_seals SET retire_error = ?4
+          WHERE project_id = ?1 AND branch = ?2 AND sealed_head = ?3
+            AND retire_error IS NOT ?4",
+        params![project_id, branch, sealed_head, error],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| format!("why `{branch}` was not moved was not recorded: {error}"))
 }
 
 // WHY: a later replay rewrites the source head, but every head the branch takes still descends
@@ -118,6 +149,7 @@ mod tests {
             source_head: "source".to_string(),
             base_commit: "base".to_string(),
             tree: "tree".to_string(),
+            retires_head: None,
         }
     }
 
@@ -133,6 +165,16 @@ mod tests {
             .unwrap()
             .unwrap();
         for n in 0..SEALS_KEPT_PER_BRANCH + 2 {
+            let retiring = HeadSeal {
+                retires_head: Some(format!("lost{n}")),
+                ..seal(&format!("r{n}"))
+            };
+            record(&db, &project, "agent/retired", &retiring)
+                .await
+                .unwrap();
+            record(&db, &project, "agent/retired", &seal(&format!("s{n}")))
+                .await
+                .unwrap();
             record(&db, &project, "agent/a", &seal(&format!("s{n}")))
                 .await
                 .unwrap();
@@ -154,6 +196,11 @@ mod tests {
             recorded(&db, &project, "agent/a").await.unwrap().len() as i64,
             SEALS_KEPT_PER_BRANCH
         );
+        let retired = recorded(&db, &project, "agent/retired").await.unwrap();
+        for n in 0..SEALS_KEPT_PER_BRANCH + 2 {
+            assert!(is_retired(&retired, &format!("lost{n}")), "{n} is kept");
+        }
+        assert_eq!(retired.len() as i64, 2 * SEALS_KEPT_PER_BRANCH + 2);
         let claims = replaceable_seals(&db, &project, "agent/a").await.unwrap();
         assert_eq!(claims[0].head_after, "base");
         assert_eq!(claims[0].dropped_commit_ids, ["s9"]);

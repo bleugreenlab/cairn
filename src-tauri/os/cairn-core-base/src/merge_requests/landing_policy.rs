@@ -74,3 +74,13 @@ pub fn unsettled_approval_refusal(previous: &str) -> String {
          merge again once that settles."
     )
 }
+
+pub fn retirement_blocked(branch: &str, error: &str) -> String {
+    format!(
+        "Cairn rules a lost merge out by replacing the head of `{branch}` on GitHub, and that push \
+         was refused ({error}). It tries again every ten minutes and on each refresh or merge. A \
+         person can settle it on GitHub: let Cairn push to `{branch}` again (check the branch \
+         rules, the credential Cairn pushes with, and that the branch still exists), or push any \
+         new commit to `{branch}`"
+    )
+}

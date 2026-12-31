@@ -20,6 +20,9 @@ use cairn_core_base::merge_intents::{self, MergeIntent, MergeIntentState};
 use cairn_core_base::services::testing::{MockGitClient, MockHttpClient};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_pr::actions::github_fake::{
+    age_merge_attempts, git_that_releases_pins, protect_main, Answer, Forge,
+};
 use cairn_pr::actions::{MrContext, PrResolutionAttribution};
 use cairn_pr::armed_merge::{arm, cancel, read_status, reconcile_affected, ArmMerge};
 use cairn_vcs::jj::testing::{VcsLayout, VcsTemplate};
@@ -510,6 +513,16 @@ impl Scenario {
         Self { orch, ..self }
     }
 
+    async fn on_forge(self, forge: Forge) -> Self {
+        drop(self.orch);
+        let db = LocalDb::open_migrated_for_test(self.disk.path().join("cairn.turso.db"))
+            .await
+            .unwrap();
+        let orch =
+            orchestrator_with_http_and_git_at(db, forge, git_that_releases_pins(), &self.config);
+        Self { orch, ..self }
+    }
+
     async fn settled(&self) -> MergeIntent {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -791,6 +804,59 @@ async fn cancellation_disarms_and_notifies_without_landing() {
     s.finish_review("approved").await;
     reconcile_affected(&s.orch, &s.review).await.unwrap();
     s.assert_disarmed("cancelled").await;
+}
+
+#[tokio::test]
+async fn a_lost_answer_disarms_once_and_a_new_arm_lands() {
+    let Some(scenario) = Scenario::new(false, false).await else {
+        return;
+    };
+    let (_host, origin) = add_fetchable_github_origin(scenario.repo.path());
+    insert_github_app(scenario.db()).await;
+    scenario
+        .db()
+        .execute(
+            "UPDATE merge_requests SET is_local = 0, github_pr_number = 5,
+                    github_pr_url = 'https://github.com/octo/widget/pull/5' WHERE id = ?1",
+            params![scenario.context.mr_id.as_str()],
+        )
+        .await
+        .unwrap();
+    let forge = Forge::new(&origin, 5);
+    let mut scenario = scenario.on_forge(forge.clone()).await;
+    scenario.context.is_local = false;
+    let config = scenario.config.path().join("config");
+    jj::tests::push_bookmark_to_origin(
+        &jj::environment(&scenario.bin, &config),
+        &jj::project_store_dir(&config, scenario.repo.path()),
+        "feature",
+    );
+    forge.open("feature");
+    protect_main(&origin);
+    scenario.finish_review("approved").await;
+
+    forge.answer(Answer::Refuse(500, ""));
+    scenario.arm().await;
+    scenario.assert_disarmed("unknown outcome").await;
+    reconcile_affected(&scenario.orch, &scenario.context.job_id)
+        .await
+        .unwrap();
+    assert_eq!(forge.merges().len(), 1, "one arm sends one merge");
+
+    age_merge_attempts(scenario.db(), 120).await;
+    scenario.arm().await;
+    let intent = scenario.settled().await;
+    assert_eq!(
+        mr_status(scenario.db(), &scenario.context.mr_id).await,
+        "merged",
+        "{:?}",
+        intent.outcome
+    );
+    assert_eq!(
+        intent.request.head_sha, scenario.head,
+        "the reviewed head is still the submitted one"
+    );
+    assert_eq!(forge.merges().len(), 2);
 }
 
 #[tokio::test]

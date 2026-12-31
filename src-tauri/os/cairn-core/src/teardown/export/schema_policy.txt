@@ -193,7 +193,7 @@ js_cell_state job_id:0o thread_id:0o key:0o bytes:0o updated_at_ms:0o value_json
 js_cell_state_owners job_id:0o thread_id:0o updated_at_ms:0o
 labels id:0v workspace_id:0v name:0v color:0v created_at:0v updated_at:0v
 landing_allocations id:0o project_id:0o kind:0o value:0o name:0o provisional:0o issue_id:0o branch:0o landed_commit:0o allocated_at:0o
-landing_head_seals project_id:0o branch:0o sealed_head:0o source_head:0o base_commit:0o tree:0o sealed_at:0o
+landing_head_seals project_id:0o branch:0o sealed_head:0o source_head:0o base_commit:0o tree:0o sealed_at:0o retires_head:0o retire_error:0o
 mac_key_forced_removals id:0o key_id:0o installation_id:0o credential_scope:0o requested_at_ms:0o effective_at_ms:0o state:0o settled_at_ms:0o principal_json:0o appearance_json:0o
 machine_service_launches id:0o at_ms:0o machine:0o service_key:0o path:0o source:0o program:0o set_by_json:0o confinement:0o session_id:0o
 linear_inbound seq:0o project_id:0o session_id:0o delivery_key:0o action:0o payload_json:0o state:0o attempts:0o next_attempt_at:0o last_error:0o created_at:0o processed_at:0o

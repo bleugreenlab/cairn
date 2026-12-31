@@ -24,7 +24,7 @@ use crate::security::broker::github::{
 use cairn_core_base::merge_requests::context::LandingSubject;
 use cairn_core_base::merge_requests::landing_journal::{
     journal_publication_outcome, journal_pull_request_publication, pending_publications, short,
-    MergeAttemptJournal, PublicationInFlight, PublishedLanding,
+    MergeAttemptJournal, PendingPublication, PublicationInFlight, PublishedLanding,
 };
 use cairn_core_base::merge_requests::landing_policy::{
     enforce_human_base_merge_policy, load_stored_base_merge_policy, BaseMergeGate,
@@ -307,14 +307,17 @@ pub enum PullRequestMerge {
     Ours(String),
     NotOurs(String),
     Unmerged(String),
+    MovedTo(String),
+    TargetNotHeld,
 }
 
 pub async fn attribute_pull_request_merge(
     orch: &Orchestrator,
     repo_path: &str,
+    pending: &PendingPublication,
     merge: &PullRequestPublication,
-    target: &str,
 ) -> Result<PullRequestMerge, String> {
+    let target = pending.publication.target_branch.as_str();
     let (owner, repo) = get_owner_repo_for_pr(&merge.url, repo_path)?;
     let auth = installation_authority(&orch.db.local, &owner).await?;
     let http = &*orch.services.http;
@@ -323,9 +326,7 @@ pub async fn attribute_pull_request_merge(
         return Ok(if state.state == "closed" {
             PullRequestMerge::NotOurs("the pull request was closed without merging".into())
         } else if state.head.sha != merge.head {
-            PullRequestMerge::NotOurs(
-                "the pull request moved past the head this merge was pinned to".into(),
-            )
+            PullRequestMerge::MovedTo(state.head.sha)
         } else {
             PullRequestMerge::Unmerged("the pull request has not merged".into())
         });
@@ -339,17 +340,69 @@ pub async fn attribute_pull_request_merge(
     if !merge.merged {
         let by = state.merged_by.map(|user| user.login);
         let app = app_login(orch).await?;
-        if state.head.sha != merge.head || by.as_deref() != Some(app.as_str()) {
+        if by.as_deref() != Some(app.as_str()) {
             return Ok(PullRequestMerge::NotOurs(format!(
                 "{} merged the pull request on GitHub",
                 by.as_deref().unwrap_or("someone GitHub does not name")
             )));
         }
     }
-    state
+    let commit = state
         .merge_commit_sha
-        .map(PullRequestMerge::Ours)
-        .ok_or_else(|| "GitHub names no merge commit".to_string())
+        .ok_or_else(|| "GitHub names no merge commit".to_string())?;
+    if !merge.merged && state.head.sha != merge.head {
+        let shape = api::fetch_commit_shape(http, &auth, &owner, &repo, &commit).await?;
+        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &pending.project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let seals =
+            head_seal::recorded(&db, &pending.project_id, &pending.publication.source_branch)
+                .await?;
+        let landed = super::lost_merge::lost_head_landed(
+            orch,
+            repo_path,
+            pending,
+            merge,
+            &state.head.sha,
+            &commit,
+            &shape,
+            &seals,
+        )?;
+        let Some(landed) = landed else {
+            return Ok(PullRequestMerge::TargetNotHeld);
+        };
+        if !landed {
+            return Ok(PullRequestMerge::NotOurs(format!(
+                "GitHub merged {}, a head this attempt never sent",
+                short(&state.head.sha)
+            )));
+        }
+    }
+    Ok(PullRequestMerge::Ours(commit))
+}
+
+// WHY: a fetch attributes the landings it brings, so attribution itself never fetches.
+pub async fn attribute_with_target(
+    orch: &Orchestrator,
+    repo_path: &str,
+    pending: &PendingPublication,
+    merge: &PullRequestPublication,
+) -> Result<PullRequestMerge, String> {
+    let merged = attribute_pull_request_merge(orch, repo_path, pending, merge).await?;
+    if !matches!(merged, PullRequestMerge::TargetNotHeld) {
+        return Ok(merged);
+    }
+    fetch_origin_observation_serialized(
+        orch,
+        Path::new(repo_path),
+        &pending.publication.target_branch,
+        FetchRecord {
+            project_id: &pending.project_id,
+            source: Source::Fetch,
+        },
+    )
+    .await?;
+    attribute_pull_request_merge(orch, repo_path, pending, merge).await
 }
 
 fn landing_pins(repo_path: &Path) -> Result<Vec<String>, String> {
@@ -418,7 +471,7 @@ pub(crate) async fn link_pending_landings(
         let ours = if merge.merged {
             publication.landing_commit == landed
         } else {
-            let merged = attribute_pull_request_merge(orch, &repo, merge, target)
+            let merged = attribute_pull_request_merge(orch, &repo, &pending, merge)
                 .await
                 .map_err(|error| {
                     format!(
@@ -427,6 +480,13 @@ pub(crate) async fn link_pending_landings(
                         merge.number
                     )
                 })?;
+            if matches!(merged, PullRequestMerge::TargetNotHeld) {
+                return Err(format!(
+                    "{landed} may be Cairn's unsettled merge of pull request #{}, and its base is \
+                     not in the store",
+                    merge.number
+                ));
+            }
             matches!(merged, PullRequestMerge::Ours(commit) if commit == landed)
         };
         if ours {
@@ -543,23 +603,25 @@ async fn sealed_head(
     let source = prospect.prepared.head_after.as_str();
     let (project, branch) = (subject.project_id.as_str(), subject.source_branch.as_str());
     let merges = landing.method == UPSTREAM_MERGE_METHOD;
-    if !merges && prospect.plan.edits.is_empty() {
+    let tree = prospect.merge.tree_hash.as_str();
+    let seals = head_seal::recorded(db, project, branch).await?;
+    let reusable = seals.iter().find(|seal| {
+        Some(seal.sealed_head.as_str()) == on_origin
+            && !head_seal::is_retired(&seals, &seal.sealed_head)
+            && seal.source_head == source
+            && seal.base_commit == prospect.prepared.base_commit
+            && seal.tree == tree
+    });
+    if let Some(seal) = reusable {
+        return Ok(seal.sealed_head.clone());
+    }
+    let plain = !merges && prospect.plan.edits.is_empty();
+    if plain && !head_seal::is_retired(&seals, source) {
         return Ok(source.to_string());
     }
-    let tree = prospect.merge.tree_hash.as_str();
-    let reusable = head_seal::recorded(db, project, branch)
-        .await?
-        .into_iter()
-        .find(|seal| {
-            Some(seal.sealed_head.as_str()) == on_origin
-                && seal.source_head == source
-                && seal.base_commit == prospect.prepared.base_commit
-                && seal.tree == tree
-        });
-    if let Some(seal) = reusable {
-        return Ok(seal.sealed_head);
-    }
-    let sealed = if merges {
+    let mut sealed = if plain {
+        source.to_string()
+    } else if merges {
         prospect.merge.commit_id.clone()
     } else {
         let edits = prospect
@@ -590,6 +652,17 @@ async fn sealed_head(
         }
         candidate.commit
     };
+    // WHY: a lost merge pinned to a retired head could land if the pull request took it back.
+    let mut retires_head = None;
+    if head_seal::is_retired(&seals, &sealed) {
+        let fresh = cairn_core_base::jj::write_empty_child(
+            &store.jj,
+            &store.path,
+            &sealed,
+            "Merge again after an unconfirmed merge",
+        )?;
+        retires_head = Some(std::mem::replace(&mut sealed, fresh));
+    }
     head_seal::record(
         db,
         project,
@@ -599,6 +672,7 @@ async fn sealed_head(
             source_head: source.to_string(),
             base_commit: prospect.prepared.base_commit.clone(),
             tree: tree.to_string(),
+            retires_head,
         },
     )
     .await?;
@@ -823,6 +897,15 @@ pub(super) async fn land(
     let commit = match merged {
         Merged::Ours(commit) => commit,
         Merged::Not(publish) => {
+            let unknown = match &publish {
+                Publish::Unknown(error) => Some(super::lost_merge::unknown_merge(
+                    source,
+                    target,
+                    pull_request.number,
+                    error,
+                )),
+                _ => None,
+            };
             let Ok(settled) = publish.unaccepted(source, target, validated) else {
                 unreachable!("an unmerged answer is never an acceptance")
             };
@@ -834,7 +917,7 @@ pub(super) async fn land(
             {
                 log::warn!("landing: the merge's outcome was not journaled: {error}");
             }
-            return settled.result;
+            return unknown.map_or(settled.result, Err);
         }
         Merged::Outside(why) => {
             unpin_landing(repo_path, journal.attempt_id);

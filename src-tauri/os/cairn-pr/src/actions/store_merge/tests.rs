@@ -1598,6 +1598,7 @@ async fn a_remote_landing_into_a_checked_out_non_default_branch_succeeds() {
 
 mod github_landing;
 mod identifier_repair;
+mod lost_merge;
 mod operator_save_tests;
 mod pin_bump_base;
 mod request_landing;

@@ -10,7 +10,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("migrations/0001_first.sql", "-- first\n"),
 ];
 
-async fn land(fx: &MergeFixture, ctx: &MergeMrContext) -> Result<String, String> {
+pub(super) async fn land(fx: &MergeFixture, ctx: &MergeMrContext) -> Result<String, String> {
     let attempt = format!("attempt-{}", fx.forge.merges().len());
     crate::actions::default_landing::land_on_default(
         &fx.orch,
@@ -28,11 +28,11 @@ async fn land(fx: &MergeFixture, ctx: &MergeMrContext) -> Result<String, String>
     .map_err(String::from)
 }
 
-fn origin(fx: &MergeFixture, rev: &str) -> String {
+pub(super) fn origin(fx: &MergeFixture, rev: &str) -> String {
     git_stdout(&fx.origin_path, &["rev-parse", rev])
 }
 
-fn bookmark(fx: &MergeFixture, name: &str) -> String {
+pub(super) fn bookmark(fx: &MergeFixture, name: &str) -> String {
     cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, name).unwrap()
 }
 

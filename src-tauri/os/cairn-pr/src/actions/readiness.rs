@@ -393,6 +393,18 @@ pub async fn landing_readiness(
             }),
         })
     };
+    if cairn_core_base::merge_requests::landing_journal::current_pending_publications(
+        &db,
+        &merge_context.mr.mr_id,
+    )
+    .await
+    .is_ok_and(|pending| !pending.is_empty())
+    {
+        readiness.notes.push(
+            "Whether an earlier merge landed is not known yet; merging settles that first"
+                .to_string(),
+        );
+    }
     if let Some(issue_id) = merge_context.issue_id.as_deref() {
         match active_command_note(&db, &orch.db.local, issue_id, source).await {
             Ok(note) => readiness.notes.extend(note),

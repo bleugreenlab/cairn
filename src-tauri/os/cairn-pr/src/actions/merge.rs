@@ -491,6 +491,11 @@ async fn merge_pr_for_job_measured(
         &merge_context.source_branch,
         &merge_context.target_branch,
     );
+    if let Some(landed) =
+        super::lost_merge::settle_earlier_merge(orch, &db, &merge_context.mr.mr_id).await?
+    {
+        return Ok(landed);
+    }
     use cairn_core::internal::orchestrator::base_advance::regenerate;
     let (project_id, source) = (&merge_context.project_id, &merge_context.source_branch);
     let barrier =
@@ -549,6 +554,15 @@ async fn merge_pr_for_job_measured(
         &merge_context.mr.job_id,
     )
     .await;
+    if result.is_err() {
+        super::lost_merge::recover_when_the_answer_is_overdue(
+            orch,
+            &db,
+            &merge_context.mr.mr_id,
+            job_id,
+        )
+        .await;
+    }
     if result.is_ok() {
         for notice in notes.iter().filter_map(|note| note.operator.as_deref()) {
             tell_operator(notice);

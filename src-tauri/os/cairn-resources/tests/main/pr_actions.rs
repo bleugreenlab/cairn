@@ -6,7 +6,9 @@ use cairn_core_base::services::{GitClient, RealGitClient};
 use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_pr::actions;
-use cairn_pr::actions::github_fake::{protect_main, Forge};
+use cairn_pr::actions::github_fake::{
+    age_merge_attempts, git_that_releases_pins, protect_main, Answer, Forge,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -897,15 +899,29 @@ async fn remote_default_branch_merge() {
     let (task, queued) = attach_merge_live_work(&db, &project, &issue, &job).await;
 
     let forge = Forge::new(&origin, 5);
-    let (cfg, orch) = orchestrator_with_http_and_git(db, forge.clone(), MockGitClient::new()).await;
+    let (cfg, orch) =
+        orchestrator_with_http_and_git(db, forge.clone(), git_that_releases_pins()).await;
     let config_dir = cfg.path().join("config");
     provision_jj_merge(&config_dir, repo.path());
     open_on_github(&bin, &config_dir, repo.path(), &forge, &origin);
     let base_before = jj_default_base_commit(&bin, &config_dir, repo.path(), "main");
 
+    forge.answer(Answer::Refuse(500, ""));
+    let unknown = actions::merge_pr_for_job(&orch, &job, None, None, None)
+        .await
+        .unwrap_err();
+    assert!(unknown.contains("unknown outcome"), "{unknown}");
+    let waiting = actions::merge_pr_for_job(&orch, &job, None, None, None)
+        .await
+        .expect_err("a second merge waits for the first one's outcome");
+    assert_eq!(forge.merges().len(), 1, "{waiting}");
+    age_merge_attempts(&orch.db.local, 120).await;
     actions::merge_pr_for_job(&orch, &job, None, None, None)
         .await
         .expect("live work must not refuse a GitHub-backed public landing");
+    let sent = forge.merges();
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0]["sha"], sent[1]["sha"], "the lost head is retired");
     assert_merge_live_work_settled(&orch.db.local, &job, &task, &queued).await;
     assert_eq!(mr_status(&orch.db.local, &mr).await, "merged");
     assert_eq!(issue_status(&orch.db.local, &issue).await, "merged");

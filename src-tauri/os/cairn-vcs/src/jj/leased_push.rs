@@ -658,6 +658,82 @@ pub fn push_sealed_head_unrecorded(
     )
 }
 
+pub fn write_empty_child(
+    jj: &JjEnv,
+    store: &Path,
+    parent: &str,
+    message: &str,
+) -> Result<String, String> {
+    let repo = backing_checkout(store)?;
+    let tree = format!("{parent}^{{tree}}");
+    let commit = jj.command_output(
+        cairn_platform::env::git()
+            .args(["commit-tree", &tree, "-p", parent, "-m", message])
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", crate::MANAGED_IDENTITY_NAME)
+            .env("GIT_AUTHOR_EMAIL", crate::MANAGED_IDENTITY_EMAIL)
+            .env("GIT_COMMITTER_NAME", crate::MANAGED_IDENTITY_NAME)
+            .env("GIT_COMMITTER_EMAIL", crate::MANAGED_IDENTITY_EMAIL),
+        JJ_DEFAULT_TIMEOUT,
+        "git commit-tree (empty child)",
+    )?;
+    if !commit.status.success() {
+        return Err(format!(
+            "write an empty commit on {parent}: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&commit.stdout).trim().to_string())
+}
+
+// WHY: the store's bookmark may already be past the lost head, and its work must not reach the pull
+// request while the lost merge can still land, so only the empty child of that head is sent.
+pub fn push_retiring_head_unrecorded(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    lost: &str,
+    retiring: &str,
+    local: &str,
+) -> Result<AcceptedHeads, LeasedPushError> {
+    let shape =
+        super::git_commit_shape(jj, store, retiring).map_err(LeasedPushError::Precondition)?;
+    let lost_shape =
+        super::git_commit_shape(jj, store, lost).map_err(LeasedPushError::Precondition)?;
+    if shape.parents != [lost] || shape.tree != lost_shape.tree {
+        return Err(LeasedPushError::Precondition(format!(
+            "{retiring} is not an empty commit on {lost}"
+        )));
+    }
+    send_leased(
+        jj,
+        store,
+        &[(
+            LeasedRefUpdate {
+                branch: branch.to_string(),
+                expected_old: Some(lost.to_string()),
+                new: Some(retiring.to_string()),
+                role: LeasedRefRole::Source,
+            },
+            LocalExpectation::At(local.to_string()),
+        )],
+        None,
+    )
+}
+
+pub fn squash_tree(
+    jj: &JjEnv,
+    store: &Path,
+    onto: &str,
+    head: &str,
+) -> Result<Option<String>, String> {
+    let repo = backing_checkout(store)?;
+    Ok(match git_merge_tree(jj, &repo, onto, head, "squash")? {
+        MergeTree::Clean(tree) => Some(tree),
+        MergeTree::Conflicted(_) => None,
+    })
+}
+
 pub fn retire_remote_branch_unrecorded(
     jj: &JjEnv,
     store: &Path,

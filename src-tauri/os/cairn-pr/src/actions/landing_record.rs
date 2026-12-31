@@ -2,20 +2,21 @@ use super::human_approval::{
     history_step, history_too_long, unmoved_target, HistoryStep, InFlight, LandedShape,
     LandingEvidence,
 };
+use super::lost_merge::{pull_request_evidence, unlanded_head};
 use super::merge::{journal_merge_attempt_event, JournalEntry, MergeAttemptJournal};
 #[cfg(test)]
 use super::resolution::resolve_pr_node_landed;
 use super::resolution::{Landed, PrResolutionAttribution};
 use cairn_core::github::api;
 use cairn_core::github::credentials::{get_owner_repo, get_owner_repo_for_pr};
-use cairn_core::internal::orchestrator::landing::pull_request::{
-    adopt_recovered_merge, attribute_pull_request_merge, PullRequestMerge,
-};
+use cairn_core::internal::orchestrator::landing::pull_request::adopt_recovered_merge;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::landing::OperatorRequestSubject;
+#[cfg(test)]
+use cairn_core_base::landing::PullRequestPublication;
 #[cfg(test)]
 use cairn_core_base::landing::{parse_intent, PublicationDetail};
-use cairn_core_base::landing::{OperatorRequestSubject, PullRequestPublication};
 pub(crate) use cairn_core_base::landing::{Publication, PublicationShape};
 use cairn_core_base::merge_requests::context::resolve_mr_context_for_job;
 #[cfg(test)]
@@ -246,35 +247,6 @@ async fn remote_publication_evidence(
             .await
         }
     }
-}
-
-async fn pull_request_evidence(
-    orch: &Orchestrator,
-    repo_path: &str,
-    merge: &PullRequestPublication,
-    target: &str,
-) -> LandingEvidence {
-    let read = async {
-        let commit = match attribute_pull_request_merge(orch, repo_path, merge, target).await? {
-            PullRequestMerge::Ours(commit) => commit,
-            PullRequestMerge::NotOurs(reason) => {
-                return Ok(LandingEvidence::DefinitelyNotLanded(reason))
-            }
-            PullRequestMerge::Unmerged(reason) => return Ok(LandingEvidence::Unknown(reason)),
-        };
-        let (owner, repo) = get_owner_repo_for_pr(&merge.url, repo_path)?;
-        let auth = installation_authority(&orch.db.local, &owner).await?;
-        let http = &*orch.services.http;
-        let shape = api::fetch_commit_shape(http, &auth, &owner, &repo, &commit).await?;
-        Ok::<_, String>(LandingEvidence::Landed {
-            commit,
-            shape: LandedShape {
-                parents: shape.parents,
-                tree: shape.tree,
-            },
-        })
-    };
-    read.await.unwrap_or_else(LandingEvidence::Unknown)
 }
 
 fn publication_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
@@ -538,7 +510,7 @@ async fn settle_publication(
         ));
     }
     let evidence = if let Some(merge) = &pending.pull_request {
-        pull_request_evidence(orch, &repo_path, merge, &publication.target_branch).await
+        pull_request_evidence(orch, db, &repo_path, pending, merge).await
     } else if pending.local {
         local_publication_evidence(orch, &repo_path, publication).await
     } else {
@@ -594,6 +566,7 @@ async fn settle_publication(
                     "publication's owner now has a different merge request".to_string(),
                 ));
             }
+            let newer = unlanded_head(&store, publication, &commit)?;
             repoint_reserved_children(orch, db, &context, &store).await?;
             super::resolution::resolve_recovered_landing(
                 orch,
@@ -622,6 +595,22 @@ async fn settle_publication(
             .await?;
             release_landing_pin(orch, &repo_path, &pending.attempt_id);
             settle_github_best_effort(orch, &pending.job_id).await;
+            if let (Some(newer), Some(issue)) = (newer, context.issue_id.as_deref()) {
+                let content = format!(
+                    "The merge that landed as {} holds `{}` at {}. The branch has since moved to \
+                     {}, and anything added after the merged head is not on `{}`. The branch is \
+                     kept, so that work needs a new pull request.",
+                    short(&commit),
+                    publication.source_branch,
+                    short(&publication.source_before),
+                    short(&newer),
+                    publication.target_branch,
+                );
+                cairn_core::internal::orchestrator::landing::record::comment_on_issue(
+                    orch, db, issue, &content,
+                )
+                .await;
+            }
             Ok(LandingRecovery::Recorded(commit))
         }
         LandingEvidence::DefinitelyNotLanded(reason) => {
@@ -2107,13 +2096,13 @@ mod tests {
         assert_eq!(fx.issue().await, "active");
         assert!(matches!(
             publication_authority_in(&fx.db, fx.job, None, Some("feature")).await,
-            PublicationAuthority::Retired(_)
+            PublicationAuthority::Unsettled(_)
         ));
         assert!(reconcile_pending_landings(&orch).await.is_empty());
         assert_eq!(fx.journal_states().await, ["executing"]);
         assert!(matches!(
             publication_authority_in(&fx.db, fx.job, None, Some("feature")).await,
-            PublicationAuthority::Retired(_)
+            PublicationAuthority::Unsettled(_)
         ));
         fx.db
             .execute_script("DROP TRIGGER fail_landing_record;".to_string())
@@ -2910,6 +2899,7 @@ mod tests {
     #[tokio::test]
     async fn a_github_merge_is_recovered_from_its_pull_request() {
         let (head, commit) = (sha('5'), sha('c'));
+        let (retiring, newer) = (sha('6'), sha('7'));
         let app = Some("cairn-test[bot]");
         for (name, merged_event, state, merged, shown, by, landed) in [
             ("ours", false, "closed", true, &head, app, Some(true)),
@@ -2946,6 +2936,24 @@ mod tests {
             ("closed", false, "closed", false, &head, None, Some(false)),
             ("moved", false, "open", false, &commit, None, Some(false)),
             ("open", false, "open", false, &head, None, None),
+            (
+                "retired-merge",
+                false,
+                "closed",
+                true,
+                &retiring,
+                app,
+                Some(true),
+            ),
+            (
+                "newer-merge",
+                false,
+                "closed",
+                true,
+                &newer,
+                app,
+                Some(false),
+            ),
         ] {
             let fx = fixture(&format!("github-recovery-{name}.db")).await;
             let stored = !name.starts_with("un");
@@ -2978,7 +2986,27 @@ mod tests {
                 head: head.clone(),
                 merged,
             };
-            journal_pull_request_publication(&fx.db, &journal, &publication(), merge(false), None)
+            let by_merge_commit = name.ends_with("-merge");
+            let mut intent = publication();
+            if by_merge_commit {
+                intent.shape = PublicationShape::Merge;
+                intent.merge_parent = Some(sha('8'));
+                fx.db
+                    .execute(
+                        "INSERT INTO landing_head_seals
+                           (project_id, branch, sealed_head, source_head, base_commit, tree,
+                            sealed_at, retires_head)
+                         VALUES ('proj-gh', 'feature', ?1, ?2, 'b', 't', 1, ?2)",
+                        params![retiring.as_str(), head.as_str()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut parents = vec![serde_json::json!({"sha": "t".repeat(40)})];
+            if by_merge_commit {
+                parents.push(serde_json::json!({"sha": shown}));
+            }
+            journal_pull_request_publication(&fx.db, &journal, &intent, merge(false), None)
                 .await
                 .unwrap();
             if merged_event {
@@ -3000,7 +3028,7 @@ mod tests {
                 .respond_to(
                     &format!("/commits/{commit}"),
                     json(200, serde_json::json!({
-                        "parents": [{"sha": "t".repeat(40)}],
+                        "parents": parents,
                         "commit": {"tree": {"sha": "e".repeat(40)}}
                     })),
                 )

@@ -278,6 +278,11 @@ pub async fn publish_managed_branch_head_typed(
             .await;
         return Ok(None);
     }
+    if let Some(head) = published_as_retiring_head(&owner, store, branch).await? {
+        crate::runs::batches::held::settle_unpublished(&orch.db.local, &owner.project_id, branch)
+            .await;
+        return Ok(Some(head));
+    }
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let publisher = Publisher {
         orch,
@@ -300,6 +305,31 @@ pub async fn publish_managed_branch_head_typed(
     )
     .await;
     Ok(Some(published))
+}
+
+// WHY: pushing the branch's own head over the empty commit that retired it would let the lost merge
+// land again.
+async fn published_as_retiring_head(
+    owner: &BranchOwner,
+    store: &Path,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let state = local_branch_state(store, branch).await?;
+    let (Some(head), Some(origin)) = (state.bookmark, state.origin) else {
+        return Ok(None);
+    };
+    if head == origin {
+        return Ok(None);
+    }
+    let seals =
+        crate::orchestrator::landing::head_seal::recorded(&owner.db, &owner.project_id, branch)
+            .await?;
+    Ok(seals
+        .iter()
+        .any(|seal| {
+            seal.sealed_head == origin && seal.source_head == head && seal.retires_head.is_some()
+        })
+        .then_some(head))
 }
 
 pub(crate) async fn publish_carried_branch(
@@ -352,6 +382,7 @@ pub async fn publish_released_branch(
             log::info!("hold release of `{branch}` publishes nothing: {reason}");
             return Ok(());
         }
+        PublicationAuthority::Unsettled(unsettled) => return Err(unsettled.to_string()),
         PublicationAuthority::Unknown(error) => return Err(error),
     }
     let state = local_branch_state(store, branch).await?;

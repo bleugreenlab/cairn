@@ -3,6 +3,7 @@ pub mod checkout;
 pub mod config_preflight;
 pub mod file_history;
 pub mod head_seal;
+pub mod lost_merge;
 pub mod pull_request;
 pub mod record;
 #[cfg(any(test, feature = "test-utils"))]

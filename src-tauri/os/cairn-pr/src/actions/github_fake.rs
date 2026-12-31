@@ -30,6 +30,16 @@ struct State {
     unreadable: bool,
     retargeted: Option<&'static str>,
     after_merge: Option<Box<dyn Fn() + Send>>,
+    reads: usize,
+    around_reads: Vec<(Moment, ReadHook)>,
+}
+
+type ReadHook = Box<dyn FnOnce(&Forge) + Send>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    BeforeRead(usize),
+    AfterRead(usize),
 }
 
 impl State {
@@ -98,6 +108,54 @@ impl Forge {
         self.perform(&mut state, &body, APP)
     }
 
+    pub fn deliver_lost_merge(&self) -> Result<String, &'static str> {
+        let mut state = self.state.lock().unwrap();
+        let body = state.merges.last().unwrap().clone();
+        if state.merged.is_some() || body["sha"] != self.rev(&state.source) {
+            return Err("Head branch was modified");
+        }
+        Ok(self.perform(&mut state, &body, APP))
+    }
+
+    pub fn at(&self, moment: Moment, act: impl FnOnce(&Forge) + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        let reads = state.reads;
+        let moment = match moment {
+            Moment::BeforeRead(n) => Moment::BeforeRead(reads + n),
+            Moment::AfterRead(n) => Moment::AfterRead(reads + n),
+        };
+        state.around_reads.push((moment, Box::new(act)));
+    }
+
+    fn reached(&self, moment: Moment) {
+        let due = {
+            let mut state = self.state.lock().unwrap();
+            let hooks = std::mem::take(&mut state.around_reads);
+            let (due, later): (Vec<_>, Vec<_>) =
+                hooks.into_iter().partition(|(at, _)| *at == moment);
+            state.around_reads = later;
+            due
+        };
+        for (_, act) in due {
+            act(self);
+        }
+    }
+
+    fn read_around(&self, url: &str) -> Result<HttpResponse, HttpError> {
+        if !url.ends_with(&format!("/pulls/{}", self.number)) {
+            return self.read(url);
+        }
+        let nth = {
+            let mut state = self.state.lock().unwrap();
+            state.reads += 1;
+            state.reads
+        };
+        self.reached(Moment::BeforeRead(nth));
+        let reply = self.read(url);
+        self.reached(Moment::AfterRead(nth));
+        reply
+    }
+
     fn move_main(&self) {
         let base = self.rev("main");
         let mut args = vec!["-c", "user.name=O", "-c", "user.email=o@e.com"];
@@ -126,7 +184,8 @@ impl Forge {
 
     // WHY: writing the bare repository's ref directly skips its hooks, as GitHub's own merge does.
     fn perform(&self, state: &mut State, body: &serde_json::Value, by: &str) -> String {
-        let (base, head) = (self.rev(state.base()), self.rev(&state.source));
+        let (base, shown) = (self.rev(state.base()), self.rev(&state.source));
+        let head = body["sha"].as_str().unwrap().to_string();
         let tree = git_stdout(&self.origin, &["merge-tree", "--write-tree", &base, &head]);
         let title = body["commit_title"].as_str().unwrap();
         let mut args = vec![
@@ -143,7 +202,7 @@ impl Forge {
         let commit = git_stdout(&self.origin, &args);
         let target = format!("refs/heads/{}", state.base());
         git(&self.origin, &["update-ref", &target, &commit]);
-        state.merged = Some((commit.clone(), head, by.to_string()));
+        state.merged = Some((commit.clone(), shown, by.to_string()));
         if let Some(act) = &state.after_merge {
             act();
         }
@@ -272,7 +331,7 @@ impl Forge {
 
 impl HttpClient for Forge {
     fn get(&self, url: &str, _: HeaderMap) -> Reply<'_> {
-        let reply = self.read(url);
+        let reply = self.read_around(url);
         Box::pin(async move { reply })
     }
     fn post(&self, url: &str, _: serde_json::Value, _: HeaderMap) -> Reply<'_> {
@@ -315,4 +374,27 @@ pub fn protect_main(origin: &Path) {
 
 pub fn unprotect_main(origin: &Path) -> bool {
     std::fs::remove_file(origin.join("hooks").join("update")).is_ok()
+}
+
+pub async fn age_merge_attempts(db: &cairn_core_base::storage::LocalDb, seconds: i64) {
+    db.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_attempt_events_immutable;
+         UPDATE merge_attempt_events SET created_at = created_at - {seconds};"
+    ))
+    .await
+    .unwrap();
+}
+
+pub fn git_that_releases_pins() -> cairn_core_base::services::testing::MockGitClient {
+    let mut git = cairn_core_base::services::testing::MockGitClient::new();
+    git.expect_run()
+        .withf(|_, args| args.starts_with(&["update-ref".to_string(), "-d".to_string()]))
+        .returning(|_, _| {
+            Ok(cairn_core_base::services::GitOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+    git
 }

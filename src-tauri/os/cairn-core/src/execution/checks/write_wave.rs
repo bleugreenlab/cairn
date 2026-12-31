@@ -1670,6 +1670,9 @@ pub async fn fold_fixer_delta(
                 "Checks: ✗ write-check fold (job retired before the fold's outcome was recorded; not determined. {reason})"
             )));
         }
+        crate::runs::branch::PublicationAuthority::Unsettled(unsettled) => {
+            return Err(FixerFoldFailure::Retryable(unsettled.to_string()));
+        }
         crate::runs::branch::PublicationAuthority::Unknown(reason) => {
             return Err(FixerFoldFailure::Retryable(reason));
         }

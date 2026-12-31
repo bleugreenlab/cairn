@@ -570,6 +570,9 @@ pub enum PreparationRefusal {
     },
     AlreadyPublished,
     RetiredCheckTarget(Box<crate::runs::branch::BranchRetired>),
+    UnsettledCheckTarget {
+        branch: String,
+    },
     AmbiguousOwnership {
         branch: String,
         commit: String,
@@ -603,6 +606,7 @@ impl PreparationRefusal {
             Self::Moved { .. } => "moved",
             Self::AlreadyPublished => "already published",
             Self::RetiredCheckTarget(_) => "retired check target",
+            Self::UnsettledCheckTarget { .. } => "unsettled check target",
             Self::AmbiguousOwnership { .. } => "ambiguous ownership",
             Self::Fenced { .. } => "fenced",
             Self::Repository(_) => "repository error",
@@ -682,6 +686,11 @@ impl std::fmt::Display for PreparationRefusal {
                 "branch `{}` is retired ({}); check preparation left its head unchanged",
                 target.branch,
                 target.cause.as_str()
+            ),
+            Self::UnsettledCheckTarget { branch } => write!(
+                f,
+                "a merge of `{branch}` has no recorded outcome yet; check preparation left its head \
+                 unchanged"
             ),
             Self::Cooldown {
                 fingerprint,
@@ -4417,6 +4426,9 @@ impl Context<'_> {
             PublicationAuthority::Retired(target) => {
                 Err(PreparationRefusal::RetiredCheckTarget(Box::new(target)))
             }
+            PublicationAuthority::Unsettled(_) => Err(PreparationRefusal::UnsettledCheckTarget {
+                branch: branch.clone(),
+            }),
             PublicationAuthority::Unknown(error) => Err(PreparationRefusal::Repository(error)),
         }
     }

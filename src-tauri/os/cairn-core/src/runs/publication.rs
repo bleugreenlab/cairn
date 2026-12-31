@@ -2027,6 +2027,9 @@ async fn recover_prior_publication(
             branch::PublicationAuthority::Retired(retired) => {
                 return Err(PublishFailure::Retired(retired))
             }
+            branch::PublicationAuthority::Unsettled(unsettled) => {
+                return Err(PublishFailure::Failed(unsettled.to_string()))
+            }
             branch::PublicationAuthority::Unknown(error) => {
                 return Err(PublishFailure::Failed(format!(
                     "could not confirm that this job may still publish to `{branch}`: {error}"

@@ -9,6 +9,7 @@ pub mod forge_wait;
 pub mod github_fake;
 mod human_approval;
 mod landing_record;
+mod lost_merge;
 mod merge;
 mod merge_lanes;
 pub(crate) use cairn_core_base::merge_requests::merge_metrics;

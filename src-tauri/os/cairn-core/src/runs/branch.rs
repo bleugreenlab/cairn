@@ -1327,7 +1327,9 @@ pub async fn capture_revision(
         let prepared = match preparation {
             Ok(prepared) => prepared,
             Err(
-                PreparationRefusal::RetiredCheckTarget(_) | PreparationRefusal::Unmanaged { .. },
+                PreparationRefusal::RetiredCheckTarget(_)
+                | PreparationRefusal::UnsettledCheckTarget { .. }
+                | PreparationRefusal::Unmanaged { .. },
             ) if check_request => {
                 let commit_id = off_frame(|| cairn_vcs::resolve_coordinate(&store, &branch))
                     .await
@@ -1457,10 +1459,89 @@ impl std::fmt::Display for BranchRetired {
     }
 }
 
+pub(crate) const MERGE_UNSETTLED: &str = "merge_unsettled";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsettledMerge {
+    InProgress,
+    AnswerLost { blocked: Option<String> },
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchUnsettled {
+    pub branch: String,
+    pub merge: UnsettledMerge,
+}
+
+impl std::fmt::Display for BranchUnsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let branch = &self.branch;
+        let lead = |f: &mut std::fmt::Formatter<'_>, why: &str| {
+            write!(
+                f,
+                "{MERGE_UNSETTLED}: branch `{branch}` takes no commits right now, because {why}. \
+                 Nothing was committed and the branch did not move. "
+            )
+        };
+        match &self.merge {
+            UnsettledMerge::InProgress => {
+                lead(f, "a merge of it is being sent or recorded")?;
+                f.write_str(
+                    "If that merge does not land, the branch takes commits again: send the same \
+                     commit again in a minute or two.",
+                )
+            }
+            UnsettledMerge::AnswerLost { blocked: None } => {
+                lead(
+                    f,
+                    "GitHub never confirmed a merge of its pull request, so whether it landed is \
+                     not known",
+                )?;
+                f.write_str(
+                    "Cairn is settling it: about a minute after the lost answer it replaces the \
+                     pull request's head with an empty commit, so that merge can no longer land, \
+                     and reads GitHub. Send the same commit again in two minutes. If the merge \
+                     did not land, the commit is taken.",
+                )
+            }
+            UnsettledMerge::AnswerLost {
+                blocked: Some(error),
+            } => {
+                lead(
+                    f,
+                    "GitHub never confirmed a merge of its pull request, so whether it landed is \
+                     not known",
+                )?;
+                write!(
+                    f,
+                    "{}. Tell the operator that, and send the same commit again once it is done.",
+                    cairn_core_base::merge_requests::landing_policy::retirement_blocked(
+                        branch, error
+                    )
+                )
+            }
+            UnsettledMerge::OutcomeUnknown => {
+                lead(
+                    f,
+                    "a merge of it was pushed and origin's answer was lost, so whether it landed \
+                     is not known",
+                )?;
+                f.write_str(
+                    "Cairn settles it once it can read origin's target branch, every ten minutes \
+                     and on each refresh of the pull request. Send the same commit again after \
+                     that.",
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationAuthority {
     Authorized,
     Retired(BranchRetired),
+    Unsettled(BranchUnsettled),
     Unknown(String),
 }
 
@@ -1489,17 +1570,6 @@ pub async fn publication_authority_in(
                             WHERE mr.project_id = j.project_id AND mr.issue_id = j.issue_id
                               AND mr.status = 'merged'
                               AND mr.issue_resolution_generation = i.resolution_generation)
-                    OR EXISTS(SELECT 1 FROM merge_attempt_events e
-                         JOIN merge_requests mr ON mr.id = e.merge_request_id
-                        WHERE mr.project_id = j.project_id AND mr.issue_id = j.issue_id
-                          AND e.state = 'executing'
-                          AND e.detail LIKE '{\"publication\":%'
-                          AND COALESCE(json_extract(e.detail, '$.issueGeneration'), 0)
-                              = i.resolution_generation
-                          AND (SELECT l.state FROM merge_attempt_events l
-                                WHERE l.attempt_id = e.attempt_id
-                                ORDER BY l.sequence DESC LIMIT 1)
-                              IN ('executing', 'indeterminate'))
                FROM jobs j
                JOIN projects p ON p.id = j.project_id
                LEFT JOIN issues i ON i.id = j.issue_id
@@ -1566,7 +1636,54 @@ pub async fn publication_authority_in(
             cause,
         });
     }
-    PublicationAuthority::Authorized
+    match unsettled_merge(db, job_id).await {
+        Ok(None) => PublicationAuthority::Authorized,
+        Ok(Some(merge)) => PublicationAuthority::Unsettled(BranchUnsettled { branch, merge }),
+        Err(error) => PublicationAuthority::Unknown(error),
+    }
+}
+
+async fn unsettled_merge(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+) -> Result<Option<UnsettledMerge>, String> {
+    let found = db
+        .query_opt(
+            "SELECT (SELECT l.state FROM merge_attempt_events l
+                      WHERE l.attempt_id = e.attempt_id ORDER BY l.sequence DESC LIMIT 1),
+                    json_extract(e.detail, '$.pullRequest.head'),
+                    (SELECT s.retire_error FROM landing_head_seals s
+                      WHERE s.project_id = mr.project_id AND s.branch = mr.source_branch
+                        AND s.retires_head = json_extract(e.detail, '$.pullRequest.head')
+                        AND s.retire_error IS NOT NULL
+                      ORDER BY s.sealed_at DESC LIMIT 1)
+               FROM jobs j
+               JOIN issues i ON i.id = j.issue_id
+               JOIN merge_requests mr ON mr.project_id = j.project_id AND mr.issue_id = j.issue_id
+               JOIN merge_attempt_events e ON e.merge_request_id = mr.id
+              WHERE j.id = ?1
+                AND e.state = 'executing'
+                AND e.detail LIKE '{\"publication\":%'
+                AND COALESCE(json_extract(e.detail, '$.issueGeneration'), 0)
+                    = i.resolution_generation
+                AND (SELECT l.state FROM merge_attempt_events l
+                      WHERE l.attempt_id = e.attempt_id
+                      ORDER BY l.sequence DESC LIMIT 1)
+                    IN ('executing', 'indeterminate')
+              ORDER BY e.created_at DESC LIMIT 1",
+            params![job_id.to_string()],
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(
+        found.map(|(state, head, blocked)| match (state.as_str(), head) {
+            (_, Some(_)) if blocked.is_some() => UnsettledMerge::AnswerLost { blocked },
+            ("executing", _) => UnsettledMerge::InProgress,
+            (_, Some(_)) => UnsettledMerge::AnswerLost { blocked: None },
+            (_, None) => UnsettledMerge::OutcomeUnknown,
+        }),
+    )
 }
 
 pub(crate) async fn unattributed_held_authority(

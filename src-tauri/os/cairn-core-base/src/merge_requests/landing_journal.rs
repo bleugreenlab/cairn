@@ -34,6 +34,8 @@ pub struct PendingPublication {
     pub source_ref: String,
     pub policy_json: String,
     pub next_sequence: i64,
+    pub journaled_at: i64,
+    pub answered: bool,
     pub publication: Publication,
     pub local: bool,
     pub generation: Option<i64>,
@@ -63,7 +65,8 @@ pub async fn pending_publications(
     let rows = db
         .query_all(
             "SELECT e.attempt_id, e.project_id, e.merge_request_id, e.job_id, e.target_ref,
-                    e.source_ref, e.policy_json, e.sequence,
+                    e.source_ref, e.policy_json, e.sequence, e.created_at,
+                    e.state = 'indeterminate',
                     (SELECT i.detail FROM merge_attempt_events i
                       WHERE i.attempt_id = e.attempt_id AND i.state = 'executing'
                         AND i.detail LIKE '{\"publication\":%'
@@ -87,7 +90,8 @@ pub async fn pending_publications(
                     row.text(5)?,
                     row.text(6)?,
                     row.i64(7)?,
-                    row.opt_text(8)?,
+                    (row.i64(8)?, row.i64(9)? != 0),
+                    row.opt_text(10)?,
                 ))
             },
         )
@@ -105,6 +109,7 @@ pub async fn pending_publications(
                 source_ref,
                 policy,
                 sequence,
+                (journaled_at, answered),
                 detail,
             )| {
                 let publication = detail.as_deref().and_then(parse_intent);
@@ -148,6 +153,8 @@ pub async fn pending_publications(
                     source_ref,
                     policy_json: policy,
                     next_sequence: sequence + 1,
+                    journaled_at,
+                    answered,
                     publication: publication?,
                 })
             },
@@ -165,6 +172,29 @@ pub async fn has_unsettled_landing(db: &LocalDb, mr_id: &str) -> bool {
             true
         }
     }
+}
+
+pub async fn current_pending_publications(
+    db: &LocalDb,
+    mr_id: &str,
+) -> Result<Vec<PendingPublication>, String> {
+    let generation = merge_request_generation(db, mr_id).await?;
+    let mut pending = pending_publications(db, Some(mr_id)).await?;
+    pending.retain(|publication| {
+        generation.is_none_or(|now| now == publication.generation.unwrap_or(0))
+    });
+    Ok(pending)
+}
+
+async fn merge_request_generation(db: &LocalDb, mr_id: &str) -> Result<Option<i64>, String> {
+    db.query_opt(
+        "SELECT i.resolution_generation FROM merge_requests m
+           JOIN issues i ON i.id = m.issue_id WHERE m.id = ?1",
+        params![mr_id.to_string()],
+        |row| row.i64(0),
+    )
+    .await
+    .map_err(|error| format!("landing generation is unreadable: {error}"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -509,15 +539,7 @@ async fn journal_publication_intent_at(
     };
     let generation = match attempt.merge_request_id {
         None => None,
-        Some(mr_id) => db
-            .query_opt(
-                "SELECT i.resolution_generation FROM merge_requests m
-               JOIN issues i ON i.id = m.issue_id WHERE m.id = ?1",
-                params![mr_id],
-                |row| row.i64(0),
-            )
-            .await
-            .map_err(|error| format!("landing generation is unreadable: {error}"))?,
+        Some(mr_id) => merge_request_generation(db, mr_id).await?,
     };
     // WHY: Recovery finds intents by their serialized prefix, so publication must be the first key.
     let detail = serde_json::to_string(&PublicationDetail {

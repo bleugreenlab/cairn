@@ -1574,6 +1574,9 @@ pub(super) async fn finalize_file_commit(
             cairn_core::internal::runs::branch::PublicationAuthority::Retired(retired) => {
                 Some(retired.to_string())
             }
+            cairn_core::internal::runs::branch::PublicationAuthority::Unsettled(unsettled) => {
+                Some(unsettled.to_string())
+            }
             cairn_core::internal::runs::branch::PublicationAuthority::Unknown(error) => {
                 Some(format!(
                     "Could not confirm that this session may still commit to `{}` ({error}); no \
