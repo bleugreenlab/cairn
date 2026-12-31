@@ -3136,6 +3136,8 @@ pub const SEGMENT_KIND_CAIRN: &str = "cairn";
 #[doc(hidden)]
 pub const SEGMENT_KIND_WORKSPACE: &str = "workspace";
 #[doc(hidden)]
+pub const SEGMENT_KIND_PREFERENCES: &str = "preferences";
+#[doc(hidden)]
 pub const SEGMENT_KIND_PROJECT: &str = "project";
 #[doc(hidden)]
 pub const SEGMENT_KIND_AGENT: &str = "agent";
@@ -3163,6 +3165,7 @@ impl PromptSegment {
 pub fn assemble_prompt_segments(
     cairn: &str,
     workspace: Option<&str>,
+    preferences: Option<&str>,
     project: Option<&str>,
     agent: Option<&str>,
     dynamic_tail: Option<&str>,
@@ -3186,6 +3189,16 @@ pub fn assemble_prompt_segments(
         segments.push(PromptSegment::new(
             SEGMENT_KIND_WORKSPACE,
             format!("{}## Workspace Instructions\n\n{}", lead!(), ws.trim()),
+        ));
+    }
+    if let Some(preferences) = preferences.filter(|content| !content.trim().is_empty()) {
+        segments.push(PromptSegment::new(
+            SEGMENT_KIND_PREFERENCES,
+            format!(
+                "{}## Project Preferences\n\n{}",
+                lead!(),
+                preferences.trim()
+            ),
         ));
     }
     if let Some(proj) = project.filter(|content| !content.trim().is_empty()) {
@@ -3230,6 +3243,7 @@ pub fn recorded_prompt_segments(data: &str) -> Option<Vec<PromptSegment>> {
         let kind = match span.get("kind")?.as_str()? {
             SEGMENT_KIND_CAIRN => SEGMENT_KIND_CAIRN,
             SEGMENT_KIND_WORKSPACE => SEGMENT_KIND_WORKSPACE,
+            SEGMENT_KIND_PREFERENCES => SEGMENT_KIND_PREFERENCES,
             SEGMENT_KIND_PROJECT => SEGMENT_KIND_PROJECT,
             SEGMENT_KIND_AGENT => SEGMENT_KIND_AGENT,
             SEGMENT_KIND_DYNAMIC => SEGMENT_KIND_DYNAMIC,
@@ -3261,6 +3275,7 @@ pub fn base_instructions_from_segments(segments: &[PromptSegment]) -> String {
         .filter(|s| {
             s.kind == SEGMENT_KIND_CAIRN
                 || s.kind == SEGMENT_KIND_WORKSPACE
+                || s.kind == SEGMENT_KIND_PREFERENCES
                 || s.kind == SEGMENT_KIND_PROJECT
         })
         .map(|s| s.text.as_str())
@@ -3747,10 +3762,17 @@ pub fn current_prompt(
             (None, true)
         }
     };
+    let preferences = run_db_blocking(|| {
+        crate::workspace::instructions::read_project_preferences(
+            orch,
+            db_context.project_id.as_deref(),
+        )
+    })?;
     Ok(CurrentPrompt {
         segments: assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(library.prompt_profile),
             crate::workspace::instructions::read_workspace_instructions().as_deref(),
+            preferences.as_deref(),
             project.as_deref(),
             Some(&format!("{ROLE_OPEN}{head}{ROLE_CLOSE}")),
             Some(ROLE_CLOSE),
@@ -4159,6 +4181,11 @@ pub fn start_agent_session(
         clear_native_goal: !constrain_output_natively && db_context.clear_native_goal,
         system_prompt_content,
         system_prompt_dynamic_tail,
+        project_preferences: crate::workspace::instructions::project_preferences_for_launch(
+            orch,
+            run_id,
+            db_context.project_id.as_deref(),
+        ),
         project_instructions: crate::workspace::instructions::project_instructions_for_launch(
             orch, run_id,
         ),

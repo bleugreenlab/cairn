@@ -723,6 +723,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "settings"] => Some(CairnResource::ProjectSettings {
             project: canonical_project(project),
         }),
+        [PROJECT_SCOPE, project, "preferences"] => Some(CairnResource::ProjectPreferences {
+            project: canonical_project(project),
+        }),
         [PROJECT_SCOPE, project, "terminal", slug, "output"] => {
             Some(CairnResource::ExecutionOutput {
                 owner: crate::OutputOwner::ProjectTerminal {

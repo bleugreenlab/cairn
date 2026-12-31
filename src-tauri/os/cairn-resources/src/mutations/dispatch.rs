@@ -37,6 +37,7 @@ mod packs;
 mod pages;
 mod posts;
 mod pr_actions;
+mod preferences;
 mod previews;
 mod progress;
 mod projects;
@@ -794,6 +795,20 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) = off_frame(|| {
         requests::dispatch(
+            orch,
+            request,
+            index,
+            item,
+            dry_run,
+            &resource,
+            &mut applied_data,
+        )
+    })
+    .await?
+    {
+        summary
+    } else if let Some(summary) = off_frame(|| {
+        preferences::dispatch(
             orch,
             request,
             index,

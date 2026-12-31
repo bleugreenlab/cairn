@@ -405,6 +405,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Records which written guidance supersedes an older tenet",
     ),
     fixed(
+        "save_project_preferences",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes text every agent in the project reads in its system prompt",
+    ),
+    fixed(
         "mark_headlines_seen",
         OperatorCredential,
         Evidence::Any,

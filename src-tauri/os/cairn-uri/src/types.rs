@@ -1751,6 +1751,10 @@ pub enum CairnResource {
     ProjectSettings {
         project: String,
     },
+    /// Project-scoped working norms every agent in the project reads.
+    ProjectPreferences {
+        project: String,
+    },
     /// Live local database read projection.
     Db,
     /// The rows of one table in the application database (read-only).
@@ -2007,6 +2011,7 @@ impl CairnResource {
             Self::SettingsSection { .. } => ResourceKind::SettingsSection,
             Self::Projects => ResourceKind::Projects,
             Self::ProjectSettings { .. } => ResourceKind::ProjectSettings,
+            Self::ProjectPreferences { .. } => ResourceKind::ProjectPreferences,
             Self::Project { .. } => ResourceKind::Project,
             Self::ProjectIssues { .. } => ResourceKind::ProjectIssues,
             Self::Posts => ResourceKind::Posts,

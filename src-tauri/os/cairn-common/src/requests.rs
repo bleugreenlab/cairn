@@ -29,9 +29,10 @@ pub enum RequestKind {
     Grant,
     CreateBucket,
     SettingsChange,
+    ProjectPreferences,
 }
 impl RequestKind {
-    pub const ALL: [RequestKind; 10] = [
+    pub const ALL: [RequestKind; 11] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
@@ -42,6 +43,7 @@ impl RequestKind {
         Self::Grant,
         Self::CreateBucket,
         Self::SettingsChange,
+        Self::ProjectPreferences,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -56,6 +58,7 @@ impl RequestKind {
             Self::Grant => "grant",
             Self::CreateBucket => "create_bucket",
             Self::SettingsChange => "settings_change",
+            Self::ProjectPreferences => "project_preferences",
         }
     }
 
@@ -68,7 +71,8 @@ impl RequestKind {
             Self::CreateThread
             | Self::SearchUpgrade
             | Self::CreateBucket
-            | Self::SettingsChange => VerificationLevel::OperatorCredential,
+            | Self::SettingsChange
+            | Self::ProjectPreferences => VerificationLevel::OperatorCredential,
             Self::Rebuild
             | Self::LiftDrain
             | Self::FencedCommand
@@ -601,6 +605,58 @@ impl CreateBucketAct {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateBucketFacts {
     pub act: CreateBucketAct,
+}
+
+pub const MAX_PROJECT_PREFERENCES_BYTES: usize = 4096;
+
+pub fn check_project_preferences_size(bytes: usize) -> Result<(), String> {
+    if bytes > MAX_PROJECT_PREFERENCES_BYTES {
+        return Err(format!(
+            "project preferences would be {bytes} bytes; the maximum is {MAX_PROJECT_PREFERENCES_BYTES} bytes, and they are never truncated"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectPreferencesAct {
+    pub project_id: String,
+    pub project_key: String,
+    pub thread_uri: String,
+    pub from_revision: i64,
+    pub from_body: String,
+    pub body: String,
+}
+
+impl ProjectPreferencesAct {
+    pub fn address_key(&self) -> String {
+        project_preferences_key(&self.project_id)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.project_id.trim().is_empty()
+            || self.project_key.trim().is_empty()
+            || self.thread_uri.trim().is_empty()
+            || self.from_revision < 0
+        {
+            return Err("a preferences act names its project, thread and base revision".into());
+        }
+        if self.body == self.from_body {
+            return Err("the project preferences already read exactly that".into());
+        }
+        check_project_preferences_size(self.body.len())
+    }
+}
+
+pub fn project_preferences_key(project_id: &str) -> String {
+    format!("project_preferences:{project_id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectPreferencesFacts {
+    pub act: ProjectPreferencesAct,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

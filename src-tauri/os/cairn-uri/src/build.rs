@@ -1486,6 +1486,10 @@ fn build_project_settings_uri(project: &str) -> String {
     format!("{}/settings", build_project_uri(project))
 }
 
+pub fn build_project_preferences_uri(project: &str) -> String {
+    format!("{}/preferences", build_project_uri(project))
+}
+
 impl CairnResource {
     pub fn to_uri(&self) -> String {
         match self {
@@ -2332,6 +2336,7 @@ impl CairnResource {
             Self::SettingsSection { section } => format!("{}/{section}", build_settings_uri()),
             Self::Projects => build_projects_uri(),
             Self::ProjectSettings { project } => build_project_settings_uri(project),
+            Self::ProjectPreferences { project } => build_project_preferences_uri(project),
         }
     }
 }

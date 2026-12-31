@@ -175,3 +175,39 @@ pub fn project_instructions_for_launch(
         }
     }
 }
+
+pub(crate) async fn read_project_preferences(
+    orch: &crate::orchestrator::Orchestrator,
+    project_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let saved = cairn_core_base::projects::preferences::by_id(&db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(saved
+        .map(|saved| saved.body)
+        .filter(|body| !body.trim().is_empty()))
+}
+
+#[doc(hidden)]
+pub fn project_preferences_for_launch(
+    orch: &crate::orchestrator::Orchestrator,
+    run_id: &str,
+    project_id: Option<&str>,
+) -> Option<String> {
+    match cairn_core_base::storage::run_db_blocking(|| read_project_preferences(orch, project_id)) {
+        Ok(found) => found,
+        Err(error) => {
+            log::warn!(
+                "run {}: launching without project preferences: {error}",
+                &run_id[..run_id.len().min(8)]
+            );
+            None
+        }
+    }
+}

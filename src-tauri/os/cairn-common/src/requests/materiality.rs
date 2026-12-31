@@ -103,10 +103,11 @@ pub enum FactField {
     SettingsOperatorEdit,
     SettingsFloor,
     SettingsRevision,
+    PreferencesAct,
 }
 
 impl FactField {
-    pub const ALL: [FactField; 67] = [
+    pub const ALL: [FactField; 68] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -174,6 +175,7 @@ impl FactField {
         FactField::SettingsOperatorEdit,
         FactField::SettingsFloor,
         FactField::SettingsRevision,
+        FactField::PreferencesAct,
     ];
 
     pub const fn class(self) -> Class {
@@ -183,7 +185,9 @@ impl FactField {
             FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct | GrantAct | BucketAct => {
                 Class::Frozen
             }
-            ContributionTarget | SettingsTarget | SettingsProposer => Class::Frozen,
+            ContributionTarget | SettingsTarget | SettingsProposer | PreferencesAct => {
+                Class::Frozen
+            }
             SettingsValue | SettingsFromDigest | SettingsSummary | SettingsOperatorEdit
             | SettingsFloor | SettingsRevision => Class::Material,
             SettingsRationale => Class::Immaterial,
@@ -287,6 +291,7 @@ impl FactField {
             SettingsOperatorEdit => "the operator edit",
             SettingsFloor => "the verification floor",
             SettingsRevision => "the draft revision",
+            PreferencesAct => "the proposed project preferences",
         }
     }
 }
@@ -502,7 +507,29 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         RequestKind::Grant => grant_document(w, document, &current.document),
         RequestKind::CreateBucket => bucket_document(w, document, &current.document),
         RequestKind::SettingsChange => settings_document(w, document, &current.document),
+        RequestKind::ProjectPreferences => preferences_document(w, document, &current.document),
     }
+}
+
+fn preferences_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (Ok(from), Ok(to)) = (
+        super::ProjectPreferencesFacts::deserialize(shown),
+        super::ProjectPreferencesFacts::deserialize(current),
+    ) else {
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
+        return;
+    };
+    w.typed(
+        FactField::PreferencesAct,
+        "document.act",
+        &from.act,
+        &to.act,
+    );
 }
 
 fn settings_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
@@ -1889,7 +1916,8 @@ mod tests {
             | SettingsProposer
             | SettingsOperatorEdit
             | SettingsFloor
-            | SettingsRevision => ordinal(field) < FactField::ALL.len(),
+            | SettingsRevision
+            | PreferencesAct => ordinal(field) < FactField::ALL.len(),
         }
     }
 

@@ -4975,6 +4975,18 @@ async fn render_resource_body(
                 read_project_settings(orch, &project).await
             }
         }).await?,
+        CairnResource::ProjectPreferences { project } => off_frame(|| async move {
+            if let Some(param) = params
+                .iter()
+                .find(|param| param.key != "format" || param.value != "json")
+            {
+                return Err(format!(
+                    "Project preferences take only format=json, not {}={}",
+                    param.key, param.value
+                ));
+            }
+            super::preferences::read(orch, &project, wants_json(&params)).await
+        }).await?,
         CairnResource::ProjectReferences { project } => off_frame(|| async move {
             if let Some(error) = reject_query_params("project references", &params) {
                 Err(error)

@@ -694,6 +694,8 @@ pub struct ClaudeOpenConfig {
     #[doc(hidden)]
     pub system_prompt_dynamic_tail: Option<String>,
     #[doc(hidden)]
+    pub project_preferences: Option<String>,
+    #[doc(hidden)]
     pub project_instructions: Option<String>,
 }
 
@@ -715,6 +717,7 @@ impl ClaudeOpenConfig {
             prompt_profile: config.prompt_profile,
             system_prompt_content: config.system_prompt_content.clone(),
             system_prompt_dynamic_tail: config.system_prompt_dynamic_tail.clone(),
+            project_preferences: config.project_preferences.clone(),
             project_instructions: config.project_instructions.clone(),
         }
     }
@@ -725,6 +728,7 @@ impl ClaudeOpenConfig {
         assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(self.prompt_profile),
             workspace_instructions.as_deref(),
+            self.project_preferences.as_deref(),
             self.project_instructions.as_deref(),
             self.system_prompt_content.as_deref(),
             self.system_prompt_dynamic_tail.as_deref(),

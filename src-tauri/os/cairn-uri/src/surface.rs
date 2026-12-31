@@ -417,10 +417,12 @@ impl CairnResource {
                 project: Some(project.clone()),
                 post: None,
             },
-            Self::ProjectSettings { project } => Surface::Settings {
-                project: Some(project.clone()),
-                section: None,
-            },
+            Self::ProjectSettings { project } | Self::ProjectPreferences { project } => {
+                Surface::Settings {
+                    project: Some(project.clone()),
+                    section: None,
+                }
+            }
             Self::ExecutionOutput { owner } => Surface::ExecutionOutput {
                 owner: owner.clone(),
                 uri: owner.uri(),

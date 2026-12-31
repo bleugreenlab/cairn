@@ -641,6 +641,7 @@ async fn open_time_provider_refused_arms_hold_after_prepared_turn_attachment() {
         opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
+        project_preferences: None,
         project_instructions: None,
         model: Some(cairn_core::models::Model::new("gemini-4-neon")),
         session_start: cairn_core::internal::backends::SessionStart::New {

@@ -155,6 +155,7 @@ impl CairnResource {
             | ProjectActions { project, .. }
             | ProjectAction { project, .. }
             | ProjectSettings { project, .. }
+            | ProjectPreferences { project, .. }
             | ProjectBrowserNetworkRequest { project, .. }
             | NodeBrowserNetworkRequest { project, .. }
             | TaskBrowserNetworkRequest { project, .. } => Some(project.as_str()),
@@ -173,7 +174,9 @@ impl CairnResource {
                 | OutputOwner::NodeCallItem { project, .. }
                 | OutputOwner::TaskCallItem { project, .. } => Some(project),
             },
-            Self::ProjectSettings { project } => Some(project),
+            Self::ProjectSettings { project } | Self::ProjectPreferences { project } => {
+                Some(project)
+            }
             Self::Settings | Self::SettingsSection { .. } | Self::Projects => None,
             Self::Project { project }
             | Self::ProjectImage { project, .. }
@@ -456,7 +459,8 @@ impl CairnResource {
             Self::Settings
             | Self::SettingsSection { .. }
             | Self::Projects
-            | Self::ProjectSettings { .. } => None,
+            | Self::ProjectSettings { .. }
+            | Self::ProjectPreferences { .. } => None,
             Self::Issue { number, .. }
             | Self::Node { number, .. }
             | Self::NodeChat { number, .. }

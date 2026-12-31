@@ -162,6 +162,8 @@ pub struct SessionConfig {
     pub system_prompt_content: Option<String>,
     #[doc(hidden)]
     pub system_prompt_dynamic_tail: Option<String>,
+    #[doc(hidden)]
+    pub project_preferences: Option<String>,
     // WHY: The process directory is a scratch residence, not the checkout for this run's coordinate.
     #[doc(hidden)]
     pub project_instructions: Option<String>,

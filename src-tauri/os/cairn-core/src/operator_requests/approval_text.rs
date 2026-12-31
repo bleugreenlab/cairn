@@ -1,6 +1,7 @@
 use cairn_common::remote_approval;
 use cairn_common::requests::{
-    ActorFacts, GrantFacts, RequestKind, SettingsChangeFacts, SettingsValueChangeKind,
+    ActorFacts, GrantFacts, ProjectPreferencesFacts, RequestKind, SettingsChangeFacts,
+    SettingsValueChangeKind,
 };
 use cairn_common::secret_slot::{prompt_reason, SecretSlotBinding, SecretSlotSpec};
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,18 @@ pub(super) fn request(kind: RequestKind, facts: &ActorFacts) -> Result<String, S
             }
             lines.extend(draft.consequences);
             lines.join("\n")
+        }
+        RequestKind::ProjectPreferences => {
+            let act = document::<ProjectPreferencesFacts>(facts)?.act;
+            let body = if act.body.is_empty() {
+                "(no preferences)"
+            } else {
+                &act.body
+            };
+            format!(
+                "Change agent preferences for {} to:\n\n{body}",
+                act.project_key
+            )
         }
         RequestKind::CreateThread | RequestKind::SearchUpgrade | RequestKind::CreateBucket => {
             format!("Accept {}\n\n{}", kind.as_str(), pretty(&facts.document)?)

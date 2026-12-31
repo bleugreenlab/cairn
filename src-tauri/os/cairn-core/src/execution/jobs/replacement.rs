@@ -980,6 +980,7 @@ pub(crate) fn recorded_open_config(
             prompt_profile: Default::default(),
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_preferences: None,
             project_instructions: None,
         },
         settings.segments,

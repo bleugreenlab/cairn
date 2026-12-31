@@ -191,6 +191,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                 RequestKind::CreateBucket => {
                     "the bucket does not exist yet, and waits for the operator to accept it".into()
                 }
+                RequestKind::ProjectPreferences => {
+                    "the project preferences have not changed yet, and wait for the operator to accept the proposal".into()
+                }
                 RequestKind::Grant => {
                     "nothing is granted yet, and it waits for the operator to accept it; until then your runs cannot cite it".into()
                 }
@@ -644,6 +647,11 @@ fn render_outcome_body(request: &OperatorRequest) -> String {
                     "Operator request {uri} was declined by the operator; no bucket was created. Their reason: {reason}"
                 );
             }
+            if request.kind == RequestKind::ProjectPreferences {
+                return format!(
+                    "Operator request {uri} was declined by the operator; the project preferences are unchanged. Their reason: {reason}"
+                );
+            }
             return format!(
                 "Operator request {uri} was declined by the operator; nothing ran. Their reason: {reason}"
             );
@@ -697,6 +705,21 @@ fn render_outcome_body(request: &OperatorRequest) -> String {
             text.push_str("\nThe request reopened: the thread is created only if the operator accepts it again.");
         }
         return text;
+    }
+    if request.kind == RequestKind::ProjectPreferences {
+        if *outcome == RequestAttemptOutcome::Done {
+            return format!(
+                "Operator request {uri} is done: the operator accepted it, and the project preferences are saved. Agents read them from their next launch."
+            );
+        }
+        let reason = report
+            .and_then(|report| report.pointer("/evidence/error").or(report.get("error")))
+            .and_then(Value::as_str)
+            .unwrap_or("the save did not complete");
+        return format!(
+            "Operator request {uri} {}; the project preferences are unchanged. Reason: {reason}",
+            outcome_phrase(outcome)
+        );
     }
     if request.kind == RequestKind::CreateBucket {
         let name = evidence

@@ -1114,8 +1114,12 @@ pub async fn file_request_from_issue(
                     }
                 }
             }
-            if input.kind == RequestKind::SettingsChange {
-                replace_settings_drafts(conn, &input, now).await?;
+            match input.kind {
+                RequestKind::SettingsChange => replace_settings_drafts(conn, &input, now).await?,
+                RequestKind::ProjectPreferences => {
+                    replace_own_preferences_proposal(conn, &input, now).await?
+                }
+                _ => {}
             }
             let filed = file_conn(conn, &input, now).await?;
             if let Some(generation) = filing_generation.filter(|_| filed.created) {
@@ -1133,8 +1137,10 @@ pub async fn file_request_from_issue(
 fn validate_run_filing(input: &NormalizedRequest) -> DbResult<()> {
     let c = &input.contribution;
     let appearance_allowed = c.filer_appearance.as_ref().is_none_or(|appearance| {
-        input.kind == RequestKind::SettingsChange
-            && appearance.principal() == &c.principal
+        matches!(
+            input.kind,
+            RequestKind::SettingsChange | RequestKind::ProjectPreferences
+        ) && appearance.principal() == &c.principal
             && matches!(&c.principal, PrincipalRef::Agent { run_id: Some(run_id), .. } if run_id == &c.run_id)
             && appearance.validate().is_ok()
     });
@@ -1710,6 +1716,118 @@ async fn replace_settings_drafts(
     )
     .map_err(error)?;
     close_settings_drafts(conn, replaced, attribution, "replaced", now).await
+}
+
+async fn open_preferences_proposals(
+    conn: &TrackedConnection,
+    target_identity: &str,
+) -> DbResult<Vec<(String, String, String, String, i64)>> {
+    let mut rows = conn
+        .query(
+            "SELECT r.id, r.cohort_id, c.id, c.origin_uri, json_extract(r.target,'$.fromRevision')
+             FROM requests r JOIN request_requesters c ON c.request_id=r.id
+             WHERE r.kind='project_preferences' AND r.state='open'
+               AND r.target_identity=?1 AND c.active=1",
+            params![target_identity],
+        )
+        .await?;
+    let mut open = Vec::new();
+    while let Some(row) = rows.next().await? {
+        open.push((
+            row.text(0)?,
+            row.text(1)?,
+            row.text(2)?,
+            row.text(3)?,
+            row.i64(4)?,
+        ));
+    }
+    Ok(open)
+}
+
+async fn replace_own_preferences_proposal(
+    conn: &TrackedConnection,
+    input: &NormalizedRequest,
+    now: i64,
+) -> DbResult<()> {
+    let act: ProjectPreferencesAct = decode(
+        input
+            .target
+            .as_deref()
+            .ok_or_else(|| error("a preferences proposal names its frozen act"))?,
+    )?;
+    let saved = text(
+        conn,
+        "SELECT CAST(preferences_revision AS TEXT) FROM projects WHERE id=?1",
+        params![act.project_id.clone()],
+    )
+    .await?
+    .ok_or_else(|| error(format!("project {} no longer exists", act.project_key)))?;
+    if saved != act.from_revision.to_string() {
+        return Err(error(
+            "the saved project preferences changed while this proposal was prepared; read the preferences and send it again",
+        ));
+    }
+    let filer = &input.contribution;
+    let own: Vec<_> = open_preferences_proposals(conn, &input.target_identity)
+        .await?
+        .into_iter()
+        .filter(|(_, _, _, origin, _)| cairn_uri::same_home(origin, &filer.origin_uri))
+        .map(|(request, cohort, contribution, _, _)| (request, cohort, contribution))
+        .collect();
+    let built_on = filer
+        .normalized_target
+        .get("replaces")
+        .and_then(Value::as_str);
+    if own.first().map(|(request, _, _)| request.as_str()) != built_on {
+        return Err(error(
+            "this thread's open preferences proposal changed while this one was prepared; read the preferences and send it again",
+        ));
+    }
+    if own.is_empty() {
+        return Ok(());
+    }
+    let attribution = RequestWithdrawal::new(
+        filer.origin_uri.clone(),
+        Some(filer.wake_destination.clone()),
+        Some("Replaced by a newer proposal from the same thread".into()),
+        now,
+        filer.principal.clone(),
+        filer
+            .filer_appearance
+            .clone()
+            .ok_or_else(|| error("the replacing proposal has no authenticated appearance"))?,
+    )
+    .map_err(error)?;
+    close_settings_drafts(conn, own, attribution, "replaced", now).await
+}
+
+pub async fn stale_preferences_proposals_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    preferences_uri: &str,
+    revision: i64,
+    appearance: AppearanceSnapshot,
+    now: i64,
+) -> DbResult<()> {
+    let stale: Vec<_> = open_preferences_proposals(conn, &project_preferences_key(project_id))
+        .await?
+        .into_iter()
+        .filter(|(_, _, _, _, from)| *from != revision)
+        .map(|(request, cohort, contribution, _, _)| (request, cohort, contribution))
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let attribution = RequestWithdrawal::new(
+        preferences_uri.to_owned(),
+        None,
+        Some("The saved project preferences changed".into()),
+        now,
+        appearance.principal().clone(),
+        appearance,
+    )
+    .map_err(error)?;
+    close_settings_drafts(conn, stale, attribution, "stale", now).await
 }
 
 pub async fn stale_settings_drafts(
@@ -2766,6 +2884,24 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             {
                 return Err(error(
                     "create_bucket acceptance requires its exact frozen act and bucket address",
+                ));
+            }
+        }
+        RequestKind::ProjectPreferences => {
+            let target = a
+                .target
+                .as_deref()
+                .ok_or_else(|| error("a preferences acceptance names its frozen act"))?;
+            let act: ProjectPreferencesAct = decode(target)?;
+            if encode(&act)? != target
+                || a.target_identity != act.address_key()
+                || act.validate().is_err()
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "preferences acceptance requires its exact frozen act and project",
                 ));
             }
         }
@@ -6936,6 +7072,7 @@ mod tests {
                 "settings_slot",
                 "file_address_request",
                 "replace_settings_drafts",
+                "replace_own_preferences_proposal",
             ]
         );
     }

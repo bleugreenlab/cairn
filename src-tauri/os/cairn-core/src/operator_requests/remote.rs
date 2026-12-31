@@ -293,6 +293,7 @@ async fn project_card(
         RequestKind::Grant => "Grant access",
         RequestKind::CreateBucket => "Create a bucket",
         RequestKind::SettingsChange => "Change settings",
+        RequestKind::ProjectPreferences => "Change agent preferences",
     }
     .to_owned();
     let is_contribution = request.kind == RequestKind::UpstreamContribution;

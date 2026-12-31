@@ -11451,6 +11451,9 @@ mod security_key_acceptance {
                 unreachable!("a requested thread is filed by its collection append")
             }
             RequestKind::SettingsChange => unreachable!("not a phone-signed card"),
+            RequestKind::ProjectPreferences => {
+                unreachable!("a preferences change is filed by a thread's resource write")
+            }
             RequestKind::CreateBucket => {
                 unreachable!("a requested bucket is filed by the bucket service")
             }

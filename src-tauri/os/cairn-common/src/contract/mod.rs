@@ -11,6 +11,7 @@ mod nodes;
 mod operator;
 mod pages;
 mod posts;
+mod preferences;
 mod previews;
 mod projects;
 mod publish;
@@ -148,6 +149,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     projects::SETTINGS_SECTION_CONTRACT,
     projects::PROJECTS_CONTRACT,
     projects::PROJECT_SETTINGS_CONTRACT,
+    preferences::PROJECT_PREFERENCES_CONTRACT,
     projects::PROJECT_ISSUES_CONTRACT,
     posts::POSTS_CONTRACT,
     posts::POST_CONTRACT,

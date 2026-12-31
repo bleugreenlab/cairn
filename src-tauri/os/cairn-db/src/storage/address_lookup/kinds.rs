@@ -314,6 +314,9 @@ pub fn lookup(kind: K) -> Lookup {
         K::Db | K::ThreadDb | K::ThreadDbSchema => {
             Lookup::Computed("the database's own catalog")
         }
+        K::ProjectPreferences => {
+            Lookup::Computed("the preferences columns of the project's own row, by project key")
+        }
         K::ProjectCodemap
         | K::ProjectMap
         | K::ProjectHome

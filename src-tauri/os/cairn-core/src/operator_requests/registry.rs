@@ -23,6 +23,7 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "grant",
     "create_bucket",
     "settings_change",
+    "project_preferences",
 ];
 
 use cairn_common::identity::VerificationLevel;
@@ -96,6 +97,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         actor: "settings",
         dependency: "the settings section adapter for the proposed change",
         verification_floor: RequestKind::SettingsChange.verification_floor(),
+    },
+    KindDefinition {
+        name: "project_preferences",
+        actor: super::project_preferences::ACTOR,
+        dependency: "the project_preferences consumer, which every runner registers and which saves the accepted text",
+        verification_floor: RequestKind::ProjectPreferences.verification_floor(),
     },
 ];
 

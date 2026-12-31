@@ -3019,6 +3019,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
             prompt_profile: Default::default(),
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_preferences: None,
             project_instructions: None,
         };
         let key = cairn_core::internal::backends::claude_held::HeldKey {

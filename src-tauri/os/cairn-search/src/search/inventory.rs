@@ -257,6 +257,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::ProjectMetric => NotIndexed(
             "Readings are numbers read live; what a metric measures is written in its issue and thread, which are indexed.",
         ),
+        ResourceKind::ProjectPreferences => NotIndexed(
+            "One short text per project, already in every agent's system prompt.",
+        ),
         ResourceKind::ProjectRoadmap => NotIndexed(
             "A project has few roadmaps, listed at its collection; the issues their slices hold are indexed.",
         ),

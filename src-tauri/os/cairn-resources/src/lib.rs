@@ -122,6 +122,7 @@ pub(crate) mod operator;
 mod pack_items;
 pub mod packs;
 pub(crate) mod posts;
+mod preferences;
 mod previews;
 mod progress;
 mod project;

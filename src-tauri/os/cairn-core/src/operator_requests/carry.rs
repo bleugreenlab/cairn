@@ -45,6 +45,9 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::CreateBucket {
         return Err("a create_bucket acceptance is dispatched or recovered by its own consumer, never carried".into());
     }
+    if accepted.kind == RequestKind::ProjectPreferences {
+        return Err("a project_preferences acceptance is dispatched or recovered by its own consumer, never carried".into());
+    }
     if accepted.kind == RequestKind::SearchUpgrade {
         return Err("a search_upgrade acceptance is dispatched or settled by its own consumer, never carried".into());
     }

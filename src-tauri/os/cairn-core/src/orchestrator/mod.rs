@@ -1032,6 +1032,9 @@ impl OrchestratorBuilder {
         if let Err(error) = crate::operator_requests::create_bucket::register(&orchestrator) {
             tracing::error!(%error, "create_bucket consumer registration failed");
         }
+        if let Err(error) = crate::operator_requests::project_preferences::register(&orchestrator) {
+            tracing::error!(%error, "project_preferences consumer registration failed");
+        }
         if let Err(error) = crate::operator_requests::settings_change::register(&orchestrator) {
             tracing::error!(%error, "settings_change consumer registration failed");
         }
@@ -2747,6 +2750,7 @@ impl Orchestrator {
         }
         crate::operator_requests::create_thread::spawn_recovery(self.clone());
         crate::operator_requests::create_bucket::spawn_recovery(self.clone());
+        crate::operator_requests::project_preferences::spawn_recovery(self.clone());
         crate::operator_requests::search_upgrade::spawn_boot(self.clone());
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {

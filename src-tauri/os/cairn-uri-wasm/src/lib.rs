@@ -97,9 +97,16 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
             let (project, home): (&str, ThreadHome) = serde_json::from_str(args).ok()?;
             return checked_thread_uri(project, &home);
         }
-        "project-home" | "project-threads" | "project-pages" | "project-posts"
-        | "project-tenets" | "project-settings" | "project-metrics" | "project-roadmaps"
-        | "project-vcs-log" => {
+        "project-home"
+        | "project-threads"
+        | "project-pages"
+        | "project-posts"
+        | "project-tenets"
+        | "project-settings"
+        | "project-metrics"
+        | "project-roadmaps"
+        | "project-vcs-log"
+        | "project-preferences" => {
             let (project,): (String,) = serde_json::from_str(args).ok()?;
             let project = canonical_project(project);
             match operation {
@@ -109,6 +116,7 @@ pub fn build_uri(operation: &str, args: &str) -> Option<String> {
                 "project-posts" => CairnResource::ProjectPosts { project },
                 "project-tenets" => CairnResource::ProjectTenets { project },
                 "project-settings" => CairnResource::ProjectSettings { project },
+                "project-preferences" => CairnResource::ProjectPreferences { project },
                 "project-metrics" => CairnResource::ProjectMetrics { project },
                 "project-roadmaps" => CairnResource::ProjectRoadmaps { project },
                 "project-vcs-log" => CairnResource::ProjectVcsLog { project },

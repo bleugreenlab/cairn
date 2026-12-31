@@ -42,6 +42,7 @@ fn a_recorded_launch_prompt_rebuilds_exactly_or_not_at_all() {
     let segments = assemble_prompt_segments(
         "cairn",
         Some("workspace"),
+        Some("preferences"),
         None,
         Some("role\n<orientation/>"),
         Some("<orientation/>"),

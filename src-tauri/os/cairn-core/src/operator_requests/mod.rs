@@ -11,6 +11,7 @@ pub mod fenced_command;
 pub mod grant;
 pub mod not_started;
 pub mod operator_origin;
+pub mod project_preferences;
 pub mod registry;
 pub mod remote;
 pub use remote::{remote_project_for_approval, remote_project_for_request};
@@ -703,6 +704,9 @@ async fn file_inner(
     if input.kind == RequestKind::CreateBucket {
         return Err("A bucket is requested by the thread that will own it, through the bucket service (operator_requests::create_bucket::request_create today; the agent-facing buckets collection arrives with Slice 3 of tenet 1551), which checks that the caller acts for that thread and files the request; it is not filed here.".into());
     }
+    if input.kind == RequestKind::ProjectPreferences {
+        return Err("A change to project preferences is proposed by a thread writing cairn:@/preferences (append, patch or replace); it is not filed here.".into());
+    }
     if input.kind.filed_by_cairn() {
         return Err(format!(
             "{} is filed by Cairn itself when a build needs it; it is not filed here.",
@@ -957,7 +961,8 @@ async fn file_inner(
         RequestKind::CreateThread
         | RequestKind::CreateBucket
         | RequestKind::SearchUpgrade
-        | RequestKind::SettingsChange => {
+        | RequestKind::SettingsChange
+        | RequestKind::ProjectPreferences => {
             unreachable!("refused at the top of file_inner")
         }
     };
@@ -2279,6 +2284,16 @@ async fn check_snapshot(
                     != request.target_identity
             {
                 return Err("The displayed bucket differs from the request's frozen act".into());
+            }
+        }
+        RequestKind::ProjectPreferences => {
+            if acceptance.target != request.target
+                || project_preferences::decode_act(acceptance.target.as_deref())?.address_key()
+                    != request.target_identity
+            {
+                return Err(
+                    "The displayed preferences differ from the request's frozen act".into(),
+                );
             }
         }
         RequestKind::SearchUpgrade => {

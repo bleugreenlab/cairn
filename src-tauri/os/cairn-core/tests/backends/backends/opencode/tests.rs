@@ -331,6 +331,7 @@ fn config_with(
         opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
+        project_preferences: None,
         project_instructions: None,
         model: None,
         session_start: SessionStart::New {

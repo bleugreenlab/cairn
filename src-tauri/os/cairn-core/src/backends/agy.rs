@@ -194,6 +194,7 @@ impl AgentBackend for AgyBackend {
         let segments = assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
             workspace.as_deref(),
+            config.project_preferences.as_deref(),
             config.project_instructions.as_deref(),
             config.system_prompt_content.as_deref(),
             config.system_prompt_dynamic_tail.as_deref(),
@@ -1973,6 +1974,7 @@ mod tests {
             opening_author: cairn_models::interface::session::InputAuthor::Operator,
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_preferences: None,
             project_instructions: None,
             model: Some(crate::models::Model::new("gemini-4-neon")),
             session_start: super::super::SessionStart::New {

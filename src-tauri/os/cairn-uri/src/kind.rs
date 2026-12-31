@@ -269,6 +269,7 @@ pub enum ResourceKind {
     SettingsSection,
     Projects,
     ProjectSettings,
+    ProjectPreferences,
 }
 
 impl ResourceKind {
@@ -542,6 +543,7 @@ impl ResourceKind {
         ResourceKind::SettingsSection,
         ResourceKind::Projects,
         ResourceKind::ProjectSettings,
+        ResourceKind::ProjectPreferences,
     ];
 
     pub fn slug(self) -> String {

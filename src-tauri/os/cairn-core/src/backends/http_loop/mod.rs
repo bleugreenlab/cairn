@@ -230,6 +230,7 @@ where
     let prompt_segments = assemble_prompt_segments(
         &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
         workspace_instructions.as_deref(),
+        config.project_preferences.as_deref(),
         config.project_instructions.as_deref(),
         config.system_prompt_content.as_deref(),
         config.system_prompt_dynamic_tail.as_deref(),

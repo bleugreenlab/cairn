@@ -553,6 +553,16 @@ fn render_summary(
             .map(|target| format!("; search index: {}", single_line(target, usize::MAX)))
             .unwrap_or_default(),
         RequestKind::SettingsChange => String::new(),
+        RequestKind::ProjectPreferences => {
+            operator_requests::project_preferences::decode_act(request.target.as_deref())
+                .map(|act| {
+                    format!(
+                        "; preferences: {}",
+                        cairn_uri::build_project_preferences_uri(&act.project_key)
+                    )
+                })
+                .unwrap_or_default()
+        }
         RequestKind::CreateBucket => {
             operator_requests::create_bucket::decode_act(request.target.as_deref())
                 .map(|act| {
@@ -1088,16 +1098,36 @@ mod tests {
         use cairn_db::storage::requests::{file_request, refresh_facts, NormalizedRequest};
         let db = cairn_core_base::storage::migrated_test_db("compact-requests.db").await;
         let orch = crate::test_support::test_orchestrator(db);
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+                 VALUES('preferred','default','Preferred','preferred','/tmp/preferred',1,1);",
+            )
+            .await
+            .unwrap();
         let fixture = profile_request();
         let profile = "(version 1)\n(deny file-write* (subpath \"/private/profile-canary\"))\n";
         let mut uris = Vec::new();
         for (index, kind) in RequestKind::ALL.into_iter().enumerate() {
             let mut contribution = fixture.requesters[0].clone();
             contribution.waiting = vec!["cairn://p/p/2".into()];
-            let target = if kind == RequestKind::SecretSlot {
-                Some(serde_json::json!({"slot":{"name":"github"}}).to_string())
-            } else {
-                fixture.target.clone()
+            let target = match kind {
+                RequestKind::SecretSlot => {
+                    Some(serde_json::json!({"slot":{"name":"github"}}).to_string())
+                }
+                RequestKind::ProjectPreferences => Some(
+                    serde_json::to_string(&cairn_common::requests::ProjectPreferencesAct {
+                        project_id: "preferred".into(),
+                        project_key: "preferred".into(),
+                        thread_uri: "cairn://p/preferred/t/ops".into(),
+                        from_revision: 0,
+                        from_body: String::new(),
+                        body: "- Ask first.".into(),
+                    })
+                    .unwrap(),
+                ),
+                _ => fixture.target.clone(),
             };
             let filed = file_request(
                 &orch.db.local,

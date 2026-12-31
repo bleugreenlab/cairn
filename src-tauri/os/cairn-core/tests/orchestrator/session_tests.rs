@@ -53,6 +53,7 @@ impl cairn_core::internal::backends::AgentBackend for CapturingClaudeBackend {
             let segments = assemble_prompt_segments(
                 &cairn_core::system_prompt::cairn_system_prompt(config.prompt_profile),
                 Some("Locally authored workspace instructions."),
+                config.project_preferences.as_deref(),
                 Some("Locally authored project instructions."),
                 config.system_prompt_content.as_deref(),
                 config.system_prompt_dynamic_tail.as_deref(),
@@ -1912,7 +1913,7 @@ async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration(
         )
         .unwrap();
     db.execute_script(format!(
-            "UPDATE projects SET repo_path='{repo}' WHERE id='{project}';
+            "UPDATE projects SET repo_path='{repo}', preferences='- Ask before schema work.' WHERE id='{project}';
              INSERT INTO jobs (id, parent_job_id, execution_id, issue_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
                VALUES
                ('explore-task-job','{builder}','thread-child-execution','thread-child-issue','{project}','Review task','pr-review','running',1,1,'explore'),
@@ -2000,6 +2001,12 @@ async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration(
         .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
         let launched = prompts.lock().unwrap().pop().unwrap();
         let current = current_prompt(&orch, run_id, Some(&agent), output, None).unwrap();
+        let preferences = "## Project Preferences\n\n- Ask before schema work.";
+        assert!(launched.contains(preferences), "{run_id}: {launched}");
+        assert!(current
+            .segments
+            .iter()
+            .any(|segment| segment.text.contains(preferences)));
         let role = current
             .segments
             .iter()
@@ -2519,6 +2526,7 @@ fn assemble_prompt_segments_splits_static_head_from_dynamic_tail() {
     let segs = assemble_prompt_segments(
         "cairn",
         Some("ws doctrine"),
+        None,
         Some("proj doctrine"),
         Some(agent),
         Some(dynamic),
@@ -2556,10 +2564,41 @@ fn assemble_prompt_segments_splits_static_head_from_dynamic_tail() {
 }
 
 #[test]
+fn project_preferences_sit_between_workspace_and_project_instructions() {
+    let assemble = |preferences| {
+        assemble_prompt_segments(
+            "cairn",
+            Some("ws"),
+            preferences,
+            Some("proj"),
+            Some("role"),
+            None,
+        )
+    };
+    let segs = assemble(Some("- Ask first.\n"));
+    let base = "cairn\n\n## Workspace Instructions\n\nws\n\n## Project Preferences\n\n- Ask first.\n\n## Project Instructions\n\nproj";
+    assert_eq!(flatten_prompt_segments(&segs), format!("{base}\n\nrole"));
+    assert_eq!(base_instructions_from_segments(&segs), base);
+    for empty in [None, Some(""), Some(" \n")] {
+        let kinds: Vec<&str> = assemble(empty).iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SEGMENT_KIND_CAIRN,
+                SEGMENT_KIND_WORKSPACE,
+                SEGMENT_KIND_PROJECT,
+                SEGMENT_KIND_AGENT,
+            ]
+        );
+    }
+}
+
+#[test]
 fn only_the_stable_part_of_a_prompt_counts_as_changed() {
     let prompt = |skills: &str, project: &str, tail: &str| {
         assemble_prompt_segments(
             "cairn",
+            None,
             None,
             Some(project),
             Some(&format!("role\n{skills}{tail}")),
@@ -2599,6 +2638,7 @@ fn a_machine_service_connecting_does_not_change_the_stable_prompt() {
             "cairn",
             None,
             None,
+            None,
             Some(&format!("## Threads\n\n- one\n{section}{next}\ntail")),
             Some("\ntail"),
         )
@@ -2632,6 +2672,7 @@ fn assemble_prompt_segments_omits_absent_pieces() {
         "cairn",
         None,
         None,
+        None,
         Some("<agent_role>\nx\n</agent_role>"),
         None,
     );
@@ -2648,6 +2689,7 @@ fn codex_base_and_developer_slices_recompose_the_full_prompt() {
     let segs = assemble_prompt_segments(
         "cairn",
         Some("ws doctrine"),
+        None,
         Some("proj doctrine"),
         Some(agent),
         Some(dynamic),
@@ -2667,7 +2709,7 @@ fn codex_base_and_developer_slices_recompose_the_full_prompt() {
 
 #[test]
 fn developer_instructions_absent_without_agent_segment() {
-    let segs = assemble_prompt_segments("cairn", Some("ws"), None, None, None);
+    let segs = assemble_prompt_segments("cairn", Some("ws"), None, None, None, None);
     assert!(developer_instructions_from_segments(&segs).is_none());
     assert_eq!(
         base_instructions_from_segments(&segs),

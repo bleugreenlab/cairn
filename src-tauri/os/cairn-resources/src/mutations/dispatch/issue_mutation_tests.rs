@@ -3237,6 +3237,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ExecutionOutput => "cairn://p/cairn/1/1/builder/batches/7/items/0/output",
         K::Projects => "cairn://projects",
         K::ProjectSettings => "cairn://p/cairn/settings",
+        K::ProjectPreferences => "cairn://p/cairn/preferences",
         K::ProjectIssues => "cairn://p/cairn/issues",
         K::Posts => "cairn://posts",
         K::Post => "cairn://posts/1",
