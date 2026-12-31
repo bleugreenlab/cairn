@@ -155,6 +155,11 @@ impl ChecksSnapshot {
     pub fn has_open_pin_bump_lanes(&self) -> bool {
         self.statuses.iter().any(open_pin_bump_lane)
     }
+
+    pub fn every_lane_answered(&self) -> bool {
+        matches!(&self.settlement, Settlement::Settled { verdictless } if verdictless.is_empty())
+    }
+
     fn retired_unsettled(&self) -> bool {
         let Some(retired) = &self.retired else {
             return false;

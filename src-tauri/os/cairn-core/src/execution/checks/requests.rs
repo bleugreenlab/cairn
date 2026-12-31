@@ -582,6 +582,20 @@ pub async fn requests_of_cadence(
     .map_err(|error| format!("read the {cadence} requests of job {requester_job_id}: {error}"))
 }
 
+pub(crate) async fn job_has_open_handoff_lanes(db: &LocalDb, job_id: &str) -> Result<bool, String> {
+    db.query_opt_i64(
+        format!(
+            "SELECT 1 FROM check_requests
+              WHERE requester_job_id=?1 AND cadence IN ('handoff','carried')
+                AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL LIMIT 1"
+        ),
+        (job_id.to_string(),),
+    )
+    .await
+    .map(|open| open.is_some())
+    .map_err(|error| format!("read the open handoff lanes of job {job_id}: {error}"))
+}
+
 pub(crate) async fn open_requests_answering(
     db: &LocalDb,
     project_id: &str,

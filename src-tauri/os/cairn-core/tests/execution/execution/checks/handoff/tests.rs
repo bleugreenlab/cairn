@@ -5,7 +5,8 @@ use super::fixture::{
 use cairn_core::config::project_settings::CheckCommand;
 use cairn_core::execution::checks::handoff::{
     arm_on_pr_artifact, carried_head_suites, file_carried_head_lanes, handoff_suites,
-    owed_write_lanes, plan_suite, requester_label, Armed, Refile, SuitePlan, CARRIED, HANDOFF,
+    owed_write_lanes, plan_suite, requester_label, settled_at_head, Armed, Refile, SuitePlan,
+    CARRIED, HANDOFF,
 };
 use cairn_core::execution::checks::requests;
 use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
@@ -106,6 +107,25 @@ fn a_handoff_on_a_head_whose_lane_is_open_or_recorded_files_nothing() {
         plan_suite(&rows, "rust-tests", "new", Refile::Open, changed),
         SuitePlan::File { supersede: vec![] }
     );
+}
+
+#[test]
+fn an_unfiled_submission_is_answered_only_by_settled_lanes_at_its_own_head() {
+    let row = |commit: &str, state: &str| open_row("lane", "rust-tests", Some(commit), state);
+    for (rows, answered) in [
+        (vec![], false),
+        (vec![row("new", "running")], false),
+        (vec![row("new", "recorded")], true),
+        (vec![row("old", "recorded")], false),
+        (vec![row("old", "lost")], false),
+        (vec![row("new", "running"), row("old", "recorded")], false),
+    ] {
+        assert_eq!(
+            settled_at_head(&rows, "rust-tests", "new"),
+            answered,
+            "{rows:?}"
+        );
+    }
 }
 
 #[test]

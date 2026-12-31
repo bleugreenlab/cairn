@@ -499,7 +499,11 @@ async fn merge_pr_for_job_measured(
     let mut gates = Some(gates);
     let merged_head = std::sync::Mutex::new(None::<String>);
     let (landing_db, merged_head_ref): (&LocalDb, _) = (&db, &merged_head);
-    let (result, waited) = regenerate::land_after_regenerations(&db, project_id, source, || {
+    let producer = merge_context.mr.job_id.as_str();
+    let head_before = cairn_core::execution::cache::resolve_job_logical_head(orch, producer)
+        .await
+        .ok();
+    let landing = regenerate::land_after_regenerations(&db, project_id, source, || {
         let timer = gates
             .take()
             .unwrap_or_else(|| super::merge_metrics::time(super::merge_metrics::Phase::Gates));
@@ -527,7 +531,11 @@ async fn merge_pr_for_job_measured(
         });
         judged
     })
-    .await?;
+    .await;
+    if !matches!(landing, Ok((Ok(_), _))) {
+        follow_refused_carry(orch, producer, head_before.as_deref()).await;
+    }
+    let (result, waited) = landing?;
     let merged_head = merged_head
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -560,6 +568,25 @@ async fn merge_pr_for_job_measured(
     result
         .map(|reply| barrier.prefix(annotate(reply)))
         .map_err(|error| barrier.prefix(annotate(error)))
+}
+
+// WHY: A landing's own preparation leaves publishing and submitting its carry to the landing, so a
+// refused one would strand the branch on a head nobody submitted.
+async fn follow_refused_carry(orch: &Orchestrator, producer: &str, head_before: Option<&str>) {
+    let Some(before) = head_before else {
+        return;
+    };
+    match cairn_core::execution::cache::resolve_job_logical_head(orch, producer).await {
+        Ok(after) if after != before => {
+            cairn_core::internal::orchestrator::base_advance::on_branch_hold_released(
+                orch, producer,
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::warn!("refused landing of job {producer}: its head is unread ({error})")
+        }
+    }
 }
 
 async fn merge_pr_for_job_past_barrier(

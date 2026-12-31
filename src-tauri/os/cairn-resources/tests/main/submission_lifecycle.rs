@@ -206,6 +206,13 @@ async fn fixture() -> Option<Fixture> {
 }
 
 async fn fixture_with(recipe: impl FnOnce(&str) -> (String, String)) -> Option<Fixture> {
+    fixture_checking(CHECKS, recipe).await
+}
+
+async fn fixture_checking(
+    checks: &str,
+    recipe: impl FnOnce(&str) -> (String, String),
+) -> Option<Fixture> {
     common::jj_bin()?;
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
@@ -214,7 +221,7 @@ async fn fixture_with(recipe: impl FnOnce(&str) -> (String, String)) -> Option<F
     git(&repo, &["config", "user.email", "t@e.com"]);
     git(&repo, &["config", "user.name", "T"]);
     std::fs::write(repo.join("base.txt"), "base\n").unwrap();
-    std::fs::write(repo.join(".cairn/config.yaml"), CHECKS).unwrap();
+    std::fs::write(repo.join(".cairn/config.yaml"), checks).unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "base"]);
     let (origin_host, origin) = add_fetchable_github_origin(&repo);
@@ -719,6 +726,7 @@ async fn merge_as_agent(orch: &Orchestrator) -> Result<String, String> {
 }
 
 struct Machine {
+    failing: Arc<AtomicBool>,
     answering: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
 }
@@ -730,6 +738,8 @@ impl Machine {
         let fleet = orch.fleet.clone();
         let answering = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(tokio::sync::Notify::new());
+        let failing = Arc::new(AtomicBool::new(false));
+        let red = failing.clone();
         let (on, woken) = (answering.clone(), wake.clone());
         tokio::spawn(async move {
             let id = cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
@@ -745,7 +755,8 @@ impl Machine {
                             }
                         }
                         Some(ExecutorMessage::Granted { request, batch: Some(batch), .. }) => {
-                            let outcome = passed(&request, &batch.items[0].header, generation);
+                            let exit = i32::from(red.load(Ordering::SeqCst));
+                            let outcome = answered(&request, &batch.items[0].header, generation, exit);
                             fleet.handle_executor_message(
                                 id,
                                 generation,
@@ -769,7 +780,15 @@ impl Machine {
                 }
             }
         });
-        Self { answering, wake }
+        Self {
+            failing,
+            answering,
+            wake,
+        }
+    }
+
+    fn fail(&self) {
+        self.failing.store(true, Ordering::SeqCst);
     }
 
     fn answer(&self, on: bool) {
@@ -778,22 +797,29 @@ impl Machine {
     }
 }
 
-fn passed(
+fn answered(
     request: &cairn_common::executor_protocol::CellRequest,
     header: &str,
     generation: u64,
+    exit: i32,
 ) -> CellOutcome {
     let mut outcome = cairn_core::internal::execution::checks::requests::testing::passed_batch(
         request, header, generation,
     );
     let toolchain = cairn_checks::check_identity::check_toolchain_identity().to_string();
     if let CellOutcome::Completed {
-        output, metadata, ..
+        output,
+        metadata,
+        exit_code,
+        ..
     } = &mut outcome
     {
+        *exit_code = Some(exit);
         let mut items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(output).unwrap();
         for item in &mut items {
             item.toolchain_fingerprint = Some(toolchain.clone());
+            item.succeeded = exit == 0;
+            item.exit_code = Some(exit);
         }
         *output = serde_json::to_string(&items).unwrap();
         metadata.toolchain_fingerprint = Some(toolchain);
@@ -1085,6 +1111,329 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         h2,
         "GitHub merged the submitted head"
     );
+}
+
+const TWO_HANDOFF_SUITES: &str = "checks:
+  first:
+    command: echo first
+    when: handoff
+  second:
+    command: echo second
+    when: handoff
+";
+
+// WHY: The filer has no run here, so a notice is read from its receipt, not from a message.
+async fn settled_notices(db: &LocalDb) -> Vec<String> {
+    db.query_all(
+        "SELECT fact_key FROM delivery_receipts WHERE fact_key LIKE 'handoff-checks:%'
+          ORDER BY created_at, rowid",
+        (),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+
+async fn await_settled_notice(db: &LocalDb, head: &str) -> Vec<String> {
+    let deadline = std::time::Instant::now() + DEADLINE;
+    loop {
+        let told = settled_notices(db).await;
+        if told.iter().any(|notice| notice.contains(head)) {
+            return told;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no settled notice for {head}: {told:?}; lanes {:?}; evidence {:?}",
+            lanes(db).await,
+            text(
+                db,
+                "SELECT group_concat(suite || ': ' || COALESCE(evidence, '-')) FROM check_requests"
+            )
+            .await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn the_last_handoff_lane_tells_the_filer_once_and_only_a_red_resumes_the_builder() {
+    for red in [false, true] {
+        let Some(f) = fixture_checking(TWO_HANDOFF_SUITES, |project| {
+            (snapshot(project), "builder".to_string())
+        })
+        .await
+        else {
+            eprintln!("skipping: jj not resolvable");
+            return;
+        };
+        let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+        let orch = f.orch(github());
+        attach_builder_process(&orch, "turn-1");
+        let machine = Machine::attach(&orch);
+        let h1 = opened_at_h1(&f, &orch).await;
+        end_turn(&orch).await;
+        let submission = current(&f.db).await.unwrap().fingerprint();
+        await_review(&f.db, &submission, "the builder rests").await;
+        assert!(
+            settled_notices(&f.db).await.is_empty(),
+            "both lanes are open"
+        );
+
+        lose_lane(&f, &orch, &h1, "first").await;
+        assert!(
+            settled_notices(&f.db).await.is_empty(),
+            "red={red}: a sibling lane is still open"
+        );
+
+        if red {
+            machine.fail();
+        }
+        machine.answer(true);
+        let told = await_settled_notice(&f.db, &h1).await;
+        assert_eq!(told.len(), 1, "red={red}: {told:?}");
+        assert!(
+            told[0].contains(if red {
+                "second=Failed"
+            } else {
+                "second=Passed"
+            }),
+            "{told:?}"
+        );
+        if red {
+            resumed_turn(&orch, "turn-1").await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                count(
+                    &f.db,
+                    &format!("SELECT COUNT(*) FROM turns WHERE job_id = '{BUILDER}'")
+                )
+                .await,
+                1,
+                "a green lane leaves the builder idle"
+            );
+        }
+        cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE)
+            .await;
+        assert_eq!(settled_notices(&f.db).await, told, "red={red}: told once");
+    }
+}
+
+async fn lose_lane(f: &Fixture, orch: &Orchestrator, head: &str, suite: &str) {
+    use cairn_core::execution::checks::requests::{self, CheckRequestAnswer};
+    let lane = lanes_at(&f.db, head)
+        .await
+        .into_iter()
+        .find(|lane| lane.suite == suite)
+        .unwrap();
+    requests::forget_driver_for_test(&lane.id);
+    let row = requests::load_request(&f.db, &f.project_id, &lane.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let evidence = "the machine went away".to_string();
+    requests::settle(orch, &f.db, &row, CheckRequestAnswer::Lost { evidence }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn an_old_lane_ending_before_a_submissions_lanes_are_filed_tells_nothing_of_its_head() {
+    let Some(f) = fixture().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let orch = f.orch(github());
+    attach_builder_process(&orch, "turn-1");
+    let machine = Machine::attach(&orch);
+    let h1 = opened_at_h1(&f, &orch).await;
+    end_turn(&orch).await;
+    let submission = current(&f.db).await.unwrap().fingerprint();
+    await_review(&f.db, &submission, "the builder rests").await;
+    lose_lane(&f, &orch, &h1, "unit").await;
+
+    let h2 = f.commit(&orch, "feature.txt", "carried\n").await;
+    submit_carried(&f, &h2).await;
+    lose_lane(&f, &orch, &h1, "review-pass").await;
+    assert!(
+        settled_notices(&f.db).await.is_empty(),
+        "H2 is submitted but its lanes are not filed"
+    );
+
+    let submitted = current(&f.db).await.unwrap();
+    cairn_core::merge_requests::submission::after_recorded(&orch, &submitted).await;
+    assert_eq!(
+        handoff_suites(&lanes_at(&f.db, &h2).await),
+        vec!["review-pass"]
+    );
+    assert!(
+        settled_notices(&f.db).await.is_empty(),
+        "H2's lanes are open"
+    );
+    machine.answer(true);
+    let told = await_settled_notice(&f.db, &h2).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("review-pass=Passed"), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_checks_subscriber_is_told_whichever_cadence_finishes_last() {
+    for (first, last) in [("review-pass", "unit"), ("unit", "review-pass")] {
+        let Some(f) = fixture().await else {
+            eprintln!("skipping: jj not resolvable");
+            return;
+        };
+        let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+        let orch = f.orch(github());
+        attach_builder_process(&orch, "turn-1");
+        let machine = Machine::attach(&orch);
+        let h1 = opened_at_h1(&f, &orch).await;
+        end_turn(&orch).await;
+        let submission = current(&f.db).await.unwrap().fingerprint();
+        await_review(&f.db, &submission, "the builder rests").await;
+        f.db.execute_script(format!(
+            "INSERT INTO wake_subscriptions (id, job_id, source_kind, source_ref, state, created_by,
+                                             created_at, updated_at, one_shot)
+               VALUES ('sub-checks', '{FILER}', 'condition', '{NODE_URI}/checks', 'active', 'agent',
+                       1, 1, 0);"
+        ))
+        .await
+        .unwrap();
+
+        lose_lane(&f, &orch, &h1, first).await;
+        machine.answer(true);
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let told = format!(
+            "SELECT COUNT(*) FROM delivery_receipts
+              WHERE fact_key LIKE 'condition:%' AND fact_key LIKE '%{last}=Passed%'"
+        );
+        while count(&f.db, &told).await == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{last} finished last and told no checks subscriber: {:?}",
+                lanes(&f.db).await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let told = await_settled_notice(&f.db, &h1).await;
+        assert_eq!(told.len(), 1, "{first} ended with no verdict: {told:?}");
+    }
+}
+
+fn advance_origin_main(f: &Fixture) {
+    let clone = f.root.path().join("other-clone");
+    git(
+        f.root.path(),
+        &[
+            "clone",
+            "-q",
+            &f.origin.to_string_lossy(),
+            &clone.to_string_lossy(),
+        ],
+    );
+    git(&clone, &["config", "user.email", "o@e.com"]);
+    git(&clone, &["config", "user.name", "O"]);
+    std::fs::write(clone.join("incoming.txt"), "theirs\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    git(&clone, &["commit", "-q", "-m", "incoming"]);
+    git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_refused_landings_carry_is_submitted_checked_and_then_lands_armed() {
+    use cairn_pr::actions::github_fake::Answer;
+    use cairn_pr::armed_merge::{arm, ArmMerge};
+    let Some(f) = fixture().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
+    let forge = Forge::new(&f.origin, PR);
+    forge.open(BRANCH);
+    let orch = f.orch(forge.clone());
+    attach_builder_process(&orch, "turn-1");
+    let machine = Machine::attach(&orch);
+    let h1 = opened_at_h1(&f, &orch).await;
+    end_turn(&orch).await;
+    machine.answer(true);
+    await_recorded(&f.db, &h1).await;
+    await_settled_notice(&f.db, &h1).await;
+    machine.answer(false);
+
+    advance_origin_main(&f);
+    protect_main(&f.origin);
+    forge.answer(Answer::Refuse(403, "Resource not accessible"));
+    merge_as_agent(&orch)
+        .await
+        .expect_err("GitHub refused the merge");
+
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let carried = loop {
+        let now = current(&f.db).await.unwrap();
+        if now.head.head_oid != h1
+            && handoff_suites(&lanes_at(&f.db, &now.head.head_oid).await) == ["review-pass"]
+        {
+            break now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the carried head was never submitted: {now:?}, branch at {}",
+            logical_head(&orch).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let h2 = carried.head.head_oid.clone();
+    assert_eq!(h2, logical_head(&orch).await);
+    assert!(carried.carried_from.is_some(), "{carried:?}");
+    assert_eq!(git_rev_parse(&f.origin, BRANCH), h2);
+
+    let context = cairn_pr::actions::MrContext {
+        mr_id: MR.into(),
+        pr_url: "https://github.com/octo/widget/pull/7".into(),
+        github_pr_number: Some(7),
+        repo_path: f.repo.to_string_lossy().into_owned(),
+        job_id: BUILDER.into(),
+        is_local: false,
+        project_id: f.project_id.clone(),
+        issue_id: Some(ISSUE.into()),
+    };
+    let armed = arm(
+        &orch,
+        &f.db,
+        &context,
+        ArmMerge {
+            method: None,
+            precondition: None,
+            attribution: PrResolutionAttribution::agent("cairn://p/sub/1".to_string()),
+            subscriber_job_id: Some(FILER.into()),
+            response_run_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(armed.contains("review-pass"), "{armed}");
+    machine.answer(true);
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while text(
+        &f.db,
+        &format!("SELECT status FROM merge_requests WHERE id = '{MR}'"),
+    )
+    .await
+    .as_deref()
+        != Some("merged")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the armed merge never landed: {:?}",
+            text(&f.db, "SELECT outcome FROM merge_intents").await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let told = await_settled_notice(&f.db, &h2).await;
+    assert_eq!(told.len(), 2, "one notice per submitted head: {told:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

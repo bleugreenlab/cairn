@@ -276,12 +276,18 @@ async fn file_handoff_lanes(orch: &crate::orchestrator::Orchestrator, submission
     match crate::execution::checks::handoff::arm_at_submission(orch, &head.job_id, &head.head_oid)
         .await
     {
-        Ok(armed) => log::info!(
-            "handoff checks for submission {} of job {}: {}",
-            head.submission_id,
-            head.job_id,
-            armed.summary()
-        ),
+        Ok(armed) => {
+            crate::execution::checks::handoff::note_submission_filed(
+                &head.job_id,
+                &head.submission_id,
+            );
+            log::info!(
+                "handoff checks for submission {} of job {}: {}",
+                head.submission_id,
+                head.job_id,
+                armed.summary()
+            )
+        }
         Err(error) => log::warn!(
             "handoff checks for submission {} of job {}: {error}",
             head.submission_id,

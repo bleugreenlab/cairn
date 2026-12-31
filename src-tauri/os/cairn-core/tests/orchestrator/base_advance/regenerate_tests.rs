@@ -1362,6 +1362,11 @@ async fn a_submission_follows_a_regenerated_carry_but_not_an_agents_commit() {
             "submission-follows.db"
         });
         diverge(&h, false);
+        h.advance_main(
+            ".cairn/config.yaml",
+            &format!("{CONFIG}checks:\n  heavy:\n    command: echo heavy\n    when: handoff\n"),
+        );
+        ship_pull_requests(&h).await;
         let submitted = h.tip(BRANCH);
         let origin = with_origin(&h);
         open_pull_request(&h).await;
@@ -1385,7 +1390,62 @@ async fn a_submission_follows_a_regenerated_carry_but_not_an_agents_commit() {
             expected,
             "unsubmitted={unsubmitted}"
         );
+        if unsubmitted {
+            assert!(!handoff_heads(&h).await.contains(&expected_tip(&h)));
+            continue;
+        }
+        let deadline = std::time::Instant::now() + SETTLE;
+        while !handoff_heads(&h).await.contains(&expected_tip(&h)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no handoff lane at the regenerated head {}: {:?}",
+                h.tip(BRANCH),
+                handoff_heads(&h).await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
+}
+
+fn expected_tip(h: &Harness) -> Option<String> {
+    Some(h.tip(BRANCH))
+}
+
+async fn handoff_heads(h: &Harness) -> Vec<Option<String>> {
+    use cairn_core::execution::checks::{handoff::HANDOFF, requests::requests_of_cadence};
+    use orchestrator::base_advance::preparation::testing::JOB;
+    requests_of_cadence(&h.db, JOB, HANDOFF, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.commit_sha)
+        .collect()
+}
+
+async fn ship_pull_requests(h: &Harness) {
+    use orchestrator::base_advance::preparation::testing::JOB;
+    cairn_core::projects::library_trust::trust_for_test(&h.db, PROJECT).await;
+    let snapshot = serde_json::json!({
+        "recipe": {
+            "id": "r", "name": "R", "description": null, "trigger": "manual",
+            "nodes": [
+                {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0, "y": 0}},
+                {"id": "pr", "nodeType": "pr", "name": "PR", "position": {"x": 1, "y": 0}}
+            ],
+            "edges": [{"id": "e", "edgeType": "context", "sourceNodeId": "builder",
+                       "sourceHandle": "context-out", "targetNodeId": "pr",
+                       "targetHandle": "context-in"}]
+        },
+        "agents": {}, "skills": {},
+        "triggerContext": {"issueId": "issue-1", "projectId": PROJECT, "triggerType": "manual"},
+        "createdAt": 1
+    });
+    h.db.execute_script(format!(
+        "UPDATE executions SET snapshot = '{snapshot}' WHERE id = 'exec-1';
+         UPDATE jobs SET recipe_node_id = 'builder', uri_segment = 'builder' WHERE id = '{JOB}';"
+    ))
+    .await
+    .unwrap();
 }
 
 fn orphan_rule() -> cairn_core::config::project_settings::LandingRegenerateRule {

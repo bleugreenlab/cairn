@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::config::project_settings::{CheckCommand, CheckWhen};
 use crate::execution::checks_turn_end::{checks_uri_for_job, resolve_job_coords, JobCoords};
@@ -470,18 +470,119 @@ pub(crate) fn on_settled<'a>(
     answer: &'a CheckRequestAnswer,
 ) -> SendFuture<'a, ()> {
     Box::pin(async move {
-        if row.cadence.as_deref() != Some(HANDOFF) {
+        let handoff = row.cadence.as_deref() == Some(HANDOFF);
+        if !handoff && row.cadence.as_deref() != Some(CARRIED) {
             return;
         }
         let Some(job_id) = row.requester_job_id.as_deref() else {
             return;
         };
         orch.node_check_status_cache
-            .invalidate(job_id, "handoff lane settled");
-        if let Err(error) = deliver(orch, job_id, row, answer).await {
-            log::warn!("handoff lane {} of job {job_id}: {error}", row.id);
+            .invalidate(job_id, "handoff-cadence lane settled");
+        let wake = if handoff {
+            deliver(orch, job_id, row, answer)
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("handoff lane {} of job {job_id}: {error}", row.id);
+                    None
+                })
+        } else {
+            None
+        };
+        // WHY: The nudge can resume the builder, and a live builder turn makes its issue unsettled,
+        // which would withhold the reviewer's notice until that turn ends.
+        if let Err(error) = tell_watchers(orch, job_id).await {
+            log::warn!(
+                "handoff lane {} of job {job_id}: watchers not told: {error}",
+                row.id
+            );
+        }
+        if wake == Some(cairn_attention::push::Wake::Wake) {
+            if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
+                orch,
+                job_id,
+                crate::messages::queued::DeliveryUrgency::Steer,
+            ) {
+                log::warn!(
+                    "handoff lane {}: wake for job {job_id} failed: {error}",
+                    row.id
+                );
+            }
         }
     })
+}
+
+async fn tell_watchers(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if requests::job_has_open_handoff_lanes(&db, job_id).await? {
+        return Ok(());
+    }
+    if let Some(issue_id) = crate::execution::checks_turn_end::issue_id_for_job(&db, job_id).await {
+        crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &issue_id).await;
+    }
+    crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await
+}
+
+// WHY: Process-local on purpose. A restart files every current submission again, and until then a
+// submission counts as filed only where its own head holds a settled lane for every suite.
+static FILED_SUBMISSIONS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn note_submission_filed(job_id: &str, submission_id: &str) {
+    FILED_SUBMISSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(job_id.to_string(), submission_id.to_string());
+}
+
+fn submission_filed(job_id: &str, submission_id: &str) -> bool {
+    FILED_SUBMISSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(job_id)
+        .is_some_and(|filed| filed == submission_id)
+}
+
+pub(crate) async fn lanes_outstanding(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    coords: &JobCoords,
+    job_id: &str,
+    head: &str,
+    submission_id: Option<&str>,
+) -> Result<bool, String> {
+    // WHY: Read before the open lanes: filing opens every lane it owes before it is noted, so the
+    // reverse order could miss lanes opened between the two reads.
+    let filed = submission_id.is_none_or(|submission| submission_filed(job_id, submission));
+    if requests::job_has_open_handoff_lanes(db, job_id).await? {
+        return Ok(true);
+    }
+    if filed {
+        return Ok(false);
+    }
+    let Some((checks, applicable)) =
+        crate::execution::checks_status::declared_and_applicable_at(orch, db, job_id, coords, head)
+            .await
+    else {
+        return Ok(false);
+    };
+    let suites = handoff_suites(&checks, applicable.as_ref());
+    if suites.is_empty() {
+        return Ok(false);
+    }
+    let rows = requests::requests_of_cadence(db, job_id, HANDOFF, 200).await?;
+    Ok(suites
+        .iter()
+        .any(|suite| !settled_at_head(&rows, suite, head)))
+}
+
+#[doc(hidden)]
+pub fn settled_at_head(rows: &[CheckRequestRow], suite: &str, head: &str) -> bool {
+    rows.iter()
+        .find(|row| row.suite == suite)
+        .is_some_and(|row| !row.is_open() && row.commit_sha.as_deref() == Some(head))
 }
 
 async fn deliver(
@@ -489,19 +590,19 @@ async fn deliver(
     job_id: &str,
     row: &CheckRequestRow,
     answer: &CheckRequestAnswer,
-) -> Result<(), String> {
+) -> Result<Option<cairn_attention::push::Wake>, String> {
     let CheckRequestAnswer::Complete { result } = answer else {
-        return Ok(());
+        return Ok(None);
     };
     if row.cancel_requested_by.is_some()
         || result.no_verdict.is_some()
         || result.placement_unmet.is_some()
     {
-        return Ok(());
+        return Ok(None);
     }
     let db = requests::request_db(orch, &row.project_id).await?;
     let Some(coords) = resolve_job_coords(&db, job_id).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let entry = {
         let (db, project, suite, input) = (
@@ -526,7 +627,6 @@ async fn deliver(
         outcome,
     )
     .await
-    .map(|_| ())
 }
 
 fn outcome_of(

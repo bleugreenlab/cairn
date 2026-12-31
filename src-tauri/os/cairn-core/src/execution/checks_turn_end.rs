@@ -476,7 +476,7 @@ pub struct SettledWaveHead {
     pub declined_onto: Option<String>,
 }
 
-fn wave_is_moving(state: &str) -> bool {
+pub(crate) fn wave_is_moving(state: &str) -> bool {
     matches!(
         state,
         "requested" | "claimed" | "runtime_started" | "deferred" | "submitted"
@@ -1899,7 +1899,7 @@ pub async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) -> WaveLa
     WaveLaunchability::Ready
 }
 
-async fn issue_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
+pub(crate) async fn issue_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     db.read(|conn| {
         let job_id = job_id.to_string();
         Box::pin(async move {

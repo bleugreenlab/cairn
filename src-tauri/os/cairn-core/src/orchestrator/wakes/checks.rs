@@ -451,49 +451,130 @@ pub async fn route_handoff_checks(
     .await
 }
 
+struct HandoffSubject {
+    head: String,
+    kept_across: Vec<String>,
+    declined_onto: Option<String>,
+    conflict: Option<crate::execution::checks_turn_end::WaveConflict>,
+    evidence: HandoffEvidence,
+    submission_id: Option<String>,
+}
+
+enum HandoffEvidence {
+    Wave { attempt_id: String },
+    Submission { at_ms: i64, wave_ended: bool },
+}
+
+async fn handoff_subject(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+) -> Result<Option<HandoffSubject>, String> {
+    use crate::execution::checks_turn_end as turn_end;
+    let settled = turn_end::settled_wave_head(db, job_id).await?;
+    if settled.is_none() {
+        if let Some((attempt_id, conflict)) = turn_end::conflicted_wave(db, job_id).await? {
+            return Ok(Some(HandoffSubject {
+                head: conflict.head.clone(),
+                kept_across: Vec::new(),
+                declined_onto: None,
+                conflict: Some(conflict),
+                evidence: HandoffEvidence::Wave { attempt_id },
+                submission_id: None,
+            }));
+        }
+    }
+    let submission = cairn_db::storage::pr_submissions::current_for_job(db, job_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|submission| submission.head);
+    let attempt = turn_end::current_turn_end_attempt(db, job_id).await?;
+    let wave_owes_an_answer = settled.is_none()
+        && attempt.as_ref().is_some_and(|attempt| {
+            turn_end::wave_is_moving(&attempt.state)
+                || turn_end::attempt_interrupted_by_restart(
+                    &attempt.state,
+                    attempt.reason.as_deref(),
+                )
+        });
+    if wave_owes_an_answer {
+        return Ok(None);
+    }
+    let wave_ended = attempt.is_some();
+    let armed_at = attempt.map_or(0, |attempt| attempt.created_at);
+    if let Some(submitted) = submission.as_ref().filter(|submitted| {
+        settled.as_ref().is_none_or(|settled| {
+            settled.head != submitted.head_oid && submitted.submitted_at_ms > armed_at
+        })
+    }) {
+        return Ok(Some(HandoffSubject {
+            head: submitted.head_oid.clone(),
+            kept_across: Vec::new(),
+            declined_onto: None,
+            conflict: None,
+            evidence: HandoffEvidence::Submission {
+                at_ms: submitted.submitted_at_ms,
+                wave_ended,
+            },
+            submission_id: Some(submitted.submission_id.clone()),
+        }));
+    }
+    Ok(settled.map(|settled| HandoffSubject {
+        submission_id: submission
+            .filter(|submitted| submitted.head_oid == settled.head)
+            .map(|submitted| submitted.submission_id),
+        head: settled.head,
+        kept_across: settled.kept_across,
+        declined_onto: settled.declined_onto,
+        conflict: None,
+        evidence: HandoffEvidence::Wave {
+            attempt_id: settled.attempt_id,
+        },
+    }))
+}
+
+async fn submission_settlement(
+    orch: &Orchestrator,
+    wave: &HandoffWave,
+    at_ms: i64,
+    snapshot: ChecksSnapshot,
+) -> Result<Option<HandoffSettlement>, String> {
+    if !handoff_wave_due(&snapshot) {
+        return Ok(None);
+    }
+    let mut settlement = HandoffSettlement::of(&snapshot);
+    if let Some(identity) = announced_handoff_identity(&orch.db.local, wave, at_ms).await? {
+        settlement.identity = identity;
+    }
+    Ok(Some(settlement))
+}
+
 pub(crate) async fn route_handoff_checks_edge(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     issue_uri: &str,
 ) {
-    let (attempt_id, head, kept_across, declined_onto, conflict) =
-        match crate::execution::checks_turn_end::settled_wave_head(db, job_id).await {
-            Ok(Some(settled)) => (
-                settled.attempt_id,
-                settled.head,
-                settled.kept_across,
-                settled.declined_onto,
-                None,
-            ),
-            Ok(None) => {
-                match crate::execution::checks_turn_end::conflicted_wave(db, job_id).await {
-                    Ok(Some((attempt_id, conflict))) => (
-                        attempt_id,
-                        conflict.head.clone(),
-                        Vec::new(),
-                        None,
-                        Some(conflict),
-                    ),
-                    Ok(None) => return,
-                    Err(error) => {
-                        log::warn!(
-                            "handoff checks for job {job_id}: wave conflict unread ({error})"
-                        );
-                        return;
-                    }
-                }
-            }
-            Err(error) => {
-                log::warn!("handoff checks for job {job_id}: wave head unread ({error})");
-                return;
-            }
-        };
+    let subject = match handoff_subject(db, job_id).await {
+        Ok(Some(subject)) => subject,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("handoff checks for job {job_id}: judged head unread ({error})");
+            return;
+        }
+    };
     let Ok(Some(coords)) = crate::execution::checks_turn_end::resolve_job_coords(db, job_id).await
     else {
         return;
     };
     let checks_uri = crate::execution::checks_turn_end::checks_uri_for_job(&coords);
+    let HandoffSubject {
+        head,
+        kept_across,
+        declined_onto,
+        conflict,
+        evidence,
+        submission_id,
+    } = subject;
     let wave = HandoffWave {
         issue_uri: issue_uri.to_string(),
         checks_uri,
@@ -502,12 +583,25 @@ pub(crate) async fn route_handoff_checks_edge(
         declined_onto,
         conflict,
     };
-    let at = &wave;
+    let (at, coords, submission_id) = (&wave, &coords, submission_id.as_deref());
     let read = move || async move {
         let snapshot = if at.conflict.is_some() {
             node_checks_settlement(orch, job_id, None).await
         } else {
-            node_checks_settlement_at_head(orch, job_id, &at.head).await
+            match crate::execution::checks::handoff::lanes_outstanding(
+                orch,
+                db,
+                coords,
+                job_id,
+                &at.head,
+                submission_id,
+            )
+            .await
+            {
+                Ok(false) => node_checks_settlement_at_head(orch, job_id, &at.head).await,
+                Ok(true) => Err("its handoff lanes are still running".to_string()),
+                Err(error) => Err(error),
+            }
         };
         snapshot
             .map_err(|error| {
@@ -518,7 +612,19 @@ pub(crate) async fn route_handoff_checks_edge(
             })
             .ok()
     };
-    let settlement = match handoff_settlement(orch, db, &attempt_id, &wave, read).await {
+    let settlement = match &evidence {
+        HandoffEvidence::Wave { attempt_id } => {
+            handoff_settlement(orch, db, attempt_id, &wave, read).await
+        }
+        HandoffEvidence::Submission { at_ms, wave_ended } => match read().await {
+            // WHY: Before any wave is on record, a lane without a verdict may still be about to run.
+            Some(snapshot) if *wave_ended || snapshot.every_lane_answered() => {
+                submission_settlement(orch, &wave, *at_ms, snapshot).await
+            }
+            _ => Ok(None),
+        },
+    };
+    let settlement = match settlement {
         Ok(Some(settlement)) => settlement,
         Ok(None) => return,
         Err(error) => {
