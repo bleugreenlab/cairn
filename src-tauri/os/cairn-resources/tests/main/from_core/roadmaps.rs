@@ -167,6 +167,43 @@ async fn the_collection_filters_by_status_owner_and_lead_and_pages_by_slug() {
     assert!(refused.contains("is not active, paused"), "{refused}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_filter_is_a_thread_even_when_a_project_resource_has_that_name() {
+    let (orch, _) = seeded().await;
+    create(&orch).await;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO threads(id, project_id, parent_thread_id, name, status, created_at, updated_at)
+               SELECT 'metrics-thread', id, NULL, 'metrics', 'active', 1, 1 FROM projects WHERE key = 'prj';
+             INSERT INTO threads(id, project_id, parent_thread_id, name, status, created_at, updated_at)
+               SELECT 'kid-thread', id, 'metrics-thread', 'kid', 'active', 1, 1 FROM projects WHERE key = 'prj';
+             UPDATE roadmaps SET lead_thread_id = 'metrics-thread';
+             UPDATE roadmap_slices SET owner_thread_id = 'kid-thread' WHERE slug = 'boot';",
+        )
+        .await
+        .unwrap();
+    for (query, found) in [
+        ("lead=metrics", 1),
+        ("lead=cairn://p/prj/t/metrics", 1),
+        ("owner=metrics/kid", 1),
+        ("owner=cairn://p/prj/roadmap", 1),
+        ("owner=metrics", 0),
+    ] {
+        let list = read_json(&orch, &format!("{COLLECTION}?{query}&format=json")).await;
+        assert_eq!(list["roadmaps"].as_array().unwrap().len(), found, "{query}");
+    }
+    let refused = read(
+        &orch,
+        &format!("{COLLECTION}?lead=cairn://p/other/t/metrics"),
+    )
+    .await;
+    assert!(
+        refused.contains("is not a thread of this project"),
+        "{refused}"
+    );
+}
+
 async fn lead_notices(orch: &Orchestrator) -> Vec<String> {
     use cairn_core_base::storage::RowExt;
     orch.db

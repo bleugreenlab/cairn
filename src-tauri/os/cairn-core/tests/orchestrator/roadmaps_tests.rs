@@ -562,6 +562,52 @@ async fn a_slice_sequence_is_bounded_and_a_stored_extreme_can_still_be_edited() 
 }
 
 #[tokio::test]
+async fn a_bare_name_is_a_thread_even_when_a_project_resource_has_that_name() {
+    let (orch, db) = fixture("roadmap-bare-names.db").await;
+    db.execute_script(
+        "INSERT INTO threads(id, project_id, parent_thread_id, name, status, attention, created_at, updated_at)
+           VALUES('t-metrics','p',NULL,'metrics','active','none',1,1),
+                 ('t-kid','p','t-metrics','kid','active','none',1,1),
+                 ('t-far-metrics','q',NULL,'metrics','active','none',1,1);"
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    make(
+        &orch,
+        &thread("lead"),
+        json!([
+            {"slug": "bare", "title": "Bare", "owner": "metrics"},
+            {"slug": "child", "title": "Child", "owner": "metrics/kid"},
+            {"slug": "full", "title": "Full", "owner": "cairn://p/p/t/metrics/kid"},
+            {"slug": "flat", "title": "Flat", "owner": "cairn://p/p/a"},
+        ]),
+    )
+    .await
+    .unwrap();
+    edit(&orch, &thread("lead"), json!({"lead": "metrics"}))
+        .await
+        .unwrap();
+    let roadmap = roadmap(&db).await;
+    assert_eq!(roadmap.lead.id, "t-metrics");
+    let owners: Vec<_> = roadmap
+        .slices
+        .iter()
+        .map(|slice| slice.owner.id.as_str())
+        .collect();
+    assert_eq!(owners, ["t-metrics", "t-kid", "t-kid", "t-a"]);
+
+    let refused = edit(
+        &orch,
+        &thread("lead"),
+        json!({"lead": "cairn://p/q/t/metrics"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("another project"), "{refused}");
+}
+
+#[tokio::test]
 async fn a_refused_write_leaves_nothing_behind() {
     let (orch, db) = fixture("roadmap-refusals.db").await;
     let slice = |extra: Value| {

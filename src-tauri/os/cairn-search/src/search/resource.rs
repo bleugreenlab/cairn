@@ -627,7 +627,7 @@ async fn resolve_issue_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<Str
         .map_err(|_| format!("issue='{raw}' is neither an issue number nor an issue URI"))?;
     let Some((project_id, key)) = &scope.project else {
         return Err(format!(
-            "issue={raw} needs one project in scope; give the issue's URI (cairn://p/PROJECT/{raw})"
+            "issue={raw} needs one project in scope; give the issue's URI (cairn://p/PROJECT/{number})"
         ));
     };
     issue_by_number(db, project_id, key, number).await
