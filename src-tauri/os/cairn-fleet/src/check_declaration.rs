@@ -243,13 +243,14 @@ enum SelectionPurpose<'a> {
 
 fn parse_selection(words: &[&str], purpose: SelectionPurpose<'_>) -> Option<Selection> {
     if words == ["bun", "run", "check:rust"] {
-        return Some(Selection::Workspace);
+        return matches!(purpose, SelectionPurpose::Placement).then_some(Selection::Workspace);
     }
-    let cargo_test = words.starts_with(&["cargo", "test"]);
+    let runs_tests = SuiteLearning::invokes(words, CellCommandClass::CargoTest);
     let words_for_clippy = words.starts_with(&["cargo", "clippy"]);
     let build = words.starts_with(&["cargo", "build"]);
     let flags: &[&str] = match words {
         ["cargo", "build" | "test" | "check" | "clippy", rest @ ..] => rest,
+        ["cargo", "nextest", "run", rest @ ..] => rest,
         ["bun", "run", "test:rust", "suite", rest @ ..] => rest,
         ["bun", "run", "test:rust" | "test:rust:full", rest @ ..] => rest,
         _ => return None,
@@ -257,6 +258,7 @@ fn parse_selection(words: &[&str], purpose: SelectionPurpose<'_>) -> Option<Sele
     let mut packages = std::collections::BTreeSet::new();
     let mut workspace = false;
     let mut integration_test = false;
+    let mut library_only = false;
     let mut all_targets = false;
     let mut words = flags.iter().copied();
     while let Some(word) = words.next() {
@@ -289,7 +291,8 @@ fn parse_selection(words: &[&str], purpose: SelectionPurpose<'_>) -> Option<Sele
         let mut value = || attached.or_else(|| words.next());
         if matches!(purpose, SelectionPurpose::ClassReplacement { .. }) {
             match flag {
-                "--test" if cargo_test => integration_test = true,
+                "--test" if runs_tests => integration_test = true,
+                "--lib" if runs_tests => library_only = true,
                 "--all-targets" if attached.is_none() => all_targets = true,
                 "--test"
                 | "--lib"
@@ -335,11 +338,12 @@ fn parse_selection(words: &[&str], purpose: SelectionPurpose<'_>) -> Option<Sele
         if words_for_clippy && !all_targets {
             return None;
         }
-        if integration_test
-            && (workspace
-                || packages.len() != 1
-                || !heavy_package.is_some_and(|heavy| packages.contains(heavy)))
-        {
+        // WHY: with several packages, Cargo builds only those that own a matching
+        // target, so the package that reaches the heavy crate may not be built.
+        let builds_the_heavy_crate = heavy_package.is_some_and(|heavy| {
+            packages.len() == 1 || (!integration_test && packages.contains(heavy))
+        });
+        if (integration_test || library_only) && (workspace || !builds_the_heavy_crate) {
             return None;
         }
     }
@@ -348,6 +352,147 @@ fn parse_selection(words: &[&str], purpose: SelectionPurpose<'_>) -> Option<Sele
     } else {
         (!packages.is_empty()).then_some(Selection::Packages(packages))
     }
+}
+
+const HARMLESS_PROGRAMS: &[&str] = &[
+    "cat", "cut", "echo", "exit", "grep", "head", "printf", "rg", "set", "sort", "tail", "tee",
+    "tr", "uniq", "wc",
+];
+
+#[derive(Debug, Default)]
+pub struct CommandScript {
+    pub commands: Vec<ScriptCommand>,
+    pub unknown: bool,
+}
+
+#[derive(Debug)]
+pub struct ScriptCommand {
+    pub argv: Option<Vec<String>>,
+    pub assignments: Vec<Option<String>>,
+    pub status_survives: bool,
+}
+
+impl CommandScript {
+    pub fn read(command: &str) -> Self {
+        use cairn_common::shell_words::{
+            command_line_without_redirects, is_assignment, Element, Operator, Piece, Word,
+        };
+
+        let mut script = Self::default();
+        let Some(elements) = command_line_without_redirects(command) else {
+            script.unknown = true;
+            return script;
+        };
+        let literal = |word: &Word| word.literal.then(|| word.text.clone());
+        let mut in_workspace_dir = false;
+        let mut pipefail = opens_with_pipefail(command);
+        let mut options_set = false;
+        for (index, element) in elements.iter().enumerate() {
+            let words = match element {
+                Element::Piece(Piece::Command(words)) => words,
+                Element::Piece(_) | Element::Operator(Operator::Background) => {
+                    script.unknown = true;
+                    continue;
+                }
+                Element::Operator(_) => continue,
+            };
+            if words.iter().any(|word| word.substituted) {
+                script.unknown = true;
+                continue;
+            }
+            let split = words.iter().take_while(|word| is_assignment(word)).count();
+            let (assignments, argv) = words.split_at(split);
+            let Some(program) = argv.first() else {
+                script.unknown |= !assignments.iter().all(|word| {
+                    word.text.ends_with("=$?") || word.text.ends_with("=${PIPESTATUS[0]}")
+                });
+                continue;
+            };
+            if program.literal && HARMLESS_PROGRAMS.contains(&program.text.as_str()) {
+                if program.text == "set" {
+                    pipefail &= !options_set;
+                    options_set = true;
+                }
+                continue;
+            }
+            if assignments.is_empty()
+                && !in_workspace_dir
+                && matches!(argv, [cd, path] if cd.literal && path.literal
+                    && cd.text == "cd" && path.text == "src-tauri")
+                && matches!(
+                    elements.get(index + 1),
+                    Some(Element::Operator(Operator::And))
+                )
+            {
+                in_workspace_dir = true;
+                continue;
+            }
+            script.unknown |= in_workspace_dir && program.text != "cargo";
+            script.commands.push(ScriptCommand {
+                argv: argv.iter().map(literal).collect(),
+                assignments: assignments.iter().map(literal).collect(),
+                status_survives: status_survives(&elements, index, pipefail),
+            });
+        }
+        script
+    }
+}
+
+// WHY: read from the raw text, because a redirect that fails to open, a subshell
+// or an unusual argument leaves the option unset, and the parsed words hide some of those.
+fn opens_with_pipefail(command: &str) -> bool {
+    command
+        .trim_start()
+        .strip_prefix("set -")
+        .and_then(|rest| rest.split_once("o pipefail"))
+        .is_some_and(|(flags, rest)| {
+            let rest = rest.trim_start_matches([' ', '\t']);
+            flags.chars().all(|c| matches!(c, 'e' | 'u' | 'x'))
+                && (rest.starts_with([';', '\n']) || rest.starts_with("&&"))
+        })
+}
+
+fn status_survives(
+    elements: &[cairn_common::shell_words::Element],
+    index: usize,
+    pipefail: bool,
+) -> bool {
+    use cairn_common::shell_words::{Element, Operator, Piece};
+
+    let before = index.checked_sub(1).map(|before| &elements[before]);
+    if matches!(before, Some(Element::Operator(Operator::Or))) {
+        return false;
+    }
+    let heads_pipeline = !matches!(
+        before,
+        Some(Element::Operator(Operator::Pipe | Operator::PipeAll))
+    );
+    let mut rest = &elements[index + 1..];
+    while let [others @ .., Element::Operator(Operator::Sequence)] = rest {
+        rest = others;
+    }
+    let mut piped = false;
+    while let [Element::Operator(Operator::Pipe | Operator::PipeAll), Element::Piece(Piece::Command(_)), others @ ..] =
+        rest
+    {
+        piped = true;
+        rest = others;
+    }
+    if piped && !pipefail {
+        while let [Element::Operator(Operator::Sequence), others @ ..] = rest {
+            rest = others;
+        }
+        return heads_pipeline
+            && matches!(rest, [Element::Piece(Piece::Command(words))]
+                if matches!(words.as_slice(), [exit, status]
+                    if exit.text == "exit" && status.text == "${PIPESTATUS[0]}"));
+    }
+    while let [Element::Operator(Operator::And), Element::Piece(Piece::Command(_)), others @ ..] =
+        rest
+    {
+        rest = others;
+    }
+    rest.is_empty()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -392,38 +537,34 @@ impl SuiteLearning {
         closure: Option<&CompileClosure>,
         env: &[(String, String)],
     ) -> Self {
-        use cairn_common::shell_words::{
-            command_line_without_redirects, is_assignment, Element, Operator, Piece,
-        };
         if !Self::is_cargo_class(class) {
             return Self::Attributable;
         }
-        let Some(elements) = command_line_without_redirects(command) else {
+        let script = CommandScript::read(command);
+        let [ScriptCommand {
+            argv: Some(argv),
+            assignments,
+            status_survives,
+        }] = script.commands.as_slice()
+        else {
             return Self::Ambiguous;
         };
-        let words = match elements.as_slice() {
-            [Element::Piece(Piece::Command(words))] => words,
-            [Element::Piece(Piece::Command(cd)), Element::Operator(Operator::And), Element::Piece(Piece::Command(words))]
-                if matches!(cd.as_slice(), [program, path] if program.literal && path.literal && program.text == "cd" && path.text == "src-tauri") =>
-            {
-                words
-            }
-            _ => return Self::Ambiguous,
-        };
-        if words.iter().any(|word| !word.literal || word.substituted) {
+        if script.unknown {
             return Self::Ambiguous;
         }
-        let assignments = words.iter().take_while(|word| is_assignment(word)).count();
-        let args = words[assignments..]
-            .iter()
-            .map(|word| word.text.as_str())
-            .collect::<Vec<_>>();
-        Self::for_argv(
+        let args = argv.iter().map(String::as_str).collect::<Vec<_>>();
+        let learning = Self::for_argv(
             &args,
             class,
             closure,
-            Self::preserves_compile(env) && assignments == 0,
-        )
+            Self::preserves_compile(env) && assignments.is_empty(),
+        );
+        // WHY: `cargo test | tail` succeeds when the compile fails, and a compile
+        // that stopped early would read as a genuinely smaller one.
+        if learning == Self::Representative && !status_survives {
+            return Self::Attributable;
+        }
+        learning
     }
 
     fn preserves_compile(env: &[(String, String)]) -> bool {
@@ -445,18 +586,32 @@ impl SuiteLearning {
         )
     }
 
+    fn invokes(args: &[&str], class: CellCommandClass) -> bool {
+        match class {
+            CellCommandClass::CargoClippy => matches!(
+                args,
+                ["cargo", "clippy", ..] | ["bun", "run", "check:rust", ..]
+            ),
+            CellCommandClass::CargoTest => matches!(
+                args,
+                ["cargo", "test", ..]
+                    | ["cargo", "nextest", "run", ..]
+                    | ["bun", "run", "test:rust" | "test:rust:full", ..]
+            ),
+            _ => false,
+        }
+    }
+
     fn for_argv(
         args: &[&str],
         class: CellCommandClass,
         closure: Option<&CompileClosure>,
         default_env: bool,
     ) -> Self {
-        let verb = match class {
-            CellCommandClass::CargoClippy => "clippy",
-            CellCommandClass::CargoTest => "test",
-            _ => return Self::Attributable,
-        };
-        if !matches!(args, ["cargo", subcommand, ..] if *subcommand == verb) {
+        if !Self::is_cargo_class(class) {
+            return Self::Attributable;
+        }
+        if !Self::invokes(args, class) {
             return Self::Ambiguous;
         }
         if !default_env || matches!(closure, Some(CompileClosure::Narrow)) {
@@ -640,307 +795,5 @@ pub fn check_process_batch(
 }
 
 #[cfg(test)]
-mod batch_contract_tests {
-    use super::*;
-    use crate::testing::{batch_envelope, provenance_request};
-    use cairn_common::executor_protocol::{ExecutorSelector, ProcessBatchExecution};
-
-    #[test]
-    fn cargo_class_learning_tracks_single_invocations_and_heavy_targets() {
-        use CellCommandClass::{CargoClippy, CargoTest};
-        use SuiteLearning::{Ambiguous, Attributable, Representative};
-
-        let heavy = CompileClosure::Reaches("cairn-core".into());
-        for (command, class, closure, expected) in [
-            (
-                "cargo clippy -p cairn-core --all-targets",
-                CargoClippy,
-                Some(&heavy),
-                Representative,
-            ),
-            (
-                "cd src-tauri && cargo test -p cairn-core --test fleet -- one_test",
-                CargoTest,
-                Some(&heavy),
-                Representative,
-            ),
-            ("cargo clippy --workspace", CargoClippy, None, Attributable),
-            (
-                "cargo clippy -p cairn-core",
-                CargoClippy,
-                Some(&heavy),
-                Attributable,
-            ),
-            (
-                "cargo clippy --workspace -- --all-targets",
-                CargoClippy,
-                None,
-                Attributable,
-            ),
-            (
-                "cargo test --workspace --all-targets",
-                CargoTest,
-                None,
-                Representative,
-            ),
-            (
-                "cargo test --workspace --exclude cairn-core",
-                CargoTest,
-                Some(&heavy),
-                Attributable,
-            ),
-            (
-                "cargo test --workspace --doc",
-                CargoTest,
-                Some(&heavy),
-                Attributable,
-            ),
-            (
-                "cargo test -p carrier --test smoke",
-                CargoTest,
-                Some(&heavy),
-                Attributable,
-            ),
-            (
-                "cargo test -p leaf",
-                CargoTest,
-                Some(&CompileClosure::Narrow),
-                Attributable,
-            ),
-            (
-                "cargo clippy && cargo test",
-                CargoClippy,
-                Some(&heavy),
-                Ambiguous,
-            ),
-            (
-                "cargo clippy; cargo build",
-                CargoClippy,
-                Some(&heavy),
-                Ambiguous,
-            ),
-            (
-                "cargo clippy | tee output",
-                CargoClippy,
-                Some(&heavy),
-                Ambiguous,
-            ),
-            (
-                "cargo clippy $(printf -- --workspace)",
-                CargoClippy,
-                Some(&heavy),
-                Ambiguous,
-            ),
-            (
-                "cargo test -p cairn-core",
-                CargoClippy,
-                Some(&heavy),
-                Ambiguous,
-            ),
-        ] {
-            assert_eq!(
-                SuiteLearning::for_shell(command, class, closure, &[]),
-                expected,
-                "{command}"
-            );
-        }
-
-        let items = ["clippy", "test"].map(|verb| ProcessBatchItem {
-            args: vec![verb.into(), "--workspace".into(), "--all-targets".into()],
-            ..env_only_check_item(Vec::new())
-        });
-        for (item, class) in items.iter().zip([CargoClippy, CargoTest]) {
-            assert_eq!(item.command_class(), class);
-            assert_eq!(SuiteLearning::for_item(item, class, None), Representative);
-            let metadata = SuiteLearning::for_item(item, class, None);
-            let key = crate::resource_profiles::suite_key("cairn", None, class).unwrap();
-            assert_eq!(metadata.suite(Some(&key)), Some(key.as_str()));
-        }
-    }
-
-    #[test]
-    fn a_check_batch_carries_the_envelope_it_was_placed_on() {
-        use cairn_common::executor_protocol::EdgeId;
-
-        let envelope = batch_envelope(EdgeId::BatchSpawnFilesystemConfined);
-        let mut request = provenance_request();
-        request.executor = Some(ExecutorSelector {
-            containment: Some(envelope.clone()),
-            ..ExecutorSelector::default()
-        });
-
-        assert_eq!(
-            check_batch_containment(&request),
-            Some(envelope.clone()),
-            "the envelope placement matched on is the one the batch carries"
-        );
-        let batch = check_process_batch(
-            Vec::new(),
-            Some("ctx".into()),
-            check_batch_containment(&request),
-            WRITE_CHECK_SILENCE_BOUND_MS,
-        );
-        assert_eq!(
-            batch.containment,
-            Some(envelope),
-            "the check adapter must not drop a non-empty envelope"
-        );
-    }
-
-    #[test]
-    fn a_check_batch_without_an_envelope_is_unchanged() {
-        let mut request = provenance_request();
-        request.executor = Some(ExecutorSelector {
-            os: Some("macos".into()),
-            ..ExecutorSelector::default()
-        });
-        assert_eq!(check_batch_containment(&request), None);
-
-        let batch = check_process_batch(
-            Vec::new(),
-            Some("ctx".into()),
-            check_batch_containment(&request),
-            WRITE_CHECK_SILENCE_BOUND_MS,
-        );
-        assert_eq!(batch.containment, None);
-    }
-
-    #[test]
-    fn check_batches_materialize_content_environment() {
-        let item = ProcessBatchItem {
-            verdict_target: None,
-            files: Vec::new(),
-            stop_grace_ms: None,
-            stated_admission: None,
-            header: "protocol".into(),
-            stream_id: "protocol".into(),
-            execution: ProcessBatchExecution::Direct,
-            program: "true".into(),
-            args: Vec::new(),
-            env: vec![
-                (
-                    "CAIRN_CHECK_CHANGED_FILES_CONTENT".into(),
-                    "src/lib.rs".into(),
-                ),
-                (
-                    "CAIRN_CHECK_BASE_CONTENT_CONTENT".into(),
-                    "{\"src/lib.rs\":\"base\"}".into(),
-                ),
-                ("PRESERVED".into(), "yes".into()),
-            ],
-            stdin: None,
-            timeout_ms: 1,
-            command_resource_identity: None,
-            verdict_environment_names: Vec::new(),
-            silence_bound_ms: 0,
-            sandbox_mode: None,
-            environment: Default::default(),
-        };
-
-        let batch = check_process_batch(vec![item], None, None, WRITE_CHECK_SILENCE_BOUND_MS);
-        assert_eq!(batch.files.len(), 2);
-        assert_eq!(batch.files[0].env, "CAIRN_CHECK_CHANGED_FILES");
-        assert_eq!(batch.files[0].contents, "src/lib.rs");
-        assert_eq!(batch.files[1].env, "CAIRN_CHECK_BASE_CONTENT");
-        assert_eq!(batch.files[1].contents, "{\"src/lib.rs\":\"base\"}");
-        assert_eq!(
-            batch.items[0].env,
-            vec![
-                ("PRESERVED".into(), "yes".into()),
-                ("CARGO_INCREMENTAL".into(), "0".into()),
-            ]
-        );
-    }
-
-    fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
-        ProcessBatchItem {
-            verdict_target: None,
-            files: Vec::new(),
-            stop_grace_ms: None,
-            stated_admission: None,
-            header: "compile".into(),
-            stream_id: "compile".into(),
-            execution: ProcessBatchExecution::Direct,
-            program: "cargo".into(),
-            args: vec!["check".into()],
-            env,
-            stdin: None,
-            timeout_ms: 0,
-            silence_bound_ms: 0,
-            command_resource_identity: None,
-            verdict_environment_names: Vec::new(),
-            sandbox_mode: None,
-            environment: Default::default(),
-        }
-    }
-
-    #[test]
-    fn check_process_batch_defaults_cargo_incremental_off() {
-        let batch = check_process_batch(
-            vec![env_only_check_item(Vec::new())],
-            None,
-            None,
-            WRITE_CHECK_SILENCE_BOUND_MS,
-        );
-        assert_eq!(
-            batch.items[0].env,
-            vec![("CARGO_INCREMENTAL".into(), "0".into())]
-        );
-    }
-
-    #[test]
-    fn check_process_batch_preserves_an_explicit_cargo_incremental() {
-        let batch = check_process_batch(
-            vec![env_only_check_item(vec![(
-                "CARGO_INCREMENTAL".into(),
-                "1".into(),
-            )])],
-            None,
-            None,
-            REVIEW_CHECK_SILENCE_BOUND_MS,
-        );
-        assert_eq!(
-            batch.items[0].env,
-            vec![("CARGO_INCREMENTAL".into(), "1".into())]
-        );
-    }
-
-    #[test]
-    fn check_batches_discard_declared_duration_kill_budgets() {
-        let item = |header: &str, timeout_ms| ProcessBatchItem {
-            verdict_target: None,
-            files: Vec::new(),
-            stop_grace_ms: None,
-            stated_admission: None,
-            header: header.into(),
-            stream_id: header.into(),
-            execution: ProcessBatchExecution::Direct,
-            program: "true".into(),
-            args: Vec::new(),
-            env: Vec::new(),
-            stdin: None,
-            timeout_ms,
-            silence_bound_ms: 0,
-            command_resource_identity: None,
-            verdict_environment_names: Vec::new(),
-            sandbox_mode: None,
-            environment: Default::default(),
-        };
-
-        let batch = check_process_batch(
-            vec![item("learned", 180_000), item("unmeasured", 900_000)],
-            None,
-            None,
-            REVIEW_CHECK_SILENCE_BOUND_MS,
-        );
-
-        assert!(
-            batch.items.iter().all(|item| item.timeout_ms == 0),
-            "configured and learned duration bounds both lose kill authority"
-        );
-        assert!(batch
-            .items
-            .iter()
-            .all(|item| item.silence_bound_ms == REVIEW_CHECK_SILENCE_BOUND_MS));
-    }
-}
+#[path = "check_declaration_tests.rs"]
+mod batch_contract_tests;

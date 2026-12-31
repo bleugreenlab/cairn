@@ -46,6 +46,16 @@ fn only_a_plain_selecting_compile_names_its_packages() {
             &["a"],
         ),
         ("cargo test -p a some_test_name -j8", &["a"]),
+        ("cargo test -p a | tail", &["a"]),
+        ("cargo nextest run -p a", &["a"]),
+        (
+            "cd src-tauri && cargo test -p a 2>&1 | grep -v Compiling | tail -40; exit ${PIPESTATUS[0]}",
+            &["a"],
+        ),
+        (
+            "bun run test:rust -p a > \"$TMPDIR/log\" 2>&1; code=$?; tail -40 \"$TMPDIR/log\"; exit $code",
+            &["a"],
+        ),
     ] {
         assert_eq!(
             packages(command).as_deref(),
@@ -82,11 +92,12 @@ fn only_a_plain_selecting_compile_names_its_packages() {
         "cargo build -p a --manifest-path elsewhere/Cargo.toml",
         "cargo run -p a",
         "cargo bench -p a",
-        "cargo nextest run -p a",
+        "cargo nextest list -p a",
+        "cargo test -p a | python3 report.py",
+        "cargo test -p a & tail log",
         "cargo test -p a && cargo test -p cairn-core",
         "cargo test -p a -- x && cargo test -p cairn-core",
         "cargo test -p a; cargo test -p cairn-core",
-        "cargo test -p a | tail",
         "cd elsewhere && cargo test -p a",
         "cd src-tauri && cargo test -p a && cargo test --workspace",
         "CARGO_BUILD_JOBS=$JOBS cargo test -p a",
@@ -143,6 +154,7 @@ fn an_ad_hoc_compile_is_narrow_only_when_its_selection_avoids_the_heavy_crates()
         "cargo build -p cairn-common",
         r#"printf '%s' 'compiling; && ||' > "$CAIRN_BATCH_PROGRESS"; cargo test -p cairn-common"#,
         "cargo check -p cairn-common\ncargo test -p cairn-common",
+        "cargo nextest run -p cairn-common 2>&1 | tail -80; exit ${PIPESTATUS[0]}",
     ] {
         assert_eq!(class_of(narrow), CompileClosure::Narrow, "{narrow}");
     }
@@ -151,6 +163,8 @@ fn an_ad_hoc_compile_is_narrow_only_when_its_selection_avoids_the_heavy_crates()
         "bun run test:rust -p cairn-resources --lib",
         "cargo test -p cairn-common -p cairn-core",
         "cargo test --workspace",
+        "cargo test -p cairn-core 2>&1 | tail -80",
+        "cargo test -p cairn-common || cargo nextest run -p cairn-core",
         "cargo build -p cairn-core",
         "cargo build -p cairn-common -p cairn-core",
         r#"printf '%s\n' compiling > "$CAIRN_BATCH_PROGRESS"; cargo test -p cairn-core"#,
@@ -171,7 +185,8 @@ fn an_ad_hoc_compile_is_narrow_only_when_its_selection_avoids_the_heavy_crates()
         "cargo test -p cairn-vcs",
         "cargo test -p cairn-workspace-hack",
         "cargo test -p no-such-crate",
-        "cargo test -p cairn-common || cargo nextest run -p cairn-core",
+        "cargo test -p cairn-common || cargo nextest run",
+        "cargo test -p cairn-common | python3 report.py",
         "printf '%s' \"$(cargo test -p cairn-core)\"; cargo test -p cairn-common",
         "cargo test -p cairn-common > \"$(cargo test -p cairn-core)\"",
         "cargo build -p cairn-common --release",

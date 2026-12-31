@@ -12299,6 +12299,11 @@ pub struct LearnedResourceEstimate {
 /// tip arrives, and spaces healthy main lanes by a default interval. A withdrawn
 /// offer is answered with the `Lost` reply every executor already handles, and
 /// the interval only decides when the runner asks, so no message changes.
+///
+/// The runner reads more shapes of an agent's Cargo command when it prices the
+/// batch and learns from the peak the executor already reports. Both happen in
+/// the runner, and no message or field changes, so an older executor receives and
+/// runs the same batch and reports the same measurements.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]

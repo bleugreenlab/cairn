@@ -445,6 +445,93 @@ async fn heavy_cargo_class_peaks_follow_recent_representative_compiles() {
 }
 
 #[tokio::test]
+async fn the_test_commands_agents_run_retire_a_stale_class_peak() {
+    use crate::check_declaration::{CompileClosure, SuiteLearning};
+
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("class-peak-commands.db").await);
+    let class = CellCommandClass::CargoTest;
+    let key = suite_key("cairn", None, class).unwrap();
+    let fedora = context("fedora:fedora");
+    let heavy = CompileClosure::Reaches("cairn-core".into());
+    let ran = |command: &'static str, meta: CellExecutionMeta, tree| {
+        let (db, key, fedora) = (db.clone(), key.clone(), fedora.clone());
+        let learning = SuiteLearning::for_shell(command, class, Some(&heavy), &[]);
+        async move {
+            observe_suite(
+                db,
+                learning.suite(Some(&key)),
+                class,
+                &fedora,
+                &meta,
+                CompletionKind::Succeeded,
+                MachineAdmission::default(),
+                CompletedSource {
+                    representative_class_compile: learning == SuiteLearning::Representative,
+                    ..dated(tree)
+                },
+            )
+            .await
+        }
+    };
+    let figure = || {
+        let (db, key, fedora) = (db.clone(), key.clone(), fedora.clone());
+        async move {
+            resolve_process_demand(db, None, Some(&key), class, None, &fedora)
+                .await
+                .demand
+                .unwrap()
+                .peak_bytes
+        }
+    };
+
+    ran("cargo test --workspace", from_nothing(33 * GIB, 1), 1).await;
+    for at in 2..12 {
+        for command in [
+            "bun run test:rust -p cairn-core 2>&1 | tail -80",
+            "set -o pipefail | cat; cargo test -p cairn-core | tail -1",
+            "set - -o pipefail; cargo test -p cairn-core | tail",
+            "set -o pipefail > /missing/log; cargo test -p cairn-core | tail",
+            "cargo test -p cairn-core && cargo clippy -p cairn-core",
+        ] {
+            ran(command, from_nothing(GIB, at), 2).await;
+        }
+    }
+    assert_eq!(
+        figure().await,
+        33 * GIB,
+        "a hidden exit status or a mixed compile never lowers the class"
+    );
+
+    for (at, command) in [
+        "bun run test:rust -p cairn-core --lib",
+        "cargo nextest run -p cairn-core",
+        "cd src-tauri && cargo test -p cairn-core --lib 2>&1 | tail -80; exit ${PIPESTATUS[0]}",
+        "printf 'compiling\\n' > \"$CAIRN_BATCH_PROGRESS\"; bun run test:rust -p cairn-orch --lib",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ran(command, from_nothing(11 * GIB, 20 + at as u64), 2).await;
+        assert_eq!(figure().await, 33 * GIB, "{command}");
+    }
+    ran(
+        "bun run test:rust -p cairn-core --test domains",
+        from_nothing(12 * GIB, 30),
+        2,
+    )
+    .await;
+    assert_eq!(figure().await, 12 * GIB);
+
+    ran(
+        "bun run test:rust -p cairn-core 2>&1 | tail -80",
+        warm_compile(16 * GIB, 31),
+        2,
+    )
+    .await;
+    assert_eq!(figure().await, 16 * GIB, "a new high counts at once");
+}
+
+#[tokio::test]
 async fn below_standing_class_kills_preserve_age_and_bound_the_replacement() {
     for (kill, clean, expected) in [(4, 21, 21), (10, 2, 10), (33, 21, 33)] {
         let db = Arc::new(

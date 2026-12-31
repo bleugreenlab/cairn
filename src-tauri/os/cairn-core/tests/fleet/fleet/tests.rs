@@ -314,7 +314,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
     let resources = "bun run test:rust -p cairn-resources --lib";
     let core = "cargo test -p cairn-core";
     let compound = "cargo test -p cairn-common && cargo test -p cairn-core";
-    let opaque = "cargo test -p cairn-common && cargo nextest run -p cairn-core";
+    let opaque = "cargo test -p cairn-common && bash test-core.sh";
     let fixture = cairn_core::execution::inputs::fixtures::real_workspace();
     let entries = fixture.entries();
     let snapshot = cairn_core::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
@@ -5750,6 +5750,11 @@ async fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared
                     shell("cargo clippy --workspace --all-targets", Vec::new()),
                     direct("cargo", &["test", "--workspace"]),
                     direct("cargo", &["clippy", "--workspace"]),
+                    shell(
+                        "bun run test:rust --workspace 2>&1 | tail -80; exit ${PIPESTATUS[0]}",
+                        Vec::new(),
+                    ),
+                    shell("bun run test:rust --workspace 2>&1 | tail -80", Vec::new()),
                 ],
                 tool_use_id: "tool-use".to_string(),
                 stop_on_error: true,
@@ -5792,6 +5797,8 @@ async fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared
             ProcessSandboxMode::Confined,
             ProcessSandboxMode::Confined,
             ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
         ],
         "only the declared check leaves the batch's fence"
     );
@@ -5802,6 +5809,8 @@ async fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared
     assert!(plan.batch_suites[5].is_representative_class_compile());
     assert!(plan.batch_suites[6].is_representative_class_compile());
     assert!(!plan.batch_suites[7].is_representative_class_compile());
+    assert!(plan.batch_suites[8].is_representative_class_compile());
+    assert!(!plan.batch_suites[9].is_representative_class_compile());
 
     let mut batch = serialize(None);
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));

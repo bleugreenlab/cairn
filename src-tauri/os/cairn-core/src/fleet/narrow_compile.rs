@@ -4,12 +4,8 @@ use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
 
 use crate::config::project_settings::NarrowMemoryClass;
 use crate::execution::inputs::{TreeBlobs, TreeSnapshot};
-use cairn_fleet::check_declaration::CompileClosure;
-
-use cairn_fleet::check_declaration::item_command;
-
-use cairn_fleet::check_declaration::select_argv;
 pub use cairn_fleet::check_declaration::Selection;
+use cairn_fleet::check_declaration::{item_command, select_argv, CommandScript, CompileClosure};
 
 #[derive(Default)]
 #[doc(hidden)]
@@ -20,68 +16,25 @@ pub struct CommandSelections {
 
 #[doc(hidden)]
 pub fn selection(command: &str) -> CommandSelections {
-    use cairn_common::shell_words::{
-        command_line_without_redirects, is_assignment, Element, Operator, Piece,
+    let script = CommandScript::read(command);
+    let mut result = CommandSelections {
+        unknown: script.unknown,
+        ..Default::default()
     };
-
-    let Some(elements) = command_line_without_redirects(command) else {
-        return CommandSelections {
-            unknown: true,
-            ..Default::default()
-        };
-    };
-    let mut result = CommandSelections::default();
-    let mut in_workspace_dir = false;
-    for (index, element) in elements.iter().enumerate() {
-        let Element::Piece(Piece::Command(words)) = element else {
-            result.unknown |= !matches!(
-                element,
-                Element::Operator(Operator::And | Operator::Or | Operator::Sequence)
-            );
-            continue;
-        };
-        let assignments = words.iter().take_while(|word| is_assignment(word)).count();
-        let argv = &words[assignments..];
-        let args: Vec<_> = argv.iter().map(|word| word.text.as_str()).collect();
-        if words.iter().any(|word| word.substituted) {
-            result.unknown = true;
-            continue;
-        }
-        if let ["cd", "src-tauri"] = args.as_slice() {
-            if assignments == 0
-                && !in_workspace_dir
-                && matches!(
-                    elements.get(index + 1),
-                    Some(Element::Operator(Operator::And))
-                )
-            {
-                in_workspace_dir = true;
-                continue;
-            }
-        }
-        result.unknown |= words[..assignments].iter().any(|word| {
-            !(word.literal
-                && (word.text == "CAIRN_CHECK_RAW=1"
-                    || word
-                        .text
+    for command in script.commands {
+        result.unknown |= !command.assignments.iter().all(|assignment| {
+            assignment.as_deref().is_some_and(|text| {
+                text == "CAIRN_CHECK_RAW=1"
+                    || text
                         .strip_prefix("CARGO_BUILD_JOBS=")
-                        .is_some_and(|count| count.parse::<u32>().is_ok_and(|count| count > 0))))
+                        .is_some_and(|count| count.parse::<u32>().is_ok_and(|count| count > 0))
+            })
         });
-        if assignments == 0
-            && matches!(argv, [program, format, ..] if program.literal && program.text == "printf"
-                && format.literal && matches!(format.text.as_str(), "%s" | r"%s\n"))
-        {
-            continue;
-        }
-        if in_workspace_dir && args.first() != Some(&"cargo") {
-            result.unknown = true;
-        }
-        match argv
-            .iter()
-            .all(|word| word.literal)
-            .then(|| select_argv(&args))
-            .flatten()
-        {
+        let selected = command
+            .argv
+            .as_deref()
+            .and_then(|argv| select_argv(&argv.iter().map(String::as_str).collect::<Vec<_>>()));
+        match selected {
             Some(selection) => result.compiles.push(selection),
             None => result.unknown = true,
         }
