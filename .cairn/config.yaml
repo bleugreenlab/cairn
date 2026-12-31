@@ -504,6 +504,7 @@ checks:
     impact:
     - src-tauri/turso_migrations/**
     - src-tauri/os/cairn-db/src/storage/migrations.rs
+    - src-tauri/os/cairn-db/src/storage/migrations/**
     - src-tauri/os/cairn-db/src/storage/migration_files.rs
     - src-tauri/os/cairn-db/src/storage/retention.rs
     - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
@@ -2141,6 +2142,7 @@ extraInputs:
   - src-tauri/os/cairn-core/src/execution/checks.rs
   - src-tauri/os/cairn-db/src/storage/migration_files.rs
   - src-tauri/os/cairn-db/src/storage/migrations.rs
+  - src-tauri/os/cairn-db/src/storage/migrations/**
   - src-tauri/os/cairn-db/src/storage/retention.rs
   - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
   - src-tauri/os/cairn-core-base/src/search_catalog.rs

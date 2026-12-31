@@ -320,7 +320,7 @@ mod jobs_base_commit_sql_reach {
         "os/cairn-resources/src/mutations/dispatch/rebase/acceptance.rs",
         "os/cairn-resources/src/mutations/dispatch/rebase/acceptance/tests.rs",
         "os/cairn-core/src/orchestrator/base_advance.rs",
-        "os/cairn-db/src/storage/migrations.rs",
+        "os/cairn-db/src/storage/migrations/tests/jobs.rs",
     ];
 
     const SCANNED_ROOTS: &[&str] = &[
