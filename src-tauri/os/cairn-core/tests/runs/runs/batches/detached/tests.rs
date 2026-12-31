@@ -555,6 +555,86 @@ async fn finishing_a_batch_queues_its_notice_in_the_same_write() {
         .unwrap();
     assert!(notices(db).await.contains(&notice_sentence(&lost)));
 }
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_result_summary_reads_as_a_sentence_for_every_verdict() {
+    let db = db_with_job().await;
+    for (index, (verdict, summary)) in [
+        ("succeeded", "call 47 succeeded"),
+        ("failed", "call 47 failed"),
+        ("timed out", "call 47 timed out"),
+        ("finished", "call 47 finished"),
+        ("lost", "call 47 lost"),
+        (
+            "suspended on an item's own approval",
+            "call 47 suspended on an item's own approval",
+        ),
+        ("it was cancelled", "call 47 cancelled"),
+        (
+            "it was cancelled by the operator",
+            "call 47 was cancelled by the operator",
+        ),
+        ("it was never placed", "call 47 was never placed"),
+        (
+            "it was never placed (waiting for a machine)",
+            "call 47 was never placed (waiting for a machine)",
+        ),
+        ("it could not execute", "call 47 could not execute"),
+        ("its outcome is unknown", "call 47: outcome unknown"),
+        (
+            "its commands ran but their changes could not be published",
+            "call 47: changes could not be published",
+        ),
+        (
+            "checkout settlement failed",
+            "call 47: checkout settlement failed",
+        ),
+        ("item 1 failed", "call 47: item 1 failed"),
+        ("2 of 3 items failed", "call 47: 2 of 3 items failed"),
+        (
+            "its machine's enrolment is gone; its commit was discarded",
+            "call 47: its machine's enrolment is gone; its commit was discarded",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request_id = format!("req-{index}");
+        let notice_id = late_notice_id(&request_id);
+        let row = DetachedBatch {
+            request_id: request_id.clone(),
+            number: Some(BatchNumber::Call(47)),
+            ..batch(DetachedState::Settled, false, None)
+        };
+        db.write(|c| {
+            let (row, request_id, notice_id) = (row.clone(), request_id.clone(), notice_id.clone());
+            Box::pin(async move {
+                queue_notice_as(
+                    c,
+                    &notice_id,
+                    "job",
+                    &request_id,
+                    "a late result",
+                    chrono::Utc::now().timestamp(),
+                    Some((&row, verdict)),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        let result =
+            cairn_core::messages::side_channel::peek_pending_side_channel_for_job_async(&db, "job")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|notice| notice.id == notice_id)
+                .and_then(|notice| notice.late_tool_result)
+                .expect(verdict);
+        assert_eq!(result.summary, summary);
+        assert_eq!(result.is_error, verdict != SUCCEEDED_VERDICT, "{verdict}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detached_batch_still_reports_to_its_job_after_its_idle_process_is_released() {
     for grounds in [

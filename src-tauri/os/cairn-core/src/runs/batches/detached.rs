@@ -1989,6 +1989,26 @@ pub fn late_notice_id(request_id: &str) -> String {
     )
 }
 
+fn late_result_summary(label: &str, verdict: &str) -> String {
+    match verdict {
+        "it was cancelled" => format!("{label} cancelled"),
+        "its outcome is unknown" => format!("{label}: outcome unknown"),
+        "its commands ran but their changes could not be published" => {
+            format!("{label}: changes could not be published")
+        }
+        SUCCEEDED_VERDICT
+        | "failed"
+        | "timed out"
+        | "finished"
+        | "lost"
+        | "suspended on an item's own approval" => format!("{label} {verdict}"),
+        _ => match verdict.strip_prefix("it ") {
+            Some(predicate) => format!("{label} {predicate}"),
+            None => format!("{label}: {verdict}"),
+        },
+    }
+}
+
 async fn queue_notice_as(
     c: &cairn_db::storage::TrackedConnection,
     notice_id: &str,
@@ -2016,11 +2036,11 @@ async fn queue_notice_as(
         Some(crate::orchestrator::wakes::LateToolResult {
             detail_uri,
             tool_use_id,
-            summary: format!(
-                "{} {verdict}",
-                batch
+            summary: late_result_summary(
+                &batch
                     .number
-                    .map_or_else(|| format!("run {request_id}"), BatchNumber::label)
+                    .map_or_else(|| format!("run {request_id}"), BatchNumber::label),
+                verdict,
             ),
             is_error: verdict != SUCCEEDED_VERDICT,
         })
