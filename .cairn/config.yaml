@@ -2170,6 +2170,8 @@ extraInputs:
   - src-tauri/os/cairn-common/src/service/mod.rs
   - src-tauri/os/cairn-common/src/service/windows_task.rs
   - src-tauri/os/cairn-core/src/execution/checks.rs
+  # rust-related.test.ts holds every check-semantics root to rust:cairn-build-id.
+  - src-tauri/os/cairn-checkenv/src/source_identity.rs
   - src-tauri/os/cairn-db/src/storage/migration_files.rs
   - src-tauri/os/cairn-db/src/storage/migrations.rs
   - src-tauri/os/cairn-db/src/storage/migrations/**
@@ -2310,7 +2312,16 @@ extraInputs:
   - src-tauri/os/cairn-pages/src/render.rs
   rust:cairn-build-id:
   # build.rs compiles the identity's walk and hash from cairn-checkenv by #[path].
-  - src-tauri/os/cairn-checkenv/src/source_identity.rs
+  # tests/check_semantics_scope.rs scans CHECK_SEMANTICS_ROOTS and the directories
+  # that hold check-shaped modules; scripts/lib/rust-related.test.ts holds every
+  # root to these globs.
+  - src-tauri/os/cairn-checkenv/src/**/*.rs
+  - src-tauri/os/cairn-checks/src/**/*.rs
+  - src-tauri/os/cairn-core/src/execution/**/*.rs
+  - src-tauri/os/cairn-core/src/config/check*.rs
+  - src-tauri/os/cairn-config/src/project_settings.rs
+  - src-tauri/os/cairn-db/src/storage/check_transports.rs
+  - src-tauri/os/cairn-domain/src/project.rs
   rust:cairn-common:
   - docs/security/operator-act-encoding.md
   - packages/ui/src/generated/query-keys.json
