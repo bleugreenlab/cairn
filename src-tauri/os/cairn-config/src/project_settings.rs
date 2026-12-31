@@ -87,9 +87,9 @@ pub struct MaterializationSettings {
 
 use crate::models::{read_declared_check, DeclaredCheck};
 pub use crate::models::{
-    BatchCadenceContext, BranchCadence, CheckCommand, CheckPolicy, CheckResourceClass,
-    CheckScopeSelector, CheckTree, CheckVocabulary, CheckWhen, CrossTarget, MainCadence,
-    NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
+    BatchCadenceContext, BatchedMergeSettings, BranchCadence, CheckCommand, CheckPolicy,
+    CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary, CheckWhen, CrossTarget,
+    MainCadence, NarrowMemoryClass, PopulateConfig, UnsupportedCheck, MAX_BATCH_PRS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -524,6 +524,8 @@ pub struct ProjectSettingsFile {
     pub requires: Option<Vec<cairn_common::executor_protocol::ProjectCapability>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_budgets: Option<CheckBudgets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batched_merge: Option<BatchedMergeSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishSettings>,
 
@@ -1300,6 +1302,8 @@ struct LegacyProjectSettingsFile {
     #[serde(default)]
     check_budgets: Option<CheckBudgets>,
     #[serde(default)]
+    batched_merge: Option<BatchedMergeSettings>,
+    #[serde(default)]
     publish: Option<PublishSettings>,
     #[serde(default)]
     contribution: Option<ContributionSettings>,
@@ -1713,6 +1717,7 @@ fn parse_project_settings_under(
         scratch: legacy.scratch,
         requires: legacy.requires,
         check_budgets: legacy.check_budgets,
+        batched_merge: legacy.batched_merge,
         publish: legacy.publish,
         contribution: legacy.contribution,
         live_at: legacy.live_at.map(|value| match value {
@@ -2152,6 +2157,7 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "pinBumps",
     "approvedCommands",
     "checkBudgets",
+    "batchedMerge",
     "publish",
     "contribution",
     "liveAt",
@@ -2248,6 +2254,7 @@ pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
     "scratch",
     "requires",
     "checkBudgets",
+    "batchedMerge",
     "publish",
     "contribution",
     "liveAt",
@@ -3446,6 +3453,85 @@ contribution:
         .unwrap();
         let contract = checks_contract_from(parsed).unwrap();
         assert_eq!(contract.budgets.review_wave_ms(), Some(120_000));
+    }
+
+    #[test]
+    fn batched_merge_defaults_bounds_and_unknown_keys() {
+        let parse = |yaml: &str| parse_project_settings(yaml).map(|(file, _)| file.batched_merge);
+        assert_eq!(parse("setupCommands: []\n").unwrap(), None);
+        let defaults = BatchedMergeSettings {
+            enabled: false,
+            min: 2,
+            max_lines: 1000,
+            every_minutes: 15,
+        };
+        assert_eq!(parse("batchedMerge: {}\n").unwrap(), Some(defaults));
+        assert_eq!(
+            parse("batchedMerge:\n  enabled: true\n  everyMinutes: 1\n").unwrap(),
+            Some(BatchedMergeSettings {
+                enabled: true,
+                every_minutes: 1,
+                ..defaults
+            })
+        );
+        assert_eq!(
+            defaults.lone_pr_flush_after(),
+            std::time::Duration::from_secs(30 * 60)
+        );
+
+        for (field, value) in [
+            ("enabled", serde_json::json!("yes")),
+            ("min", serde_json::json!(0)),
+            ("maxLines", serde_json::json!(-1)),
+            ("everyMinutes", serde_json::json!(1.5)),
+            ("everyMinutes", serde_json::json!("15m")),
+            ("maxLines", serde_json::json!(4_294_967_296_u64)),
+            ("every", serde_json::json!(15)),
+        ] {
+            let block = serde_json::json!({ field: value });
+            let yaml =
+                serde_yaml::to_string(&serde_json::json!({ "batchedMerge": block })).unwrap();
+            for error in [
+                parse(&yaml).unwrap_err(),
+                validate_workspace_settings_field("batchedMerge", &block).unwrap_err(),
+                serde_json::from_value::<BatchedMergeSettings>(block)
+                    .unwrap_err()
+                    .to_string(),
+            ] {
+                assert!(error.contains(field), "{field}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_rewrite_keeps_batched_merge() {
+        let temp = TempDir::new().unwrap();
+        let source = ProjectConfigSource::InTree {
+            checkout: temp.path(),
+        };
+        let path = source_config_path(&source);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "ciCommands: [old]\nbatchedMerge:\n  enabled: true\n  maxLines: 400\n",
+        )
+        .unwrap();
+        mutate_project_settings(&source, |_| Ok(())).unwrap();
+
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("ciCommands"));
+        assert_eq!(
+            load_project_settings_strict(&source)
+                .unwrap()
+                .0
+                .batched_merge,
+            Some(BatchedMergeSettings {
+                enabled: true,
+                max_lines: 400,
+                ..Default::default()
+            })
+        );
     }
 
     #[test]

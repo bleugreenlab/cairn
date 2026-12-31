@@ -3,6 +3,7 @@ pub mod api;
 pub mod archival;
 pub mod attachment_objects;
 pub mod attachments;
+pub mod batch_merge_members;
 pub mod browser_network;
 pub mod browsers;
 pub mod callback_binding;

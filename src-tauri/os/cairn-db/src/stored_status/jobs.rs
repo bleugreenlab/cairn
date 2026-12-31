@@ -45,13 +45,29 @@ impl Activity {
     }
 }
 
+macro_rules! turn_end_moving_sql {
+    () => {
+        "turn_end_attempt_state IN ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted')"
+    };
+}
+
+macro_rules! turn_moving_sql {
+    () => {
+        "(status IN ('pending', 'running') AND (head_turn IN ('running', 'resume_owed') \
+             OR (status = 'running' AND current_turn_id IS NULL) \
+             OR open_cairn_waits > 0 OR hold_standing = 'timer'))"
+    };
+}
+
 macro_rules! queue_active_sql {
     () => {
-        "(turn_end_attempt_state IN ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted') \
-         OR open_check_requests > 0 \
-         OR (status IN ('pending', 'running') AND (head_turn IN ('running', 'resume_owed') \
-             OR (status = 'running' AND current_turn_id IS NULL) \
-             OR open_cairn_waits > 0 OR hold_standing = 'timer')))"
+        concat!(
+            "(",
+            turn_end_moving_sql!(),
+            " OR open_check_requests > 0 OR ",
+            turn_moving_sql!(),
+            ")"
+        )
     };
 }
 
@@ -65,6 +81,14 @@ pub const QUEUE_LISTED_SQL: &str =
 pub const QUEUE_ACTIVITY_SQL: &str = concat!(
     "CASE WHEN ",
     queue_active_sql!(),
+    " THEN 'active' WHEN hold_standing = 'queue' THEN 'wanting' ELSE 'dormant' END"
+);
+
+const ACTIVITY_BESIDE_CHECKS_SQL: &str = concat!(
+    "CASE WHEN ",
+    turn_end_moving_sql!(),
+    " OR ",
+    turn_moving_sql!(),
     " THEN 'active' WHEN hold_standing = 'queue' THEN 'wanting' ELSE 'dormant' END"
 );
 
@@ -369,14 +393,29 @@ pub async fn add_open_check_requests(
     Ok(StatusWritten::from_rows(rows))
 }
 
-// WHY: `hold_standing = 'other'` covers both ungated supply rechecks and
-// operator-gated holds, so the hold rows tell them apart.
 pub async fn non_dormant_executions(
     conn: &TrackedConnection,
 ) -> DbResult<std::collections::HashMap<String, Activity>> {
+    execution_activities(conn, QUEUE_ACTIVITY_SQL).await
+}
+
+pub async fn working_beside_checks(
+    conn: &TrackedConnection,
+) -> DbResult<std::collections::HashMap<String, Activity>> {
+    let mut working = execution_activities(conn, ACTIVITY_BESIDE_CHECKS_SQL).await?;
+    working.retain(|_, activity| *activity != Activity::Dormant);
+    Ok(working)
+}
+
+// WHY: `hold_standing = 'other'` covers both ungated supply rechecks and
+// operator-gated holds, so the hold rows tell them apart.
+async fn execution_activities(
+    conn: &TrackedConnection,
+    activity_sql: &str,
+) -> DbResult<std::collections::HashMap<String, Activity>> {
     use crate::storage::RowExt;
     let sql = format!(
-        "SELECT execution_id, {QUEUE_ACTIVITY_SQL} FROM jobs INDEXED BY idx_jobs_queue_activity
+        "SELECT execution_id, {activity_sql} FROM jobs INDEXED BY idx_jobs_queue_activity
           WHERE {QUEUE_LISTED_SQL} AND execution_id IS NOT NULL
          UNION ALL
          SELECT j.execution_id, 'active'

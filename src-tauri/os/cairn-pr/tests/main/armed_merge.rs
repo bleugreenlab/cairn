@@ -32,6 +32,8 @@ use super::common;
 use super::pr_actions::seed_active_review;
 use super::pr_actions_fixtures::*;
 
+mod batched;
+
 struct Scenario {
     orch: Orchestrator,
     config: TempDir,
@@ -61,6 +63,14 @@ impl Scenario {
     }
 
     async fn with_check(check: Option<serde_json::Value>, conflicting_edit: bool) -> Option<Self> {
+        let config = check.map(|check| serde_json::json!({"checks": {"test-lane": check}}));
+        Self::with_config(config, conflicting_edit).await
+    }
+
+    async fn with_config(
+        project_config: Option<serde_json::Value>,
+        conflicting_edit: bool,
+    ) -> Option<Self> {
         let bin = common::jj_bin()?;
         let (disk, db) = common::migrated_db().await;
         let repo = tempfile::tempdir().unwrap();
@@ -69,7 +79,7 @@ impl Scenario {
         let config_dir = config.path().join("config");
         std::fs::create_dir(&config_dir).unwrap();
         let feature_ws = config_dir.join("feature-ws");
-        feature_template(check).materialize(&VcsLayout {
+        feature_template(project_config).materialize(&VcsLayout {
             repo: repo.path().to_path_buf(),
             store: jj::project_store_dir(&config_dir, repo.path()),
             origin: None,
@@ -202,7 +212,9 @@ impl Scenario {
             .execute(
                 "INSERT INTO artifacts (id, job_id, artifact_type, schema_version, data,
                     version, output_name, created_at, updated_at, written_at_commit, written_by_job_id)
-                 VALUES (?1, ?2, 'review-verdict', 1, ?3, 1, 'verdict', 1, 1, ?4, ?2)",
+                 SELECT ?1, ?2, 'review-verdict', 1, ?3, COALESCE(MAX(version), 0) + 1, 'verdict',
+                        1, 1, ?4, ?2
+                   FROM artifacts WHERE job_id = ?2",
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     self.review.as_str(),
@@ -594,8 +606,8 @@ impl Scenario {
     }
 }
 
-fn feature_template(check: Option<serde_json::Value>) -> VcsTemplate {
-    let config = check.map(|check| serde_json::json!({"checks": {"test-lane": check}}).to_string());
+fn feature_template(config: Option<serde_json::Value>) -> VcsTemplate {
+    let config = config.map(|config| config.to_string());
     VcsTemplate::get(
         &common::pinned_jj_bin().to_string_lossy(),
         &format!("cairn_pr::armed_merge::feature {config:?}"),
@@ -800,7 +812,9 @@ async fn cancellation_disarms_and_notifies_without_landing() {
     };
     s.arm().await;
     s.assert_waiting_for("review").await;
-    cancel(&s.orch, s.db(), &s.context.mr_id).await.unwrap();
+    cancel(&s.orch, s.db(), &s.context.mr_id, None)
+        .await
+        .unwrap();
     s.finish_review("approved").await;
     reconcile_affected(&s.orch, &s.review).await.unwrap();
     s.assert_disarmed("cancelled").await;

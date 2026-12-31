@@ -305,7 +305,7 @@ async fn update_merge_request_github_cache(
     })
 }
 
-fn emit_merge_request_change(
+pub(crate) fn emit_merge_request_change(
     orch: &Orchestrator,
     mr_context: &MrContext,
     action: &str,
@@ -922,7 +922,9 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let landing_follow_up =
         LandingFollowUp::of(recorded.as_deref(), &pr_details.state, unsettled_landing);
 
+    let pending_merge = cairn_core_base::batch_merge_members::pending_merge(&db, &mr_id).await?;
     let cache = PrCache {
+        pending_merge,
         id: mr_id.clone(),
         job_id: Some(mr_context.job_id.clone()),
         project_id: Some(mr_context.project_id.clone()),
@@ -1247,9 +1249,11 @@ async fn refresh_unbound_pr_for_job(
         None
     };
 
+    let pending_merge = cairn_core_base::batch_merge_members::pending_merge(db, &mr_id).await?;
     Ok(UnboundPr {
         conflict_observation,
         cache: PrCache {
+            pending_merge,
             id: mr_id,
             job_id: Some(job_id.to_string()),
             project_id: Some(mr_context.project_id.clone()),
@@ -3489,6 +3493,7 @@ mod tests {
     async fn a_resolved_change_settles_and_an_open_one_stays_live() {
         let now = chrono::Utc::now().timestamp();
         let settled = PrCache {
+            pending_merge: None,
             id: "mr".into(),
             job_id: None,
             project_id: None,

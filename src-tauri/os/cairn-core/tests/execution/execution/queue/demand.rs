@@ -458,6 +458,38 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_remediation_follows_main_break_fixes_and_leads_everything_else() {
+        let list = ["seat", "demanded", "batch", "fix"];
+        let before = rows(&list);
+        let facts = live(&list);
+        let mut rows = before.clone();
+        let mut derived = derived(counts(&[("demanded", 9), ("batch", 1)]), HashMap::new());
+        let remediation = HeadOfLine::BatchRemediation {
+            batch: "cairn/7".into(),
+        };
+        derived.head = heads(&[("batch", remediation.clone()), ("fix", break_fix(9))]);
+        plan_facts(
+            &mut rows,
+            &before,
+            &facts,
+            &known(&facts),
+            &HashMap::new(),
+            &HashSet::new(),
+            &derived,
+            1,
+        );
+        assert_eq!(order(&rows), ["seat", "fix", "batch", "demanded"]);
+        assert_eq!(
+            HeadOfLine::first([remediation.clone(), break_fix(9)]),
+            Some(break_fix(9))
+        );
+        assert_eq!(
+            HeadOfLine::decode(&HeadOfLine::encode(Some(&remediation))),
+            Some(remediation)
+        );
+    }
+
+    #[test]
     fn an_entry_that_loses_its_head_fact_lands_at_the_head_of_its_band() {
         let mut before = rows(&["was", "a", "d", "b"]);
         before[0].head_of_line = Some(break_fix(9544));

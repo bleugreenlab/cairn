@@ -655,7 +655,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "s",
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 0,
                     support: Default::default()
                 }
@@ -663,7 +663,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "a1",
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 1,
                     support: Default::default()
                 }
@@ -671,7 +671,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "a3",
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 1,
                     support: Default::default()
                 }
@@ -679,7 +679,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
             (
                 "a2",
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 0,
                     support: Default::default()
                 }
@@ -696,7 +696,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     };
     assert_eq!(
         band(FactTier {
-            head: false,
+            head: Default::default(),
             demand: 1,
             support: Default::default()
         }),
@@ -704,7 +704,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     );
     assert_eq!(
         band(FactTier {
-            head: false,
+            head: Default::default(),
             demand: 0,
             support: Default::default()
         }),
@@ -713,7 +713,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
     assert_eq!(
         snapshot.projection.lease_tier(Some("a3")),
         FactTier {
-            head: false,
+            head: Default::default(),
             demand: 1,
             support: Default::default()
         }
@@ -723,7 +723,7 @@ async fn a_tier_change_requests_reinsertion_and_placement_stays_in_its_band() {
         .permute(
             &owner,
             FactTier {
-                head: false,
+                head: Default::default(),
                 demand: 1,
                 support: Default::default()
             },
@@ -1215,7 +1215,7 @@ async fn support_tier_change_reinserts_only_into_equal_support_bands() {
     };
     let snapshot = queue::placement_snapshot(&orch, &owner).await.unwrap();
     let tier = FactTier {
-        head: false,
+        head: Default::default(),
         demand: 0,
         support: "1/1".parse().unwrap(),
     };

@@ -128,6 +128,8 @@ pub struct Project {
     pub upstream_auto_sync: bool,
     #[serde(default)]
     pub unsupported_checks: BTreeMap<String, UnsupportedCheck>,
+    #[serde(default)]
+    pub batched_merge: crate::BatchedMergeSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +219,7 @@ pub struct UpdateProject {
     pub terminal_commands: Option<Vec<TerminalCommand>>,
     pub checks: Option<HashMap<String, CheckCommand>>,
     pub materialization_populate: Option<PopulateConfig>,
+    pub batched_merge: Option<crate::BatchedMergeSettings>,
     pub default_branch: Option<String>,
     pub human_base_merge_policy: Option<HumanBaseMergePolicy>,
 }

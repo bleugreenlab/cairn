@@ -142,6 +142,9 @@ pub(crate) async fn create_interactive_terminal_from_resource(
     let target = resolve_terminal_resource_target(&orch.db.local, &resource)
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(job_id) = target.job_id.as_deref() {
+        cairn_core::execution::queue::batched::refuse_new_work(&orch.db.local, job_id).await?;
+    }
     let resolution_ms = started_at.elapsed().as_millis();
     ensure_terminal_slug_available(&orch.db.local, &target)
         .await
@@ -424,6 +427,9 @@ pub async fn create_terminal_from_resource(
     let mut target = resolve_terminal_resource_target(&orch.db.local, resource)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(job_id) = target.job_id.as_deref() {
+        cairn_core::execution::queue::batched::refuse_new_work(&orch.db.local, job_id).await?;
+    }
     target.selector = placement.selector.cloned();
     target.created_by_run_id = placement.caller_run_id.map(ToOwned::to_owned);
     target.restart_policy = placement.restart_policy;

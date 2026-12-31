@@ -133,6 +133,12 @@ pub async fn queue_job_refusal(
     let Some((execution, operator_message)) = row else {
         return Ok(None);
     };
+    if let Some(refusal) =
+        crate::execution::queue::batched::launch_refusal(orch, db, &execution, operator_message)
+            .await?
+    {
+        return Ok(Some(refusal));
+    }
     if operator_message {
         return Ok(None);
     }

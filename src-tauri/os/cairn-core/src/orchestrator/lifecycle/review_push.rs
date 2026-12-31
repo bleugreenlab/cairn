@@ -437,6 +437,18 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             return;
         }
     }
+    match cairn_core_base::batch_merge_members::active_for_job(&db, &producing_job_id).await {
+        Ok(None) => {}
+        Ok(Some(member)) => {
+            log::debug!(
+                "review readiness: the pull request of job {producing_job_id} is {}; its parent is \
+                 told when that ends",
+                member.status.as_str()
+            );
+            return;
+        }
+        Err(e) => log::warn!("review readiness: batch membership unread: {e}"),
+    }
     let ctx = match crate::orchestrator::attention::read_issue_for_attention(&db, issue_id).await {
         Ok(ctx) => ctx,
         Err(e) => {

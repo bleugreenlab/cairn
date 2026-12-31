@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use cairn_common::identity::PrincipalRef;
 use cairn_core::config::project_settings::{
-    prepare_project_settings_document, PopulateConfig, ProjectSettingsFile, PROJECT_SETTINGS_KEYS,
+    prepare_project_settings_document, BatchedMergeSettings, PopulateConfig, ProjectSettingsFile,
+    PROJECT_SETTINGS_KEYS,
 };
 use cairn_core::credentials::AccountOverrides;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
@@ -1237,6 +1238,13 @@ pub(super) async fn apply_project_settings_patch(
             }
         })
         .transpose()?;
+    let batched_merge = payload
+        .get("batchedMerge")
+        .map(|value| {
+            serde_json::from_value::<Option<BatchedMergeSettings>>(value.clone())
+                .map_err(|error| format!("invalid batchedMerge: {error}"))
+        })
+        .transpose()?;
     let references = payload.get("references");
 
     let mut ops = Vec::new();
@@ -1248,6 +1256,9 @@ pub(super) async fn apply_project_settings_patch(
     }
     if populate.is_some() {
         ops.push("materializationPopulate".to_string());
+    }
+    if batched_merge.is_some() {
+        ops.push("batchedMerge".to_string());
     }
     if default_branch.is_some() {
         ops.push("defaultBranch".to_string());
@@ -1269,6 +1280,9 @@ pub(super) async fn apply_project_settings_patch(
                 .get_or_insert_with(Default::default)
                 .populate = populate.clone();
         }
+        if let Some(batched_merge) = batched_merge {
+            config.batched_merge = batched_merge;
+        }
         match references {
             Some(refs) => apply_references(config, refs),
             None => Ok(ReferenceOps {
@@ -1281,6 +1295,7 @@ pub(super) async fn apply_project_settings_patch(
     let has_file_fields = setup_commands.is_some()
         || terminal_commands.is_some()
         || populate.is_some()
+        || batched_merge.is_some()
         || default_branch.is_some()
         || references.is_some();
     let reference_ops = if has_file_fields {
@@ -1317,7 +1332,7 @@ pub(super) async fn apply_project_settings_patch(
 
     if ops.is_empty() {
         return Err(
-            "payload must set at least one of: setupCommands, terminalCommands, materializationPopulate, defaultBranch, accountOverrides, references"
+            "payload must set at least one of: setupCommands, terminalCommands, materializationPopulate, batchedMerge, defaultBranch, accountOverrides, references"
                 .to_string(),
         );
     }
@@ -1777,6 +1792,95 @@ mod tests {
             std::fs::read_to_string(&tree).unwrap(),
             "setupCommands: [planted]\n"
         );
+    }
+
+    #[tokio::test]
+    async fn batched_merge_round_trips_through_settings_for_both_sources() {
+        use cairn_core_base::project_config_store::ProjectConfigStore;
+
+        let contract =
+            cairn_common::contract::contract_for(cairn_uri::ResourceKind::ProjectSettings).unwrap();
+        assert!(contract.mutations[0].accepts_key("batchedMerge"));
+
+        let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
+        let orch = &fixture.orch;
+        let principal = PrincipalRef::Agent {
+            node: "cairn://p/demo/1/1/builder".into(),
+            run_id: Some("r".into()),
+        };
+        ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
+        let declared = || async {
+            ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, "p")
+                .await
+                .unwrap()
+                .live_config(&orch.config_dir)
+                .unwrap()
+                .settings_in_force()
+                .unwrap()
+                .batched_merge
+        };
+        let patch = |payload: Value, dry_run: bool| {
+            let principal = &principal;
+            async move {
+                apply_project_settings_patch(orch, "demo", &payload, dry_run, None, Some(principal))
+                    .await
+            }
+        };
+        let section = || async {
+            let rendered = crate::project::read_project_settings(orch, "demo")
+                .await
+                .unwrap();
+            let (_, section) = rendered.split_once("## Batched merge\n").unwrap();
+            section.split("\n## ").next().unwrap().to_string()
+        };
+
+        for source in ["in_tree", "workspace"] {
+            orch.db
+                .local
+                .execute(
+                    "UPDATE projects SET config_source = ?1 WHERE id = 'p'",
+                    (source,),
+                )
+                .await
+                .unwrap();
+            assert_eq!(declared().await, None, "{source}");
+            let unset = section().await;
+            assert!(unset.contains("defaults shown"), "{source}: {unset}");
+            assert!(
+                unset.contains("enabled: false\nmin: 2\nmaxLines: 1000\neveryMinutes: 15\n"),
+                "{source}: {unset}"
+            );
+
+            let payload = json!({"batchedMerge": {"enabled": true, "min": 3}});
+            patch(payload.clone(), true).await.unwrap();
+            assert_eq!(declared().await, None, "{source}");
+            patch(payload, false).await.unwrap();
+            let expected = Some(BatchedMergeSettings {
+                enabled: true,
+                min: 3,
+                ..Default::default()
+            });
+            assert_eq!(declared().await, expected, "{source}");
+            let set = section().await;
+            assert!(
+                set.contains("enabled: true\nmin: 3\nmaxLines: 1000\neveryMinutes: 15\n"),
+                "{source}: {set}"
+            );
+
+            for (field, value) in [("min", json!(0)), ("everyMinute", json!(5))] {
+                let error = patch(json!({ "batchedMerge": { field: value } }), false)
+                    .await
+                    .unwrap_err();
+                assert!(error.contains(field), "{source}: {error}");
+            }
+            patch(json!({"setupCommands": ["true"]}), false)
+                .await
+                .unwrap();
+            assert_eq!(declared().await, expected, "{source}");
+
+            patch(json!({"batchedMerge": null}), false).await.unwrap();
+            assert_eq!(declared().await, None, "{source}");
+        }
     }
 
     #[tokio::test]

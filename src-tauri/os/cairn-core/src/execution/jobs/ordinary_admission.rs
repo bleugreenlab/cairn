@@ -118,6 +118,27 @@ fn load_ordinary_launch_state(
     })
 }
 
+fn claim_launch<T: Send>(
+    orch: &Orchestrator,
+    snapshot: &cairn_core_base::storage::PreparedOrdinaryLaunch,
+    claim: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<Option<T>, String> {
+    if snapshot.execution_id.is_empty() {
+        return claim().map(Some);
+    }
+    if snapshot.origin.is_urgent() {
+        return crate::execution::queue::claim_unless_batched(orch, &snapshot.execution_id, claim);
+    }
+    crate::execution::queue::claim_under_queue(
+        orch,
+        &snapshot.execution_id,
+        &snapshot.job_id,
+        &snapshot.turn_id,
+        snapshot.provider_account_id.as_deref(),
+        claim,
+    )
+}
+
 fn resume_warm_race(
     orch: &Orchestrator,
     lease: &OrdinaryLease,
@@ -156,19 +177,7 @@ fn resume_warm_race(
             &project_id,
         ))
     };
-    let delivered = if snapshot.origin.is_urgent() || snapshot.execution_id.is_empty() {
-        Some(deliver()?)
-    } else {
-        crate::execution::queue::claim_under_queue(
-            orch,
-            &snapshot.execution_id,
-            &snapshot.job_id,
-            &snapshot.turn_id,
-            snapshot.provider_account_id.as_deref(),
-            deliver,
-        )?
-    };
-    let Some(delivered) = delivered else {
+    let Some(delivered) = claim_launch(orch, snapshot, deliver)? else {
         transition(orch, lease, "leased", "queued")?;
         drop(launch_guard);
         return Ok(false);
@@ -1980,7 +1989,12 @@ pub fn start_leased_inner(
     let launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !snapshot.origin.is_urgent() && !snapshot.execution_id.is_empty() {
+    if snapshot.origin.is_urgent() {
+        if claim_launch(orch, &snapshot, || Ok(()))?.is_none() {
+            transition(orch, lease, "leased", "queued")?;
+            return Ok(false);
+        }
+    } else if !snapshot.execution_id.is_empty() {
         let blocked = cairn_core_base::storage::run_db_blocking(|| async {
             let (_queue, boundary) =
                 crate::execution::queue::displacement_boundary(orch, &snapshot.execution_id)
@@ -2299,19 +2313,7 @@ pub fn start_leased_inner(
         }
     }
     let claim = || transition(orch, lease, "leased", "starting");
-    let claimed = if snapshot.origin.is_urgent() || snapshot.execution_id.is_empty() {
-        Some(claim()?)
-    } else {
-        crate::execution::queue::claim_under_queue(
-            orch,
-            &snapshot.execution_id,
-            &snapshot.job_id,
-            &snapshot.turn_id,
-            snapshot.provider_account_id.as_deref(),
-            claim,
-        )?
-    };
-    if claimed.is_none() {
+    if claim_launch(orch, &snapshot, claim)?.is_none() {
         transition(orch, lease, "leased", "queued")?;
         drop(launch_guard);
         return Ok(false);

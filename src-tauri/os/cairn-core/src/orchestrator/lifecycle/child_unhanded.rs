@@ -52,6 +52,7 @@ pub async fn tell_watchers_again_conn(
 
 #[doc(hidden)]
 pub fn tell_parent_unhanded(orch: &Orchestrator, job_id: &str, node: &UnhandedNode) {
+    orch.pr().merge_inputs_changed(orch, job_id);
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let owned = node.clone();

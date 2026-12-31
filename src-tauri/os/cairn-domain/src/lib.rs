@@ -4,6 +4,8 @@ mod agent;
 pub use addon::{AddonArtifact, AddonDelegate, AddonFrontmatter, PinnedAddon};
 pub mod allotment;
 mod artifact;
+mod batched_merge;
+pub use batched_merge::{BatchedMergeSettings, MAX_BATCH_PRS};
 mod check_result;
 pub use check_result::{CheckResultIdentity, RecordedCheckObservation};
 pub mod commit_refusal;
@@ -116,8 +118,8 @@ pub use slug::slugify;
 pub use artifact::Artifact;
 
 pub use pr::{
-    Check, CheckFailureDetails, CheckState, ChecksStatus, MergeableState, PrCache, PrDataSummary,
-    PrState, ReviewDecision,
+    Check, CheckFailureDetails, CheckState, ChecksStatus, MergeableState, PendingMerge,
+    PendingMergeState, PrCache, PrDataSummary, PrState, ReviewDecision,
 };
 
 pub use agent::{

@@ -12,6 +12,9 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpec, FiledRequest};
 
+mod batch_filing;
+pub use batch_filing::{declares_batch_suites, file_unrequested_batch_suites};
+
 #[doc(hidden)]
 pub const HANDOFF: &str = "handoff";
 #[doc(hidden)]
@@ -118,6 +121,7 @@ async fn job_ships_a_pr(db: &LocalDb, job_id: &str) -> Result<bool, String> {
 #[derive(Debug)]
 pub enum Armed {
     NotShipping,
+    Batched,
     NoHead(String),
     Wave {
         head: String,
@@ -158,6 +162,7 @@ impl Armed {
     pub fn summary(&self) -> String {
         match self {
             Self::NotShipping => "not armed: the node ships no pull request".into(),
+            Self::Batched => "not armed: its pull request waits in a merge batch".into(),
             Self::NoHead(error) => format!("not armed: no readable head ({error})"),
             Self::Wave {
                 head,
@@ -226,6 +231,12 @@ async fn arm(
         .map_err(|error| error.to_string())?;
     if !job_ships_a_pr(&db, job_id).await? {
         return Ok(Armed::NotShipping);
+    }
+    if crate::execution::queue::batched::holder_of_job(&db, job_id)
+        .await?
+        .is_some()
+    {
+        return Ok(Armed::Batched);
     }
     let coords = resolve_job_coords(&db, job_id)
         .await?

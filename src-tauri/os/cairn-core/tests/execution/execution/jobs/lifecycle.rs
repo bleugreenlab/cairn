@@ -3310,6 +3310,154 @@ mod tests {
         assert_eq!(session_state(&db).await.1.as_deref(), Some("s1"));
     }
 
+    async fn batched_waiter(
+        orch: &Orchestrator,
+        db: &cairn_core_base::storage::LocalDb,
+    ) -> cairn_core_base::batch_merge_members::BatchMember {
+        use cairn_core::execution::queue::batched::{enroll_when_dormant, Enrolment};
+        use cairn_core_base::merge_intents;
+        db.execute("UPDATE merge_requests SET head_sha='h1' WHERE id='mr'", ())
+            .await
+            .unwrap();
+        let request = merge_intents::NewMergeIntent {
+            id: "intent".into(),
+            merge_request_id: "mr".into(),
+            head_sha: "h1".into(),
+            actor_kind: "agent".into(),
+            actor_identity: None,
+            surface: "agent-resource-write".into(),
+            notification_destination: "armer".into(),
+            method: "squash".into(),
+            precondition: None,
+        };
+        assert!(merge_intents::arm(db, &request).await.unwrap());
+        let intent = merge_intents::get(db, "mr").await.unwrap().unwrap();
+        assert_eq!(
+            enroll_when_dormant(orch, db, &intent).await.unwrap(),
+            Enrolment::Enrolled
+        );
+        cairn_core_base::batch_merge_members::active(db, "mr")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn wake_waiter(orch: &Orchestrator) -> String {
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::continue_job_impl(
+                cairn_core::execution::jobs::WakeCause::System,
+                &orch,
+                "j",
+                Some(super::ResumeMessage::cairn("Main moved: rebase.")),
+                None,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .expect_err("a batched builder starts nothing")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batched_builders_held_wake_runs_once_it_is_readmitted_and_seated() {
+        use cairn_core::messages::delivery::{describe_hold, Hold};
+        let (orch, db) = mixed_line("queue-batched-wake").await;
+        let member = batched_waiter(&orch, &db).await;
+        let released = cairn_core::execution::queue::settle(&orch).await.unwrap();
+        assert!(released.runs("moved") && released.runs("busy"));
+        assert!(released.item("ex").is_none());
+
+        let refusal = wake_waiter(&orch).await;
+        assert!(refusal.contains("`cancel_merge`"), "{refusal}");
+        let hold = describe_hold(&db, "j").await;
+        assert_eq!(hold, Some(Hold::Batched { sealed: false }));
+        assert!(hold.unwrap().render().contains("`cancel_merge`"));
+        let still = cairn_core::execution::queue::settle(&orch).await.unwrap();
+        assert!(still.item("ex").is_none());
+
+        assert!(
+            cairn_core_base::batch_merge_members::begin_rebasing(&db, &member, "h1")
+                .await
+                .unwrap()
+        );
+        let back = cairn_core::execution::queue::settle(&orch).await.unwrap();
+        assert!(
+            back.runs("moved") && back.runs("busy"),
+            "running seats survive"
+        );
+        assert_eq!(back.item("ex").unwrap().in_line(), Some(1));
+        assert_eq!(describe_hold(&db, "j").await, Some(Hold::Queue));
+
+        db.execute_script("UPDATE issues SET merged_at=3 WHERE id='i2';")
+            .await
+            .unwrap();
+        let freed = cairn_core::execution::queue::settle(&orch).await.unwrap();
+        assert!(freed.runs("ex"));
+        let successor = orch
+            .process_state
+            .get_current_turn_id("r1")
+            .expect("the queue resumed the warm run");
+        assert_ne!(successor, "t0");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_operators_message_starts_a_batched_builder_past_an_earlier_held_wake() {
+        use cairn_core::messages::delivery::{nudge_job_for_urgency, Hold, NudgeOutcome};
+        use cairn_core::messages::queued::Delivery;
+        use cairn_core_base::batch_merge_members::{get, MemberStatus};
+        for sealed in [true, false] {
+            let (orch, db) = mixed_line(&format!("queue-batched-operator-{sealed}")).await;
+            batched_waiter(&orch, &db).await;
+            if sealed {
+                db.execute(
+                    "UPDATE batch_merge_members SET status='sealed', batch_issue_id='i-batch'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+            cairn_core::execution::queue::settle(&orch).await.unwrap();
+            wake_waiter(&orch).await;
+            db.execute_script(
+                "INSERT INTO queued_messages(id,job_id,content,delivery,created_at,kind)
+                   VALUES('m','j','stop and look at this','queue',2,'operator');",
+            )
+            .await
+            .unwrap();
+            let nudged = {
+                let orch = orch.clone();
+                tokio::task::spawn_blocking(move || {
+                    nudge_job_for_urgency(&orch, "j", Delivery::Queue)
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            let member = get(&db, "intent").await.unwrap().unwrap();
+            if sealed {
+                assert_eq!(nudged, NudgeOutcome::Held(Hold::Batched { sealed: true }));
+                assert_eq!(member.status, MemberStatus::Sealed);
+                assert_eq!(
+                    count(
+                        &db,
+                        "SELECT COUNT(*) FROM queued_messages WHERE delivered_at IS NULL"
+                    )
+                    .await,
+                    1
+                );
+                continue;
+            }
+            assert_eq!(nudged, NudgeOutcome::Resumed);
+            assert_eq!(member.status, MemberStatus::Cancelled);
+            let turn = orch
+                .process_state
+                .get_current_turn_id("r1")
+                .expect("the operator's message runs now");
+            assert_ne!(turn, "t0");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cap_cut_unseats_the_waiter_before_running_work() {
         let (orch, db) = mixed_line("queue-mixed-cap-cut").await;

@@ -24,7 +24,12 @@ pub(crate) const NODE_CONTRACT: ResourceContract =
             MutationSpec {
                 mode: ChangeMode::Patch,
                 required: &[NODE_ACTION],
-                optional: &[PR_METHOD, PR_PRECONDITION, NODE_DEFER_UNTIL],
+                optional: &[
+                    PR_METHOD,
+                    PR_PRECONDITION,
+                    PR_CANCEL_REASON,
+                    NODE_DEFER_UNTIL,
+                ],
                 authority: Authority::Anyone,
                 label: "stop a running node, defer its idle reminders, or act on a pr action node",
                 example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/EXEC/NODE\",mode:\"patch\",payload:{action:\"stop\"}}]})",
@@ -241,6 +246,7 @@ pub(crate) const NODE_ARTIFACT_CONTRACT: ResourceContract =
                     PR_ARTIFACT_ACTION,
                     PR_METHOD,
                     PR_PRECONDITION,
+                    PR_CANCEL_REASON,
                 ],
                 authority: Authority::Anyone,
                 label: ARTIFACT_PATCH_LABEL,

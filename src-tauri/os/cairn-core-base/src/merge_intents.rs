@@ -74,6 +74,9 @@ pub async fn arm(db: &LocalDb, request: &NewMergeIntent) -> Result<bool, String>
          )
          SELECT id, ?2, head_sha, ?4, ?5, ?6, ?7, ?8, ?9
          FROM merge_requests WHERE id = ?1 AND status = 'open' AND head_sha = ?3
+           AND NOT EXISTS (SELECT 1 FROM batch_merge_members m
+                           WHERE m.merge_request_id = ?1
+                             AND m.status IN ('batched', 'sealed', 'rebasing'))
          ON CONFLICT(merge_request_id) DO UPDATE SET
              intent_id = excluded.intent_id,
              head_sha = excluded.head_sha,
@@ -140,11 +143,35 @@ pub async fn outstanding_at_request_head(
         "SELECT DISTINCT mr.job_id
          FROM merge_intents i JOIN merge_requests mr ON mr.id = i.merge_request_id
          JOIN check_requests r ON r.project_id = mr.project_id AND r.commit_sha = i.head_sha
-         WHERE r.id = ?1 AND i.notified = 0 AND i.state <> 'settled'",
+         WHERE r.id = ?1 AND i.notified = 0 AND i.state <> 'settled'
+         UNION
+         SELECT mr.job_id
+         FROM check_requests r JOIN merge_requests mr
+             ON mr.project_id = r.project_id AND mr.head_sha = r.commit_sha AND mr.status = 'open'
+         JOIN batch_merge_members m ON m.merge_request_id = mr.id AND m.status = 'rebasing'
+         WHERE r.id = ?1",
         params![check_request_id],
         |row| row.text(0),
     )
     .await
+    .map_err(|e| e.to_string())
+}
+
+pub async fn repin(db: &LocalDb, request: &NewMergeIntent, head: &str) -> Result<bool, String> {
+    db.execute(
+        "UPDATE merge_intents SET head_sha = ?4
+         WHERE merge_request_id = ?1 AND intent_id = ?2 AND state = 'armed' AND head_sha = ?3
+           AND EXISTS (SELECT 1 FROM merge_requests mr
+                       WHERE mr.id = ?1 AND mr.status = 'open' AND mr.head_sha = ?4)",
+        params![
+            request.merge_request_id.as_str(),
+            request.id.as_str(),
+            request.head_sha.as_str(),
+            head
+        ],
+    )
+    .await
+    .map(|changed| changed == 1)
     .map_err(|e| e.to_string())
 }
 

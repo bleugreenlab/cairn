@@ -32,10 +32,10 @@ pub(crate) use planned::{
 
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) use withdrawal::pause_branch_race;
-pub use withdrawal::withdraw_requests_of_ended_tasks;
 pub(crate) use withdrawal::{
     mark_superseded_at_dispatch, withdraw_superseded_own_head_requests, withdrawn_since_capture,
 };
+pub use withdrawal::{withdraw_requests_of_ended_tasks, withdraw_unplaced_own_requests};
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use withdrawal::{BranchRacePause, BRANCH_RACE_PAUSES};

@@ -1125,6 +1125,7 @@ async fn armed_merge_status_reaches_artifact_issue_and_thread_seed() {
     assert_eq!(json["title"], "Child PR");
     assert_eq!(json["body"], "Ready for review");
     assert_eq!(json["armed_merge"]["head_sha"], HEAD);
+    assert_eq!(json["armed_merge"]["state"], "landing");
     assert_eq!(
         json["armed_merge"]["waiting_on"],
         serde_json::json!(["the landing result"])
@@ -1169,6 +1170,25 @@ async fn armed_merge_status_reaches_artifact_issue_and_thread_seed() {
     assert!(!read_resource(&orch, "cairn://p/p/77")
         .await
         .contains("Merge armed"));
+
+    db.execute_script(format!(
+        "INSERT INTO batch_merge_members(id,project_id,merge_request_id,execution_id,job_id,head_sha,
+                merge_method,actor_kind,surface,notification_destination,enrolled_at,updated_at,
+                status,batch_issue_id)
+           VALUES('member','p','child-pr','child-exec','child-job','{HEAD}','squash','operator-ui',
+                  'operator-ui','',1,1,'sealed','child');"
+    ))
+    .await
+    .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&read_resource(&orch, JSON_URI).await).unwrap();
+    assert_eq!(json["armed_merge"]["state"], "sealed");
+    assert_eq!(json["armed_merge"]["batch_issue"], "cairn://p/p/77");
+    let issue = read_resource(&orch, "cairn://p/p/77").await;
+    assert!(
+        issue.contains(&format!("Sealed at `{HEAD}` into cairn://p/p/77")),
+        "{issue}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

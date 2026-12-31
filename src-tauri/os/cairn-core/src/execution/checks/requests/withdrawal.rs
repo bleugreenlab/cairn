@@ -2,6 +2,7 @@ use super::*;
 
 const ENDED_TASK_CANCEL: &str = "ended task: ";
 pub(super) const SUPERSEDED_HEAD_CANCEL: &str = "superseded head: ";
+const BATCHED_CANCEL: &str = "batched merge: ";
 
 // WHY: Recipe nodes such as reviewers have a parent job too, and tasks filed since delegation moved
 // into the execution graph carry a `delegated-` node id, so neither column alone names a task.
@@ -13,6 +14,7 @@ const REQUESTER_IS_ENDED_TASK: &str = "EXISTS (SELECT 1 FROM jobs task
 pub(super) fn reason(by: &str) -> Option<String> {
     by.strip_prefix(ENDED_TASK_CANCEL)
         .or_else(|| by.strip_prefix(SUPERSEDED_HEAD_CANCEL))
+        .or_else(|| by.strip_prefix(BATCHED_CANCEL))
         .map(|cause| format!("cancelled: {cause}; no machine had taken it, so no verdict"))
 }
 
@@ -163,9 +165,7 @@ async fn withdraw_ended_task_request(
         "{ENDED_TASK_CANCEL}requester task job {} settled as {status}",
         row.requester_ref
     );
-    // WHY: Settling announces to every armed wake, and an ended task must not be resumed to hear it.
-    delivery::retire_requester_wake(orch, db, row).await;
-    let withdrawn = withdraw(
+    withdraw_unheard(
         orch,
         db,
         row,
@@ -173,7 +173,21 @@ async fn withdraw_ended_task_request(
         CancelCause::JobStopped,
         REQUESTER_IS_ENDED_TASK,
     )
-    .await;
+    .await
+}
+
+// WHY: Settling announces to every armed wake, and a requester that has finished must not be resumed
+// to hear that its own request was withdrawn.
+async fn withdraw_unheard(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+    by: &str,
+    cause: CancelCause,
+    guard: &'static str,
+) -> Result<bool, String> {
+    delivery::retire_requester_wake(orch, db, row).await;
+    let withdrawn = withdraw(orch, db, row, by, cause, guard).await;
     if !matches!(withdrawn, Ok(true))
         && load_request_by_id(db, &row.id)
             .await?
@@ -182,6 +196,37 @@ async fn withdraw_ended_task_request(
         delivery::restore_requester_wake(orch, db, row).await;
     }
     withdrawn
+}
+
+pub async fn withdraw_unplaced_own_requests(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<usize, String> {
+    let rows = db
+        .query_all(
+            format!(
+                "SELECT {ROW_COLUMNS} FROM check_requests
+                  WHERE requester_job_id=?1 AND subject_job_id=?1
+                    AND ({WITHDRAWAL_ELIGIBLE}) AND COALESCE(driven_by,?2)=?2
+                  ORDER BY accepted_at_ms,id"
+            ),
+            (job_id.to_string(), this_runner()),
+            CheckRequestRow::from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let by = format!("{BATCHED_CANCEL}its pull request joined a merge batch");
+    let mut withdrawn = 0;
+    for row in rows {
+        if delivery::awaited_by_another_job(orch, db, &row).await? {
+            continue;
+        }
+        if withdraw_unheard(orch, db, &row, &by, CancelCause::Superseded, "1=1").await? {
+            withdrawn += 1;
+        }
+    }
+    Ok(withdrawn)
 }
 
 // WHY: An advance can install its head and sweep, or not yet have swept, while a request that read

@@ -26,6 +26,42 @@ pub struct PrCache {
     pub is_local: bool,
     pub source_branch: Option<String>,
     pub target_branch: Option<String>,
+    #[serde(default)]
+    pub pending_merge: Option<PendingMerge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMerge {
+    pub state: PendingMergeState,
+    pub head_sha: String,
+    pub bounce_count: i64,
+    pub batch_issue: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingMergeState {
+    Armed,
+    Landing,
+    Batched,
+    Sealed,
+    Rebasing,
+}
+
+impl std::str::FromStr for PendingMergeState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "armed" => Self::Armed,
+            "landing" => Self::Landing,
+            "batched" => Self::Batched,
+            "sealed" => Self::Sealed,
+            "rebasing" => Self::Rebasing,
+            other => return Err(format!("unknown pending merge state `{other}`")),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

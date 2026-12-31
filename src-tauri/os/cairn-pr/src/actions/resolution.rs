@@ -529,6 +529,12 @@ async fn claim_merge_request_resolution_in_generation(
                     }
                 };
                 if moved > 0 {
+                    cairn_core_base::batch_merge_members::end_resolved_conn(
+                        conn,
+                        &mr_id,
+                        resolution == PrNodeResolution::Merge,
+                    )
+                    .await?;
                     let _ = cairn_db::stored_status::notifications::pr_resolved(
                         conn,
                         &mr_id,
@@ -1042,6 +1048,9 @@ async fn resolve_pr_node_in_context(
         )
         .await?
     };
+    if claimed {
+        crate::armed_merge::signal(orch, &merge_context.mr.job_id);
+    }
     // WHY: released before issue cleanup, so a later landing into the target does not wait.
     if let Some(reservation) = reservation.take() {
         drop(reservation);

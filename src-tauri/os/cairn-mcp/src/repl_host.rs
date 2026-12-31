@@ -152,6 +152,7 @@ pub async fn open_repl(
             .describe(),
         });
     }
+    cairn_core::execution::queue::batched::refuse_new_work(&orch.db.local, job_id).await?;
     let existing = store::load(&orch.db.local, job_id, slug)
         .await
         .map_err(|error| error.to_string())?;

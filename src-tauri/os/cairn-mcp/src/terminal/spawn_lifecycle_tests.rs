@@ -33,6 +33,82 @@ async fn terminal_row_count(db: &LocalDb, slug: &str) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_batched_execution_starts_no_terminal_repl_or_batch() {
+    let db = cairn_core_base::storage::migrated_test_db("term_batched.db").await;
+    let orch = test_orchestrator(db);
+    seed(&orch.db.local).await;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO sessions(id,job_id,status,created_at,updated_at) VALUES('s','j','open',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,session_id,created_at,updated_at) VALUES('run','p','j','live','s',1,1);
+             INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,head_sha,opened_at,updated_at)
+               VALUES('mr','j','p','i','PR','agent/e','main','h1',1,1);
+             INSERT INTO batch_merge_members(id,project_id,merge_request_id,execution_id,job_id,head_sha,merge_method,
+                 actor_kind,surface,notification_destination,enrolled_at,updated_at)
+               VALUES('m','p','mr','e','j','h1','squash','agent','test','armer',1,1);",
+        )
+        .await
+        .unwrap();
+    let resource = node_terminal_resource("direct");
+    let interactive = create_interactive_terminal_from_resource(
+        &orch,
+        resource.clone(),
+        None,
+        "t".into(),
+        None,
+        ResidentPtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .await;
+    let agent = create_terminal_from_resource(
+        &orch,
+        &resource,
+        "sleep 100",
+        None,
+        None,
+        TerminalPlacement {
+            caller_run_id: None,
+            selector: None,
+            restart_policy: RestartPolicy::Auto,
+        },
+    )
+    .await;
+    let repl = crate::repl_host::create_job_repl(
+        &orch,
+        "j".into(),
+        "data".into(),
+        cairn_core::internal::callback::repl_lang::ReplLang::Python,
+        Vec::new(),
+    )
+    .await
+    .map(|info| info.slug);
+    let batch = crate::handlers::run::handle_run(
+        &orch,
+        &cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some("run".into()),
+            payload: serde_json::json!({"commands": [{"command": "true"}]}),
+            ..Default::default()
+        },
+    )
+    .await;
+    for (door, answer) in [
+        ("interactive terminal", interactive),
+        ("agent terminal", agent),
+        ("REPL", repl),
+        ("run batch", Err(batch)),
+    ] {
+        let refusal = answer.unwrap_err();
+        assert!(refusal.contains("`cancel_merge`"), "{door}: {refusal}");
+    }
+    assert_eq!(terminal_row_count(&orch.db.local, "direct").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn immediate_executor_exit_finalizes_the_preinserted_terminal_once() {
     let db = cairn_core_base::storage::migrated_test_db("term_immediate_exit.db").await;
     let (orch, emitter) = test_orchestrator_with_emitter(db);

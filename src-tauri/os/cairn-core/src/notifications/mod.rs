@@ -255,7 +255,12 @@ async fn armed_merge_outcomes(
            FROM merge_requests m JOIN merge_intents i ON i.merge_request_id = m.id
           WHERE m.project_id = ?1 AND i.actor_kind = 'operator-ui'
             AND i.state = 'settled' AND i.settled_at >= ?2
-          ORDER BY i.settled_at DESC, i.intent_id LIMIT ?3",
+          UNION ALL
+          SELECT b.id, b.outcome, b.updated_at, b.job_id
+           FROM merge_requests m JOIN batch_merge_members b ON b.merge_request_id = m.id
+          WHERE m.project_id = ?1 AND b.actor_kind = 'operator-ui'
+            AND b.outcome IS NOT NULL AND b.updated_at >= ?2
+          ORDER BY 3 DESC, 1 LIMIT ?3",
             params![project.id.as_str(), since, ALL_VIEW_CAP_PER_PROJECT as i64],
             |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.text(3)?)),
         )

@@ -1007,6 +1007,37 @@ async fn changed_diffstat_creates_new_review_after_delivery() {
 }
 
 #[tokio::test]
+async fn a_batch_member_holds_its_parents_review_wake_until_it_leaves() {
+    for status in ["batched", "rebasing"] {
+        let db = test_db().await;
+        seed(&db, "initial").await;
+        insert_open_pr(&db).await;
+        db.execute_script(format!(
+            "INSERT INTO batch_merge_members(id,project_id,merge_request_id,execution_id,job_id,
+                    head_sha,merge_method,actor_kind,surface,notification_destination,enrolled_at,
+                    updated_at,status)
+             SELECT 'member','p-rev','mr-rev',execution_id,id,'h1','squash','agent',
+                    'agent-resource-write','',1,1,'{status}' FROM jobs WHERE id = 'j-prod';"
+        ))
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db);
+        run_review_push(&orch).await;
+        assert!(pending(&orch, "j-watch").await.is_empty(), "{status}");
+
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE batch_merge_members SET status = 'cancelled', outcome = 'left the batch';",
+            )
+            .await
+            .unwrap();
+        run_review_push(&orch).await;
+        assert_eq!(pending(&orch, "j-watch").await.len(), 1, "{status}");
+    }
+}
+
+#[tokio::test]
 async fn mergeability_only_change_does_not_refire_review() {
     let db = test_db().await;
     seed(&db, "initial").await;

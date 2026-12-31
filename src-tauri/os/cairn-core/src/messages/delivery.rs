@@ -415,6 +415,9 @@ pub enum Hold {
         pending: i64,
     },
     Queue,
+    Batched {
+        sealed: bool,
+    },
     Question,
     Permission,
     ProviderLimit {
@@ -471,6 +474,14 @@ impl Hold {
     pub fn render(&self) -> String {
         match self {
             Hold::Queue => "it is queued; it reads this when it starts".into(),
+            Hold::Batched { sealed } => format!(
+                "its pull request is {}, so it takes no turn until that ends; `cancel_merge` on the pull request releases it, and it reads this when it next starts",
+                if *sealed {
+                    "sealed into a batch that is being merged"
+                } else {
+                    "waiting in a batch to be merged"
+                }
+            ),
             Hold::Wait {
                 labels,
                 supersedable: true,
@@ -704,6 +715,8 @@ impl Hold {
             } => format!("held: no supply until {}", Self::time(*at)),
             Hold::NoSupply { .. } => "held: no supply".into(),
             Hold::Queue => "queued".into(),
+            Hold::Batched { sealed: false } => "held: in a merge batch".into(),
+            Hold::Batched { sealed: true } => "held: in a sealed merge batch".into(),
             Hold::Continue => "held: needs continue".into(),
         }
     }
@@ -771,6 +784,20 @@ impl Hold {
     }
 }
 
+async fn queue_hold(db: &LocalDb, job_id: &str) -> Hold {
+    use cairn_core_base::batch_merge_members::MemberStatus;
+    match crate::execution::queue::batched::holder_of_job(db, job_id).await {
+        Ok(Some(status)) => Hold::Batched {
+            sealed: status == MemberStatus::Sealed,
+        },
+        Ok(None) => Hold::Queue,
+        Err(error) => {
+            log::warn!("could not read whether job {job_id} waits in a merge batch: {error}");
+            Hold::Queue
+        }
+    }
+}
+
 pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
     use crate::models::TurnYieldReason;
     if let Some(hold) = cairn_attention::wakes::provider_limits::active_supply_hold(db, job_id)
@@ -778,7 +805,10 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
         .ok()
         .flatten()
     {
-        return Hold::no_supply(&hold);
+        return match Hold::no_supply(&hold) {
+            Some(Hold::Queue) => Some(queue_hold(db, job_id).await),
+            other => other,
+        };
     }
     let row = head_turn_row(db, job_id).await.ok()??;
     let Some(reason) = row.self_suspend_reason() else {
@@ -834,7 +864,7 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
                 .as_deref()
                 .map(ProviderLimitGate::from_resume_gate);
             if source == "queue" {
-                Hold::Queue
+                queue_hold(db, job_id).await
             } else {
                 Hold::ProviderLimit {
                     retry_not_before,
@@ -1625,12 +1655,17 @@ fn releasable_supply_hold_sync(db: &LocalDb, job_id: &str) -> Result<Option<Hold
 }
 
 async fn releasable_supply_hold(db: &LocalDb, job_id: &str) -> Result<Option<Hold>, String> {
-    Ok(
-        cairn_attention::wakes::provider_limits::active_supply_hold(db, job_id)
-            .await?
-            .filter(|hold| hold.releasable())
-            .and_then(|hold| Hold::no_supply(&hold)),
-    )
+    let hold = cairn_attention::wakes::provider_limits::active_supply_hold(db, job_id)
+        .await?
+        .filter(|hold| hold.releasable())
+        .and_then(|hold| Hold::no_supply(&hold));
+    if hold != Some(Hold::Queue) {
+        return Ok(hold);
+    }
+    if crate::execution::queue::batched::operator_may_release(db, job_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(queue_hold(db, job_id).await))
 }
 
 pub(crate) async fn can_resume_for_notice(db: &LocalDb, job_id: &str) -> Result<bool, String> {
@@ -2028,9 +2063,12 @@ async fn durations_alone_outstanding(
 fn held_or(db: &LocalDb, job_id: &str, error: String) -> Result<NudgeOutcome, String> {
     let job = job_id.to_string();
     match run_db_blocking(move || async move { Ok::<_, String>(describe_hold(db, &job).await) }) {
-        Ok(Some(hold @ (Hold::Queue | Hold::NoSupply { .. } | Hold::ProviderLimit { .. }))) => {
-            Ok(NudgeOutcome::Held(hold))
-        }
+        Ok(Some(
+            hold @ (Hold::Queue
+            | Hold::Batched { .. }
+            | Hold::NoSupply { .. }
+            | Hold::ProviderLimit { .. }),
+        )) => Ok(NudgeOutcome::Held(hold)),
         _ => Err(error),
     }
 }

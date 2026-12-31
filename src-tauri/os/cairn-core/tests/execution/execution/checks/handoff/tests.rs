@@ -519,6 +519,25 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
     );
     assert_eq!(f.rows_of("j").await.len(), before);
 
+    f.local
+        .execute_script(
+            "INSERT INTO merge_requests(id,job_id,project_id,title,source_branch,target_branch,opened_at,updated_at)
+               VALUES('mr-member','member-job','p','PR','member','main',1,1);
+             INSERT INTO batch_merge_members(id,project_id,merge_request_id,execution_id,job_id,
+                    head_sha,merge_method,actor_kind,surface,notification_destination,enrolled_at,updated_at)
+               SELECT 'member','p','mr-member',execution_id,id,'h1','squash','agent',
+                      'agent-resource-write','',1,1 FROM jobs WHERE id = 'j';",
+        )
+        .await
+        .unwrap();
+    for armed in [
+        arm_on_pr_artifact(orch, "j").await.unwrap(),
+        file_carried_head_lanes(orch, "j").await.unwrap(),
+    ] {
+        assert!(matches!(armed, Armed::Batched), "{armed:?}");
+    }
+    assert_eq!(f.rows_of("j").await.len(), before);
+
     assert!(matches!(
         arm_on_pr_artifact(orch, "x").await.unwrap(),
         Armed::NotShipping

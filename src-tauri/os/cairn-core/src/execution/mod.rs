@@ -3,6 +3,7 @@ pub mod advancement;
 pub mod approvals;
 pub mod artifact_reads;
 pub mod artifact_revisions;
+pub mod batched_merge;
 pub mod branch_target;
 pub mod cache;
 pub(crate) use cairn_checks::cached_result_slimming;

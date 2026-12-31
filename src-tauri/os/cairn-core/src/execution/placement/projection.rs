@@ -1,10 +1,27 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadRank {
+    #[default]
+    None,
+    BatchRemediation,
+    MainBreakFix,
+}
+
+impl HeadRank {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FactTier {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub head: bool,
+    #[serde(default, skip_serializing_if = "HeadRank::is_none")]
+    pub head: HeadRank,
     pub demand: u32,
     pub support: super::endorsement::Support,
 }

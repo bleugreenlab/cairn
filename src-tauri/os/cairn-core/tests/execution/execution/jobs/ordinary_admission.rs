@@ -4400,6 +4400,60 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_launch_is_refused_and_not_leased_again_while_its_execution_is_batched() {
+        let (orch, request, mut snapshot) = lifecycle_fixture("ordinary-batched-urgent.db").await;
+        snapshot.origin = cairn_core_base::storage::LaunchOrigin::Operator;
+        cairn_core_base::storage::persist_prepared_ordinary_launch(
+            &orch.db.local,
+            snapshot.clone(),
+        )
+        .await
+        .unwrap();
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,head_sha,opened_at,updated_at)
+                   VALUES('mr','j','p','i','PR','agent/e','main','h1',1,1);
+                 INSERT INTO batch_merge_members(id,project_id,merge_request_id,execution_id,job_id,head_sha,merge_method,
+                     actor_kind,surface,notification_destination,enrolled_at,updated_at)
+                   VALUES('m','p','mr','e','j','h1','squash','agent','test','armer',1,1);",
+            )
+            .await
+            .unwrap();
+        let started = {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(started, Ok(false));
+        assert_eq!(request_state(&orch, "req").await.0, "queued");
+        let lease = || async {
+            let now = chrono::Utc::now().timestamp();
+            cairn_core_base::storage::lease_next_admission(
+                &orch.db.local,
+                "private-runtime",
+                "lane",
+                "owner",
+                now,
+                now + 300,
+            )
+            .await
+            .unwrap()
+            .map(|lease| lease.request_id)
+        };
+        assert_eq!(lease().await, None, "the lane does not spin on it");
+        orch.db
+            .local
+            .execute("UPDATE batch_merge_members SET status='rebasing'", ())
+            .await
+            .unwrap();
+        assert_eq!(lease().await.as_deref(), Some("req"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_paced_launch_refused_at_its_last_check_goes_back_to_the_queue_unharmed() {
         let (orch, request, snapshot) = lifecycle_fixture("ordinary-paced-last-check.db").await;
         cairn_core_base::storage::persist_prepared_ordinary_launch(

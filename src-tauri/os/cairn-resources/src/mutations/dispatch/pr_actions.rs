@@ -46,6 +46,30 @@ pub(super) async fn run(
         action.as_str(),
     )
     .map_err(|error| build_failure(index, item, error))?;
+    let reason = match payload.get("reason") {
+        None => None,
+        Some(_) if action != PrAction::CancelMerge => {
+            return Err(build_failure(
+                index,
+                item,
+                "payload.reason is only accepted with action='cancel_merge'",
+            ));
+        }
+        Some(value) => match value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => Some(text),
+            None => {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "payload.reason must be a non-empty string",
+                ));
+            }
+        },
+    };
     let db = orch.db.for_project(project).await;
     let (mr_context, waited) = cairn_pr::resolve_artifact_pr_context(
         &db,
@@ -144,7 +168,7 @@ pub(super) async fn run(
             if dry_run {
                 format!("Would cancel the armed merge for {subject}")
             } else {
-                cairn_pr::armed_merge::cancel(orch, &db, &mr_context.mr_id)
+                cairn_pr::armed_merge::cancel(orch, &db, &mr_context.mr_id, reason)
                     .await
                     .map_err(action_failure)?
             }

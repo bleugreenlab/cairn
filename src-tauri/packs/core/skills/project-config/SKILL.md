@@ -185,6 +185,7 @@ The parser also reads keys most projects never set. `cairn://help?kind=project-s
 | `models` | Pools and ladder entries this project adds to the workspace's |
 | `extraInputs`, `checkBudgets` | Check inputs no manifest expresses; wall-time budgets |
 | `pinBumps`, `approvedCommands`, `landing` | Merge preconditions and landing rules, read from the target branch |
+| `batchedMerge` | Whether ready PRs land together in batches: `{enabled: false, min: 2, maxLines: 1000, everyMinutes: 15}` |
 | `liveAt` | When a merged change counts as live for its issue's success criteria: `merge` (the default) or `runnerBoot`, read from the target branch |
 | `previews.required` | Impact and exclude globs marking which merged diffs should have shown preview screenshots, for a usage count. Despite the name, it never holds a merge. Read from the committed default branch |
 | `scratch.ceilingMiB` | How much node scratch travels between machines (default 512) |

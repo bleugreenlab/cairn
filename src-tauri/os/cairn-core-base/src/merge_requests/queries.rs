@@ -291,6 +291,7 @@ fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
         is_local,
         source_branch: row.opt_text(16)?,
         target_branch: row.opt_text(17)?,
+        pending_merge: None,
     })
 }
 
@@ -347,6 +348,7 @@ async fn pr_cache_for_job(db: &LocalDb, job_id: &str) -> Result<Option<PrCache>,
         return Ok(None);
     };
     if matches!(cache.state, PrState::Open | PrState::Unpublished) {
+        cache.pending_merge = crate::batch_merge_members::pending_merge(db, &cache.id).await?;
         if let (Some(project_id), Some(branch)) =
             (cache.project_id.as_deref(), cache.source_branch.as_deref())
         {

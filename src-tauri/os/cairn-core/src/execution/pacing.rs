@@ -1165,6 +1165,21 @@ async fn fence_grant(
     turn_id: Option<&str>,
     account_id: Option<&str>,
 ) -> Result<Admitted, String> {
+    let refusal = |reason: &str| {
+        format!(
+            "{}: not paced, {reason}",
+            cairn_attention::wakes::provider_limits::QUEUED
+        )
+    };
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(held) = super::queue::batched::fenced(&db, execution_id).await? {
+        return Err(format!(
+            "{}: {held}",
+            cairn_attention::wakes::provider_limits::QUEUED
+        ));
+    }
     let local = orch.db.local.clone();
     let row = local
         .query_opt(
@@ -1187,16 +1202,7 @@ async fn fence_grant(
     let Some(grant) = grant else {
         return Ok(Admitted::Unseated);
     };
-    let refusal = |reason: &str| {
-        format!(
-            "{}: not paced, {reason}",
-            cairn_attention::wakes::provider_limits::QUEUED
-        )
-    };
     let grant: Grant = serde_json::from_str(&grant).map_err(|error| error.to_string())?;
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
-        .await
-        .map_err(|error| error.to_string())?;
     let planned = planned(&db, job_id).await?.unwrap_or_default();
     if planned.execution_id.as_deref() != Some(execution_id) {
         return Err(refusal("the launch is not this execution's work"));

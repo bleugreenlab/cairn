@@ -329,7 +329,7 @@ mod tests {
                 (
                     id.to_string(),
                     cairn_core::execution::placement::projection::FactTier {
-                        head: false,
+                        head: Default::default(),
                         demand: t,
                         support: Default::default(),
                     },
@@ -361,7 +361,7 @@ mod tests {
         );
         assert_eq!(progress.next(), Some(("b".into(), "a".into())));
         let tier = cairn_core::execution::placement::projection::FactTier {
-            head: false,
+            head: Default::default(),
             demand: 1,
             support: "1/3".parse().unwrap(),
         };

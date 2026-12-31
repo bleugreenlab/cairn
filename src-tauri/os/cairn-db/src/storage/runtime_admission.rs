@@ -44,6 +44,10 @@ const RUN_QUEUE_ALLOWS_ADMISSION_SQL: &str = "NOT EXISTS (
      WHERE p.request_id=runtime_admission_requests.request_id AND p.origin='background'
        AND (q.parked_at IS NOT NULL OR (q.seat_place=0 AND (q.paced_grant IS NULL
          OR json_extract(p.runtime_capability_json,'$.paced_refusal')=json_extract(q.paced_grant,'$.id'))))
+) AND NOT EXISTS (
+    SELECT 1 FROM prepared_ordinary_launches p CROSS JOIN batch_merge_members m ON m.execution_id=p.execution_id
+     WHERE p.request_id=runtime_admission_requests.request_id
+       AND m.status IN ('batched', 'sealed', 'rebasing') AND m.status<>'rebasing'
 )";
 
 // WHY: a lane promotes again as soon as a start returns, so a launch its execution's

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 mod action_node;
 pub mod actions;
 pub mod armed_merge;
+pub mod batch_members;
 pub mod close;
 pub mod forge_read;
 #[cfg(test)]

@@ -381,7 +381,12 @@ pub(crate) const NODE_DEFER_UNTIL: KeySpec = KeySpec::new(
 pub(crate) const PR_ARTIFACT_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "PR artifact only: merge|merge_when_ready|cancel_merge|close|refresh|publish. merge_when_ready pins the submitted head and waits for its applicable branch checks and canonical review. cancel_merge disarms it and notifies the armer.",
+    "PR artifact only: merge|merge_when_ready|cancel_merge|close|refresh|publish. merge_when_ready pins the submitted head and waits for its applicable branch checks and canonical review; when the project batches merges, a ready pull request then waits for a batch. cancel_merge disarms it, or takes it out of its batch, and notifies the armer.",
+);
+pub(crate) const PR_CANCEL_REASON: KeySpec = KeySpec::new(
+    "reason",
+    KeyType::Str,
+    "action:cancel_merge only: why the pull request is ejected from its batch; recorded on the membership and sent to the armer",
 );
 pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
     "action",

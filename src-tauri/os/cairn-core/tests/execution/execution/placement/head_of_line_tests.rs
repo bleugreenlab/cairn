@@ -176,9 +176,10 @@ async fn only_compile_breaks_and_no_verdicts_qualify() {
     let ids: Vec<&str> = cases.iter().map(|case| case.0).collect();
     let found = heads(&db, &ids).await;
     for (n, (id, class, _, expected)) in cases.iter().enumerate() {
-        let got = found
-            .get(*id)
-            .map(|HeadOfLine::MainBreakFix { class, .. }| *class);
+        let got = found.get(*id).map(|head| match head {
+            HeadOfLine::MainBreakFix { class, .. } => *class,
+            other => panic!("{other:?}"),
+        });
         assert_eq!(got, *expected, "{class} ({id})");
         if expected.is_some() {
             assert_eq!(

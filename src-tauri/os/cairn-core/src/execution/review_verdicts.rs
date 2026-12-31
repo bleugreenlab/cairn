@@ -303,6 +303,74 @@ pub async fn review_covers_head(
     .map_err(|error| error.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadMove {
+    Identical,
+    Regenerated,
+    Unproven,
+    Changed,
+}
+
+const CARRY_PROOF_WAIT_SECS: i64 = 30 * 60;
+
+// WHY: a carry moves the branch before its patch comparison is recorded and its regeneration ends,
+// so a head reached only through carries stays unproven until one of them answers.
+pub async fn head_move(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    pinned: &str,
+    head: &str,
+) -> Result<HeadMove, String> {
+    let reaches = |steps: Vec<ReplayPredecessor>| steps.iter().any(|step| step.head == pinned);
+    if reaches(proven_unchanged_predecessors(db, project_id, branch, head).await?) {
+        return Ok(HeadMove::Identical);
+    }
+    if review_covers_head(db, project_id, branch, pinned, head).await? {
+        return Ok(HeadMove::Regenerated);
+    }
+    if !reaches(walk_replays(db, project_id, branch, head, ReplayTolerance::ReviewWake).await?) {
+        return Ok(HeadMove::Changed);
+    }
+    let accepted = db
+        .query_opt_i64(
+            "SELECT COALESCE(MAX(settled_at), 0) FROM branch_advance_acceptances
+              WHERE project_id = ?1 AND branch = ?2 AND status = 'accepted'",
+            (project_id.to_string(), branch.to_string()),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match accepted {
+        Some(at) if chrono::Utc::now().timestamp() - at < CARRY_PROOF_WAIT_SECS => {
+            HeadMove::Unproven
+        }
+        _ => HeadMove::Changed,
+    })
+}
+
+pub async fn carry_in_flight(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    recorded: &str,
+    head: &str,
+) -> Result<bool, String> {
+    db.query_opt_i64(
+        "SELECT 1 FROM branch_advance_acceptances
+          WHERE project_id = ?1 AND branch = ?2 AND head_before = ?3 AND head_after = ?4
+            AND status IN ('pending', 'unknown', 'accepted') LIMIT 1",
+        (
+            project_id.to_string(),
+            branch.to_string(),
+            recorded.to_string(),
+            head.to_string(),
+        ),
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|error| error.to_string())
+}
+
 #[derive(Debug)]
 pub struct Approval {
     pub verdict_uri: String,

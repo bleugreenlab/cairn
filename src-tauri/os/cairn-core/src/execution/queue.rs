@@ -1,3 +1,4 @@
+pub mod batched;
 pub mod demand;
 
 pub const FACT_SCORERS: [&str; 3] = ["demand", "endorsement", "head_of_line"];
@@ -43,7 +44,7 @@ pub struct StoredRow {
 impl StoredRow {
     pub fn fact_tier(&self) -> super::placement::projection::FactTier {
         super::placement::projection::FactTier {
-            head: self.head_of_line.is_some(),
+            head: super::placement::head_of_line::HeadOfLine::rank(self.head_of_line.as_ref()),
             demand: self.demand,
             support: self.support.clone(),
         }
@@ -1594,11 +1595,26 @@ pub async fn execution_facts(
         .filter(|row| row.admitted_at.is_some())
         .map(|row| row.execution_id.clone())
         .collect();
+    let parked: HashSet<String> = stored
+        .iter()
+        .filter(|row| row.parked)
+        .map(|row| row.execution_id.clone())
+        .collect();
     for db in orch.db.all_dbs().await {
-        let (device, ids, admitted) = (device.clone(), ids.clone(), admitted.clone());
-        let (live, present) = db
+        let (device, ids, admitted, parked) = (
+            device.clone(),
+            ids.clone(),
+            admitted.clone(),
+            parked.clone(),
+        );
+        let (live, unlisted, present) = db
             .read(move |conn| {
-                let (device, ids, admitted) = (device.clone(), ids.clone(), admitted.clone());
+                let (device, ids, admitted, parked) = (
+                    device.clone(),
+                    ids.clone(),
+                    admitted.clone(),
+                    parked.clone(),
+                );
                 Box::pin(async move {
                     let mut live = HashMap::new();
                     read_live(
@@ -1630,12 +1646,29 @@ pub async fn execution_facts(
                         }
                     }
                     let doing = cairn_db::stored_status::jobs::non_dormant_executions(conn).await?;
+                    let held =
+                        cairn_core_base::batch_merge_members::held_executions_conn(conn).await?;
+                    let batched: Vec<String> = live
+                        .keys()
+                        .filter(|id| held.contains(*id) && !parked.contains(*id))
+                        .filter(|id| doing.get(id.as_str()) != Some(&Activity::Active))
+                        .cloned()
+                        .collect();
+                    let batched = batched::without_residents_conn(conn, batched).await?;
                     let resting: Vec<String> = live
                         .keys()
-                        .filter(|id| !doing.contains_key(id.as_str()))
+                        .filter(|id| !doing.contains_key(id.as_str()) || batched.contains(*id))
                         .cloned()
                         .collect();
                     let owed = cairn_workflow::advancement::owed_work_conn(conn, &resting).await?;
+                    let everyone: Vec<String> = live.keys().cloned().collect();
+                    let mut leaving =
+                        batched::agentless_batch_executions_conn(conn, &everyone).await?;
+                    leaving.extend(batched.into_iter().filter(|id| !owed.contains_key(id)));
+                    let unlisted: Vec<(String, Option<String>)> = leaving
+                        .into_iter()
+                        .filter_map(|id| live.remove(&id).map(|(_, recorded)| (id, recorded)))
+                        .collect();
                     for (id, (fact, _)) in &mut live {
                         fact.activity = match (doing.get(id.as_str()), owed.get(id)) {
                             (Some(activity), _) => *activity,
@@ -1656,12 +1689,16 @@ pub async fn execution_facts(
                             fact.external_wait = Some(wait);
                         }
                     }
-                    Ok((live, present))
+                    Ok((live, unlisted, present))
                 })
             })
             .await
             .map_err(|error| format!("failed to read the run queue's executions: {error}"))?;
         known.extend(present);
+        for (id, queue_state) in unlisted {
+            known.insert(id.clone());
+            located.insert(id, (db.clone(), queue_state));
+        }
         for (id, (fact, queue_state)) in live {
             known.insert(id.clone());
             located.insert(id.clone(), (db.clone(), queue_state));
@@ -1718,6 +1755,45 @@ async fn record_states(state: &QueueState, located: &Located) -> usize {
         }
     }
     records
+}
+
+async fn clear_unlisted_states(facts: &HashMap<String, ExecutionFact>, located: &Located) {
+    for (execution_id, (db, recorded)) in located {
+        if recorded.is_none() || facts.contains_key(execution_id) {
+            continue;
+        }
+        let execution = execution_id.clone();
+        let written = db
+            .write(move |conn| {
+                let execution = execution.clone();
+                Box::pin(async move {
+                    conn.execute(
+                        "UPDATE executions SET queue_state = NULL WHERE id = ?1",
+                        params![execution.as_str()],
+                    )
+                    .await?;
+                    let issue = cairn_core_base::storage::query_opt_text_conn(
+                        conn,
+                        "SELECT issue_id FROM executions WHERE id = ?1",
+                        params![execution.as_str()],
+                    )
+                    .await?;
+                    if let Some(issue) = issue {
+                        cairn_workflow::transitions::outcome::recompute_issue_status_conn(
+                            conn, &issue,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+        if let Err(error) = written {
+            log::warn!(
+                "run queue could not clear the state of unlisted execution {execution_id}: {error}"
+            );
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1855,6 +1931,7 @@ async fn under_lock(
             }
         };
     let records = Box::pin(record_states(&state, &located)).await;
+    Box::pin(clear_unlisted_states(&facts, &located)).await;
     let lock_ms = elapsed_ms(locked);
     log::debug!(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
@@ -1998,6 +2075,25 @@ pub fn claim_under_queue<T: Send>(
             .await
             .is_err()
         {
+            return Ok(None);
+        }
+        claim().map(Some)
+    })
+}
+
+// WHY: lock order: as for `claim_under_queue`.
+#[doc(hidden)]
+pub fn claim_unless_batched<T: Send>(
+    orch: &Orchestrator,
+    execution_id: &str,
+    claim: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<Option<T>, String> {
+    cairn_core_base::storage::run_db_blocking(|| async move {
+        let _queue = QUEUE_LOCK.lock().await;
+        let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if batched::fenced(&db, execution_id).await?.is_some() {
             return Ok(None);
         }
         claim().map(Some)

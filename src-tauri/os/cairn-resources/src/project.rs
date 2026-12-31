@@ -2090,6 +2090,18 @@ pub(super) async fn read_project_settings(
         out.push_str(&serde_yaml::to_string(&policy).map_err(|error| error.to_string())?);
         out.push_str("```\n\n");
 
+        out.push_str("## Batched merge\n\n");
+        out.push_str(match &config.batched_merge {
+            Some(_) => "Declared in the selected configuration (effective values shown).\n\n",
+            None => "Not declared in the selected configuration (defaults shown).\n\n",
+        });
+        out.push_str("```yaml\n");
+        out.push_str(
+            &serde_yaml::to_string(&config.batched_merge.unwrap_or_default())
+                .map_err(|error| error.to_string())?,
+        );
+        out.push_str("```\n\n");
+
         out.push_str("## Setup commands\n\n");
         match &config.setup_commands {
             Some(cmds) if !cmds.is_empty() => {
@@ -2122,6 +2134,7 @@ pub(super) async fn read_project_settings(
     } else {
         for heading in [
             "Contribution policy",
+            "Batched merge",
             "Setup commands",
             "Terminal commands",
             "Worktree populate",

@@ -5,6 +5,7 @@ use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
 use cairn_db::turso::Value;
 use serde::{Deserialize, Serialize};
 
+use super::projection::HeadRank;
 use crate::execution::main_incidents_store::OPEN_INCIDENT_ISSUE_SQL;
 use crate::execution::queue::{ExecutionFact, StoredRow};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
@@ -32,11 +33,23 @@ pub enum HeadOfLine {
         lane: String,
         link: FixLink,
     },
+    BatchRemediation {
+        batch: String,
+    },
 }
 
 impl HeadOfLine {
+    pub fn rank(head: Option<&Self>) -> HeadRank {
+        match head {
+            None => HeadRank::None,
+            Some(Self::BatchRemediation { .. }) => HeadRank::BatchRemediation,
+            Some(Self::MainBreakFix { .. }) => HeadRank::MainBreakFix,
+        }
+    }
+
     pub fn phrase(&self) -> String {
         match self {
+            Self::BatchRemediation { batch } => format!("repairs merge batch {batch}"),
             Self::MainBreakFix {
                 incident,
                 class,
@@ -71,17 +84,14 @@ impl HeadOfLine {
                 lane,
                 ..
             } => {
-                let number = incident
-                    .rsplit('/')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(i64::MAX);
+                let number = issue_number(incident);
                 let class = match class {
                     BreakClass::CompileBreak => 0,
                     BreakClass::NoVerdict => 1,
                 };
                 (class, number, lane.clone())
             }
+            Self::BatchRemediation { batch } => (2, issue_number(batch), String::new()),
         }
     }
 
@@ -89,6 +99,71 @@ impl HeadOfLine {
     pub fn first(reasons: impl IntoIterator<Item = Self>) -> Option<Self> {
         reasons.into_iter().min_by_key(Self::precedence)
     }
+}
+
+fn issue_number(label: &str) -> i64 {
+    label
+        .rsplit('/')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(i64::MAX)
+}
+
+pub fn batch_issues_sql(list: &str) -> String {
+    format!(
+        "SELECT i.id, p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id
+          WHERE i.id IN ({list})
+            AND EXISTS (SELECT 1 FROM batch_merge_members m
+                         WHERE m.batch_issue_id = i.id AND m.batch_issue_id IS NOT NULL)"
+    )
+}
+
+async fn batch_issues_conn(
+    conn: &TrackedConnection,
+    issue_ids: &[String],
+) -> DbResult<HashMap<String, String>> {
+    let mut batches = HashMap::new();
+    cairn_db::sql::each_listed_row(conn, issue_ids, batch_issues_sql, |row| {
+        let key = cairn_uri::canonical_project(&row.text(1)?);
+        batches.insert(row.text(0)?, format!("{key}/{}", row.i64(2)?));
+        Ok(())
+    })
+    .await?;
+    Ok(batches)
+}
+
+fn remediations(
+    rows: &[&StoredRow],
+    facts: &HashMap<String, ExecutionFact>,
+    batches: &HashMap<String, String>,
+) -> HashMap<String, HeadOfLine> {
+    let mut leads: HashMap<&str, &StoredRow> = HashMap::new();
+    let standing = |row: &StoredRow| {
+        let leading = HeadOfLine::rank(row.head_of_line.as_ref()) == HeadRank::BatchRemediation;
+        (row.seat_place <= 0, !leading, row.rank)
+    };
+    for row in rows
+        .iter()
+        .filter(|row| !row.parked && batches.contains_key(&row.issue_id))
+    {
+        let Some(fact) = facts.get(&row.execution_id) else {
+            continue;
+        };
+        let lead = leads.entry(fact.project_id.as_str()).or_insert(row);
+        if standing(row) < standing(lead) {
+            *lead = row;
+        }
+    }
+    leads
+        .into_values()
+        .map(|row| {
+            let batch = batches[&row.issue_id].clone();
+            (
+                row.execution_id.clone(),
+                HeadOfLine::BatchRemediation { batch },
+            )
+        })
+        .collect()
 }
 
 const BREAK_COLUMNS: &str = "p.key, i.number, m.class, m.identity,
@@ -201,10 +276,15 @@ pub async fn read(
         if issues.is_empty() {
             continue;
         }
-        let found = db
+        let (found, batches) = db
             .read(move |conn| {
                 let issues = issues.clone();
-                Box::pin(async move { main_break_conn(conn, &issues).await })
+                Box::pin(async move {
+                    Ok((
+                        main_break_conn(conn, &issues).await?,
+                        batch_issues_conn(conn, &issues).await?,
+                    ))
+                })
             })
             .await
             .map_err(|error| {
@@ -216,9 +296,15 @@ pub async fn read(
                 HeadOfLine::first(reasons).map(|head| (issue_id, head))
             })
             .collect();
+        let mut remediating = remediations(&here, facts, &batches);
         for row in here {
-            if let Some(head) = heads.get(&row.issue_id) {
-                out.insert(row.execution_id.clone(), head.clone());
+            let reasons = heads
+                .get(&row.issue_id)
+                .cloned()
+                .into_iter()
+                .chain(remediating.remove(&row.execution_id));
+            if let Some(head) = HeadOfLine::first(reasons) {
+                out.insert(row.execution_id.clone(), head);
             }
         }
     }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use cairn_db::turso::params;
 use serde::Serialize;
 
+use super::head_of_line::HeadOfLine;
 use crate::execution::queue::{self, ExecutionFact, QueueState, StoredRow};
 use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
 
@@ -172,7 +173,7 @@ pub async fn record_conn(
         let project: String = row.text(1)?;
         let owner: String = row.text(2)?;
         let tier = super::projection::FactTier {
-            head: !row.text(5)?.is_empty(),
+            head: HeadOfLine::rank(HeadOfLine::decode(&row.text(5)?).as_ref()),
             demand: u32::try_from(row.i64(3)?).unwrap_or_default(),
             support: row.text(4)?.parse().unwrap_or_default(),
         };

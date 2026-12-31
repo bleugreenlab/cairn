@@ -388,6 +388,7 @@ pub(crate) const PROJECT_SETTINGS_CONTRACT: ResourceContract =
                 PROJECT_DEFAULT_BRANCH,
                 PS_ACCOUNT_OVERRIDES,
                 PS_REFERENCES,
+                KeySpec::new("batchedMerge", KeyType::Object, "{enabled, min, maxLines, everyMinutes} batched landing of ready PRs; replaces the whole field, omitted fields take their defaults (false, 2, 1000, 15); null resets"),
                 KeySpec::new("contribution", KeyType::Any, "Workspace only: contribution policy (not normal project checks); whole-field replacement; null resets"),
                 KeySpec::new("checks", KeyType::Any, "Workspace only: check definitions, executed by later lanes under the store revision each seals; null resets"),
                 KeySpec::new("extraInputs", KeyType::Any, "Workspace only: node input globs; null resets"),

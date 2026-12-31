@@ -162,6 +162,17 @@ pub(super) async fn handle_normalized_run(
         }
     }
 
+    if let Some(run_id) = request.run_id.as_deref() {
+        if let Err(refusal) = cairn_core::execution::queue::batched::refuse_batch_without_a_turn(
+            &orch.db.local,
+            run_id,
+        )
+        .await
+        {
+            return run_envelope(refusal, Vec::new());
+        }
+    }
+
     if let Some(wait) = wait_item(&payload) {
         let text = match wait {
             Ok(wait) => {

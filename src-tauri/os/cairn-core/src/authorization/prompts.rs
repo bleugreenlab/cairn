@@ -536,6 +536,7 @@ async fn ask_questions_owned(
             }
         };
         crate::callback::delivery::note_effect_landed(None, None);
+        orch.pr().merge_inputs_changed(orch, &ctx.job_id);
         crate::notifications::parent_wakes::deliver_due_in(
             orch,
             &owning_db,

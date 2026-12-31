@@ -269,6 +269,7 @@ pub async fn after_recorded(orch: &crate::orchestrator::Orchestrator, submission
     if !head.issue_id.is_empty() {
         crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &head.issue_id).await;
     }
+    orch.pr().merge_inputs_changed(orch, &head.job_id);
 }
 
 async fn file_handoff_lanes(orch: &crate::orchestrator::Orchestrator, submission: &Submission) {

@@ -362,6 +362,47 @@ async fn arming_and_cancelling_act_the_same_at_both_addresses() {
         assert!(reply.contains("cancelled"), "{uri}: {reply}");
         let intent = merge_intents::get(&db, "mr-1").await.unwrap().unwrap();
         assert_eq!(intent.state, MergeIntentState::Settled, "{uri}");
+
+        db.execute_script(format!(
+            "INSERT INTO batch_merge_members(id,project_id,merge_request_id,execution_id,job_id,
+                    head_sha,merge_method,actor_kind,surface,notification_destination,enrolled_at,
+                    updated_at,status,batch_issue_id)
+             SELECT 'member',m.project_id,m.id,j.execution_id,j.id,'{SUBMITTED_HEAD}','squash',
+                    'agent','agent-resource-write','job-armer',1,1,'sealed',m.issue_id
+               FROM merge_requests m JOIN jobs j ON j.id = 'job-builder' WHERE m.id = 'mr-1';"
+        ))
+        .await
+        .unwrap();
+        for (payload, refusal) in [
+            (
+                json!({"action": "close", "reason": "broke a test"}),
+                "only accepted with action='cancel_merge'",
+            ),
+            (
+                json!({"action": "cancel_merge", "reason": " "}),
+                "must be a non-empty string",
+            ),
+        ] {
+            let reply = operator_change(&orch, uri, payload, false).await;
+            assert!(reply.contains(refusal), "{uri}: {reply}");
+        }
+        let reply = operator_change(
+            &orch,
+            uri,
+            json!({"action": "cancel_merge", "reason": "broke a test"}),
+            false,
+        )
+        .await;
+        assert!(
+            reply.contains("ejected from its batch: broke a test")
+                && reply.contains("still on the batch branch"),
+            "{uri}: {reply}"
+        );
+        let member = cairn_core_base::batch_merge_members::get(&db, "member")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(member.ejected_reason.as_deref(), Some("broke a test"));
     }
 }
 

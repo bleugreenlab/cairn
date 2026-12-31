@@ -41,7 +41,7 @@ mod tests {
         entries[5].known = false;
         entries[6].parked = true;
         entries[7].tier = FactTier {
-            head: false,
+            head: Default::default(),
             demand: 1,
             support: Default::default(),
         };
@@ -50,7 +50,7 @@ mod tests {
             .permute(
                 &a,
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 0,
                     support: Default::default(),
                 },
@@ -70,7 +70,7 @@ mod tests {
             .permute(
                 &a,
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 0,
                     support: Default::default()
                 },
@@ -88,12 +88,12 @@ mod tests {
             entry("lo2", a.clone()),
         ];
         entries[0].tier = FactTier {
-            head: false,
+            head: Default::default(),
             demand: 0,
             support: "1/3".parse().unwrap(),
         };
         entries[1].tier = FactTier {
-            head: false,
+            head: Default::default(),
             demand: 0,
             support: "1/3".parse().unwrap(),
         };
@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(
             p.lease_tier(Some("hi1")),
             FactTier {
-                head: false,
+                head: Default::default(),
                 demand: 0,
                 support: "1/3".parse().unwrap()
             }
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(
             p.lease_tier(None),
             FactTier {
-                head: false,
+                head: Default::default(),
                 demand: 0,
                 support: Default::default()
             }
@@ -142,7 +142,7 @@ mod tests {
             p.movable_positions(
                 &a,
                 FactTier {
-                    head: false,
+                    head: Default::default(),
                     demand: 0,
                     support: Default::default()
                 }
