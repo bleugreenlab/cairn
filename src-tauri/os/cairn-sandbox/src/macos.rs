@@ -212,9 +212,10 @@ fn sbpl_profile_with_metal_leaf(
         }
     }
 
+    out.push_str(&crate::screen_capture::sbpl_rule(&policy.violation_tag));
+
     // WHY: Seatbelt applies the last matching rule, so the floor must follow every allow or a grant can reopen it.
     out.push_str(&floor.sbpl_rules_for_projections(&policy.readonly_projections));
-
     out
 }
 
@@ -430,6 +431,8 @@ pub(crate) struct ViolationStream {
     alive: AtomicBool,
     access: ViolationStreamAccess,
     spawned: String,
+    started: Instant,
+    announced_after: OnceLock<Duration>,
     wrapper: Mutex<Option<std::process::Child>>,
     lifeline: Mutex<Option<std::process::ChildStdin>>,
 }
@@ -521,7 +524,9 @@ enum StreamStart {
 
 const STREAM_RETRY_AFTER: Duration = Duration::from_secs(60);
 const STREAM_LINGER: Duration = Duration::from_secs(60);
-const STREAM_READY_WAIT: Duration = Duration::from_secs(2);
+// WHY: macOS keeps no record of these denials, so one that lands before the stream is listening is
+// lost for good. The stream normally announces itself in under 0.3 s; this is for a loaded machine.
+const STREAM_READY_WAIT: Duration = Duration::from_secs(10);
 const COMPLAINT_WAIT: Duration = Duration::from_millis(500);
 const COMPLAINT_LIMIT: usize = 4096;
 const KEPT_VIOLATIONS: usize = 1024;
@@ -547,6 +552,21 @@ struct WatchState {
 pub struct ViolationLease {
     watchers: Arc<Watchers>,
     stream: Result<Arc<ViolationStream>, StreamRefusal>,
+}
+
+impl ViolationLease {
+    pub(crate) fn still_starting(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_ok_and(|stream| stream.announced_after.get().is_none())
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match &self.stream {
+            Ok(stream) => stream.describe_listening(),
+            Err(refusal) => format!("refused: {}", refusal.reason),
+        }
+    }
 }
 
 impl Drop for ViolationLease {
@@ -747,6 +767,8 @@ impl ViolationStream {
             alive: AtomicBool::new(true),
             access,
             spawned: spawned.clone(),
+            started: Instant::now(),
+            announced_after: OnceLock::new(),
             wrapper: Mutex::new(Some(child)),
             lifeline: Mutex::new(Some(lifeline)),
         });
@@ -762,6 +784,7 @@ impl ViolationStream {
                     let Ok(line) = line else { break };
                     // WHY: log stream prints its filter line before any entry, so that line is the readiness signal.
                     if let Some(ready) = ready.take() {
+                        let _ = reader.announced_after.set(reader.started.elapsed());
                         let _ = ready.send(StreamStart::Announced);
                     }
                     reader.record(&line);
@@ -801,6 +824,24 @@ impl ViolationStream {
                 "`{spawned}` exited just after announcing itself"
             )))
         }
+    }
+
+    // WHY: the stream carries every Cairn process's denials on this machine, so only a count of the
+    // capture denials is reported, never another agent's paths.
+    fn describe_listening(&self) -> String {
+        let capture = format!("mach-lookup {}", crate::screen_capture::CAPTURE_SERVICE);
+        let refused = self.seen.lock().map_or(0, |seen| {
+            seen.denials
+                .iter()
+                .filter(|(_, _, summary)| *summary == capture)
+                .count()
+        });
+        format!(
+            "alive {}, started {:?} ago, announced after {:?}, capture denials seen {refused}",
+            self.alive.load(Ordering::Acquire),
+            self.started.elapsed(),
+            self.announced_after.get(),
+        )
     }
 
     fn stop(&self) {
@@ -944,6 +985,30 @@ impl ViolationStream {
             match self.arrived.wait_timeout(seen, left) {
                 Ok((next, _)) => seen = next,
                 Err(_) => return found,
+            }
+        }
+    }
+
+    fn await_denial(&self, tag: &str, since: SystemTime, wait: Duration, summary: &str) -> bool {
+        let deadline = Instant::now() + wait;
+        let Ok(mut seen) = self.seen.lock() else {
+            return false;
+        };
+        loop {
+            if seen
+                .denials
+                .iter()
+                .any(|(at, seen_tag, denied)| seen_tag == tag && *at >= since && denied == summary)
+            {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            match self.arrived.wait_timeout(seen, left) {
+                Ok((next, _)) => seen = next,
+                Err(_) => return false,
             }
         }
     }
@@ -1136,6 +1201,17 @@ pub(crate) fn denials_since(
         .current()
         .map(|stream| stream.tagged_denials(tag.as_str(), since, wait))
         .unwrap_or_default()
+}
+
+pub(crate) fn denial_logged(
+    tag: &crate::ViolationTag,
+    since: SystemTime,
+    wait: Duration,
+    summary: &str,
+) -> bool {
+    watchers()
+        .current()
+        .is_some_and(|stream| stream.await_denial(tag.as_str(), since, wait, summary))
 }
 
 #[cfg(test)]
@@ -2512,6 +2588,24 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 ]
             }),
         )
+    }
+
+    #[test]
+    fn a_watch_is_not_handed_over_until_a_slow_stream_is_listening() {
+        let watchers = Watchers::new(
+            Duration::ZERO,
+            || ViolationStreamAccess::Admin,
+            Box::new(|_| {
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "sleep 3; echo announced; exec /bin/sleep 600".into(),
+                ]
+            }),
+        );
+        let lease = watchers.lease();
+        assert!(!lease.still_starting(), "{}", lease.describe());
+        assert!(*stream_of(&lease).announced_after.get().unwrap() >= Duration::from_secs(3));
     }
 
     fn recorded_pids(pids: &Path) -> Vec<libc::pid_t> {

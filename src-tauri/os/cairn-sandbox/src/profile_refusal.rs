@@ -110,8 +110,8 @@ pub fn profile_refusal_note(refusal: &ProfileRefusal, profile: MacosProfile) -> 
          `operator_auth_secret` unreadable to agent and branch-code processes, so no fence answer \
          changes this."
     } else {
-        "The profile here is this command's worktree fence; this machine's profile carries no \
-         operator credential rules."
+        "The profile here is this command's worktree fence or the rule that keeps agents from \
+         capturing the screen; this machine's profile carries no operator credential rules."
     };
     let way_around = "The operator can run it with no profile through a run request (`kind: \
          \"fenced_command\"`) filed with `sandbox: \"none\"`; when this machine can take one, the \

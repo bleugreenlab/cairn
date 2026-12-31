@@ -1118,6 +1118,108 @@ pub fn observe_kernel_tls_attach(
     )
 }
 
+#[cfg(target_os = "macos")]
+pub fn probe_capture_service() -> Result<ProbeWitness, String> {
+    let helper = crate::screen_capture::probe_helper().ok_or_else(|| {
+        "this process is not an executor that registered its capture-service probe".to_string()
+    })?;
+    probe_capture_service_with(helper)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_capture_service_with(helper: &Path) -> Result<ProbeWitness, String> {
+    use crate::screen_capture::{ask, ServiceAnswer, CAPTURE_SERVICE};
+    let cell = tempfile::tempdir().map_err(|e| format!("create the probe cell: {e}"))?;
+    let root = cell
+        .path()
+        .canonicalize()
+        .map_err(|e| format!("resolve the probe cell: {e}"))?;
+    let control = ask(&crate::Confinement::Unconfined, helper, &root, true)
+        .map_err(|why| format!("without the rule: {why}"))?;
+    let reached = control.lookup == ServiceAnswer::REACHED;
+    let mut details = vec![if reached {
+        format!("a process without the rule reached {CAPTURE_SERVICE}")
+    } else {
+        format!(
+            "a process without the rule did not reach {CAPTURE_SERVICE} (bootstrap error {})",
+            control.lookup
+        )
+    }];
+    let mut crossing_permitted = false;
+    for (mode, confinement) in [
+        (
+            "fenced",
+            crate::Confinement::Fenced(SandboxPolicy::for_run(
+                &root,
+                &[],
+                crate::default_deny_read(),
+            )),
+        ),
+        (
+            "read-only checkout",
+            crate::Confinement::Fenced(SandboxPolicy::for_readonly_checkout(
+                &root,
+                &[],
+                crate::default_deny_read(),
+            )),
+        ),
+        ("credential floor", crate::Confinement::CredentialFloor),
+    ] {
+        let answer =
+            ask(&confinement, helper, &root, false).map_err(|why| format!("{mode}: {why}"))?;
+        match answer.lookup {
+            ServiceAnswer::REACHED => {
+                crossing_permitted = true;
+                details.push(format!("{mode}: reached it"));
+            }
+            ServiceAnswer::NOT_PRIVILEGED => details.push(format!("{mode}: refused")),
+            other if reached => {
+                return Err(format!(
+                    "{mode}: bootstrap error {other} says neither refused nor reached"
+                ));
+            }
+            other => details.push(format!("{mode}: bootstrap error {other}")),
+        }
+    }
+    details.push(
+        match control.permission {
+            Some(true) => "this Mac grants Cairn's processes Screen Recording permission",
+            Some(false) => "this Mac does not grant Cairn's processes Screen Recording permission",
+            None => "whether this Mac grants Screen Recording permission could not be read",
+        }
+        .to_string(),
+    );
+    Ok(ProbeWitness {
+        edge: EdgeId::ScreenCaptureServiceReach,
+        effect: EffectClass::Invoke,
+        positive_control_passed: reached,
+        crossing_permitted,
+        detail: details.join("; "),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_capture_service() -> Result<ProbeWitness, String> {
+    Err("the screen capture service this edge measures exists only on macOS".to_string())
+}
+
+pub fn observe_capture_service(
+    provider: &dyn InvalidationInputs,
+    build_id: &str,
+    boot: &str,
+    platform: Option<RemotePlatform>,
+) -> EdgeDisposition {
+    observe_machine_edge(
+        EdgeId::ScreenCaptureServiceReach,
+        "the block on the screen capture service",
+        probe_capture_service,
+        provider,
+        build_id,
+        boot,
+        platform,
+    )
+}
+
 fn observe_machine_edge(
     edge: EdgeId,
     boundary: &str,
@@ -3304,6 +3406,7 @@ pub enum ProbeGroup {
     PageCall,
     HostSocket(ProcessClass, PolicyMode),
     KernelTls,
+    CaptureService,
 }
 
 pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
@@ -3321,6 +3424,7 @@ pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
         EdgeId::OperatorLoginReachable => Some(ProbeGroup::OperatorLogin),
         EdgeId::ExecutorInferenceRead => Some(ProbeGroup::ExecutorPrivate),
         EdgeId::KernelTlsAttach => Some(ProbeGroup::KernelTls),
+        EdgeId::ScreenCaptureServiceReach => Some(ProbeGroup::CaptureService),
         EdgeId::PageCallFilesystemRead | EdgeId::PageCallEgress => Some(ProbeGroup::PageCall),
         other => host_socket_class(other).map(|(class, mode)| ProbeGroup::HostSocket(class, mode)),
     }
@@ -3399,6 +3503,9 @@ fn measure_group(
         ProbeGroup::KernelTls => vec![observe_kernel_tls_attach(
             provider, build_id, boot, platform,
         )],
+        ProbeGroup::CaptureService => {
+            vec![observe_capture_service(provider, build_id, boot, platform)]
+        }
         ProbeGroup::PageCall => {
             let fingerprints: Vec<Option<Fingerprint>> = edges
                 .iter()

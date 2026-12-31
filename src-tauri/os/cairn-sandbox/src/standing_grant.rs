@@ -376,5 +376,9 @@ mod tests {
         let allow = profile.find("/Users/tester/.ssh").unwrap();
         assert!(allow > deny, "{profile}");
         assert!(profile.ends_with(&floor.sbpl_rules()), "{profile}");
+        assert!(
+            profile.contains(&crate::screen_capture::sbpl_rule(&policy.violation_tag)),
+            "a grant keeps the block on screen capture: {profile}"
+        );
     }
 }

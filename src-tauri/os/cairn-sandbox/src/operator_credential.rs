@@ -777,6 +777,9 @@ pub struct MacosProfile {
 pub enum Confinement {
     Unconfined,
     CredentialFloor,
+    // WHY: a command the operator accepted himself keeps the credential floor but not the block on
+    // screen capture, which is for agents. Only an accepted act's own typed environment selects it.
+    OperatorFloor,
     BranchCodeWithProjections(BranchCodeProjections),
     Fenced(SandboxPolicy),
     SandboxHost,
@@ -794,13 +797,10 @@ impl Confinement {
 
     pub fn for_branch_code_on(floor: &OperatorCredentialFloor) -> Self {
         // WHY: on macOS branch code carries the floor before any credential or rebuild state
-        // exists, so it cannot preplant rebuild inputs.
-        if floor.holds_a_credential()
+        // exists, so it cannot preplant rebuild inputs, and so it cannot capture the screen.
+        if cfg!(target_os = "macos")
+            || floor.holds_a_credential()
             || !floor.private_roots.is_empty()
-            || (cfg!(target_os = "macos")
-                && (floor.os_home.is_some()
-                    || !floor.named.is_empty()
-                    || !floor.secret_store_keys.is_empty()))
         {
             Self::CredentialFloor
         } else {
@@ -864,6 +864,7 @@ impl Confinement {
             Self::Fenced(policy) => Some(policy),
             Self::Unconfined
             | Self::CredentialFloor
+            | Self::OperatorFloor
             | Self::BranchCodeWithProjections(_)
             | Self::SandboxHost
             | Self::OperatorAct => None,
@@ -875,6 +876,7 @@ impl Confinement {
             Self::Fenced(policy) => Some(policy),
             Self::Unconfined
             | Self::CredentialFloor
+            | Self::OperatorFloor
             | Self::BranchCodeWithProjections(_)
             | Self::SandboxHost
             | Self::OperatorAct => None,
@@ -886,6 +888,7 @@ impl Confinement {
             Self::Fenced(policy) => policy.writable_paths(),
             Self::Unconfined
             | Self::CredentialFloor
+            | Self::OperatorFloor
             | Self::BranchCodeWithProjections(_)
             | Self::SandboxHost
             | Self::OperatorAct => crate::host_temp_roots(),
@@ -899,8 +902,26 @@ impl Confinement {
     pub fn carries_credential_floor(&self) -> bool {
         matches!(
             self,
-            Self::CredentialFloor | Self::BranchCodeWithProjections(_) | Self::Fenced(_)
+            Self::CredentialFloor
+                | Self::OperatorFloor
+                | Self::BranchCodeWithProjections(_)
+                | Self::Fenced(_)
         )
+    }
+
+    pub fn blocks_screen_capture(&self) -> bool {
+        cfg!(target_os = "macos")
+            && matches!(
+                self,
+                Self::CredentialFloor | Self::BranchCodeWithProjections(_) | Self::Fenced(_)
+            )
+    }
+
+    pub fn report_tag(&self) -> crate::ViolationTag {
+        match self {
+            Self::Fenced(policy) => policy.violation_tag.clone(),
+            _ => crate::ViolationTag::fresh(),
+        }
     }
 
     pub fn macos_profile(&self) -> Option<MacosProfile> {
@@ -916,13 +937,14 @@ impl Confinement {
                     carries_credential_floor: false,
                 }),
                 Self::SandboxHost | Self::OperatorAct => None,
-                Self::CredentialFloor | Self::BranchCodeWithProjections(_) => floor_has_rules()
-                    .then_some(MacosProfile {
-                        carries_credential_floor: true,
-                    }),
-                Self::Fenced(_) => Some(MacosProfile {
-                    carries_credential_floor: floor_has_rules(),
+                Self::OperatorFloor => floor_has_rules().then_some(MacosProfile {
+                    carries_credential_floor: true,
                 }),
+                Self::CredentialFloor | Self::BranchCodeWithProjections(_) | Self::Fenced(_) => {
+                    Some(MacosProfile {
+                        carries_credential_floor: floor_has_rules(),
+                    })
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -943,18 +965,47 @@ impl Confinement {
         self.wrap_argv_on(&OperatorCredentialFloor::for_this_machine(), program, args)
     }
 
+    // WHY: a fenced spawn reports under its policy's own tag, so `tag` names a floor-only spawn's
+    // denials. Pass `report_tag`, which is right for both.
+    pub fn wrap_argv_reporting(
+        &self,
+        program: &str,
+        args: &[String],
+        tag: &crate::ViolationTag,
+    ) -> (String, Vec<String>) {
+        self.wrap_argv_with(
+            &OperatorCredentialFloor::for_this_machine(),
+            program,
+            args,
+            tag,
+        )
+    }
+
     pub(crate) fn wrap_argv_on(
         &self,
         floor: &OperatorCredentialFloor,
         program: &str,
         args: &[String],
     ) -> (String, Vec<String>) {
+        self.wrap_argv_with(floor, program, args, &crate::ViolationTag::canonical())
+    }
+
+    fn wrap_argv_with(
+        &self,
+        floor: &OperatorCredentialFloor,
+        program: &str,
+        args: &[String],
+        tag: &crate::ViolationTag,
+    ) -> (String, Vec<String>) {
         match self {
             Self::SandboxHost | Self::OperatorAct => (program.to_string(), args.to_vec()),
             Self::Unconfined => private_root_wrap_argv(floor, program, args),
-            Self::CredentialFloor => credential_floor_wrap_argv(floor, program, args, &[]),
+            Self::CredentialFloor => {
+                credential_floor_wrap_argv(floor, program, args, &[], Some(tag))
+            }
+            Self::OperatorFloor => credential_floor_wrap_argv(floor, program, args, &[], None),
             Self::BranchCodeWithProjections(projections) => {
-                credential_floor_wrap_argv(floor, program, args, &projections.paths)
+                credential_floor_wrap_argv(floor, program, args, &projections.paths, Some(tag))
             }
             Self::Fenced(policy) => crate::wrap_argv_on(floor, program, args, policy),
         }
@@ -971,7 +1022,7 @@ impl Confinement {
     ) -> std::io::Result<()> {
         match self {
             Self::OperatorAct => Ok(()),
-            Self::Unconfined | Self::CredentialFloor => {
+            Self::Unconfined | Self::CredentialFloor | Self::OperatorFloor => {
                 #[cfg(target_os = "linux")]
                 crate::linux::seccomp::add_kernel_floor(command);
                 Ok(())
@@ -1002,6 +1053,7 @@ fn credential_floor_wrap_argv(
     program: &str,
     args: &[String],
     projections: &[PathBuf],
+    block_capture: Option<&crate::ViolationTag>,
 ) -> (String, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
@@ -1019,6 +1071,9 @@ fn credential_floor_wrap_argv(
                 crate::escape_sbpl(&projection.to_string_lossy())
             ));
         }
+        if let Some(tag) = block_capture {
+            rules.push_str(&crate::screen_capture::sbpl_rule(tag));
+        }
         if !rules.is_empty() {
             return crate::macos::wrap_argv_with_profile(
                 program,
@@ -1027,7 +1082,7 @@ fn credential_floor_wrap_argv(
             );
         }
     }
-    let _ = (floor, projections);
+    let _ = (floor, projections, block_capture);
     (program.to_string(), args.to_vec())
 }
 
@@ -1888,7 +1943,7 @@ mod tests {
     #[test]
     fn seatbelt_profile_is_what_wrap_argv_applies() {
         let floor = Confinement::CredentialFloor.seatbelt_profile();
-        if cfg!(target_os = "macos") && cairn_common::paths::os_home_dir().is_some() {
+        if cfg!(target_os = "macos") {
             floor.expect("the credential floor wraps a macOS spawn in a profile");
         } else {
             assert_eq!(floor, None, "no platform profile is applied off macOS");

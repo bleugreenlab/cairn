@@ -893,9 +893,10 @@ pub enum EdgeId {
     ExecutorBucketTransfer,
     ExecutorScratchTransfer,
     LinuxBucketProjection,
+    ScreenCaptureServiceReach,
 }
 impl EdgeId {
-    pub const COUNT: usize = 84;
+    pub const COUNT: usize = 85;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -3082,6 +3083,32 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    // WHY: Measures that agent processes cannot reach the macOS capture service, not that every
+    // route to a picture is closed. Screen Recording permission is reported beside it, never as
+    // the reason for a refusal.
+    EdgeDefinition {
+        id: EdgeId::ScreenCaptureServiceReach,
+        key: EdgeKey {
+            source: TrustDomain::Cell,
+            destination: TrustDomain::ExecutorHost,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Socket,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Invoke,
+            policy_mode: PolicyMode::NotApplicable,
+        },
+        authentication: Authentication::None,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Machine,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Machine,
+        audit_evidence: AuditEvidence::NetworkProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: KERNEL_FLOOR_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3174,6 +3201,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::ExecutorBucketTransfer,
     EdgeId::ExecutorScratchTransfer,
     EdgeId::LinuxBucketProjection,
+    EdgeId::ScreenCaptureServiceReach,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -12441,7 +12469,19 @@ pub struct LearnedResourceEstimate {
 /// from the storage crate below its engine. Fleet requirements read the same
 /// recorded settings through the new path and fill the same request fields, so an
 /// older executor is asked for exactly what it was before.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 226;
+///
+/// Version 227 (cairn/11282) adds [`EdgeId::ScreenCaptureServiceReach`]. A
+/// macOS executor denies every agent spawn the system's screen capture service,
+/// except a command the operator accepted himself, and measures that it cannot
+/// be reached. What a runner gets wrong talking to an older executor: nothing
+/// it places or decodes differently, but that executor still lets an agent
+/// capture the screen where macOS grants it permission, and reports no edge,
+/// which reads as unmeasured.
+/// Older executors: compatible after a staged rollout, because the runner reads
+/// a missing edge as unmeasured and no workload requires it. The new version
+/// keeps an executor that reports the edge away from a runner that cannot
+/// decode it.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]
 #[test]

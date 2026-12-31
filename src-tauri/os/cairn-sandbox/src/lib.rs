@@ -21,6 +21,7 @@ pub mod page_call;
 mod profile_refusal;
 pub mod read_guard;
 pub mod scratch_refusal;
+pub mod screen_capture;
 pub mod standing_grant;
 #[cfg(windows)]
 pub mod windows;
@@ -194,13 +195,29 @@ pub fn sandbox_capability_evidence() -> cairn_common::executor_protocol::Sandbox
 #[must_use = "the violation stream stops once the last watch is dropped"]
 pub struct ViolationWatch {
     #[cfg(target_os = "macos")]
-    _lease: macos::ViolationLease,
+    lease: macos::ViolationLease,
+}
+
+impl ViolationWatch {
+    pub fn still_starting(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.lease.still_starting();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    pub fn describe(&self) -> String {
+        #[cfg(target_os = "macos")]
+        return self.lease.describe();
+        #[cfg(not(target_os = "macos"))]
+        "no violation stream on this platform".to_string()
+    }
 }
 
 pub fn watch_violations() -> ViolationWatch {
     ViolationWatch {
         #[cfg(target_os = "macos")]
-        _lease: macos::watch_violations(),
+        lease: macos::watch_violations(),
     }
 }
 
