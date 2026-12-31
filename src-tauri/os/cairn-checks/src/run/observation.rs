@@ -272,7 +272,7 @@ pub fn fresh_observation_write(
         duration_ms,
         job_id: Some(job_id.to_string()),
         run_id: producer.request_id.clone(),
-        cadence: producer.consumer.cadence().to_string(),
+        cadence: producer.cadence().to_string(),
         executor_id: observed_on.executor_id(),
         executor_device_id: provenance.map(|meta| meta.executor_device_id.clone()),
         executor_connection_generation: observed_on.connection_generation(),

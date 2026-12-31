@@ -424,11 +424,13 @@ pub(crate) mod complete_input_projection_tests {
 
         render(HandoffLanes {
             head: head.clone(),
+            context: Default::default(),
             latest: HashMap::new(),
         });
 
         render(HandoffLanes {
             head,
+            context: Default::default(),
             latest: HashMap::from([(
                 "rust-tests".to_string(),
                 HandoffStanding {

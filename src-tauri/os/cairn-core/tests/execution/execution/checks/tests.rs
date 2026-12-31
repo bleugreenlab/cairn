@@ -175,6 +175,7 @@ fn manual_producer_uses_the_same_observation_shape_with_manual_provenance() {
             consumer: CheckConsumer::Requested,
             consumer_ref: "request-123".into(),
             request_id: Some("request-123".into()),
+            batch: false,
         },
         0,
         None,

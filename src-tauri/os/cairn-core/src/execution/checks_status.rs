@@ -1,4 +1,4 @@
-use crate::config::project_settings::{CheckCommand, CheckWhen};
+use crate::config::project_settings::{BranchCadence, CheckCommand, CheckWhen};
 use crate::execution::cache::{HeadVerdictKeys, OwnedHeadVerdictKeys};
 use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::load_checks_contract_at_revision;
@@ -179,10 +179,27 @@ pub async fn armed_merge_checks_at_head(
     let (declared, applicable) = declared_and_applicable_at(orch, &db, job_id, &coords, head)
         .await
         .ok_or_else(|| format!("the checks contract at {head} is unreadable"))?;
-    let suites = handoff::handoff_suites(&declared, applicable.as_ref());
+    let context =
+        crate::execution::checks::batch_context::batch_cadence_context(orch, job_id).await;
+    let suites = handoff::handoff_suites(&declared, context, applicable.as_ref());
+    let batch = handoff::batch_suites(&declared, context, applicable.as_ref());
+    let unchanged: HashSet<String> = if batch.is_empty() {
+        HashSet::new()
+    } else {
+        crate::execution::review_verdicts::proven_unchanged_predecessors(
+            &db,
+            &coords.project_id,
+            &coords.branch,
+            head,
+        )
+        .await?
+        .into_iter()
+        .map(|step| step.head)
+        .collect()
+    };
     // WHY: Open requests are read before the ledger: a request closes only after its verdict is
     // recorded, so the reverse order could pair a closed retry with the failure it replaced.
-    let open = if suites.is_empty() {
+    let open = if suites.is_empty() && batch.is_empty() {
         Vec::new()
     } else {
         requests::open_requests_answering(&db, &coords.project_id, job_id, head).await?
@@ -191,9 +208,9 @@ pub async fn armed_merge_checks_at_head(
         .await
         .ok_or_else(|| format!("the check ledger at {head} is unavailable"))?;
     let incidents = incidents_for_reds(&db, &coords.project_id, &lanes).await?;
-    let (handoff_lanes, lanes): (Vec<_>, Vec<_>) = lanes
-        .into_iter()
-        .partition(|lane| lane.when == CheckWhen::Handoff.as_str());
+    let (handoff_lanes, lanes): (Vec<_>, Vec<_>) = lanes.into_iter().partition(|lane| {
+        [CheckWhen::Handoff.as_str(), CheckWhen::Batch.as_str()].contains(&lane.when.as_str())
+    });
     let mut checks = armed_merge_checks(&lanes, &incidents);
     for suite in suites {
         let mut requests = open.iter().filter(|row| row.suite == suite);
@@ -218,7 +235,69 @@ pub async fn armed_merge_checks_at_head(
             checks.failed.push(suite);
         }
     }
+    for suite in batch {
+        let mut requests = open.iter().filter(|row| {
+            row.suite == suite
+                && row
+                    .commit_sha
+                    .as_deref()
+                    .is_some_and(|commit| commit == head || unchanged.contains(commit))
+        });
+        let at_head = handoff_lanes
+            .iter()
+            .find(|lane| lane.name == suite)
+            .cloned();
+        let lane = match at_head {
+            Some(lane) if !matches!(handoff_gate_lane(&lane), GateLane::NoVerdict(_)) => Some(lane),
+            _ => carried_batch_lane(orch, &db, job_id, &suite, &unchanged).await?,
+        };
+        let Some(lane) = lane else {
+            checks.unverified.push(suite);
+            continue;
+        };
+        let red = match handoff_gate_lane(&lane) {
+            GateLane::NoVerdict(_) => {
+                checks.unverified.push(suite);
+                continue;
+            }
+            GateLane::Failed => true,
+            GateLane::Clear => false,
+        };
+        if requests.next().is_some() {
+            checks.unverified.push(suite);
+        } else if red {
+            checks.failed.push(suite);
+        }
+    }
     Ok(checks)
+}
+
+async fn carried_batch_lane(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    suite: &str,
+    unchanged: &HashSet<String>,
+) -> Result<Option<NodeCheckStatus>, String> {
+    use crate::execution::checks::{handoff, requests};
+
+    if unchanged.is_empty() {
+        return Ok(None);
+    }
+    let tested = requests::requests_of_cadence(db, job_id, handoff::BATCH, 200)
+        .await?
+        .into_iter()
+        .filter(|row| row.suite == suite && row.state == "recorded")
+        .filter_map(|row| row.commit_sha)
+        .find(|commit| unchanged.contains(commit));
+    let Some(tested) = tested else {
+        return Ok(None);
+    };
+    Ok(node_check_statuses_at_head(orch, job_id, &tested)
+        .await
+        .ok_or_else(|| format!("the check ledger at {tested} is unavailable"))?
+        .into_iter()
+        .find(|lane| lane.name == suite))
 }
 
 impl Default for NodeCheckStatusCache {
@@ -714,8 +793,11 @@ async fn live_statuses(
     )
     .await;
     clock.lap("base_attribution");
+    let context =
+        crate::execution::checks::batch_context::batch_cadence_context(orch, job_id).await;
     let handoff =
-        crate::execution::checks::handoff::handoff_lanes(db, coords, job_id, &plan.head).await;
+        crate::execution::checks::handoff::handoff_lanes(db, coords, job_id, &plan.head, context)
+            .await;
     let statuses = assemble_statuses(
         orch,
         job_id,
@@ -884,7 +966,7 @@ fn recorded_lanes(
         .filter(|(name, check)| match check.when {
             CheckWhen::Review => plan.applicable_names.contains(*name),
             CheckWhen::Write => plan.applicable_names.contains(*name) || rows.contains_key(*name),
-            CheckWhen::Main | CheckWhen::Handoff => rows.contains_key(*name),
+            CheckWhen::Main | CheckWhen::Handoff | CheckWhen::Batch => rows.contains_key(*name),
         })
         .map(|(name, check)| (name.clone(), check.clone()))
         .collect()
@@ -1518,8 +1600,16 @@ async fn statuses_at_range(
         None => HashMap::new(),
     };
     clock.lap("base_attribution");
-    let handoff =
-        crate::execution::checks::handoff::handoff_lanes(db, coords, job_id, &handoff_head).await;
+    let context =
+        crate::execution::checks::batch_context::batch_cadence_context(orch, job_id).await;
+    let handoff = crate::execution::checks::handoff::handoff_lanes(
+        db,
+        coords,
+        job_id,
+        &handoff_head,
+        context,
+    )
+    .await;
 
     let recent_request_ids;
     let request_ids = match wave {
@@ -1702,18 +1792,23 @@ pub fn assemble_statuses(
 
             let main_only = check.when == CheckWhen::Main;
             let impact_excluded = applicable_names.is_some_and(|names| !names.contains(&name));
-            let handoff_notice = (check.when == CheckWhen::Handoff && !impact_excluded)
+            let at_submission = matches!(check.when, CheckWhen::Handoff | CheckWhen::Batch);
+            let handoff_notice = (at_submission && !impact_excluded)
                 .then(|| {
+                    use crate::execution::checks::handoff::{
+                        lane_notice, BATCH, HANDOFF, MEMBER_BATCH_NOTICE,
+                    };
                     handoff.as_ref().map(|lanes| {
-                        crate::execution::checks::handoff::lane_notice(
-                            &name,
-                            lanes.latest.get(&name),
-                            &lanes.head,
-                        )
+                        let cadence = match check.when.on_branch(lanes.context) {
+                            BranchCadence::OnRequest => return MEMBER_BATCH_NOTICE.to_string(),
+                            BranchCadence::Batch => BATCH,
+                            _ => HANDOFF,
+                        };
+                        lane_notice(&name, cadence, lanes.latest.get(&name), &lanes.head)
                     })
                 })
                 .flatten();
-            let not_applicable = main_only || check.when == CheckWhen::Handoff || impact_excluded;
+            let not_applicable = main_only || at_submission || impact_excluded;
 
             if let Some(lane) = rows_by_name.get(&name) {
                 let row = &lane.row;

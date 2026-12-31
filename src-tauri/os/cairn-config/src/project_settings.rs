@@ -87,8 +87,9 @@ pub struct MaterializationSettings {
 
 use crate::models::{read_declared_check, DeclaredCheck};
 pub use crate::models::{
-    CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary,
-    CheckWhen, CrossTarget, MainCadence, NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
+    BatchCadenceContext, BranchCadence, CheckCommand, CheckPolicy, CheckResourceClass,
+    CheckScopeSelector, CheckTree, CheckVocabulary, CheckWhen, CrossTarget, MainCadence,
+    NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1764,6 +1765,10 @@ const HANDOFF_GATE: &str = "`policy: gate` cannot be `when: handoff`: a handoff 
      has no verdict at the branch tip until the PR artifact is written, so a gate would \
      bite on nothing before handoff";
 
+const BATCH_GATE: &str = "`policy: gate` cannot be `when: batch`: an ordinary branch may never \
+     run a batch check, so a gate would have no verdict to read. An armed merge of the batch \
+     pull request already waits for it";
+
 const MAIN_IMPACT_UNRUN: &str = "`mainImpact` needs a `mainCadence` block: its globs start \
      only the main cadence, so without one nothing would ever run on them";
 const MAIN_IMPACT_UNKEYED: &str = "`mainImpact` needs `impact` or `scope`: a check that \
@@ -1772,6 +1777,9 @@ const MAIN_IMPACT_UNKEYED: &str = "`mainImpact` needs `impact` or `scope`: a che
 fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
     if check.when == CheckWhen::Handoff && check.policy == CheckPolicy::Gate {
         return Err(HANDOFF_GATE.to_string());
+    }
+    if check.when == CheckWhen::Batch && check.policy == CheckPolicy::Gate {
+        return Err(BATCH_GATE.to_string());
     }
     if !check.main_impact.is_empty() {
         if check.main_cadence.is_none() {
@@ -4527,6 +4535,21 @@ checks:
 
         let gate = format!("{handoff}    policy: gate\n");
         parse_project_settings(&gate).expect_err("nothing gates before handoff");
+    }
+
+    #[test]
+    fn a_batch_check_parses_with_or_without_a_main_cadence_and_cannot_gate() {
+        let batch = "checks:\n  tests:\n    command: cargo test\n    when: batch\n";
+        let (settings, _) = parse_project_settings(batch).expect("a batch check parses");
+        assert_eq!(settings.checks.unwrap()["tests"].when, CheckWhen::Batch);
+
+        let with_main =
+            format!("{batch}    mainCadence:\n      platforms: [linux]\n      notify: testing\n");
+        parse_project_settings(&with_main).expect("a batch check may also run on main");
+
+        let error = parse_project_settings(&format!("{batch}    policy: gate\n"))
+            .expect_err("a member branch has no batch verdict to gate on");
+        assert!(error.contains("when: batch"), "{error}");
     }
 
     #[test]

@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use cairn_checks::run::result::ManualConfiguredCheckResult;
 use cairn_checks::status::lane::NodeCheckState;
+use cairn_config::project_settings::BatchCadenceContext;
 use cairn_core::execution::cache::{
     record_fresh_check_observation, testing::observation, FreshCheckObservationWrite,
     SealedCheckCoordinate,
 };
-use cairn_core::execution::checks::handoff::HANDOFF;
+use cairn_core::execution::checks::batch_context::testing::set_context;
+use cairn_core::execution::checks::handoff::{BATCH, HANDOFF};
 use cairn_core::execution::checks::requests::{self, CheckRequestAnswer, Coordinate};
 use cairn_core::execution::checks_status::node_check_statuses_at_head;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -346,6 +348,40 @@ impl Scenario {
             .find(|lane| lane.name == "test-lane")
             .unwrap()
             .state
+    }
+
+    async fn batch(is_batch_issue: bool) -> Option<Self> {
+        let scenario = Self::with_cadence(Some(BATCH), false).await?;
+        set_context(
+            &scenario.orch,
+            &scenario.context.job_id,
+            BatchCadenceContext {
+                batched_merge_enabled: true,
+                is_batch_issue,
+            },
+        );
+        Some(scenario)
+    }
+
+    async fn record_carry(&self, before: &str, outcome: &str) {
+        self.db()
+            .execute_script(format!(
+                "INSERT INTO branch_advance_acceptances
+                   (id, project_id, store_path, branch, head_before, head_after, base_branch,
+                    base_commit, captured_operation, dropped_commits_json, inherited_drops_json,
+                    status, created_at)
+                 VALUES ('carry', '{project}', 'store', 'feature', '{before}', '{after}', 'main',
+                         '{base}', 'op', '[]', '[]', 'accepted', 1);
+                 INSERT INTO replay_comparisons
+                   (project_id, store_path, bookmark, before_commit, after_commit, outcome,
+                    observed_ms, regenerable_only)
+                 VALUES ('{project}', 'store', 'feature', '{before}', '{after}', '{outcome}', 1, 0);",
+                project = self.context.project_id,
+                after = self.head,
+                base = self.base,
+            ))
+            .await
+            .unwrap();
     }
 
     async fn file_handoff(&self) -> String {
@@ -1144,6 +1180,89 @@ async fn a_handoff_lane_kept_from_an_older_head_holds_the_merge_until_it_answers
             s.assert_landed().await;
         } else {
             s.assert_disarmed("test-lane").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_member_lands_without_its_batch_suite_even_when_a_manual_run_was_red() {
+    for red in [false, true] {
+        let Some(s) = Scenario::batch(false).await else {
+            return;
+        };
+        if red {
+            s.record_check(false).await;
+        }
+        s.finish_review("approved").await;
+        s.arm().await;
+        s.assert_landed().await;
+    }
+}
+
+#[tokio::test]
+async fn a_batch_pull_request_waits_for_its_batch_suite_and_takes_its_verdict() {
+    for (passes, failing) in [
+        (true, &[][..]),
+        (false, &[][..]),
+        (false, &["a::main_red"][..]),
+    ] {
+        let Some(s) = Scenario::batch(true).await else {
+            return;
+        };
+        s.open_incident(41, "a::main_red").await;
+        s.finish_review("approved").await;
+        let wave = s.file_request(BATCH, &s.context.job_id, false).await;
+        s.arm().await;
+        s.assert_waiting_for("check `test-lane`").await;
+        let observed = s
+            .observe(passes, failing, 100, |run| {
+                run.cadence = BATCH.into();
+                run.selection = Some("full".into());
+            })
+            .await;
+        s.settle_on(&wave, &observed).await;
+        if passes {
+            s.assert_landed().await;
+        } else {
+            s.assert_disarmed("test-lane").await;
+        }
+        let promoted = s
+            .db()
+            .query_all(
+                "SELECT source_observation_id FROM check_main_promotions",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            promoted,
+            passes
+                .then_some(observed.id)
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_batch_verdict_answers_a_carried_head_only_when_the_patch_is_unchanged() {
+    for outcome in ["unchanged", "changed"] {
+        let Some(mut s) = Scenario::batch(true).await else {
+            return;
+        };
+        let wave = s.file_request(BATCH, &s.context.job_id, false).await;
+        s.answer_request(&wave, true, &[], 100).await;
+        let tested = s.head.clone();
+        s.submit_a_head_that_leaves_the_suite_inputs_unchanged()
+            .await;
+        s.record_carry(&tested, outcome).await;
+        s.finish_review("approved").await;
+        s.arm().await;
+        if outcome == "unchanged" {
+            s.assert_landed().await;
+        } else {
+            s.assert_waiting_for("check `test-lane`").await;
         }
     }
 }

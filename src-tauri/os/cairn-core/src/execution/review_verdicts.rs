@@ -10,6 +10,7 @@ enum ReplayTolerance {
     ByteIdentical,
     Approval,
     ReviewWake,
+    AnyCarry,
 }
 
 const REPLAY_CHAIN_LIMIT: usize = 256;
@@ -54,6 +55,7 @@ const REGENERABLE_PREDECESSOR_SQL: &str = replay_predecessor!(
             AND c.before_commit = a.head_before AND c.after_commit = a.head_after
             AND c.regenerable_only = 1)"
 );
+const CARRY_PREDECESSOR_SQL: &str = replay_predecessor!(" AND 1 = 0", "");
 // WHY: ordering by id here makes Turso walk the whole table by rowid instead of seeking the branch.
 #[doc(hidden)]
 pub const BRANCH_REGENERATIONS_SQL: &str =
@@ -165,7 +167,7 @@ async fn walk_replays_conn(
 ) -> DbResult<Vec<ReplayPredecessor>> {
     let mut regenerations = match tolerance {
         ReplayTolerance::ByteIdentical => Regenerations::default(),
-        ReplayTolerance::Approval | ReplayTolerance::ReviewWake => {
+        ReplayTolerance::Approval | ReplayTolerance::ReviewWake | ReplayTolerance::AnyCarry => {
             Regenerations::load_conn(conn, project_id, branch).await?
         }
     };
@@ -173,6 +175,7 @@ async fn walk_replays_conn(
     let sql = match tolerance {
         ReplayTolerance::ByteIdentical | ReplayTolerance::Approval => UNCHANGED_PREDECESSOR_SQL,
         ReplayTolerance::ReviewWake => REPLAY_PREDECESSOR_SQL,
+        ReplayTolerance::AnyCarry => CARRY_PREDECESSOR_SQL,
     };
     let mut seen = HashSet::from([head.clone()]);
     let mut predecessors = Vec::new();
@@ -184,7 +187,9 @@ async fn walk_replays_conn(
             Some(step) => Some(step),
             None => match tolerance {
                 ReplayTolerance::ByteIdentical => None,
-                ReplayTolerance::ReviewWake => regenerations.cross(&head),
+                ReplayTolerance::ReviewWake | ReplayTolerance::AnyCarry => {
+                    regenerations.cross(&head)
+                }
                 ReplayTolerance::Approval => {
                     let step = match regenerations.cross(&head) {
                         Some(step) => {
@@ -258,6 +263,16 @@ pub async fn proven_unchanged_predecessors(
     head: &str,
 ) -> Result<Vec<ReplayPredecessor>, String> {
     walk_replays(db, project_id, branch, head, ReplayTolerance::ByteIdentical).await
+}
+
+#[doc(hidden)]
+pub async fn carried_predecessors(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> Result<Vec<ReplayPredecessor>, String> {
+    walk_replays(db, project_id, branch, head, ReplayTolerance::AnyCarry).await
 }
 
 pub async fn review_covers_head(

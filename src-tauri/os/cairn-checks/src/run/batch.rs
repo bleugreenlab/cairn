@@ -67,15 +67,26 @@ pub struct CheckProducer {
     pub consumer: CheckConsumer,
     pub consumer_ref: String,
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch: bool,
 }
 
 impl CheckProducer {
+    pub const fn cadence(&self) -> &'static str {
+        if self.batch {
+            cairn_db::storage::check_promotions::BATCH_CADENCE
+        } else {
+            self.consumer.cadence()
+        }
+    }
+
     #[doc(hidden)]
     pub fn new(consumer: CheckConsumer, consumer_ref: impl Into<String>) -> Self {
         Self {
             consumer,
             consumer_ref: consumer_ref.into(),
             request_id: None,
+            batch: false,
         }
     }
 }

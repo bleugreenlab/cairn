@@ -1584,7 +1584,7 @@ impl Default for CheckRetentionWalk {
 pub fn observation_window_days(cadence: &str) -> i64 {
     match cadence {
         "main" => 365,
-        "review" | "manual" => 90,
+        "review" | "manual" | "batch" => 90,
         _ => 30,
     }
 }

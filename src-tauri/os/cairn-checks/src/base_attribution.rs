@@ -1610,3 +1610,37 @@ pub mod tests {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_newer_promoted_green_replaces_mains_older_red_on_that_platform() {
+        let db = crate::corroboration::tests::promoted_green("attribute-promoted").await;
+        let ledger = Ledger {
+            project_id: "project",
+            project_key: "cairn",
+            job_id: "job",
+            check: "tests",
+            platform: "linux",
+        };
+        let tests = ["a::case".to_string()];
+        let red = |found: Vec<ElsewhereAtBase>| found.len();
+        assert_eq!(
+            red(red_at_base_elsewhere(&db, ledger, "landed", &tests)
+                .await
+                .unwrap()),
+            0
+        );
+        db.execute("DELETE FROM check_main_promotions", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            red(red_at_base_elsewhere(&db, ledger, "landed", &tests)
+                .await
+                .unwrap()),
+            1
+        );
+    }
+}

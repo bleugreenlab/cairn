@@ -488,6 +488,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
             consumer: CheckConsumer::Write,
             consumer_ref: handle.clone(),
             request_id: Some(handle.clone()),
+            batch: false,
         },
     )];
     let orch = runner(home.path(), &physical).await;
@@ -567,6 +568,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
                 consumer: CheckConsumer::Write,
                 consumer_ref: first_handle.clone(),
                 request_id: Some(first_handle),
+                batch: false,
             },
             CheckExecMode::Shared,
             Some(&first_orch),
@@ -832,6 +834,7 @@ async fn seeded_lane(
             consumer,
             consumer_ref: recorded_for.clone(),
             request_id: Some(recorded_for.clone()),
+            batch: false,
         },
     )];
     edit(&mut physical);
@@ -1026,6 +1029,42 @@ async fn a_granted_request_adopts_its_retained_result_and_records_once_for(
         take_frames_contain_ack(&mut frames),
         "the delivered request releases the retained result"
     );
+}
+
+#[tokio::test]
+async fn a_batch_lane_adopted_after_a_restart_still_records_as_batch() {
+    for (batch, cadence) in [(true, "batch"), (false, "manual")] {
+        let home = tempfile::tempdir().unwrap();
+        let (orch, id) = seeded_lane(
+            home.path(),
+            CheckConsumer::Requested,
+            None,
+            "running",
+            true,
+            |claim| claim.recording_plans[0]["producer"]["batch"] = batch.into(),
+        )
+        .await;
+        let _frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
+        let retained = result(&orch);
+        resend(&orch);
+        assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
+        orch.fleet
+            .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
+        cairn_core::execution::checks::requests::rearm_at_boot(&orch).await;
+        until_settled(&orch, &id).await;
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT cadence FROM check_result_observations WHERE check_name='smoke'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(cadence)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1339,6 +1378,7 @@ async fn a_retained_result_with_no_consumer_left_is_recorded_unattached_and_ackn
         consumer: CheckConsumer::Write,
         consumer_ref: "retired-handle".into(),
         request_id: Some("retired-handle".into()),
+        batch: false,
     };
     let mut physical = claim("joined", "write");
     physical.consumer_ref = "retired-handle".into();
@@ -1629,6 +1669,7 @@ async fn shared_manual_grant(
             consumer: CheckConsumer::Requested,
             consumer_ref: handle.clone(),
             request_id: Some(handle.clone()),
+            batch: false,
         },
     ))
     .unwrap()];

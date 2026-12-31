@@ -1,4 +1,6 @@
 #[doc(hidden)]
+pub mod batch_context;
+#[doc(hidden)]
 pub mod branch_advance;
 pub mod handoff;
 #[doc(hidden)]

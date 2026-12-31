@@ -1256,6 +1256,7 @@ async fn reconcile(
             ),
         }
     }
+    super::batch_promotion::promote_landed_batches(orch, db, mr_id).await;
     Ok(outcomes)
 }
 
@@ -1939,6 +1940,113 @@ mod tests {
             1,
             "the recorded attempt's pin is released once"
         );
+    }
+
+    #[tokio::test]
+    async fn a_landed_batch_is_promoted_once_and_only_for_the_tree_it_tested() {
+        for (name, carry, tested_tree_lands, target, expected) in [
+            ("batch-promotes.db", None, true, "main", 1),
+            ("batch-tree-moved.db", None, false, "main", 0),
+            ("batch-off-default.db", None, true, "release", 0),
+            ("batch-carried.db", Some("unchanged"), true, "main", 1),
+            (
+                "batch-carried-tree-moved.db",
+                Some("unchanged"),
+                false,
+                "main",
+                0,
+            ),
+            ("batch-carry-changed.db", Some("changed"), true, "main", 0),
+        ] {
+            let fx = fixture(name).await;
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(fx._repo.path())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+                String::from_utf8(output.stdout).unwrap().trim().to_string()
+            };
+            std::fs::write(fx._repo.path().join("file"), "landed").unwrap();
+            git(&["add", "file"]);
+            git(&["commit", "-q", "-m", "landed"]);
+            let landing = git(&["rev-parse", "HEAD"]);
+            let tree = if tested_tree_lands {
+                git(&["rev-parse", "HEAD^{tree}"])
+            } else {
+                sha('e')
+            };
+            fx.journal_intent(&Publication {
+                landing_commit: landing.clone(),
+                target_branch: target.into(),
+                ..publication()
+            })
+            .await;
+            fx.db
+                .execute_script(format!(
+                    "UPDATE merge_requests SET status = 'merged', merged_commit = '{landing}',
+                            head_sha = '{head}', target_branch = '{target}', merged_at = unixepoch()
+                      WHERE id = 'mr-gh';
+                     INSERT INTO check_result_observations (
+                         id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                         environment_fingerprint, exit_code, verdict, complete, reusable,
+                         parser_version, result_schema_version, ran_at, duration_ms, cadence,
+                         output_tail, verdict_platform, verdict_environment_hash, selection,
+                         deferred_count, config_source, defined_by_commit_sha, job_id)
+                     VALUES ('run', 'proj-gh', 'tested', '{tree}', 'tests', 'input', 'env', 0,
+                             'passed', 1, 1, 1, 1, 7, 1, 'batch', '', 'linux', 'verdict-env',
+                             'full', 0, 'in_tree', 'tested', '{job}');",
+                    head = if carry.is_some() { "carried" } else { "tested" },
+                    job = fx.job,
+                ))
+                .await
+                .unwrap();
+            if let Some(outcome) = carry {
+                fx.db
+                    .execute_script(format!(
+                        "INSERT INTO branch_advance_acceptances
+                           (id, project_id, store_path, branch, head_before, head_after,
+                            base_branch, base_commit, captured_operation, dropped_commits_json,
+                            inherited_drops_json, status, created_at)
+                         VALUES ('carry', 'proj-gh', 'store', 'feature', 'tested', 'carried',
+                                 'main', 'base', 'op', '[]', '[]', 'accepted', 1);
+                         INSERT INTO replay_comparisons
+                           (project_id, store_path, bookmark, before_commit, after_commit,
+                            outcome, observed_ms, regenerable_only)
+                         VALUES ('proj-gh', 'store', 'feature', 'tested', 'carried',
+                                 '{outcome}', 1, 0);"
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let github = World {
+                pr_state: "closed",
+                pr_merged: false,
+                comments: Vec::new(),
+                origin_main: Some(landing.clone()),
+                commits: Vec::new(),
+            }
+            .github();
+            let orch = fx.orch(&github);
+            for _ in 0..2 {
+                reconcile_pending_landings(&orch).await;
+            }
+            let promoted = fx
+                .db
+                .query_all(
+                    "SELECT landed_commit_sha, publication_id FROM check_main_promotions",
+                    (),
+                    |row| Ok((row.text(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(promoted.len(), expected, "{name}");
+            if let Some(row) = promoted.first() {
+                assert_eq!(row, &(landing, "attempt-1".to_string()));
+            }
+        }
     }
 
     #[tokio::test]

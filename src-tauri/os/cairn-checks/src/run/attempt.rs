@@ -332,7 +332,7 @@ pub(super) async fn run_attempts(
                     serde_json::json!({
                         "jobId": job_id,
                         "suiteId": tool_use_id,
-                        "cadence": producer.consumer.cadence(),
+                        "cadence": producer.cadence(),
                         "resourceClass": plan.resource_class.as_str(),
                         "declaredConcurrencyUnits": declared_check_reservation(plan.resource_class).concurrency_units,
                         "durationMs": duration_ms,
@@ -573,7 +573,7 @@ pub(super) async fn run_attempts(
                         observation.job_id = Some(physical.job_id.clone());
                         observation.manual_handle = physical.producer.request_id.clone();
                         observation.run_id = physical.producer.request_id.clone();
-                        observation.cadence = physical.producer.consumer.cadence().to_string();
+                        observation.cadence = physical.producer.cadence().to_string();
                         compile_command.clone_from(&physical.plan.command);
                         compile_evidence = physical.plan.compile_evidence;
                         if physical.plan.scope == CheckScope::Partial {

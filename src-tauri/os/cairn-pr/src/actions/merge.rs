@@ -1088,7 +1088,7 @@ async fn merge_pr_for_job_past_barrier(
         super::landing_record::settle_github_best_effort(orch, job_id).await;
     }
     let _journal = super::merge_metrics::time(super::merge_metrics::Phase::Bookkeeping);
-    journal_merge_outcomes(
+    let reply = journal_merge_outcomes(
         &db,
         MergeAttemptJournal {
             attempt_id: &attempt_id,
@@ -1104,7 +1104,12 @@ async fn merge_pr_for_job_past_barrier(
         merge_journal_detail(&[pin_bump_detail.as_deref(), config_notice.as_deref()]),
         journals_base,
     )
-    .await
+    .await;
+    if reply.is_ok() {
+        super::batch_promotion::promote_landed_batches(orch, &db, Some(&journal_merge_request_id))
+            .await;
+    }
+    reply
 }
 
 async fn journal_merge_outcomes(

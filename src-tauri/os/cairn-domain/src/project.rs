@@ -490,7 +490,23 @@ pub enum CheckWhen {
     #[serde(alias = "idle")]
     Review,
     Handoff,
+    Batch,
     Main,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchCadenceContext {
+    pub batched_merge_enabled: bool,
+    pub is_batch_issue: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchCadence {
+    Write,
+    Review,
+    Handoff,
+    Batch,
+    OnRequest,
 }
 
 fn default_check_policy() -> CheckPolicy {
@@ -549,7 +565,19 @@ impl CheckWhen {
             CheckWhen::Write => "write",
             CheckWhen::Review => "review",
             CheckWhen::Handoff => "handoff",
+            CheckWhen::Batch => "batch",
             CheckWhen::Main => "main",
+        }
+    }
+
+    pub fn on_branch(self, context: BatchCadenceContext) -> BranchCadence {
+        match self {
+            CheckWhen::Write => BranchCadence::Write,
+            CheckWhen::Review => BranchCadence::Review,
+            CheckWhen::Handoff => BranchCadence::Handoff,
+            CheckWhen::Batch if !context.batched_merge_enabled => BranchCadence::Handoff,
+            CheckWhen::Batch if context.is_batch_issue => BranchCadence::Batch,
+            CheckWhen::Batch | CheckWhen::Main => BranchCadence::OnRequest,
         }
     }
 }
@@ -834,6 +862,41 @@ mod check_vocabulary_tests {
         };
         assert_eq!(retired.field, "runtime");
         assert!(retired.notice.contains("executor.requiredToolchains"));
+    }
+
+    #[test]
+    fn a_batch_check_round_trips_and_follows_its_branch_context() {
+        let DeclaredCheck::Supported(check) = read_declared_check(
+            entry("command: x\nwhen: batch\n"),
+            &CheckVocabulary::this_build(),
+        )
+        .unwrap() else {
+            panic!("`when: batch` must be supported");
+        };
+        assert_eq!(check.when, CheckWhen::Batch);
+        assert_eq!(check.when.as_str(), "batch");
+        assert_eq!(serde_json::to_value(check.when).unwrap(), "batch");
+
+        for (batched_merge_enabled, is_batch_issue, expected) in [
+            (false, false, BranchCadence::Handoff),
+            (false, true, BranchCadence::Handoff),
+            (true, false, BranchCadence::OnRequest),
+            (true, true, BranchCadence::Batch),
+        ] {
+            let context = BatchCadenceContext {
+                batched_merge_enabled,
+                is_batch_issue,
+            };
+            assert_eq!(CheckWhen::Batch.on_branch(context), expected, "{context:?}");
+            for (when, unchanged) in [
+                (CheckWhen::Write, BranchCadence::Write),
+                (CheckWhen::Review, BranchCadence::Review),
+                (CheckWhen::Handoff, BranchCadence::Handoff),
+                (CheckWhen::Main, BranchCadence::OnRequest),
+            ] {
+                assert_eq!(when.on_branch(context), unchanged, "{when:?} {context:?}");
+            }
+        }
     }
 
     #[test]

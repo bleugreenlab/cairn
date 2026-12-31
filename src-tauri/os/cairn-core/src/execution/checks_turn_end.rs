@@ -4151,7 +4151,11 @@ fn push_check_lines(
                 },
             },
             NodeCheckState::NotApplicable
-                if status.when == crate::config::project_settings::CheckWhen::Handoff.as_str()
+                if [
+                    crate::config::project_settings::CheckWhen::Handoff.as_str(),
+                    crate::config::project_settings::CheckWhen::Batch.as_str(),
+                ]
+                .contains(&status.when.as_str())
                     && status.notice.is_some() =>
             {
                 out.push_str(&format!(

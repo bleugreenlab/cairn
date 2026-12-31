@@ -62,7 +62,7 @@ impl RequestOrigin {
     pub fn from_cadence(cadence: Option<&str>) -> Self {
         match cadence {
             Some("requested") => Self::RequestOriginRequestedCadence,
-            Some("write" | "handoff" | "carried") => Self::RequestOriginOrdinary,
+            Some("write" | "handoff" | "batch" | "carried") => Self::RequestOriginOrdinary,
             Some("main_cadence") => Self::RequestOriginMainCadence,
             _ => Self::JoinedOriginIncomplete,
         }

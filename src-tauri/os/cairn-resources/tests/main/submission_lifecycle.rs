@@ -1113,14 +1113,18 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     );
 }
 
-const TWO_HANDOFF_SUITES: &str = "checks:
+fn two_submission_suites(second: &str) -> String {
+    format!(
+        "checks:
   first:
     command: echo first
     when: handoff
   second:
     command: echo second
-    when: handoff
-";
+    when: {second}
+"
+    )
+}
 
 // WHY: The filer has no run here, so a notice is read from its receipt, not from a message.
 async fn settled_notices(db: &LocalDb) -> Vec<String> {
@@ -1158,8 +1162,9 @@ async fn await_settled_notice(db: &LocalDb, head: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn the_last_handoff_lane_tells_the_filer_once_and_only_a_red_resumes_the_builder() {
-    for red in [false, true] {
-        let Some(f) = fixture_checking(TWO_HANDOFF_SUITES, |project| {
+    use cairn_core::execution::checks::batch_context::testing::set_context;
+    for (second, red) in [("handoff", false), ("handoff", true), ("batch", true)] {
+        let Some(f) = fixture_checking(&two_submission_suites(second), |project| {
             (snapshot(project), "builder".to_string())
         })
         .await
@@ -1169,6 +1174,14 @@ async fn the_last_handoff_lane_tells_the_filer_once_and_only_a_red_resumes_the_b
         };
         let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
         let orch = f.orch(github());
+        set_context(
+            &orch,
+            BUILDER,
+            cairn_config::project_settings::BatchCadenceContext {
+                batched_merge_enabled: second == "batch",
+                is_batch_issue: second == "batch",
+            },
+        );
         attach_builder_process(&orch, "turn-1");
         let machine = Machine::attach(&orch);
         let h1 = opened_at_h1(&f, &orch).await;

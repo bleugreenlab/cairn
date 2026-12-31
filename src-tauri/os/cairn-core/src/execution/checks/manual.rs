@@ -1065,6 +1065,7 @@ impl ManualSeat<'_> {
 pub struct ManualCheckRequestRow<'a> {
     pub id: &'a str,
     pub number: u64,
+    pub batch: bool,
 }
 
 #[doc(hidden)]
@@ -1239,6 +1240,7 @@ pub(super) async fn drive_manual_configured_check(
     #[cfg(any(test, feature = "test-utils"))]
     super::requests::pause_branch_race(orch, "captured").await;
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
+    let batch = check_request.is_some_and(|request| request.batch);
     let check_request = check_request.map(|request| request.id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
         .await
@@ -1277,6 +1279,7 @@ pub(super) async fn drive_manual_configured_check(
                     consumer: CheckConsumer::Requested,
                     consumer_ref: check_request.unwrap_or(&job_id).to_string(),
                     request_id: check_request.map(str::to_string),
+                    batch,
                 },
                 adopt: None,
                 tool_use_id: match check_request {

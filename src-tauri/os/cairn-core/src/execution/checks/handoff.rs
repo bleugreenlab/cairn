@@ -3,7 +3,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::config::project_settings::{CheckCommand, CheckWhen};
+use crate::config::project_settings::{
+    BatchCadenceContext, BranchCadence, CheckCommand, CheckWhen,
+};
 use crate::execution::checks_turn_end::{checks_uri_for_job, resolve_job_coords, JobCoords};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -14,6 +16,13 @@ use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpe
 pub const HANDOFF: &str = "handoff";
 #[doc(hidden)]
 pub const CARRIED: &str = "carried";
+
+#[doc(hidden)]
+pub const BATCH: &str = cairn_db::storage::check_promotions::BATCH_CADENCE;
+
+pub(crate) fn is_submission_cadence(cadence: Option<&str>) -> bool {
+    matches!(cadence, Some(cadence) if cadence == HANDOFF || cadence == BATCH)
+}
 
 #[doc(hidden)]
 pub fn requester_label(cadence: &str, home: &str) -> String {
@@ -35,13 +44,15 @@ pub fn short(commit: &str) -> &str {
 
 fn suites_of(
     checks: &HashMap<String, CheckCommand>,
-    when: CheckWhen,
+    cadence: BranchCadence,
+    context: BatchCadenceContext,
     applicable: Option<&HashSet<String>>,
 ) -> Vec<String> {
     let mut names: Vec<String> = checks
         .iter()
         .filter(|(name, check)| {
-            check.when == when && applicable.is_none_or(|names| names.contains(*name))
+            check.when.on_branch(context) == cadence
+                && applicable.is_none_or(|names| names.contains(*name))
         })
         .map(|(name, _)| name.clone())
         .collect();
@@ -52,9 +63,19 @@ fn suites_of(
 #[doc(hidden)]
 pub fn handoff_suites(
     checks: &HashMap<String, CheckCommand>,
+    context: BatchCadenceContext,
     applicable: Option<&HashSet<String>>,
 ) -> Vec<String> {
-    suites_of(checks, CheckWhen::Handoff, applicable)
+    suites_of(checks, BranchCadence::Handoff, context, applicable)
+}
+
+#[doc(hidden)]
+pub fn batch_suites(
+    checks: &HashMap<String, CheckCommand>,
+    context: BatchCadenceContext,
+    applicable: Option<&HashSet<String>>,
+) -> Vec<String> {
+    suites_of(checks, BranchCadence::Batch, context, applicable)
 }
 
 #[doc(hidden)]
@@ -62,7 +83,12 @@ pub fn carried_head_suites(
     checks: &HashMap<String, CheckCommand>,
     applicable: Option<&HashSet<String>>,
 ) -> Vec<String> {
-    suites_of(checks, CheckWhen::Write, applicable)
+    suites_of(
+        checks,
+        BranchCadence::Write,
+        BatchCadenceContext::default(),
+        applicable,
+    )
 }
 
 async fn job_ships_a_pr(db: &LocalDb, job_id: &str) -> Result<bool, String> {
@@ -104,6 +130,31 @@ pub enum Armed {
 }
 
 impl Armed {
+    fn absorb(&mut self, other: Self) {
+        if let (
+            Self::Wave {
+                filed,
+                superseded,
+                already,
+                kept,
+                ..
+            },
+            Self::Wave {
+                filed: more_filed,
+                superseded: more_superseded,
+                already: more_already,
+                kept: more_kept,
+                ..
+            },
+        ) = (self, other)
+        {
+            filed.extend(more_filed);
+            superseded.extend(more_superseded);
+            already.extend(more_already);
+            kept.extend(more_kept);
+        }
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::NotShipping => "not armed: the node ships no pull request".into(),
@@ -205,7 +256,8 @@ async fn arm(
         )
         .await;
     }
-    let suites = handoff_suites(&checks, applicable.as_ref());
+    let context = super::batch_context::batch_cadence_context(orch, job_id).await;
+    let suites = handoff_suites(&checks, context, applicable.as_ref());
     let mut armed = file_wave(
         orch,
         &db,
@@ -217,6 +269,22 @@ async fn arm(
         Refile::Open,
     )
     .await?;
+    let batch = batch_suites(&checks, context, applicable.as_ref());
+    if !batch.is_empty() {
+        armed.absorb(
+            file_wave(
+                orch,
+                &db,
+                &coords,
+                job_id,
+                &head,
+                &batch,
+                BATCH,
+                Refile::Open,
+            )
+            .await?,
+        );
+    }
     let owed = match crate::execution::checks_status::node_check_statuses(orch, job_id).await {
         Some(statuses) => owed_write_lanes(
             &statuses,
@@ -322,6 +390,61 @@ pub fn plan_suite<'a>(
     }
 }
 
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct Carries {
+    pub unchanged: HashSet<String>,
+    pub all: HashSet<String>,
+}
+
+impl Carries {
+    async fn read(db: &LocalDb, coords: &JobCoords, head: &str) -> Result<Self, String> {
+        use crate::execution::review_verdicts::{
+            carried_predecessors, proven_unchanged_predecessors,
+        };
+        let (project, branch) = (&coords.project_id, &coords.branch);
+        let heads = |steps: Vec<crate::execution::review_verdicts::ReplayPredecessor>| {
+            steps.into_iter().map(|step| step.head).collect()
+        };
+        Ok(Self {
+            unchanged: heads(proven_unchanged_predecessors(db, project, branch, head).await?),
+            all: heads(carried_predecessors(db, project, branch, head).await?),
+        })
+    }
+}
+
+#[doc(hidden)]
+pub fn plan_batch_suite<'a>(
+    rows: &'a [CheckRequestRow],
+    suite: &str,
+    head: &str,
+    carries: &Carries,
+) -> SuitePlan<'a> {
+    let answered = rows
+        .iter()
+        .filter(|row| row.suite == suite)
+        .find(|row| {
+            row.commit_sha
+                .as_deref()
+                .is_some_and(|commit| commit == head || carries.unchanged.contains(commit))
+        })
+        .is_some_and(|newest| newest.state == "recorded");
+    if answered {
+        return SuitePlan::AlreadyAtHead;
+    }
+    let mut plan = plan_suite(rows, suite, head, Refile::Open, |commit| {
+        !carries.unchanged.contains(commit)
+    });
+    if let SuitePlan::Keep { supersede, .. } | SuitePlan::File { supersede } = &mut plan {
+        supersede.retain(|row| {
+            row.commit_sha
+                .as_deref()
+                .is_none_or(|commit| !carries.all.contains(commit))
+        });
+    }
+    plan
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn file_wave(
     orch: &Orchestrator,
@@ -334,8 +457,16 @@ pub(crate) async fn file_wave(
     refile: Refile,
 ) -> Result<Armed, String> {
     let earlier = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
+    let carries = if cadence == BATCH {
+        Some(Carries::read(db, coords, head).await?)
+    } else {
+        None
+    };
     let mut changed_since: HashMap<String, Option<HashSet<String>>> = HashMap::new();
-    for row in earlier.iter().filter(|row| row.is_open()) {
+    for row in earlier
+        .iter()
+        .filter(|row| carries.is_none() && row.is_open())
+    {
         let Some(commit) = row.commit_sha.as_deref().filter(|commit| *commit != head) else {
             continue;
         };
@@ -352,14 +483,23 @@ pub(crate) async fn file_wave(
             .and_then(Option::as_ref)
             .is_none_or(|changed| changed.contains(suite))
     };
+    let selection = if cadence == BATCH {
+        cairn_fleet::check_declaration::RequestedSelection::Full
+    } else {
+        cairn_fleet::check_declaration::RequestedSelection::Related
+    };
     let requester = requester_label(cadence, &home_of(coords));
     let by = format!("the newer lane at {} that superseded it", short(head));
     let (mut filed, mut superseded, mut already, mut kept) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for suite in suites {
-        let supersede = match plan_suite(&earlier, suite, head, refile, |commit| {
-            inputs_changed(suite, commit)
-        }) {
+        let plan = match &carries {
+            Some(carries) => plan_batch_suite(&earlier, suite, head, carries),
+            None => plan_suite(&earlier, suite, head, refile, |commit| {
+                inputs_changed(suite, commit)
+            }),
+        };
+        let supersede = match plan {
             SuitePlan::AlreadyAtHead => {
                 already.push(suite.clone());
                 continue;
@@ -390,7 +530,7 @@ pub(crate) async fn file_wave(
                             requester_ref: requester.clone(),
                             requester_job_id: Some(job_id.to_string()),
                             cadence: Some(cadence),
-                            selection: cairn_fleet::check_declaration::RequestedSelection::Related,
+                            selection,
                             paced_origin: false,
                         },
                     )
@@ -470,8 +610,8 @@ pub(crate) fn on_settled<'a>(
     answer: &'a CheckRequestAnswer,
 ) -> SendFuture<'a, ()> {
     Box::pin(async move {
-        let handoff = row.cadence.as_deref() == Some(HANDOFF);
-        if !handoff && row.cadence.as_deref() != Some(CARRIED) {
+        let submission = is_submission_cadence(row.cadence.as_deref());
+        if !submission && row.cadence.as_deref() != Some(CARRIED) {
             return;
         }
         let Some(job_id) = row.requester_job_id.as_deref() else {
@@ -479,7 +619,7 @@ pub(crate) fn on_settled<'a>(
         };
         orch.node_check_status_cache
             .invalidate(job_id, "handoff-cadence lane settled");
-        let wake = if handoff {
+        let wake = if submission {
             deliver(orch, job_id, row, answer)
                 .await
                 .unwrap_or_else(|error| {
@@ -568,14 +708,24 @@ pub(crate) async fn lanes_outstanding(
     else {
         return Ok(false);
     };
-    let suites = handoff_suites(&checks, applicable.as_ref());
-    if suites.is_empty() {
-        return Ok(false);
+    let context = super::batch_context::batch_cadence_context(orch, job_id).await;
+    let applicable = applicable.as_ref();
+    for (cadence, suites) in [
+        (HANDOFF, handoff_suites(&checks, context, applicable)),
+        (BATCH, batch_suites(&checks, context, applicable)),
+    ] {
+        if suites.is_empty() {
+            continue;
+        }
+        let rows = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
+        if suites
+            .iter()
+            .any(|suite| !settled_at_head(&rows, suite, head))
+        {
+            return Ok(true);
+        }
     }
-    let rows = requests::requests_of_cadence(db, job_id, HANDOFF, 200).await?;
-    Ok(suites
-        .iter()
-        .any(|suite| !settled_at_head(&rows, suite, head)))
+    Ok(false)
 }
 
 #[doc(hidden)]
@@ -669,6 +819,7 @@ pub struct HandoffStanding {
 #[doc(hidden)]
 pub struct HandoffLanes {
     pub head: String,
+    pub context: BatchCadenceContext,
     pub latest: HashMap<String, HandoffStanding>,
 }
 
@@ -677,11 +828,22 @@ pub(crate) async fn handoff_lanes(
     coords: &JobCoords,
     job_id: &str,
     head: &str,
+    context: BatchCadenceContext,
 ) -> HandoffLanes {
-    let rows = requests::requests_of_cadence(db, job_id, HANDOFF, 200)
-        .await
-        .inspect_err(|error| log::debug!("handoff lanes of {job_id}: {error}"))
-        .unwrap_or_default();
+    let cadences: &[&str] = if context.batched_merge_enabled && context.is_batch_issue {
+        &[BATCH, HANDOFF]
+    } else {
+        &[HANDOFF]
+    };
+    let mut rows = Vec::new();
+    for cadence in cadences {
+        rows.extend(
+            requests::requests_of_cadence(db, job_id, cadence, 200)
+                .await
+                .inspect_err(|error| log::debug!("{cadence} lanes of {job_id}: {error}"))
+                .unwrap_or_default(),
+        );
+    }
     let mut latest = HashMap::new();
     for row in rows {
         latest
@@ -698,11 +860,20 @@ pub(crate) async fn handoff_lanes(
     }
     HandoffLanes {
         head: head.to_string(),
+        context,
         latest,
     }
 }
 
-pub(crate) fn lane_notice(name: &str, standing: Option<&HandoffStanding>, head: &str) -> String {
+pub(crate) const MEMBER_BATCH_NOTICE: &str =
+    "runs on the batch pull request, not on this branch; a check request answers it here";
+
+pub(crate) fn lane_notice(
+    name: &str,
+    cadence: &str,
+    standing: Option<&HandoffStanding>,
+    head: &str,
+) -> String {
     match standing {
         None => format!(
             "runs at handoff: one lane is filed when this node writes its PR artifact; a check \
@@ -717,11 +888,11 @@ pub(crate) fn lane_notice(name: &str, standing: Option<&HandoffStanding>, head: 
             if standing.commit.as_deref() == Some(head) {
                 if standing.open {
                     format!(
-                        "handoff lane at {at}: {} ({})",
+                        "{cadence} lane at {at}: {} ({})",
                         standing.words, standing.uri
                     )
                 } else {
-                    format!("handoff at {at}: {} ({})", standing.words, standing.uri)
+                    format!("{cadence} at {at}: {} ({})", standing.words, standing.uri)
                 }
             } else {
                 let there = if standing.open {

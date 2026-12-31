@@ -362,7 +362,7 @@ impl ChecksSnapshot {
                         main_only.push(&status.name);
                         continue;
                     }
-                    None if status.when != "handoff" => {
+                    None if !["handoff", "batch"].contains(&status.when.as_str()) => {
                         excluded.push(&status.name);
                         continue;
                     }

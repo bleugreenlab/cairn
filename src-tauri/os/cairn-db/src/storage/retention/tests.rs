@@ -3892,6 +3892,7 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
     let mut observations = Vec::new();
     for (cadence, window) in [
         ("main", 365),
+        ("batch", 90),
         ("review", 90),
         ("manual", 90),
         ("write", 30),
@@ -3972,10 +3973,10 @@ async fn observation_windows_cascade_but_do_not_delete_independent_receipts_or_p
     .unwrap();
     let report = run_observation_retention(&db).await;
     assert!(report.rules[0].error.is_none(), "{report}");
-    assert_eq!(report.rules[0].rows, 15, "{report}");
+    assert_eq!(report.rules[0].rows, 16, "{report}");
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM check_result_observations").await,
-        12
+        14
     );
     assert_eq!(
         count(

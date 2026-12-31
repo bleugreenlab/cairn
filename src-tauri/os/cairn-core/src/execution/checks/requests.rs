@@ -586,7 +586,7 @@ pub(crate) async fn job_has_open_handoff_lanes(db: &LocalDb, job_id: &str) -> Re
     db.query_opt_i64(
         format!(
             "SELECT 1 FROM check_requests
-              WHERE requester_job_id=?1 AND cadence IN ('handoff','carried')
+              WHERE requester_job_id=?1 AND cadence IN ('handoff','batch','carried')
                 AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL LIMIT 1"
         ),
         (job_id.to_string(),),
@@ -608,9 +608,10 @@ pub(crate) async fn open_requests_answering(
         format!(
             "SELECT {ROW_COLUMNS} FROM check_requests
               WHERE project_id=?1 AND state IN {OPEN_STATES}
-                AND (commit_sha=?2 OR (requester_job_id=?3 AND cadence='{}'
+                AND (commit_sha=?2 OR (requester_job_id=?3 AND cadence IN ('{}','{}')
                                        AND cancel_requested_by IS NULL))",
-            super::handoff::HANDOFF
+            super::handoff::HANDOFF,
+            super::handoff::BATCH
         ),
         (project_id.to_string(), head.to_string(), job_id.to_string()),
         CheckRequestRow::from_row,
@@ -627,7 +628,7 @@ pub async fn open_cadence_requests_of_issue(
     db.query_all(
         format!(
             "SELECT {ROW_COLUMNS} FROM check_requests
-              WHERE state IN {OPEN_STATES} AND cadence IN ('handoff','carried')
+              WHERE state IN {OPEN_STATES} AND cadence IN ('handoff','batch','carried')
                 AND requester_job_id IN (SELECT id FROM jobs WHERE issue_id=?1)"
         ),
         (issue_id.to_string(),),
@@ -1974,6 +1975,7 @@ async fn drive_fresh_admitted(
                 check_request: Some(super::ManualCheckRequestRow {
                     id,
                     number: row.number,
+                    batch: row.cadence.as_deref() == Some(super::handoff::BATCH),
                 }),
                 seat,
             },
@@ -2477,7 +2479,7 @@ async fn signal_armed_merges(orch: &Orchestrator, db: &LocalDb, row: &CheckReque
             Vec::new()
         });
     // WHY: A handoff lane kept across a head change answers the new head from the older commit.
-    if row.cadence.as_deref() == Some(super::handoff::HANDOFF) {
+    if super::handoff::is_submission_cadence(row.cadence.as_deref()) {
         jobs.extend(row.requester_job_id.clone());
     }
     jobs.sort();

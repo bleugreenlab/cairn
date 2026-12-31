@@ -1,4 +1,4 @@
-use cairn_core::execution::checks::handoff::{CARRIED, HANDOFF};
+use cairn_core::execution::checks::handoff::{BATCH, CARRIED, HANDOFF};
 use cairn_core::execution::checks::requests;
 use cairn_core::execution::checks::requests::testing::commit;
 use cairn_core::execution::checks::requests::{
@@ -26,6 +26,18 @@ pub(crate) const CONTRACT: &str = "checks:
     command: echo heavy
     when: handoff
     impact: [a/**, b/**]
+";
+
+pub(crate) const BATCH_CONTRACT: &str = "checks:
+  heavy:
+    command: echo related {changedFiles}
+    fullCommand: echo heavy
+    when: batch
+    impact: [a/**]
+  light:
+    command: echo light
+    when: handoff
+    impact: [a/**]
 ";
 
 pub(crate) const BASE_RELATIVE_CONTRACT: &str = "checks:
@@ -81,7 +93,7 @@ impl Fixture {
 
     pub(crate) async fn rows_of(&self, job: &str) -> Vec<CheckRequestRow> {
         let mut rows = Vec::new();
-        for cadence in [HANDOFF, CARRIED] {
+        for cadence in [HANDOFF, BATCH, CARRIED] {
             rows.extend(
                 requests::requests_of_cadence(&self.local, job, cadence, 50)
                     .await

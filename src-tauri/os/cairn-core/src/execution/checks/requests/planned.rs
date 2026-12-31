@@ -148,6 +148,7 @@ impl Snapshot {
             consumer: CheckConsumer::Write,
             consumer_ref: id.to_string(),
             request_id: Some(id.to_string()),
+            batch: false,
         };
         if let Some(recording) = &mut item.recording_plan {
             recording.producer = producer.clone();
@@ -871,6 +872,7 @@ async fn file_inner(
             consumer: CheckConsumer::Write,
             consumer_ref: id.clone(),
             request_id: Some(id.clone()),
+            batch: false,
         };
         if let Some(recording) = &mut live.item.recording_plan {
             recording.producer = live.producer.clone();
@@ -1115,6 +1117,7 @@ async fn drive_prepared(
             consumer: CheckConsumer::Write,
             consumer_ref: id.to_string(),
             request_id: Some(id.to_string()),
+            batch: false,
         };
     }
     if c.recorded {
@@ -1319,6 +1322,7 @@ async fn drive_prepared(
                     consumer: CheckConsumer::Write,
                     consumer_ref: id.to_string(),
                     request_id: Some(id.to_string()),
+                    batch: false,
                 };
                 cairn_platform::stack::off_frame(|| {
                     submit_with_progress(
@@ -1649,6 +1653,7 @@ pub async fn finalize_planned_check_request(
         consumer: CheckConsumer::Write,
         consumer_ref: id.clone(),
         request_id: Some(id.clone()),
+        batch: false,
     };
     if let Some(previous) = &c.final_recording {
         if previous.evaluated_commit != recording.evaluated_commit

@@ -209,6 +209,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             consumer: CheckConsumer::Requested,
             consumer_ref: handles[0].clone(),
             request_id: Some(handles[0].clone()),
+            batch: false,
         },
     ))
     .unwrap()];
@@ -370,6 +371,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                     consumer: CheckConsumer::Requested,
                     consumer_ref: bhandle.clone(),
                     request_id: Some(bhandle.clone()),
+                    batch: false,
                 },
                 adopt: None,
                 tool_use_id: bstream,
@@ -503,6 +505,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
                 consumer: CheckConsumer::Requested,
                 consumer_ref: handles[0].clone(),
                 request_id: Some(handles[0].clone()),
+                batch: false,
             },
             CheckExecMode::Shared,
             Some(&orch),

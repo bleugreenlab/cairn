@@ -2300,6 +2300,16 @@ pub fn build_project_checks_section(
     }
     if checks
         .values()
+        .any(|check| check.when == crate::config::project_settings::CheckWhen::Batch)
+    {
+        out.push_str(
+            "- `when: batch` checks run on the pull request that lands a batch when the project \
+             has Batched Merge on, and at handoff, like `when: handoff`, when it is off. `/checks` \
+             says which applies to your branch; a check request runs one here either way.\n",
+        );
+    }
+    if checks
+        .values()
         .any(|check| check.when == crate::config::project_settings::CheckWhen::Main)
     {
         out.push_str(

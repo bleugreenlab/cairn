@@ -1,3 +1,4 @@
+mod batch_promotion;
 mod child_landing;
 #[cfg(test)]
 mod context_tests;

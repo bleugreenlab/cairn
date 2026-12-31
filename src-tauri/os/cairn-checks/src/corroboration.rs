@@ -505,7 +505,7 @@ impl Ledger {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const HOUR: i64 = 60 * 60 * 1000;
     fn held_row() -> Subject<'static> {
@@ -525,6 +525,87 @@ mod tests {
             ran_at_ms,
             passed,
         }
+    }
+
+    pub(crate) async fn promoted_green(name: &str) -> LocalDb {
+        use cairn_db::storage::check_promotions::{
+            promote_batch_landing, BatchLanding, LandedConfig,
+        };
+        let db = cairn_db::storage::migrated_test_db(name).await;
+        db.execute(cairn_db::storage::TEST_PROJECT_SQL, ())
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO check_result_observations (
+                 id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                 environment_fingerprint, exit_code, verdict, complete, reusable,
+                 parser_version, result_schema_version, ran_at, duration_ms, cadence,
+                 output_tail, verdict_platform, verdict_environment_hash, selection,
+                 deferred_count, config_source, defined_by_commit_sha, executor_id)
+             VALUES ('red', 'project', 'landed', 'tree', 'tests', 'input', 'env', 1, 'failed',
+                     1, 0, 1, 1, 5, 1, 'main', '', 'macos', 'verdict-env', 'full', 0,
+                     'in_tree', 'landed', 'one'),
+                    ('green', 'project', 'tested', 'tree', 'tests', 'input', 'env', 0, 'passed',
+                     1, 1, 1, 1, 7, 1, 'batch', '', 'macos', 'verdict-env', 'full', 0,
+                     'in_tree', 'tested', 'two');
+             INSERT INTO check_test_results (observation_id, test_id, status)
+             VALUES ('red', 'a::case', 'failed'), ('green', 'a::case', 'passed');",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            promote_batch_landing(
+                &db,
+                BatchLanding {
+                    project_id: "project",
+                    tested_commit: "tested",
+                    landed_commit: "landed",
+                    landed_tree: "tree",
+                    config: LandedConfig::InTree,
+                    base_commit: "base",
+                    publication_id: "publication",
+                },
+                9,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        db
+    }
+
+    #[tokio::test]
+    async fn a_promoted_batch_run_is_sighted_at_the_commit_it_landed_as() {
+        let db = promoted_green("corroborate-promoted").await;
+        let found = sightings(
+            &db,
+            "project",
+            "cairn",
+            "tests",
+            "macos",
+            &[],
+            SightingSubject {
+                id: "red",
+                commit: "landed",
+                ran_at_ms: 5,
+                governing_revision: None,
+            },
+            &["a::case"],
+            &|executor| executor.to_string(),
+        )
+        .await
+        .unwrap();
+        let seen: Vec<_> = found["a::case"]
+            .iter()
+            .map(|sighting| {
+                (
+                    sighting.commit.as_str(),
+                    sighting.host.as_str(),
+                    sighting.passed,
+                )
+            })
+            .collect();
+        assert_eq!(seen, [("landed", "two", true)]);
     }
 
     #[test]

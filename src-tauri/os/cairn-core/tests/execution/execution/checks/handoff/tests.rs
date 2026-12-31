@@ -1,12 +1,13 @@
 use super::fixture::{
     disposition, fixture, fixture_with, settle_all, Fixture, AGENT_BRANCH, BASE_RELATIVE_CONTRACT,
-    HOME,
+    BATCH_CONTRACT, HOME,
 };
-use cairn_core::config::project_settings::CheckCommand;
+use cairn_core::config::project_settings::{BatchCadenceContext, CheckCommand};
+use cairn_core::execution::checks::batch_context::testing::set_context;
 use cairn_core::execution::checks::handoff::{
-    arm_on_pr_artifact, carried_head_suites, file_carried_head_lanes, handoff_suites,
-    owed_write_lanes, plan_suite, requester_label, settled_at_head, Armed, Refile, SuitePlan,
-    CARRIED, HANDOFF,
+    arm_on_pr_artifact, batch_suites, carried_head_suites, file_carried_head_lanes, handoff_suites,
+    owed_write_lanes, plan_batch_suite, plan_suite, requester_label, settled_at_head, Armed,
+    Carries, Refile, SuitePlan, BATCH, CARRIED, HANDOFF,
 };
 use cairn_core::execution::checks::requests;
 use cairn_core::execution::checks::requests::testing::{commit, passed_batch};
@@ -26,20 +27,42 @@ const CADENCES: &str = "
 w: {command: w, when: write}
 r: {command: r, when: review}
 h: {command: h, when: handoff}
+b: {command: b, when: batch}
 m: {command: m, when: main, mainCadence: {platforms: [linux], notify: testing}}
 ";
+
+const OFF: BatchCadenceContext = BatchCadenceContext {
+    batched_merge_enabled: false,
+    is_batch_issue: false,
+};
+const MEMBER: BatchCadenceContext = BatchCadenceContext {
+    batched_merge_enabled: true,
+    is_batch_issue: false,
+};
+const BATCH_ISSUE: BatchCadenceContext = BatchCadenceContext {
+    batched_merge_enabled: true,
+    is_batch_issue: true,
+};
 
 #[test]
 fn a_handoff_files_only_handoff_suites_and_a_carried_head_only_write_suites() {
     let checks = checks(CADENCES);
-    assert_eq!(handoff_suites(&checks, None), vec!["h"]);
+    for (context, handoff, batch) in [
+        (OFF, vec!["b", "h"], vec![]),
+        (MEMBER, vec!["h"], vec![]),
+        (BATCH_ISSUE, vec!["h"], vec!["b"]),
+    ] {
+        assert_eq!(handoff_suites(&checks, context, None), handoff);
+        assert_eq!(batch_suites(&checks, context, None), batch);
+    }
     assert_eq!(
         carried_head_suites(&checks, None),
         vec!["w"],
         "a base-advance replay never re-arms a handoff suite"
     );
     let none_apply = HashSet::new();
-    assert!(handoff_suites(&checks, Some(&none_apply)).is_empty());
+    assert!(handoff_suites(&checks, OFF, Some(&none_apply)).is_empty());
+    assert!(batch_suites(&checks, BATCH_ISSUE, Some(&none_apply)).is_empty());
     assert!(carried_head_suites(&checks, Some(&none_apply)).is_empty());
 }
 
@@ -194,6 +217,183 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
             assert_eq!(ids(&supersede), vec!["changed"]);
         }
         other => panic!("an unchanged running lane is kept: {other:?}"),
+    }
+}
+
+#[test]
+fn a_main_advance_never_supersedes_a_batch_lane() {
+    let set = |heads: &[&str]| heads.iter().map(|head| head.to_string()).collect();
+    let unchanged = Carries {
+        unchanged: set(&["old"]),
+        all: set(&["old"]),
+    };
+    let changed = Carries {
+        unchanged: HashSet::new(),
+        all: set(&["old"]),
+    };
+    let running = vec![open_row("wave", "heavy", Some("old"), "running")];
+    match plan_batch_suite(&running, "heavy", "new", &unchanged) {
+        SuitePlan::Keep { running, supersede } => {
+            assert_eq!(running.id, "wave");
+            assert!(supersede.is_empty());
+        }
+        other => panic!("an unchanged carry keeps the wave: {other:?}"),
+    }
+    assert_eq!(
+        plan_batch_suite(&running, "heavy", "new", &changed),
+        SuitePlan::File { supersede: vec![] },
+        "a changed carry files a new lane and lets the old one finish"
+    );
+    let SuitePlan::File { supersede } =
+        plan_batch_suite(&running, "heavy", "new", &Carries::default())
+    else {
+        panic!("the batch's own new work needs its own lane");
+    };
+    assert_eq!(ids(&supersede), vec!["wave"]);
+
+    let recorded = vec![open_row("wave", "heavy", Some("old"), "recorded")];
+    assert_eq!(
+        plan_batch_suite(&recorded, "heavy", "new", &unchanged),
+        SuitePlan::AlreadyAtHead
+    );
+    assert_eq!(
+        plan_batch_suite(&recorded, "heavy", "new", &changed),
+        SuitePlan::File { supersede: vec![] }
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_batch_suite_runs_whole_on_the_batch_and_outlives_every_main_advance() {
+    use cairn_core_base::jj::testing::git;
+    use cairn_fleet::check_declaration::RequestedSelection;
+    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        return;
+    };
+    let filed_as = |rows: &[CheckRequestRow]| {
+        let mut lanes: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.suite.clone(),
+                    row.cadence.clone().unwrap(),
+                    row.selection,
+                )
+            })
+            .collect();
+        lanes.sort_by(|left, right| left.0.cmp(&right.0));
+        lanes
+    };
+    let lane =
+        |suite: &str, cadence: &str, selection| (suite.to_string(), cadence.to_string(), selection);
+    let light = lane("light", HANDOFF, RequestedSelection::Related);
+    for (context, expected) in [
+        (
+            OFF,
+            vec![
+                lane("heavy", HANDOFF, RequestedSelection::Related),
+                light.clone(),
+            ],
+        ),
+        (MEMBER, vec![light.clone()]),
+        (
+            BATCH_ISSUE,
+            vec![
+                lane("heavy", BATCH, RequestedSelection::Full),
+                light.clone(),
+            ],
+        ),
+    ] {
+        let f = fixture_with(&bin, BATCH_CONTRACT).await;
+        let _held_drivers = requests::probe_preparation_for_test(&f.orch);
+        set_context(&f.orch, "j", context);
+        let Armed::Wave { filed, .. } = arm_on_pr_artifact(&f.orch, "j").await.unwrap() else {
+            panic!("a PR artifact arms its wave");
+        };
+        for request in &filed {
+            requests::forget_driver_for_test(&request.id);
+        }
+        assert_eq!(filed_as(&f.rows_of("j").await), expected, "{context:?}");
+        if context != BATCH_ISSUE {
+            continue;
+        }
+        let wave = f
+            .rows_of("j")
+            .await
+            .into_iter()
+            .find(|row| row.suite == "heavy")
+            .unwrap();
+        let mut before = f.agent.clone();
+        for (step, outcome, open) in [(1, "unchanged", 1), (2, "changed", 2)] {
+            commit(&f.repo, &[("a/w", &format!("main {step}"))], "main advance");
+            git(&f.repo, &["checkout", "-q", AGENT_BRANCH]);
+            git(&f.repo, &["rebase", "-q", "main"]);
+            git(&f.repo, &["checkout", "-q", "main"]);
+            f.import();
+            let after = cairn_core::execution::cache::resolve_job_logical_head(&f.orch, "j")
+                .await
+                .unwrap();
+            f.local
+                .execute_script(format!(
+                    "INSERT INTO branch_advance_acceptances
+                       (id,project_id,store_path,branch,head_before,head_after,base_branch,
+                        base_commit,captured_operation,dropped_commits_json,
+                        inherited_drops_json,status,created_at)
+                     VALUES('carry-{step}','p','store','{AGENT_BRANCH}','{before}','{after}',
+                        'main','base','op','[]','[]','accepted',{step});
+                     INSERT INTO replay_comparisons
+                       (project_id,store_path,bookmark,before_commit,after_commit,outcome,
+                        observed_ms,regenerable_only)
+                     VALUES('p','store','{AGENT_BRANCH}','{before}','{after}','{outcome}',
+                        {step},0);"
+                ))
+                .await
+                .unwrap();
+            let Armed::Wave { filed, .. } = arm_on_pr_artifact(&f.orch, "j").await.unwrap() else {
+                panic!("a carried head arms its wave");
+            };
+            for request in &filed {
+                requests::forget_driver_for_test(&request.id);
+            }
+            let heavy: Vec<_> = f
+                .rows_of("j")
+                .await
+                .into_iter()
+                .filter(|row| row.suite == "heavy" && row.is_open())
+                .collect();
+            assert_eq!(heavy.len(), open, "{outcome}: {heavy:?}");
+            assert!(
+                heavy
+                    .iter()
+                    .any(|row| row.id == wave.id && row.cancel_requested_by.is_none()),
+                "{outcome}: the first wave keeps running"
+            );
+            before = after;
+        }
+
+        git(&f.repo, &["checkout", "-q", AGENT_BRANCH]);
+        let resubmitted = commit(&f.repo, &[("b/y", "3")], "work the suite does not read");
+        git(&f.repo, &["checkout", "-q", "main"]);
+        f.import();
+        let Armed::Wave { filed, .. } = arm_on_pr_artifact(&f.orch, "j").await.unwrap() else {
+            panic!("a resubmitted head arms its wave");
+        };
+        for request in &filed {
+            requests::forget_driver_for_test(&request.id);
+        }
+        let filed: Vec<_> = filed.iter().map(|request| request.suite.as_str()).collect();
+        assert!(
+            filed.contains(&"heavy"),
+            "the merge gate reads no lane from a head whose patch differs: {filed:?}"
+        );
+        let open: Vec<_> = f
+            .rows_of("j")
+            .await
+            .into_iter()
+            .filter(|row| row.suite == "heavy" && row.is_open())
+            .map(|row| row.commit_sha)
+            .collect();
+        assert_eq!(open, vec![Some(resubmitted)]);
     }
 }
 

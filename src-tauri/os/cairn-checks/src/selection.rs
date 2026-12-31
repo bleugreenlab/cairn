@@ -1215,7 +1215,9 @@ pub fn turn_end_plans(
                 .get(&plan.name)
                 .is_some_and(|check| match check.when {
                     CheckWhen::Review => true,
-                    CheckWhen::Write | CheckWhen::Handoff | CheckWhen::Main => false,
+                    CheckWhen::Write | CheckWhen::Handoff | CheckWhen::Batch | CheckWhen::Main => {
+                        false
+                    }
                 })
         })
         .collect()
