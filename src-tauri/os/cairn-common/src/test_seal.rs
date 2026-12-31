@@ -73,23 +73,33 @@ pub fn git_ceilings(
     std::env::join_paths(ceilings).unwrap_or_else(|_| seal_root.as_os_str().to_owned())
 }
 
+// WHY: the reserve covers a fixture's own name plus the /private macOS
+// canonicalization adds.
+const SOCKET_FIXTURE_RESERVE: usize = 24;
+
 pub fn socket_fixture_base() -> PathBuf {
+    socket_fixture_base_reserving(SOCKET_FIXTURE_RESERVE)
+}
+
+pub fn socket_fixture_base_reserving(reserve: usize) -> PathBuf {
     let temp = std::env::temp_dir();
     let seal_root = std::env::var_os(SEALED_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    socket_fixture_base_within(&temp, seal_root.as_deref()).unwrap_or_else(|| {
+    socket_fixture_base_within(&temp, seal_root.as_deref(), reserve).unwrap_or_else(|| {
         panic!(
-            "socket fixture: no directory between {} and its seal's base leaves room for a socket path",
+            "socket fixture: no directory between {} and its seal's base leaves {reserve} bytes for a socket path",
             temp.display()
         )
     })
 }
 
-pub fn socket_fixture_base_within(temp: &Path, seal_root: Option<&Path>) -> Option<PathBuf> {
-    // WHY: macOS's sockaddr_un holds 104 bytes with the NUL, and the reserve
-    // covers a fixture's own name plus the /private canonicalization adds.
-    const FIXTURE_RESERVE: usize = 24;
+pub fn socket_fixture_base_within(
+    temp: &Path,
+    seal_root: Option<&Path>,
+    reserve: usize,
+) -> Option<PathBuf> {
+    // WHY: macOS's sockaddr_un holds 104 bytes with the NUL.
     const SOCKET_PATH_MAX: usize = 103;
     let floor = seal_root
         .filter(|root| temp.starts_with(root))
@@ -97,7 +107,7 @@ pub fn socket_fixture_base_within(temp: &Path, seal_root: Option<&Path>) -> Opti
         .unwrap_or(temp);
     temp.ancestors()
         .take_while(|dir| dir.starts_with(floor))
-        .find(|dir| dir.as_os_str().len() + FIXTURE_RESERVE <= SOCKET_PATH_MAX)
+        .find(|dir| dir.as_os_str().len() + reserve <= SOCKET_PATH_MAX)
         .map(Path::to_path_buf)
 }
 
@@ -348,15 +358,31 @@ mod tests {
         let root = cell.join("cairn-rust-tests-nextest-AbC123");
         let temp = root.join("tmp");
         assert!(
-            temp.as_os_str().len() + 24 > 103,
+            temp.as_os_str().len() + SOCKET_FIXTURE_RESERVE > 103,
             "the fixture must force the climb"
         );
-        assert_eq!(socket_fixture_base_within(&temp, Some(&root)), Some(cell));
+        assert_eq!(
+            socket_fixture_base_within(&temp, Some(&root), SOCKET_FIXTURE_RESERVE),
+            Some(cell)
+        );
+
+        let cell = PathBuf::from("/home/cairn-exec/.cairn-exec/tmp/ca1944e4256b");
+        let root = cell.join("cairn-rust-tests-nx-iUh6Am");
+        let temp = root.join("tmp");
+        assert_eq!(
+            socket_fixture_base_within(&temp, Some(&root), SOCKET_FIXTURE_RESERVE),
+            Some(temp.clone())
+        );
+        assert_eq!(
+            socket_fixture_base_within(&temp, Some(&root), 37),
+            Some(cell),
+            "a fixture that nests deeper climbs where a shallow one need not"
+        );
 
         let short_root = PathBuf::from("/tmp/seal");
         let short_temp = short_root.join("tmp");
         assert_eq!(
-            socket_fixture_base_within(&short_temp, Some(&short_root)),
+            socket_fixture_base_within(&short_temp, Some(&short_root), SOCKET_FIXTURE_RESERVE),
             Some(short_temp.clone()),
             "a temp directory with room is used as is"
         );
@@ -365,12 +391,16 @@ mod tests {
             .join("cairn-cell-tmp-ab6d7cde-b8c6-4ddc-a94f-857104dfea05");
         let deep_root = deep_cell.join("cairn-rust-tests-nextest-AbC123");
         assert_eq!(
-            socket_fixture_base_within(&deep_root.join("tmp"), Some(&deep_root)),
+            socket_fixture_base_within(
+                &deep_root.join("tmp"),
+                Some(&deep_root),
+                SOCKET_FIXTURE_RESERVE
+            ),
             None,
             "a seal base with no room is refused, not escaped"
         );
         assert_eq!(
-            socket_fixture_base_within(&deep_root.join("tmp"), None),
+            socket_fixture_base_within(&deep_root.join("tmp"), None, SOCKET_FIXTURE_RESERVE),
             None,
             "without a seal only the temp directory itself is known writable"
         );
