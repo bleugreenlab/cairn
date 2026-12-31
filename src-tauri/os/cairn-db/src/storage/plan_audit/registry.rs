@@ -237,6 +237,16 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         IMMUTABLE,
     ),
     trigger(
+        "operator_recovery_events_no_update",
+        "operator_recovery_events",
+        IMMUTABLE,
+    ),
+    trigger(
+        "operator_recovery_events_no_delete",
+        "operator_recovery_events",
+        IMMUTABLE,
+    ),
+    trigger(
         "secret_store_escrow_events_no_update",
         "secret_store_escrow_events",
         IMMUTABLE,

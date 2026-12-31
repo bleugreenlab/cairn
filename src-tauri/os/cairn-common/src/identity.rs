@@ -399,6 +399,7 @@ pub enum AppearanceTransport {
     Ingress,
     ServedApi,
     StandingServiceRelay,
+    HostRoot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +562,12 @@ pub const MAC_KEY_CREDENTIAL_REF_PREFIX: &str = "mac-key:";
 
 const MAC_KEY_RECORD_PREFIX: &str = "mk";
 
+// WHY: root on the orchestrator's machine, read from the kernel. It has no verification level, so it
+// satisfies no operator floor: it can recover access and approve nothing.
+pub const HOST_ROOT_ISSUER: &str = "linux_peer_credentials";
+
+pub const HOST_ROOT_SUBJECT: &str = "uid:0";
+
 pub const REMOTE_CLIENT_ISSUER: &str = "cairn-remote-gui";
 
 pub const DEVICE_HOLDER_PROOF_STRENGTH: &str = "device_holder_proof";
@@ -641,6 +648,7 @@ pub enum VerificationMethod {
     DeviceOwnerAuthentication,
     Fido2SecurityKeyUserPresence,
     MacSecureEnclaveUserPresence,
+    HostRoot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -720,7 +728,8 @@ impl VerificationMethod {
             Self::ChannelAllowlist
             | Self::NodeSession
             | Self::SourceCredential
-            | Self::ApiClientCredential => return None,
+            | Self::ApiClientCredential
+            | Self::HostRoot => return None,
         }
         Some(properties)
     }
@@ -1100,6 +1109,7 @@ fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
         | VerificationMethod::NodeSession
         | VerificationMethod::SourceCredential
         | VerificationMethod::ApiClientCredential
+        | VerificationMethod::HostRoot
         | VerificationMethod::DeviceOwnerAuthentication => None,
     }
 }
@@ -1251,6 +1261,20 @@ impl VerificationRecord {
         )
     }
 
+    pub fn host_root(verified_at: i64) -> Result<Self, IdentityValidationError> {
+        Self::new(
+            VerificationMethod::HostRoot,
+            VerificationStatus::Verified,
+            Some(HOST_ROOT_ISSUER.to_string()),
+            Some(HOST_ROOT_SUBJECT.to_string()),
+            None,
+            None,
+            VerificationStrength::new("kernel_reported_uid")?,
+            verified_at,
+            Vec::new(),
+        )
+    }
+
     pub fn security_key_user_presence(
         session: String,
         credential_ref: CredentialRef,
@@ -1388,6 +1412,12 @@ impl VerificationRecord {
                         && session.is_none()
                         && credential_ref.is_some()
                 }
+                VerificationMethod::HostRoot => {
+                    issuer.as_deref() == Some(HOST_ROOT_ISSUER)
+                        && subject.as_deref() == Some(HOST_ROOT_SUBJECT)
+                        && session.is_none()
+                        && credential_ref.is_none()
+                }
                 VerificationMethod::DeviceOwnerAuthentication => {
                     issuer.as_deref() == Some(DEVICE_OWNER_AUTHENTICATION_ISSUER)
                         && subject.is_none()
@@ -1499,6 +1529,7 @@ impl VerificationRecord {
             | VerificationMethod::NodeSession
             | VerificationMethod::SourceCredential
             | VerificationMethod::ApiClientCredential
+            | VerificationMethod::HostRoot
             | VerificationMethod::DeviceOwnerAuthentication => SignedAct::Unsigned,
         }
     }
@@ -1718,6 +1749,34 @@ pub fn validate_delegation_chain(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod host_root_tests {
+    use super::*;
+
+    #[test]
+    fn host_root_satisfies_no_floor_and_is_never_operator_verification() {
+        let principal = PrincipalRef::Machine {
+            device_id: "box".into(),
+        };
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::HostRoot,
+            Address::None,
+            VerificationRecord::host_root(1).unwrap(),
+            1,
+            None,
+        )
+        .unwrap();
+        let appearance = AppearanceSnapshot::new(principal, evidence, vec![], None).unwrap();
+        assert_eq!(VerificationMethod::HostRoot.level(), None);
+        assert!(!appearance.carries_operator_verification());
+        let stored = serde_json::to_string(&appearance).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AppearanceSnapshot>(&stored).unwrap(),
+            appearance
+        );
+    }
 }
 
 #[cfg(test)]

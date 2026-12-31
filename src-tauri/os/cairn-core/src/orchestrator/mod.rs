@@ -2748,6 +2748,7 @@ impl Orchestrator {
             let orch = self.clone();
             cairn_common::task::spawn(async move {
                 crate::security::mac_key_notices::refresh(&orch).await;
+                crate::security::operator_recovery::refresh_notices(&orch).await;
             });
         }
         if let Err(error) = self.upstream().start(self) {

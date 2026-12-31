@@ -46,23 +46,27 @@ pub struct ExecutorIndicators {
     pub running: bool,
 }
 
+fn shown(path: &str) -> String {
+    path.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PATH_SHOWN)
+        .collect()
+}
+
 impl ExecutorIndicators {
+    // WHY: a state directory alone is not counted. A machine that Cairn moved off keeps one, and it
+    // shows only that an executor ran there before.
     pub fn describe(&self) -> Option<String> {
-        let shown = |path: &String| -> String {
-            path.chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_PATH_SHOWN)
-                .collect()
-        };
         if self.running {
             return Some("a Cairn executor is running on it".into());
         }
-        if let Some(path) = &self.installed {
-            return Some(format!("a Cairn executor is installed at {}", shown(path)));
-        }
-        self.state_dir
+        self.installed
             .as_ref()
-            .map(|path| format!("it has a Cairn executor state directory at {}", shown(path)))
+            .map(|path| format!("a Cairn executor is installed at {}", shown(path)))
+    }
+
+    pub fn leftover(&self) -> Option<String> {
+        self.state_dir.as_deref().map(shown)
     }
 }
 

@@ -467,6 +467,8 @@ pub struct RemoteClientEnrollmentIntent {
     pub host_identifiers: Vec<String>,
     #[serde(default)]
     pub cutover: bool,
+    #[serde(default)]
+    pub ran_executor: bool,
     #[serde(skip)]
     pub minted_on: Option<String>,
 }
@@ -483,7 +485,7 @@ impl RemoteClientEnrollmentIntent {
             .map_err(|refusal| format!("{} cannot be enrolled: {refusal}", self.display_name))
     }
 
-    fn host_facts(&self) -> Result<HostFacts, String> {
+    pub(super) fn host_facts(&self) -> Result<HostFacts, String> {
         use cairn_core_base::account::executor_host::{host_identifier, host_key_fingerprint};
         if self.host_key_fingerprints.len() > MAX_HOST_FACTS
             || self.host_identifiers.len() > MAX_HOST_FACTS
@@ -587,6 +589,7 @@ impl RemoteClientEnrollmentIntent {
                 host_key_fingerprints: host_keys.as_deref(),
                 host_identifiers: host_identifiers.as_deref(),
                 reserved_by_machine,
+                ran_executor: self.ran_executor,
             },
             Audience {
                 installation_id: scope.installation_id(),
@@ -598,7 +601,7 @@ impl RemoteClientEnrollmentIntent {
                 expires_at_ms: u64::try_from(expires).map_err(|error| error.to_string())?,
             },
             &format!(
-                "{} {} (key SHA-256: {key}, {}, host keys: {}, host: {}, expires at Unix time {expiry})",
+                "{} {} (key SHA-256: {key}, {}, host keys: {}, host: {}{}, expires at Unix time {expiry})",
                 if self.cutover {
                     "Reserve access for when Cairn moves off this machine: remote GUI device"
                 } else {
@@ -611,6 +614,11 @@ impl RemoteClientEnrollmentIntent {
                 },
                 host_keys.as_deref().unwrap_or("not readable"),
                 host_identifiers.as_deref().unwrap_or_default(),
+                if self.ran_executor {
+                    ", ran a Cairn executor before"
+                } else {
+                    ""
+                },
             ),
         )
         .map_err(|error| error.to_string())
@@ -1182,6 +1190,7 @@ mod remote_client_intent_tests {
             host_key_fingerprints: keys.iter().map(|key| (*key).into()).collect(),
             host_identifiers: identifiers.iter().map(|id| (*id).into()).collect(),
             cutover: false,
+            ran_executor: false,
             minted_on: None,
         }
     }
@@ -1207,6 +1216,13 @@ mod remote_client_intent_tests {
         for fact in ["SHA256:abc", MACHINE, "tablet.local"] {
             assert!(shown.contains(fact), "{shown}");
         }
+        assert!(!shown.contains("executor"), "{shown}");
+        let former = RemoteClientEnrollmentIntent {
+            ran_executor: true,
+            ..intent(&[], &[MACHINE])
+        };
+        let shown = summary(&former).unwrap();
+        assert!(shown.contains("ran a Cairn executor before"), "{shown}");
         let many = vec!["tablet"; 17];
         let long = format!("{}.local", "a".repeat(1100));
         for (keys, identifiers) in [

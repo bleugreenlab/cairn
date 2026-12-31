@@ -63,7 +63,7 @@ string fields are displayed.
 | `storage.backup.destination.retarget` | `destination`, `from`, `to` |
 | `storage.backup.destination.reduce` | `destination`, `from`, `to` |
 | `storage.backup.destination.remove` | `destination`, `from`, `to` |
-| `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers`, optional `reserved_by_machine` |
+| `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers`, optional `reserved_by_machine`, `ran_executor` |
 | `installation.move` | `move_id`, `direction` (`outbound` or `return`), `target_name`, `target_home`, `source_machine`, `source_home`, `offer_fingerprint`, `recipient_key_fingerprint`, `gui_certificate_pin`, `ssh_host_key_fingerprints` (comma-separated), `release_by_ms` (integer), `snapshot_id`, `manifest_sha256` |
 
 The runner encodes a `remote_client.enroll` act only when `host_identifiers`

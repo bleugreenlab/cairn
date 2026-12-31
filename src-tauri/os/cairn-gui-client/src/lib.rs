@@ -1,3 +1,5 @@
+#[cfg(feature = "bridge")]
+pub mod approval;
 mod bootstrap;
 #[cfg(feature = "bridge")]
 pub mod bridge;
@@ -21,7 +23,7 @@ pub use client::{DeviceInfo, GuiClient, GuiSocket, InvokeResponse, Rotation};
 pub use dial::{BoxedIo, GuiDialer, GuiIo, RunnerIdentity, TailnetTcp};
 pub use error::{Error, Offline};
 pub use fsutil::write_atomic_private;
-pub use host::host_report;
+pub use host::{colocated_executor, host_report, host_report_counting};
 pub use key::{create_key, DeviceKey, HostKeys, KeyBacking, KeyError, KeyLoader, KeyMaterial};
 #[cfg(feature = "bridge")]
 pub use session::{BridgeSession, Endpoint};

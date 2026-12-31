@@ -1188,6 +1188,9 @@ impl AnswerSurface {
             AppearanceTransport::StandingServiceRelay => {
                 Err("a standing service callback never answers a permission".to_string())
             }
+            AppearanceTransport::HostRoot => {
+                Err("root on the orchestrator's machine never answers a permission".to_string())
+            }
             AppearanceTransport::ServedApi => {
                 Err("a served-API request never answers a permission".to_string())
             }

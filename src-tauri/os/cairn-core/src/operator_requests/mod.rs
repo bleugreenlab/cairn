@@ -14,7 +14,7 @@ pub mod operator_origin;
 pub mod project_preferences;
 pub mod registry;
 pub mod remote;
-pub use remote::{remote_project_for_approval, remote_project_for_request};
+pub use remote::remote_project_for_request;
 #[doc(hidden)]
 pub mod republish;
 pub mod resolution;

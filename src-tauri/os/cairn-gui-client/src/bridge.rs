@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::approval::Approvals;
 use crate::{ActiveBundle, Error, GuiClient, GuiSocket, InvokeResponse};
 use async_trait::async_trait;
 use axum::body::Body;
@@ -17,7 +18,7 @@ use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use cairn_common::operator_floor::REMOTE_CLIENT_COMMANDS;
+use cairn_common::operator_floor::{page_approvals, REMOTE_CLIENT_COMMANDS};
 use cairn_common::preview_shell;
 use cairn_common::remote_gui::DeviceStatus;
 use futures::{SinkExt, StreamExt};
@@ -41,6 +42,7 @@ const CODE_PREFIX: &str = "open-";
 #[async_trait]
 pub trait Upstream: Send + Sync {
     async fn invoke(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error>;
+    async fn ask(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error>;
     async fn events(&self, resume: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error>;
 }
 
@@ -78,6 +80,10 @@ impl Upstream for GuiClient {
         GuiClient::invoke(self, command, args).await
     }
 
+    async fn ask(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error> {
+        GuiClient::ask(self, command, args).await
+    }
+
     async fn events(&self, resume: Option<&str>) -> Result<Box<dyn UpstreamEvents>, Error> {
         let socket = GuiClient::events(self, resume).await?;
         Ok(Box::new(SocketEvents(socket)))
@@ -89,6 +95,10 @@ pub struct Dead;
 #[async_trait]
 impl Upstream for Dead {
     async fn invoke(&self, _: &str, _: &Value) -> Result<InvokeResponse, Error> {
+        Err(Error::DeviceKeyChanged)
+    }
+
+    async fn ask(&self, _: &str, _: &Value) -> Result<InvokeResponse, Error> {
         Err(Error::DeviceKeyChanged)
     }
 
@@ -211,6 +221,7 @@ pub struct Device {
 
 pub struct Config {
     pub upstream: Arc<dyn Upstream>,
+    pub approvals: Option<Arc<Approvals>>,
     pub device: Device,
     pub bundle: Option<ActiveBundle>,
     pub link: LinkReport,
@@ -267,6 +278,7 @@ struct Inner {
     cookie_name: String,
     code_ttl: Duration,
     upstream: Arc<dyn Upstream>,
+    approvals: Option<Arc<Approvals>>,
     device: Device,
     bundle: RwLock<Option<ActiveBundle>>,
     link: RwLock<LinkReport>,
@@ -513,6 +525,7 @@ impl Bridge {
             cookie_name: format!("cairn_gui_{port}"),
             code_ttl: config.code_ttl,
             upstream: config.upstream,
+            approvals: config.approvals,
             device: config.device,
             bundle: RwLock::new(config.bundle),
             link: RwLock::new(config.link),
@@ -698,6 +711,7 @@ async fn session(State(inner): State<Arc<Inner>>, request: Request) -> Response 
     let commands: Vec<&str> = REMOTE_CLIENT_COMMANDS
         .iter()
         .map(|(name, ..)| *name)
+        .chain(inner.approvals.iter().flat_map(|_| page_approvals()))
         .collect();
     let mut body = json!({
         "mode": "remoteGui",
@@ -751,7 +765,11 @@ async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     let Ok(call) = serde_json::from_slice::<Call>(&bytes) else {
         return refusal(StatusCode::BAD_REQUEST, "expected {command, args}");
     };
-    if !command_allowed(&call.command) {
+    let approvals = inner
+        .approvals
+        .as_ref()
+        .filter(|_| page_approvals().any(|name| name == call.command));
+    if approvals.is_none() && !command_allowed(&call.command) {
         return refusal(
             StatusCode::FORBIDDEN,
             &format!("{} is not available from a remote GUI", call.command),
@@ -762,7 +780,11 @@ async fn invoke(State(inner): State<Arc<Inner>>, request: Request) -> Response {
     } else {
         call.args
     };
-    match inner.upstream.invoke(&call.command, &args).await {
+    let reply = match approvals {
+        Some(approvals) => approvals.run(&call.command, args).await,
+        None => inner.upstream.invoke(&call.command, &args).await,
+    };
+    match reply {
         Ok(reply) => {
             inner.set_link(LinkReport::connected());
             let mut response = Response::new(Body::from(reply.body));
@@ -1002,6 +1024,7 @@ async fn assets(State(inner): State<Arc<Inner>>, uri: Uri, headers: HeaderMap) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::{Approver, Decision, Prompt};
     use crate::BundleCache;
     use axum::body::Bytes;
     use cairn_common::remote_gui::{
@@ -1042,6 +1065,10 @@ mod tests {
 
     #[async_trait]
     impl Upstream for Fake {
+        async fn ask(&self, command: &str, args: &Value) -> Result<InvokeResponse, Error> {
+            self.invoke(command, args).await
+        }
+
         async fn invoke(&self, command: &str, _: &Value) -> Result<InvokeResponse, Error> {
             self.invoked.lock().unwrap().push(command.to_owned());
             Ok(InvokeResponse {
@@ -1130,10 +1157,25 @@ mod tests {
     }
 
     async fn rig_with(upstream: Option<Arc<dyn Upstream>>, ttl: Duration) -> Rig {
+        rig_signing(upstream, None, ttl).await
+    }
+
+    async fn rig_signing(
+        upstream: Option<Arc<dyn Upstream>>,
+        approver: Option<Arc<dyn Approver>>,
+        ttl: Duration,
+    ) -> Rig {
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
         let (bridge, listener) = Bridge::bind(Config {
             upstream: upstream.unwrap_or_else(|| fake.clone()),
+            approvals: approver.map(|approver| {
+                Arc::new(Approvals::new(
+                    fake.clone(),
+                    approver,
+                    "enrollment-1".into(),
+                ))
+            }),
             device: Device {
                 display_name: "tablet".into(),
                 enrollment_id: "enrollment-1".into(),
@@ -1576,6 +1618,48 @@ mod tests {
         );
         assert_eq!(rig.post(&cookie, Some(&csrf), &huge).await.status, 413);
         assert!(rig.fake.invoked.lock().unwrap().is_empty());
+    }
+
+    struct Nobody;
+
+    #[async_trait]
+    impl Approver for Nobody {
+        async fn decide(&self, _: Prompt) -> Decision {
+            Decision::Cancelled
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_reaches_acts_to_sign_only_through_a_native_signer_and_never_its_steps() {
+        for (approver, dialed) in [
+            (None, vec![]),
+            (
+                Some(Arc::new(Nobody) as Arc<dyn Approver>),
+                vec!["operator_act_describe"],
+            ),
+        ] {
+            let signs = approver.is_some();
+            let rig = rig_signing(None, approver, CODE_TTL).await;
+            let (cookie, csrf) = rig.login().await;
+            for command in [
+                "operator_act_key_prepare",
+                "security_key_ceremony_status",
+                "remote_client_enroll",
+                "mac_key_remove",
+                "storage_backup_save",
+                "set_fence_command_accepted",
+            ] {
+                let body = json!({"command": command, "args": {}}).to_string();
+                let reply = rig.post(&cookie, Some(&csrf), &body).await;
+                assert_eq!(reply.status, 403, "{command}");
+            }
+            assert_eq!(*rig.fake.invoked.lock().unwrap(), dialed);
+            let session = rig
+                .send("GET", "/_cairn/session", &[("Cookie", &cookie)], "")
+                .await;
+            assert_eq!(session.body.contains("set_fence_command_accepted"), signs);
+            assert!(!session.body.contains("operator_act_key_prepare"));
+        }
     }
 
     #[tokio::test]

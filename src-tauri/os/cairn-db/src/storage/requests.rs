@@ -378,7 +378,8 @@ pub async fn list_project_requests(
                     AND NOT EXISTS(
                         SELECT 1 FROM request_cohort_members cm JOIN request_requesters x ON x.request_id=cm.request_id
                          WHERE cm.cohort_id=c.id
-                           AND (substr(x.origin_uri,1,length(?4))<>?4 COLLATE NOCASE
+                           AND ((substr(x.origin_uri,1,length(?4))<>?4 COLLATE NOCASE
+                                 AND substr(x.origin_uri,1,17)<>'cairn://requests/')
                              OR COALESCE(substr(x.owner_uri,1,length(?4)),'')<>?4 COLLATE NOCASE))
                   GROUP BY r.cohort_id ORDER BY MAX(r.updated_at) DESC,r.cohort_id LIMIT ?5 OFFSET ?6",
                 params![workspace, filter.status.map(|s| s.as_str().to_owned()),

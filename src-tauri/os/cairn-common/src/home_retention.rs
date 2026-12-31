@@ -1035,6 +1035,12 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Singleton("the listener certificate"),
     ),
     dir(
+        "run",
+        "cairn-orch root_socket::bind",
+        "identity",
+        Singleton("the socket that takes acts from root on this machine, replaced at each start"),
+    ),
+    dir(
         "external-gui-tls",
         "cairn-transport listener_identity::ensure_gui_identity, one identity per \
          CAIRN_EXTERNAL_GUI_TLS_GENERATION",

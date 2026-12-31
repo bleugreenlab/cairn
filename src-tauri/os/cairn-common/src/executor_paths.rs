@@ -361,6 +361,10 @@ pub fn machine_authority_dir(home: &Path) -> PathBuf {
     home.join(BUILD_SLOTS_DIR).join(AUTHORITY_DIR)
 }
 
+pub fn colocated_owner_path(home: &Path) -> PathBuf {
+    machine_authority_dir(home).join("colocated-executor-owner.json")
+}
+
 pub const BUILD_ROOT_LIFECYCLE_FILE: &str = "build-root-lifecycle.json";
 
 pub fn build_root_lifecycle_path(home: &Path) -> PathBuf {

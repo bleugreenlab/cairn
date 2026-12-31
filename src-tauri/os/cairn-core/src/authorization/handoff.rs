@@ -639,6 +639,7 @@ pub fn answerer_label(
         AppearanceTransport::RemoteClient => "operator via an enrolled device".to_string(),
         AppearanceTransport::Ingress
         | AppearanceTransport::ServedApi
-        | AppearanceTransport::StandingServiceRelay => "an unrecognized answerer".to_string(),
+        | AppearanceTransport::StandingServiceRelay
+        | AppearanceTransport::HostRoot => "an unrecognized answerer".to_string(),
     }
 }

@@ -2344,7 +2344,9 @@ extraInputs:
   - src-tauri/os/cairn-core/src/runs/batches/settlement.rs
   rust:cairn-orch:
   # remote_provision/node.rs embeds the node script; build.rs embeds what it reads.
+  # operator_recover.rs embeds the host isolation check.
   - scripts/provision-node-linux.sh
+  - scripts/check-runner-isolation.sh
   - scripts/lib/cairn-tool
   - scripts/lib/fence-violation-stream.sudoers-command
   - scripts/lib/nix-releases.json

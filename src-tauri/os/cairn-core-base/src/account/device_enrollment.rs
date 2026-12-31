@@ -1347,8 +1347,9 @@ mod tests {
         .unwrap();
     }
 
-    async fn redeem_reservation(
+    async fn redeem_from_laptop(
         db: &LocalDb,
+        grant: &str,
         here: Option<&str>,
         executor: ExecutorIndicators,
     ) -> remote_client::Redemption {
@@ -1366,7 +1367,7 @@ mod tests {
         remote_client::redeem_verified_grant(
             db,
             "runner",
-            "reservation",
+            grant,
             device,
             &ExecutorHosts::default(),
             here,
@@ -1381,46 +1382,49 @@ mod tests {
         reserve(&db, "reservation", "LAPTOP-UUID").await;
         for here in [Some("laptop-uuid"), None] {
             assert_eq!(
-                redeem_reservation(&db, here, Default::default()).await,
+                redeem_from_laptop(&db, "reservation", here, Default::default()).await,
                 remote_client::Redemption::Reserved,
                 "no host fact matches, so only the minting machine can refuse this"
             );
             assert!(grant_is_unspent(&db, "reservation").await);
         }
         assert!(matches!(
-            redeem_reservation(&db, Some("box-uuid"), Default::default()).await,
+            redeem_from_laptop(&db, "reservation", Some("box-uuid"), Default::default()).await,
             remote_client::Redemption::Enrolled { .. }
         ));
     }
 
     #[tokio::test]
-    async fn a_reservation_excuses_a_leftover_state_directory_but_not_a_working_executor() {
+    async fn a_leftover_state_directory_is_excused_but_never_a_working_executor() {
         let db = db().await;
         reserve(&db, "reservation", "old-host").await;
+        remote_grant(&db, "ordinary", "os_backed", "laptop").await;
         let leftover = ExecutorIndicators {
             state_dir: Some("/Users/me/.cairn-exec".into()),
             ..Default::default()
         };
-        for working in [
-            ExecutorIndicators {
-                running: true,
-                ..leftover.clone()
-            },
-            ExecutorIndicators {
-                installed: Some("/usr/local/bin/cairn-exec".into()),
-                ..leftover.clone()
-            },
-        ] {
+        for grant in ["reservation", "ordinary"] {
+            for working in [
+                ExecutorIndicators {
+                    running: true,
+                    ..leftover.clone()
+                },
+                ExecutorIndicators {
+                    installed: Some("/usr/local/bin/cairn-exec".into()),
+                    ..leftover.clone()
+                },
+            ] {
+                assert!(matches!(
+                    redeem_from_laptop(&db, grant, Some("box"), working).await,
+                    remote_client::Redemption::Host(HostRefusal::ExecutorHost(_))
+                ));
+                assert!(grant_is_unspent(&db, grant).await);
+            }
             assert!(matches!(
-                redeem_reservation(&db, Some("box"), working).await,
-                remote_client::Redemption::Host(HostRefusal::ExecutorHost(_))
+                redeem_from_laptop(&db, grant, Some("box"), leftover.clone()).await,
+                remote_client::Redemption::Enrolled { .. }
             ));
-            assert!(grant_is_unspent(&db, "reservation").await);
         }
-        assert!(matches!(
-            redeem_reservation(&db, Some("box"), leftover).await,
-            remote_client::Redemption::Enrolled { .. }
-        ));
     }
 
     #[tokio::test]

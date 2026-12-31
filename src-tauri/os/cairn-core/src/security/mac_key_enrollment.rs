@@ -20,6 +20,7 @@ use cairn_db::storage::{DbError, LocalDb};
 use sha2::{Digest, Sha256};
 
 use super::local_verification::{self, CarveOut};
+use super::operator_recovery;
 use super::security_keys::{is_timestamp, remote_ceremony, require_device_owner};
 
 const ENROLLMENT_DOMAIN: &[u8] = b"cairn.mac_key.enrollment.v1\0";
@@ -135,6 +136,63 @@ pub async fn prepare_at(
         );
     };
     let remote = remote_ceremony(appearance);
+    let admission = if vouched {
+        Admission::Vouched
+    } else {
+        Admission::DeviceOwner
+    };
+    issue(
+        db, scope, label, admission, principal, appearance, remote, now,
+    )
+    .await
+}
+
+pub(super) async fn prepare_permitted(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    label: &str,
+    enrollment_id: &str,
+) -> Result<Challenge, String> {
+    let label = SecurityKeyLabel::new(label)
+        .map_err(|_| "A key label must be 1 to 64 printable characters".to_string())?;
+    let now = now_ms();
+    let permit = operator_recovery::permit(db, scope, enrollment_id, now).await?;
+    let remote = Some(ceremonies::RemoteBinding {
+        enrollment_id: enrollment_id.to_string(),
+        text: None,
+    });
+    issue(
+        db,
+        scope,
+        label,
+        Admission::Permitted,
+        permit.principal(),
+        &permit,
+        remote,
+        now,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Vouched,
+    DeviceOwner,
+    Permitted,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn issue(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    label: SecurityKeyLabel,
+    admission: Admission,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    remote: Option<ceremonies::RemoteBinding>,
+    now: i64,
+) -> Result<Challenge, String> {
+    let vouched = admission != Admission::DeviceOwner;
     let id = SecurityKeyId::mint_mac();
     let record = id
         .mac_record_id()
@@ -276,8 +334,10 @@ async fn finish_inner(
         created_at_ms: now,
     };
     let (scope, id, issued) = (scope.clone(), id.clone(), issued.clone());
+    let public_keys = enrollment.public_keys.fingerprint();
     db.exclusive(move |conn| {
         let (scope, id, issued, new) = (scope.clone(), id.clone(), issued.clone(), new.clone());
+        let public_keys = public_keys.clone();
         Box::pin(async move {
             let consumed =
                 ceremonies::consume_conn(conn, &scope, &id, CeremonyPurpose::MacKeyEnrollment, now)
@@ -292,7 +352,7 @@ async fn finish_inner(
                 principal,
                 appearance,
                 ..
-            } = consumed.context
+            } = consumed.context.clone()
             else {
                 return Err(DbError::internal("the enrollment ceremony changed"));
             };
@@ -305,6 +365,23 @@ async fn finish_inner(
                 )
                 .await?
                 .map_err(DbError::internal)?;
+            }
+            if appearance.evidence().verification.method() == VerificationMethod::HostRoot {
+                let enrollment = consumed
+                    .remote
+                    .as_ref()
+                    .map(|remote| remote.enrollment_id.clone())
+                    .ok_or_else(|| DbError::internal("the enrollment ceremony changed"))?;
+                operator_recovery::spend_permit_conn(
+                    conn,
+                    &scope,
+                    &enrollment,
+                    &public_keys,
+                    &principal,
+                    &appearance,
+                    now,
+                )
+                .await?;
             }
             match mac_keys::insert_active_conn(conn, &new, &principal, &appearance).await? {
                 MacEnrollment::Enrolled { key, event } => Ok(MacKeyEnrolled { key, event }),

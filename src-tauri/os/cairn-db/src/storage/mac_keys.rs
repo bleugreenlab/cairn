@@ -82,7 +82,10 @@ impl std::fmt::Debug for NewMacKey {
     }
 }
 
-const ENROLL_VOUCHED: &[VerificationMethod] = &[VerificationMethod::Fido2SecurityKeyUserPresence];
+const ENROLL_VOUCHED: &[VerificationMethod] = &[
+    VerificationMethod::Fido2SecurityKeyUserPresence,
+    VerificationMethod::HostRoot,
+];
 const ENROLL_UNVOUCHED: &[VerificationMethod] = &[VerificationMethod::DeviceOwnerAuthentication];
 const SIGNED: &[VerificationMethod] = &[
     VerificationMethod::MacSecureEnclaveUserPresence,

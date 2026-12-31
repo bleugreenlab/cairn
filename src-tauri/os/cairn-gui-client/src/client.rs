@@ -620,9 +620,30 @@ impl GuiClient {
         command: &str,
         args: &serde_json::Value,
     ) -> Result<InvokeResponse, Error> {
+        self.post_invoke(command, args, true).await
+    }
+
+    // WHY: an answer this process reads itself must arrive uncompressed.
+    pub async fn ask(
+        &self,
+        command: &str,
+        args: &serde_json::Value,
+    ) -> Result<InvokeResponse, Error> {
+        self.post_invoke(command, args, false).await
+    }
+
+    async fn post_invoke(
+        &self,
+        command: &str,
+        args: &serde_json::Value,
+        compressed: bool,
+    ) -> Result<InvokeResponse, Error> {
         let body = serde_json::to_vec(&serde_json::json!({"command": command, "args": args}))
             .map_err(|error| Error::Protocol(error.to_string()))?;
-        let spec = Spec::post(INVOKE, body).header("accept-encoding", "gzip");
+        let mut spec = Spec::post(INVOKE, body);
+        if compressed {
+            spec = spec.header("accept-encoding", "gzip");
+        }
         let reply = self.call(&spec, MAX_INVOKE_BODY).await?;
         Ok(InvokeResponse {
             status: reply.status.as_u16(),

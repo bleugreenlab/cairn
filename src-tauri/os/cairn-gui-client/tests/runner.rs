@@ -520,6 +520,7 @@ mod session {
                 runner,
                 display_name: "Laptop".into(),
                 staged_bundle: None,
+                approver: None,
             },
             DeviceStore::new(home.join("device")),
             BundleCache::new(home.join("bundles")),

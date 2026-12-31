@@ -87,14 +87,15 @@ pub async fn redeem_verified_grant(
         .exclusive(move |conn| {
             let (grant, runner, fingerprint) = (grant.clone(), runner.clone(), fingerprint.clone());
             let (id, credential_hash, key) = (id.clone(), credential_hash.clone(), key.clone());
-            let (executors, mut report) = (executors.clone(), report.clone());
+            let (executors, report) = (executors.clone(), report.clone());
             let here = here.clone();
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp();
                 let mut rows = conn
                     .query(
                         "SELECT remote_permitted_key_backing, remote_host_key_fingerprints,
-                                remote_host_identifiers, remote_reserved_by_machine
+                                remote_host_identifiers, remote_reserved_by_machine,
+                                remote_machine_id
                          FROM executor_enrollment_grants
                          WHERE token_hash=?1 AND device_kind='remote_client' AND runner_device_id=?2
                            AND consumed_at IS NULL AND expires_at>?3
@@ -110,6 +111,7 @@ pub async fn redeem_verified_grant(
                 };
                 let approved = HostFacts::from_stored(row.opt_text(1)?, row.opt_text(2)?);
                 let reserved_by = row.opt_text(3)?;
+                let confirmed_machine = row.opt_text(4)?;
                 drop(rows);
                 if let Some(minted_on) = reserved_by {
                     if here
@@ -118,8 +120,6 @@ pub async fn redeem_verified_grant(
                     {
                         return Ok(Redemption::Reserved);
                     }
-                    // WHY: the machine Cairn moved off keeps its executor's state directory.
-                    report.executor.state_dir = None;
                 }
                 if !permits(permitted, asserted) {
                     return Ok(Redemption::BackingBelowPermitted);
@@ -132,9 +132,12 @@ pub async fn redeem_verified_grant(
                 if let Err(refusal) = admit(&host, peer, &report.executor, &executors) {
                     return Ok(Redemption::Host(refusal));
                 }
-                if !host_identifier(&report.machine_id)
-                    .is_some_and(|machine| approved.identifiers.contains(&machine))
-                {
+                if !host_identifier(&report.machine_id).is_some_and(|machine| {
+                    match &confirmed_machine {
+                        Some(confirmed) => machine.eq_ignore_ascii_case(confirmed),
+                        None => approved.identifiers.contains(&machine),
+                    }
+                }) {
                     return Ok(Redemption::WrongMachine);
                 }
                 let (host_keys, host_identifiers) = host.to_stored();
@@ -144,10 +147,12 @@ pub async fn redeem_verified_grant(
                       credential_hash, enrolled_at, updated_at, expires_at, enrolling_principal,
                       remote_display_name, remote_public_key, remote_asserted_key_backing,
                       remote_enrollment_approval, remote_permitted_key_backing,
-                      remote_host_key_fingerprints, remote_host_identifiers, remote_peer_address)
+                      remote_host_key_fingerprints, remote_host_identifiers, remote_peer_address,
+                      remote_approval_key_fingerprint, remote_approval_permit_expires_at)
                      SELECT 'remote_client', ?1, ?1, runner_device_id, ?2, ?3, ?3, ?4,
                             enrolling_principal, remote_display_name, ?5, ?6, remote_enrollment_approval,
-                            remote_permitted_key_backing, ?9, ?10, ?8
+                            remote_permitted_key_backing, ?9, ?10, ?8, remote_approval_key_fingerprint,
+                            CASE WHEN remote_approval_key_fingerprint IS NULL THEN NULL ELSE expires_at END
                      FROM executor_enrollment_grants WHERE token_hash=?7",
                     params![
                         id.clone(),

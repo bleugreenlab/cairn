@@ -5,6 +5,7 @@ pub mod local_verification;
 pub mod mac_key_enrollment;
 pub mod mac_key_notices;
 pub mod mcp_oauth;
+pub mod operator_recovery;
 pub mod remediation;
 pub mod secret_store;
 pub mod secret_store_backup;

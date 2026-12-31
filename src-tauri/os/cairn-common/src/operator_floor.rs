@@ -111,6 +111,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Enrolling a key creates lasting authority: a security key vouches when one is active, otherwise the first-key carve-out admits a device-owner check and announces it",
     ),
     fixed(
+        "mac_key_prepare_recovery",
+        OperatorCredential,
+        Evidence::Any,
+        "Issues an enrollment ceremony only to the enrolled device that root's recovery permitted, for the one key it named",
+    ),
+    fixed(
         "mac_key_finish_enrollment",
         OperatorCredential,
         Evidence::Any,
@@ -1213,7 +1219,6 @@ pub enum RemoteClientScope {
     NotificationDismissals,
     ProjectRequestList,
     ProjectRequestId(&'static str),
-    ApprovedRequestId(&'static str),
     PostId,
     ReadResource,
     ProjectId(&'static str),
@@ -1249,6 +1254,14 @@ pub enum RemoteClientEffect {
     Read,
     ViewState,
     WriteRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPlace {
+    RemotePage,
+    ConnectionScreen,
+    NativeStep,
+    NoScreen(&'static str),
 }
 
 pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect)] = {
@@ -1422,45 +1435,113 @@ pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect
     ]
 };
 
-pub const REMOTE_APPROVAL_COMMANDS: &[(&str, RemoteClientScope)] = {
+pub const REMOTE_APPROVAL_COMMANDS: &[(&str, RemoteClientScope, ApprovalPlace)] = {
+    use ApprovalPlace::*;
     use RemoteClientScope::*;
 
     &[
-        ("operator_act_key_prepare", Installation),
-        ("operator_act_describe", Installation),
-        ("security_key_ceremony_cancel", Installation),
-        ("security_key_ceremony_status", Installation),
-        ("mac_key_status", Installation),
-        ("security_keys_list", Installation),
+        (
+            "get_fence_accepted_commands",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        (
+            "get_human_base_merge_policy",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        (
+            "list_approval_enrollments",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        ("operator_act_key_prepare", Installation, NativeStep),
+        ("operator_act_describe", Installation, NativeStep),
+        ("security_key_ceremony_cancel", Installation, NativeStep),
+        ("security_key_ceremony_status", Installation, NativeStep),
+        ("mac_key_status", Installation, ConnectionScreen),
+        ("security_keys_list", Installation, ConnectionScreen),
         (
             "accept_operator_request_key_prepare",
-            ApprovedRequestId("id"),
+            ProjectRequestId("id"),
+            NativeStep,
         ),
-        ("accept_operator_request", ApprovedRequestId("id")),
-        ("supply_secret_slot_key_prepare", ApprovedRequestId("id")),
-        ("supply_secret_slot", ApprovedRequestId("id")),
-        ("respond_to_permission", PermissionId),
-        ("set_fence_command_accepted", ProjectId("projectId")),
-        ("update_execution_agent", ExecutionId),
-        ("operator_settings_save", AgentDefinition),
-        ("set_conversation_agent_text", Installation),
-        ("set_human_base_merge_policy", ProjectId("projectId")),
-        ("mint_capacity_grant", Installation),
-        ("storage_backup_save", Installation),
-        ("remote_client_enroll", Installation),
-        ("remote_client_list", Installation),
-        ("remote_client_revoke", Installation),
-        ("security_keys_prepare_enrollment", Installation),
-        ("security_keys_stage_registration", Installation),
-        ("security_keys_finish_enrollment", Installation),
-        ("security_keys_cancel_enrollment", Installation),
-        ("security_keys_revoke", Installation),
-        ("mac_key_prepare_enrollment", Installation),
-        ("mac_key_finish_enrollment", Installation),
-        ("mac_key_remove", Installation),
-        ("mac_key_cancel_forced_removal", Installation),
+        (
+            "accept_operator_request",
+            ProjectRequestId("id"),
+            RemotePage,
+        ),
+        (
+            "supply_secret_slot_key_prepare",
+            ProjectRequestId("id"),
+            NativeStep,
+        ),
+        ("supply_secret_slot", ProjectRequestId("id"), RemotePage),
+        ("respond_to_permission", PermissionId, RemotePage),
+        (
+            "set_fence_command_accepted",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        ("update_execution_agent", ExecutionId, RemotePage),
+        (
+            "operator_settings_save",
+            AgentDefinition,
+            NoScreen(AGENT_DEFINITIONS),
+        ),
+        (
+            "set_conversation_agent_text",
+            Installation,
+            NoScreen(NO_SCREEN_ANYWHERE),
+        ),
+        (
+            "set_human_base_merge_policy",
+            ProjectId("projectId"),
+            RemotePage,
+        ),
+        ("mint_capacity_grant", Installation, RemotePage),
+        ("storage_backup_save", Installation, NoScreen(BACKUPS)),
+        ("remote_client_enroll", Installation, ConnectionScreen),
+        ("remote_client_list", Installation, ConnectionScreen),
+        ("remote_client_revoke", Installation, ConnectionScreen),
+        (
+            "security_keys_prepare_enrollment",
+            Installation,
+            ConnectionScreen,
+        ),
+        (
+            "security_keys_stage_registration",
+            Installation,
+            ConnectionScreen,
+        ),
+        (
+            "security_keys_finish_enrollment",
+            Installation,
+            ConnectionScreen,
+        ),
+        (
+            "security_keys_cancel_enrollment",
+            Installation,
+            ConnectionScreen,
+        ),
+        ("security_keys_revoke", Installation, ConnectionScreen),
+        ("mac_key_prepare_enrollment", Installation, ConnectionScreen),
+        ("mac_key_prepare_recovery", Installation, ConnectionScreen),
+        ("mac_key_finish_enrollment", Installation, ConnectionScreen),
+        ("mac_key_remove", Installation, ConnectionScreen),
+        (
+            "mac_key_cancel_forced_removal",
+            Installation,
+            ConnectionScreen,
+        ),
     ]
 };
+
+const AGENT_DEFINITIONS: &str =
+    "changing a saved agent's fence needs its whole definition, which devices do not read; widen it for one execution instead";
+const BACKUPS: &str =
+    "backup settings are not shown on devices; ask an agent to draft the Storage change and approve its card";
+const NO_SCREEN_ANYWHERE: &str = "no screen offers it anywhere";
 
 pub const REMOTE_APPROVAL_REFUSALS: &[(&str, &str)] = &[
     (
@@ -1576,8 +1657,25 @@ pub const WITHHELD_COMMANDS: &[WithheldCommand] = {
 pub fn remote_approval_scope(command: &str) -> Option<RemoteClientScope> {
     REMOTE_APPROVAL_COMMANDS
         .iter()
-        .find(|(declared, _)| *declared == command)
-        .map(|(_, scope)| *scope)
+        .find(|(declared, _, _)| *declared == command)
+        .map(|(_, scope, _)| *scope)
+}
+
+pub fn native_client_may_ask(command: &str) -> bool {
+    REMOTE_APPROVAL_COMMANDS.iter().any(|(declared, _, place)| {
+        *declared == command
+            && matches!(
+                place,
+                ApprovalPlace::ConnectionScreen | ApprovalPlace::NativeStep
+            )
+    })
+}
+
+pub fn page_approvals() -> impl Iterator<Item = &'static str> {
+    REMOTE_APPROVAL_COMMANDS
+        .iter()
+        .filter(|(_, _, place)| *place == ApprovalPlace::RemotePage)
+        .map(|(command, _, _)| *command)
 }
 
 pub fn remote_approval_refusal(command: &str) -> Option<String> {
@@ -1781,7 +1879,7 @@ mod tests {
             .collect();
         let approved: std::collections::BTreeSet<_> = REMOTE_APPROVAL_COMMANDS
             .iter()
-            .map(|(command, _)| *command)
+            .map(|(command, _, _)| *command)
             .collect();
         let refused: std::collections::BTreeSet<_> = REMOTE_APPROVAL_REFUSALS
             .iter()

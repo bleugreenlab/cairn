@@ -343,8 +343,16 @@ mod tests {
             state_dir: Some("/home/dev/.cairn-exec\n".into()),
             ..Default::default()
         };
-        let refused = admit(&elsewhere, None, &leftover, &executors).unwrap_err();
-        assert!(refused.to_string().ends_with("at /home/dev/.cairn-exec"));
+        assert_eq!(admit(&elsewhere, None, &leftover, &executors), Ok(()));
+        assert_eq!(leftover.leftover().unwrap(), "/home/dev/.cairn-exec");
+        let installed = ExecutorIndicators {
+            installed: Some("/usr/local/bin/cairn-exec\n".into()),
+            ..leftover
+        };
+        let refused = admit(&elsewhere, None, &installed, &executors).unwrap_err();
+        assert!(refused
+            .to_string()
+            .ends_with("at /usr/local/bin/cairn-exec"));
     }
 
     #[test]

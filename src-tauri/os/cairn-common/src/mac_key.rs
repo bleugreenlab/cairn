@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::security_key::PublicKey;
 
@@ -36,6 +37,18 @@ pub fn p256_from_x963(bytes: &[u8]) -> Option<PublicKey> {
 pub struct PublicKeys {
     pub p256: Vec<u8>,
     pub mldsa65: Vec<u8>,
+}
+
+impl PublicKeys {
+    pub fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        for key in [&self.p256, &self.mldsa65] {
+            let len = u32::try_from(key.len()).expect("public keys are short");
+            hash.update(len.to_be_bytes());
+            hash.update(key);
+        }
+        format!("{:x}", hash.finalize())
+    }
 }
 
 impl std::fmt::Debug for PublicKeys {
@@ -105,6 +118,20 @@ mod tests {
         expected.extend_from_slice(b"skc_22");
         expected.extend_from_slice(&[0xab; 32]);
         assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn a_fingerprint_covers_both_keys_and_the_split_between_them() {
+        let print = |p256: &[u8], mldsa65: &[u8]| {
+            PublicKeys {
+                p256: p256.to_vec(),
+                mldsa65: mldsa65.to_vec(),
+            }
+            .fingerprint()
+        };
+        assert_eq!(print(b"ab", b"c").len(), 64);
+        assert_ne!(print(b"ab", b"c"), print(b"a", b"bc"));
+        assert_ne!(print(b"ab", b"c"), print(b"ab", b"d"));
     }
 
     #[test]

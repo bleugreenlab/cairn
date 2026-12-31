@@ -4,6 +4,7 @@ use cairn_common::remote_gui::DeviceStatus;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::approval::{Approvals, Approver};
 use crate::bridge::{Bridge, Config, Dead, Device, LinkReport, LinkState, Upstream, CODE_TTL};
 use crate::{
     ActiveBundle, BundleCache, DeviceStore, Error, GuiClient, KeyLoader, RunnerIdentity, TailnetTcp,
@@ -13,12 +14,14 @@ pub struct Endpoint {
     pub runner: RunnerIdentity,
     pub display_name: String,
     pub staged_bundle: Option<String>,
+    pub approver: Option<Arc<dyn Approver>>,
 }
 
 pub struct BridgeSession {
     client: Option<Arc<GuiClient>>,
     cache: BundleCache,
     bridge: Bridge,
+    approvals: Option<Arc<Approvals>>,
     maintenance: Mutex<()>,
     server: JoinHandle<std::io::Result<()>>,
 }
@@ -79,8 +82,16 @@ impl BridgeSession {
             Some(client) => client.clone(),
             None => Arc::new(Dead),
         };
+        let approvals = endpoint.approver.map(|approver| {
+            Arc::new(Approvals::new(
+                upstream.clone(),
+                approver,
+                enrolled.enrollment_id.clone(),
+            ))
+        });
         let (bridge, listener) = Bridge::bind(Config {
             upstream,
+            approvals: approvals.clone(),
             device: Device {
                 display_name: endpoint.display_name,
                 enrollment_id: enrolled.enrollment_id,
@@ -98,6 +109,7 @@ impl BridgeSession {
             client,
             cache,
             bridge,
+            approvals,
             maintenance: Mutex::new(()),
             server,
         })
@@ -105,6 +117,14 @@ impl BridgeSession {
 
     pub fn bridge(&self) -> &Bridge {
         &self.bridge
+    }
+
+    pub fn approvals(&self) -> Option<&Arc<Approvals>> {
+        self.approvals.as_ref()
+    }
+
+    pub fn client(&self) -> Option<&Arc<GuiClient>> {
+        self.client.as_ref()
     }
 
     pub async fn refresh(&self) {

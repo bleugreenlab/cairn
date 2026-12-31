@@ -6,6 +6,10 @@ use serde::Serialize;
 use crate::approvals_client::{ApprovalsClient, EnrollmentState};
 use cairn_core_base::storage::LocalDb;
 
+pub const NEEDS_REPOSITORY: &str =
+    "Phone approval of base merges needs the project to be a GitHub repository, \
+     because the phone is shown which repository it is merging into.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyRequest {
     Disable,
@@ -102,11 +106,7 @@ pub async fn set_policy(
             approval_enrollment_id,
         } => {
             if repository.is_none() {
-                return Err(
-                    "Phone approval of base merges needs the project to be a GitHub repository, \
-                     because the phone is shown which repository it is merging into."
-                        .to_string(),
-                );
+                return Err(NEEDS_REPOSITORY.to_string());
             }
             let client = client.ok_or_else(|| {
                 "Phone approval needs this runner to be registered with Cairn's cloud; it has \

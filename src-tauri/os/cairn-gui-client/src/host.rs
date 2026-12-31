@@ -84,13 +84,34 @@ fn executor_files(homes: &[PathBuf], path: &[PathBuf]) -> ExecutorIndicators {
     }
 }
 
+pub fn colocated_executor(home: &Path) -> Option<u32> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Owner {
+        pid: u32,
+        start_token: String,
+    }
+    let record = std::fs::read(cairn_common::executor_paths::colocated_owner_path(home)).ok()?;
+    let owner: Owner = serde_json::from_slice(&record).ok()?;
+    (cairn_common::process_identity::process_start_token(owner.pid)? == owner.start_token)
+        .then_some(owner.pid)
+}
+
 pub fn host_report() -> Result<HostReport, String> {
+    host_report_counting(|_| true, true)
+}
+
+pub fn host_report_counting(
+    running: impl Fn(u32) -> bool,
+    installed: bool,
+) -> Result<HostReport, String> {
     let machine_id = machine_id().filter(|id| is_machine_id(id)).ok_or(
         "this machine has no readable machine id, so its enrollment cannot be bound to it",
     )?;
     let path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
+    let files = executor_files(&homes(), &path);
     Ok(HostReport {
         machine_id,
         hostname: command_line("hostname", &[]),
@@ -103,8 +124,14 @@ pub fn host_report() -> Result<HostReport, String> {
         executor: ExecutorIndicators {
             running: EXECUTOR_NAMES
                 .iter()
-                .any(|name| command_line("pgrep", &["-x", name]).is_some()),
-            ..executor_files(&homes(), &path)
+                .filter_map(|name| command_line("pgrep", &["-x", name]))
+                .any(|pids| {
+                    pids.lines()
+                        .filter_map(|pid| pid.trim().parse().ok())
+                        .any(&running)
+                }),
+            installed: files.installed.filter(|_| installed),
+            state_dir: files.state_dir,
         },
     })
 }
@@ -141,13 +168,29 @@ mod tests {
         assert_eq!(nothing.describe(), None);
 
         let homes = [clean.clone(), dev.clone()];
-        let found = executor_files(&homes, &[]).describe().unwrap();
-        assert!(found.ends_with("dev/.cairn-executor"), "{found}");
+        let found = executor_files(&homes, &[]);
+        assert_eq!(found.describe(), None);
+        assert!(found.leftover().unwrap().ends_with("dev/.cairn-executor"));
 
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("cairn-exec"), "").unwrap();
         let found = executor_files(&homes, &[bin]).describe().unwrap();
         assert!(found.ends_with("bin/cairn-exec"), "{found}");
+    }
+
+    #[test]
+    fn a_home_names_its_own_executor_only_while_that_process_runs() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(colocated_executor(home.path()), None);
+        let record = cairn_common::executor_paths::colocated_owner_path(home.path());
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let pid = std::process::id();
+        let token = cairn_common::process_identity::process_start_token(pid).unwrap();
+        for (token, found) in [(token.as_str(), Some(pid)), ("earlier", None)] {
+            let owner = serde_json::json!({"pid": pid, "startToken": token, "nonce": "n"});
+            std::fs::write(&record, owner.to_string()).unwrap();
+            assert_eq!(colocated_executor(home.path()), found);
+        }
     }
 }
