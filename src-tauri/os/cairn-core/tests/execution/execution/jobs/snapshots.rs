@@ -573,6 +573,12 @@ mod host_snapshot_tests {
     #[tokio::test]
     async fn thread_run_resolves_its_fence_through_the_ordinary_walk() {
         let fx = fixture("host-snapshot-fence-walk.db").await;
+        let shipped = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packs/core/agents/thread.md"),
+        )
+        .unwrap();
+        fx.write_agent("thread", &shipped);
         seed_thread_session(&fx, None).await;
         fx.db
             .execute(
@@ -593,8 +599,196 @@ mod host_snapshot_tests {
 
         assert_eq!(
             cairn_core::authorization::fence::resolve_fence_policy(&fx.orch, Some("r")).await,
-            Some(Fence::Allow)
+            Some(Fence::Ask),
+            "a new thread takes the shipped definition's fence"
         );
+    }
+
+    async fn pin_existing_thread_fences(fx: &Fixture) {
+        let migration = cairn_core_base::storage::TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "pin_existing_thread_fences")
+            .expect("the migration is in the lineage");
+        fx.db.execute_batch(migration.sql()).await.unwrap();
+    }
+
+    async fn stored_snapshot(fx: &Fixture, execution_id: &str) -> String {
+        fx.db
+            .query_opt_text(
+                "SELECT snapshot FROM executions WHERE id = ?1",
+                params![execution_id],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn store_snapshot(fx: &Fixture, execution_id: &str, snapshot: &str) {
+        fx.db
+            .execute(
+                "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+                params![snapshot, execution_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_existing_thread_keeps_allow_and_still_follows_its_definition() {
+        for (name, edited_keys, stamped, audited, thread_status, expected) in [
+            (
+                "pin-tracked.db",
+                Some(serde_json::json!([])),
+                false,
+                false,
+                "active",
+                vec!["fence"],
+            ),
+            (
+                "pin-edited.db",
+                Some(serde_json::json!(["extras", "providerAccount"])),
+                false,
+                false,
+                "closed",
+                vec!["extras", "fence", "providerAccount"],
+            ),
+            (
+                "pin-legacy.db",
+                None,
+                false,
+                false,
+                "active",
+                vec!["extras", "fence", "providerAccount", "selection"],
+            ),
+            (
+                "pin-legacy-audited.db",
+                None,
+                true,
+                true,
+                "active",
+                vec![
+                    "description",
+                    "extras",
+                    "fence",
+                    "providerAccount",
+                    "selection",
+                ],
+            ),
+        ] {
+            let fx = fixture(name).await;
+            seed_thread_session(&fx, Some("sonnet")).await;
+            let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
+            let mut raw = serde_json::to_value(fx.snapshot(&execution_id).await).unwrap();
+            let agent = raw["agents"]["thread"].as_object_mut().unwrap();
+            assert_eq!(agent["fence"], "allow");
+            agent.insert(
+                "extras".into(),
+                serde_json::json!({"reasoningEffort": "high"}),
+            );
+            agent.insert(
+                "providerAccount".into(),
+                serde_json::json!({"account": "chosen-account"}),
+            );
+            agent.remove("editedKeys");
+            if let Some(keys) = &edited_keys {
+                agent.insert("editedKeys".into(), keys.clone());
+            }
+            if stamped {
+                agent.insert("editedAt".into(), 1.into());
+            }
+            store_snapshot(&fx, &execution_id, &raw.to_string()).await;
+            if audited {
+                fx.db.execute(
+                    "INSERT INTO execution_agent_edits (id, execution_id, agent_id, created_at, changed, before, after) VALUES ('edit', ?1, 'thread', 1, ?2, '{}', '{}')",
+                    params![execution_id.as_str(), r#"["description"]"#],
+                ).await.unwrap();
+            }
+            fx.db
+                .execute(
+                    "UPDATE threads SET status = ?1 WHERE id = 't'",
+                    params![thread_status],
+                )
+                .await
+                .unwrap();
+
+            pin_existing_thread_fences(&fx).await;
+            let migrated = stored_snapshot(&fx, &execution_id).await;
+            let mut wanted = raw.clone();
+            wanted["agents"]["thread"]["editedKeys"] = serde_json::json!(expected);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&migrated).unwrap(),
+                wanted,
+                "{name}: only the edited keys change"
+            );
+            pin_existing_thread_fences(&fx).await;
+            assert_eq!(
+                stored_snapshot(&fx, &execution_id).await,
+                migrated,
+                "{name}"
+            );
+
+            fx.write_agent(
+                "thread",
+                &thread_agent("Hold the topic, revised.").replace("fence: allow\n", ""),
+            );
+            fx.ensure("j", SnapshotFreshness::Tracking).await;
+            let snapshot = fx.snapshot(&execution_id).await;
+            let agent = &snapshot.agents["thread"];
+            assert_eq!(agent.fence, Some(Fence::Allow), "{name}");
+            assert!(agent.prompt.contains("revised"), "{name}");
+            assert_eq!(
+                agent.selection.as_ref().unwrap().model.as_str(),
+                "sonnet",
+                "{name}"
+            );
+            if expected.contains(&"extras") {
+                assert_eq!(
+                    agent.extras.as_ref().unwrap().reasoning_effort.as_deref(),
+                    Some("high"),
+                    "{name}"
+                );
+                assert_eq!(
+                    serde_json::to_value(&agent.provider_account).unwrap(),
+                    serde_json::json!({"account": "chosen-account"}),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pinning_thread_fences_leaves_every_other_snapshot_alone() {
+        let fx = fixture("pin-untouched.db").await;
+        seed_thread_session(&fx, None).await;
+        let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
+        fx.db
+            .execute_script(format!(
+                "INSERT INTO jobs (id, parent_job_id, thread_id, execution_id, project_id, status, agent_config_id, node_name, uri_segment, created_at, updated_at)
+                   VALUES ('delegated', 'j', 't', '{execution_id}', 'p', 'idle', 'explore', 'explore', 'explore', 1, 1);
+                 INSERT INTO executions (id, recipe_id, project_id, status, started_at, snapshot, triggered_by)
+                   VALUES ('ordinary', 'r', 'p', 'running', 1, '{{\"agents\":{{\"thread\":{{\"fence\":\"allow\",\"editedKeys\":[]}}}}}}', 'manual');
+                 INSERT INTO jobs (id, execution_id, project_id, status, agent_config_id, node_name, uri_segment, created_at, updated_at)
+                   VALUES ('builder', 'ordinary', 'p', 'idle', 'thread', 'builder', 'builder', 1, 1);"
+            ))
+            .await
+            .unwrap();
+        let ordinary = stored_snapshot(&fx, "ordinary").await;
+        for thread in [
+            r#"{"fence":"ask","editedKeys":[]}"#,
+            r#"{"fence":"deny","editedKeys":["fence"]}"#,
+            r#"{"editedKeys":[]}"#,
+        ] {
+            let snapshot = format!(
+                r#"{{"agents":{{"thread":{thread},"explore":{{"fence":"allow","editedKeys":[]}}}}}}"#
+            );
+            store_snapshot(&fx, &execution_id, &snapshot).await;
+            pin_existing_thread_fences(&fx).await;
+            assert_eq!(stored_snapshot(&fx, &execution_id).await, snapshot);
+        }
+        store_snapshot(&fx, &execution_id, "not json").await;
+        pin_existing_thread_fences(&fx).await;
+        assert_eq!(stored_snapshot(&fx, &execution_id).await, "not json");
+        assert_eq!(stored_snapshot(&fx, "ordinary").await, ordinary);
     }
 
     #[tokio::test(flavor = "multi_thread")]
