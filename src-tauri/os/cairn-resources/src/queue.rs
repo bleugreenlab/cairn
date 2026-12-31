@@ -1,9 +1,12 @@
+use cairn_core::internal::execution::approvals::{pending_approvals_conn, ApprovalScope};
 use cairn_core::internal::execution::placement::head_of_line::HeadOfLine;
 #[cfg(test)]
 use cairn_core::internal::execution::queue::QueuePlace;
 use cairn_core::internal::execution::queue::{self, Activity, QueueItem};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use cairn_core_base::storage::{DbError, DbResult, RowExt, TrackedConnection};
+use cairn_db::turso::Row;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,226 +41,344 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
     view_items(orch, state.items, state.global_cap).await
 }
 
+#[derive(Default)]
+struct StoredFacts {
+    pinned: bool,
+    placement_reason: Option<String>,
+    demand_threads: Option<u32>,
+    endorsed_by: Vec<String>,
+    head_of_line: Option<String>,
+}
+
+struct ExecutionFacts {
+    project_id: String,
+    project_key: String,
+    issue_id: String,
+    issue_number: i64,
+    issue_title: String,
+    thread_name: Option<String>,
+    seq: i64,
+    complete: bool,
+    waiting: Option<Waiting>,
+}
+
+#[derive(Clone, Copy)]
+struct Waiting {
+    label: &'static str,
+    by_thread: bool,
+}
+
+const REVIEW: Waiting = Waiting {
+    label: "review",
+    by_thread: true,
+};
+
+async fn listed<T>(
+    conn: &TrackedConnection,
+    sql: &str,
+    ids: &[String],
+    read: fn(&Row) -> DbResult<T>,
+) -> DbResult<Vec<T>> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+        let (list, values) = cairn_db::sql::text_in_list(chunk);
+        let mut rows = conn.query(&sql.replace("{ids}", &list), values).await?;
+        while let Some(row) = rows.next().await? {
+            out.push(read(&row)?);
+        }
+    }
+    Ok(out)
+}
+
+async fn stored_facts(
+    conn: &TrackedConnection,
+    ids: &[String],
+) -> DbResult<HashMap<String, StoredFacts>> {
+    let scorers = queue::FACT_SCORERS
+        .map(|scorer| format!("'{scorer}'"))
+        .join(", ");
+    let sql = format!(
+        "SELECT q.execution_id, q.demand, q.endorsed_by, q.head_of_line, l.execution_id IS NOT NULL,
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM queue_placement_jobs j
+                   WHERE j.execution_id = q.execution_id AND j.membership_id = q.membership_id
+                     AND j.kind = 'insertion' AND +j.state IN ('pending', 'leased'))
+                THEN 'ranking pending'
+                ELSE (
+                  SELECT p.reason FROM queue_placements p
+                   WHERE p.execution_id = q.execution_id AND p.membership_id = q.membership_id
+                     AND p.status = 'applied' AND p.scorer NOT IN ({scorers})
+                   ORDER BY p.sequence DESC LIMIT 1)
+                END
+           FROM run_queue q
+           LEFT JOIN queue_position_locks l
+             ON l.execution_id = q.execution_id AND l.membership_id = q.membership_id
+          WHERE q.execution_id IN ({{ids}})"
+    );
+    let facts = listed(conn, &sql, ids, |row| {
+        let endorsed_by = row.text(2)?;
+        Ok((
+            row.text(0)?,
+            StoredFacts {
+                pinned: row.i64(4)? != 0,
+                placement_reason: row.opt_text(5)?.filter(|reason| !reason.is_empty()),
+                demand_threads: u32::try_from(row.i64(1)?).ok().filter(|n| *n > 0),
+                endorsed_by: if endorsed_by.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&endorsed_by)
+                        .map_err(|error| DbError::Row(error.to_string()))?
+                },
+                head_of_line: HeadOfLine::decode(&row.text(3)?).map(|head| head.phrase()),
+            },
+        ))
+    })
+    .await?;
+    Ok(facts.into_iter().collect())
+}
+
+async fn execution_facts(
+    conn: &TrackedConnection,
+    ids: &[String],
+) -> DbResult<HashMap<String, ExecutionFacts>> {
+    let mut facts: HashMap<String, ExecutionFacts> = listed(
+        conn,
+        "SELECT e.id, p.id, p.key, i.id, i.number, i.title, t.name, e.seq, e.status = 'complete'
+           FROM executions e
+           JOIN issues i ON i.id = e.issue_id
+           JOIN projects p ON p.id = i.project_id
+           LEFT JOIN threads t ON t.id = i.parent_thread_id
+          WHERE e.id IN ({ids})",
+        ids,
+        |row| {
+            Ok((
+                row.text(0)?,
+                ExecutionFacts {
+                    project_id: row.text(1)?,
+                    project_key: row.text(2)?,
+                    issue_id: row.text(3)?,
+                    issue_number: row.i64(4)?,
+                    issue_title: row.text(5)?,
+                    thread_name: row.opt_text(6)?,
+                    seq: row.i64(7)?,
+                    complete: row.i64(8)? != 0,
+                    waiting: None,
+                },
+            ))
+        },
+    )
+    .await?
+    .into_iter()
+    .collect();
+    let mut active = HashSet::new();
+    // WHY: without the unary plus Turso seeks jobs by status and walks every open job.
+    for (id, state, reason) in listed(
+        conn,
+        "SELECT j.execution_id, t.state,
+                CASE WHEN t.yield_reason = 'wait' THEN
+                  (SELECT json_extract(aw.condition_json, '$.kind') FROM agent_waits aw
+                    WHERE aw.job_id = j.id AND aw.state IN ('pending', 'resolving')
+                    ORDER BY aw.created_at DESC LIMIT 1)
+                ELSE t.yield_reason END
+           FROM jobs j
+           LEFT JOIN turns t ON t.id = j.current_turn_id
+          WHERE j.execution_id IN ({ids}) AND +j.status IN ('running', 'pending')
+          ORDER BY j.status, j.rowid",
+        ids,
+        |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+    )
+    .await?
+    {
+        match state.as_deref() {
+            Some("running") => {
+                active.insert(id);
+            }
+            Some("yielded") => {
+                let waiting = reason.as_deref().and_then(|reason| {
+                    Some(Waiting {
+                        label: wait_label(reason)?,
+                        by_thread: answered_by_thread(reason),
+                    })
+                });
+                if let Some(facts) = facts.get_mut(&id) {
+                    facts.waiting = facts.waiting.or(waiting);
+                }
+            }
+            _ => {}
+        }
+    }
+    for id in &active {
+        if let Some(facts) = facts.get_mut(id) {
+            facts.waiting = None;
+        }
+    }
+    let undecided = |facts: &HashMap<String, ExecutionFacts>| -> Vec<(String, String)> {
+        facts
+            .iter()
+            .filter(|(id, facts)| facts.waiting.is_none() && !active.contains(*id))
+            .map(|(id, facts)| (id.clone(), facts.issue_id.clone()))
+            .collect()
+    };
+    let executions: Vec<String> = undecided(&facts).into_iter().map(|(id, _)| id).collect();
+    for id in listed(
+        conn,
+        "SELECT j.execution_id
+           FROM jobs j
+           JOIN provider_limit_holds h ON h.job_id = j.id
+          WHERE j.execution_id IN ({ids}) AND h.state = 'active'
+            AND h.boundary_source <> 'queue'",
+        &executions,
+        |row| row.text(0),
+    )
+    .await?
+    {
+        if let Some(facts) = facts.get_mut(&id) {
+            facts.waiting = Some(Waiting {
+                label: "provider limit",
+                by_thread: false,
+            });
+        }
+    }
+    let undecided = undecided(&facts);
+    let issues: Vec<String> = undecided
+        .iter()
+        .map(|(_, issue)| issue.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut in_review: HashSet<String> = listed(
+        conn,
+        "SELECT issue_id FROM merge_requests WHERE issue_id IN ({ids}) AND status = 'open'",
+        &issues,
+        |row| row.text(0),
+    )
+    .await?
+    .into_iter()
+    .collect();
+    let scope = ApprovalScope::Issues(issues);
+    in_review.extend(
+        pending_approvals_conn(conn, &scope)
+            .await?
+            .into_iter()
+            .map(|approval| approval.issue_id),
+    );
+    for (id, issue) in undecided {
+        if let Some(facts) = facts.get_mut(&id) {
+            if facts.complete || in_review.contains(&issue) {
+                facts.waiting = Some(REVIEW);
+            }
+        }
+    }
+    Ok(facts)
+}
+
 async fn view_items(
     orch: &Orchestrator,
     source: Vec<QueueItem>,
     global_cap: usize,
 ) -> Result<QueueView, String> {
-    let mut items = Vec::with_capacity(source.len());
-    for item in source {
-        let mut row = QueueRow {
-            state: item.state(None),
-            item,
-            project_id: None,
-            project_key: None,
-            issue_number: None,
-            issue_title: None,
-            thread_name: None,
-            seq: None,
-            pinned: false,
-            wait_label: None,
-            seated_external: false,
-            placement_reason: None,
-            demand_threads: None,
-            endorsed_by: Vec::new(),
-            head_of_line: None,
-        };
-        for db in orch.db.all_dbs().await {
-            let id = row.item.execution_id.clone();
-            let metadata = db
-                .read(move |conn| {
-                    let id = id.clone();
-                    Box::pin(async move {
-                        let mut rows = conn
-                            .query(
-                                "SELECT p.id, p.key, i.number, i.title, t.name, e.seq, i.id
-                         FROM executions e JOIN issues i ON i.id = e.issue_id
-                         JOIN projects p ON p.id = i.project_id
-                         LEFT JOIN threads t ON t.id = i.parent_thread_id WHERE e.id = ?1",
-                                [id.as_str()],
-                            )
-                            .await?;
-                        let Some(meta) = rows.next().await? else {
-                            return Ok(None);
-                        };
-                        let metadata = (
-                            meta.text(0)?,
-                            meta.text(1)?,
-                            meta.i64(2)?,
-                            meta.text(3)?,
-                            meta.opt_text(4)?,
-                            meta.i64(5)?,
-                        );
-                        let issue_id = meta.text(6)?;
-                        drop(rows);
-                        let mut waits = conn
-                            .query(
-                                "SELECT t.state,
-                         CASE WHEN t.yield_reason = 'wait' THEN
-                           (SELECT json_extract(aw.condition_json, '$.kind') FROM agent_waits aw
-                             WHERE aw.job_id = j.id AND aw.state IN ('pending', 'resolving')
-                             ORDER BY aw.created_at DESC LIMIT 1)
-                         ELSE t.yield_reason END FROM jobs j
-                         LEFT JOIN turns t ON t.id = j.current_turn_id
-                         WHERE j.execution_id = ?1 AND j.status IN ('running', 'pending')",
-                                [id.as_str()],
-                            )
-                            .await?;
-                        let mut reasons = Vec::new();
-                        let mut active = false;
-                        while let Some(wait) = waits.next().await? {
-                            let state = wait.opt_text(0)?;
-                            if state.as_deref() == Some("running") {
-                                active = true;
-                            }
-                            if state.as_deref() == Some("yielded") {
-                                if let Some(reason) = wait.opt_text(1)? {
-                                    if let Some(label) = wait_label(&reason) {
-                                        reasons.push((label, answered_by_thread(&reason)));
-                                    }
-                                }
-                            }
-                        }
-                        drop(waits);
-                        let mut waiting = if active {
-                            None
-                        } else {
-                            reasons.into_iter().next()
-                        };
-                        if !active && waiting.is_none() {
-                            let mut supply = conn.query(
-                                "SELECT 1 FROM provider_limit_holds h JOIN jobs j ON j.id = h.job_id
-                                 WHERE j.execution_id = ?1 AND h.state = 'active'
-                                   AND h.boundary_source <> 'queue'
-                                 LIMIT 1",
-                                [id.as_str()],
-                            ).await?;
-                            if supply.next().await?.is_some() {
-                                waiting = Some(("provider limit", false));
-                            }
-                        }
-                        if !active && waiting.is_none() {
-                            let scope = cairn_core::internal::execution::approvals::ApprovalScope::Issues(vec![issue_id.clone()]);
-                            if !cairn_core::internal::execution::approvals::pending_approvals_conn(conn, &scope).await?.is_empty() {
-                                waiting = Some(("review", true));
-                            } else {
-                                let mut prs = conn.query(
-                                    "SELECT checks_status FROM merge_requests WHERE issue_id = ?1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
-                                    [issue_id.as_str()],
-                                ).await?;
-                                if prs.next().await?.is_some() {
-                                    waiting = Some(("review", true));
-                                }
-                            }
-                        }
-                        if !active && waiting.is_none() {
-                            let mut complete = conn.query(
-                                "SELECT 1 FROM executions WHERE id = ?1 AND status = 'complete'",
-                                [id.as_str()],
-                            ).await?;
-                            if complete.next().await?.is_some() {
-                                waiting = Some(("review", true));
-                            }
-                        }
-                        Ok(Some((metadata, waiting)))
-                    })
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            if let Some(((project_id, key, number, title, thread, seq), waiting)) = metadata {
-                row.project_id = Some(project_id);
-                row.project_key = Some(key);
-                row.issue_number = Some(number);
-                row.issue_title = Some(title);
-                let waiting = waiting.map(|(label, by_thread)| match (&thread, by_thread) {
-                    (Some(thread), true) => thread.clone(),
-                    _ => label.to_string(),
-                });
-                row.thread_name = thread;
-                row.seq = Some(seq);
-                let label = if row.item.activity == Activity::Dormant {
-                    row.item.external_wait
-                } else {
-                    waiting.as_deref()
-                };
-                row.state = row.item.state(label);
-                row.seated_external = row.item.runs && row.item.external_wait.is_some();
-                row.wait_label = label.map(str::to_owned);
-                break;
-            }
-        }
-        let id = row.item.execution_id.clone();
-        let (pinned, reason, demand, endorsed_by, head) = orch.db.local.read(move |conn| {
-            let id = id.clone();
-            Box::pin(async move {
-                let mut pins = conn.query(
-                    "SELECT 1 FROM queue_position_locks l JOIN run_queue q ON q.execution_id=l.execution_id AND q.membership_id=l.membership_id WHERE l.execution_id=?1",
-                    [id.as_str()]).await?;
-                let pinned = pins.next().await?.is_some();
-                drop(pins);
-                let mut demands = conn.query(
-                    "SELECT demand, endorsed_by, head_of_line FROM run_queue WHERE execution_id=?1",
-                    [id.as_str()]).await?;
-                let stored = demands.next().await?;
-                let head = stored.as_ref().map(|row| row.text(2)).transpose()?
-                    .and_then(|text| HeadOfLine::decode(&text))
-                    .map(|head| head.phrase());
-                let demand = stored.as_ref().map(|row| row.i64(0)).transpose()?
-                    .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
-                let endorsed_by: Vec<String> = stored.map(|row| row.text(1)).transpose()?
-                    .filter(|value| !value.is_empty())
-                    .map(|value| serde_json::from_str(&value)).transpose()
-                    .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))?
-                    .unwrap_or_default();
-                drop(demands);
-                let mut pending = conn.query(
-                    "SELECT 1 FROM queue_placement_jobs j JOIN run_queue q
-                     ON q.execution_id=j.execution_id AND q.membership_id=j.membership_id
-                     WHERE j.execution_id=?1 AND j.kind='insertion'
-                       AND j.state IN ('pending','leased') LIMIT 1",
-                    [id.as_str()]).await?;
-                let ranking_pending = pending.next().await?.is_some();
-                drop(pending);
-                if ranking_pending {
-                    return Ok((pinned, Some("ranking pending".to_string()), demand, endorsed_by, head));
-                }
-                let mut reasons = conn.query(
-                    "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
-                     AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
-                     AND p.status='applied' AND p.scorer NOT IN (?2, ?3, ?4) ORDER BY p.sequence DESC LIMIT 1",
-                    [id.as_str(), queue::FACT_SCORERS[0], queue::FACT_SCORERS[1], queue::FACT_SCORERS[2]]).await?;
-                let reason = reasons.next().await?.map(|row| row.text(0)).transpose()?.filter(|s| !s.is_empty());
-                Ok((pinned, reason, demand, endorsed_by, head))
-            })
-        }).await.map_err(|e| e.to_string())?;
-        row.pinned = pinned;
-        row.placement_reason = reason;
-        row.demand_threads = demand;
-        row.head_of_line = head;
-        for thread_id in endorsed_by {
-            let mut label = thread_id.clone();
-            for db in orch.db.all_dbs().await {
-                let id = thread_id.clone();
-                let name = db
-                    .read(move |conn| {
-                        Box::pin(async move {
-                            let mut rows = conn
-                                .query("SELECT name FROM threads WHERE id=?1", [id.as_str()])
-                                .await?;
-                            rows.next().await?.map(|row| row.text(0)).transpose()
-                        })
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if let Some(name) = name {
-                    label = name;
-                    break;
-                }
-            }
-            row.endorsed_by.push(label);
-        }
-        items.push(row);
+    if source.is_empty() {
+        return Ok(QueueView {
+            items: Vec::new(),
+            global_cap,
+        });
     }
+    let mut unplaced: Vec<String> = source
+        .iter()
+        .map(|item| item.execution_id.clone())
+        .collect();
+    let ids = unplaced.clone();
+    let mut stored = orch
+        .db
+        .local
+        .read(move |conn| {
+            let ids = ids.clone();
+            Box::pin(async move { stored_facts(conn, &ids).await })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut unnamed: Vec<String> = stored
+        .values()
+        .flat_map(|facts| facts.endorsed_by.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut executions: HashMap<String, ExecutionFacts> = HashMap::new();
+    let mut threads: HashMap<String, String> = HashMap::new();
+    for db in orch.db.all_dbs().await {
+        if unplaced.is_empty() && unnamed.is_empty() {
+            break;
+        }
+        let (ids, thread_ids) = (unplaced.clone(), unnamed.clone());
+        let (found, named) = db
+            .read(move |conn| {
+                let (ids, thread_ids) = (ids.clone(), thread_ids.clone());
+                Box::pin(async move {
+                    let found = execution_facts(conn, &ids).await?;
+                    let named = listed(
+                        conn,
+                        "SELECT id, name FROM threads WHERE id IN ({ids})",
+                        &thread_ids,
+                        |row| Ok((row.text(0)?, row.text(1)?)),
+                    )
+                    .await?;
+                    Ok((found, named))
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        executions.extend(found);
+        threads.extend(named);
+        unplaced.retain(|id| !executions.contains_key(id));
+        unnamed.retain(|id| !threads.contains_key(id));
+    }
+    let items = source
+        .into_iter()
+        .map(|item| {
+            let stored = stored.remove(&item.execution_id).unwrap_or_default();
+            let facts = executions.remove(&item.execution_id);
+            let label = facts.as_ref().and_then(|facts| {
+                if item.activity == Activity::Dormant {
+                    return item.external_wait.map(str::to_owned);
+                }
+                let waiting = facts.waiting?;
+                Some(match &facts.thread_name {
+                    Some(thread) if waiting.by_thread => thread.clone(),
+                    _ => waiting.label.to_owned(),
+                })
+            });
+            let mut row = QueueRow {
+                state: item.state(label.as_deref()),
+                seated_external: facts.is_some() && item.runs && item.external_wait.is_some(),
+                item,
+                project_id: None,
+                project_key: None,
+                issue_number: None,
+                issue_title: None,
+                thread_name: None,
+                seq: None,
+                wait_label: label,
+                pinned: stored.pinned,
+                placement_reason: stored.placement_reason,
+                demand_threads: stored.demand_threads,
+                endorsed_by: stored
+                    .endorsed_by
+                    .into_iter()
+                    .map(|id| threads.get(&id).cloned().unwrap_or(id))
+                    .collect(),
+                head_of_line: stored.head_of_line,
+            };
+            if let Some(facts) = facts {
+                row.project_id = Some(facts.project_id);
+                row.project_key = Some(facts.project_key);
+                row.issue_number = Some(facts.issue_number);
+                row.issue_title = Some(facts.issue_title);
+                row.thread_name = facts.thread_name;
+                row.seq = Some(facts.seq);
+            }
+            row
+        })
+        .collect();
     Ok(QueueView { items, global_cap })
 }
 
@@ -550,326 +671,4 @@ fn execution_label(row: &QueueRow) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(id: &str, seq: i64, rank: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
-        let place = match (runs, activity) {
-            (true, _) => Some(QueuePlace::Seat { place: 1, of: 25 }),
-            (false, Activity::Wanting) => Some(QueuePlace::Line { place: 1 }),
-            _ => None,
-        };
-        let item = QueueItem {
-            execution_id: id.into(),
-            issue_id: format!("issue-{id}"),
-            thread_id: Some("t".into()),
-            rank,
-            runs,
-            paced: false,
-            parked: rank.is_none(),
-            activity,
-            external_wait: (activity == Activity::Dormant).then_some("review"),
-            place: place.filter(|_| rank.is_some()),
-        };
-        QueueRow {
-            state: item.state((activity == Activity::Dormant).then_some("review")),
-            wait_label: (activity == Activity::Dormant).then(|| "review".into()),
-            seated_external: runs && activity == Activity::Dormant,
-            item,
-            project_id: Some("p".into()),
-            project_key: Some("prj".into()),
-            issue_number: Some(1),
-            issue_title: Some("Issue".into()),
-            thread_name: Some("alpha".into()),
-            seq: Some(seq),
-            pinned: false,
-            placement_reason: None,
-            demand_threads: None,
-            endorsed_by: Vec::new(),
-            head_of_line: None,
-        }
-    }
-
-    #[test]
-    fn wait_states_are_plain_labels_not_queue_mechanisms() {
-        for (reason, label) in [
-            ("provider_limit", Some("provider limit")),
-            ("checks", Some("check")),
-            ("user_input", Some("person")),
-            ("dependency_wait", Some("task work")),
-            ("run_queue", None),
-            ("run_batch", None),
-            ("mcp_continuation", None),
-        ] {
-            assert_eq!(wait_label(reason), label);
-        }
-    }
-
-    #[test]
-    fn presentation_keeps_authority_order_and_says_what_each_entry_is_doing() {
-        let view = QueueView {
-            items: vec![
-                row("a", 1, Some(1), false, Activity::Dormant),
-                row("b", 2, Some(2), false, Activity::Wanting),
-                row("c", 3, Some(3), true, Activity::Active),
-                row("d", 4, Some(4), true, Activity::Wanting),
-                row("e", 5, None, false, Activity::Dormant),
-            ],
-            global_cap: 2,
-        };
-        let text = render(&view);
-        assert!(text.contains("Running 2 of 2; 1 queued\n"), "{text}");
-        assert!(!text.contains("paced"), "no paced count when none: {text}");
-        let a = "cairn://p/prj/1/executions/1";
-        let b = "cairn://p/prj/1/executions/2";
-        let c = "cairn://p/prj/1/executions/3";
-        let d = "cairn://p/prj/1/executions/4";
-        let e = "cairn://p/prj/1/executions/5";
-        assert!(text.contains(&format!(
-            "- position 1 · [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · {a}\n"
-        )));
-        assert!(text.contains(&format!(
-            "- position 2 · [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · {b}\n"
-        )));
-        assert!(text.contains(&format!("running 1/25 · {c}\n")));
-        assert!(
-            text.contains("- [prj/1 — Issue](cairn://p/prj/1) · alpha · parked ·"),
-            "a parked row has no position: {text}"
-        );
-        assert!(!text.contains("execution a"), "{text}");
-        assert!(!text.contains("waiting\n"), "no entry is demanded: {text}");
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("## Running") < at(c) && at(c) < at(d));
-        assert!(at("## Queued") < at(b) && at(b) < at("## Waiting"));
-        assert!(at("## Waiting") < at(a));
-        assert!(at("## Parked") < at(e));
-        for old in [
-            "running line",
-            "focus slot",
-            "fleet slot",
-            "re-entry ahead",
-            "Start now",
-        ] {
-            assert!(!text.contains(old));
-        }
-    }
-
-    #[test]
-    fn every_unparked_row_prints_the_position_a_move_names() {
-        let mut queued_two = row("queued-two", 4, Some(4), false, Activity::Wanting);
-        queued_two.item.place = Some(QueuePlace::Line { place: 2 });
-        let rows = vec![
-            row("seat", 1, Some(1), true, Activity::Active),
-            row("queued-one", 2, Some(2), false, Activity::Wanting),
-            row("waiting", 3, Some(3), false, Activity::Dormant),
-            queued_two,
-            row("parked", 5, None, false, Activity::Dormant),
-        ];
-        let state = queue::QueueState {
-            items: rows.iter().map(|row| row.item.clone()).collect(),
-            global_cap: 1,
-        };
-        let text = render(&QueueView {
-            items: rows,
-            global_cap: 1,
-        });
-        assert!(text.contains("Move to position:\"front\""), "{text}");
-        for (id, seq) in [
-            ("seat", 1),
-            ("queued-one", 2),
-            ("waiting", 3),
-            ("queued-two", 4),
-        ] {
-            let position = state.shown_position(id).unwrap();
-            let line = text
-                .lines()
-                .find(|line| line.ends_with(&format!("/executions/{seq}")))
-                .unwrap();
-            assert!(
-                line.starts_with(&format!("- position {position} · ")),
-                "{id}: {line}"
-            );
-        }
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("/executions/4\n") < at("/executions/3\n"));
-        let parked = text
-            .lines()
-            .find(|line| line.ends_with("/executions/5"))
-            .unwrap();
-        assert!(!parked.contains("position"), "{parked}");
-    }
-
-    #[test]
-    fn a_demanded_entry_says_how_many_threads_wait_on_it() {
-        let mut seated = row("seated", 1, Some(1), true, Activity::Active);
-        seated.demand_threads = Some(1);
-        seated.endorsed_by = vec!["harness".into()];
-        let mut waiting = row("waiting", 2, Some(2), false, Activity::Wanting);
-        waiting.demand_threads = Some(2);
-        waiting.placement_reason = Some("ranking pending".into());
-        let mut endorsed = row("endorsed", 3, Some(3), false, Activity::Wanting);
-        endorsed.endorsed_by = vec!["harness".into()];
-        let text = render(&QueueView {
-            items: vec![seated, waiting, endorsed],
-            global_cap: 1,
-        });
-        assert!(
-            text.contains("/executions/3\n  endorsed by harness\n"),
-            "{text}"
-        );
-        assert_eq!(text.matches("endorsed by harness").count(), 1, "{text}");
-        assert!(
-            text.contains("/executions/1\n  1 thread waiting\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("/executions/2\n  2 threads waiting; ranking pending\n"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_head_of_line_entry_says_why_first() {
-        let mut fix = row("fix", 1, Some(1), false, Activity::Wanting);
-        fix.head_of_line = Some("fixes main compile break cairn/9544 (rust-tests:linux)".into());
-        fix.demand_threads = Some(1);
-        let text = render(&QueueView {
-            items: vec![fix],
-            global_cap: 0,
-        });
-        assert!(
-            text.contains("/executions/1\n  head of line: fixes main compile break cairn/9544 (rust-tests:linux); 1 thread waiting\n"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn running_and_waiting_work_reads_with_no_rank() {
-        let view = QueueView {
-            items: vec![
-                row("review", 1, Some(42), false, Activity::Dormant),
-                row("run", 2, Some(50), true, Activity::Active),
-            ],
-            global_cap: 25,
-        };
-        let text = render(&view);
-        assert!(text.contains("0 queued"));
-        assert!(!text.contains("## Queued"));
-        for rank in ["42", "50"] {
-            assert!(!text.contains(rank), "{rank} leaked into:\n{text}");
-        }
-        assert!(text
-            .lines()
-            .all(|line| !line.starts_with(|c: char| c.is_ascii_digit())));
-    }
-
-    #[tokio::test]
-    async fn an_operator_drop_stores_a_waiter_for_its_wake_and_names_who_fills_a_freed_seat() {
-        use cairn_core::internal::execution::placement::protection::{Actor, Mutation};
-        use cairn_core::internal::execution::queue::testing::{
-            seed_execution, seed_job, seed_project, seed_stored_status,
-        };
-        let orch = crate::test_support::test_orchestrator(
-            cairn_core_base::storage::migrated_test_db("queue-operator-drops.db").await,
-        );
-        let db = &orch.db.local;
-        seed_project(db).await;
-        let ids = ["d1", "d2", "w1", "w2", "w3", "q1"];
-        for (n, id) in ids.iter().enumerate() {
-            seed_execution(db, n + 1, id).await;
-        }
-        for (id, status) in [
-            ("d1", "complete"),
-            ("d2", "complete"),
-            ("w1", "running"),
-            ("w2", "running"),
-            ("w3", "running"),
-            ("q1", "pending"),
-        ] {
-            seed_job(db, id, &format!("job-{id}"), status).await;
-        }
-        db.execute_script(
-            "INSERT INTO merge_requests
-               (id,job_id,project_id,issue_id,title,source_branch,target_branch,status,merge_method,opened_at,updated_at)
-             VALUES('pr-d1','job-d1','p','i-d1','PR','d1','main','open','squash',1,1),
-                   ('pr-d2','job-d2','p','i-d2','PR','d2','main','open','squash',1,1);
-             INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES
-               ('d1','i-d1',1,1,1),('d2','i-d2',2,1,2),('w1','i-w1',3,1,3),
-               ('w2','i-w2',4,1,4),('w3','i-w3',5,1,5),('q1','i-q1',6,1,0);",
-        )
-        .await
-        .unwrap();
-        seed_stored_status(db).await;
-        orch.update_settings(cairn_core::models::UpdateSettings {
-            max_concurrent_executions: Some(5),
-            ..Default::default()
-        })
-        .unwrap();
-        let shown = |state: &queue::QueueState| -> Vec<String> {
-            state
-                .items
-                .iter()
-                .filter(|item| !item.parked)
-                .map(|item| item.execution_id.clone())
-                .collect()
-        };
-        let stored = || async {
-            queue::stored_rows(db)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|row| row.execution_id)
-                .collect::<Vec<_>>()
-        };
-        let operator_move = |id: &str, beside: &'static str, after: bool| {
-            let id = id.to_owned();
-            let orch = &orch;
-            async move {
-                let change = queue::apply_override_with_delta(
-                    orch,
-                    Actor {
-                        provenance: serde_json::json!({"source": "desktop"}),
-                        project_id: None,
-                        thread_id: None,
-                    },
-                    Mutation::Move {
-                        execution_id: id.clone(),
-                        position: 1,
-                    },
-                    Some((beside, after)),
-                )
-                .await
-                .unwrap();
-                let message = move_message(orch, &id, &change).await;
-                (change, message)
-            }
-        };
-        let before = queue::read(&orch).await.unwrap();
-        assert_eq!(shown(&before), ["w1", "w2", "w3", "d1", "d2", "q1"]);
-
-        let (change, message) = operator_move("d2", "w2", false).await;
-        assert_eq!(shown(&change), ["w1", "w2", "w3", "d1", "d2", "q1"]);
-        assert_eq!(message, "Moved to position 5; no seat changed hands.");
-        assert_eq!(
-            stored().await,
-            ["d1", "w1", "d2", "w2", "w3", "q1"],
-            "stored just before w2, not at the top"
-        );
-        assert!(change.lost_seats.is_empty() && change.gained_seats.is_empty());
-
-        let (change, message) = operator_move("w3", "q1", true).await;
-        assert_eq!(shown(&change), ["w1", "w2", "q1", "d1", "d2", "w3"]);
-        assert_eq!(
-            message,
-            "Moved to position 6, 1st in line for a seat. It gave up its seat, and eligible running work will yield \
-             at its next safe boundary. It runs at the next free seat. p/6 took the freed seat."
-        );
-
-        db.execute("UPDATE jobs SET status='running' WHERE id='job-d2'", ())
-            .await
-            .unwrap();
-        seed_stored_status(db).await;
-        let woken = queue::read(&orch).await.unwrap();
-        assert_eq!(&shown(&woken)[..3], ["w1", "d2", "w2"]);
-    }
-}
+mod tests;
