@@ -729,11 +729,7 @@ async fn the_repositorys_third_party_outputs_regenerate_instead_of_conflicting()
     let row = settled(&h).await;
     assert_eq!(row.state, regenerate::SUCCEEDED, "{row:?}");
     assert_eq!(fake.runs(), 1);
-    assert!(
-        row.rule.regenerate.ends_with("bun run third-party-notices"),
-        "{:?}",
-        row.rule
-    );
+    assert_eq!(row.rule.regenerate, "bun run third-party-notices");
     assert_eq!(row.rule.check, "bun run third-party-notices --check");
     assert_eq!(row.rule.lane.as_deref(), Some("third-party-notices"));
     assert_eq!(

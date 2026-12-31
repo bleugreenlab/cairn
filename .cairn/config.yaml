@@ -287,8 +287,9 @@ checks:
   # Regenerates the tracked third-party notices and the docs inventory when an
   # input moves, so a dependency bump folds its regenerated notices into the
   # same commit; it also fails when the Acknowledgments page credits a package
-  # the inventory no longer has. Resolves packages offline from locked Cargo
-  # metadata and bun.lock, and compares the rendered notices and inventory.
+  # the inventory no longer has. Resolves packages from locked Cargo metadata,
+  # fetching sources this machine has not cached, and from bun.lock, and
+  # compares the rendered notices and inventory.
   # The two outputs are also declared under landing.regenerate, so a replay that
   # conflicts only in them regenerates them at the new head instead of stopping.
   third-party-notices:
@@ -311,6 +312,9 @@ checks:
     - scripts/lib/cache-home.ts
     - scripts/lib/deterministic-tar.ts
     - scripts/third-party-notices.ts
+    - scripts/lib/lockfile-check.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/cgroup-memory.ts
     - package.json
     - scripts/third-party-texts/**
     - src-tauri/build-assets.json
@@ -347,6 +351,8 @@ checks:
     - rust-toolchain*
     - scripts/check-lockfile.ts
     - scripts/lib/lockfile-check.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/cgroup-memory.ts
     - package.json
   # An early warning that a shipped package's manifest enables `test-utils`.
   # Release builds ignore its security switches (docs/checks-results.md).
@@ -2440,12 +2446,12 @@ landing:
   # The third-party notices and the docs inventory scripts/third-party-notices.ts
   # derives from the shipped packages and their licenses.
   # Every cell runs setupCommands (bun install) first, so node_modules is in
-  # place; cargo fetch brings any crate main's lockfile added onto the machine
-  # before the script's cargo metadata --offline reads it.
+  # place; the script itself fetches any crate main's lockfile added that the
+  # machine has not cached.
   - paths:
     - src-tauri/THIRD-PARTY-NOTICES.md
     - web/src/pages/docs/third-party-inventory.json
-    regenerate: cargo fetch --locked --manifest-path src-tauri/Cargo.toml && bun run third-party-notices
+    regenerate: bun run third-party-notices
     check: bun run third-party-notices --check
     executor:
       requiredToolchains: [bun, rust]
