@@ -509,7 +509,9 @@ pub async fn live_batch_writers(
         "SELECT owner_uri, writer_attempt FROM execution_outputs
          WHERE request_id = ?1 AND capture = 'capturing'",
         params![request_id],
-        |row| match cairn_uri::parse_uri(&row.text(0)?) {
+        |row| match cairn_uri::parse_uri(&row.text(0)?)
+            .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+        {
             Some(cairn_uri::CairnResource::ExecutionOutput { owner }) => {
                 Ok((owner, row.opt_text(1)?))
             }

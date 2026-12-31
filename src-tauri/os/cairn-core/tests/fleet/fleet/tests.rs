@@ -1951,6 +1951,32 @@ fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
 }
 
 #[tokio::test]
+async fn work_the_enrolled_list_could_place_waits_for_that_list_within_its_horizon() {
+    let pool = cairn_core::internal::fleet::open_test_fleet();
+    pool.expect_enrolled_remotes();
+    let mut request = targeted_request("linux");
+    request.repository = spillable_request().repository;
+    request.executor = Some(ExecutorSelector {
+        name: Some("bbs".into()),
+        ..ExecutorSelector::default()
+    });
+    request.wait_horizon_unix_ms = unix_time_ms() + 300;
+    let Err(CellOutcome::Unavailable { reason, diagnostic }) =
+        place_through_dispatcher(&pool, &request, None).await
+    else {
+        panic!("nothing can place this work");
+    };
+    assert!(
+        matches!(reason, CellUnavailableReason::ExecutorUnavailable),
+        "{reason:?}"
+    );
+    assert!(
+        diagnostic.contains("load its list of enrolled machines"),
+        "{diagnostic}"
+    );
+}
+
+#[tokio::test]
 async fn work_naming_a_machine_installing_its_update_waits_for_its_return() {
     let pool = cairn_core::internal::fleet::open_test_fleet();
     pool.declare_enrolled_remote("bbs", "bbs", "linux", "x86_64");

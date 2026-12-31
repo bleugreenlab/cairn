@@ -885,6 +885,44 @@ async fn a_restart_detached_batch_is_judged_by_the_machine_that_claimed_it() {
         }
     );
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_loaded_enrolled_list_proves_a_machine_was_removed() {
+    let db = std::sync::Arc::new(db_with_job().await);
+    let held = DetachedBatch {
+        settlement: Some(cairn_core::runs::batches::PersistedSettlement::for_test(
+            None,
+            None,
+            Some(cairn_core::runs::batches::PlacedOn {
+                executor_id: "removed-id".into(),
+                name: "removed".into(),
+            }),
+        )),
+        ..running("req-removed")
+    };
+    insert(&db, &held).await.unwrap();
+    let orch = orch_with_db(db.clone());
+    crate::unit_defaults(&orch);
+    orch.fleet.expect_enrolled_remotes();
+    let _frames = orch.fleet.attach_reported_machine_for_test("other", &[]);
+
+    assert_eq!(sweep_unreported(&orch).await, 0);
+    assert_eq!(
+        live_state(&orch, &held),
+        LiveState::Awaiting {
+            machines: vec!["removed".into()]
+        }
+    );
+    let unheld = live_state(&orch, &running("req-unheld"));
+    assert_eq!(unheld, LiveState::LoadingMachines);
+    assert!(unheld.sentence().contains("loading its list of machines"));
+
+    orch.fleet.mark_enrolled_remotes_loaded();
+    assert_eq!(sweep_unreported(&orch).await, 1);
+    let lost = load(&db, "req-removed").await.unwrap().unwrap();
+    assert_eq!(lost.state, DetachedState::Lost);
+    let evidence = lost.lost_evidence.unwrap();
+    assert!(evidence.contains("no longer enrolled"), "{evidence}");
+}
 #[test]
 fn a_listed_completion_settles_with_what_survived() {
     let completion: cairn_common::executor_protocol::CellCompletion =

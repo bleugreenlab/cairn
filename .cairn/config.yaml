@@ -353,6 +353,26 @@ checks:
     - scripts/check-lockfile.ts
     - scripts/lib/lockfile-check.ts
     - package.json
+  # An early warning that a shipped package's manifest enables `test-utils`.
+  # Release builds ignore its security switches (docs/checks-results.md).
+  shipped-features:
+    command: bun run check:shipped-features
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
+    - src-tauri/Cargo.lock
+    - src-tauri/.cargo/**
+    - src-tauri/rust-toolchain*
+    - rust-toolchain*
+    - scripts/check-shipped-features.ts
+    - package.json
   # The generated cairn-workspace-hack (tenet 1503) holds a related rust-tests
   # lane's `-p` build in the workspace's feature universe. A dependency,
   # feature or lock change makes it stale, and a stale hack would make every

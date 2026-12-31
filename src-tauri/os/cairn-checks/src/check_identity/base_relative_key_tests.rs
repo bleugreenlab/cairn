@@ -1022,6 +1022,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "windows-tests"
             | "windows-app-tests"
             | "third-party-notices"
+            | "shipped-features"
             | "workspace-hack" => &["bun", "rust"],
             "executor-windows-check" | "macos-compile" => &["rust"],
             _ if check

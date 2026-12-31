@@ -2432,13 +2432,14 @@ pub enum RequestReport {
 impl<H> FleetRuntime<H> {
     pub fn request_report(&self, request_id: &str, holder: Option<&str>) -> RequestReport {
         let restoring = self.link_restoration() == crate::placement::LinkRestoration::Restoring;
+        let enrollment_known = self.enrolled_remotes_loaded();
         let away: Vec<(String, String)> = self
             .unattached_enrolled_remotes()
             .into_iter()
             .map(|remote| (remote.executor_id, remote.name))
             .collect();
-        let holder_enrolled = holder.is_some_and(|holder| {
-            holder == COLOCATED_EXECUTOR_ID || self.is_enrolled_remote(holder)
+        let holder_may_report = holder.is_some_and(|holder| {
+            holder == COLOCATED_EXECUTOR_ID || !enrollment_known || self.is_enrolled_remote(holder)
         });
         let connections = self.connections.lock();
         let reported = |entry: &ExecutorConnectionState| {
@@ -2487,7 +2488,7 @@ impl<H> FleetRuntime<H> {
                 Some(entry) => RequestReport::Unknown {
                     awaiting: vec![executor_public_name(entry)],
                 },
-                None if !holder_enrolled => RequestReport::Gone { inventoried: false },
+                None if !holder_may_report => RequestReport::Gone { inventoried: false },
                 None => RequestReport::Unknown {
                     awaiting: vec![away
                         .iter()
@@ -2513,7 +2514,7 @@ impl<H> FleetRuntime<H> {
                 .filter(|entry| !reported(entry))
                 .map(executor_public_name),
         );
-        if awaiting.is_empty() && !connections.is_empty() {
+        if enrollment_known && awaiting.is_empty() && !connections.is_empty() {
             RequestReport::Gone { inventoried: true }
         } else {
             RequestReport::Unknown { awaiting }

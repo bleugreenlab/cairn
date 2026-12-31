@@ -18,7 +18,7 @@ pub fn run_as_dedicated_host() {
 
 pub fn is_dedicated_host() -> bool {
     #[cfg(any(test, feature = "test-utils"))]
-    if std::env::var_os(DEDICATED_HOST_FOR_TEST).is_some() {
+    if crate::test_seal::SECURITY_SWITCHES && std::env::var_os(DEDICATED_HOST_FOR_TEST).is_some() {
         return true;
     }
     DEDICATED_HOST.load(Ordering::SeqCst)
@@ -738,7 +738,9 @@ fn allowed_protocols() -> Vec<&'static str> {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn local_remotes_for_test() -> bool {
-    std::env::var_os(DEDICATED_HOST_FOR_TEST).is_some_and(|value| value == LOCAL_REMOTES_FOR_TEST)
+    crate::test_seal::SECURITY_SWITCHES
+        && std::env::var_os(DEDICATED_HOST_FOR_TEST)
+            .is_some_and(|value| value == LOCAL_REMOTES_FOR_TEST)
 }
 
 fn global_options(command: &Command) -> Vec<OsString> {

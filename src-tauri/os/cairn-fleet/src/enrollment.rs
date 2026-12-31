@@ -446,7 +446,35 @@ impl<H> FleetRuntime<H> {
     }
 }
 
+pub(crate) struct EnrolledRemotesLoaded(tokio::sync::watch::Sender<bool>);
+
+impl Default for EnrolledRemotesLoaded {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(true).0)
+    }
+}
+
 impl<H> FleetRuntime<H> {
+    pub fn expect_enrolled_remotes(&self) {
+        self.enrolled_remotes_loaded.0.send_replace(false);
+    }
+
+    pub fn mark_enrolled_remotes_loaded(&self) {
+        self.enrolled_remotes_loaded.0.send_replace(true);
+        self.notify_enrollment_gate_changed();
+    }
+
+    pub(crate) async fn await_enrolled_remotes_loaded(&self) {
+        let mut loaded = self.enrolled_remotes_loaded.0.subscribe();
+        let _ = loaded.wait_for(|loaded| *loaded).await;
+    }
+
+    // WHY: a caller that concludes from a machine's absence reads this before `enrolled_remotes`;
+    // read afterwards, it could vouch for a map that was still being filled.
+    pub fn enrolled_remotes_loaded(&self) -> bool {
+        *self.enrolled_remotes_loaded.0.borrow()
+    }
+
     pub fn is_enrolled_remote(&self, executor_id: &str) -> bool {
         self.enrolled_remotes
             .lock()

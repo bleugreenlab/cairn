@@ -751,6 +751,57 @@ mod adoption {
     }
 
     #[tokio::test]
+    async fn a_sweep_before_the_enrolled_list_loads_leaves_a_remote_batch_to_its_result() {
+        let (orch, _base, _) = durable_env().await;
+        let db = &orch.db.local;
+        orch.fleet.expect_enrolled_remotes();
+        detached::insert(
+            db,
+            &detached::DetachedBatch {
+                job_id: "job-1".into(),
+                run_id: "run-1".into(),
+                lost_evidence: None,
+                ..detached::testing::running("request-1")
+            },
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,constraints_json,scoring_json,horizon_unix_ms,created_at) VALUES('event','entry',1,'runner-old','request-1','attempt-1','p','claimed','exec-a','{}','{}',0,1)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detached::sweep_unreported(&orch).await, 0);
+
+        orch.fleet
+            .declare_enrolled_remote("exec-a", "exec-a", "linux", "x86_64");
+        orch.fleet.mark_enrolled_remotes_loaded();
+        assert_eq!(detached::sweep_unreported(&orch).await, 0);
+
+        let mut frames = orch
+            .fleet
+            .attach_reported_machine_for_test("exec-a", &[("request-1", "attempt-1")]);
+        adopted::start(&orch);
+        orch.fleet.handle_executor_message(
+            "exec-a",
+            1,
+            result(completed(&orch, "hello from exec-a", None)),
+        );
+        assert!(is_ack(&next_frame(&mut frames, is_ack).await));
+        for _ in 0..200 {
+            if adopted_state(&orch).await.as_deref() == Some("delivered") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let row = detached::load(db, "request-1").await.unwrap().unwrap();
+        assert_eq!(row.state, detached::DetachedState::Settled);
+        assert!(row.output.unwrap().contains("hello from exec-a"));
+        assert!(row.late_report.is_none());
+    }
+
+    #[tokio::test]
     async fn a_cancel_leaves_a_parked_batch_whose_result_was_adopted() {
         use cairn_core::runs::batches::{cancel, detached};
         let (orch, base, _) = durable_env().await;

@@ -12481,6 +12481,12 @@ pub struct LearnedResourceEstimate {
 /// a missing edge as unmeasured and no workload requires it. The new version
 /// keeps an executor that reports the edge away from a runner that cannot
 /// decode it.
+///
+/// The runner remembers whether it has loaded its list of enrolled machines, and
+/// until then draws no conclusion from a machine's absence: it settles no batch
+/// and refuses no placement on that ground. The state stays in the runner and only
+/// delays its own decisions, so an older executor sends and receives the same
+/// messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]

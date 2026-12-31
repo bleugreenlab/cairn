@@ -15,6 +15,7 @@ fn every_restart_answer_links_its_request_lifecycle() {
                 lost_text(handle, None, commits),
                 lost_text(handle, Some(&placed), commits),
                 release_text(handle, &machines, commits),
+                loading_release_text(handle, commits),
             ];
             for text in answers {
                 assert!(text.contains("`cairn:~/batches/4`"), "{text}");

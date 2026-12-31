@@ -4203,6 +4203,7 @@ impl<H> FleetRuntime<H> {
             .ok_or_else(cancelled)?;
         let identity = (request.request_id.clone(), request.attempt_id.clone());
         loop {
+            let enrollment_known = self.enrolled_remotes_loaded();
             let figured = self
                 .figure(
                     FigureRequest {
@@ -4228,6 +4229,12 @@ impl<H> FleetRuntime<H> {
                 || host.refusal_policy(effective),
                 || host.pipe_floor_refuses(effective, now),
             );
+            let refused_without_enrollment =
+                self.without_colocated_executor() && needs_colocated_executor(effective);
+            if refusal.is_some() && !enrollment_known && !refused_without_enrollment {
+                self.await_enrollment_for(entry_id, request).await?;
+                continue;
+            }
             match self.join_figured(
                 PlacementJoin {
                     entry_id,
@@ -4274,6 +4281,41 @@ impl<H> FleetRuntime<H> {
                 JoinedPlacement::Joined(receiver) => return Ok(receiver),
             }
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn await_enrollment_for(
+        &self,
+        entry_id: &str,
+        request: &CellRequest,
+    ) -> Result<(), CellOutcome> {
+        // WHY: an entry that has not joined the dispatcher gets no delivery when it is withdrawn,
+        // so the wait looks at the queue itself.
+        const WITHDRAWAL_CHECK_MS: u64 = 1_000;
+        while !self.enrolled_remotes_loaded() {
+            if !matches!(
+                self.queue.state_of(entry_id),
+                Some(queue::EntryState::Queued)
+            ) {
+                return Err(CellOutcome::Cancelled {
+                    request_id: request.request_id.clone(),
+                    attempt_id: request.attempt_id.clone(),
+                });
+            }
+            let remaining = request.wait_horizon_unix_ms.saturating_sub(unix_time_ms());
+            if remaining == 0 {
+                return Err(executor_unavailable(
+                    "Cairn has not been able to load its list of enrolled machines, so it could not tell whether one of them can take this work. Nothing was run."
+                        .into(),
+                ));
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(remaining.min(WITHDRAWAL_CHECK_MS)),
+                self.await_enrolled_remotes_loaded(),
+            )
+            .await;
+        }
+        Ok(())
     }
 
     pub fn refuse_at_horizon(

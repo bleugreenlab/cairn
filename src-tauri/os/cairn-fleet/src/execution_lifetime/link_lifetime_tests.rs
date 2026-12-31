@@ -959,6 +959,47 @@ fn a_request_report_judges_the_machine_that_claimed_it() {
 }
 
 #[test]
+fn an_absent_machine_is_unknown_until_the_enrolled_list_is_loaded() {
+    let pool = Arc::new(FleetRuntime::<()>::default());
+    pool.expect_enrolled_remotes();
+    let (attached, mut connection) = fleet_entry("bbs", "linux", 0, &[]);
+    connection.snapshots_received = 1;
+    pool.connections.lock().insert(attached.clone(), connection);
+
+    assert_eq!(
+        pool.request_report("batch", Some("bginf-halo")),
+        RequestReport::Unknown {
+            awaiting: vec!["bginf-halo".to_string()]
+        },
+    );
+    assert_eq!(
+        pool.request_report("batch", None),
+        RequestReport::Unknown { awaiting: vec![] },
+        "every connected machine reported, but an unlisted one could still hold it"
+    );
+    assert_eq!(
+        pool.request_report("batch", Some(&attached)),
+        RequestReport::Gone { inventoried: true },
+        "a holder's own report needs no enrolled list"
+    );
+
+    pool.declare_enrolled_remote("bginf-halo", "halo", "linux", "x86_64");
+    pool.mark_enrolled_remotes_loaded();
+    for holder in [Some("bginf-halo"), None] {
+        assert_eq!(
+            pool.request_report("batch", holder),
+            RequestReport::Unknown {
+                awaiting: vec!["halo".to_string()]
+            },
+        );
+    }
+    assert_eq!(
+        pool.request_report("batch", Some("removed")),
+        RequestReport::Gone { inventoried: false },
+    );
+}
+
+#[test]
 fn the_account_of_a_claimed_attempt_reads_the_machines_own_lists() {
     let mut running = executing_fixture("request");
     running.attempt_id = "attempt".into();

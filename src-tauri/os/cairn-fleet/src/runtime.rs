@@ -57,6 +57,7 @@ pub struct FleetRuntime<H = ()> {
     pending_exact_scratch: Arc<Mutex<HashMap<String, PendingExactScratchProbe>>>,
     // WHY: lock order: always after `connections` where both are held.
     pub enrolled_remotes: Arc<Mutex<HashMap<String, EnrolledRemoteRecord>>>,
+    pub(crate) enrolled_remotes_loaded: crate::enrollment::EnrolledRemotesLoaded,
     pub connections: Arc<ConnectionTable>,
     pub unreconciled_executions: Arc<Mutex<HashMap<String, HeldExecutions>>>,
     pub(crate) accepted_scratch_accesses: Mutex<
@@ -195,6 +196,7 @@ impl<H> Default for FleetRuntime<H> {
             remote_client_checks: Default::default(),
             executor_listener: Default::default(),
             enrolled_remotes: Default::default(),
+            enrolled_remotes_loaded: Default::default(),
             connections: Default::default(),
             connection_generations: Default::default(),
             unreconciled_executions: Default::default(),

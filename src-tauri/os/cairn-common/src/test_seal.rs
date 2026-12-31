@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 pub const SEALED_ENV: &str = "CAIRN_TEST_SEALED";
 
+// WHY: release builds compile without debug assertions, so a shipped binary ignores the switches that
+// relax a security check even if its feature graph enables `test-utils`.
+pub(crate) const SECURITY_SWITCHES: bool = cfg!(any(test, debug_assertions));
+
 const CELL_TMPDIR_ENV: &str = "CAIRN_CELL_TMPDIR";
 
 const TOOL_CACHE_ENV: &str = "CAIRN_TOOL_CACHE";

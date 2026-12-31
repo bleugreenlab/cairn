@@ -694,6 +694,7 @@ pub enum LiveState {
     Unplaced { wait: String },
     InRunner,
     Awaiting { machines: Vec<String> },
+    LoadingMachines,
     Untracked,
 }
 
@@ -723,6 +724,7 @@ impl LiveState {
             Self::Awaiting { machines } => {
                 format!("waiting for {} to report", machines_phrase(machines))
             }
+            Self::LoadingMachines => "waiting for Cairn to load its list of machines".to_string(),
             Self::Untracked => "running".to_string(),
         }
     }
@@ -743,6 +745,7 @@ impl LiveState {
                 "this runner holds no task for it, and {}, which could hold it, has not reported since Cairn restarted. It settles from that report; cancelling it settles it as lost now and releases its branch",
                 machines_phrase(machines)
             ),
+            Self::LoadingMachines => "this runner holds no task for it, and Cairn has not finished loading its list of machines since it restarted, so it cannot yet say which one could hold it. It settles from that machine's report; cancelling it settles it as lost now and releases its branch".to_string(),
             Self::Untracked => "this runner holds no task for it, so it settles from its machine's own report or from evidence that it cannot report".to_string(),
         }
     }
@@ -785,20 +788,43 @@ pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
     if batch_is_live(orch, request_id) {
         return LiveState::InRunner;
     }
-    let holder = batch
+    let placed_on = batch
         .settlement
         .as_ref()
-        .and_then(|settlement| settlement.placed_on.as_ref())
-        .map(|placed| placed.executor_id.as_str());
+        .and_then(|settlement| settlement.placed_on.as_ref());
+    let holder = placed_on.map(|placed| placed.executor_id.as_str());
+    let loading = !orch.fleet.enrolled_remotes_loaded();
     match orch.fleet.request_report(request_id, holder) {
         cairn_fleet::execution_lifetime::RequestReport::Held { executor_id } => LiveState::Placed {
             on: orch.fleet.executor_name_for_text(&executor_id),
         },
+        cairn_fleet::execution_lifetime::RequestReport::Unknown { .. }
+            if loading && placed_on.is_none() =>
+        {
+            LiveState::LoadingMachines
+        }
         cairn_fleet::execution_lifetime::RequestReport::Unknown { awaiting } => {
-            LiveState::Awaiting { machines: awaiting }
+            LiveState::Awaiting {
+                machines: named_as_placed(awaiting, placed_on),
+            }
         }
         _ => LiveState::Untracked,
     }
+}
+
+// WHY: until the enrolled list is loaded the fleet knows an absent holder only by its id; the
+// batch recorded the name it was placed under.
+pub(super) fn named_as_placed(
+    awaiting: Vec<String>,
+    placed_on: Option<&super::PlacedOn>,
+) -> Vec<String> {
+    awaiting
+        .into_iter()
+        .map(|machine| match placed_on {
+            Some(placed) if placed.executor_id == machine => placed.name.clone(),
+            _ => machine,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -937,7 +963,7 @@ pub(crate) fn never_claimed_evidence(incarnation: &str, last_state: &str, last_m
     )
 }
 
-fn holder_gone_evidence(orch: &Orchestrator, holder: &Holder) -> String {
+fn holder_gone_evidence(holder: &Holder, inventoried: bool) -> String {
     let Holder::Machine {
         placed,
         claimed_ms,
@@ -949,7 +975,7 @@ fn holder_gone_evidence(orch: &Orchestrator, holder: &Holder) -> String {
     let claimed = claimed_ms
         .map(|ms| format!(" at {}", at(ms)))
         .unwrap_or_default();
-    let mut evidence = if orch.fleet.link_generation(&placed.executor_id).is_some() {
+    let mut evidence = if inventoried {
         format!(
             "`{}`, which claimed it{claimed}, has reported since Cairn restarted and neither holds nor lists it",
             placed.name
@@ -1601,7 +1627,8 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
                                 inventoried,
                             )
                             .await;
-                            mark_lost(orch, &db, id, &holder_gone_evidence(orch, &holder)).await
+                            mark_lost(orch, &db, id, &holder_gone_evidence(&holder, inventoried))
+                                .await
                         }
                     }
                 };

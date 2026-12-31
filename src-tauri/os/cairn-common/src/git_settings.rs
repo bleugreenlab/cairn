@@ -152,13 +152,15 @@ mod tests {
                     c => key.push(c),
                 }
             }
-            // WHY: git also lists headings for whole families, and one `includeIf` condition.
+            // WHY: git also lists headings for whole families, and one `includeIf` condition, which
+            // Apple's Git 2.50.1 spells with a trailing colon.
             let not_settings = [
                 "extensions.x",
                 "feature.x",
                 "bundle.x",
                 "http.x.x",
                 "hasconfig:remote.x.url",
+                "hasconfig:remote.x.url:",
             ];
             if not_settings.contains(&key.as_str()) {
                 continue;

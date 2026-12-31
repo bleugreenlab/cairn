@@ -1190,8 +1190,21 @@ pub fn release_text(handle: &str, machines: &[String], commits: bool) -> String 
         [one] => format!("{one} has not reported"),
         many => format!("{} have not reported", many.join(", ")),
     };
+    release_text_while(handle, &away, commits)
+}
+
+#[doc(hidden)]
+pub fn loading_release_text(handle: &str, commits: bool) -> String {
+    release_text_while(
+        handle,
+        "Cairn has not been able to load its list of machines",
+        commits,
+    )
+}
+
+fn release_text_while(handle: &str, away: &str, commits: bool) -> String {
     format!(
-        "Cairn restarted while this batch was running, and {away} in the {} minutes since. Nothing was cancelled: when it does, the batch's result settles `{handle}`{}, and reaches this job as a notice. Do not re-run it. That handle reads its whole lifecycle.",
+        "Cairn restarted while this batch was running, and {away} in the {} minutes since. Nothing was cancelled: once its machine reports, the batch's result settles `{handle}`{}, and reaches this job as a notice. Do not re-run it. That handle reads its whole lifecycle.",
         RELEASE_AFTER.as_secs() / 60,
         if commits {
             " and its commit is published there"
@@ -1408,6 +1421,7 @@ pub async fn judge_unheard(orch: &Orchestrator) {
                     continue;
                 }
             };
+            let loading = !orch.fleet.enrolled_remotes_loaded();
             match orch.fleet.request_report(
                 request_id,
                 placed_on.as_ref().map(|placed| placed.executor_id.as_str()),
@@ -1447,13 +1461,13 @@ pub async fn judge_unheard(orch: &Orchestrator) {
                     .await;
                 }
                 RequestReport::Unknown { awaiting } if uptime >= RELEASE_AFTER => {
-                    release_wait(
-                        orch,
-                        &db,
-                        &record,
-                        &release_text(&handle, &awaiting, *commits),
-                    )
-                    .await;
+                    let text = if loading && placed_on.is_none() {
+                        loading_release_text(&handle, *commits)
+                    } else {
+                        let machines = detached::named_as_placed(awaiting, placed_on.as_ref());
+                        release_text(&handle, &machines, *commits)
+                    };
+                    release_wait(orch, &db, &record, &text).await;
                 }
                 RequestReport::Unknown { .. } => {}
             }

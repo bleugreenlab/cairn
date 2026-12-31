@@ -20,13 +20,41 @@ pub fn refusal_searched_upwards(path: &Path) -> Option<String> {
 
 #[cfg(unix)]
 fn check(path: &Path, sticky_is_enough: bool) -> Option<String> {
+    check_beneath(path, sticky_is_enough, trusted_base().as_deref())
+}
+
+#[cfg(all(unix, not(any(test, feature = "test-utils"))))]
+fn trusted_base() -> Option<std::path::PathBuf> {
+    None
+}
+
+// WHY: a fixture controls only what it creates, and the machine's temp folder may sit beneath a
+// folder other accounts can write.
+#[cfg(all(unix, any(test, feature = "test-utils")))]
+fn trusted_base() -> Option<std::path::PathBuf> {
+    if !crate::test_seal::SECURITY_SWITCHES {
+        return None;
+    }
+    std::env::temp_dir().canonicalize().ok()
+}
+
+#[cfg(unix)]
+fn check_beneath(
+    path: &Path,
+    sticky_is_enough: bool,
+    trusted_base: Option<&Path>,
+) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
 
     let resolved = match path.canonicalize() {
         Ok(resolved) => resolved,
         Err(error) => return Some(format!("{} could not be examined: {error}", path.display())),
     };
-    for (depth, place) in resolved.ancestors().enumerate() {
+    let trusted_base = trusted_base.filter(|base| resolved != *base && resolved.starts_with(base));
+    let examined = resolved
+        .ancestors()
+        .take_while(|place| Some(*place) != trusted_base);
+    for (depth, place) in examined.enumerate() {
         let metadata = match std::fs::symlink_metadata(place) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -188,5 +216,56 @@ mod tests {
         mode(&file, 0o644);
         mode(&folder, 0o777);
         assert!(refusal(&file).unwrap().contains("every account"));
+    }
+
+    #[test]
+    fn only_places_strictly_inside_the_trusted_base_are_spared_the_folders_above_it() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = home.path().canonicalize().unwrap().join("shared");
+        let base = shared.join("base");
+        let beside = shared.join("base-other");
+        let (inside, outside) = (base.join("config"), beside.join("config"));
+        let link = base.join("link");
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for folder in [&shared, &base, &beside] {
+            std::fs::create_dir(folder).unwrap();
+            mode(folder, 0o755);
+        }
+        for file in [&inside, &outside] {
+            std::fs::write(file, "").unwrap();
+            mode(file, 0o644);
+        }
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        mode(&shared, 0o777);
+        let refused = |place: &Path| {
+            Some(format!(
+                "{} can be written by every account",
+                place.display()
+            ))
+        };
+
+        assert_eq!(check_beneath(&inside, true, None), refused(&shared));
+        assert_eq!(check_beneath(&inside, true, Some(&base)), None);
+        for path in [&base, &outside, &link] {
+            assert_eq!(
+                check_beneath(path, true, Some(&base)),
+                refused(&shared),
+                "{}",
+                path.display()
+            );
+        }
+
+        mode(&inside, 0o666);
+        assert_eq!(check_beneath(&inside, true, Some(&base)), refused(&inside));
+        mode(&inside, 0o644);
+        let folder = base.join("folder");
+        let nested = folder.join("config");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&nested, "").unwrap();
+        mode(&nested, 0o644);
+        mode(&folder, 0o777);
+        assert_eq!(check_beneath(&nested, true, Some(&base)), refused(&folder));
     }
 }

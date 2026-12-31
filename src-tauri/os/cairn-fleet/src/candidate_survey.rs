@@ -2067,6 +2067,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
                 UnplaceableReason::NoCapableMachine(self.colocated_executor_off_refusal())
             });
         }
+        if !self.enrolled_remotes_loaded() {
+            return None;
+        }
         let enrolled = self.enrolled_remotes.lock().unwrap();
         if enrolled
             .values()
@@ -2110,6 +2113,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
             return Some(reason);
         }
         if selector.is_none() && verdict_platforms.is_empty() {
+            return None;
+        }
+        if !self.enrolled_remotes_loaded() {
             return None;
         }
         let admits_platform = |os: &str, arch: &str| {
@@ -2374,6 +2380,29 @@ mod fleet_placeability_tests {
             fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()], &[]),
             None
         );
+    }
+
+    #[test]
+    fn nothing_is_unplaceable_until_the_enrolled_list_is_loaded() {
+        let fleet = FleetRuntime::<()>::default().open_admission_for_test();
+        let named = ExecutorSelector {
+            name: Some("absent".into()),
+            ..Default::default()
+        };
+        let platform = ["plan9".to_string()];
+        fleet.expect_enrolled_remotes();
+        assert_eq!(fleet.unplaceable_reason(Some(&named), &[], &[]), None);
+        assert_eq!(fleet.unplaceable_reason(None, &platform, &[]), None);
+
+        fleet.mark_enrolled_remotes_loaded();
+        assert!(matches!(
+            fleet.unplaceable_reason(Some(&named), &[], &[]),
+            Some(UnplaceableReason::UnknownExecutorName { .. })
+        ));
+        assert!(matches!(
+            fleet.unplaceable_reason(None, &platform, &[]),
+            Some(UnplaceableReason::NoCapableMachine(_))
+        ));
     }
 
     #[test]

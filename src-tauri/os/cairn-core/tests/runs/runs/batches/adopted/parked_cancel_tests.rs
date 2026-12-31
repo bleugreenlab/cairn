@@ -11,23 +11,29 @@ use cairn_db::turso::params;
 use std::time::Duration;
 #[tokio::test]
 async fn an_unenrolled_holder_seals_only_its_local_capture() {
+    seals_only_its_local_capture("cairn://p/prj/1/1/builder/calls/7/items/0/output").await;
+}
+
+#[tokio::test]
+async fn an_unenrolled_holder_seals_a_thread_calls_capture() {
+    seals_only_its_local_capture("cairn://p/prj/t/judgment/calls/7/items/0/output").await;
+}
+
+async fn seals_only_its_local_capture(output: &str) {
     use cairn_core_base::execution_outputs::{
         accept_batch_attempt, append_batch, read_owner, BatchCapture, OutputState,
     };
-    use cairn_uri::OutputOwner;
 
     cairn_common::scratch::testing::pin_private_root();
     let root = tempfile::tempdir().unwrap();
     let (orch, db) = fixture(root.path()).await;
     crate::unit_defaults(&orch);
-    let owner = OutputOwner::NodeCallItem {
-        project: "prj".into(),
-        number: 1,
-        exec_seq: 1,
-        node_id: "builder".into(),
-        call: 7,
-        item: 0,
+    let Ok(cairn_uri::CairnResource::ExecutionOutput { owner }) =
+        cairn_uri::delegate_thread_descendant(cairn_uri::parse_uri(output).unwrap())
+    else {
+        panic!("{output} is an execution output");
     };
+    assert_eq!(owner.uri(), output);
     let registration = BatchCapture::prepare(
         &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
         &owner,

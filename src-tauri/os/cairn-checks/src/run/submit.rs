@@ -62,12 +62,11 @@ async fn submit_check_batch(
         .partition(|item| runner_globs(item).is_some());
     let unreadable =
         refuse_items_under_unreadable_config(host, &batch.project_id, &mut cell_items).await;
-    let unplaceable = refuse_unplaceable_items(
-        host.fleet(),
-        &mut cell_items,
-        batch.producer.consumer != CheckConsumer::MainCadence
-            && batch.mutation_policy == MutationPolicy::PureVerdict,
-    );
+    let allows_cross = batch.producer.consumer != CheckConsumer::MainCadence
+        && batch.mutation_policy == MutationPolicy::PureVerdict;
+    let late_question =
+        LatePlacementQuestion::before_enrollment(host.fleet(), &cell_items, allows_cross);
+    let unplaceable = refuse_unplaceable_items(host.fleet(), &mut cell_items, allows_cross);
     cell_items.extend(runner_items);
     let (admitted, mut refused) =
         reserve_batch_items(host.dbs().local.clone(), &batch.project_id, cell_items);
@@ -118,8 +117,10 @@ async fn submit_check_batch(
             .collect::<Vec<_>>()
             .join(", ");
         loop {
-            let presented =
-                off_frame(|| submit_reserved_check_batch(host, batch.clone(), &patience)).await?;
+            let presented = off_frame(|| {
+                submit_reserved_check_batch(host, batch.clone(), &patience, late_question.as_ref())
+            })
+            .await?;
             let CapacityRetry::Again { backoff } = capacity_retry_decision(&presented.outcome)
             else {
                 break Ok::<_, String>(presented.outcome);
@@ -207,6 +208,7 @@ async fn submit_reserved_check_batch(
     host: &dyn ChecksHost,
     batch: PlannedCheckBatchRequest,
     patience: &CheckPatience,
+    late_question: Option<&LatePlacementQuestion>,
 ) -> Result<PresentedBatch, String> {
     let (forecast_selector, forecast_verdict_platforms) =
         merge_batch_selector(&batch.items).unwrap_or_default();
@@ -222,6 +224,9 @@ async fn submit_reserved_check_batch(
     let complete = batch.on_group_complete.clone();
     let mut outcome =
         off_frame(|| submit_single_planned_check_batch(host, batch, &wait, patience)).await?;
+    if let Some(question) = late_question {
+        question.answer(host.fleet(), &mut outcome);
+    }
     attribute_capacity_wait(&mut outcome, &wait);
     if capacity_retry_decision(&outcome) == CapacityRetry::Surface {
         if let Some(complete) = complete {

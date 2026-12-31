@@ -490,7 +490,9 @@ pub async fn patch_pins_as_operator(
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
-    let Some(cairn_uri::CairnResource::ExecutionOutput { .. }) = cairn_uri::parse_uri(uri) else {
+    let Some(cairn_uri::CairnResource::ExecutionOutput { .. }) = cairn_uri::parse_uri(uri)
+        .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+    else {
         return Err("Expected an execution output URI".into());
     };
     let change = ChangeItem {

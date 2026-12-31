@@ -246,28 +246,86 @@ pub fn refuse_unplaceable_items(
 ) -> HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>> {
     let mut refused = HashMap::new();
     items.retain(|item| {
-        use cairn_fleet::candidate_survey::UnplaceableReason;
-        let failure = match fleet.unplaceable_reason(
-            item.executor.as_ref(),
-            &item.verdict_platforms,
-            &if allows_cross {
-                crate::run::wire::item_cross_verdict_targets(item)
-            } else {
-                Vec::new()
-            },
-        ) {
-            Some(UnplaceableReason::NoCapableMachine(reason)) => {
-                CheckExecutionFailure::NotPlaceable(reason)
-            }
-            Some(reason @ UnplaceableReason::UnknownExecutorName { .. }) => {
-                CheckExecutionFailure::UnknownExecutorName(configuration_error(reason))
-            }
-            None => return true,
+        let Some(failure) = unplaceable_failure(fleet, item, allows_cross) else {
+            return true;
         };
         refused.insert(item.index, Err(failure));
         false
     });
     refused
+}
+
+fn unplaceable_failure(
+    fleet: &cairn_fleet::Fleet<()>,
+    item: &PlannedCheckBatchItem,
+    allows_cross: bool,
+) -> Option<CheckExecutionFailure> {
+    use cairn_fleet::candidate_survey::UnplaceableReason;
+    let cross_targets = if allows_cross {
+        crate::run::wire::item_cross_verdict_targets(item)
+    } else {
+        Vec::new()
+    };
+    let reason = fleet.unplaceable_reason(
+        item.executor.as_ref(),
+        &item.verdict_platforms,
+        &cross_targets,
+    )?;
+    Some(match reason {
+        UnplaceableReason::NoCapableMachine(reason) => CheckExecutionFailure::NotPlaceable(reason),
+        reason @ UnplaceableReason::UnknownExecutorName { .. } => {
+            CheckExecutionFailure::UnknownExecutorName(configuration_error(reason))
+        }
+    })
+}
+
+pub(crate) fn found_no_machine<T>(result: &Result<T, CheckExecutionFailure>) -> bool {
+    matches!(
+        result,
+        Err(CheckExecutionFailure::Substrate(failure))
+            if matches!(
+                failure.shape(),
+                SubstrateFailureShape::NoMachine | SubstrateFailureShape::Capacity
+            )
+    )
+}
+
+// WHY: checks submitted before the enrolled list was loaded passed `refuse_unplaceable_items`
+// unjudged; placement waits for the list, but its refusal does not say the configuration is wrong.
+pub(crate) struct LatePlacementQuestion {
+    items: Vec<PlannedCheckBatchItem>,
+    allows_cross: bool,
+}
+
+impl LatePlacementQuestion {
+    pub(crate) fn before_enrollment(
+        fleet: &cairn_fleet::Fleet<()>,
+        items: &[PlannedCheckBatchItem],
+        allows_cross: bool,
+    ) -> Option<Self> {
+        (!fleet.enrolled_remotes_loaded()).then(|| Self {
+            items: items.to_vec(),
+            allows_cross,
+        })
+    }
+
+    pub(crate) fn answer(
+        &self,
+        fleet: &cairn_fleet::Fleet<()>,
+        outcome: &mut PlannedCheckBatchOutcome,
+    ) {
+        for item in &self.items {
+            let Some(result) = outcome.results.get_mut(&item.index) else {
+                continue;
+            };
+            if !found_no_machine(result) {
+                continue;
+            }
+            if let Some(failure) = unplaceable_failure(fleet, item, self.allows_cross) {
+                *result = Err(failure);
+            }
+        }
+    }
 }
 
 pub async fn refuse_items_under_unreadable_config(

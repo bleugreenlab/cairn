@@ -669,6 +669,127 @@ fn assert_one_ack(frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMess
     assert_eq!(acks, 1);
 }
 
+type PinnedCheck =
+    tokio::task::JoinHandle<Result<cairn_checks::run::result::ManualConfiguredCheckResult, String>>;
+
+async fn pinned_check_submitted_before_enrollment(
+    home: &std::path::Path,
+) -> (Orchestrator, PinnedCheck) {
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+    jj_bin().expect("submission requires the pinned jj tool");
+    let repo = home.join("repo");
+    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+    init_project(&repo);
+    std::fs::write(
+        repo.join(".cairn/config.yaml"),
+        format!("checks:\n  smoke:\n    command: echo smoke\n    executor: {{name: {REMOTE}}}\n    verdictPlatforms: [linux]\n"),
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "pinned check"]);
+    let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    let db = Arc::new(
+        LocalDb::open_migrated_for_test(home.join("runner.db"))
+            .await
+            .unwrap(),
+    );
+    db.execute(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+         VALUES('p','default','P','P',?1,'main',1,1)",
+        (repo.to_string_lossy().into_owned(),),
+    )
+    .await
+    .unwrap();
+    cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
+    let orch = boot(home, db.clone()).await;
+    orch.fleet.expect_enrolled_remotes();
+    let contract = resolve_check_contract_at_commit(
+        &orch,
+        db.clone(),
+        CheckRunTarget {
+            job_id: "manual".into(),
+            project_id: "p".into(),
+            project_key: "P".into(),
+            repository_path: repo.to_string_lossy().into_owned(),
+            attribution_target: "main".into(),
+            attribution_commit: None,
+        },
+        head,
+        "smoke",
+        None,
+        cairn_fleet::check_declaration::RequestedSelection::Full,
+    )
+    .await
+    .unwrap();
+    let submitting = orch.clone();
+    let mut check = cairn_common::task::spawn(async move {
+        execute_check_contract(
+            &submitting,
+            db,
+            contract,
+            CheckRunProducer {
+                identity: CheckProducer::new(CheckConsumer::Requested, "manual"),
+                adopt: None,
+                tool_use_id: "manual-check:pinned:0".into(),
+                node_kind: "manual-check".into(),
+                owner_job_id: None,
+                seat: cairn_fleet::seat::CheckSeat::Ordinary,
+            },
+            true,
+            Arc::new(|_| {}),
+        )
+        .await
+    });
+    let early = tokio::time::timeout(std::time::Duration::from_secs(3), &mut check).await;
+    assert!(
+        early.is_err(),
+        "answered before the list was loaded: {early:?}"
+    );
+    (orch, check)
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_check_pinned_to_an_enrolled_machine_is_offered_once_the_list_loads() {
+    let home = tempfile::tempdir().unwrap();
+    let (orch, check) = pinned_check_submitted_before_enrollment(home.path()).await;
+    orch.fleet
+        .declare_enrolled_remote(REMOTE, REMOTE, "linux", "x86_64");
+    orch.fleet.mark_enrolled_remotes_loaded();
+    let mut frames = orch.fleet.attach_joining_machine_for_test(REMOTE);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !matches!(
+            frames.recv().await.expect("the machine stays attached"),
+            ExecutorMessage::Offer { .. }
+        ) {}
+    })
+    .await
+    .expect("the check is offered to the machine it names");
+    check.abort();
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_check_pinned_to_an_unknown_name_is_a_configuration_error_once_the_list_loads() {
+    let home = tempfile::tempdir().unwrap();
+    let (orch, check) = pinned_check_submitted_before_enrollment(home.path()).await;
+    orch.fleet
+        .declare_enrolled_remote("other", "other", "linux", "x86_64");
+    orch.fleet.mark_enrolled_remotes_loaded();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), check)
+        .await
+        .expect("the unknown name is answered")
+        .unwrap()
+        .unwrap();
+    let no_verdict = result.no_verdict.expect("nothing ran");
+    assert_eq!(no_verdict.kind, "unknown_executor_name");
+    assert!(
+        no_verdict.cause.contains("Configuration error") && no_verdict.cause.contains("other"),
+        "{}",
+        no_verdict.cause
+    );
+}
+
 async fn next_physical_frame(
     orch: &Orchestrator,
     frames: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutorMessage>,

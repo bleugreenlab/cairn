@@ -6,9 +6,11 @@ pub async fn submit_review_check(
     request: CellRequest,
     mut recording_plan: CheckAdoptionRecordingPlan,
 ) -> Result<CheckExecResult, CheckExecutionFailure> {
+    let enrollment_known = host.fleet().enrolled_remotes_loaded();
     if let Some(warning) = unknown_executor_name_warning(host.fleet(), request.executor.as_ref()) {
         return Err(CheckExecutionFailure::UnknownExecutorName(warning));
     }
+    let selector = request.executor.clone();
     let build_service = host.build_service();
     if let Some(failure) = active_build_service_failure(&build_service) {
         return Err(CheckExecutionFailure::Substrate(
@@ -77,6 +79,11 @@ pub async fn submit_review_check(
             "the granted check did not deliver an item to its recorder",
         )
         .await;
+    }
+    if !enrollment_known && found_no_machine(&result) {
+        if let Some(warning) = unknown_executor_name_warning(host.fleet(), selector.as_ref()) {
+            return Err(CheckExecutionFailure::UnknownExecutorName(warning));
+        }
     }
     result
 }
