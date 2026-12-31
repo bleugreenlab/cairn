@@ -190,9 +190,15 @@ pub(super) async fn dispatch(
                     format!("Would send {} raw chars to terminal {slug}", content.len())
                 }
             } else {
-                terminal::append_terminal_input(orch, resource, content, submit)
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?
+                terminal::append_terminal_input(
+                    orch,
+                    resource,
+                    content,
+                    submit,
+                    request.run_id.as_deref(),
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?
             }
         }
         (

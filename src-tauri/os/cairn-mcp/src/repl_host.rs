@@ -148,6 +148,7 @@ pub async fn open_repl(
             placement: cairn_core::internal::fleet::residency::ResidentLanding {
                 machine,
                 rehomed_from: None,
+                unfenced: running.landing().unfenced.clone(),
             }
             .describe(),
         });

@@ -759,6 +759,54 @@ mod child_agent_snapshot_tests {
     }
 
     #[tokio::test]
+    async fn a_workflow_takes_the_fence_of_the_agent_that_called_it() {
+        let fx = fixture("workflow-caller-fence.db").await;
+        seed_builder(&fx).await;
+        let host = seed_thread(&fx).await;
+        insert_child_with_agent_snapshot(
+            &fx.orch,
+            fx.db.clone(),
+            child("denied", "ts", Some(&host), None, None, "auditor"),
+        )
+        .await
+        .unwrap();
+        for (workflow, caller) in [
+            ("under-ask", "b"),
+            ("under-allow", "ts"),
+            ("under-deny", "denied"),
+            ("nested", "under-deny"),
+        ] {
+            insert_child_job_session_run(
+                fx.db.clone(),
+                child(workflow, caller, None, None, None, "workflow"),
+            )
+            .await
+            .unwrap();
+        }
+        let mut alone = child("alone", "b", None, None, None, "workflow");
+        alone.parent_job_id = None;
+        alone.issue_id = Some("i".into());
+        alone.execution_id = Some("e".into());
+        insert_child_job_session_run(fx.db.clone(), alone)
+            .await
+            .unwrap();
+
+        for (run, fence) in [
+            ("under-ask-run", Fence::Ask),
+            ("under-allow-run", Fence::Allow),
+            ("under-deny-run", Fence::Deny),
+            ("nested-run", Fence::Deny),
+            ("alone-run", Fence::Ask),
+        ] {
+            assert_eq!(
+                fence_policy_for_run(&fx.orch, run).await,
+                Ok(fence),
+                "{run}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_child_whose_agent_cannot_be_snapshotted_is_never_created() {
         let fx = fixture("child-snapshot-unresolvable.db").await;
         seed_builder(&fx).await;

@@ -177,6 +177,7 @@ pub use snapshots::store_launch_event_with_turn;
 pub(crate) use workflow::delete_workflow_run_row;
 pub use workflow::is_workflow_agent_config;
 pub use workflow::is_workflow_job;
+pub(crate) use workflow::mark_workflow_unfenced;
 pub(crate) use workflow::prepare_workflow_run;
 pub(crate) use workflow::redispatch_crashed_workflows;
 pub(crate) use workflow::start_workflow_run;

@@ -110,6 +110,13 @@ pub async fn spawn_workflow_process(
         }
         None => None,
     };
+    let fenced = cairn_core_base::services::sandbox::sandbox_applies(
+        crate::authorization::fence::fence_policy_for_run(orch, &params.run_id)
+            .await
+            .map_err(|reason| {
+                format!("the workflow was not started: its fence could not be read: {reason}")
+            })?,
+    );
     let output_name = params.output_name.clone();
     let tip = crate::fleet::residency::resolve_logical_commit(
         orch,
@@ -117,15 +124,28 @@ pub async fn spawn_workflow_process(
         &params.anchor_branch,
     )
     .await?;
+    let holder = ResidencyHolder::Workflow {
+        run_id: params.run_id.clone(),
+    };
+    let allowed = crate::fleet::unfenced::for_resident(
+        orch,
+        fenced,
+        crate::runs::batches::sandbox_policy::RunCheckout::AgentOwned,
+        &holder,
+        None,
+    )
+    .await;
+    let fenced_spawn = fenced && allowed.is_none();
+    if fenced_spawn {
+        leave_home_that_cannot_fence(orch, &holder, &params.run_id).await?;
+    }
     let fence = crate::fleet::residency::acquire(
         orch,
         ResidencyAcquireRequest {
             dev_setup_memory_bytes: 0,
             dev_home_actor: None,
             explicit_executor_name: None,
-            holder: ResidencyHolder::Workflow {
-                run_id: params.run_id.clone(),
-            },
+            holder,
             owner_ref: None,
             selector: None,
             executor: None,
@@ -150,6 +170,7 @@ pub async fn spawn_workflow_process(
             ),
             waiting_since_unix_ms: cairn_fleet::unix_time_ms(),
         },
+        fenced_spawn,
     )
     .await
     .map_err(|refusal| refusal.diagnostic)?;
@@ -252,13 +273,34 @@ pub async fn spawn_workflow_process(
         "await import(process.env.CAIRN_RUNTIME_ASSETS + \"/workflow/{}\")",
         entry.replace('"', "\\\"")
     );
-    let sandbox_mode =
-        match crate::authorization::fence::resolve_fence_policy(orch, Some(&params.run_id)).await {
-            Some(fence) if cairn_core_base::services::sandbox::sandbox_applies(fence) => {
-                ProcessSandboxMode::Confined
-            }
-            _ => ProcessSandboxMode::CredentialFloor,
-        };
+    let started = async {
+        let unfenced = crate::fleet::unfenced::on_landing(
+            orch,
+            fenced,
+            allowed.as_ref(),
+            &fence.holder,
+            &format!("workflow `{}`", params.workflow_id),
+        )
+        .await?;
+        let executor_id = unfenced
+            .as_ref()
+            .map(|machine| machine.executor_id.as_str());
+        crate::execution::jobs::mark_workflow_unfenced(&orch.db.local, &params.run_id, executor_id)
+            .await?;
+        Ok::<_, String>(unfenced)
+    };
+    let unfenced = match started.await {
+        Ok(unfenced) => unfenced,
+        Err(error) => {
+            crate::fleet::residency::rollback(orch, &fence, &params.run_id).await;
+            return Err(error);
+        }
+    };
+    let sandbox_mode = if fenced && unfenced.is_none() {
+        ProcessSandboxMode::Confined
+    } else {
+        ProcessSandboxMode::CredentialFloor
+    };
     let placed = orch.fleet.residency_route_executor(&fence.holder);
     let routed = match workflow_runtime_env(
         orch,
@@ -342,6 +384,21 @@ pub async fn spawn_workflow_process(
     drop(launch_claim);
     let _ = transition_run_to_live(WORKFLOW_BACKEND_NAME, orch, &run_db, &params.run_id);
     let _ = crate::execution::jobs::start_turn(orch, &params.turn_id, &params.run_id);
+    if let Some(machine) = &unfenced {
+        if let Err(error) = crate::messages::transcript::insert_system_message_sync(
+            orch,
+            &params.run_id,
+            params.session_id.as_deref(),
+            Some(&params.turn_id),
+            &machine.note(),
+            serde_json::json!({ "unfenced_executor_id": machine.executor_id }),
+        ) {
+            log::warn!(
+                "workflow run {} could not record that it has no sandbox: {error}",
+                params.run_id
+            );
+        }
+    }
     // WHY: A short-lived script can exit before StartProcess returns. Bind the run
     // and turn before claiming its buffered exit under the event lock.
     let early_exit = {
@@ -385,6 +442,27 @@ pub async fn spawn_workflow_process(
         }
     });
     Ok(())
+}
+
+// WHY: a workflow's environment holds only the process this start replaces, so nothing else is
+// lost by giving it up. Reacquiring it would keep the workflow on a machine that can't fence it.
+async fn leave_home_that_cannot_fence(
+    orch: &Orchestrator,
+    holder: &cairn_common::executor_protocol::ResidencyHolder,
+    run_id: &str,
+) -> Result<(), String> {
+    let stranded = orch
+        .fleet
+        .residency_route_executor(holder)
+        .is_some_and(|executor_id| orch.fleet.fence_gap(&executor_id).is_some());
+    let Some(fence) = stranded
+        .then(|| orch.fleet.residency_fence(holder))
+        .flatten()
+    else {
+        return Ok(());
+    };
+    crate::fleet::residency::stop(orch, &fence, run_id).await?;
+    crate::fleet::residency::release(orch, &fence).await
 }
 
 pub(crate) fn workflow_runtime_env(
@@ -641,14 +719,23 @@ mod launch_env_tests {
             .unwrap();
         orch.db
             .local
-            .execute(
-                "INSERT INTO runs(id, project_id, status, created_at, updated_at)
-                 VALUES('workflow-probe','p','starting',1,1)",
-                (),
+            .execute_script(
+                "INSERT INTO jobs(id, project_id, agent_config_id, status, created_at, updated_at)
+                   VALUES('workflow-job','p','workflow','running',1,1);
+                 INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+                   VALUES('workflow-probe','p','workflow-job','starting',1,1);",
             )
             .await
             .unwrap();
-        let observed = config.path().join("workflow-env.json");
+        let outside = config.path().join("outside-the-fence");
+        let scratches = config.path().join("executor-home/tmp");
+        let written = || {
+            std::fs::read_dir(&scratches)
+                .ok()?
+                .flatten()
+                .map(|scratch| scratch.path().join("workflow-env.json"))
+                .find(|path| path.is_file())
+        };
         let package = config.path().join("package");
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(package.join("package.json"), "{}").unwrap();
@@ -657,10 +744,8 @@ mod launch_env_tests {
             &script,
             format!(
                 // WHY: The test needs the capability to stay registered until inspection.
-                "const fs = require('fs');\nawait Bun.write({part:?}, JSON.stringify(process.env));\nfs.renameSync({part:?}, {path:?});\nwhile (!fs.existsSync({release:?})) await Bun.sleep(100);\nconsole.error('discard this prefix');\nfor (let i = 0; i < 110; i++) console.error('earlier diagnostic ' + i);\nconsole.error('Error: input manifest is missing');\nconsole.error('Authorization: Bearer planted-canary-0123456789');\nprocess.exit(1);\n",
-                part = format!("{}.part", observed.display()),
-                path = observed.display().to_string(),
-                release = format!("{}.release", observed.display()),
+                "const fs = require('fs');\nconst observed = require('path').dirname(process.env.CAIRN_RUNTIME_ASSETS) + '/workflow-env.json';\ntry {{ fs.writeFileSync({outside:?}, ''); }} catch {{}}\nfs.writeFileSync(observed + '.part', JSON.stringify(process.env));\nfs.renameSync(observed + '.part', observed);\nwhile (!fs.existsSync(observed + '.release')) await Bun.sleep(100);\nconsole.error('discard this prefix');\nfor (let i = 0; i < 110; i++) console.error('earlier diagnostic ' + i);\nconsole.error('Error: input manifest is missing');\nconsole.error('Authorization: Bearer planted-canary-0123456789');\nprocess.exit(1);\n",
+                outside = outside.display().to_string(),
             ),
         )
         .unwrap();
@@ -685,7 +770,10 @@ mod launch_env_tests {
         .await
         .expect("the workflow starts");
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while !observed.is_file() {
+        let observed = loop {
+            if let Some(observed) = written() {
+                break observed;
+            }
             if std::time::Instant::now() >= deadline {
                 let run = orch
                     .db
@@ -710,6 +798,10 @@ mod launch_env_tests {
                 panic!("the workflow never wrote its environment; its run: {run:?}");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // WHY: the macOS fence grants the account's temp directory, which can hold this fixture.
+        if cfg!(target_os = "linux") {
+            assert!(!outside.exists(), "the workflow wrote outside its fence");
         }
         let env = std::fs::read_to_string(&observed).unwrap();
         let leaks = launch_canary::leaks(&env, &[]);

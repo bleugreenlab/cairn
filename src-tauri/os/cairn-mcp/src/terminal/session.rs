@@ -407,6 +407,7 @@ struct TerminalTargetRow {
     status: String,
     exit_code: Option<i32>,
     exited_at: Option<i64>,
+    unfenced_executor_id: Option<String>,
 }
 
 async fn lookup_terminal_row_for_target(
@@ -421,7 +422,7 @@ async fn lookup_terminal_row_for_target(
             let mut rows = if let Some(job_id) = job_id {
                 conn.query(
                     "
-                    SELECT id, session_id, status, exit_code, exited_at
+                    SELECT id, session_id, status, exit_code, exited_at, unfenced_executor_id
                     FROM job_terminals
                     WHERE job_id = ?1 AND slug = ?2
                     LIMIT 1
@@ -432,7 +433,7 @@ async fn lookup_terminal_row_for_target(
             } else {
                 conn.query(
                     "
-                    SELECT id, session_id, status, exit_code, exited_at
+                    SELECT id, session_id, status, exit_code, exited_at, unfenced_executor_id
                     FROM job_terminals
                     WHERE project_id = ?1 AND job_id IS NULL AND slug = ?2
                     LIMIT 1
@@ -450,6 +451,7 @@ async fn lookup_terminal_row_for_target(
                         status: row.text(2)?,
                         exit_code: row.opt_i64(3)?.map(|code| code as i32),
                         exited_at: row.opt_i64(4)?,
+                        unfenced_executor_id: row.opt_text(5)?,
                     })
                 })
                 .transpose()
@@ -603,17 +605,25 @@ pub async fn append_terminal_input(
     resource: &CairnResource,
     content: &str,
     submit: bool,
+    caller_run_id: Option<&str>,
 ) -> Result<String, String> {
     let target = resolve_terminal_resource_target(&orch.db.local, resource)
         .await
         .map_err(|e| e.to_string())?;
-    let session_id = lookup_terminal_row_for_target(&orch.db.local, &target)
+    let row = lookup_terminal_row_for_target(&orch.db.local, &target)
         .await
         .map_err(|e| e.to_string())?
-        .map(|row| row.session_id)
         .ok_or_else(|| format!("Terminal not found: {}", target.slug))?;
+    if let (Some(_), Some(run_id)) = (&row.unfenced_executor_id, caller_run_id) {
+        if super::create::job_id_for_run(&orch.db.local, run_id).await? != target.job_id {
+            return Err(format!(
+                "Terminal {} runs without a sandbox, so only the agent that owns it can type into it. Nothing was sent.",
+                target.slug
+            ));
+        }
+    }
 
-    let written = deliver_terminal_input(orch, &session_id, content, submit).await?;
+    let written = deliver_terminal_input(orch, &row.session_id, content, submit).await?;
 
     Ok(format!(
         "Sent {} chars to terminal {}",

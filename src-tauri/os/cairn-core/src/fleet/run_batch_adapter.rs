@@ -12,6 +12,10 @@ pub fn serialize_process_batch(
     declared_checks: Option<&dyn DeclaredCheckPolicy>,
     containment: Option<cairn_common::executor_protocol::WorkloadEnvelope>,
 ) -> Result<ProcessBatch, String> {
+    let sandbox_mode = match sandbox_mode {
+        ProcessSandboxMode::Confined if batch.runs_unfenced => ProcessSandboxMode::CredentialFloor,
+        mode => mode,
+    };
     let commands = batch.resolved.into_iter().map(|(header, spec)| {
         use cairn_fleet::preparation::NativeCommand;
         let command =

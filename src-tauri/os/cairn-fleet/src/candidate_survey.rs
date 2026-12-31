@@ -877,6 +877,19 @@ pub fn no_matching_executor_diagnostic(
     let mut diagnostic =
         no_matching_executor_diagnostic_inner(connections, unattached, request, rejected);
     diagnostic.push_str(&describe_drain_blockers(rejected.iter()));
+    let unfenceable = |rejection: &PlacementRejection| {
+        matches!(
+            rejection.reason,
+            PlacementRejectionReason::FenceUnavailable { .. }
+        )
+    };
+    if request.fenced_spawn
+        && request.placement_work_class
+            == cairn_common::executor_protocol::PlacementWorkClass::AgentSessions
+        && rejected.iter().any(unfenceable)
+    {
+        diagnostic.push_str(" Only the operator can let agents run on a machine that can't fence them, one named machine at a time, in cairn://settings/unfencedExecutors.");
+    }
     diagnostic
 }
 

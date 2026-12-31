@@ -590,6 +590,37 @@ pub(super) async fn prepare_and_run_batch(
                     cairn_core::internal::authorization::fence::RunFenceResolution::Resolved(_, fence)
                         if cairn_core_base::services::sandbox::sandbox_applies(fence)
                 );
+            // WHY: an allowlist, so work whose limits rest on more than the worktree fence keeps
+            // its sandbox or is refused.
+            let unfenced = match run_context.as_ref() {
+                Some(ctx)
+                    if fenced_spawn
+                        && !page_call
+                        && !wants_projection
+                        && !contained
+                        && cited.is_none()
+                        && !cairn_fleet::preparation::runs_in_live_checkout(&repository) =>
+                {
+                    let home = (batch_residence == BatchResidence::Home)
+                        .then(|| {
+                            orch.fleet.live_residency_route_executor(
+                                &cairn_common::executor_protocol::ResidencyHolder::Job {
+                                    job_id: ctx.job_id.clone(),
+                                },
+                            )
+                        })
+                        .flatten();
+                    cairn_core::internal::fleet::unfenced::for_placement(
+                        orch,
+                        selectors.placement.as_ref().or(payload.executor.as_ref()),
+                        home.as_deref(),
+                    )
+                    .await
+                }
+                _ => None,
+            };
+            let fenced_spawn = fenced_spawn && unfenced.is_none();
+            let mut home_selector = selectors.declared.clone();
             let caches = if let Some(run) = run_context.as_ref().filter(|_| !page_call) {
                 if let Some(captured) = branch_target
                     .as_ref()
@@ -728,6 +759,13 @@ pub(super) async fn prepare_and_run_batch(
                     .collect(),
                 fenced_spawn,
             };
+            if let Some(machine) = unfenced.as_ref() {
+                for selector in [&mut template.executor, &mut home_selector] {
+                    selector.get_or_insert_default().name = Some(machine.name.clone());
+                }
+                template.explicit_executor_name = Some(machine.name.clone());
+                let _ = control.unfenced.set(machine.clone());
+            }
             if let Some((_, resolved)) = node_scratch.as_ref() {
                 template.scratch_sync = Some(
                     cairn_core::internal::node_scratch::placement::estimate(orch, resolved).await,
@@ -761,7 +799,7 @@ pub(super) async fn prepare_and_run_batch(
                 ),
                 ceiling_horizon_unix_ms,
                 node_default: node_default.is_some(),
-                home_selector: selectors.declared.clone(),
+                home_selector,
                 hermetic_pin: None,
                 hosted_work: cairn_fleet::candidate::HostedWork::of_batch(
                     template.command_class,
@@ -809,6 +847,7 @@ pub(super) async fn prepare_and_run_batch(
                 execution_residency: None,
                 node_scratch: node_scratch.as_ref().map(|(grant, _)| grant.clone()),
                 grant_widening: cited.as_ref().map(|cited| cited.widening.clone()),
+                runs_unfenced: unfenced.is_some(),
             };
             let compile_coordinates = if let Some(target) = branch_target.as_ref() {
                 target.run_compile_coordinates()

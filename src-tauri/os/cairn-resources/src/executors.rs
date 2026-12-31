@@ -309,6 +309,7 @@ pub(crate) async fn render_lease(
 
 mod attribution;
 pub(crate) mod projection;
+pub(crate) mod unfenced;
 pub(crate) use attribution::running_attributions;
 use attribution::RunningAttributions;
 

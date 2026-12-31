@@ -791,6 +791,33 @@ pub enum RevocationOutcome {
     Missing,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveEnrollment {
+    pub device_id: String,
+    pub enrolled_at: i64,
+}
+
+pub async fn live_executor_enrollment(
+    db: &LocalDb,
+    executor_id: &str,
+    runner_device_id: &str,
+) -> Result<Option<LiveEnrollment>, String> {
+    db.query_opt(
+        "SELECT device_id, enrolled_at FROM executor_enrollments
+         WHERE device_kind='executor' AND enrolled_endpoint_id=?1
+           AND runner_device_id=?2 AND revoked_at IS NULL",
+        (executor_id.to_string(), runner_device_id.to_string()),
+        |row| {
+            Ok(LiveEnrollment {
+                device_id: row.text(0)?,
+                enrolled_at: row.i64(1)?,
+            })
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub async fn revoke(
     db: &LocalDb,
     kind: DeviceKind,

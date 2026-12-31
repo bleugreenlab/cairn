@@ -427,6 +427,8 @@ pub struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     accepted_fence_commands: Option<HashMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    unfenced_executors: Option<Vec<UnfencedExecutor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     event_log: Option<EventLogSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive: Option<ArchiveSettings>,
@@ -436,6 +438,14 @@ pub struct SettingsFile {
     storage: Option<serde_yaml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     judgment: Option<JudgmentSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnfencedExecutor {
+    pub executor_id: String,
+    pub device_id: String,
+    pub enrolled_at: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,6 +938,7 @@ impl SettingsFile {
             inference: None,
             served_api: None,
             accepted_fence_commands: None,
+            unfenced_executors: None,
             event_log: None,
             archive: None,
             storage: None,
@@ -1202,6 +1213,41 @@ pub fn load_accepted_fence_commands(config_dir: &std::path::Path) -> HashMap<Str
         .ok()
         .and_then(|f| f.accepted_fence_commands)
         .unwrap_or_default()
+}
+
+const UNFENCED_EXECUTORS_KEY: &str = "unfencedExecutors";
+
+pub fn load_unfenced_executors(
+    config_dir: &std::path::Path,
+) -> Result<Vec<UnfencedExecutor>, String> {
+    load_settings_file(config_dir)
+        .map(|file| file.unfenced_executors.unwrap_or_default())
+        .map_err(|_| "Cannot read the unfenced executor settings".into())
+}
+
+pub fn mutate_unfenced_executors<T>(
+    config_dir: &std::path::Path,
+    mutate: impl FnOnce(&mut Vec<UnfencedExecutor>) -> Result<T, String>,
+) -> Result<T, String> {
+    mutate_workspace_settings(config_dir, "cairn: update settings", |root| {
+        let key = serde_yaml::Value::String(UNFENCED_EXECUTORS_KEY.to_string());
+        let mut entries: Vec<UnfencedExecutor> = match root.get(&key).cloned() {
+            Some(value) if !value.is_null() => serde_yaml::from_value(value)
+                .map_err(|error| format!("Failed to parse unfenced executors: {error}"))?,
+            None | Some(_) => Vec::new(),
+        };
+        let result = mutate(&mut entries)?;
+        if entries.is_empty() {
+            root.remove(&key);
+        } else {
+            root.insert(
+                key,
+                serde_yaml::to_value(entries)
+                    .map_err(|error| format!("Failed to serialize unfenced executors: {error}"))?,
+            );
+        }
+        Ok(result)
+    })
 }
 
 pub fn set_accepted_fence_command(
@@ -2592,6 +2638,7 @@ mod tests {
             "hand-edited YAML (load_zero_data_retention_providers)",
         ),
         ("acceptedFenceCommands", "set_accepted_fence_command"),
+        (UNFENCED_EXECUTORS_KEY, "mutate_unfenced_executors"),
         ("agySubscriptionTier", "migrate_legacy_agy_billing"),
         ("agyPlanChoice", "migrate_legacy_agy_billing"),
         ("legacyAgyBilling", "migrate_legacy_agy_billing"),

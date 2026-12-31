@@ -60,6 +60,7 @@ pub mod self_update;
 use cairn_fleet::service_placement;
 #[cfg(test)]
 pub(crate) mod service_placement_testing;
+pub mod unfenced;
 pub mod unreturned;
 
 pub use cairn_config::fleet::{

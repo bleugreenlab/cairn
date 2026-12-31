@@ -73,6 +73,7 @@ pub struct BatchControl {
     phases: std::sync::Mutex<(std::time::Instant, Vec<(&'static str, std::time::Duration)>)>,
     persisted: std::sync::Mutex<Option<PersistedSettlement>>,
     pub bound: std::sync::OnceLock<branch::BranchResolution>,
+    pub unfenced: std::sync::OnceLock<crate::fleet::unfenced::UnfencedMachine>,
     pending_grant: std::sync::Mutex<Option<PendingGrant>>,
     stage: std::sync::Mutex<PlacementStage>,
     pub record_gate: tokio::sync::Mutex<()>,
@@ -324,6 +325,7 @@ impl BatchControl {
             phases: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())),
             persisted: std::sync::Mutex::new(None),
             bound: std::sync::OnceLock::new(),
+            unfenced: std::sync::OnceLock::new(),
             pending_grant: std::sync::Mutex::new(None),
             stage: std::sync::Mutex::new(PlacementStage {
                 admitted: true,
@@ -981,6 +983,32 @@ impl BatchControl {
                 name: orch.fleet.executor_name_for_text(&executor_id),
                 executor_id,
             });
+        }
+        // WHY: a batch can queue for hours, so the operator's entry is read again when a machine
+        // takes it; an unsandboxed batch may start only on the machine it was decided for.
+        if let Some(machine) = self.unfenced.get() {
+            let granted = persisted
+                .placed_on
+                .as_ref()
+                .map(|placed| &placed.executor_id);
+            if granted != Some(&machine.executor_id)
+                || crate::fleet::unfenced::current(orch, &machine.executor_id)
+                    .await
+                    .is_none()
+            {
+                return Err(Permanent(format!(
+                    "{} may no longer run agents' commands without a sandbox; nothing ran. See {}.",
+                    machine.name,
+                    crate::fleet::unfenced::SETTING
+                )));
+            }
+            log::warn!(
+                "run batch {} runs without a sandbox on {}: unfencedExecutors lists this machine ({})",
+                self.request_id,
+                machine.name,
+                machine.gap
+            );
+            persisted.unfenced = Some(machine.clone());
         }
         persisted.grant = persisted
             .placed_on

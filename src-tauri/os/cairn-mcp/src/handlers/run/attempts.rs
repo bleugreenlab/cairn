@@ -486,7 +486,11 @@ async fn place_and_run_attempts(
                     &outcome,
                     detached_from,
                     placement.node_default,
-                ),
+                )
+                .map(|line| match control.unfenced.get() {
+                    Some(machine) => format!("{line} {}", machine.note()),
+                    None => line,
+                }),
                 ran_on_platform: match (
                     detached_from,
                     placement.template.explicit_executor_name.as_ref(),

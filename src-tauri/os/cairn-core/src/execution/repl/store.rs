@@ -218,6 +218,18 @@ pub async fn begin(
     })
 }
 
+pub async fn mark_unfenced(
+    db: &LocalDb,
+    repl_id: &str,
+    executor_id: Option<&str>,
+) -> DbResult<u64> {
+    db.execute(
+        "UPDATE job_repls SET unfenced_executor_id = ?2 WHERE id = ?1",
+        (repl_id, executor_id),
+    )
+    .await
+}
+
 // WHY: A close can yield long enough for resume to install a replacement generation.
 pub async fn mark_exited(
     db: &LocalDb,

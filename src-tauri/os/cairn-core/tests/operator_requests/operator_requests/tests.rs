@@ -1234,6 +1234,362 @@ async fn owned_settings_apply_the_revised_intent_at_its_reviewed_floor() {
     }
 }
 
+async fn enrolled_machine(
+    orch: &Orchestrator,
+    id: &str,
+    gap: Option<&str>,
+) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage> {
+    use cairn_core::internal::fleet::{management, CoreFleetExt as _};
+    let link = orch
+        .fleet
+        .attach_reported_remote_on_os_for_test(id, "p", "linux");
+    set_fence_gap(orch, id, gap);
+    management::mutate_fleet(orch, |fleet| {
+        fleet.remote_executors.insert(
+            id.into(),
+            serde_json::from_value(json!({
+                "host": format!("{id}.local"), "sshUser": "agent", "binaryPath": "/b",
+                "cairnHome": "/h", "executorId": id, "deviceId": format!("device-{id}"),
+                "displayName": id, "projectIds": [],
+            }))
+            .unwrap(),
+        );
+        fleet
+            .remote_host_identities
+            .insert(id.into(), format!("host-of-{id}"));
+        Ok(())
+    })
+    .unwrap();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO executor_enrollments (device_kind, enrolled_endpoint_id, device_id,
+                 runner_device_id, credential_hash, enrolled_at, updated_at, expires_at)
+             VALUES ('executor', ?1, ?2, ?3, ?1, 1, 1, 9999999999)",
+            (
+                id.to_string(),
+                format!("device-{id}"),
+                orch.anon_device_manager.device_id().to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    link
+}
+
+fn set_fence_gap(orch: &Orchestrator, id: &str, gap: Option<&str>) {
+    use cairn_core::internal::fleet::CoreFleetInternal2 as _;
+    orch.fleet
+        .lock_connections()
+        .get_mut(id)
+        .unwrap()
+        .advertisement
+        .make_mut()
+        .capabilities
+        .fence_unavailable = gap.map(Into::into);
+}
+
+const UNFENCED: cairn_uri::SettingsSection = cairn_uri::SettingsSection::UnfencedExecutors;
+
+async fn propose_unfenced(
+    orch: &Orchestrator,
+    op: &str,
+    id: &str,
+) -> Result<OperatorRequest, String> {
+    settings_change::propose(
+        orch,
+        &callback("run"),
+        UNFENCED,
+        &json!({"value": {"op": op, "executor": id}, "wait": false}),
+        false,
+    )
+    .await
+    .map(|filed| filed.unwrap().request)
+}
+
+async fn allow_unfenced(orch: &Orchestrator, id: &str) {
+    let card = propose_unfenced(orch, "allow", id).await.unwrap();
+    let accepted = accept_card(orch, &card).await.unwrap();
+    dispatch_accepted(orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    let done = require_request(orch, &card.id).await.unwrap();
+    assert_eq!(done.state, RequestState::Done, "{:?}", done.report);
+}
+
+#[tokio::test]
+async fn letting_a_machine_run_unfenced_takes_the_operators_own_verification() {
+    let orch = fixture().await;
+    let _pi = enrolled_machine(&orch, "pi", Some("its kernel has no Landlock")).await;
+    let _fenced = enrolled_machine(&orch, "fenced", None).await;
+
+    let refused = propose_unfenced(&orch, "allow", "fenced")
+        .await
+        .unwrap_err();
+    assert!(refused.contains("can fence"), "{refused}");
+
+    let card = propose_unfenced(&orch, "allow", "pi").await.unwrap();
+    assert_eq!(
+        card.verification_floor,
+        cairn_common::identity::VerificationLevel::LocalUserVerification
+    );
+    let facts = settings_change::draft(card.target.as_deref()).unwrap();
+    assert_eq!(
+        facts.summary,
+        "Let agents run without a sandbox on pi (account agent)"
+    );
+    assert_eq!(
+        facts.consequences[0],
+        "Agents' commands on this machine can read and change anything the agent account can, including this machine's Cairn enrollment credential. Any agent in any project can choose this machine by name. This ends if the machine is removed or enrolled again."
+    );
+    assert!(facts.consequences[1].contains("Landlock"));
+
+    let (principal, appearance) = operator();
+    let version = card.facts.as_ref().unwrap().version;
+    assert!(
+        accept(
+            &orch,
+            &card.id,
+            card.revision,
+            version,
+            &principal,
+            &appearance
+        )
+        .await
+        .is_err(),
+        "the operator credential alone is not enough"
+    );
+    assert!(
+        !settings_change::apply_with_grant(
+            &orch,
+            &callback("run"),
+            UNFENCED,
+            &json!({"value": {"op": "allow", "executor": "pi"}, "wait": false}),
+            None,
+        )
+        .await
+        .unwrap(),
+        "no standing grant applies it"
+    );
+    assert!(
+        serde_json::from_value::<cairn_core::models::UpdateSettings>(
+            json!({"unfencedExecutors": []})
+        )
+        .map_or(true, |update| !serde_json::to_string(&update)
+            .unwrap()
+            .contains("unfencedExecutors")),
+        "the ordinary settings write does not carry it"
+    );
+    assert!(
+        cairn_config::settings::load_unfenced_executors(&orch.config_dir)
+            .unwrap()
+            .is_empty()
+    );
+    allow_unfenced(&orch, "pi").await;
+}
+
+#[tokio::test]
+async fn a_listed_machine_runs_unfenced_only_work_that_names_it_and_only_for_its_enrollment() {
+    use cairn_common::executor_protocol::{ExecutorSelector, RepositoryLocator, ResidencyHolder};
+    use cairn_core::internal::fleet::{management, unfenced};
+    use cairn_core::runs::batches::sandbox_policy::RunCheckout;
+
+    let orch = fixture().await;
+    let _pi = enrolled_machine(&orch, "pi", Some("its kernel has no Landlock")).await;
+    let _other = enrolled_machine(&orch, "other", Some("its kernel has no Landlock")).await;
+    let named = |name: &str| ExecutorSelector {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let linux = ExecutorSelector {
+        os: Some("linux".into()),
+        ..Default::default()
+    };
+    let home = |job: &str, executor: &str| {
+        orch.fleet.route_job_home_for_test(
+            executor,
+            job,
+            RepositoryLocator::ScratchOnly {
+                owner_id: job.into(),
+            },
+        );
+        ResidencyHolder::Job { job_id: job.into() }
+    };
+    let (on_pi, on_other) = (home("on-pi", "pi"), home("on-other", "other"));
+    let landed = |holder: ResidencyHolder, checkout| {
+        let orch = orch.clone();
+        async move {
+            let allowed = unfenced::for_resident(&orch, true, checkout, &holder, None).await;
+            unfenced::on_landing(&orch, true, allowed.as_ref(), &holder, "terminal `dev`").await
+        }
+    };
+
+    assert_eq!(
+        unfenced::for_placement(&orch, Some(&named("pi")), None).await,
+        None
+    );
+    let refused = landed(on_pi.clone(), RunCheckout::AgentOwned)
+        .await
+        .unwrap_err();
+    for says in ["was not started", "**pi**", "Landlock"] {
+        assert!(refused.contains(says), "{refused}");
+    }
+
+    allow_unfenced(&orch, "pi").await;
+
+    let machine = unfenced::for_placement(&orch, Some(&named("pi")), None)
+        .await
+        .expect("work that names the listed machine");
+    assert!(machine.note().contains("No sandbox"), "{}", machine.note());
+    assert_eq!(
+        unfenced::for_placement(&orch, None, Some("pi"))
+            .await
+            .as_ref(),
+        Some(&machine),
+        "work whose environment is already there"
+    );
+    for (case, selector, home) in [
+        ("untargeted", None, None),
+        ("a platform only", Some(&linux), None),
+        ("home elsewhere", None, Some("other")),
+        ("an unlisted machine", Some(&named("other")), Some("pi")),
+    ] {
+        assert_eq!(
+            unfenced::for_placement(&orch, selector, home).await,
+            None,
+            "{case}"
+        );
+    }
+    assert_eq!(
+        landed(on_pi.clone(), RunCheckout::AgentOwned).await,
+        Ok(Some(machine.clone()))
+    );
+    assert!(landed(on_pi.clone(), RunCheckout::ProjectLive)
+        .await
+        .is_err());
+    assert!(landed(on_other.clone(), RunCheckout::AgentOwned)
+        .await
+        .is_err());
+
+    let granted = |executor: &str| {
+        let (orch, machine) = (orch.clone(), machine.clone());
+        let executor = executor.to_string();
+        async move {
+            use cairn_core::internal::runs::batches::{
+                BatchControl, PersistedSettlement, PlacedOn,
+            };
+            use cairn_fleet::host::GrantBinding as _;
+            let control = BatchControl::with_request_id("batch", false);
+            control.set_persisted(PersistedSettlement::for_test(
+                None,
+                None,
+                Some(PlacedOn {
+                    name: executor.clone(),
+                    executor_id: executor,
+                }),
+            ));
+            control.unfenced.set(machine).unwrap();
+            let mut request = orch.fleet.cell_request_for_test("batch");
+            let bound = control
+                .fleet_grant_binding(&orch)
+                .bind_at_grant(&mut request)
+                .await;
+            bound.map_err(|error| format!("{error:?}"))
+        }
+    };
+    granted("pi").await.unwrap();
+    assert!(granted("other").await.unwrap_err().contains("nothing ran"));
+
+    let enrolled_at = |at: i64| {
+        orch.db.local.execute(
+            "UPDATE executor_enrollments SET enrolled_at = ?1 WHERE enrolled_endpoint_id = 'pi'",
+            (at,),
+        )
+    };
+    let current = || unfenced::current(&orch, "pi");
+    enrolled_at(2).await.unwrap();
+    assert_eq!(current().await, None, "enrolled again under the same IDs");
+    assert!(granted("pi").await.unwrap_err().contains("nothing ran"));
+    enrolled_at(1).await.unwrap();
+    assert!(current().await.is_some());
+
+    let here = cairn_common::machine::machine_id().expect("this computer has a machine ID");
+    for (host, allowed) in [(here.as_str(), false), ("", false), ("host-of-pi", true)] {
+        management::mutate_fleet(&orch, |fleet| {
+            fleet
+                .remote_host_identities
+                .insert("pi".into(), host.into());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(current().await.is_some(), allowed, "{host}");
+    }
+
+    set_fence_gap(&orch, "pi", None);
+    assert_eq!(
+        current().await,
+        None,
+        "a machine that can fence keeps the fence"
+    );
+    set_fence_gap(&orch, "pi", Some("its kernel has no Landlock"));
+
+    management::enrollment_revoked(&orch, "pi", "device-pi");
+    assert!(
+        cairn_config::settings::load_unfenced_executors(&orch.config_dir)
+            .unwrap()
+            .is_empty()
+    );
+
+    allow_unfenced(&orch, "other").await;
+    assert!(landed(on_other.clone(), RunCheckout::AgentOwned)
+        .await
+        .is_ok());
+    assert!(
+        unfenced::on_landing(&orch, true, Some(&machine), &on_other, "terminal `dev`")
+            .await
+            .is_err(),
+        "work allowed on one listed machine does not start unfenced on another"
+    );
+}
+
+#[tokio::test]
+async fn approving_an_unfenced_machine_covers_only_the_enrollment_that_was_proposed() {
+    let orch = fixture().await;
+    let _pi = enrolled_machine(&orch, "pi", Some("its kernel has no Landlock")).await;
+    let enrolled_at = |at: i64| {
+        orch.db.local.execute(
+            "UPDATE executor_enrollments SET enrolled_at = ?1 WHERE enrolled_endpoint_id = 'pi'",
+            (at,),
+        )
+    };
+    let listed = || cairn_config::settings::load_unfenced_executors(&orch.config_dir).unwrap();
+
+    let card = propose_unfenced(&orch, "allow", "pi").await.unwrap();
+    let facts = settings_change::draft(card.target.as_deref()).unwrap();
+    assert_eq!(
+        facts.value["enrollment"],
+        json!({"executorId": "pi", "deviceId": "device-pi", "enrolledAt": 1})
+    );
+    enrolled_at(2).await.unwrap();
+    assert!(
+        accept_card(&orch, &card).await.is_err(),
+        "enrolled again while the card was open"
+    );
+    assert!(listed().is_empty());
+
+    let card = propose_unfenced(&orch, "allow", "pi").await.unwrap();
+    let accepted = accept_card(&orch, &card).await.unwrap();
+    enrolled_at(3).await.unwrap();
+    let _ = dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id).await;
+    let settled = require_request(&orch, &card.id).await.unwrap();
+    assert_ne!(
+        settled.state,
+        RequestState::Done,
+        "enrolled again between approval and the write"
+    );
+    assert!(listed().is_empty());
+}
+
 #[tokio::test]
 async fn channel_confirmation_refuses_a_bad_token_without_leaking_it_or_saving_settings() {
     use sha2::{Digest, Sha256};

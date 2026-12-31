@@ -678,6 +678,7 @@ mod tests {
                 Some(&crate::fleet::residency::ResidentHome {
                     executor_name: "mac".into(),
                     satisfies_selector: Some(false),
+                    fence_gap: None,
                     live: vec!["REPL `x`".into()],
                 }),
             )

@@ -529,18 +529,65 @@ pub(super) async fn spawn_terminal_session(
             return Err(error);
         }
     };
-    let checkout_kind = if target.branch.is_some() {
-        cairn_core::runs::batches::sandbox_policy::RunCheckout::AgentOwned
-    } else {
-        cairn_core::runs::batches::sandbox_policy::RunCheckout::ProjectLive
-    };
+    let checkout_kind = target.checkout_kind();
     let program = shell.unwrap_or_else(|| RESIDENT_PROCESS_DEFAULT_SHELL.to_string());
-    let confinement = cairn_core::runs::batches::sandbox_policy::resolve_resident_run_confinement(
+    let decision = match target.decide_confinement(orch, &command).await {
+        Ok(decision) => decision,
+        Err(error) => {
+            rollback_terminal_creation(orch, &session_id, &fence, rollback).await;
+            return Err(error);
+        }
+    };
+    let allowed = cairn_core::internal::fleet::unfenced::for_resident(
         orch,
+        decision.spawns_fenced(),
+        checkout_kind,
+        &fence.holder,
+        target.selector.as_ref(),
+    )
+    .await;
+    let unfenced = match cairn_core::internal::fleet::unfenced::on_landing(
+        orch,
+        decision.spawns_fenced(),
+        allowed.as_ref(),
+        &fence.holder,
+        &format!("terminal `{}`", target.slug),
+    )
+    .await
+    {
+        Ok(unfenced) => unfenced,
+        Err(error) => {
+            rollback_terminal_creation(orch, &session_id, &fence, rollback).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = orch
+        .db
+        .local
+        .execute(
+            "UPDATE job_terminals SET unfenced_executor_id = ?2 WHERE session_id = ?1",
+            params![
+                session_id.as_str(),
+                unfenced
+                    .as_ref()
+                    .map(|machine| machine.executor_id.as_str())
+            ],
+        )
+        .await
+    {
+        rollback_terminal_creation(orch, &session_id, &fence, rollback).await;
+        return Err(format!("Database error: {error}"));
+    }
+    let decision = match unfenced {
+        Some(_) => cairn_core::runs::batches::sandbox_policy::ConfinementDecision::CredentialFloor,
+        None => decision,
+    };
+    let confinement = cairn_core::runs::batches::sandbox_policy::confine_resident(
+        orch,
+        decision,
         &target.cwd,
         checkout_kind,
         target.run_id.as_deref(),
-        Some(&target.project_id),
         (!command.is_empty()).then_some(command.as_str()),
     )
     .await;

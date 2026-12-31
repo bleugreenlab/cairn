@@ -1444,6 +1444,16 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
         assert_eq!(stored[0].os.as_deref(), Some("linux"), "{target}");
     }
 
+    exec_sql(
+        &orch,
+        r#"UPDATE executions SET snapshot = json_set(snapshot, '$.agents.builder', json('{"id":"builder","name":"Builder","description":"","prompt":"","tools":[],"disallowedTools":null,"skills":null,"fence":"ask"}')) WHERE id = 'exec-stop'"#.to_string(),
+    )
+    .await;
+    exec_sql(
+        &orch,
+        "UPDATE jobs SET agent_config_id = 'builder' WHERE id = 'job-stop'".to_string(),
+    )
+    .await;
     let mut refusals = Vec::new();
     for executor in [
         serde_json::json!("windows"),

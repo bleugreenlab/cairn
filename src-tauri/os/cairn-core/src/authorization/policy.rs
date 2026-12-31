@@ -24,6 +24,7 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
     "maxConcurrentExecutions",
     "maxPacedExecutions",
     "updates",
+    "unfencedExecutors",
 ];
 
 const LOCAL_PREFERENCE_SETTINGS: &[&str] = &[

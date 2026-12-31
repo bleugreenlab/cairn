@@ -672,6 +672,9 @@ mod tests {
                     SettingsSection::BuildServices => {
                         json!({"op": "delete", "name": "absent-test-service"})
                     }
+                    SettingsSection::UnfencedExecutors => {
+                        json!({"op": "revoke", "executor": "absent-test-machine"})
+                    }
                     _ => panic!("Missing no-op intent for {section}"),
                 };
                 let proposer = cairn_common::identity::PrincipalRef::Agent {

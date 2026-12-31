@@ -11,6 +11,7 @@ fn home(satisfies: Option<bool>, live: &[&str]) -> ResidentHome {
     ResidentHome {
         executor_name: "bginf-halo".to_string(),
         satisfies_selector: satisfies,
+        fence_gap: None,
         live: live.iter().map(ToString::to_string).collect(),
     }
 }
@@ -42,6 +43,49 @@ fn a_selector_acquires_when_absent_or_satisfied() {
         ),
         ResidentPlacement::Acquire
     );
+}
+
+fn unfenceable(satisfies: Option<bool>, live: &[&str]) -> ResidentHome {
+    ResidentHome {
+        fence_gap: Some("it is linux/aarch64 and its kernel has no Landlock".into()),
+        ..home(satisfies, live)
+    }
+}
+
+#[test]
+fn an_idle_home_that_cannot_fence_is_left_for_one_that_can() {
+    assert_eq!(
+        decide_resident_placement("terminal `lab`", None, Some(&unfenceable(None, &[]))),
+        ResidentPlacement::Rehome {
+            from: "bginf-halo".to_string()
+        }
+    );
+}
+
+#[test]
+fn a_held_home_that_cannot_fence_refuses_naming_it() {
+    let ResidentPlacement::Refuse(refusal) = decide_resident_placement(
+        "REPL `py`",
+        None,
+        Some(&unfenceable(None, &["terminal `dev`"])),
+    ) else {
+        panic!("a held home that cannot fence refuses");
+    };
+    for expected in ["bginf-halo", "terminal `dev`", "linux/aarch64", "Landlock"] {
+        assert!(refusal.contains(expected), "{expected}: {refusal}");
+    }
+}
+
+#[test]
+fn naming_the_home_that_cannot_fence_refuses_without_releasing_it() {
+    let ResidentPlacement::Refuse(refusal) = decide_resident_placement(
+        "terminal `lab`",
+        Some(&named("bginf-halo")),
+        Some(&unfenceable(Some(true), &[])),
+    ) else {
+        panic!("the named machine cannot fence");
+    };
+    assert!(refusal.contains("Landlock"), "{refusal}");
 }
 
 #[test]

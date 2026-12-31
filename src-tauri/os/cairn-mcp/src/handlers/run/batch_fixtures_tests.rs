@@ -72,6 +72,7 @@ pub(super) async fn real_placement_batch(
     let (mut settlement, _) = batch_of(orch, ("true".into(), shell(None).1.unwrap()), true).await;
     settlement.commit_msg = Some("verify".into());
     let batch = ResolvedRunBatch {
+        runs_unfenced: false,
         bucket_projection: None,
         scoped_tools: Vec::new(),
         output_owners: Vec::new(),

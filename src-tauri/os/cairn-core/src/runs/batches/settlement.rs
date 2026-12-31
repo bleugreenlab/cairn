@@ -11,6 +11,7 @@ use super::types::{ItemOutcome, RunPayload};
 use super::{detached, held, pace};
 use crate::callback::types::parse_payload;
 use crate::fleet::placement_default::with_default_suffix;
+use crate::fleet::unfenced::UnfencedMachine;
 use crate::fleet::{CellOutcome, CellRequest};
 use crate::orchestrator::Orchestrator;
 use crate::runs::publication::{
@@ -906,8 +907,12 @@ pub fn headline(notes: &PlacementNotes, all_succeeded: bool) -> Option<&str> {
     }
 }
 
-fn adopted_ran_on(machine: &str) -> String {
-    format!("Ran on **{machine}**; its result reached Cairn after Cairn restarted.")
+fn adopted_ran_on(machine: &str, unfenced: Option<&UnfencedMachine>) -> String {
+    let ran_on = format!("Ran on **{machine}**; its result reached Cairn after Cairn restarted.");
+    match unfenced {
+        Some(unfenced) => format!("{ran_on} {}", unfenced.note()),
+        None => ran_on,
+    }
 }
 
 #[doc(hidden)]
@@ -922,7 +927,7 @@ pub async fn settle_adopted_result(
     let (settlement, residence) =
         RunBatchSettlement::reconstruct(orch, request_id, persisted, started_ms).await;
     let notes = PlacementNotes {
-        ran_on: Some(adopted_ran_on(machine)),
+        ran_on: Some(adopted_ran_on(machine, persisted.unfenced.as_ref())),
         ..PlacementNotes::default()
     };
     // WHY: a machine answers `Cancelled` only after a cancel was recorded on
@@ -1024,10 +1029,11 @@ pub(crate) fn compose_adopted_result(
     handle: &str,
     outcome: &CellOutcome,
     machine: &str,
+    unfenced: Option<&UnfencedMachine>,
     unpublished: Option<Unpublished<'_>>,
 ) -> (String, String) {
     let notes = PlacementNotes {
-        ran_on: Some(adopted_ran_on(machine)),
+        ran_on: Some(adopted_ran_on(machine, unfenced)),
         ..PlacementNotes::default()
     };
     if let Some(text) =
@@ -1047,7 +1053,7 @@ pub(crate) fn compose_adopted_result(
     };
     let checkout = metadata.checkout_settlement.as_ref();
     let notes = bounded_checkout_notes(checkout, unpublished.is_some() && mutation_delta.is_none());
-    let ran_on = format!("{}\n\n", adopted_ran_on(machine));
+    let ran_on = format!("{}\n\n", adopted_ran_on(machine, unfenced));
     let failure = unpublished.map(|unpublished| {
         let sealed = match mutation_delta.as_deref() {
             Some(delta) => format!(
@@ -1096,7 +1102,11 @@ pub(crate) fn compose_adopted_result(
                 commit: mutation_delta.as_ref().map(|_| CommitLanding::Unknown),
             });
             let settled = SettledRunBatch::failure(
-                format!("{}\n\n{}{notes}", failure.text(), adopted_ran_on(machine)),
+                format!(
+                    "{}\n\n{}{notes}",
+                    failure.text(),
+                    adopted_ran_on(machine, unfenced)
+                ),
                 failure.status(),
             )
             .with_checkout_settlement(checkout);

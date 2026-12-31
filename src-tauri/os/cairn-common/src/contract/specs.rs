@@ -1108,6 +1108,11 @@ pub(crate) const SETTINGS_BUILD_SERVICES: KeySpec = KeySpec::new(
     KeyType::Object,
     "draft {op: upsert, name, config}, {op: enable, name, enabled}, or {op: delete, name}",
 );
+pub(crate) const SETTINGS_UNFENCED_EXECUTORS: KeySpec = KeySpec::new(
+    "unfencedExecutors",
+    KeyType::Object,
+    "draft {op: allow | revoke, executor}; allow lets agents' commands run without a sandbox on one enrolled machine that can't fence them, when the work names it or already has its environment there; the operator approves each allow with Touch ID, a password or a security key",
+);
 pub(crate) const SETTINGS_INFERENCE: KeySpec = KeySpec::new(
     "inference",
     KeyType::Object,

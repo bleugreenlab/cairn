@@ -150,7 +150,9 @@ pub(crate) async fn create_interactive_terminal_from_resource(
         .await
         .map_err(|error| error.to_string())?;
     let lease_started_at = std::time::Instant::now();
-    let (target, _) = materialize_terminal_lease(orch, target).await?;
+    let (target, _) =
+        materialize_terminal_lease(orch, target, initial_command.as_deref().unwrap_or_default())
+            .await?;
     let lease_ms = lease_started_at.elapsed().as_millis();
     let spawn_started_at = std::time::Instant::now();
     // WHY: the row's insert must carry the title: a host dying mid-spawn would leave
@@ -461,7 +463,7 @@ pub async fn create_terminal_from_resource(
             &occupant,
         ));
     }
-    let (target, landing) = materialize_terminal_lease(orch, target).await?;
+    let (target, landing) = materialize_terminal_lease(orch, target, command).await?;
     let session_id = spawn_terminal_session(
         orch,
         resource.clone(),
@@ -562,7 +564,7 @@ pub async fn create_terminal_from_resource(
     }
 }
 
-async fn job_id_for_run(db: &LocalDb, run_id: &str) -> Result<Option<String>, String> {
+pub(super) async fn job_id_for_run(db: &LocalDb, run_id: &str) -> Result<Option<String>, String> {
     let run_id = run_id.to_string();
     db.read(|conn| {
         let run_id = run_id.clone();

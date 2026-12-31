@@ -1719,6 +1719,7 @@ pub struct OverlapAuthorized {
 }
 
 pub fn enrollment_revoked(orch: &Orchestrator, executor_id: &str, device_id: &str) {
+    crate::fleet::unfenced::forget(orch, executor_id);
     if let Some(generation) = orch.fleet.managed_generation(executor_id, device_id) {
         orch.fleet.revoke_object_link(executor_id, generation);
         orch.object_plane.note_executor_refusal(

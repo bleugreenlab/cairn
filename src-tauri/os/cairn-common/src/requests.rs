@@ -714,6 +714,7 @@ pub enum SectionAdapter {
     GitIdentities,
     EnabledProviders,
     Inference,
+    UnfencedExecutors,
     DirectOrReadOnly,
 }
 
@@ -741,6 +742,7 @@ impl From<cairn_uri::SettingsSection> for SectionAdapter {
             ServedApi => Self::ServedApi,
             Channels => Self::Channels,
             BuildServices => Self::BuildServices,
+            UnfencedExecutors => Self::UnfencedExecutors,
             Accounts => Self::Accounts,
             Github => Self::Github,
             MaxThinkingTokens
@@ -775,6 +777,7 @@ impl SectionAdapter {
                 | Self::Inference
                 | Self::ServedApi
                 | Self::BuildServices
+                | Self::UnfencedExecutors
         )
     }
 }

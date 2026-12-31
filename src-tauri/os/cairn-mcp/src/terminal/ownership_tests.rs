@@ -182,10 +182,10 @@ async fn workflow_spawn_transport_case(replace_existing: bool, fail_stop: bool) 
     let run_id = "workflow-redispatch";
     orch.db
         .local
-        .execute(
-            "INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
-             VALUES('workflow-redispatch','p','j','starting',1,1)",
-            (),
+        .execute_script(
+            "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j';
+             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+               VALUES('workflow-redispatch','p','j','starting',1,1);",
         )
         .await
         .unwrap();
@@ -461,4 +461,260 @@ async fn workflow_transport_initial_dispatch_does_not_stop_a_process() {
 #[serial_test::serial(jj)]
 async fn workflow_transport_redispatch_stop_failure_releases_without_refresh_or_start() {
     workflow_spawn_transport_case(true, true).await;
+}
+
+async fn restart_workflow_homed_on_a_machine_that_cannot_fence(
+    listed: bool,
+) -> (
+    Vec<&'static str>,
+    Option<ResidentProcessSpec>,
+    Vec<String>,
+    Option<String>,
+) {
+    use cairn_core::internal::backends::workflow_testing::{
+        spawn_workflow_process, WorkflowSpawnParams,
+    };
+    use cairn_core::internal::fleet::{management, CoreFleetExt as _, CoreFleetInternal2 as _};
+    use std::time::Duration;
+
+    let db = cairn_core_base::storage::migrated_test_db("workflow_unfenced_home.db").await;
+    let orch = test_orchestrator(db);
+    let checkout = tempdir().unwrap();
+    seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
+    let run_id = "workflow-homed";
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j';
+             INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
+               VALUES('{run_id}','p','j','starting',1,1);
+             INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+               VALUES('homed-session','j','open',1,1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
+               VALUES('homed-turn','homed-session','{run_id}','j',1,'pending',1,1);
+             INSERT INTO workflow_run(run_id, job_id, workflow_id, script_path, args_json, output_name, created_at)
+               VALUES('{run_id}','j','homed','main.ts','{{}}','return',1);
+             INSERT INTO executor_enrollments (device_kind, enrolled_endpoint_id, device_id,
+               runner_device_id, credential_hash, enrolled_at, updated_at, expires_at)
+               VALUES ('executor','pi','device-pi','{}','hash',1,1,9999999999);",
+            orch.anon_device_manager.device_id()
+        ))
+        .await
+        .unwrap();
+    management::mutate_fleet(&orch, |fleet| {
+        fleet.remote_executors.insert(
+            "pi".into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "pi.local", "sshUser": "agent", "binaryPath": "/b", "cairnHome": "/h",
+                "executorId": "pi", "deviceId": "device-pi", "displayName": "pi",
+                "projectIds": [],
+            }))
+            .unwrap(),
+        );
+        fleet
+            .remote_host_identities
+            .insert("pi".into(), "host-of-pi".into());
+        Ok(())
+    })
+    .unwrap();
+    if listed {
+        cairn_config::settings::mutate_unfenced_executors(&orch.config_dir, |entries| {
+            entries.push(cairn_config::settings::UnfencedExecutor {
+                executor_id: "pi".into(),
+                device_id: "device-pi".into(),
+                enrolled_at: 1,
+            });
+            Ok(())
+        })
+        .unwrap();
+    }
+    let package = tempdir().unwrap();
+    std::fs::write(package.path().join("package.json"), "{}").unwrap();
+    let script = package.path().join("main.ts");
+    std::fs::write(&script, "export {};").unwrap();
+    let tip = cairn_core::internal::fleet::residency::resolve_logical_commit(
+        &orch,
+        checkout.path(),
+        "main",
+    )
+    .await
+    .unwrap();
+    let fence = ResidencyFence {
+        holder: ResidencyHolder::Workflow {
+            run_id: run_id.into(),
+        },
+        incarnation_id: "surviving-incarnation".into(),
+        cell_epoch: 7,
+    };
+    let mut cell = test_terminal_slot(&fence);
+    cell.last_sealed_commit = Some(tip.clone());
+    let residency = cell.residency.as_mut().unwrap();
+    residency.repository = RepositoryLocator::ColocatedPath {
+        project_id: "p".into(),
+        repository_id: "p".into(),
+        absolute_path: checkout.path().to_string_lossy().into_owned(),
+    };
+    residency.current_base_commit = tip;
+    let mut process = cell.occupancy.processes.remove("main").unwrap();
+    process.kind = ResidentProcessKind::WorkflowRuntime {
+        workflow: "homed".into(),
+    };
+    cell.occupancy
+        .processes
+        .insert(run_id.into(), process.clone());
+
+    let pool = orch.fleet.clone();
+    let mut receiver = pool.attach_reported_remote_on_os_for_test("pi", "p", "linux");
+    let generation = pool.link_generation("pi").unwrap();
+    pool.lock_connections()
+        .get_mut("pi")
+        .unwrap()
+        .advertisement
+        .make_mut()
+        .capabilities
+        .fence_unavailable = Some("its kernel has no Landlock".into());
+    assert!(pool.set_executor_snapshot(
+        "pi",
+        generation,
+        FleetSnapshot {
+            cells: vec![cell.clone()],
+            ..Default::default()
+        },
+        ExecutorSubstrateReport::default(),
+    ));
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::new(Mutex::new(None));
+    let (logged, captured) = (operations.clone(), started.clone());
+    let executor = cairn_common::task::spawn(async move {
+        while let Some(message) = receiver.recv().await {
+            let ExecutorMessage::ResidencyRequest {
+                correlation_id,
+                operation,
+                ..
+            } = message
+            else {
+                continue;
+            };
+            let (name, result) = match operation {
+                ResidencyOperation::StopProcess { .. } => {
+                    cell.occupancy.processes.clear();
+                    ("StopProcess", None)
+                }
+                ResidencyOperation::StartProcess { process: spec, .. } => {
+                    *captured.lock().unwrap() = Some(*spec);
+                    process.generation = 2;
+                    cell.occupancy
+                        .processes
+                        .insert(run_id.into(), process.clone());
+                    ("StartProcess", None)
+                }
+                ResidencyOperation::Release { .. } => (
+                    "Release",
+                    Some(ResidencyResult::Released {
+                        holder: fence.holder.clone(),
+                        cell_epoch: fence.cell_epoch,
+                    }),
+                ),
+                ResidencyOperation::Acquire { .. } => ("Acquire", None),
+                ResidencyOperation::RefreshCheckout { .. } => ("RefreshCheckout", None),
+                _ => continue,
+            };
+            logged.lock().unwrap().push(name);
+            pool.handle_executor_message(
+                "pi",
+                generation,
+                ExecutorMessage::ResidencyResponse {
+                    correlation_id,
+                    result: result.unwrap_or_else(|| ResidencyResult::State { cell: cell.clone() }),
+                },
+            );
+        }
+    });
+    let spawn_orch = orch.clone();
+    let params = WorkflowSpawnParams {
+        run_id: run_id.into(),
+        workflow_id: "homed".into(),
+        project_id: "p".into(),
+        repository_path: checkout.path().into(),
+        anchor_branch: "main".into(),
+        branch_mode: "inherit".into(),
+        package_path: package.path().into(),
+        script_path: script,
+        args_json: "{}".into(),
+        turn_id: "homed-turn".into(),
+        session_id: Some("homed-session".into()),
+        output_name: "return".into(),
+        replace_existing: true,
+    };
+    let mut spawn =
+        cairn_common::task::spawn(async move { spawn_workflow_process(&spawn_orch, params).await });
+    if listed {
+        tokio::time::timeout(Duration::from_secs(10), &mut spawn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    } else {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !operations.lock().unwrap().contains(&"Release") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the workflow gives up the environment that can't fence it");
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut spawn).await;
+        spawn.abort();
+    }
+    executor.abort();
+    let notes = orch
+        .db
+        .local
+        .query_all(
+            "SELECT data FROM events WHERE run_id = 'workflow-homed' AND event_type = 'system:message'",
+            (),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
+        )
+        .await
+        .unwrap();
+    let marked = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT unfenced_executor_id FROM workflow_run WHERE run_id = 'workflow-homed'",
+            (),
+        )
+        .await
+        .unwrap();
+    let operations = operations.lock().unwrap().clone();
+    let started = started.lock().unwrap().take();
+    (operations, started, notes, marked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_workflow_restarts_unfenced_only_where_its_environment_is_on_a_listed_machine() {
+    use cairn_common::executor_protocol::ProcessSandboxMode;
+
+    let (operations, started, notes, marked) =
+        restart_workflow_homed_on_a_machine_that_cannot_fence(true).await;
+    assert_eq!(
+        operations,
+        ["Acquire", "StopProcess", "RefreshCheckout", "StartProcess"]
+    );
+    assert_eq!(
+        started.unwrap().sandbox_mode,
+        ProcessSandboxMode::CredentialFloor
+    );
+    assert!(
+        matches!(notes.as_slice(), [note] if note.contains("No sandbox")),
+        "{notes:?}"
+    );
+    assert_eq!(marked.as_deref(), Some("pi"));
+
+    let (operations, started, notes, marked) =
+        restart_workflow_homed_on_a_machine_that_cannot_fence(false).await;
+    assert_eq!(operations, ["StopProcess", "Release"]);
+    assert!(started.is_none());
+    assert!(notes.is_empty());
+    assert_eq!(marked, None);
 }

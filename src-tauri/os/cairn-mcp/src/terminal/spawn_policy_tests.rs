@@ -16,7 +16,7 @@ use super::session::terminal_binding_from_cells;
 use super::spawn::spawn_terminal_session;
 use super::target::TerminalResourceTarget;
 
-async fn seed_terminal_fence(orch: &Orchestrator, fence: Fence) {
+pub(super) async fn seed_agent_fence(orch: &Orchestrator, fence: Fence) {
     let snapshot = serde_json::json!({
         "recipe": {
             "id": "rec",
@@ -64,6 +64,10 @@ async fn seed_terminal_fence(orch: &Orchestrator, fence: Fence) {
         )
         .await
         .unwrap();
+}
+
+async fn seed_terminal_fence(orch: &Orchestrator, fence: Fence) {
+    seed_agent_fence(orch, fence).await;
     orch.db
         .local
         .execute(
@@ -380,6 +384,103 @@ async fn terminal_spawn_without_a_run_behind_it_is_unfenced_but_floored() {
         process.sandbox_policy.is_none(),
         "a shell with no agent behind it must never carry a fence profile"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_terminal_never_starts_on_a_machine_that_cannot_fence_it() {
+    use cairn_core::internal::fleet::CoreFleetInternal2 as _;
+    for (fence, starts) in [
+        (Fence::Ask, false),
+        (Fence::Deny, false),
+        (Fence::Allow, true),
+    ] {
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_no_fence.db").await;
+        let orch = test_orchestrator(db);
+        seed(&orch.db.local).await;
+        seed_terminal_fence(&orch, fence).await;
+        let checkout = tempdir().unwrap();
+        let (mut target, residency) = test_terminal_target("policy-no-fence");
+        target.cwd = checkout.path().to_string_lossy().into_owned();
+        target.run_id = Some("run-terminal-policy".into());
+        let (executor, _, _, start_process) =
+            attach_fake_terminal_executor(&orch, residency, FakeTerminalStart::ImmediateExit);
+        orch.fleet
+            .lock_connections()
+            .get_mut("colocated")
+            .unwrap()
+            .advertisement
+            .make_mut()
+            .capabilities
+            .fence_unavailable = Some("its kernel has no Landlock".into());
+
+        let spawned = spawn_terminal_session(
+            &orch,
+            node_terminal_resource(&target.slug),
+            target,
+            "bun dev".into(),
+            None,
+            None,
+            Some("/bin/sh".into()),
+            ResidentPtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        )
+        .await;
+        executor.abort();
+
+        assert_eq!(
+            start_process.lock().unwrap().is_some(),
+            starts,
+            "{fence:?}: {spawned:?}"
+        );
+        if !starts {
+            let refusal = spawned.unwrap_err();
+            assert!(refusal.contains("Landlock"), "{refusal}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_its_owner_types_into_a_terminal_with_no_sandbox() {
+    let db = cairn_core_base::storage::migrated_test_db("term_unfenced_input.db").await;
+    let orch = test_orchestrator(db);
+    seed(&orch.db.local).await;
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
+               VALUES('owner','i','p','j','running',1,1), ('stranger','i','p','task-j','running',1,1);
+             UPDATE job_terminals SET unfenced_executor_id = 'pi' WHERE id = 't';",
+        )
+        .await
+        .unwrap();
+    let resource = node_terminal_resource("run-1");
+    let typed = |run| super::append_terminal_input(&orch, &resource, "ls", true, Some(run));
+
+    let refused = typed("stranger").await.unwrap_err();
+    assert!(refused.contains("only the agent that owns it"), "{refused}");
+    let owner = typed("owner").await.unwrap_err();
+    assert!(!owner.contains("only the agent that owns it"), "{owner}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_whose_fence_cannot_be_read_is_refused() {
+    let db = cairn_core_base::storage::migrated_test_db("term_policy_unreadable.db").await;
+    let orch = test_orchestrator(db);
+    seed(&orch.db.local).await;
+    let (mut target, _) = test_terminal_target("policy-unreadable");
+    target.run_id = Some("run-that-is-gone".into());
+
+    let refusal = target
+        .decide_confinement(&orch, "bun dev")
+        .await
+        .expect_err("an unreadable fence never means unfenced");
+
+    assert!(refusal.contains("Nothing was started"), "{refusal}");
+    assert!(refusal.contains("run-that-is-gone"), "{refusal}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

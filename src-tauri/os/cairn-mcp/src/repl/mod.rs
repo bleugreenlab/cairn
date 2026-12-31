@@ -50,10 +50,14 @@ pub async fn repl_sandbox(
     repo_path: &str,
     managed_branch: Option<&str>,
     run_context: Option<&RunContext>,
-) -> (
-    ProcessSandboxMode,
-    Option<cairn_core_base::services::sandbox::SandboxPolicy>,
-) {
+) -> Result<
+    (
+        ProcessSandboxMode,
+        Option<cairn_core_base::services::sandbox::SandboxPolicy>,
+    ),
+    String,
+> {
+    use cairn_core::internal::runs::batches::sandbox_policy;
     let (checkout_kind, policy_checkout) = match managed_branch {
         Some(_) => (
             cairn_core::internal::runs::batches::sandbox_policy::RunCheckout::AgentOwned,
@@ -68,19 +72,27 @@ pub async fn repl_sandbox(
         Some(ctx) => Some(ctx.run_id.clone()),
         None => cairn_core_base::jobs::queries::latest_run_id_for_job(&orch.db.local, job_id).await,
     };
-    let confinement =
-        cairn_core::internal::runs::batches::sandbox_policy::resolve_resident_run_confinement(
-            orch,
-            policy_checkout,
-            checkout_kind,
-            fence_run_id.as_deref(),
-            Some(project_id),
-            None,
-        )
-        .await;
+    let decision = sandbox_policy::decide_resident_confinement(
+        orch,
+        policy_checkout,
+        checkout_kind,
+        fence_run_id.as_deref(),
+        Some(project_id),
+        None,
+    )
+    .await?;
+    let confinement = sandbox_policy::confine_resident(
+        orch,
+        decision,
+        policy_checkout,
+        checkout_kind,
+        fence_run_id.as_deref(),
+        None,
+    )
+    .await;
     let mode = confinement.sandbox_mode(checkout_kind);
     let policy = confinement.fenced().map(|(policy, _)| policy.clone());
-    (mode, policy)
+    Ok((mode, policy))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -150,7 +162,8 @@ pub async fn process_spec(
         managed_branch,
         run_context,
     )
-    .await;
+    .await
+    .map_err(|reason| format!("Could not start REPL `{slug}`: {reason}. Nothing was started."))?;
     let sandbox_policy = policy
         .as_ref()
         .map(cairn_core::internal::runs::batches::sandbox_policy::resident_sandbox_policy);
@@ -258,6 +271,11 @@ pub async fn spawn_session(
     let wait_horizon_unix_ms =
         cairn_core::internal::fleet::default_wait_horizon_unix_ms(&fleet_config);
     let surface = format!("REPL `{slug}`");
+    let fenced = process.sandbox_mode.applies_fence();
+    let checkout_kind = match managed_branch {
+        Some(_) => cairn_core::internal::runs::batches::sandbox_policy::RunCheckout::AgentOwned,
+        None => cairn_core::internal::runs::batches::sandbox_policy::RunCheckout::ProjectLive,
+    };
     let holder = match managed_branch {
         Some(_) => ResidencyHolder::Job {
             job_id: job_id.to_string(),
@@ -266,12 +284,22 @@ pub async fn spawn_session(
             project_id: job_id.to_string(),
         },
     };
+    let allowed = cairn_core::internal::fleet::unfenced::for_resident(
+        orch,
+        fenced,
+        checkout_kind,
+        &holder,
+        selector,
+    )
+    .await;
+    let fenced_spawn = fenced && allowed.is_none();
     let rehomed_from = cairn_core::internal::fleet::residency::place_for_resident_process(
         orch,
         &orch.db.local,
         &holder,
         Some(job_id),
         selector,
+        fenced_spawn,
         &surface,
     )
     .await?;
@@ -293,7 +321,7 @@ pub async fn spawn_session(
                 selector,
                 selector.and_then(|value| value.name.as_deref()),
                 None,
-                false,
+                fenced_spawn,
                 cairn_fleet::candidate::HostedWork::floor(),
             )
             .await
@@ -323,14 +351,15 @@ pub async fn spawn_session(
                 .await?;
             request.executor = selector.cloned();
             request.explicit_executor_name = selector.and_then(|value| value.name.clone());
-            let fence = cairn_core::internal::fleet::residency::acquire(orch, request)
-                .await
-                .map_err(|refusal| {
-                    format!(
-                        "Could not start {surface}: {}. Nothing was started.",
-                        refusal.diagnostic
-                    )
-                })?;
+            let fence =
+                cairn_core::internal::fleet::residency::acquire(orch, request, fenced_spawn)
+                    .await
+                    .map_err(|refusal| {
+                        format!(
+                            "Could not start {surface}: {}. Nothing was started.",
+                            refusal.diagnostic
+                        )
+                    })?;
             let _ = cairn_core::internal::fleet::residency::renew(orch, &fence).await;
             fence
         }
@@ -342,9 +371,23 @@ pub async fn spawn_session(
         selector,
         &surface,
     )?;
+    let unfenced = cairn_core::internal::fleet::unfenced::on_landing(
+        orch,
+        fenced,
+        allowed.as_ref(),
+        &fence.holder,
+        &surface,
+    )
+    .await?;
+    if unfenced.is_some() {
+        process.sandbox_mode = ProcessSandboxMode::CredentialFloor;
+        process.sandbox_policy = None;
+    }
+    let unfenced_executor_id = unfenced.as_ref().map(|machine| machine.executor_id.clone());
     let landing = cairn_core::internal::fleet::residency::ResidentLanding {
         machine,
         rehomed_from,
+        unfenced,
     };
 
     let key = format!("repl:{slug}");
@@ -415,6 +458,12 @@ pub async fn spawn_session(
                 return Err(format!("failed to record REPL '{slug}': {error}"));
             }
         };
+    if let Err(error) =
+        store::mark_unfenced(&orch.db.local, &record.id, unfenced_executor_id.as_deref()).await
+    {
+        let _ = cairn_core::internal::fleet::residency::stop(orch, &fence, &key).await;
+        return Err(format!("failed to record REPL '{slug}': {error}"));
+    }
     let start_seq = store::next_seq(&orch.db.local, &record.id)
         .await
         .unwrap_or(0);

@@ -237,19 +237,27 @@ pub fn resident_sandbox_policy(
     }
 }
 
-pub async fn resolve_resident_run_confinement(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementDecision {
+    DeclaredCheck,
+    CredentialFloor,
+    Fenced(Fence),
+}
+
+impl ConfinementDecision {
+    pub fn spawns_fenced(self) -> bool {
+        matches!(self, Self::Fenced(_))
+    }
+}
+
+pub async fn decide_resident_confinement(
     orch: &Orchestrator,
     cwd: &str,
     checkout_kind: RunCheckout,
     run_id: Option<&str>,
     project_id: Option<&str>,
     command: Option<&str>,
-) -> RunConfinement {
-    use crate::authorization::fence::resolve_fence_policy;
-
-    let classified = command.map(command_for_classification);
-    let classified = classified.as_deref();
-
+) -> Result<ConfinementDecision, String> {
     let readonly_non_worktree = checkout_kind.is_project_live();
 
     // WHY: the canonical main checkout, not the agent-mutable worktree, decides which commands are
@@ -261,34 +269,23 @@ pub async fn resolve_resident_run_confinement(
                 log::info!(
                     "check-command exemption: running declared check/test unconfined (cwd={cwd})"
                 );
-                return RunConfinement::DeclaredCheck;
+                return Ok(ConfinementDecision::DeclaredCheck);
             }
         }
     }
 
-    let Some(fence) = resolve_fence_policy(orch, run_id).await else {
-        return RunConfinement::CredentialFloor;
+    let Some(run_id) = run_id else {
+        return Ok(ConfinementDecision::CredentialFloor);
     };
+    let fence = crate::authorization::fence::fence_policy_for_run(orch, run_id)
+        .await
+        .map_err(|reason| format!("the fence of run {run_id} could not be read: {reason}"))?;
     if !sandbox::sandbox_applies(fence) {
-        return RunConfinement::CredentialFloor;
+        return Ok(ConfinementDecision::CredentialFloor);
     }
 
-    if !sandbox::is_available() {
-        log::warn!("OS sandbox unavailable on this host; running command without a fence profile (cwd={cwd})");
-        return RunConfinement::CredentialFloor;
-    }
-
-    let granted: Vec<String> = match run_id {
-        Some(run_id) => crate::authorization::containment_grants::session_for_run(orch, run_id)
-            .await
-            .map(|session_id| orch.containment_grants.session_crossings(&session_id))
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    let deny_read = orch.sandbox_deny_read();
-
-    let accepted_command = match (classified, project_id) {
+    let classified = command.map(command_for_classification);
+    let accepted_command = match (classified.as_deref(), project_id) {
         (Some(command), Some(project_id)) => {
             let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
                 .remove(project_id)
@@ -311,14 +308,44 @@ pub async fn resolve_resident_run_confinement(
             "accepted dev command matched project shortcut; launching unfenced (command={:?}, cwd={cwd})",
             command.unwrap_or_default()
         );
-        return RunConfinement::CredentialFloor;
+        return Ok(ConfinementDecision::CredentialFloor);
     }
 
+    Ok(ConfinementDecision::Fenced(fence))
+}
+
+pub async fn confine_resident(
+    orch: &Orchestrator,
+    decision: ConfinementDecision,
+    cwd: &str,
+    checkout_kind: RunCheckout,
+    run_id: Option<&str>,
+    command: Option<&str>,
+) -> RunConfinement {
+    let fence = match decision {
+        ConfinementDecision::DeclaredCheck => return RunConfinement::DeclaredCheck,
+        ConfinementDecision::CredentialFloor => return RunConfinement::CredentialFloor,
+        ConfinementDecision::Fenced(fence) => fence,
+    };
+    let readonly_non_worktree = checkout_kind.is_project_live();
+    let granted: Vec<String> = match run_id {
+        Some(run_id) => crate::authorization::containment_grants::session_for_run(orch, run_id)
+            .await
+            .map(|session_id| orch.containment_grants.session_crossings(&session_id))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
     let checkout = std::path::Path::new(cwd);
-    let mut policy = run_fence_policy(checkout, readonly_non_worktree, deny_read);
+    let mut policy = run_fence_policy(checkout, readonly_non_worktree, orch.sandbox_deny_read());
     apply_session_grants(&mut policy, &granted);
     if !readonly_non_worktree {
-        apply_safe_jj_workspace_refresh_status_carveout(&mut policy, checkout, classified);
+        let classified = command.map(command_for_classification);
+        apply_safe_jj_workspace_refresh_status_carveout(
+            &mut policy,
+            checkout,
+            classified.as_deref(),
+        );
     }
 
     RunConfinement::Fenced {

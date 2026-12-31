@@ -35,6 +35,7 @@ fn every_section_has_the_same_draft_disposition_in_runner_and_resources() {
                     | SectionAdapter::GitIdentities
                     | SectionAdapter::BuildServices
                     | SectionAdapter::Inference
+                    | SectionAdapter::UnfencedExecutors
             ),
             cairn_common::requests::owned_settings_draft(section),
             "{section}"

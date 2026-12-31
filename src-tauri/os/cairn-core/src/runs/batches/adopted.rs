@@ -399,7 +399,8 @@ pub async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoption {
 }
 
 fn late_report_of(handle: &str, outcome: &CellOutcome, machine: &str) -> detached::LateReport {
-    let (_, verdict) = super::settlement::compose_adopted_result(handle, outcome, machine, None);
+    let (_, verdict) =
+        super::settlement::compose_adopted_result(handle, outcome, machine, None, None);
     let (commit, checkout_settlement) = match outcome {
         CellOutcome::Completed {
             mutation_delta,
@@ -644,6 +645,7 @@ async fn settle(
             &outcome,
             &row.machine,
             None,
+            None,
         ));
     };
     super::ledger::record_adopted_result(db, &row.request_id, &outcome).await;
@@ -656,6 +658,7 @@ async fn settle(
             &handle,
             &outcome,
             &row.machine,
+            None,
             unpublished,
         ));
     };
@@ -677,6 +680,7 @@ async fn settle(
                     &handle,
                     &outcome,
                     &row.machine,
+                    settlement.unfenced.as_ref(),
                     Some(super::settlement::Unpublished {
                         reason: &reason,
                         landing_known: landing.is_not_landed(),

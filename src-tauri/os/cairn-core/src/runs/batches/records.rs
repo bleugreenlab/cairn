@@ -120,6 +120,9 @@ pub struct PersistedSettlement {
     #[serde(default)]
     pub placed_on: Option<PlacedOn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[doc(hidden)]
+    pub unfenced: Option<crate::fleet::unfenced::UnfencedMachine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_cancel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[doc(hidden)]
@@ -194,6 +197,7 @@ impl PersistedSettlement {
             machine_notes: Vec::new(),
             detached: false,
             placed_on,
+            unfenced: None,
             late_cancel: None,
             cancelled: None,
         }
@@ -375,6 +379,7 @@ impl RunBatchSettlement {
             machine_notes: self.machine_notes.clone(),
             detached: residence == BatchResidence::Detached,
             placed_on: None,
+            unfenced: None,
             late_cancel: None,
             cancelled: None,
         }

@@ -141,7 +141,7 @@ pub(super) async fn restart_terminal_process(
             .await?;
             return Ok(None);
         }
-        let (target, landing) = match materialize_terminal_lease(orch, target).await {
+        let (target, landing) = match materialize_terminal_lease(orch, target, &command).await {
             Ok(placed) => placed,
             Err(refusal) => {
                 settle_terminal_as_lost(

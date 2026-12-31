@@ -291,8 +291,25 @@ pub async fn resolve_logical_commit(
 pub async fn acquire(
     orch: &Orchestrator,
     request: ResidencyAcquireRequest,
+    fenced_spawn: bool,
 ) -> Result<ResidencyFence, PlacementRefusal> {
-    acquire_with_logging(orch.residency_ports(), request, true, HomePrices::default()).await
+    acquire_service_residency(orch.residency_ports(), request, fenced_spawn, true).await
+}
+
+pub async fn acquire_terminal_home(
+    orch: &Orchestrator,
+    request: ResidencyAcquireRequest,
+    fenced_spawn: bool,
+) -> ResidencyResult {
+    let ports: &ResidencyPorts = orch.residency_ports();
+    let prices = HomePrices {
+        fenced_spawn,
+        ..HomePrices::default()
+    };
+    ports
+        .fleet
+        .acquire_priced_home(ports, request, prices)
+        .await
 }
 
 #[doc(hidden)]
@@ -526,6 +543,7 @@ pub fn acquisition_refusal_text(result: &ResidencyResult) -> Option<String> {
 pub struct ResidentHome {
     pub executor_name: String,
     pub satisfies_selector: Option<bool>,
+    pub fence_gap: Option<String>,
     pub live: Vec<String>,
 }
 
@@ -543,12 +561,27 @@ pub fn decide_resident_placement(
     selector: Option<&ExecutorSelector>,
     home: Option<&ResidentHome>,
 ) -> ResidentPlacement {
-    let Some(selector) = selector.filter(|selector| !selector.is_empty()) else {
+    let Some(home) = home else {
         return ResidentPlacement::Acquire;
     };
-    let Some(home) = home.filter(|home| home.satisfies_selector == Some(false)) else {
+    let selector = selector.filter(|selector| !selector.is_empty());
+    let mismatched = selector.filter(|_| home.satisfies_selector == Some(false));
+    if mismatched.is_none() && home.fence_gap.is_none() {
         return ResidentPlacement::Acquire;
-    };
+    }
+    // WHY: releasing the home would only lose it, because the named machine is the one that
+    // cannot fence.
+    if let (None, Some(gap), Some(_)) = (
+        mismatched,
+        &home.fence_gap,
+        selector.and_then(|selector| selector.name.as_ref()),
+    ) {
+        return ResidentPlacement::Refuse(format!(
+            "{surface} was not started: it must run inside a fence, and **{machine}** can't fence it: {gap}. Name another machine, or ask the operator to allow this one in {setting}. Nothing was started.",
+            machine = home.executor_name,
+            setting = super::unfenced::SETTING,
+        ));
+    }
     if home.live.is_empty() {
         return ResidentPlacement::Rehome {
             from: home.executor_name.clone(),
@@ -557,6 +590,14 @@ pub fn decide_resident_placement(
     let (holders, verb, pronoun) = match home.live.as_slice() {
         [only] => (only.clone(), "holds", "it"),
         many => (many.join(", "), "hold", "them"),
+    };
+    let Some(selector) = mismatched else {
+        return ResidentPlacement::Refuse(format!(
+            "{surface} was not started: it must run inside a fence, and {holders} {verb} this job's environment on **{machine}**, which can't fence it: {gap}. Stop {pronoun} first, so the environment can move to a machine that can, or ask the operator to allow **{machine}** in {setting}. Nothing was started.",
+            machine = home.executor_name,
+            setting = super::unfenced::SETTING,
+            gap = home.fence_gap.as_deref().unwrap_or_default(),
+        ));
     };
     ResidentPlacement::Refuse(format!(
         "{surface} was not started: {holders} {verb} this job's environment on **{machine}**, which does not match {destination}. Stop {pronoun} first, or create {surface} without `executor` to join it on **{machine}**. Nothing was started.",
@@ -578,29 +619,37 @@ pub async fn place_for_resident_process(
     holder: &ResidencyHolder,
     job_id: Option<&str>,
     selector: Option<&ExecutorSelector>,
+    fenced_spawn: bool,
     surface: &str,
 ) -> Result<Option<String>, String> {
-    let Some(selector) = selector.filter(|selector| !selector.is_empty()) else {
+    let selector = selector.filter(|selector| !selector.is_empty());
+    if selector.is_none() && !fenced_spawn {
         return Ok(None);
-    };
+    }
     let home = match orch.fleet.residency_route_executor(holder) {
         None => None,
         Some(executor_id) => {
-            let satisfies_selector = orch
-                .fleet
-                .recorded_executor_satisfies_selector(&executor_id, selector);
-            let live = match satisfies_selector {
-                Some(false) => resident_occupants(orch, db, holder, job_id).await,
-                _ => Vec::new(),
+            let satisfies_selector = selector.and_then(|selector| {
+                orch.fleet
+                    .recorded_executor_satisfies_selector(&executor_id, selector)
+            });
+            let fence_gap = fenced_spawn
+                .then(|| orch.fleet.fence_gap(&executor_id))
+                .flatten();
+            let live = if satisfies_selector == Some(false) || fence_gap.is_some() {
+                resident_occupants(orch, db, holder, job_id).await
+            } else {
+                Vec::new()
             };
             Some(ResidentHome {
                 executor_name: orch.fleet.executor_name_for_text(&executor_id),
                 satisfies_selector,
+                fence_gap,
                 live,
             })
         }
     };
-    match decide_resident_placement(surface, Some(selector), home.as_ref()) {
+    match decide_resident_placement(surface, selector, home.as_ref()) {
         ResidentPlacement::Acquire => Ok(None),
         ResidentPlacement::Refuse(refusal) => Err(refusal),
         ResidentPlacement::Rehome { from } => {
@@ -612,8 +661,9 @@ pub async fn place_for_resident_process(
             tracing::info!(
                 %holder,
                 from = %from,
-                wanted = %selector.describe(),
-                "{surface} named a machine its environment's host does not satisfy, and nothing live held the environment there, so it is re-homed"
+                wanted = %selector.map(ExecutorSelector::describe).unwrap_or_default(),
+                fenced_spawn,
+                "{surface} can't run on its environment's host, which doesn't match the named machine or can't fence it, and nothing live held the environment there, so it is re-homed"
             );
             Ok(Some(from))
         }
@@ -649,6 +699,7 @@ pub fn verify_resident_landing(
 pub struct ResidentLanding {
     pub machine: Option<String>,
     pub rehomed_from: Option<String>,
+    pub unfenced: Option<super::unfenced::UnfencedMachine>,
 }
 
 impl ResidentLanding {
@@ -661,6 +712,9 @@ impl ResidentLanding {
             text.push_str(&format!(
                 ". This job's environment moved here from **{from}**, where nothing live held it; uncommitted files and installed packages there did not move"
             ));
+        }
+        if let Some(unfenced) = &self.unfenced {
+            text.push_str(&format!(". {}", unfenced.note()));
         }
         text
     }

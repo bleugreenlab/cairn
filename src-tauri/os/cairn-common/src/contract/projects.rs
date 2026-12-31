@@ -316,6 +316,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_ACCOUNTS,
                 SETTINGS_KEYBINDS,
                 SETTINGS_BUILD_SERVICES,
+                SETTINGS_UNFENCED_EXECUTORS,
                 SETTINGS_INFERENCE,
                 SETTINGS_SERVED_API,
                 SETTINGS_MAX_THINKING_TOKENS,

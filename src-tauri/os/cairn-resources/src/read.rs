@@ -5426,6 +5426,7 @@ async fn executor_page(
                         &executor.health.identity.executor_id,
                         &publishers,
                     ));
+                    rendered.push_str(&crate::executors::unfenced::section(orch, executor).await);
                     if !rust_pin_gaps.is_empty() {
                         rendered.push_str("\n## Repository Rust pins unavailable\n\n");
                         for gap in rust_pin_gaps {

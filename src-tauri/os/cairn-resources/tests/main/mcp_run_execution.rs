@@ -937,7 +937,8 @@ async fn repl_sandbox_follows_the_owner_fence_when_the_caller_has_no_run_context
         Some("agent/RHG-1-builder-0"),
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let policy = policy.expect("a fenced owner must produce a policy without a caller run context");
     assert_eq!(mode, ProcessSandboxMode::Confined);
     assert!(
@@ -961,7 +962,8 @@ async fn repl_sandbox_follows_the_owner_fence_when_the_caller_has_no_run_context
         None,
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let policy = policy.expect("a fenced branchless owner must produce a policy");
     assert_eq!(mode, ProcessSandboxMode::ReadOnlyCheckout);
     assert_eq!(policy.worktree, Path::new(&repo_path));

@@ -5735,6 +5735,7 @@ async fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared
     let serialize = |declared| {
         serialize_process_batch(
             ResolvedRunBatch {
+                runs_unfenced: false,
                 bucket_projection: None,
                 scoped_tools: Vec::new(),
                 output_owners: Vec::new(),
@@ -5836,6 +5837,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     let serialize = |mode| {
         serialize_process_batch(
             ResolvedRunBatch {
+                runs_unfenced: false,
                 bucket_projection: None,
                 scoped_tools: Vec::new(),
                 output_owners: Vec::new(),
@@ -5875,4 +5877,39 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(!batch.spawns_fenced());
     let request = targeted_request("linux");
     assert!(place(&connections, &request).unwrap().selected.is_some());
+}
+
+#[test]
+fn an_unfenced_batch_drops_only_the_plain_worktree_fence() {
+    let mode = |runs_unfenced, asked| {
+        serialize_process_batch(
+            ResolvedRunBatch {
+                runs_unfenced,
+                bucket_projection: None,
+                scoped_tools: Vec::new(),
+                output_owners: Vec::new(),
+                grant_widening: None,
+                request: Default::default(),
+                run_context: None,
+                resolved: Vec::new(),
+                tool_use_id: "tool-use".into(),
+                stop_on_error: true,
+                originally_sequential: true,
+                execution_residency: None,
+                node_scratch: None,
+            },
+            &[],
+            "runner-context".into(),
+            asked,
+            None,
+            None,
+        )
+        .unwrap()
+        .sandbox_mode
+    };
+    use ProcessSandboxMode::{Confined, CredentialFloor, PageCall, ReadOnlyCheckout};
+    assert_eq!(mode(true, Confined), CredentialFloor);
+    assert_eq!(mode(false, Confined), Confined);
+    assert_eq!(mode(true, ReadOnlyCheckout), ReadOnlyCheckout);
+    assert_eq!(mode(true, PageCall), PageCall);
 }

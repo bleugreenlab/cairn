@@ -415,6 +415,20 @@ pub async fn delete_workflow_run_row(db: &LocalDb, run_id: &str) -> Result<(), S
     .map_err(|e| e.to_string())
 }
 
+pub(crate) async fn mark_workflow_unfenced(
+    db: &LocalDb,
+    run_id: &str,
+    executor_id: Option<&str>,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE workflow_run SET unfenced_executor_id = ?2 WHERE run_id = ?1",
+        (run_id, executor_id),
+    )
+    .await
+    .map(drop)
+    .map_err(|error| format!("failed to record where workflow run {run_id} starts: {error}"))
+}
+
 async fn project_node_modules(db: Arc<LocalDb>, project_id: String) -> Option<String> {
     let repo_path: String = db
         .read(|conn| {

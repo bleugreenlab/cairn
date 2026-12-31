@@ -43,10 +43,11 @@ pub enum SettingsSection {
     ServedApi,
     Storage,
     Github,
+    UnfencedExecutors,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::MaxThinkingTokens,
         Self::MergeType,
         Self::OrphanCleanupDays,
@@ -82,6 +83,7 @@ impl SettingsSection {
         Self::ServedApi,
         Self::Storage,
         Self::Github,
+        Self::UnfencedExecutors,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -121,6 +123,7 @@ impl SettingsSection {
             Self::ServedApi => "servedApi",
             Self::Storage => "storage",
             Self::Github => "github",
+            Self::UnfencedExecutors => "unfencedExecutors",
         }
     }
 

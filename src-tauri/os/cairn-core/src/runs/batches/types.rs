@@ -384,6 +384,7 @@ pub struct ResolvedRunBatch {
     pub execution_residency: Option<cairn_common::executor_protocol::ResidencyFence>,
     pub node_scratch: Option<cairn_common::executor_protocol::NodeScratchGrant>,
     pub grant_widening: Option<cairn_common::executor_protocol::GrantWidening>,
+    pub runs_unfenced: bool,
 }
 
 pub fn build_slot_command_parts(

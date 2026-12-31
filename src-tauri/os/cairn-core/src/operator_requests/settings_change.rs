@@ -221,6 +221,7 @@ pub fn document_snapshot(
         SectionAdapter::BuildServices => {
             return crate::orchestrator::owned_workspace_settings::build_snapshot(orch);
         }
+        SectionAdapter::UnfencedExecutors => return crate::fleet::unfenced::snapshot(orch),
         SectionAdapter::Storage
         | SectionAdapter::Document
         | SectionAdapter::DirectOrReadOnly
@@ -1403,6 +1404,14 @@ async fn proposed_facts(
             let preview = owned_workspace_settings::preview_build(orch, &value, from_digest)?;
             Ok(workspace(value, preview, "Update build services"))
         }
+        SectionAdapter::UnfencedExecutors => {
+            let candidate = crate::fleet::unfenced::candidate(orch, &value, from_digest).await?;
+            Ok(workspace(
+                candidate.value,
+                candidate.preview,
+                &candidate.summary,
+            ))
+        }
         SectionAdapter::GitIdentities => {
             let preview = owned_workspace_settings::preview_git(orch, &value, from_digest)?;
             Ok(workspace(value, preview, "Update Git identities"))
@@ -2156,6 +2165,9 @@ impl RequestConsumer for SettingsChangeConsumer {
                         &frozen.from_digest,
                         attribution,
                     )
+                }
+                SectionAdapter::UnfencedExecutors => {
+                    crate::fleet::unfenced::apply(orch, &frozen.value, &frozen.from_digest).await
                 }
                 SectionAdapter::EnabledProviders => orch.apply_provider_enablement(
                     &provider_intent(&frozen.value)?,

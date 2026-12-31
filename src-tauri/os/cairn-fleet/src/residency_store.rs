@@ -1158,6 +1158,22 @@ impl<H> FleetRuntime<H> {
             .fence_unavailable
             .clone()
     }
+    pub fn executor_id_named(&self, name: &str) -> Option<String> {
+        self.connections
+            .lock()
+            .values()
+            .find(|entry| executor_names_match(name, &executor_public_name(entry)))
+            .map(|entry| entry.identity.executor_id.clone())
+    }
+    pub fn fence_gap(&self, executor_id: &str) -> Option<String> {
+        let connections = self.connections.lock();
+        let capabilities = &connections.get(executor_id)?.advertisement.capabilities;
+        let reason = capabilities.fence_unavailable.as_ref()?;
+        Some(format!(
+            "it is {}/{} and {reason}",
+            capabilities.os, capabilities.arch
+        ))
+    }
     pub fn home_refusing_resident(
         &self,
         holder: &ResidencyHolder,

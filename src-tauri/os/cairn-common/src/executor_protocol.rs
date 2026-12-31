@@ -12264,6 +12264,12 @@ pub struct LearnedResourceEstimate {
 /// recorded settings through the new path and fill the same request fields, so an
 /// older executor is asked for exactly what it was before.
 ///
+/// Fenced terminals, REPLs and workflows are placed by the same `fence_unavailable`
+/// a fenced batch is, so one is never sent to a machine that would refuse it. Where
+/// the operator listed that machine in `unfencedExecutors`, work naming it is sent in
+/// the existing `CredentialFloor` mode. An older executor already advertises the
+/// field and runs the mode, so it gets nothing wrong.
+///
 /// Version 227 (cairn/11282) adds [`EdgeId::ScreenCaptureServiceReach`]. A
 /// macOS executor denies every agent spawn the system's screen capture service,
 /// except a command the operator accepted himself, and measures that it cannot

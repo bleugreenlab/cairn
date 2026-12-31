@@ -703,6 +703,24 @@ pub async fn resolve_fence_policy(orch: &Orchestrator, run_id: Option<&str>) -> 
     fence_policy_for_run(orch, run_id?).await.ok()
 }
 
+const MAX_NESTED_WORKFLOWS: usize = 64;
+
+struct FenceJob {
+    agent_config_id: Option<String>,
+    execution_id: Option<String>,
+    parent_job_id: Option<String>,
+}
+
+impl FenceJob {
+    fn of(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Self> {
+        Ok(Self {
+            agent_config_id: row.opt_text(0)?,
+            execution_id: row.opt_text(1)?,
+            parent_job_id: row.opt_text(2)?,
+        })
+    }
+}
+
 pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<Fence, String> {
     if orch.project_services.runs.get(run_id).is_some() {
         return Ok(Fence::Deny);
@@ -711,14 +729,14 @@ pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<F
         .await
         .map_err(|e| format!("the run's database could not be resolved ({e})"))?;
 
-    let (agent_config_id, execution_id) = owning_db
+    let mut job = owning_db
         .read(|conn| {
             let run_id = run_id.to_string();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
                         "
-                        SELECT j.agent_config_id, j.execution_id
+                        SELECT j.agent_config_id, j.execution_id, j.parent_job_id
                         FROM runs r
                         JOIN jobs j ON r.job_id = j.id
                         WHERE r.id = ?1
@@ -727,15 +745,47 @@ pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<F
                         params![run_id.as_str()],
                     )
                     .await?;
-                rows.next()
-                    .await?
-                    .map(|row| Ok((row.opt_text(0)?, row.opt_text(1)?)))
-                    .transpose()
+                rows.next().await?.map(|row| FenceJob::of(&row)).transpose()
             })
         })
         .await
         .map_err(|e| format!("the run's job could not be read ({e})"))?
         .ok_or_else(|| "the run has no job".to_string())?;
+
+    // WHY: a workflow is a script with no agent of its own, so no snapshot names it and it acts
+    // for the job that called it. Each step reads a parent, so the bound only stops a corrupt loop.
+    let mut steps = 0;
+    while crate::execution::jobs::is_workflow_agent_config(job.agent_config_id.as_deref()) {
+        let Some(caller) = job.parent_job_id.take() else {
+            return Ok(Fence::default());
+        };
+        steps += 1;
+        if steps > MAX_NESTED_WORKFLOWS {
+            return Err("its chain of calling workflows does not end".to_string());
+        }
+        job = owning_db
+            .read(|conn| {
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(
+                            "SELECT agent_config_id, execution_id, parent_job_id
+                             FROM jobs WHERE id = ?1 LIMIT 1",
+                            params![caller.as_str()],
+                        )
+                        .await?;
+                    rows.next().await?.map(|row| FenceJob::of(&row)).transpose()
+                })
+            })
+            .await
+            .map_err(|e| format!("the job that called this workflow could not be read ({e})"))?
+            .ok_or_else(|| "the job that called this workflow is gone".to_string())?;
+    }
+    let FenceJob {
+        agent_config_id,
+        execution_id,
+        ..
+    } = job;
 
     if agent_config_id.as_deref() == Some(cairn_fleet::project_services::SERVICE_AGENT_CONFIG) {
         return Ok(Fence::Deny);

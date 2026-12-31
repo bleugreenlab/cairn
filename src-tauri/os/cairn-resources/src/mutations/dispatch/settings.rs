@@ -273,6 +273,9 @@ mod tests {
                 SettingsSection::BuildServices => {
                     json!({"op": "delete", "name": "absent-test-service"})
                 }
+                SettingsSection::UnfencedExecutors => {
+                    json!({"op": "revoke", "executor": "absent-test-machine"})
+                }
                 _ => unreachable!(),
             };
             let target = format!("cairn://settings/{}", section.as_str());

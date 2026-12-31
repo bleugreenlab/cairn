@@ -47,6 +47,7 @@ async fn recoverable_terminal_owner(
 async fn seed_node_with_live_turn(orch: &Orchestrator) {
     seed(&orch.db.local).await;
     seed_live_turn(&orch.db.local).await;
+    super::spawn_policy_tests::seed_agent_fence(orch, cairn_core::models::Fence::Ask).await;
 }
 
 async fn terminal_row_by_slug(

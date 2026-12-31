@@ -127,8 +127,18 @@ async fn terminal_count(db: &LocalDb, slug: &str) -> i64 {
 
 async fn seed_node(db: &LocalDb) {
     let project_id = common::create_project(db, "txw").await;
+    let snapshot = json!({
+        "recipe": {"id": "recipe-1", "name": "Recipe", "trigger": "manual", "nodes": [], "edges": []},
+        "agents": {"builder": {"id": "builder", "name": "Builder", "description": "",
+            "prompt": "", "tools": [], "models": [], "fence": "ask"}},
+        "skills": {},
+        "triggerContext": {"issueId": "issue-1", "projectId": project_id, "triggerType": "manual"},
+        "createdAt": 1
+    })
+    .to_string();
     db.write(|conn| {
         let project_id = project_id.clone();
+        let snapshot = snapshot.clone();
         Box::pin(async move {
             conn.execute(
                 "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
@@ -138,13 +148,13 @@ async fn seed_node(db: &LocalDb) {
             .await?;
             conn.execute(
                 "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, triggered_by)
-                 VALUES ('exec-1', 'recipe-1', 'issue-1', ?1, 'running', 1, 1, '{}', 'manual')",
-                params![project_id.as_str()],
+                 VALUES ('exec-1', 'recipe-1', 'issue-1', ?1, 'running', 1, 1, ?2, 'manual')",
+                params![project_id.as_str(), snapshot.as_str()],
             )
             .await?;
             conn.execute(
-                "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, current_session_id, uri_segment, created_at, updated_at)
-                 VALUES ('job-1', 'exec-1', 'issue-1', ?1, 'builder', 'running', 'session-1', 'builder', 1, 1)",
+                "INSERT INTO jobs(id, execution_id, agent_config_id, issue_id, project_id, node_name, status, current_session_id, uri_segment, created_at, updated_at)
+                 VALUES ('job-1', 'exec-1', 'builder', 'issue-1', ?1, 'builder', 'running', 'session-1', 'builder', 1, 1)",
                 params![project_id.as_str()],
             )
             .await?;

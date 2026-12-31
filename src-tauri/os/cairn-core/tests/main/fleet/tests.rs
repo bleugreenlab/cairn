@@ -120,6 +120,7 @@ fn a_carried_call_admission_is_the_emitted_batch_statement() {
                 .collect();
             serialize_process_batch(
                 ResolvedRunBatch {
+                    runs_unfenced: false,
                     bucket_projection: None,
                     scoped_tools: Vec::new(),
                     output_owners: Vec::new(),
@@ -166,6 +167,7 @@ fn a_carried_call_admission_is_the_emitted_batch_statement() {
 fn a_placed_shell_batch_preserves_procedure_arguments() {
     let batch = serialize_process_batch(
         ResolvedRunBatch {
+            runs_unfenced: false,
             bucket_projection: None,
             scoped_tools: Vec::new(),
             output_owners: Vec::new(),
@@ -371,6 +373,7 @@ fn resolved_process_batch(
     stop_on_error: bool,
 ) -> ResolvedRunBatch {
     ResolvedRunBatch {
+        runs_unfenced: false,
         bucket_projection: None,
         scoped_tools: Vec::new(),
         output_owners: Vec::new(),
@@ -1686,6 +1689,46 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
         );
         assert_never_offered(&mut services, "the services-only machine that cannot fence");
         assert_never_offered(&mut reserved, "the explicit-only machine");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_workflow_or_repl_lands_on_a_machine_that_can_fence_it_or_is_refused() {
+    residency_queue_scenario(async {
+        let temp = tempfile::tempdir().unwrap();
+        let orch = test_orchestrator(temp.path()).await;
+        let (_, mut unfenceable) = residency_queue_attach(&orch.fleet, "a-bare");
+        cannot_fence(&orch.fleet, "a-bare", MachineRole::General);
+        let mut workflow = residency_queue_untargeted("unused");
+        workflow.holder = ResidencyHolder::Workflow {
+            run_id: "workflow-run".into(),
+        };
+        let mut named = residency_queue_untargeted("repl-job");
+        named.executor = Some(cairn_common::executor_protocol::ExecutorSelector {
+            name: Some("a-bare".into()),
+            ..Default::default()
+        });
+        let refused = residency::acquire(&orch, named, true)
+            .await
+            .expect_err("the named machine can't fence it");
+        for says in ["Landlock", "cairn://settings/unfencedExecutors"] {
+            assert!(refused.diagnostic.contains(says), "{}", refused.diagnostic);
+        }
+
+        let (generation, mut fencing) = residency_queue_attach(&orch.fleet, "b-fences");
+        let (placed, ()) = tokio::join!(
+            residency::acquire(&orch, workflow.clone(), true),
+            residency_queue_accepts(&orch.fleet, "b-fences", generation, &mut fencing)
+        );
+        assert!(placed.is_ok(), "{:?}", placed.err().map(|r| r.diagnostic));
+        assert_eq!(
+            orch.fleet
+                .residency_route_executor(&workflow.holder)
+                .as_deref(),
+            Some("b-fences")
+        );
+        assert_never_offered(&mut unfenceable, "the machine that cannot fence");
     })
     .await;
 }

@@ -5,6 +5,9 @@ use cairn_common::executor_protocol::{
 use cairn_core::execution::terminal_refs::TerminalOwner;
 use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::runs::batches::sandbox_policy::{
+    decide_resident_confinement, ConfinementDecision, RunCheckout,
+};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
@@ -110,9 +113,42 @@ pub(crate) async fn terminal_resource_for_project(
     .map_err(|error| error.to_string())
 }
 
+impl TerminalResourceTarget {
+    pub(super) fn checkout_kind(&self) -> RunCheckout {
+        if self.branch.is_some() {
+            RunCheckout::AgentOwned
+        } else {
+            RunCheckout::ProjectLive
+        }
+    }
+
+    pub(super) async fn decide_confinement(
+        &self,
+        orch: &Orchestrator,
+        command: &str,
+    ) -> Result<ConfinementDecision, String> {
+        decide_resident_confinement(
+            orch,
+            &self.cwd,
+            self.checkout_kind(),
+            self.run_id.as_deref(),
+            Some(&self.project_id),
+            (!command.is_empty()).then_some(command),
+        )
+        .await
+        .map_err(|reason| {
+            format!(
+                "Could not start terminal `{}`: {reason}. Nothing was started.",
+                self.slug
+            )
+        })
+    }
+}
+
 pub(super) async fn materialize_terminal_lease(
     orch: &Orchestrator,
     mut target: TerminalResourceTarget,
+    command: &str,
 ) -> Result<
     (
         TerminalResourceTarget,
@@ -120,10 +156,23 @@ pub(super) async fn materialize_terminal_lease(
     ),
     String,
 > {
+    let fenced = target
+        .decide_confinement(orch, command)
+        .await?
+        .spawns_fenced();
     let selector = target.selector.clone();
     let selector = selector.as_ref();
     let mut request = terminal_residency_acquisition(orch, &target).await?;
     let holder = request.holder.clone();
+    let allowed = cairn_core::internal::fleet::unfenced::for_resident(
+        orch,
+        fenced,
+        target.checkout_kind(),
+        &holder,
+        selector,
+    )
+    .await;
+    let fenced_spawn = fenced && allowed.is_none();
     let surface = format!("terminal `{}`", target.slug);
     let rehomed_from = cairn_core::internal::fleet::residency::place_for_resident_process(
         orch,
@@ -131,6 +180,7 @@ pub(super) async fn materialize_terminal_lease(
         &holder,
         target.job_id.as_deref(),
         selector,
+        fenced_spawn,
         &surface,
     )
     .await?;
@@ -140,15 +190,9 @@ pub(super) async fn materialize_terminal_lease(
     // commit, so the live tip is captured first for the refresh gate.
     let resolved_tip = request.initial_base_commit.clone();
     let job_terminal = target.branch.is_some();
-    let result = orch
-        .fleet
-        .operate_residency(
-            orch.residency_ports().as_ref(),
-            ResidencyOperation::Acquire {
-                request: Box::new(request),
-            },
-        )
-        .await;
+    let result =
+        cairn_core::internal::fleet::residency::acquire_terminal_home(orch, request, fenced_spawn)
+            .await;
     let ResidencyResult::State { cell } = result else {
         log::warn!("terminal lease acquisition refused: {result:?}");
         return Err(
@@ -182,6 +226,14 @@ pub(super) async fn materialize_terminal_lease(
         selector,
         &surface,
     )?;
+    let unfenced = cairn_core::internal::fleet::unfenced::on_landing(
+        orch,
+        fenced,
+        allowed.as_ref(),
+        &fence.holder,
+        &surface,
+    )
+    .await?;
     let cwd = cell.path;
     if job_terminal {
         ensure_terminal_checkout_current(orch, &fence, &resolved_tip).await?;
@@ -193,6 +245,7 @@ pub(super) async fn materialize_terminal_lease(
         cairn_core::internal::fleet::residency::ResidentLanding {
             machine,
             rehomed_from,
+            unfenced,
         },
     ))
 }
