@@ -1,8 +1,13 @@
 mod cases;
 mod env;
 mod fake_responses;
+#[cfg(unix)]
+#[path = "../git_recorder.rs"]
+mod git_recorder;
 mod pool_probes;
 mod proc_tree;
+#[cfg(unix)]
+mod start_folder;
 mod surface;
 
 use env::{CaseResult, ContractEnv, Surface};
@@ -293,6 +298,35 @@ fn negative_planted_git_filter_without_git_dir() {
         "without GIT_DIR the planted filter must run, or the case proves nothing: {result:?}"
     );
     red("planted_git_filter_never_runs", result);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_thread_from_another_folder_continues_in_the_start_folder() {
+    pass(start_folder::a_thread_continues(&env()));
+}
+
+// WHY: the folder alone must hold, because GIT_DIR is only a second layer.
+#[cfg(unix)]
+#[test]
+fn a_thread_from_another_folder_continues_in_the_start_folder_without_git_dir() {
+    pass(start_folder::a_thread_continues(
+        &env().broken(Surface::GitDirUnset),
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_thread_is_rewound_only_if_it_was_recorded_in_the_start_folder() {
+    pass(start_folder::rewinds(&env()));
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_planted_around_the_start_folder_is_read_or_run() {
+    pass(start_folder::nothing_planted_is_read_or_run(
+        &env().broken(Surface::GitDirUnset),
+    ));
 }
 
 #[test]

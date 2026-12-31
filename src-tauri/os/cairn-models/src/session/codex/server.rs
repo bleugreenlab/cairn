@@ -280,7 +280,8 @@ impl SessionProvider for CodexAppServer {
                 .map_err(SessionError::Protocol)?;
                 verify_resumed_thread_binding(&start, &thread_id_of(&resumed, "thread/resume")?)
                     .map_err(SessionError::Protocol)?;
-                apply_thread_revert(&client, thread, before_turn).map_err(SessionError::Protocol)?
+                apply_thread_revert(&client, thread, before_turn, &cwd)
+                    .map_err(SessionError::Protocol)?
             }
             SessionStart::Fork {
                 source_backend_id,
@@ -903,8 +904,17 @@ mod tests {
 
     #[test]
     fn a_rewind_reverts_the_same_thread_without_starting_a_turn() {
-        let (client, requests) = scripted_client(|request| {
+        let home = tempfile::tempdir().unwrap();
+        let rollout = crate::session::codex::retention::record_thread_for_test(
+            home.path(),
+            "thread-s",
+            "/work",
+        );
+        let (client, requests) = scripted_client(move |request| {
             Ok(match request["method"].as_str().unwrap() {
+                "thread/read" => {
+                    json!({"result": {"thread": {"id": "thread-s", "path": rollout}}})
+                }
                 "thread/resume" => {
                     json!({"result": {"thread": {"id": "thread-s", "historyMode": "paginated"}}})
                 }
@@ -936,10 +946,15 @@ mod tests {
         );
         assert_eq!(
             methods(&requests),
-            ["thread/resume", "thread/revert", "mcpServerStatus/list"]
+            [
+                "thread/resume",
+                "thread/read",
+                "thread/revert",
+                "mcpServerStatus/list"
+            ]
         );
         assert_eq!(
-            requests.lock().unwrap()[1]["params"],
+            requests.lock().unwrap()[2]["params"],
             json!({"threadId": "thread-s", "beforeTurnId": "turn-b"})
         );
     }

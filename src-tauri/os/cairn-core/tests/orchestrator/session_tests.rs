@@ -252,7 +252,12 @@ fn orientation_block_states_run_coordinates() {
     assert!(block.contains("Project: `cairn`"));
     assert!(block.contains("`/repos/cairn`"));
     assert!(block.contains("Base branch: `main`"));
-    assert!(!block.contains("/home/tester/.cairn/scratch/cairn.1288.1.builder"));
+    assert!(
+        block.contains("- Job folder: `/home/tester/.cairn/scratch/cairn.1288.1.builder`"),
+        "{block}"
+    );
+    assert!(block.contains("ends in `agent-start/empty`"), "{block}");
+    assert!(cairn_common::agent_start::folder().ends_with(cairn_common::agent_start::SHOWN_AS));
 }
 
 #[test]
@@ -268,7 +273,8 @@ fn orientation_block_never_makes_cwd_repository_identity() {
         None,
     );
     assert!(block.contains("Repository: `/repos/cairn`"));
-    assert!(!block.contains("/tmp/job-residence"));
+    assert_eq!(block.matches("/tmp/job-residence").count(), 1);
+    assert!(block.contains("- Job folder: `/tmp/job-residence`"));
 }
 
 fn placement_default_line() -> String {

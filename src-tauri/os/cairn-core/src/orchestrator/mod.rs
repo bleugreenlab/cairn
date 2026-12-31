@@ -4685,6 +4685,8 @@ impl Orchestrator {
 
 #[cfg(all(test, unix))]
 mod launch_env_tests;
+#[cfg(all(test, unix))]
+mod start_folder_upgrade_tests;
 #[cfg(test)]
 mod typesafe_tests;
 

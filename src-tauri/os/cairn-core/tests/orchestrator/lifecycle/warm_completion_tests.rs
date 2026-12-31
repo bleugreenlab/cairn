@@ -1247,6 +1247,80 @@ async fn finalize_ends_the_run_s_pooled_thread_bindings() {
     );
     assert_eq!(bind("thread-other").unwrap().as_deref(), Some("run-other"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_from_the_start_folder_gets_the_folder_of_the_job_its_credential_is_bound_to() {
+    use cairn_core::internal::backends::codex::pool::testing::attach_call;
+    use cairn_core::internal::callback::run_bearer::{bind_request, BearerScope};
+    cairn_common::scratch::testing::pin_private_root();
+    let start = cairn_common::agent_start::ready().unwrap();
+    let db = test_db().await;
+    seed_top_level_run(&db, "run-a", "job-a", "turn-a", "none").await;
+    db.execute(
+        "INSERT INTO jobs(id, project_id, node_name, uri_segment, status, created_at, updated_at)
+         SELECT 'job-b', project_id, 'b', 'b', 'running', 1, 1 FROM jobs WHERE id = 'job-a'",
+        (),
+    )
+    .await
+    .unwrap();
+    for (run, job) in [("run-b", Some("job-b")), ("run-jobless", None)] {
+        db.execute(
+            "INSERT INTO runs(id, job_id, status, created_at, updated_at)
+             VALUES (?1, ?2, 'live', 1, 1)",
+            (run.to_string(), job.map(str::to_string)),
+        )
+        .await
+        .unwrap();
+    }
+    let orch = test_orchestrator(db);
+    let folder = |job: &str| {
+        cairn_core::scratch::job_scratch_dir(job)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let bind = |scope: &BearerScope, thread: Option<&str>, cwd: &str| {
+        let mut request = cairn_core::internal::callback::types::McpCallbackRequest {
+            thread_id: thread.map(str::to_string),
+            cwd: cwd.to_string(),
+            ..Default::default()
+        };
+        bind_request(&orch, &mut request, scope).map(|()| request.cwd)
+    };
+
+    let (server, _stream) =
+        cairn_core::internal::backends::codex::pool::testing::live_server(&orch.codex_pool);
+    let _a = attach_call(&server, "thread-a", "run-a", None);
+    let _b = attach_call(&server, "thread-b", "run-b", None);
+    let pool = BearerScope::CodexPool(server.id().to_string());
+    assert_eq!(
+        bind(&pool, Some("thread-a"), &start).unwrap(),
+        folder("job-a")
+    );
+    assert_eq!(
+        bind(&pool, Some("thread-b"), &start).unwrap(),
+        folder("job-b")
+    );
+    assert_ne!(folder("job-a"), folder("job-b"));
+
+    let run = |id: &str| BearerScope::Run(id.to_string());
+    assert_eq!(bind(&run("run-a"), None, &start).unwrap(), folder("job-a"));
+    assert!(std::path::Path::new(&folder("job-a")).is_dir());
+    let resolved = std::path::Path::new(&start).canonicalize().unwrap();
+    assert_eq!(
+        bind(&run("run-a"), None, resolved.to_str().unwrap()).unwrap(),
+        folder("job-a"),
+        "a process reports its folder with links resolved"
+    );
+    assert_eq!(
+        bind(&run("run-a"), None, "/somewhere/else").unwrap(),
+        "/somewhere/else"
+    );
+    for unknown in ["run-jobless", "run-absent"] {
+        let refused = bind(&run(unknown), None, &start).unwrap_err();
+        assert!(refused.contains(unknown), "{refused}");
+    }
+}
+
 #[tokio::test]
 async fn warm_transition_broadcasts_run_completion() {
     let db = test_db().await;

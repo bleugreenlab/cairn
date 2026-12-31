@@ -395,6 +395,7 @@ pub struct Launch {
     pub retries: Option<u32>,
     pub hook_settings: Option<String>,
     pub config: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl Launch {
@@ -412,7 +413,13 @@ impl Launch {
             retries: None,
             hook_settings: None,
             config: None,
+            cwd: None,
         }
+    }
+
+    pub fn cwd(mut self, folder: &Path) -> Self {
+        self.cwd = Some(folder.to_path_buf());
+        self
     }
 
     pub fn session(mut self, session_id: &str) -> Self {
@@ -868,6 +875,19 @@ impl ContractEnv {
         self
     }
 
+    pub fn memory_enabled(mut self) -> Self {
+        self.strip = vec!["CLAUDE_CODE_DISABLE_AUTO_MEMORY"];
+        self
+    }
+
+    pub fn work_dir(&self) -> &Path {
+        &self.work
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config
+    }
+
     pub fn dir(&self) -> &Path {
         self.dir.path()
     }
@@ -925,6 +945,10 @@ impl ContractEnv {
     fn departures(&self, retries: Option<u32>) -> BTreeMap<String, String> {
         let proxy = self.fake.proxy_url();
         let mut env = BTreeMap::from([
+            (
+                "PATH".to_string(),
+                crate::git_recorder::path_with_recorder(self.dir()),
+            ),
             ("ANTHROPIC_BASE_URL".to_string(), self.fake.base_url()),
             ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
             ("no_proxy".to_string(), "127.0.0.1,localhost".to_string()),
@@ -977,7 +1001,12 @@ impl ContractEnv {
             effort: None,
             approval: launch.approval,
             output_schema: launch.schema,
-            cwd: self.work.to_string_lossy().into_owned(),
+            cwd: launch
+                .cwd
+                .as_ref()
+                .unwrap_or(&self.work)
+                .to_string_lossy()
+                .into_owned(),
             env: self.departures(launch.retries),
             mcp: mcp.clone(),
             secrets,

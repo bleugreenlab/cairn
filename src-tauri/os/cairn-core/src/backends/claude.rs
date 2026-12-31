@@ -771,6 +771,7 @@ pub(crate) fn open_claude(
 ) -> Result<OpenedClaude, OpenFailure> {
     let session_id = Some(open.session_start.session_id().to_string());
     let effective_model = open.model.as_ref().map(|m| m.as_str().to_string());
+    let start_folder = cairn_common::agent_start::ready()?;
     let system_prompt = system_prompt_placement(
         std::path::Path::new(&open.working_dir),
         &open.run_id,
@@ -826,7 +827,7 @@ pub(crate) fn open_claude(
             .or_else(|| open.max_thinking_tokens.map(|_| "high".to_string())),
         approval: super::approval_mode(open.permissions.fence),
         output_schema: open.output_schema.clone(),
-        cwd: open.working_dir.clone(),
+        cwd: start_folder.clone(),
         env: claude_launch_env(&open.run_id, &user),
         mcp: Some(super::cairn_servers(&open.mcp)),
         secrets,
@@ -855,7 +856,7 @@ pub(crate) fn open_claude(
         let repair_started = std::time::Instant::now();
         let repair = super::claude_transcript::repair_before_resume(
             &claude_config_dir,
-            std::path::Path::new(&open.working_dir),
+            std::path::Path::new(&start_folder),
             backend_id,
         );
         resume_predates_api_key_home = on_api_key && !repair.transcript_found;
@@ -1412,7 +1413,7 @@ fn serve_one_shot(
             .or_else(|| extras.max_thinking_tokens.map(|_| "high".to_string())),
         approval: ApprovalMode::Deny,
         output_schema: request.output_schema.clone(),
-        cwd: scratch.path(),
+        cwd: cairn_common::agent_start::ready().map_err(CompletionError::Upstream)?,
         env: BTreeMap::new(),
         mcp: None,
         secrets,

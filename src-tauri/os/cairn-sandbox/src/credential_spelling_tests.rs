@@ -7,10 +7,11 @@ use crate::disk_names::LOOKALIKES;
 use crate::OperatorCredentialFloor;
 
 const NO_RULES: &str = "(version 1)\n(allow default)\n";
-const PROTECTED_FOLDERS: [&str; 6] = [
+const PROTECTED_FOLDERS: [&str; 7] = [
     "clients",
     "rebuilds",
     "state",
+    "agent-start",
     "agy-sessions",
     "agy-home",
     "agy-profiles",

@@ -165,14 +165,37 @@ fn is_rollout_file(path: &Path) -> bool {
 // WHY: a paginated thread's replacement rollout keeps the thread id in its header but gets a
 // new rollout id in its file name.
 fn session_thread_id(path: &Path) -> Option<String> {
+    session_header(path)?
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn session_header(path: &Path) -> Option<Value> {
     let file = std::fs::File::open(path).ok()?;
     let mut first = String::new();
     BufReader::new(file).read_line(&mut first).ok()?;
-    let record: Value = serde_json::from_str(first.trim()).ok()?;
+    let mut record: Value = serde_json::from_str(first.trim()).ok()?;
     (record.get("type").and_then(Value::as_str) == Some("session_meta"))
-        .then(|| record.pointer("/payload/id").and_then(Value::as_str))
-        .flatten()
-        .map(str::to_string)
+        .then(|| record["payload"].take())
+}
+
+pub fn recorded_folder(rollout: &Path, thread_id: &str) -> Option<PathBuf> {
+    let header = session_header(rollout)?;
+    if header.get("id").and_then(Value::as_str) != Some(thread_id) {
+        return None;
+    }
+    header.get("cwd").and_then(Value::as_str).map(PathBuf::from)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn record_thread_for_test(codex_home: &Path, thread_id: &str, folder: &str) -> PathBuf {
+    let sessions = codex_home.join("sessions/2026/01/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let header = json!({"type": "session_meta", "payload": {"id": thread_id, "cwd": folder}});
+    let rollout = sessions.join(format!("rollout-{}.jsonl", uuid::Uuid::new_v4()));
+    std::fs::write(&rollout, format!("{header}\n")).unwrap();
+    rollout
 }
 
 #[derive(Debug, Default)]
@@ -397,15 +420,14 @@ pub struct AppServerDeleter {
 
 impl AppServerDeleter {
     pub fn start(codex_path: &str, codex_home: &Path) -> Result<Self, String> {
-        let mut child =
-            super::models::without_launch_credentials(cairn_common::spawn::command(codex_path))
-                .arg("app-server")
-                .env("CODEX_HOME", codex_home)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| format!("could not start the Codex app-server: {error}"))?;
+        let mut child = super::models::codex_command(codex_path)?
+            .arg("app-server")
+            .env("CODEX_HOME", codex_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start the Codex app-server: {error}"))?;
         let stdin = child
             .stdin
             .take()
@@ -943,5 +965,19 @@ mod tests {
         assert!(matches!(report.stopped, Some(RetentionStop::Server(_))));
         assert_eq!(report.remaining, 1);
         assert!(old.exists());
+    }
+
+    #[test]
+    fn a_threads_folder_is_read_only_from_a_rollout_that_names_the_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let rollout = record_thread_for_test(home.path(), "thread", "/start");
+        assert_eq!(
+            recorded_folder(&rollout, "thread").as_deref(),
+            Some(Path::new("/start"))
+        );
+        assert_eq!(recorded_folder(&rollout, "another"), None);
+        assert_eq!(recorded_folder(&home.path().join("absent"), "thread"), None);
+        std::fs::write(&rollout, "{\"type\":").unwrap();
+        assert_eq!(recorded_folder(&rollout, "thread"), None);
     }
 }

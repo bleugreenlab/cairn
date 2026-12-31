@@ -802,6 +802,11 @@ impl ContractEnv {
         env
     }
 
+    #[cfg(unix)]
+    pub fn codex_home(&self) -> &Path {
+        &self.codex_home
+    }
+
     pub fn dir(&self) -> &Path {
         self.dir.path()
     }
@@ -939,6 +944,11 @@ impl ContractEnv {
         let mut env = BTreeMap::from([
             ("CODEX_HOME".to_string(), home),
             ("CAIRN_RUN_ID".to_string(), "codex-contract".to_string()),
+            #[cfg(unix)]
+            (
+                "PATH".to_string(),
+                crate::git_recorder::path_with_recorder(self.dir()),
+            ),
             (
                 "RUST_LOG".to_string(),
                 std::env::var("CAIRN_CODEX_CONTRACT_RUST_LOG")

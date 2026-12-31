@@ -2147,12 +2147,17 @@ mod in_sandbox_write_tests {
     }
 
     #[test]
-    fn agys_launch_folder_is_not_in_sandbox_even_as_the_reported_cwd() {
+    fn an_unconfined_agents_start_folder_is_not_in_sandbox_even_as_the_reported_cwd() {
         let home = cairn_common::paths::cairn_home();
-        let launch = home.join(cairn_common::paths::AGY_SESSIONS_DIR).join("job");
-        for cwd in [launch.clone(), home.join("scratch").join("job")] {
-            let roots = in_sandbox_write_roots(&cwd);
-            assert!(!path_within_any(&launch.join("x"), &roots), "{roots:?}");
+        for launch in [
+            home.join(cairn_common::paths::AGY_SESSIONS_DIR).join("job"),
+            home.join(cairn_common::agent_start::AGENT_START_DIR)
+                .join("empty"),
+        ] {
+            for cwd in [launch.clone(), home.join("scratch").join("job")] {
+                let roots = in_sandbox_write_roots(&cwd);
+                assert!(!path_within_any(&launch.join("x"), &roots), "{roots:?}");
+            }
         }
     }
 

@@ -3074,6 +3074,50 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile[floor_start..].contains("rebuilds(/|$)"));
     }
 
+    fn write_rules_for<'a>(profile: &'a str, subtree: &str) -> &'a str {
+        let family_root = format!("/{subtree}(/|$)");
+        let blocks: Vec<&str> = profile
+            .split(";; ")
+            .filter(|block| block.contains(&family_root))
+            .collect();
+        assert_eq!(blocks.len(), 1, "{subtree}: {profile}");
+        blocks[0].split_once('\n').unwrap().1
+    }
+
+    // WHY: a check lane cannot start a second sandbox, so the live refusals recorded for agy-sessions
+    // stand for agent-start only while the two folders' rules differ in nothing but the name.
+    #[test]
+    fn the_agent_start_rules_are_the_agy_sessions_rules_under_another_name() {
+        let fixture = CredentialFixture::new();
+        let linked = fixture.root.join("linked-home");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&linked, fixture.os_home.join(".cairn-linked")).unwrap();
+        let relocated = fixture.root.join("volumes/peer-home");
+        let floor =
+            OperatorCredentialFloor::new(Some(fixture.os_home.clone()), [relocated.clone()]);
+        let policy = SandboxPolicy::for_run(&fixture.root.join("work"), &[], vec![]);
+        for profile in [
+            sbpl_profile(&policy, &floor),
+            format!("(version 1)\n(allow default)\n{}", floor.sbpl_rules()),
+        ] {
+            let rules = write_rules_for(&profile, "agent-start");
+            assert_eq!(
+                rules,
+                write_rules_for(&profile, "agy-sessions").replace("agy-sessions", "agent-start")
+            );
+            for home in [&linked, &relocated] {
+                let root = format!("(subpath \"{}/agent-start\")", home.display());
+                assert!(rules.contains(&root), "{root}: {rules}");
+            }
+            let (writes, moves) = rules.split_once("(deny file-write-unlink ").unwrap();
+            assert!(writes.starts_with("(deny file-write* "), "{writes}");
+            for folder in [&fixture.os_home, &linked, &relocated, &fixture.root] {
+                let ancestor = format!("(literal \"{}\")", folder.display());
+                assert!(moves.contains(&ancestor), "{ancestor}: {moves}");
+            }
+        }
+    }
+
     #[test]
     fn rebuild_floor_refuses_child_writes_even_after_an_approved_crossing_live() {
         if crate::skip_without_nested_sandbox(
@@ -3084,6 +3128,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         for subtree in [
             "rebuilds",
             "state",
+            "agent-start",
             "agy-sessions",
             "agy-home",
             "agy-profiles",

@@ -301,6 +301,15 @@ fn app_server_reply(
             json!({"error": {"code": -32600, "message": "no active turn to interrupt"}})
         }
         "thread/unsubscribe" => json!({"result": {"status": "unsubscribed"}}),
+        "thread/read" if request["params"]["includeTurns"] == false => {
+            let thread = request["params"]["threadId"].as_str().unwrap();
+            let rollout = cairn_models::session::codex::retention::record_thread_for_test(
+                &tempfile::tempdir().unwrap().keep(),
+                thread,
+                &cairn_common::agent_start::folder().to_string_lossy(),
+            );
+            json!({"result": {"thread": {"id": thread, "path": rollout}}})
+        }
         "thread/read" => json!({"result": {"thread": {
             "id": request["params"]["threadId"], "turns": []
         }}}),
@@ -336,8 +345,9 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
     fn start_server(
         &self,
         _host: &dyn SessionHost,
-        _launch: ServerLaunch<'_>,
+        launch: ServerLaunch<'_>,
     ) -> Result<Arc<AppServerClient>, SessionError> {
+        assert_start_folder(launch.cwd);
         let turns = self.turns.clone();
         let ordinal = self
             .servers
@@ -356,6 +366,12 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
         let (client, stream) = AppServerClient::for_test_with_notifications(
             move |request| {
                 sent.lock().unwrap().push((ordinal, request.clone()));
+                match request["method"].as_str().unwrap_or_default() {
+                    "thread/start" | "thread/resume" | "thread/fork" | "turn/start" => {
+                        assert_start_folder(request["params"]["cwd"].as_str().unwrap());
+                    }
+                    _ => {}
+                }
                 if let Some(goal_turn) = goal_turn.lock().unwrap().clone() {
                     let thread = &request["params"]["threadId"];
                     match request["method"].as_str().unwrap_or_default() {
@@ -442,6 +458,13 @@ impl cairn_models::interface::session::CodexSessionProvider for ScriptedAppServe
         }
         Ok(client)
     }
+}
+
+fn assert_start_folder(cwd: &str) {
+    assert!(
+        cairn_common::agent_start::is_folder(std::path::Path::new(cwd)),
+        "Codex was given {cwd}"
+    );
 }
 
 struct ScriptedHost;
@@ -2476,9 +2499,12 @@ async fn a_prepared_native_start_resumes_once_and_every_other_start_is_seeded_fr
     .unwrap();
     assert_eq!(thread, "thread-s");
     let prepared = sent_from(delivered);
-    assert_eq!(methods(&prepared), ["turn/interrupt", "thread/revert"]);
     assert_eq!(
-        prepared[1]["params"],
+        methods(&prepared),
+        ["turn/interrupt", "thread/read", "thread/revert"]
+    );
+    assert_eq!(
+        prepared[2]["params"],
         json!({"threadId": "thread-s", "beforeTurnId": "turn-1"})
     );
 

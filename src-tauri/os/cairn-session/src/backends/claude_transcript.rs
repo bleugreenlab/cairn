@@ -464,6 +464,11 @@ fn find_in_projects(
         .find(|candidate| candidate.is_file())
 }
 
+pub(super) fn start_folder_name() -> String {
+    let folder = cairn_common::agent_start::folder();
+    mangle_cwd(&folder.canonicalize().unwrap_or(folder))
+}
+
 fn mangle_cwd(path: &Path) -> String {
     path.to_string_lossy()
         .chars()

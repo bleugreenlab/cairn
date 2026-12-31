@@ -18,6 +18,10 @@ use crate::wire::codex_app_server::errors::{
 };
 use cairn_common::stack_sample::{PlatformSampler, StackSampler};
 
+// WHY: Codex runs `git status` in a thread's folder. No agent can write that folder, and this keeps
+// git from opening any repository even if one gets there.
+pub const NO_GIT_DIR: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 const REQUEST_TIMED_OUT: &str = "codex app-server request timed out: ";
@@ -82,9 +86,7 @@ impl AppServerClient {
         let mut spawn_config = SpawnConfig::new(codex_path)
             .arg("app-server")
             .cwd(cwd)
-            // WHY: Codex runs `git status` in this folder, which an agent may be able to write, and a
-            // repository planted there could name a filter program.
-            .env("GIT_DIR", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("GIT_DIR", NO_GIT_DIR)
             .stdin(true);
         for (key, value) in crate::session::codex::home::project_config_overrides(cwd) {
             let value = toml::Value::try_from(value).expect("project trust is TOML");

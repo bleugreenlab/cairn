@@ -1293,12 +1293,16 @@ fn mark_provider_unsafe(db: &Arc<LocalDb>, operation_id: &str) -> Result<(), Fai
 const NATIVE_CONTEXT_UNAVAILABLE: &str = "native_context_unavailable";
 
 #[doc(hidden)]
+pub const RECORDED_IN_ANOTHER_FOLDER: &str = "recorded_in_another_folder";
+
+#[doc(hidden)]
 pub fn native_or_cold(
     prepared: Result<String, Failure>,
     conversation_id: &str,
     fallback_seed: String,
     prepared_boot: i64,
 ) -> Result<ReplacementContinuation, Failure> {
+    use cairn_models::session::codex::thread::is_recorded_elsewhere_error;
     use cairn_models::wire::codex_app_server::errors::is_missing_thread_error;
     match prepared {
         Ok(conversation_id) => Ok(ReplacementContinuation::Native {
@@ -1310,6 +1314,13 @@ pub fn native_or_cold(
             log::warn!("conversation {conversation_id} is gone ({error}); replacing cold");
             Ok(ReplacementContinuation::Cold {
                 reason: NATIVE_CONTEXT_UNAVAILABLE.to_string(),
+                seed: fallback_seed,
+            })
+        }
+        Err(Failure::Code(_, error)) if is_recorded_elsewhere_error(&error) => {
+            log::warn!("conversation {conversation_id} cannot be rewound natively ({error}); replacing cold");
+            Ok(ReplacementContinuation::Cold {
+                reason: RECORDED_IN_ANOTHER_FOLDER.to_string(),
                 seed: fallback_seed,
             })
         }

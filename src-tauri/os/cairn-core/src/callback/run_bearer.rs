@@ -153,7 +153,38 @@ pub fn bind_request(
         BearerScope::CodexPool(server_id) => {
             bind_request_to_pool_thread(&orch.codex_pool, &orch.run_bearers, request, server_id)
         }
+    }?;
+    place_in_job_folder(orch, request)
+}
+
+// WHY: every Claude and Codex process starts in one folder, so where a call's process started says
+// nothing about whose call it is. Only the run its credential is bound to names the job.
+fn place_in_job_folder(
+    orch: &Orchestrator,
+    request: &mut crate::callback::types::McpCallbackRequest,
+) -> Result<(), String> {
+    if !cairn_common::agent_start::is_folder(std::path::Path::new(&request.cwd)) {
+        return Ok(());
     }
+    let run_id = request
+        .run_id
+        .clone()
+        .ok_or("this call is bound to no run, so Cairn cannot tell which job it is for")?;
+    let job_id = cairn_core_base::storage::run_db_blocking({
+        let (db, run_id) = (orch.db.local.clone(), run_id.clone());
+        move || async move {
+            db.query_opt_text("SELECT job_id FROM runs WHERE id = ?1", (run_id,))
+                .await
+                .map_err(|error| error.to_string())
+        }
+    })
+    .map_err(|error| format!("could not read the job of run {run_id}: {error}"))?
+    .filter(|job_id| !job_id.is_empty())
+    .ok_or_else(|| format!("run {run_id} has no job, so Cairn cannot tell which folder it uses"))?;
+    request.cwd = crate::scratch::ensure_job_scratch_dir(&job_id, None)
+        .to_string_lossy()
+        .into_owned();
+    Ok(())
 }
 
 #[doc(hidden)]

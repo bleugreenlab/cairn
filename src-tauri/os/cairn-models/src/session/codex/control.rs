@@ -376,7 +376,7 @@ impl SessionControl for CodexControl {
             self.interrupt_exact_and_wait(&turn_id, InterruptCause::OperatorStop)
                 .map_err(|error| error.to_string())?;
         }
-        super::thread::apply_thread_revert(&self.client, &self.thread_id, before_turn)?;
+        super::thread::apply_thread_revert(&self.client, &self.thread_id, before_turn, &self.cwd)?;
         *self
             .last_delivered_turn
             .lock()
@@ -471,23 +471,100 @@ mod tests {
 
     #[test]
     fn live_replacement_preparation_reverts_only_its_verified_idle_thread() {
+        let home = tempfile::tempdir().unwrap();
         let (control, requests, _) = scripted_stdin(
             None,
-            vec![Ok(json!({"result": {
-                "thread":{"id":"thread-1","forkedFromId":null,"historyMode":"paginated"}
-            }}))],
+            vec![
+                read_reply(home.path(), "thread-1", "/worktree"),
+                Ok(json!({"result": {
+                    "thread":{"id":"thread-1","forkedFromId":null,"historyMode":"paginated"}
+                }})),
+            ],
         );
         let mut control = control.with_history_mode(CodexHistoryMode::Paginated);
         let rewind = replacement_rewind("thread-1");
         assert_eq!(control.prepare_rewind(&rewind).unwrap(), "thread-1");
         let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["method"], "thread/revert");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["method"], "thread/read");
         assert_eq!(
             sent[0]["params"],
+            json!({"threadId":"thread-1","includeTurns":false})
+        );
+        assert_eq!(sent[1]["method"], "thread/revert");
+        assert_eq!(
+            sent[1]["params"],
             json!({"threadId":"thread-1","beforeTurnId":"turn-b"})
         );
         assert!(control.delivery_receipt().is_none());
+    }
+
+    fn read_reply(home: &std::path::Path, thread: &str, folder: &str) -> Result<Value, String> {
+        let rollout =
+            crate::session::codex::retention::record_thread_for_test(home, thread, folder);
+        Ok(json!({"result": {"thread": {"id": "thread-1", "path": rollout}}}))
+    }
+
+    #[test]
+    fn a_thread_not_shown_to_be_recorded_in_its_folder_is_never_reverted() {
+        let home = tempfile::tempdir().unwrap();
+        for reply in [
+            read_reply(home.path(), "thread-1", "/job"),
+            read_reply(home.path(), "another-thread", "/worktree"),
+            Ok(json!({"result": {"thread": {"id": "thread-1", "cwd": "/worktree"}}})),
+            Ok(json!({"result": {"thread": {"path": home.path().join("absent")}}})),
+            Err("the transport closed".to_string()),
+        ] {
+            let case = format!("{reply:?}");
+            let (control, requests, _) = scripted_stdin(None, vec![reply]);
+            let mut control = control.with_history_mode(CodexHistoryMode::Paginated);
+            let error = control
+                .prepare_rewind(&replacement_rewind("thread-1"))
+                .unwrap_err();
+            assert!(
+                crate::session::codex::thread::is_recorded_elsewhere_error(&error),
+                "{case}: {error}"
+            );
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{case}");
+            assert_eq!(sent[0]["method"], "thread/read", "{case}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_start_folder_is_resolved_when_a_recorded_folder_is_compared_with_it() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().canonicalize().unwrap().join("start");
+        std::fs::create_dir(&real).unwrap();
+        let link = home.path().canonicalize().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (real.to_str().unwrap(), link.to_str().unwrap());
+        for (recorded, start, reverted) in
+            [(link, real, false), (real, link, true), (real, real, true)]
+        {
+            let (control, requests, _) = scripted_stdin(
+                None,
+                vec![
+                    read_reply(home.path(), "thread-1", recorded),
+                    Ok(json!({"result": {"thread": {
+                        "id": "thread-1", "forkedFromId": null, "historyMode": "paginated"
+                    }}})),
+                ],
+            );
+            let mut control = control.with_history_mode(CodexHistoryMode::Paginated);
+            control.cwd = start.to_string();
+            let prepared = control.prepare_rewind(&replacement_rewind("thread-1"));
+            assert_eq!(prepared.is_ok(), reverted, "{recorded} in {start}");
+            let sent: Vec<_> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request["method"].as_str().unwrap().to_string())
+                .collect();
+            let expected = ["thread/read", "thread/revert"];
+            assert_eq!(sent, expected[..1 + usize::from(reverted)]);
+        }
     }
 
     #[test]

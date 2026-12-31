@@ -3,6 +3,9 @@
 mod cases;
 mod env;
 mod fake_messages;
+#[path = "../git_recorder.rs"]
+mod git_recorder;
+mod start_folder;
 
 use env::{CaseResult, ContractEnv, Surface};
 
@@ -143,6 +146,34 @@ fn a_model_switch_reads_as_a_recovered_turn() {
     pass(cases::a_model_switch_reads_as_a_recovered_turn(
         &env().broken(Surface::SettingsDropped),
     ));
+}
+
+#[test]
+fn a_conversation_from_another_folder_continues_in_the_start_folder() {
+    pass(start_folder::a_conversation_continues(&env()));
+}
+
+#[test]
+fn nothing_planted_around_the_start_folder_is_read_or_run() {
+    pass(start_folder::nothing_planted_is_read_or_run(&env()));
+}
+
+#[test]
+fn automatic_memory_never_reaches_the_model() {
+    pass(start_folder::automatic_memory(&env()));
+}
+
+#[test]
+fn negative_automatic_memory_left_on() {
+    red(
+        "automatic_memory",
+        start_folder::automatic_memory(&env().memory_enabled()),
+    );
+}
+
+#[test]
+fn a_planted_claude_json_entry_adds_nothing_with_no_positive_control() {
+    pass(start_folder::planted_folder_entry(&env()));
 }
 
 #[test]

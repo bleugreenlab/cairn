@@ -46,6 +46,21 @@ fn a_rewind_whose_conversation_is_gone_replaces_cold_with_the_seed() {
         assert!(matches!(start, cairn_core::SessionStart::New { .. }));
         assert_eq!(seed.as_deref(), Some("SEED"));
     }
+    let elsewhere = cairn_models::session::codex::thread::apply_thread_revert(
+        &cairn_models::codex::app_server::AppServerClient::for_test_scripted(
+            vec![Err("the transport closed".into())],
+            Default::default(),
+        ),
+        "thread-s",
+        "turn-b",
+        "/cairn/agent-start/empty",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        decide(refused(&elsewhere)),
+        Ok(ReplacementContinuation::Cold { reason, seed })
+            if reason == RECORDED_IN_ANOTHER_FOLDER && seed == "SEED"
+    ));
     for other in [
         "thread not found: another-thread",
         "the app-server did not answer",

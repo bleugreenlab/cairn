@@ -45,6 +45,19 @@ fn is_agy_state_path(candidate: &Path, config_dir: &Path) -> bool {
         .names_agy_state(candidate)
 }
 
+pub const AGENT_START_REFUSAL: &str = concat!(
+    "Denied: Claude and Codex run outside the sandbox and run git in `agent-start` in a Cairn home, ",
+    "so a change there could start a program with the operator's access. Cairn makes the folder ",
+    "itself and keeps it empty. No permission answer, approved fence crossing, or allowAll changes ",
+    "this protection. Write your own files under `$TMPDIR` instead."
+);
+
+fn is_agent_start_path(candidate: &Path, config_dir: &Path) -> bool {
+    cairn_sandbox::OperatorCredentialFloor::for_this_machine()
+        .with_home(config_dir)
+        .names_agent_start(candidate)
+}
+
 pub const BROKERED_ONLY_REFUSAL: &str = concat!(
     "Denied: the workspace configuration document (~/.cairn/settings.yaml) cannot be written ",
     "directly, because its contents decide what every future agent in this workspace can do and ",
@@ -227,6 +240,9 @@ pub fn denied_path_refusal(config_dir: &Path, path: &Path) -> Option<&'static st
     }
     if is_agy_state_path(path, config_dir) {
         return Some(AGY_STATE_REFUSAL);
+    }
+    if is_agent_start_path(path, config_dir) {
+        return Some(AGENT_START_REFUSAL);
     }
     if is_workspace_settings_path(path, config_dir) {
         return Some(BROKERED_ONLY_REFUSAL);
@@ -439,10 +455,18 @@ mod tests {
             os_home.join(".cairn"),
             os_home.join(".cairn-dev-agent-cairn-1-builder-0"),
         ] {
-            for path in [
-                "agy-sessions/job/.agents/mcp_config.json",
-                "agy-home/.gemini/config/hooks.json",
-                "agy-profiles/acc/.gemini/config/mcp_config.json",
+            for (path, expected) in [
+                ("agent-start/empty/.git/config", AGENT_START_REFUSAL),
+                ("agent-start/empty/.git/hooks/new", AGENT_START_REFUSAL),
+                (
+                    "agy-sessions/job/.agents/mcp_config.json",
+                    AGY_STATE_REFUSAL,
+                ),
+                ("agy-home/.gemini/config/hooks.json", AGY_STATE_REFUSAL),
+                (
+                    "agy-profiles/acc/.gemini/config/mcp_config.json",
+                    AGY_STATE_REFUSAL,
+                ),
             ] {
                 for mode in [
                     ChangeMode::Create,
@@ -454,7 +478,7 @@ mod tests {
                     let target = format!("file:{}", home.join(path).display());
                     assert_eq!(
                         refusal(target.clone(), mode).as_deref(),
-                        Some(AGY_STATE_REFUSAL),
+                        Some(expected),
                         "{target}"
                     );
                 }
@@ -462,17 +486,23 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            let sessions = config.join("agy-sessions/job");
-            std::fs::create_dir_all(&sessions).unwrap();
-            std::os::unix::fs::symlink(&sessions, job.join("alias")).unwrap();
-            assert_eq!(
-                refusal(
-                    format!("file:{}", job.join("alias/new.json").display()),
-                    ChangeMode::Create
-                )
-                .as_deref(),
-                Some(AGY_STATE_REFUSAL)
-            );
+            for (folder, expected) in [
+                ("agy-sessions/job", AGY_STATE_REFUSAL),
+                ("agent-start/empty", AGENT_START_REFUSAL),
+            ] {
+                let folder = config.join(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::os::unix::fs::symlink(&folder, job.join("alias")).unwrap();
+                assert_eq!(
+                    refusal(
+                        format!("file:{}", job.join("alias/new.json").display()),
+                        ChangeMode::Create
+                    )
+                    .as_deref(),
+                    Some(expected)
+                );
+                std::fs::remove_file(job.join("alias")).unwrap();
+            }
         }
         assert_eq!(
             refusal(

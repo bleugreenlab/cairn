@@ -44,6 +44,7 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
 cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
 # The codex-contract suite counts and measures the processes under a server.
 cairn-procmem = { path = "../cairn-procmem" }

@@ -158,15 +158,27 @@ const BUILD_SLOTS_CHILDREN: &[HomeEntry] = &[
     ),
 ];
 
-const TMP_CHILDREN: &[HomeEntry] = &[dir(
-    "codex-login",
-    "the Codex sign-in flow",
-    "models",
-    Lifecycle {
-        keyed_on: "the sign-in",
-        enforcer: "signin::codex removes its CODEX_HOME when the sign-in settles",
-    },
-)];
+const TMP_CHILDREN: &[HomeEntry] = &[
+    dir(
+        "codex-login",
+        "the Codex sign-in flow",
+        "models",
+        Lifecycle {
+            keyed_on: "the sign-in",
+            enforcer: "signin::codex removes its CODEX_HOME when the sign-in settles",
+        },
+    ),
+    dir(
+        crate::paths::CODEX_PROBE_DIR,
+        "cairn-models session::codex::probe_home (model listing and usage checks)",
+        "models",
+        Lifecycle {
+            keyed_on: "the check",
+            enforcer: "ProbeHome removes its home when the check ends, and the first check after \
+                       each start removes what a crash left",
+        },
+    ),
+];
 
 const REBUILDS_CHILDREN: &[HomeEntry] = &[
     dir(
@@ -236,6 +248,14 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     dir("cross-linux", "scripts/setup-cross-linux.sh", "devops", HomeRule::Replaced {
         enforcer: "scripts/setup-cross-linux.sh replaces the pinned Zig toolchain, wrappers, and per-architecture sysroots",
     }),
+    dir(
+        crate::agent_start::AGENT_START_DIR,
+        "cairn-common agent_start",
+        "models",
+        Replaced {
+            enforcer: "agent_start::ready rebuilds it at the first use after each start",
+        },
+    ),
     dir(
         crate::paths::AGY_SESSIONS_DIR,
         "cairn-models session::agy::launch::prepare_residence",

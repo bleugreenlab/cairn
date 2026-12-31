@@ -2250,7 +2250,11 @@ pub fn build_orientation_block(
     if let Some(model) = model {
         out.push_str(&format!("- Model: `{}`\n", model));
     }
-    if scratch_dir.is_some() {
+    if let Some(dir) = scratch_dir {
+        out.push_str(&format!(
+            "- Job folder: `{dir}`, on the machine that runs Cairn. If you are told your working directory ends in `{start}`, that is only the empty folder your client starts in; nothing of yours is there and you cannot write it\n",
+            start = cairn_common::agent_start::SHOWN_AS,
+        ));
         // WHY: deliberately symbolic: commands run in the run's environment, not
         // beside the CLI process, so an absolute path here would name one they
         // cannot see.

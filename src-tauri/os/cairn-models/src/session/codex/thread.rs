@@ -33,13 +33,56 @@ pub fn apply_thread_revert(
     client: &AppServerClient,
     thread_id: &str,
     before_turn_id: &str,
+    folder: &str,
 ) -> Result<serde_json::Value, String> {
+    let found = match recorded_folder(client, thread_id) {
+        Ok(recorded) if names_folder(&recorded, std::path::Path::new(folder)) => None,
+        Ok(recorded) => Some(format!("it was recorded in {}", recorded.display())),
+        Err(error) => Some(error),
+    };
+    if let Some(found) = found {
+        return Err(format!(
+            "{NOT_SHOWN_RECORDED_HERE}: thread {thread_id}, folder {folder}: {found}"
+        ));
+    }
     let response = client.send_request(
         "thread/revert",
         super::params::build_thread_revert_params(thread_id, before_turn_id),
     )?;
     verify_reverted_thread(&response, thread_id)?;
     Ok(response)
+}
+
+const NOT_SHOWN_RECORDED_HERE: &str =
+    "Codex was not asked to rewind a thread that was not shown to be recorded in its folder";
+
+pub fn is_recorded_elsewhere_error(error: &str) -> bool {
+    error.contains(NOT_SHOWN_RECORDED_HERE)
+}
+
+// WHY: thread/revert runs git in the folder named by the header of the thread's current rollout,
+// whatever folder the thread was resumed with. thread/read's own cwd is the resumed one, and after a
+// revert the file name no longer carries the thread id.
+fn recorded_folder(
+    client: &AppServerClient,
+    thread_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let response = client.send_request(
+        "thread/read",
+        serde_json::json!({ "threadId": thread_id, "includeTurns": false }),
+    )?;
+    let rollout = parse_response::<ThreadReadResponse>("thread/read", response)?
+        .thread
+        .path
+        .ok_or("Codex named no rollout for it")?;
+    super::retention::recorded_folder(&rollout, thread_id)
+        .ok_or_else(|| format!("{} does not say where", rollout.display()))
+}
+
+// WHY: the recorded path is never resolved. An agent may be able to replace an old job folder with a
+// link here, and repoint it between this check and the git that the rewind runs.
+fn names_folder(recorded: &std::path::Path, folder: &std::path::Path) -> bool {
+    recorded == folder || folder.canonicalize().is_ok_and(|folder| recorded == folder)
 }
 
 pub fn verify_reverted_thread(response: &serde_json::Value, thread_id: &str) -> Result<(), String> {

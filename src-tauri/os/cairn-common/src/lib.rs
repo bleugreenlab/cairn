@@ -1,6 +1,7 @@
 pub mod abnormal_exit;
 pub mod adapter_bundle;
 pub mod adjustment;
+pub mod agent_start;
 pub mod approvals;
 pub mod archive;
 pub mod auth;

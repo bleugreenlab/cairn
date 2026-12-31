@@ -15,7 +15,6 @@ pub fn one_shot_timeout(request: &CompletionRequest) -> std::time::Duration {
 const TOOL_FREE_INSTRUCTIONS: &str =
     "Answer the user's message directly and completely. You have no tools.";
 
-// WHY: The CLI needs a working directory but must not inherit repository context.
 #[doc(hidden)]
 pub struct ScratchGuard(PathBuf);
 

@@ -63,7 +63,6 @@ struct Recorder {
     open_outputs: Mutex<Vec<Sender<Vec<u8>>>>,
     open_notifications: Mutex<Vec<Sender<Value>>>,
     server_notifications: Mutex<Option<Sender<Value>>>,
-    scratch_cwds: Mutex<Vec<String>>,
 }
 
 impl Recorder {
@@ -298,6 +297,13 @@ fn facts(
     }
 }
 
+fn assert_start_folder(cwd: &str) {
+    assert!(
+        cairn_common::agent_start::is_folder(std::path::Path::new(cwd)),
+        "an agent process was started in {cwd}"
+    );
+}
+
 struct RecordingClaude(Arc<Recorder>);
 
 impl SessionProvider for RecordingClaude {
@@ -307,6 +313,7 @@ impl SessionProvider for RecordingClaude {
         spec: SessionSpec,
     ) -> Result<LaunchedSession, SessionError> {
         self.0.record("claude:open");
+        assert_start_folder(&spec.cwd);
         if spec.secrets.contains_value(CLAUDE_KEY) {
             self.0.record("claude:credential");
         }
@@ -320,7 +327,6 @@ impl SessionProvider for RecordingClaude {
             ));
             assert!(claude.hook_settings.is_none());
             self.0.record("claude:tool_free");
-            self.0.scratch_cwds.lock().unwrap().push(spec.cwd.clone());
             if spec.secrets.names().any(|name| name == "CLAUDE_CONFIG_DIR") {
                 let on_api_key = spec.secrets.names().any(|name| name == "ANTHROPIC_API_KEY");
                 self.0.record(if on_api_key {
@@ -449,6 +455,7 @@ impl SessionProvider for RecordingCodex {
         spec: SessionSpec,
     ) -> Result<LaunchedSession, SessionError> {
         self.0.record("codex:open");
+        assert_start_folder(&spec.cwd);
         let ProviderSpec::Codex(codex) = &spec.provider else {
             panic!("a Codex launch opened a {:?}", spec.provider);
         };
@@ -476,7 +483,6 @@ impl SessionProvider for RecordingCodex {
                 "a Codex one-shot runs on the pool"
             );
             self.0.record("codex:tool_free");
-            self.0.scratch_cwds.lock().unwrap().push(spec.cwd.clone());
             let thread_id = format!(
                 "codex-one-shot-{}",
                 ONE_SHOT_THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -523,11 +529,7 @@ impl CodexSessionProvider for RecordingCodex {
         launch: ServerLaunch<'_>,
     ) -> Result<Arc<AppServerClient>, SessionError> {
         self.0.record("codex:start_server");
-        self.0
-            .scratch_cwds
-            .lock()
-            .unwrap()
-            .push(launch.cwd.to_string());
+        assert_start_folder(launch.cwd);
         if launch
             .login
             .is_some_and(|login| login.expose()["apiKey"] == CODEX_KEY)
@@ -1649,27 +1651,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         row.account_id
     );
     assert_eq!(session_rows(&orch).await, 0);
-
-    let pinned = cairn_common::scratch::scratch_root();
-    let machine_responses = cairn_common::paths::cairn_home()
-        .join("scratch")
-        .join(".responses");
-    let cwds = recorder.scratch_cwds.lock().unwrap().clone();
-    assert!(!cwds.is_empty(), "no one-shot recorded a working directory");
-    for cwd in &cwds {
-        let cwd = std::path::Path::new(cwd);
-        assert!(
-            cwd.starts_with(&pinned),
-            "{} is outside {}",
-            cwd.display(),
-            pinned.display()
-        );
-        assert!(
-            !cwd.starts_with(&machine_responses),
-            "{} is in the machine's response scratch",
-            cwd.display()
-        );
-    }
 
     recorder.release();
 }

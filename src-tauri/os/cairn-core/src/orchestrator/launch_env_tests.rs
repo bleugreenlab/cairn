@@ -25,9 +25,9 @@ fn stand_in(dir: &Path) -> String {
     )
 }
 
-struct StandInHost {
-    local: LocalSessionHost,
-    codex_home: PathBuf,
+pub(super) struct StandInHost {
+    pub(super) local: LocalSessionHost,
+    pub(super) codex_home: PathBuf,
 }
 
 impl SessionHost for StandInHost {

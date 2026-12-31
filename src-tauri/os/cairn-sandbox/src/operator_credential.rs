@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use cairn_common::agent_start::AGENT_START_DIR;
 use cairn_common::auth::{
     BOX_SETUP_CUSTODY_FILE, MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE,
 };
@@ -365,6 +366,10 @@ impl OperatorCredentialFloor {
             .any(|subtree| self.names_home_subtree(path, subtree))
     }
 
+    pub fn names_agent_start(&self, path: &Path) -> bool {
+        self.names_home_subtree(path, AGENT_START_DIR)
+    }
+
     fn names_home_subtree(&self, path: &Path, subtree: &str) -> bool {
         let relocated = self.relocated_subtree_roots(subtree);
         [resolve(path), lexically_normalize(path)]
@@ -449,6 +454,10 @@ impl OperatorCredentialFloor {
             (
                 START_STATE_DIR,
                 "start state: non-grantable record of whether this home may run",
+            ),
+            (
+                AGENT_START_DIR,
+                "agent start: non-grantable folder unconfined processes start in",
             ),
         ]
         .into_iter()
@@ -1517,6 +1526,9 @@ mod tests {
                 assert!(!floor.names_agy_state(&home.join(format!("{folder}-notes/x"))));
             }
             assert!(!floor.names_agy_state(&home.join("scratch/job/agy/x")));
+            assert!(floor.names_agent_start(&home.join("agent-start")));
+            assert!(floor.names_agent_start(&home.join("agent-start/empty/.git/config")));
+            assert!(!floor.names_agent_start(&home.join("agent-start-notes/x")));
         }
         let root = os_home.join(".cairn/rebuilds");
         std::fs::create_dir_all(&root).unwrap();
@@ -1551,6 +1563,17 @@ mod tests {
                 for home in [os_home.join(".cairn"), dir.path().join("override-home")] {
                     let path = home.join(typed).join("job/.agents/mcp_config.json");
                     assert!(floor.names_agy_state(&path), "{}", path.display());
+                }
+            }
+            for typed in [
+                "AGENT-START",
+                "agent-\u{17f}tart",
+                "agent-\u{fb05}art",
+                "agent-\u{fb06}art",
+            ] {
+                for home in [os_home.join(".cairn"), dir.path().join("override-home")] {
+                    let path = home.join(typed).join("empty/.git/config");
+                    assert!(floor.names_agent_start(&path), "{}", path.display());
                 }
             }
         }
@@ -1733,9 +1756,14 @@ mod tests {
                 let rule = literal_rule(&home.join(file));
                 assert!(rules.contains(&rule), "{rule}");
             }
-            for folder in [ENROLLED_CLIENT_DIR, REBUILD_STATE_DIR, START_STATE_DIR]
-                .into_iter()
-                .chain(AGY_STATE_DIRS)
+            for folder in [
+                ENROLLED_CLIENT_DIR,
+                REBUILD_STATE_DIR,
+                START_STATE_DIR,
+                AGENT_START_DIR,
+            ]
+            .into_iter()
+            .chain(AGY_STATE_DIRS)
             {
                 let rule = format!("(subpath \"{}\")", home.join(folder).display());
                 assert!(rules.contains(&rule), "{rule}");

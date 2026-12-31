@@ -116,6 +116,14 @@ pub fn agy_sessions_root() -> PathBuf {
     cairn_home().join(AGY_SESSIONS_DIR)
 }
 
+pub const CODEX_PROBE_DIR: &str = "codex-probe";
+
+// WHY: these homes hold the settings an unconfined Codex loads, and a fenced agent on macOS can write
+// the account's temp folder.
+pub fn codex_probe_homes() -> PathBuf {
+    crate::agent_start::home().join("tmp").join(CODEX_PROBE_DIR)
+}
+
 pub fn parse_agy_account_id(account_id: &str) -> Option<uuid::Uuid> {
     let encoded = account_id.strip_prefix("acc_")?;
     let id = uuid::Uuid::parse_str(encoded).ok()?;

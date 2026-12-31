@@ -23,7 +23,10 @@ use crate::wire::claude_stream;
 use crate::wire::MessageContent;
 use args::{build_claude_args, launch_settings, ClaudeArgsConfig};
 
+// WHY: Claude files automatic memory by start folder and loads it into later sessions there. Every
+// Cairn session starts in one folder, so a note left by one job would reach all of them.
 pub const CLAUDE_HARDENING_ENV: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("DISABLE_AUTOUPDATER", "1"),
     ("DISABLE_UPDATES", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),

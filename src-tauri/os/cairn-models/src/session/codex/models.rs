@@ -10,14 +10,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-struct DiscoveryHome(std::path::PathBuf);
-
-impl Drop for DiscoveryHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct DiscoveryChild(std::process::Child);
 
 const STDERR_TAIL_LINES: usize = 20;
@@ -108,12 +100,16 @@ struct CodexReasoningEffortEntry {
 }
 
 // WHY: discovery and the retention pass spawn Codex outside LocalSessionHost, which otherwise
-// strips FORBIDDEN_LAUNCH_ENV at spawn.
-pub(super) fn without_launch_credentials(mut command: Command) -> Command {
+// strips FORBIDDEN_LAUNCH_ENV at spawn, and without AppServerClient's start folder and GIT_DIR.
+pub(super) fn codex_command(codex_path: &str) -> Result<Command, String> {
+    let mut command = cairn_common::spawn::command(codex_path);
+    command
+        .current_dir(cairn_common::agent_start::ready()?)
+        .env("GIT_DIR", crate::codex::app_server::NO_GIT_DIR);
     for name in cairn_common::auth::FORBIDDEN_LAUNCH_ENV {
         command.env_remove(name);
     }
-    command
+    Ok(command)
 }
 
 #[derive(Debug)]
@@ -162,25 +158,21 @@ fn list_models(
     extra_env: &HashMap<String, String>,
     deadline: Deadline,
 ) -> Result<CodexDiscovery, DiscoveryFailure> {
-    let discovery_home = DiscoveryHome(std::env::temp_dir().join(format!(
-        "cairn-codex-model-discovery-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    )));
-    std::fs::create_dir_all(&discovery_home.0).map_err(|error| {
+    let discovery_home = super::probe_home::ProbeHome::create().map_err(|error| {
         DiscoveryFailure::settled(format!("Failed to create Codex discovery home: {error}"))
     })?;
     std::fs::write(
-        discovery_home.0.join("config.toml"),
+        discovery_home.path().join("config.toml"),
         "[features]\napps = false\nshell_tool = false\nunified_exec = false\nmulti_agent = false\ncollab = false\nmulti_agent_v2 = false\n",
     )
     .map_err(|error| {
         DiscoveryFailure::settled(format!("Failed to write Codex discovery config: {error}"))
     })?;
     let mut child = DiscoveryChild(
-        without_launch_credentials(cairn_common::spawn::command(codex_path))
+        codex_command(codex_path)
+            .map_err(DiscoveryFailure::settled)?
             .arg("app-server")
-            .env("CODEX_HOME", &discovery_home.0)
+            .env("CODEX_HOME", discovery_home.path())
             .envs(extra_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -272,7 +264,7 @@ fn list_models(
         })?;
     let _ = child.0.kill();
     let _ = child.0.wait();
-    finish_model_discovery(result, &discovery_home.0).map_err(DiscoveryFailure::settled)
+    finish_model_discovery(result, discovery_home.path()).map_err(DiscoveryFailure::settled)
 }
 
 // WHY: an app-server that stops reading blocks a write once its pipe fills, so the writes
@@ -690,20 +682,14 @@ done
     }
 
     #[test]
-    fn discovery_home_guard_removes_the_home_on_error() {
-        let path = std::env::temp_dir().join(format!(
-            "cairn-codex-discovery-cleanup-test-{}",
-            uuid::Uuid::new_v4()
+    fn model_listing_and_session_cleanup_start_codex_in_the_protected_folder() {
+        let command = codex_command("codex").unwrap();
+        assert!(cairn_common::agent_start::is_folder(
+            command.get_current_dir().unwrap()
         ));
-        let forced_error = (|| -> Result<(), String> {
-            let home = DiscoveryHome(path.clone());
-            std::fs::create_dir_all(&home.0).map_err(|error| error.to_string())?;
-            std::fs::write(home.0.join("config.toml"), "[features]\n")
-                .map_err(|error| error.to_string())?;
-            Err("forced discovery failure".to_string())
-        })();
-        assert!(forced_error.is_err());
-        assert!(!path.exists(), "the discovery home survived an error");
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == "GIT_DIR" && value.is_some()));
     }
 
     #[test]

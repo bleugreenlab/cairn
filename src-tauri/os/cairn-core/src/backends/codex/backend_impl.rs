@@ -376,6 +376,9 @@ impl AgentBackend for CodexBackend {
         };
 
         orch.collect_warm_if_needed();
+        let start_folder = cairn_common::agent_start::ready().inspect_err(|error| {
+            insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
+        })?;
 
         let root = orch.run_bearers.pending_root(
             &config.mcp,
@@ -388,7 +391,7 @@ impl AgentBackend for CodexBackend {
                 runtime.host.as_ref(),
                 ServerLaunch {
                     cli_path: &codex_path,
-                    cwd: &config.working_dir,
+                    cwd: &start_folder,
                     env: &env,
                     secrets: &secrets,
                     mcp: &crate::backends::cairn_servers(&config.mcp),
@@ -446,7 +449,7 @@ impl AgentBackend for CodexBackend {
             effort: config.reasoning_effort.clone(),
             approval: crate::backends::approval_mode(config.permissions.fence),
             output_schema: config.output_schema.clone(),
-            cwd: config.working_dir.clone(),
+            cwd: start_folder,
             env: BTreeMap::new(),
             mcp: Some(crate::backends::cairn_servers(&config.mcp)),
             secrets: SecretEnv::new(),
@@ -607,7 +610,6 @@ impl AgentBackend for CodexBackend {
     ) -> Result<CompletionOutcome, CompletionFailure> {
         use crate::backends::one_shot::{
             instructions, map_one_shot_error, map_open_error, one_shot_timeout,
-            response_scratch_dir,
         };
         use cairn_models::interface::session::ApprovalMode;
         use cairn_models::session::one_shot::await_one_shot;
@@ -634,7 +636,6 @@ impl AgentBackend for CodexBackend {
             })?;
             let (server, ticket, _) =
                 acquire_shard(orch, codex_auth, None).map_err(CompletionError::Upstream)?;
-            let scratch = response_scratch_dir()?;
             let extras = request.options.clone();
             let spec = SessionSpec {
                 start: SessionStart::New {
@@ -644,7 +645,7 @@ impl AgentBackend for CodexBackend {
                 effort: extras.reasoning_effort,
                 approval: ApprovalMode::Deny,
                 output_schema: request.output_schema.clone(),
-                cwd: scratch.path(),
+                cwd: cairn_common::agent_start::ready().map_err(CompletionError::Upstream)?,
                 env: BTreeMap::new(),
                 mcp: None,
                 secrets: SecretEnv::new(),
@@ -908,7 +909,7 @@ pub(crate) fn snapshot_pooled_thread(
         effort: settings.reasoning_effort.clone(),
         approval: crate::backends::approval_mode(settings.permissions.fence),
         output_schema: None,
-        cwd: settings.working_dir.clone(),
+        cwd: cairn_common::agent_start::ready()?,
         env: BTreeMap::new(),
         mcp: Some(crate::backends::cairn_servers(&settings.mcp)),
         secrets: SecretEnv::new(),
@@ -1066,10 +1067,8 @@ pub fn acquire_shard(
                 Some((var, value)) => SecretEnv::new().with(var, value),
                 None => SecretEnv::new(),
             };
-            let residence = cairn_common::scratch::scratch_root();
-            std::fs::create_dir_all(&residence).map_err(|error| {
+            let start_folder = cairn_common::agent_start::ready().inspect_err(|_| {
                 revoke();
-                format!("Failed to prepare {}: {error}", residence.display())
             })?;
             let root = orch.run_bearers.pending_root(
                 &mcp,
@@ -1081,7 +1080,7 @@ pub fn acquire_shard(
                     runtime.host.as_ref(),
                     ServerLaunch {
                         cli_path: &codex_path,
-                        cwd: &residence.to_string_lossy(),
+                        cwd: &start_folder,
                         env: &env,
                         secrets: &secrets,
                         mcp: &crate::backends::cairn_servers(&mcp),
@@ -1156,7 +1155,6 @@ fn record_started_server(
 
 pub(crate) struct PooledSessionRecovery {
     pub(crate) codex_auth: CodexAuth,
-    pub(crate) cwd: String,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) service_tier: Option<String>,
@@ -1228,6 +1226,7 @@ pub(crate) fn reattach_pooled_session(
         .clone()
         .ok_or_else(|| "a session attachment without a run".to_string())?;
     let past = || std::time::Instant::now() >= deadline;
+    let start_folder = cairn_common::agent_start::ready()?;
     let (server, ticket, _) = acquire_shard(orch, &recovery.codex_auth, None)?;
     if server.id() == identity.server_id {
         return Err("the lost server is still the pool's server for its key".to_string());
@@ -1269,7 +1268,7 @@ pub(crate) fn reattach_pooled_session(
     let control = cairn_models::session::codex::CodexControl::new(
         client.clone(),
         identity.thread_id.clone(),
-        recovery.cwd.clone(),
+        start_folder,
         recovery.model.clone(),
         recovery.effort.clone(),
         recovery.service_tier.clone(),
@@ -1574,6 +1573,7 @@ pub fn start_pooled_thread(
         ),
         None => (None, Some(ticket)),
     };
+    let start_folder = cairn_common::agent_start::ready()?;
     let approval = crate::backends::approval_mode(config.permissions.fence);
     let base_instructions = base_instructions_from_segments(&prompt_segments);
     let developer_instructions = developer_instructions_from_segments(&prompt_segments);
@@ -1583,7 +1583,7 @@ pub fn start_pooled_thread(
         effort: config.reasoning_effort.clone(),
         approval,
         output_schema: config.output_schema.clone(),
-        cwd: config.working_dir.clone(),
+        cwd: start_folder.clone(),
         env: BTreeMap::new(),
         mcp: Some(crate::backends::cairn_servers(&config.mcp)),
         secrets: SecretEnv::new(),
@@ -1661,14 +1661,13 @@ pub fn start_pooled_thread(
         let model = config.model.as_ref().map(|model| model.to_string());
         attachment.keep_for_recovery(Arc::new(PooledSessionRecovery {
             codex_auth: codex_auth.clone(),
-            cwd: config.working_dir.clone(),
             model: model.clone(),
             effort: config.reasoning_effort.clone(),
             service_tier: config.service_tier.clone(),
             resume_params: cairn_models::session::codex::params::scoped_thread_params(
                 cairn_models::session::codex::params::build_thread_resume_params(
                     &thread_id,
-                    &config.working_dir,
+                    &start_folder,
                     approval_policy,
                     sandbox_mode,
                     model.as_deref(),

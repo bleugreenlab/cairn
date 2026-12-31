@@ -29,6 +29,8 @@ pub struct ThreadReadResponse {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ThreadRead {
     #[serde(default)]
+    pub path: Option<std::path::PathBuf>,
+    #[serde(default)]
     pub turns: Vec<ThreadTurn>,
 }
 

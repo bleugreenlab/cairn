@@ -262,8 +262,13 @@ fn remove(entry: &TranscriptEntry) -> std::io::Result<Removal> {
                 Err(error) => return Err(error),
             }
         }
-        // WHY: `remove_dir` refuses a non-empty directory, so only empty ones go.
-        let _ = std::fs::remove_dir(&location.project_dir);
+        // WHY: `remove_dir` refuses a non-empty directory, so only empty ones go. Every session files
+        // its transcript under the start folder's, so one may be about to write there.
+        if location.project_dir.file_name()
+            != Some(super::claude_transcript::start_folder_name().as_ref())
+        {
+            let _ = std::fs::remove_dir(&location.project_dir);
+        }
     }
     Ok(if files == 0 {
         Removal::AlreadyGone

@@ -700,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_directory_grant_never_reaches_agys_folders_live() {
+    fn a_job_directory_grant_never_reaches_the_folders_unconfined_agents_start_in_live() {
         let home = tempfile::tempdir().unwrap();
         let job = home.path().join("scratch/job");
         let tmpdir = home.path().join("replica");
@@ -717,7 +717,12 @@ mod tests {
         };
         assert!(touch(&job.join("ordinary")).status.success());
         assert!(touch(&tmpdir.join("ordinary")).status.success());
-        for folder in ["agy-sessions/job", "agy-home", "agy-profiles/acc"] {
+        for folder in [
+            "agent-start/empty/.git",
+            "agy-sessions/job",
+            "agy-home",
+            "agy-profiles/acc",
+        ] {
             let folder = home.path().join(folder);
             std::fs::create_dir_all(&folder).unwrap();
             std::os::unix::fs::symlink(&folder, job.join("alias")).unwrap();
