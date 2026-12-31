@@ -41,6 +41,9 @@ pub(crate) struct NodeAddArgs {
     /// Package cache that agent commands may reach. Repeat for several.
     #[arg(long, value_name = "IP:PORT")]
     package_cache: Vec<std::net::SocketAddr>,
+    /// Enable the bounded package store using the node's root-owned mirror and catalog settings.
+    #[arg(long)]
+    tool_store: bool,
     /// Show what would change and stop.
     #[arg(long)]
     dry_run: bool,
@@ -68,6 +71,7 @@ impl NodeAddArgs {
             "packageCache",
             (!self.package_cache.is_empty()).then(|| json!(self.package_cache)),
         );
+        set("toolStore", self.tool_store.then_some(Value::Bool(true)));
         json!({ "target": self.target, "options": options, "dryRun": dry_run })
     }
 }
@@ -223,6 +227,10 @@ mod tests {
         assert_eq!(
             parse(&["halo"]).unwrap().request(false),
             json!({"target": "halo", "dryRun": false, "options": {"orchAccount": false}})
+        );
+        assert_eq!(
+            parse(&["halo", "--tool-store"]).unwrap().request(false)["options"]["toolStore"],
+            true
         );
         assert!(parse(&["halo", "--package-cache", "cache:80"]).is_err());
         assert!(parse(&[]).is_err());

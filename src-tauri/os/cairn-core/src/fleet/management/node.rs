@@ -249,6 +249,11 @@ fn node_approval_summary(target: &NodeTarget, options: &NodeOptions) -> String {
             .collect::<Vec<_>>();
         summary.push_str(&format!(" Commands may reach {}.", caches.join(", ")));
     }
+    if options.tool_store {
+        summary.push_str(
+            " This enables the quota-bound package store on the Build volume and its catalog-only service for command cells.",
+        );
+    }
     match options.gpu_memory_reserve_gib {
         Some(0) => summary.push_str(" This clears the GPU memory reserve (0 GiB)."),
         Some(reserve) => summary.push_str(&format!(
@@ -379,6 +384,23 @@ pub fn release_node(orch: &Orchestrator, hold: &NodeHold) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_approval_summary_discloses_tool_store_activation() {
+        let target = NodeTarget {
+            executor_id: "executor-id".into(),
+            device_id: "device-id".into(),
+            name: "node".into(),
+            host: "node.example".into(),
+            ssh_user: "dev".into(),
+        };
+        let options = NodeOptions {
+            tool_store: true,
+            ..Default::default()
+        };
+        assert!(node_approval_summary(&target, &options).contains("quota-bound package store"));
+        assert!(!node_approval_summary(&target, &NodeOptions::default()).contains("package store"));
+    }
 
     #[test]
     fn node_approval_summary_describes_explicit_gpu_memory_reserve() {

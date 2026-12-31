@@ -12487,6 +12487,11 @@ pub struct LearnedResourceEstimate {
 /// and refuses no placement on that ground. The state stays in the runner and only
 /// delays its own decisions, so an older executor sends and receives the same
 /// messages.
+///
+/// Dedicated node tool acquisition uses host-local sockets and existing command
+/// cgroups. Cache accounting uses the existing managed-cache byte count. No
+/// executor message, feature flag or required field changes; an older executor
+/// keeps its existing command environment and reports its own measured cache bytes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]

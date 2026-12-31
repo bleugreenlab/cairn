@@ -1023,6 +1023,10 @@ checks:
     - scripts/lib/runner-isolation.ps1
     - scripts/setup-self-hosted-runner-*
     - scripts/provision-node-linux.sh
+    - scripts/lib/cairn-tool
+    - scripts/lib/nix-releases.json
+    - scripts/lib/node-nix-service.py
+    - scripts/lib/node-nix-store.py
     - scripts/lib/node-provision.py
     - scripts/lib/*.sudoers-command
     # check-rust.ts and its import closure: the scripts that decide the verdict,
@@ -1100,6 +1104,10 @@ checks:
     - scripts/lib/runner-isolation.ps1
     - scripts/setup-self-hosted-runner-*
     - scripts/provision-node-linux.sh
+    - scripts/lib/cairn-tool
+    - scripts/lib/nix-releases.json
+    - scripts/lib/node-nix-service.py
+    - scripts/lib/node-nix-store.py
     - scripts/lib/node-provision.py
     - scripts/lib/*.sudoers-command
     - scripts/check-rust.ts
@@ -1624,6 +1632,10 @@ checks:
     - scripts/setup-self-hosted-runner-macos.sh
     - scripts/setup-self-hosted-runner-windows.ps1
     - scripts/provision-node-linux.sh
+    - scripts/lib/cairn-tool
+    - scripts/lib/nix-releases.json
+    - scripts/lib/node-nix-service.py
+    - scripts/lib/node-nix-store.py
     - scripts/lib/node-provision.py
     - scripts/check-runner-isolation.sh
     - scripts/check-runner-isolation.ps1
@@ -2323,7 +2335,11 @@ extraInputs:
   rust:cairn-orch:
   # remote_provision/node.rs embeds the node script; build.rs embeds what it reads.
   - scripts/provision-node-linux.sh
+  - scripts/lib/cairn-tool
   - scripts/lib/fence-violation-stream.sudoers-command
+  - scripts/lib/nix-releases.json
+  - scripts/lib/node-nix-service.py
+  - scripts/lib/node-nix-store.py
   - scripts/lib/node-provision.py
   - scripts/lib/runner-isolation.sh
   - scripts/lib/volume-discard.sh

@@ -16,6 +16,8 @@ pub struct NodeOptions {
     pub gpu_memory_reserve_gib: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub package_cache: Vec<SocketAddr>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tool_store: bool,
 }
 
 impl NodeOptions {
@@ -51,6 +53,9 @@ impl NodeOptions {
         }
         if let Some(device) = &self.build_device {
             arguments.extend(["--build-device".into(), device.clone()]);
+        }
+        if self.tool_store {
+            arguments.push("--tool-store".into());
         }
         arguments
     }
@@ -115,6 +120,17 @@ pub struct NodeCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_store_passes_from_json_to_provisioner_arguments() {
+        let options: NodeOptions =
+            serde_json::from_value(serde_json::json!({"toolStore": true})).unwrap();
+        assert_eq!(
+            options.script_arguments("dev"),
+            ["--executor-user", "dev", "--tool-store"]
+        );
+        assert!(serde_json::to_value(NodeOptions::default()).unwrap()["toolStore"].is_null());
+    }
 
     #[test]
     fn gpu_memory_reserve_passes_from_json_to_provisioner_arguments() {
