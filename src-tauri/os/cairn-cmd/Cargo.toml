@@ -39,5 +39,6 @@ toml = "0.8"
 libc = "0.2"
 
 [dev-dependencies]
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

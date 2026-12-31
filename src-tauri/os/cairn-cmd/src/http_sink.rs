@@ -471,11 +471,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_socket_call_carries_no_credential_and_is_answered() {
         use tokio::io::AsyncWriteExt;
-        // WHY: macOS caps a socket path at 104 bytes.
-        let dir = std::path::PathBuf::from(format!("/tmp/cs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s");
+        let dir = tempfile::tempdir_in(cairn_common::test_seal::socket_fixture_base()).unwrap();
+        let path = dir.path().join("s");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -514,7 +511,6 @@ pub(crate) mod tests {
         let head = server.await.unwrap();
         assert!(head.starts_with("post /api/mcp "), "{head}");
         assert!(!head.contains("authorization"), "{head}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

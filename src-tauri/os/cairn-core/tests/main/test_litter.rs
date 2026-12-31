@@ -5,7 +5,10 @@ use cairn_common::test_seal::SEALED_ENV;
 
 #[test]
 fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
-    let temp = tempfile::tempdir().unwrap();
+    // WHY: the unsealed child cannot climb above `temp` for its callback socket, and a
+    // `temp` inside this process's seal can leave that path no room.
+    let seal = std::env::var_os(SEALED_ENV).expect("the test process is sealed");
+    let temp = tempfile::tempdir_in(Path::new(&seal).parent().unwrap()).unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--test-threads", "1"])
         .args(crate::LITTER_PROBES)
@@ -45,7 +48,7 @@ fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
         .collect();
     assert!(left.is_empty(), "the child's temp directory kept {left:?}");
 
-    let socket_dir = Path::new("/tmp").join(format!("cairn-test-cb-{pid}"));
+    let socket_dir = Path::new("/tmp").join(format!("cb-{pid}"));
     assert!(
         !socket_dir.exists(),
         "{} outlived its process",

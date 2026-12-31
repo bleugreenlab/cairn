@@ -716,49 +716,15 @@ mod callback_socket {
         });
     }
 
-    const SOCKET_NAME: &str = "executor.sock";
+    // WHY: `socket_fixture_base` reserves 24 bytes for `/cb-<pid>/s` and the `/private`
+    // that macOS canonicalization adds, so a longer name can overflow `sun_path`.
+    const SOCKET_NAME: &str = "s";
 
-    // WHY: `sun_path` caps at 104 bytes on macOS and 108 on Linux, NUL included.
-    const SOCKET_PATH_MAX: usize = 100;
-
-    pub(crate) const SHORT_DIR_PREFIX: &str = "cairn-test-cb-";
-
-    // WHY: nothing else removes a `/tmp` fallback left by a killed process, so each
-    // process sweeps the orphaned ones before adding its own.
     fn socket_dir() -> PathBuf {
-        let pid = std::process::id();
-        let sealed = std::env::temp_dir().join(format!("cb-{pid}"));
-        let dir = if sealed.join(SOCKET_NAME).as_os_str().len() <= SOCKET_PATH_MAX {
-            sealed
-        } else {
-            sweep_orphaned_short_dirs();
-            PathBuf::from(format!("/tmp/{SHORT_DIR_PREFIX}{pid}"))
-        };
+        let dir = cairn_common::test_seal::socket_fixture_base()
+            .join(format!("cb-{}", std::process::id()));
         remove_at_exit(dir.clone());
         dir
-    }
-
-    fn sweep_orphaned_short_dirs() {
-        let Ok(entries) = std::fs::read_dir("/tmp") else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let pid = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix(SHORT_DIR_PREFIX))
-                .and_then(|pid| pid.parse::<libc::pid_t>().ok());
-            if pid.is_some_and(|pid| pid > 0 && !process_exists(pid)) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-
-    // WHY: EPERM means the process exists under another user; only ESRCH is gone.
-    fn process_exists(pid: libc::pid_t) -> bool {
-        // SAFETY: signal 0 delivers nothing; it only checks that `pid` exists.
-        let delivered = unsafe { libc::kill(pid, 0) } == 0;
-        delivered || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
     // WHY: statics are never dropped, so the socket's directory goes at exit.
