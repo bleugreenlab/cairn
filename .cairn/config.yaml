@@ -899,8 +899,8 @@ checks:
       platforms:
       - linux
       notify: testing
-  # eslint over LINT_TARGETS (scripts/lib/adapters/eslint.ts): src/ and
-  # packages/ui/src/. eslint also reads eslint-suppressions.json and every
+  # eslint over LINT_TARGETS (scripts/lib/adapters/eslint.ts): src/,
+  # packages/ui/src/ and harness/. eslint also reads eslint-suppressions.json and every
   # eslint.config.* from a linted file's directory up to the root, so those
   # are inputs; input-reads.test.ts holds this list to the adapter. On a branch
   # the verdict is what the branch adds over its merge base's recorded
@@ -919,6 +919,7 @@ checks:
     impact:
     - src/**
     - packages/ui/src/**
+    - harness/**
     - "**/eslint.config.*"
     - eslint-suppressions.json
     - tsconfig*.json
