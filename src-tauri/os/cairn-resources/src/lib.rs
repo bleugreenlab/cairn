@@ -109,6 +109,7 @@ mod issue;
 mod labels;
 mod library_scope;
 mod logs;
+mod message_receipts;
 mod messages;
 mod metrics;
 pub(crate) mod models;

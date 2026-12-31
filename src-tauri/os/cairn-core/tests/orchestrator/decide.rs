@@ -1002,6 +1002,28 @@ async fn a_launch_decision_probes_an_unseen_offer_within_its_own_deadline() {
         "a spent deadline sends nothing"
     );
 
+    let pinned = cairn_core::models::decision::DecisionNode {
+        models: serde_json::from_value(json!(["inference/openjev/OpenJev-1.1"])).unwrap(),
+        ..node.clone()
+    };
+    let absent = LaunchModels::decide(
+        &orch,
+        "p",
+        &pinned,
+        "text".into(),
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&absent, DecisionFailure::Unanswerable(_)),
+        "{absent:?}"
+    );
+    assert!(
+        server.0.lock().unwrap().is_empty(),
+        "a pinned decision never falls back to the configured model"
+    );
+
     ask(Duration::from_secs(2)).await.unwrap();
     let timeouts = server.0.lock().unwrap().clone();
     assert_eq!(timeouts.len(), 2, "the probe, then the decision");

@@ -14,6 +14,10 @@ use tokio::time::Instant;
 use crate::models::decision::{Decision, DecisionFailure, DecisionNode};
 use crate::orchestrator::{JobOpening, OpeningVerdict, Orchestrator};
 
+mod skills;
+use skills::SkillLookup;
+pub use skills::SkillText;
+
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +106,10 @@ pub trait LaunchModels: Send + Sync {
         input: String,
         deadline: Instant,
     ) -> BoxFuture<'a, Result<Decision, DecisionFailure>>;
+    fn on_demand_skills<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SkillText>, String>>;
 }
 
 impl LaunchModels for Orchestrator {
@@ -134,6 +142,37 @@ impl LaunchModels for Orchestrator {
             input,
             deadline.into_std(),
         ))
+    }
+
+    fn on_demand_skills<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SkillText>, String>> {
+        let (orch, project_id) = (self.clone(), project_id.to_string());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                use cairn_core_base::library_roots;
+                let source = orch.project_source_context(&project_id)?;
+                let policy = cairn_core_base::storage::run_db_blocking(|| {
+                    library_roots::contextual_packages(
+                        &orch.db.local,
+                        &orch.config_dir,
+                        Some(&source),
+                    )
+                })?;
+                let roots = library_roots::roots(&orch.config_dir, Some(&source));
+                let groups = cairn_config::skills::contextual_skill_groups(&roots, &policy)?;
+                Ok(groups
+                    .on_demand()
+                    .map(|skill| SkillText {
+                        id: skill.id.clone(),
+                        description: skill.description.clone(),
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        })
     }
 }
 
@@ -183,6 +222,7 @@ struct OpeningIssue {
 
 #[derive(Debug, Clone, Default)]
 struct Progress {
+    query: Option<QueryVector>,
     project_key: Option<String>,
     candidates: Vec<Candidate>,
     candidate_count: usize,
@@ -193,7 +233,36 @@ struct Progress {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TenetLookup {
+struct QueryVector {
+    model: String,
+    vector: Vec<f32>,
+}
+
+impl QueryVector {
+    async fn embed(
+        models: &dyn LaunchModels,
+        text: &IssueText,
+        key: &VectorKey,
+        deadline: Instant,
+    ) -> Result<Self, Miss> {
+        let embedded = models
+            .embed_query(
+                text.query(),
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
+        if embedded.model != key.model {
+            return Err(EmbedFailure::Superseded.into());
+        }
+        Ok(Self {
+            model: embedded.model,
+            vector: embedded.vectors.into_iter().next().unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TenetLookup {
     issue: OpeningIssue,
     outcome: &'static str,
     detail: Option<String>,
@@ -203,15 +272,11 @@ pub(super) struct TenetLookup {
 }
 
 impl TenetLookup {
-    pub(super) fn section(&self) -> Option<String> {
+    fn section(&self) -> Option<String> {
         launch::render(
             self.progress.project_key.as_deref()?,
             &self.progress.candidates,
         )
-    }
-
-    pub(super) async fn record_opened(&self, db: &LocalDb, run_id: &str) {
-        record(db, self, Some(run_id)).await;
     }
 
     fn outdated(&self) -> Self {
@@ -225,15 +290,36 @@ impl TenetLookup {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Lookups {
+    tenets: TenetLookup,
+    skills: SkillLookup,
+}
+
+impl Lookups {
+    pub(super) fn section(&self) -> Option<String> {
+        let sections: Vec<String> = [self.tenets.section(), self.skills.section()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
+    }
+
+    pub(super) async fn record_opened(&self, db: &LocalDb, run_id: &str) {
+        record(db, &self.tenets, Some(run_id)).await;
+        self.skills.record(db, Some(run_id)).await;
+    }
+}
+
 #[derive(Default)]
 pub struct LaunchContext {
-    tenets: Option<TenetLookup>,
+    lookups: Option<Lookups>,
     opening: Option<JobOpening>,
 }
 
 impl LaunchContext {
     pub fn section(&self) -> Option<String> {
-        self.tenets.as_ref()?.section()
+        self.lookups.as_ref()?.section()
     }
 
     pub fn for_opening(self, opening: JobOpening) -> Self {
@@ -254,12 +340,15 @@ impl LaunchContext {
         }
     }
 
-    pub(super) fn tenets_for(&self, composed: Option<&IssueText>) -> Option<TenetLookup> {
-        let lookup = self.tenets.as_ref()?;
-        Some(if composed == Some(&lookup.issue.text) {
-            lookup.clone()
+    pub(super) fn lookups_for(&self, composed: Option<&IssueText>) -> Option<Lookups> {
+        let lookups = self.lookups.as_ref()?;
+        Some(if composed == Some(&lookups.tenets.issue.text) {
+            lookups.clone()
         } else {
-            lookup.outdated()
+            Lookups {
+                tenets: lookups.tenets.outdated(),
+                skills: lookups.skills.outdated(),
+            }
         })
     }
 }
@@ -279,10 +368,11 @@ pub async fn gather_with(
         Ok(Some(issue)) => issue,
         Ok(None) => return LaunchContext::default(),
         Err(error) => {
-            log::warn!("job {job_id} opens without relevant tenets: {error}");
+            log::warn!("job {job_id} opens without relevant tenets or skills: {error}");
             return LaunchContext::default();
         }
     };
+    let deadline = Instant::now() + LOOKUP_LIMIT;
     let mut progress = Progress::default();
     let looked_up = bounded(LOOKUP_LIMIT, |deadline| {
         relevant_tenets(models, db, &issue, deadline, &mut progress)
@@ -298,7 +388,7 @@ pub async fn gather_with(
         now,
     ));
     log::info!("relevant tenets for job {job_id}: {outcome} in {elapsed_ms} ms");
-    let lookup = TenetLookup {
+    let tenets = TenetLookup {
         issue,
         outcome,
         detail,
@@ -306,9 +396,19 @@ pub async fn gather_with(
         looked_up_at,
         progress,
     };
-    record(db, &lookup, None).await;
+    record(db, &tenets, None).await;
+    let skills = SkillLookup::run(
+        models,
+        db,
+        tenets.issue.clone(),
+        tenets.progress.query.as_ref(),
+        deadline,
+        now,
+    )
+    .await;
+    skills.record(db, None).await;
     LaunchContext {
-        tenets: Some(lookup),
+        lookups: Some(Lookups { tenets, skills }),
         opening: None,
     }
 }
@@ -389,17 +489,9 @@ async fn relevant_tenets(
     if vectors.is_empty() {
         return Err(Miss::Unavailable("no tenet has a current vector".into()));
     }
-    let embedded = models
-        .embed_query(
-            issue.text.query(),
-            deadline.saturating_duration_since(Instant::now()),
-        )
-        .await?;
-    if embedded.model != key.model {
-        return Err(EmbedFailure::Superseded.into());
-    }
-    let query = embedded.vectors.into_iter().next().unwrap_or_default();
-    progress.candidates = launch::shortlist(&tenets, &vectors, &query);
+    let query = QueryVector::embed(models, &issue.text, &key, deadline).await?;
+    progress.candidates = launch::shortlist(&tenets, &vectors, &query.vector);
+    progress.query = Some(query);
     if progress.candidates.is_empty() {
         return Err(Miss::Unavailable(
             "no tenet vector has the query's width".into(),

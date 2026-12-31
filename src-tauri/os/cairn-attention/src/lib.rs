@@ -5,6 +5,7 @@ pub mod direct;
 pub mod events;
 pub mod message_render;
 pub mod push;
+pub mod receipts;
 pub mod retirement;
 pub mod runtime;
 pub mod wakes;

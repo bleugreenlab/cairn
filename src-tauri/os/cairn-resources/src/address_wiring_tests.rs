@@ -454,6 +454,8 @@ async fn status_reads_stored_provenance_without_rendering_bodies() {
         INSERT INTO message_recipients(message_id,position,recipient_job_id,created_at)
           VALUES('message',0,'tj',1704067204), ('message',1,'nested',1704067204),
                 ('node-message',0,'j',1704067206), ('thread-task-message',0,'thread-task',1704067210);
+        INSERT INTO attention_pushes(id,recipient,content_ref,wake,boundary,key,created_at,delivered_event_id)
+          VALUES('receipt','tj','PRIVATE REF','wake','event','direct:message',1704067204,'gone');
         INSERT INTO check_result_observations(id,public_handle,project_id,commit_sha,tree_hash,
                    check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,
                    parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,executor_id,number)
@@ -519,6 +521,13 @@ async fn status_reads_stored_provenance_without_rendering_bodies() {
     ] {
         assert!(lines[i].starts_with(prefix), "{i}: {:?}", lines[i]);
     }
+    assert!(
+        lines[7].contains(" \u{b7} 1 delivered \u{b7} 1 unknown"),
+        "{:?}",
+        lines[7]
+    );
+    assert!(lines[23].contains(" \u{b7} 1/1 unknown"), "{:?}", lines[23]);
+    assert!(!lines[10].contains("unknown"), "{:?}", lines[10]);
     for (a, b) in [(0, 1), (7, 8), (11, 12), (11, 13)] {
         assert_eq!(lines[a], lines[b]);
     }

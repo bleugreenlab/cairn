@@ -386,18 +386,23 @@ async fn every_selection_and_delete_seeks() {
         !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
         "{plan:#?}"
     );
-    assert_seeks(
-        &db,
-        TENET_LAUNCH_LOOKUP_WALK,
-        2,
-        "idx_tenet_launch_lookups_looked_up",
-    )
-    .await;
-    let plan = query_plan(&db, TENET_LAUNCH_LOOKUP_WALK, 2).await;
-    assert!(
-        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
-        "{plan:#?}"
-    );
+    for (walk, index) in [
+        (
+            TENET_LAUNCH_LOOKUP_WALK,
+            "idx_tenet_launch_lookups_looked_up",
+        ),
+        (
+            SKILL_LAUNCH_LOOKUP_WALK,
+            "idx_skill_launch_lookups_looked_up",
+        ),
+    ] {
+        assert_seeks(&db, walk, 2, index).await;
+        let plan = query_plan(&db, walk, 2).await;
+        assert!(
+            !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+            "{plan:#?}"
+        );
+    }
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -3556,6 +3561,17 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .unwrap();
         }
+        Eviction::SkillLaunchLookups => {
+            seed_owners(db).await;
+            db.execute(
+                "INSERT INTO skill_launch_lookups (job_id, project_id, issue_id, execution_id, outcome,
+                     input_hash, elapsed_ms, looked_up_at)
+                 VALUES ('j', 'p', 'i', 'e', 'skipped_budget', 'h', 0, ?1)",
+                (days(181),),
+            )
+            .await
+            .unwrap();
+        }
         Eviction::OutboundCalls => {
             db.execute(
                 "INSERT INTO outbound_calls (created_at, principal, initiation, slot, provider, credential_ref, outcome, duration_ms)
@@ -4296,6 +4312,11 @@ const BOUNDED_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
         "tenet_launch_lookups",
         "tenet_launch_candidates",
         "a launch shortlists at most ten tenets, enforced by the rank check",
+    ),
+    (
+        "skill_launch_lookups",
+        "skill_launch_candidates",
+        "a launch scores at most twenty skills, enforced by the rank check",
     ),
     (
         "check_requests",

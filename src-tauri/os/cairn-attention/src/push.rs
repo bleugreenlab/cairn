@@ -1314,7 +1314,7 @@ async fn return_to_pending_conn(
     Ok(restored)
 }
 
-async fn turn_run_went_live(
+pub(crate) async fn turn_run_went_live(
     conn: &cairn_db::storage::TrackedConnection,
     turn_id: &str,
 ) -> DbResult<bool> {

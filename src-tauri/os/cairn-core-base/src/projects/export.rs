@@ -84,6 +84,8 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("issue_filing_candidates", "the candidates of this runner's filing-receipt telemetry, deleted with their lookup"),
     ("tenet_launch_lookups", "this runner's record of the tenets its launches looked up, evicted after 180 days; a destination's own launches record their own"),
     ("tenet_launch_candidates", "the shortlisted tenets of this runner's launch lookups, deleted with their lookup"),
+    ("skill_launch_lookups", "this runner's record of the skills its launches looked up, evicted after 180 days; a destination's own launches record their own"),
+    ("skill_launch_candidates", "the scored skills of this runner's launch lookups, deleted with their lookup"),
     ("search_reads", "install-local search telemetry and stored searches (cairn/9051): addressed by this runner's own ids, evicted after 30 days"),
     ("search_results", "the result addresses of this runner's stored searches, evicted with them after 30 days"),
     ("upstream_sync_episodes", "this runner's record of its own attempts to sync the fork with upstream: the next poll derives a blocked sync again, and the Sync with upstream issue it opened travels as an issue"),

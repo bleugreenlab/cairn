@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::library::{
@@ -228,9 +228,23 @@ pub struct SkillGroups {
     skills: BTreeMap<String, FileSkill>,
     parents: BTreeMap<String, String>,
     children: BTreeMap<String, Vec<String>>,
+    on_demand: BTreeSet<String>,
+}
+
+fn always_listed(origin: &Origin, shadows: &[Origin]) -> bool {
+    let core = |origin: &Origin| origin.pack_id() == Some("core");
+    origin.is_project() || core(origin) || shadows.iter().any(core)
 }
 
 impl SkillGroups {
+    pub fn is_on_demand(&self, id: &str) -> bool {
+        self.on_demand.contains(id)
+    }
+
+    pub fn on_demand(&self) -> impl Iterator<Item = &FileSkill> {
+        self.on_demand.iter().map(|id| &self.skills[id])
+    }
+
     pub fn top_level(&self) -> impl Iterator<Item = &FileSkill> {
         self.skills
             .values()
@@ -253,12 +267,22 @@ pub fn contextual_skill_groups(
     use crate::contextual_packages::ContextualPackageKind;
 
     let mut skills = BTreeMap::new();
-    for result in list_skills(roots)? {
-        if let ConfigResult::Ok(skill) = result {
-            skills.entry(skill.id.clone()).or_insert(skill);
+    let mut on_demand = BTreeSet::new();
+    for row in list_skill_rows(roots)? {
+        if !row.status.is_active() {
+            continue;
         }
+        let ConfigResult::Ok(skill) = row.entry else {
+            continue;
+        };
+        if !policy.is_selected(ContextualPackageKind::Skill, &skill.id, &skill.bundles) {
+            continue;
+        }
+        if !always_listed(&skill.origin, &row.shadows) {
+            on_demand.insert(skill.id.clone());
+        }
+        skills.insert(skill.id.clone(), skill);
     }
-    skills.retain(|id, skill| policy.is_selected(ContextualPackageKind::Skill, id, &skill.bundles));
 
     let mut parents = BTreeMap::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -277,6 +301,7 @@ pub fn contextual_skill_groups(
         skills,
         parents,
         children,
+        on_demand,
     })
 }
 

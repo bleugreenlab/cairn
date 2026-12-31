@@ -1710,19 +1710,34 @@ pub fn render_skill_catalog(
     groups: &cairn_config::skills::SkillGroups,
     pinned_ids: &std::collections::HashSet<&str>,
 ) -> String {
-    let mut rows: Vec<_> = groups.top_level().collect();
+    let unlisted: Vec<_> = groups
+        .on_demand()
+        .filter(|skill| !pinned_ids.contains(skill.id.as_str()))
+        .collect();
+    let mut rows: Vec<_> = groups
+        .top_level()
+        .chain(
+            unlisted
+                .iter()
+                .flat_map(|parent| groups.children(&parent.id)),
+        )
+        .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     let mut body = String::new();
     for skill in rows {
         let mut children = groups
             .children(&skill.id)
-            .filter(|child| !pinned_ids.contains(child.id.as_str()))
+            .filter(|child| {
+                !pinned_ids.contains(child.id.as_str()) && !groups.is_on_demand(&child.id)
+            })
             .peekable();
         if pinned_ids.contains(skill.id.as_str()) {
             if children.peek().is_none() {
                 continue;
             }
             body.push_str(&format!("- **{}**\n", skill.name));
+        } else if groups.is_on_demand(&skill.id) {
+            continue;
         } else {
             body.push_str(&format!(
                 "- **{}** (`{}`): {}\n",
@@ -1733,10 +1748,18 @@ pub fn render_skill_catalog(
             body.push_str(&format!("  - `{}`\n", child.id));
         }
     }
-    if body.is_empty() {
-        return body;
+    const FIND: &str = "Find one by what it covers with `search({items:[{query:\"...\", kind:\"skill\"}]})`, or browse them all at `cairn://skills`.";
+    const READ: &str = "Read `cairn://skills/<id>` for any listed skill. Read a parent for descriptions of its indented skills, or `cairn://skills` for the full inventory";
+    let more = match unlisted.len() {
+        1 => "1 more specialized skill is available but not listed here.".to_string(),
+        count => format!("{count} more specialized skills are available but not listed here."),
+    };
+    match (body.is_empty(), unlisted.is_empty()) {
+        (true, true) => body,
+        (true, false) => format!("## Skills\n\n{more} {FIND}\n"),
+        (false, true) => format!("## Skills\n\n{READ}:\n\n{body}"),
+        (false, false) => format!("## Skills\n\n{READ}. {more} {FIND}\n\n{body}"),
     }
-    format!("## Skills\n\nRead `cairn://skills/<id>` for any listed skill. Read a parent for descriptions of its indented skills, or `cairn://skills` for the full inventory:\n\n{body}")
 }
 
 #[doc(hidden)]

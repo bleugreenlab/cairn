@@ -262,6 +262,7 @@ mod tests {
             "security_key_proofs.client_data_hash",
             "security_keys.attestation_chain_sha256",
             "served_api_clients.key_hash",
+            "skill_launch_lookups.input_hash",
             "snapshot_skill_prompts.sha256",
             "tenet_launch_lookups.input_hash",
             "thread_services.source_hash",

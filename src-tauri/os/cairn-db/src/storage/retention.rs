@@ -231,6 +231,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("issue_filing_candidates", "issue_filing_lookups").budget(64),
     evict("tenet_launch_lookups", Eviction::TenetLaunchLookups).budget(64),
     owned("tenet_launch_candidates", "tenet_launch_lookups").budget(64),
+    evict("skill_launch_lookups", Eviction::SkillLaunchLookups).budget(64),
+    owned("skill_launch_candidates", "skill_launch_lookups").budget(64),
     owned("issue_duplicate_resolutions", "issues").budget(64),
     evict("outbound_calls", Eviction::OutboundCalls).budget(64),
     evict("run_batch_payloads", Eviction::StaleBatchPayloads).budget(256),
@@ -971,7 +973,7 @@ pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
 pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
 pub const JS_CELL_STATE_AGE_S: i64 = 30 * DAY_S;
 pub const FILING_LOOKUP_AGE_S: i64 = 180 * DAY_S;
-pub const TENET_LAUNCH_LOOKUP_AGE_S: i64 = 180 * DAY_S;
+pub const LAUNCH_LOOKUP_AGE_S: i64 = 180 * DAY_S;
 const OUTBOUND_CALL_AGE_S: i64 = 90 * DAY_S;
 pub const BATCH_PAYLOAD_AGE_S: i64 = 14 * DAY_S;
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1056,6 +1058,8 @@ pub(crate) const FILING_LOOKUP_WALK: &str = "SELECT rowid FROM issue_filing_look
      WHERE replied_at < ?1 ORDER BY replied_at LIMIT ?2";
 
 pub(crate) const TENET_LAUNCH_LOOKUP_WALK: &str = "SELECT rowid FROM tenet_launch_lookups \
+     WHERE looked_up_at < ?1 ORDER BY looked_up_at LIMIT ?2";
+pub(crate) const SKILL_LAUNCH_LOOKUP_WALK: &str = "SELECT rowid FROM skill_launch_lookups \
      WHERE looked_up_at < ?1 ORDER BY looked_up_at LIMIT ?2";
 
 pub(crate) const AD_HOC_RESOURCE_WALK: &str = "SELECT rowid FROM command_resource_profiles \
@@ -1149,6 +1153,7 @@ pub enum Eviction {
     IdleJsCellState,
     FilingLookups,
     TenetLaunchLookups,
+    SkillLaunchLookups,
     OutboundCalls,
     FinishedRunQueueEntries,
     GoneResolutionCleanups,
@@ -1164,7 +1169,7 @@ pub enum Eviction {
 }
 
 impl Eviction {
-    pub const ALL: [Eviction; 33] = [
+    pub const ALL: [Eviction; 34] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1183,6 +1188,7 @@ impl Eviction {
         Eviction::IdleJsCellState,
         Eviction::FilingLookups,
         Eviction::TenetLaunchLookups,
+        Eviction::SkillLaunchLookups,
         Eviction::OutboundCalls,
         Eviction::StaleBatchPayloads,
         Eviction::ExpiredToolCalls,
@@ -1220,6 +1226,7 @@ impl Eviction {
             Eviction::IdleJsCellState => "idle_js_cell_state",
             Eviction::FilingLookups => "filing_lookups",
             Eviction::TenetLaunchLookups => "tenet_launch_lookups",
+            Eviction::SkillLaunchLookups => "skill_launch_lookups",
             Eviction::OutboundCalls => "outbound_calls",
             Eviction::StaleBatchPayloads => "stale_batch_payloads",
             Eviction::ExpiredToolCalls => "expired_tool_calls",
@@ -1265,6 +1272,7 @@ impl Eviction {
             Eviction::IdleJsCellState => JS_CELL_STATE_TABLES,
             Eviction::FilingLookups => &["issue_filing_lookups"],
             Eviction::TenetLaunchLookups => &["tenet_launch_lookups"],
+            Eviction::SkillLaunchLookups => &["skill_launch_lookups"],
             Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::StaleBatchPayloads => &["run_batch_payloads"],
             Eviction::ExpiredToolCalls => &["tool_calls"],
@@ -1427,7 +1435,16 @@ impl Eviction {
                     db,
                     "tenet_launch_lookups",
                     TENET_LAUNCH_LOOKUP_WALK,
-                    now - TENET_LAUNCH_LOOKUP_AGE_S,
+                    now - LAUNCH_LOOKUP_AGE_S,
+                )
+                .await?
+            }
+            Eviction::SkillLaunchLookups => {
+                select_old_lookups(
+                    db,
+                    "skill_launch_lookups",
+                    SKILL_LAUNCH_LOOKUP_WALK,
+                    now - LAUNCH_LOOKUP_AGE_S,
                 )
                 .await?
             }

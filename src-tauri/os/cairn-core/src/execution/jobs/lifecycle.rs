@@ -2594,7 +2594,7 @@ pub fn prepare_job(
         job_id.to_string(),
         plan_base.map(|start| (store.as_path(), start)),
     ))?;
-    let tenets = context.tenets_for(issue_text.as_ref());
+    let lookups = context.lookups_for(issue_text.as_ref());
     if let Some(base) = plan_notice_base {
         let _ = run_db_borrowed(async {
             super::stale_plan::record_pending_notice(&owning_db, &turn_id, &base).await;
@@ -2602,7 +2602,7 @@ pub fn prepare_job(
         });
     }
     for note in [
-        tenets.as_ref().and_then(|tenets| tenets.section()),
+        lookups.as_ref().and_then(|lookups| lookups.section()),
         continuation.briefing(),
         base_note,
         restart_note,
@@ -2643,9 +2643,9 @@ pub fn prepare_job(
         Some(&turn_id),
         initial_input_is_operator,
     )?;
-    if let Some(tenets) = &tenets {
+    if let Some(lookups) = &lookups {
         run_db_borrowed(async {
-            tenets.record_opened(&owning_db, &run_id).await;
+            lookups.record_opened(&owning_db, &run_id).await;
             Ok(())
         })?;
     }

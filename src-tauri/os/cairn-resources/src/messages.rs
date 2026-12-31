@@ -498,13 +498,24 @@ pub(super) async fn read_project_message(
         out.push_str(&format!("- Channel: {} {channel}\n", msg.channel_type));
     } else {
         out.push_str("- To:\n");
+        let receipts = super::message_receipts::load(db, vec![msg.id.clone()])
+            .await
+            .inspect_err(|error| log::warn!("Could not read receipts for {uri}: {error}"))
+            .ok()
+            .and_then(|mut receipts| receipts.remove(&msg.id))
+            .unwrap_or_default();
+        let now = chrono::Utc::now().timestamp();
         for (position, recipient) in msg.recipients.iter().enumerate() {
             let wake = recipient
                 .wake
                 .map(|wake| format!(" ({})", wake.as_str()))
                 .unwrap_or_default();
+            let receipt = match receipts.get(position) {
+                Some(receipt) => receipt.describe(db, now).await,
+                None => "receipt unavailable".to_string(),
+            };
             out.push_str(&format!(
-                "  {}. {}{wake}\n",
+                "  {}. {}{wake} \u{b7} {receipt}\n",
                 position + 1,
                 recipient.label()
             ));

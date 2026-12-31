@@ -496,7 +496,7 @@ pub(crate) const PROJECT_MESSAGE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectMessage,
     uri_template: "cairn://p/{project}/messages/{n}",
     name: "Message",
-    description: "One stored message, by the number it took in the database that holds the project's messages: its sender, time and urgency, every recipient in the order the sender named them with the wake each one's own mutes left it, and its content with the references it cites. A direct message sent to several addresses is this one message; every recipient's envelope cites this address",
+    description: "One stored message, by the number it took in the database that holds the project's messages: its sender, time and urgency, every recipient in the order the sender named them with the wake each one's own mutes left it and its delivery receipt (delivered, queued, refused, retired or unknown), and its content with the references it cites. `?status` counts those receipts in one line. A direct message sent to several addresses is this one message; every recipient's envelope cites this address",
     read_projections: NO_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

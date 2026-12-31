@@ -2020,7 +2020,7 @@ async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration(
             "metadata:\n  parent: catalog-missing\n",
         ),
     ] {
-        let dir = orch.config_dir.join("skills").join(id);
+        let dir = project.path().join(".cairn/skills").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("SKILL.md"),
@@ -2139,6 +2139,7 @@ models:
     let launched = prompt_for("r-builder", "s-builder", "build", None);
     assert!(launched.contains("cairn://mcp/recorded-mcp"));
     assert!(!launched.contains("cairn://mcp/checkout-mcp"));
+    assert!(launched.contains("Parent guide"));
     assert!(!launched.contains("Discoverable fallback"));
     let models = orch.effective_models(Some(fixture.project_id)).unwrap();
     assert!(serde_json::to_string(&models.default_models)

@@ -554,3 +554,118 @@ async fn every_recipient_s_history_and_the_message_uri_show_the_recipient_list()
     let message = read(uri).await;
     assert!(message.contains("release slot 3"), "{message}");
 }
+
+async fn push_rows(db: &LocalDb) -> Vec<(String, Option<String>, Option<i64>)> {
+    db.query_all(
+        "SELECT recipient, delivered_event_id, retired_at FROM attention_pushes ORDER BY id"
+            .to_string(),
+        (),
+        |row| {
+            use cairn_core_base::storage::RowExt;
+            Ok((row.text(0)?, row.opt_text(1)?, row.opt_i64(2)?))
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn receipts(orch: &Orchestrator, uri: &str) -> (Vec<String>, String) {
+    let before = push_rows(&orch.db.local).await;
+    let message = handle_read_issue_resource(
+        orch,
+        &request("read", None, serde_json::json!({ "uri": uri })),
+    )
+    .await;
+    let status = cairn_mcp::handlers::read::batch::handle_read_batch(
+        orch,
+        &request(
+            "read_batch",
+            None,
+            serde_json::json!({"include_bodies": true, "paths": [format!("{uri}?status")]}),
+        ),
+    )
+    .await;
+    let status: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&status).unwrap();
+    assert_eq!(
+        push_rows(&orch.db.local).await,
+        before,
+        "reading a receipt changes no delivery"
+    );
+    let lines = [ALPHA, BETA, GAMMA]
+        .iter()
+        .map(|address| {
+            message
+                .lines()
+                .find(|line| line.contains(&format!(". {address} (")))
+                .unwrap_or_else(|| panic!("{address} is listed: {message}"))
+                .to_string()
+        })
+        .collect();
+    (lines, status.bodies.unwrap().remove(0))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn each_recipient_s_receipt_follows_its_own_delivery() {
+    let (_temp, orch) = setup().await;
+    let db = orch.db.local.clone();
+    mute_sender_for(&orch, "job-beta").await;
+    send(
+        &orch,
+        Some("run-sender"),
+        &format!("{ALPHA}/messages"),
+        serde_json::json!({"content": "slot 3 is free", "cc": [BETA, GAMMA]}),
+    )
+    .await;
+    let uri = only_message_uri(&db).await;
+    db.execute_script(
+        "UPDATE attention_pushes SET created_at = unixepoch() - 259200 WHERE recipient = 'job-gamma';",
+    )
+    .await
+    .unwrap();
+
+    let (lines, status) = receipts(&orch, &uri).await;
+    assert!(lines[0].contains("(wake) \u{b7} queued "), "{lines:?}");
+    assert!(lines[1].contains("(passive) \u{b7} queued "), "{lines:?}");
+    assert!(lines[1].ends_with(" \u{b7} passive"), "{lines:?}");
+    assert!(lines[2].contains(" \u{b7} queued 3d"), "{lines:?}");
+    assert!(status.contains(" \u{b7} 3/3 queued"), "{status}");
+
+    let mut process = cairn_core::internal::agent_process::process::RunHandle::test_handle(
+        Some("session-alpha"),
+        Some("job-alpha"),
+    );
+    process.begin_turn("turn-alpha");
+    orch.process_state
+        .register_process("run-alpha".into(), process)
+        .unwrap();
+    drained(&orch, "run-alpha").await;
+    db.execute_script("UPDATE jobs SET status = 'cancelled' WHERE id = 'job-beta';")
+        .await
+        .unwrap();
+    let (lines, status) = receipts(&orch, &uri).await;
+    assert!(lines[0].contains(" \u{b7} delivered 2"), "{lines:?}");
+    assert!(
+        lines[0].ends_with(&format!(" \u{b7} {ALPHA}/chat/turn/1")),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].ends_with(" \u{b7} refused \u{b7} it is cancelled"),
+        "{lines:?}"
+    );
+    assert!(
+        status.contains(" \u{b7} 1 delivered \u{b7} 1 queued \u{b7} 1 refused"),
+        "{status}"
+    );
+
+    db.execute_script("UPDATE jobs SET status = 'running' WHERE id = 'job-beta';")
+        .await
+        .unwrap();
+    let (lines, _) = receipts(&orch, &uri).await;
+    assert!(lines[1].contains(" \u{b7} queued "), "{lines:?}");
+
+    let late = drained(&orch, "run-gamma").await;
+    assert!(late.contains("slot 3 is free"), "{late}");
+    drained(&orch, "run-beta").await;
+    let (_, status) = receipts(&orch, &uri).await;
+    assert!(status.contains(" \u{b7} 3/3 delivered"), "{status}");
+}

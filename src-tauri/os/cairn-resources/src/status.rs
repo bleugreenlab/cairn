@@ -1036,13 +1036,16 @@ async fn read_project_groups(
             }
             continue;
         }
-        let keys = inputs
+        let keys: Vec<_> = inputs
             .iter()
             .map(|(project, key, _)| (project.clone(), key.clone()))
             .collect();
-        let result = db
-            .read(move |conn| Box::pin(read_scoped(conn, provider, keys)))
-            .await;
+        let result = if provider == StatusProvider::Message {
+            read_message_statuses(db, keys).await
+        } else {
+            db.read(move |conn| Box::pin(read_scoped(conn, provider, keys)))
+                .await
+        };
         match result {
             Ok(facts) => {
                 for ((_, _, indices), fact) in inputs.into_iter().zip(facts) {
@@ -1073,9 +1076,6 @@ async fn read_scoped(
     if matches!(provider, StatusProvider::Post | StatusProvider::PostComment) {
         return read_posts(conn, provider, inputs).await;
     }
-    if provider == StatusProvider::Message {
-        return read_messages(conn, inputs).await;
-    }
     let kind = match provider {
         StatusProvider::Issue => K::Issue,
         StatusProvider::Tenet => K::ProjectTenet,
@@ -1087,10 +1087,11 @@ async fn read_scoped(
         StatusProvider::Artifact
         | StatusProvider::Batch
         | StatusProvider::Call
-        | StatusProvider::Message
         | StatusProvider::Post
         | StatusProvider::PostComment => unreachable!("provider has a separate lookup chain"),
-        StatusProvider::ThreadRow => unreachable!("thread rows have their own reader"),
+        StatusProvider::Message | StatusProvider::ThreadRow => {
+            unreachable!("provider has its own reader")
+        }
     };
     use cairn_db::storage::address_lookup::{
         CHECK_OBSERVATION_BY_HANDLE, CHECK_OBSERVATION_BY_ID, CHECK_OBSERVATION_BY_NUMBER,
@@ -1558,10 +1559,46 @@ async fn read_job_records(
         .collect())
 }
 
+async fn read_message_statuses(
+    db: &LocalDb,
+    inputs: Vec<(String, Key)>,
+) -> DbResult<Vec<Option<String>>> {
+    let messages = db
+        .read(move |conn| Box::pin(read_messages(conn, inputs)))
+        .await?;
+    let ids = messages
+        .iter()
+        .flatten()
+        .map(|(id, _)| id.clone())
+        .collect();
+    // WHY: the refusal check opens its own reads, so receipts load after the read above closes.
+    let receipts = super::message_receipts::load(db, ids)
+        .await
+        .inspect_err(|error| log::warn!("Could not read message receipts: {error}"));
+    Ok(messages
+        .into_iter()
+        .map(|message| {
+            let (id, fact) = message?;
+            Some(match &receipts {
+                Err(_) => format!("{fact} \u{b7} receipts unavailable"),
+                Ok(receipts) => match receipts.get(&id) {
+                    Some(receipts) => {
+                        format!(
+                            "{fact} \u{b7} {}",
+                            super::message_receipts::rollup(receipts)
+                        )
+                    }
+                    None => fact,
+                },
+            })
+        })
+        .collect())
+}
+
 async fn read_messages(
     conn: &TrackedConnection,
     inputs: Vec<(String, Key)>,
-) -> DbResult<Vec<Option<String>>> {
+) -> DbResult<Vec<Option<(String, String)>>> {
     use cairn_db::storage::address_lookup::{MESSAGE_BY_ID, MESSAGE_BY_NUMBER};
     let mut resolved = vec![None; inputs.len()];
     for (step, numeric) in [(&MESSAGE_BY_NUMBER, true), (&MESSAGE_BY_ID, false)] {
@@ -1580,7 +1617,16 @@ async fn read_messages(
             }
         }
     }
-    crate::messages::dated_message_rows(conn, resolved).await
+    let ids: Vec<_> = resolved
+        .iter()
+        .map(|message| message.as_ref().map(|(_, id)| id.clone()))
+        .collect();
+    let facts = crate::messages::dated_message_rows(conn, resolved).await?;
+    Ok(ids
+        .into_iter()
+        .zip(facts)
+        .map(|(id, fact)| id.zip(fact))
+        .collect())
 }
 
 async fn read_posts(

@@ -4743,6 +4743,63 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
+    async fn a_skill_the_system_prompt_only_counts_opens_the_issue_it_fits() {
+        use crate::execution::jobs::launch_context::{
+            add_tenet, open_on_the_issue, skill, FakeModels,
+        };
+        use cairn_core::execution::jobs::launch_context::{gather_with, LaunchModels};
+
+        let Some((_project, orch)) = job_about_to_prepare("prepare-relevant-skills").await else {
+            return;
+        };
+        let db = orch.db.local.clone();
+        open_on_the_issue(&db).await;
+        add_tenet(&db, "p", 1, "approved").await;
+        let dir = orch.config_dir.join("skills/motion");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: motion\ndescription: Interface motion.\n---\n\nBody",
+        )
+        .unwrap();
+        let offered = orch.on_demand_skills("p").await.unwrap();
+        assert_eq!(offered, [skill("motion", "Interface motion.")]);
+
+        let models = FakeModels::scoring(&[(1, 0.9)]).offering(offered, &[("motion", 0.9)]);
+        let context = gather_with(&models, &db, "j", 100).await;
+        let launch = prepared(super::prepare_job(&orch, "j", &context).unwrap());
+        let tenets = launch.prompt.find("## Relevant Tenets").unwrap();
+        let skills = launch.prompt.find("## Relevant Skills").unwrap();
+        assert!(tenets < skills, "{}", launch.prompt);
+        assert!(launch
+            .prompt
+            .contains("- `cairn://skills/motion`: Interface motion."));
+        for table in ["tenet_launch_lookups", "skill_launch_lookups"] {
+            assert_eq!(
+                db.query_opt_text(format!("SELECT outcome || ':' || run_id FROM {table}"), ())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                format!("surfaced:{}", launch.run_id)
+            );
+        }
+        let system: String = cairn_core::internal::orchestrator::session::current_prompt(
+            &orch,
+            &launch.run_id,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .segments
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect();
+        assert!(system.contains("1 more specialized skill is available"));
+        assert!(!system.contains("Interface motion."));
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
     async fn an_issue_edited_after_its_lookup_opens_without_the_old_tenets() {
         use crate::execution::jobs::launch_context::{add_tenet, open_on_the_issue, FakeModels};
         use cairn_core::execution::jobs::launch_context::gather_with;
