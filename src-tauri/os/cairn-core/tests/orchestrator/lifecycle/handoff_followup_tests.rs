@@ -391,6 +391,213 @@ async fn an_armed_wake_that_cannot_fire_does_not_exempt_the_node() {
     }
 }
 
+const WATCHED: &str = "cairn://p/prj/3";
+const LIVE: &str = "UPDATE issues SET status = 'active' WHERE id = 'watched'";
+
+async fn watch(
+    orch: &Orchestrator,
+    reference: Option<&str>,
+    fact_kinds: Option<&str>,
+    after: &str,
+) {
+    let db = &orch.db.local;
+    db.execute_script(
+        "DELETE FROM wake_subscriptions WHERE id IN ('w', 'm');
+         DELETE FROM executions WHERE id = 'watched-exec';
+         DELETE FROM issues WHERE id = 'watched';
+         INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+           VALUES ('watched', 'p', 3, 'Watched', 'active', 'active', 'none', 2, 2);
+         INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+           VALUES ('watched-exec', 'r', 'watched', 'p', 'running', 2, 1);
+         UPDATE jobs SET handoff_followup_turn_id = NULL, handoff_followup_nudges = 0,
+                         handoff_followup_episode = handoff_followup_episode + 1
+          WHERE id = 'j-builder';",
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state,
+                                        created_by, created_at, updated_at, one_shot)
+           VALUES ('w', ?1, 'issue', ?2, ?3, 'active', 'agent', 11, 11, 0)",
+        params![BUILDER, reference, fact_kinds],
+    )
+    .await
+    .unwrap();
+    db.execute_script(after).await.unwrap();
+}
+
+async fn unwritten_at(orch: &Orchestrator) -> Option<String> {
+    text(
+        orch,
+        "SELECT CAST(handoff_unwritten_at AS TEXT) FROM jobs WHERE id = 'j-builder'",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issue_wake_that_can_fire_leaves_the_node_alone() {
+    let cases: [(&str, Option<&str>, &str); 7] = [
+        ("every fact", None, LIVE),
+        ("its resolution", Some(r#"["resolved"]"#), LIVE),
+        ("its review", Some(r#"["review"]"#), LIVE),
+        (
+            "one real fact among unknown ones",
+            Some(r#"["issue_resolution","resolved"]"#),
+            LIVE,
+        ),
+        (
+            "an execution held behind a gate",
+            None,
+            "UPDATE executions SET status = 'held' WHERE id = 'watched-exec'",
+        ),
+        (
+            "a pending held execution",
+            None,
+            "UPDATE executions SET status = 'held', lifecycle = 'pending' WHERE id = 'watched-exec'",
+        ),
+        (
+            "resolution muted, with the other facts still waking",
+            None,
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('m', 'j-builder', 'issue', 'cairn://p/prj/3', '[\"resolved\"]', 'muted', 'agent', 12, 12, 0)",
+        ),
+    ];
+    let orch = fixture("handoff-followup-issue-armed.db").await;
+    complete_turn_without_ending(&orch).await;
+    for (case, fact_kinds, after) in cases {
+        watch(&orch, Some(WATCHED), fact_kinds, after).await;
+        assert_eq!(
+            settle_directly(&orch).await,
+            MissingHandoff::NotOwed,
+            "{case}"
+        );
+        assert!(steers(&orch).await.is_empty(), "{case}");
+        assert_eq!(unwritten_at(&orch).await, None, "{case}");
+    }
+    orch.db
+        .local
+        .execute_script("UPDATE issues SET status = 'merged', merged_at = 12 WHERE id = 'watched'")
+        .await
+        .unwrap();
+    assert_eq!(
+        settle_directly(&orch).await,
+        MissingHandoff::Asked,
+        "the handoff is owed again once the watched issue resolves"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issue_wake_that_cannot_fire_is_steered_then_marked() {
+    let cases: [(&str, Option<&str>, Option<&str>, &str); 17] = [
+        ("its own issue", Some("cairn://p/prj/2"), None, LIVE),
+        (
+            "a merged issue",
+            Some(WATCHED),
+            None,
+            "UPDATE issues SET status = 'merged', merged_at = 9 WHERE id = 'watched'",
+        ),
+        (
+            "a closed issue",
+            Some(WATCHED),
+            None,
+            "UPDATE issues SET status = 'closed', closed_at = 9 WHERE id = 'watched'",
+        ),
+        (
+            "a done issue",
+            Some(WATCHED),
+            None,
+            "UPDATE issues SET status = 'done', done_at = 9 WHERE id = 'watched'",
+        ),
+        (
+            "a backlog issue nothing has started",
+            Some(WATCHED),
+            None,
+            "DELETE FROM executions WHERE id = 'watched-exec'",
+        ),
+        (
+            "an issue whose only execution was superseded",
+            Some(WATCHED),
+            None,
+            "UPDATE executions SET lifecycle = 'superseded' WHERE id = 'watched-exec'",
+        ),
+        (
+            "an issue whose execution failed",
+            Some(WATCHED),
+            None,
+            "UPDATE executions SET status = 'failed' WHERE id = 'watched-exec'",
+        ),
+        (
+            "a muted row",
+            Some(WATCHED),
+            None,
+            "UPDATE wake_subscriptions SET state = 'muted' WHERE id = 'w'",
+        ),
+        (
+            "a system row",
+            Some(WATCHED),
+            None,
+            "UPDATE wake_subscriptions SET created_by = 'system' WHERE id = 'w'",
+        ),
+        ("no reference", None, None, LIVE),
+        (
+            "a node of the issue",
+            Some("cairn://p/prj/3/1/builder"),
+            None,
+            LIVE,
+        ),
+        ("a wildcard", Some("cairn://p/prj/*"), None, LIVE),
+        (
+            "a spelling dispatch never matches",
+            Some("cairn://p/prj/3?status"),
+            None,
+            LIVE,
+        ),
+        (
+            "an issue that does not exist",
+            Some("cairn://p/prj/99"),
+            None,
+            LIVE,
+        ),
+        (
+            "a fact kind nothing sends",
+            Some(WATCHED),
+            Some(r#"["issue_resolution"]"#),
+            LIVE,
+        ),
+        (
+            "a fact that only rides along",
+            Some(WATCHED),
+            Some(r#"["message"]"#),
+            LIVE,
+        ),
+        (
+            "resolution, overridden by a more specific muted row",
+            Some(WATCHED),
+            Some(r#"["pr","resolved"]"#),
+            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at, one_shot)
+               VALUES ('m', 'j-builder', 'issue', 'cairn://p/prj/3', '[\"resolved\"]', 'muted', 'agent', 12, 12, 0)",
+        ),
+    ];
+    let orch = fixture("handoff-followup-issue-spent.db").await;
+    complete_turn_without_ending(&orch).await;
+    for (index, (case, reference, fact_kinds, after)) in cases.into_iter().enumerate() {
+        watch(&orch, reference, fact_kinds, after).await;
+        assert_eq!(
+            settle_directly(&orch).await,
+            MissingHandoff::Asked,
+            "{case}"
+        );
+        assert_eq!(steers(&orch).await.len(), index + 1, "{case}");
+    }
+    steered_turn_ends(&orch, 2, false).await;
+    let settled = settle_directly(&orch).await;
+    assert!(
+        matches!(settled, MissingHandoff::Unhanded(_)),
+        "{settled:?}"
+    );
+    assert!(unwritten_at(&orch).await.is_some());
+}
+
 fn denied_with_pending_successor(owed_at: i64) -> String {
     let responded_at = owed_at - 2;
     let yielded_at = owed_at - 902;
@@ -505,7 +712,7 @@ async fn a_yielded_head_nothing_continues_reads_stranded_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranded_head_is_found_in_every_unsettled_status_by_seeking() {
     use cairn_core::execution::handoff_followup::{
-        LIVE_CHILD_CANDIDATES_SQL, STRANDED_CANDIDATES_SQL,
+        LIVE_CHILD_CANDIDATES_SQL, LIVE_WATCHED_ISSUE_SQL, STRANDED_CANDIDATES_SQL,
     };
     let orch = fixture("stranded-yield-statuses.db").await;
     let db = &orch.db.local;
@@ -547,6 +754,13 @@ async fn a_stranded_head_is_found_in_every_unsettled_status_by_seeking() {
         plan.contains("idx_issues_parent_id (parent_issue_id=?)"),
         "{plan}"
     );
+    assert!(!plan.contains("SCAN"), "{plan}");
+    let plan = cairn_db::storage::query_plan(
+        db,
+        LIVE_WATCHED_ISSUE_SQL,
+        vec!["parent".into(), BUILDER.into()],
+    )
+    .await;
     assert!(!plan.contains("SCAN"), "{plan}");
 }
 
@@ -789,8 +1003,9 @@ async fn a_quiet_turn_after_the_reminder_tells_the_parent_with_its_last_words() 
         parent_body(&orch).await,
         format!(
             "Child `{NODE_URI}` was reported idle without handoff. It is no longer in that \
-             state: it has written its handoff, started another turn, or its issue has \
-             resolved. Nothing is owed here unless you want to check what it did."
+             state: it has written its handoff, started another turn, is waiting on something \
+             that will wake it, or its issue has resolved. Nothing is owed here unless you want \
+             to check what it did."
         )
     );
 }

@@ -68,17 +68,41 @@ pub async fn issue_watch_stood_down(
     issue_uri: &str,
     fact_kind: &str,
 ) -> Result<bool, String> {
+    let job_id = job_id.to_string();
+    let issue_uri = issue_uri.to_string();
+    let fact_kind = fact_kind.to_string();
+    db.read(move |conn| {
+        let job_id = job_id.clone();
+        let issue_uri = issue_uri.clone();
+        let fact_kind = fact_kind.clone();
+        Box::pin(
+            async move { issue_watch_stood_down_conn(conn, &job_id, &issue_uri, &fact_kind).await },
+        )
+    })
+    .await
+    .map_err(|error| format!("Failed to list wake subscriptions: {error}"))
+}
+
+pub async fn issue_watch_stood_down_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    issue_uri: &str,
+    fact_kind: &str,
+) -> crate::storage::DbResult<bool> {
     let issue_uri = cairn_uri::canonicalize_uri_identity(issue_uri);
-    Ok(
-        matching_subscription(db, job_id, SOURCE_KIND_ISSUE, Some(&issue_uri), fact_kind)
-            .await?
-            .is_some_and(|sub| {
-                matches!(
-                    sub.state,
-                    WakeSubscriptionState::Muted | WakeSubscriptionState::Unsubscribed
-                )
-            }),
+    let subscriptions = super::store::list_subscriptions_for_job_conn(conn, job_id).await?;
+    Ok(best_matching_subscription(
+        subscriptions,
+        SOURCE_KIND_ISSUE,
+        Some(&issue_uri),
+        fact_kind,
     )
+    .is_some_and(|sub| {
+        matches!(
+            sub.state,
+            WakeSubscriptionState::Muted | WakeSubscriptionState::Unsubscribed
+        )
+    }))
 }
 
 pub async fn matching_subscription(

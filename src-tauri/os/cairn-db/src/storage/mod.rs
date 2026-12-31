@@ -29,6 +29,8 @@ pub use run_failures::record_run_failure_conn;
 #[cfg(test)]
 mod cursor_open_bench;
 #[cfg(test)]
+mod parked_reader_tests;
+#[cfg(test)]
 mod queue_metrics_sql_tests;
 #[cfg(test)]
 mod recipe_rename_migration_tests;

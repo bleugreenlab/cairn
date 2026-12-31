@@ -50,6 +50,19 @@ pub const DEFAULT_CHILD_FACT_KINDS: &[&str] = &[
     FACT_KIND_CHILD_UNPLACED,
     FACT_KIND_CHILD_UNLAUNCHED,
 ];
+// WHY: of the child facts, `message` reaches an issue's subscribers only passively and
+// `child_unlaunched` is sent to one chosen job, so neither wakes a job that only subscribed.
+pub const SUBSCRIBER_WAKING_ISSUE_FACT_KINDS: &[&str] = &[
+    "resolved",
+    "review",
+    "question",
+    "permission",
+    FACT_KIND_CHILD_STALLED,
+    FACT_KIND_CHILD_UNRESUMED,
+    FACT_KIND_CHILD_UNOWNED,
+    FACT_KIND_CHILD_UNHANDED,
+    FACT_KIND_CHILD_UNPLACED,
+];
 pub const REVIEW_LEGACY_FACT_KINDS: &[&str] = &["agent_idle_with_work", "pr_state_change"];
 
 pub const CREATED_BY_DERIVED: &str = "derived";

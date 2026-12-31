@@ -506,21 +506,44 @@ async fn awaited_beyond_its_rows(
     Ok(armed_wake_outstanding(conn, job_id).await? || live_child_routed_here(conn, job_id).await?)
 }
 
+macro_rules! unresolved_with_live_execution_sql {
+    ($issue:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM issues resolved_issue
+                         WHERE resolved_issue.id = ",
+            $issue,
+            ".id AND ",
+            cairn_db::resolved_issue_sql!(),
+            ")
+        AND EXISTS (SELECT 1 FROM executions e
+                     WHERE e.issue_id = ",
+            $issue,
+            ".id
+                       AND ((e.lifecycle = 'canonical'
+                             AND e.status IN ('running', 'paused', 'held'))
+                            OR (e.lifecycle = 'pending' AND e.status = 'held')))"
+        )
+    };
+}
+
 #[doc(hidden)]
 pub const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
     "SELECT child.id FROM jobs me
        CROSS JOIN issues child INDEXED BY idx_issues_parent_id ON child.parent_issue_id = me.issue_id
       WHERE me.id = ?1
-        AND NOT EXISTS (SELECT 1 FROM issues resolved_issue
-                         WHERE resolved_issue.id = child.id AND ",
-    cairn_db::resolved_issue_sql!(),
-    ")
-        AND EXISTS (SELECT 1 FROM executions e
-                     WHERE e.issue_id = child.id
-                       AND ((e.lifecycle = 'canonical'
-                             AND e.status IN ('running', 'paused', 'held'))
-                            OR (e.lifecycle = 'pending' AND e.status = 'held')))
+        AND ",
+    unresolved_with_live_execution_sql!("child"),
+    "
       ORDER BY child.id"
+);
+
+#[doc(hidden)]
+pub const LIVE_WATCHED_ISSUE_SQL: &str = concat!(
+    "SELECT 1 FROM issues watched
+      WHERE watched.id = ?1
+        AND watched.id IS NOT (SELECT issue_id FROM jobs WHERE id = ?2)
+        AND ",
+    unresolved_with_live_execution_sql!("watched"),
 );
 
 pub(crate) async fn live_child_routed_here(
@@ -855,6 +878,7 @@ async fn trigger_can_fire(
         FACT_KIND_CHECKS_SETTLED, SOURCE_KIND_CONDITION, SOURCE_KIND_PROCESS,
     };
     use cairn_attention::wakes::rebuild::RebuildClause;
+    use cairn_attention::wakes::SOURCE_KIND_ISSUE;
     let Some(reference) = subscription.source_ref.as_deref() else {
         return Ok(false);
     };
@@ -867,8 +891,54 @@ async fn trigger_can_fire(
     if subscription.source_kind == SOURCE_KIND_PROCESS {
         return crate::execution::terminal_refs::terminal_is_live_conn(conn, reference).await;
     }
+    if subscription.source_kind == SOURCE_KIND_ISSUE {
+        return issue_can_fire(conn, job_id, subscription, reference).await;
+    }
     if let Some(clause) = RebuildClause::from_subscription(subscription) {
         return rebuild_can_fire(conn, job_id, &clause).await;
+    }
+    Ok(false)
+}
+
+async fn issue_can_fire(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    job_id: &str,
+    subscription: &crate::orchestrator::wakes::WakeSubscription,
+    reference: &str,
+) -> DbResult<bool> {
+    use cairn_attention::wakes::{
+        issue_watch_stood_down_conn, subscription_accepts_fact, SUBSCRIBER_WAKING_ISSUE_FACT_KINDS,
+    };
+    let Some(cairn_uri::CairnResource::Issue { project, number }) = cairn_uri::parse_uri(reference)
+    else {
+        return Ok(false);
+    };
+    // WHY: dispatch matches the stored reference by equality with the issue's canonical URI, so
+    // any other spelling of the address never fires.
+    let canonical =
+        cairn_uri::canonicalize_uri_identity(&cairn_uri::build_issue_uri(&project, number));
+    if canonical != reference {
+        return Ok(false);
+    }
+    let Some(watched) = cairn_db::relations::resolve_issue_uri(conn, reference).await? else {
+        return Ok(false);
+    };
+    if conn
+        .query_first_row(
+            LIVE_WATCHED_ISSUE_SQL,
+            params![watched.issue_id.as_str(), job_id],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    for fact_kind in SUBSCRIBER_WAKING_ISSUE_FACT_KINDS {
+        if subscription_accepts_fact(subscription, fact_kind)
+            && !issue_watch_stood_down_conn(conn, job_id, reference, fact_kind).await?
+        {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

@@ -149,7 +149,7 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn spawned_tasks_select_independently_of_the_shared_agent_snapshot() {
         use cairn_core::execution::delegation::{
             runtime::spawn::{
@@ -301,7 +301,7 @@ pub(super) mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_bare_model_keeps_its_bound_session_provider_without_a_listing() {
         let (orch, db, _repo) = execution(two_makers(), &[("build-1", None, None)]).await;
         db.execute_script(
@@ -317,7 +317,7 @@ pub(super) mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_closed_session_does_not_override_an_edited_provider() {
         let (orch, db, _repo) = execution(two_makers(), &[("build-1", None, None)]).await;
         db.execute_script(
@@ -402,7 +402,7 @@ pub(super) mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_root_thread_born_with_no_provider_claims_none_and_launches_once_one_is_added() {
         use cairn_core::threads::{route_initial_provider, UNROUTED_PROVIDER};
         let (orch, db, root, session) = unmodelled_root().await;
@@ -439,7 +439,7 @@ pub(super) mod tests {
         assert_eq!(session_provider(&db, &session).await, "ollama");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_unmodelled_thread_defaults_to_its_pools_provider_and_the_first_turn_routes_again() {
         let (orch, db, root, session) = unmodelled_root().await;
         serve_only_ollama(&orch);
@@ -456,7 +456,7 @@ pub(super) mod tests {
         assert_eq!(session_provider(&db, &session).await, "codex");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_known_off_provider_pair_is_not_saved() {
         let (orch, db, _repo) = execution(two_makers(), &[("build-1", None, None)]).await;
         db.execute(

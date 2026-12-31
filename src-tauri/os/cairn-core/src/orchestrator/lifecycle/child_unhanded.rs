@@ -490,8 +490,9 @@ pub async fn render_unhanded_push_body(
         Some((unhanded, facts)) => standing_body(node_uri, &unhanded, &facts),
         None => format!(
             "Child `{node_uri}` was reported idle without handoff. It is no longer in that state: \
-             it has written its handoff, started another turn, or its issue has resolved. Nothing \
-             is owed here unless you want to check what it did."
+             it has written its handoff, started another turn, is waiting on something that will \
+             wake it, or its issue has resolved. Nothing is owed here unless you want to check \
+             what it did."
         ),
     })
 }
