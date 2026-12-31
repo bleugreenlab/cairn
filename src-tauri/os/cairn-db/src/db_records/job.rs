@@ -93,12 +93,14 @@ pub async fn load_live_job_by_execution_node_conn(
     execution_id: &str,
     recipe_node_id: &str,
 ) -> DbResult<Option<DbJob>> {
-    load_live_job_by_execution_node(
-        &crate::storage::StatementCache::new(conn),
-        execution_id,
-        recipe_node_id,
+    use crate::storage::QueryConn;
+    conn.query_first_row(
+        &LOAD_LIVE_JOB_BY_EXECUTION_NODE_SQL,
+        (execution_id, recipe_node_id),
     )
-    .await
+    .await?
+    .map(|row| db_job_from_row(&row))
+    .transpose()
 }
 
 const LIVE_NODE_JOB_FILTER: &str = "status <> 'cancelled'";
@@ -114,21 +116,6 @@ static LOAD_LIVE_JOB_BY_EXECUTION_NODE_SQL: std::sync::LazyLock<String> =
              LIMIT 1"
         )
     });
-
-pub async fn load_live_job_by_execution_node(
-    cache: &crate::storage::StatementCache<'_>,
-    execution_id: &str,
-    recipe_node_id: &str,
-) -> DbResult<Option<DbJob>> {
-    cache
-        .first(
-            &LOAD_LIVE_JOB_BY_EXECUTION_NODE_SQL,
-            (execution_id, recipe_node_id),
-        )
-        .await?
-        .map(|row| db_job_from_row(&row))
-        .transpose()
-}
 
 #[derive(Clone)]
 pub struct LiveNodeJob {

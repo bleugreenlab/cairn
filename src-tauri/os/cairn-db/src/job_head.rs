@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::storage::{DbError, DbResult, QueryConn, RowExt, StatementCache, TrackedConnection};
+use crate::storage::{DbError, DbResult, QueryConn, RowExt, TrackedConnection};
 use crate::turso::params;
 
 pub const WORK_HEAD_WALK_LIMIT: usize = 256;
@@ -17,15 +17,8 @@ pub async fn work_head_turn_conn(
     conn: &TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<WorkHead>> {
-    work_head_turn(&StatementCache::new(conn), job_id).await
-}
-
-pub async fn work_head_turn(
-    cache: &StatementCache<'_>,
-    job_id: &str,
-) -> DbResult<Option<WorkHead>> {
-    let pointer = match cache
-        .first(
+    let pointer = match conn
+        .query_first_row(
             "SELECT current_turn_id FROM jobs WHERE id = ?1",
             params![job_id],
         )
@@ -35,7 +28,7 @@ pub async fn work_head_turn(
         None => return Ok(None),
     };
     let Some(mut current) = pointer else {
-        return newest_unrefused_turn(cache, job_id).await;
+        return newest_unrefused_turn(conn, job_id).await;
     };
     let mut visited = HashSet::new();
     for _ in 0..WORK_HEAD_WALK_LIMIT {
@@ -44,8 +37,8 @@ pub async fn work_head_turn(
                 "job {job_id}'s turn predecessors cycle at {current}"
             )));
         }
-        let Some(row) = cache
-            .first(
+        let Some(row) = conn
+            .query_first_row(
                 "SELECT job_id, state, end_reason, COALESCE(ended_at, updated_at), predecessor_id
                    FROM turns WHERE id = ?1",
                 params![current.as_str()],
@@ -79,7 +72,7 @@ pub async fn work_head_turn(
         };
         current = predecessor;
     }
-    newest_unrefused_turn(cache, job_id).await
+    newest_unrefused_turn(conn, job_id).await
 }
 
 pub fn rests_after_work(status: &str) -> bool {
@@ -260,11 +253,11 @@ async fn silence_before_cut(
 }
 
 async fn newest_unrefused_turn(
-    cache: &StatementCache<'_>,
+    conn: &TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<WorkHead>> {
-    let Some(row) = cache
-        .first(
+    let Some(row) = conn
+        .query_first_row(
             concat!(
                 "SELECT t.id, t.state, t.end_reason, COALESCE(t.ended_at, t.updated_at) FROM turns t
               WHERE t.job_id = ?1

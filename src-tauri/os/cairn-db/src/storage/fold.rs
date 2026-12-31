@@ -90,6 +90,7 @@ mod tests {
             required: false,
             fold_streak: 0,
             idle_retired: 0,
+            statements: Default::default(),
         }
     }
 

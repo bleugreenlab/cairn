@@ -70,6 +70,26 @@ async fn cursor_open_cost_at_the_migrated_schema() {
         "bench",
     )
     .await;
+    let conn = db.connect().await.unwrap();
+    let started = Instant::now();
+    for run in 0..RUNS {
+        let one_off = format!("SELECT id FROM issues WHERE id = ?1 /* {run} */");
+        let mut rows = conn.query(one_off, ("bench",)).await.unwrap();
+        while rows.next().await.unwrap().is_some() {}
+    }
+    let compiled = started.elapsed().as_secs_f64() * 1e6 / RUNS as f64;
+    let started = Instant::now();
+    for _ in 0..RUNS {
+        let mut rows = conn
+            .query("SELECT id FROM issues WHERE id = ?1", ("bench",))
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().is_some() {}
+    }
+    let cached = started.elapsed().as_secs_f64() * 1e6 / RUNS as f64;
+    println!(
+        "point lookup through query(): {compiled:.2} us compiled each time, {cached:.2} us cached"
+    );
     println!(
         "cursor-open bench: {tables} tables, {indexes} indexes \
          ({uncheckpointed} uncheckpointed before the checkpoint, {negative} after); \

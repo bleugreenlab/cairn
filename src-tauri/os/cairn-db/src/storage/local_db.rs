@@ -27,6 +27,9 @@ use turso::{
 };
 
 use super::commit_watch::{watch_commit, CommitWatchBounds, ReturnedOn};
+use super::compiled_statements::{
+    ConnectionStatements, StatementCaching, StatementCounts, StatementKind,
+};
 use super::fold_health::{self, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldStreak};
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
@@ -572,12 +575,17 @@ impl LocalDb {
 // `folds` is compared under the pool lock to keep one checked out before a fold from returning.
 #[derive(Default)]
 struct IdlePool {
-    connections: Vec<Connection>,
+    connections: Vec<IdleConnection>,
     folds: u64,
 }
 
+struct IdleConnection {
+    conn: Connection,
+    statements: ConnectionStatements,
+}
+
 impl IdlePool {
-    fn retire(&mut self) -> Vec<Connection> {
+    fn retire(&mut self) -> Vec<IdleConnection> {
         self.folds += 1;
         std::mem::take(&mut self.connections)
     }
@@ -1223,13 +1231,21 @@ impl LocalDb {
                 .gate
                 .admit(caller, HolderKind::Connect, holder.clone())
                 .await;
-            let conn = self.open_connection(PAGE_CACHE_KIB).await?;
-            holder.arm(conn.clone());
+            let conn = self.open_idle_connection().await?;
+            holder.arm(conn.conn.clone());
             Ok(TrackedConnection::new(
                 conn,
                 slot,
                 self.announcements.clone(),
             ))
+        })
+    }
+
+    async fn open_idle_connection(&self) -> DbResult<IdleConnection> {
+        let statements = ConnectionStatements::new(&self.gate.statements);
+        Ok(IdleConnection {
+            conn: self.open_connection(PAGE_CACHE_KIB).await?,
+            statements,
         })
     }
 
@@ -1274,10 +1290,16 @@ impl LocalDb {
             let mut idle = self.lock_idle();
             (idle.connections.pop(), idle.folds)
         };
-        let conn = match pooled {
-            Some(conn) => conn,
-            None => self.open_connection(PAGE_CACHE_KIB).await?,
+        let idle = match pooled {
+            Some(mut idle) => {
+                idle.statements
+                    .refresh(&idle.conn, &self.gate.statements)
+                    .await?;
+                idle
+            }
+            None => self.open_idle_connection().await?,
         };
+        let conn = &idle.conn;
         if kind == HolderKind::PooledRead {
             #[cfg(any(test, feature = "test-utils"))]
             self.gate.count_read_checkout();
@@ -1286,7 +1308,7 @@ impl LocalDb {
         } else {
             conn.set_query_timeout(Duration::ZERO)?;
         }
-        let mut tracked = TrackedConnection::new(conn, slot, self.announcements.clone());
+        let mut tracked = TrackedConnection::new(idle, slot, self.announcements.clone());
         tracked.folds_at_checkout = folds;
         Ok(tracked)
     }
@@ -1351,7 +1373,7 @@ impl LocalDb {
         self.repool(conn.into_connection(), folds_at_checkout);
     }
 
-    fn repool(&self, conn: Connection, folds_at_checkout: u64) {
+    fn repool(&self, conn: IdleConnection, folds_at_checkout: u64) {
         let unwanted = {
             let mut idle = self.lock_idle();
             if idle.folds == folds_at_checkout && idle.connections.len() < MAX_IDLE_CONNECTIONS {
@@ -1363,6 +1385,10 @@ impl LocalDb {
         };
         // WHY: freeing a full page cache takes milliseconds, so it happens outside the pool lock.
         drop(unwanted);
+    }
+
+    pub fn statement_counts(&self) -> StatementCounts {
+        self.gate.statements.counts()
     }
 
     fn lock_idle(&self) -> MutexGuard<'_, IdlePool> {
@@ -1788,7 +1814,7 @@ impl LocalDb {
                 #[cfg(any(test, feature = "test-utils"))]
                 self.gate.count_read_statement();
                 let watch = may_commit(sql);
-                let mut rows = query_with(&conn.conn, sql, params).await?;
+                let mut rows = query_with(&conn, sql, params).await?;
                 loop {
                     let next = if watch {
                         watched_commit(rows.next(), &conn.slot).await?
@@ -1934,7 +1960,7 @@ impl LocalDb {
                         .gate
                         .statement_count
                         .fetch_add(1, Ordering::Relaxed);
-                    let running = conn.conn.execute(&sql, params);
+                    let running = execute_with(conn, &sql, Ok(params));
                     let changed = if watch {
                         watched_commit(running, &conn.slot).await?
                     } else {
@@ -1969,6 +1995,9 @@ impl LocalDb {
                         .gate
                         .statement_count
                         .fetch_add(1, Ordering::Relaxed);
+                    if schema_change {
+                        conn.slot.begin_schema_change();
+                    }
                     watched_commit(conn.conn.execute_batch(&sql), &conn.slot).await?;
                     Ok(())
                 })
@@ -2070,11 +2099,15 @@ impl LocalDb {
                 .await?;
             #[cfg(any(test, feature = "test-utils"))]
             self.gate.statement_count.fetch_add(1, Ordering::Relaxed);
+            let schema_change = plan_audit::is_schema_change(sql);
+            if schema_change {
+                conn.slot.begin_schema_change();
+            }
             let result = watched_commit(conn.conn.execute_batch(sql), &conn.slot).await;
             if result.is_ok() {
                 self.release(conn);
                 self.record_mutation();
-                if plan_audit::is_schema_change(sql) {
+                if schema_change {
                     self.gate.plan_audit.schema_changed();
                 }
             }
@@ -2371,6 +2404,7 @@ impl LocalDb {
                 required: false,
                 fold_streak: 0,
                 idle_retired: 0,
+                statements: self.statement_counts(),
             });
         }
         if let Some(read) = self.maintenance_read_open() {
@@ -2388,6 +2422,7 @@ impl LocalDb {
                 required: false,
                 fold_streak: 0,
                 idle_retired: 0,
+                statements: self.statement_counts(),
             });
         }
 
@@ -2467,13 +2502,13 @@ impl LocalDb {
         let log_bytes_after = self.logical_log_bytes();
         // WHY: the engine clears a connection's whole page cache at its first transaction after a
         // fold, so an idle connection's pages are dead weight from here on.
-        let mut retired = if folded {
+        let idle = if folded {
             self.lock_idle().retire()
         } else {
             Vec::new()
         };
-        let idle_retired = retired.len();
-        retired.extend(conn.take());
+        let idle_retired = idle.len();
+        let retired = (idle, conn.take());
         let gate = hold.reopen();
 
         let maintenance_read = if error.is_some() && !drain.drained {
@@ -2502,6 +2537,7 @@ impl LocalDb {
             required: false,
             fold_streak: 0,
             idle_retired,
+            statements: self.statement_counts(),
         };
         if abandoned {
             log::warn!(
@@ -2512,7 +2548,7 @@ impl LocalDb {
                 bounds.backstop,
             );
         }
-        if !retired.is_empty() {
+        if idle_retired > 0 || retired.1.is_some() {
             // WHY: awaited, so no retired connection still holds the file when a caller moves it.
             if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
                 log::warn!("Retiring idle connections after a checkpoint failed: {error}");
@@ -2572,6 +2608,7 @@ fn sets_foreign_keys(sql: &str) -> bool {
 #[derive(Debug)]
 pub(super) struct ConnectionGate {
     plan_audit: PlanAudit,
+    statements: StatementCaching,
     #[cfg(any(test, feature = "test-utils"))]
     statement_count: AtomicUsize,
     #[cfg(any(test, feature = "test-utils"))]
@@ -2848,6 +2885,7 @@ impl ConnectionGate {
     fn new() -> Self {
         Self {
             plan_audit: PlanAudit::new(),
+            statements: StatementCaching::default(),
             #[cfg(any(test, feature = "test-utils"))]
             statement_count: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-utils"))]
@@ -3029,6 +3067,7 @@ impl ConnectionGate {
             }
         }
         Some(ConnectionSlot {
+            changing_schema: AtomicBool::new(false),
             gate: self.clone(),
             id,
             holder: holder.clone(),
@@ -3216,18 +3255,31 @@ pub(super) struct ConnectionSlot {
     id: u64,
     holder: Holder,
     write_permit: Option<OwnedSemaphorePermit>,
+    changing_schema: AtomicBool,
+}
+
+impl ConnectionSlot {
+    fn begin_schema_change(&self) {
+        if !self.changing_schema.swap(true, Ordering::Relaxed) {
+            self.gate.statements.begin_schema_change();
+        }
+    }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         // WHY: the engine rolls back on the last clone's drop, which must precede the release.
         self.holder.disarm();
+        if *self.changing_schema.get_mut() {
+            self.gate.statements.end_schema_change();
+        }
         self.gate.release(self.id);
     }
 }
 
 pub struct TrackedConnection {
     conn: Connection,
+    statements: ConnectionStatements,
     slot: ConnectionSlot,
     folds_at_checkout: u64,
     commit_callbacks: std::sync::Mutex<Vec<fn()>>,
@@ -3257,13 +3309,15 @@ impl CommitHints {
 }
 
 impl TrackedConnection {
-    pub(super) fn new(
-        conn: Connection,
+    fn new(
+        idle: IdleConnection,
         slot: ConnectionSlot,
         route: Arc<crate::stored_status::AnnouncementRoute>,
     ) -> Self {
+        let IdleConnection { conn, statements } = idle;
         Self {
             conn,
+            statements,
             slot,
             folds_at_checkout: 0,
             commit_callbacks: std::sync::Mutex::new(Vec::new()),
@@ -3271,6 +3325,16 @@ impl TrackedConnection {
             commit_db_changes: std::sync::Mutex::new(Vec::new()),
             route,
         }
+    }
+
+    async fn compile(&self, sql: &str) -> turso::Result<turso::Statement> {
+        let kind = StatementKind::of(sql);
+        if kind == StatementKind::SchemaChange {
+            self.slot.begin_schema_change();
+        }
+        self.statements
+            .compile(&self.conn, &self.slot.gate.statements, kind, sql)
+            .await
     }
 
     pub fn on_commit(&self, callback: fn()) {
@@ -3335,7 +3399,7 @@ impl TrackedConnection {
             if let Some(audit) = audit {
                 audit.await;
             }
-            let rows = query_with(&self.conn, &sql, params).await?;
+            let rows = query_with(self, &sql, params).await?;
             Ok(TrackedRows {
                 rows,
                 _in_flight: in_flight,
@@ -3377,7 +3441,7 @@ impl TrackedConnection {
             if let Some(audit) = audit {
                 audit.await;
             }
-            let running = execute_with(&self.conn, &sql, params);
+            let running = execute_with(self, &sql, params);
             let changed = if watch {
                 watched_commit(running, &self.slot).await
             } else {
@@ -3414,7 +3478,7 @@ impl TrackedConnection {
             if let Some(audit) = audit {
                 audit.await;
             }
-            self.conn.prepare(&sql).await
+            self.compile(&sql).await
         }
     }
 
@@ -3444,6 +3508,9 @@ impl TrackedConnection {
         async move {
             if let Some(refused) = refused {
                 return Err(refused);
+            }
+            if schema_change {
+                self.slot.begin_schema_change();
             }
             let ran = watched_commit(self.conn.execute_batch(&sql), &self.slot).await;
             drop(in_flight);
@@ -3484,10 +3551,15 @@ impl TrackedConnection {
         ))
     }
 
-    fn into_connection(self) -> Connection {
-        let Self { conn, slot, .. } = self;
+    fn into_connection(self) -> IdleConnection {
+        let Self {
+            conn,
+            statements,
+            slot,
+            ..
+        } = self;
         drop(slot);
-        conn
+        IdleConnection { conn, statements }
     }
 }
 
@@ -3674,7 +3746,7 @@ async fn consume_on(conn: &Connection, sql: &str) -> DbResult<()> {
 
 async fn consume_on_tracked(conn: &TrackedConnection, sql: &str) -> DbResult<()> {
     let watch = may_commit(sql);
-    let mut rows = conn.conn.query(sql, ()).await?;
+    let mut rows = conn.compile(sql).await?.query(()).await?;
     loop {
         let next = if watch {
             watched_commit(rows.next(), &conn.slot).await?
@@ -3964,6 +4036,7 @@ pub struct CheckpointReport {
     pub required: bool,
     pub fold_streak: u32,
     pub idle_retired: usize,
+    pub statements: StatementCounts,
 }
 
 #[derive(Debug)]
@@ -4002,7 +4075,14 @@ impl std::fmt::Display for CheckpointReport {
             write!(f, " fold_mib_per_s={rate:.1}")?;
         }
         if self.succeeded() {
-            write!(f, " idle_retired={}", self.idle_retired)?;
+            write!(
+                f,
+                " idle_retired={} statements_cached={} statements_compiled={} statements_refused_full={}",
+                self.idle_retired,
+                self.statements.cached,
+                self.statements.compiled,
+                self.statements.refused_full,
+            )?;
         }
         if self.slow {
             write!(f, " slow=true")?;
@@ -4174,28 +4254,28 @@ enum RowsWanted {
 }
 
 async fn query_with(
-    conn: &Connection,
+    conn: &TrackedConnection,
     sql: &str,
     params: turso::Result<Params>,
 ) -> turso::Result<turso::Rows> {
     match params {
-        Ok(params) => conn.query(sql, params).await,
+        Ok(params) => conn.compile(sql).await?.query(params).await,
         Err(error) => {
-            conn.prepare(sql).await?;
+            conn.conn.prepare(sql).await?;
             Err(error)
         }
     }
 }
 
 async fn execute_with(
-    conn: &Connection,
+    conn: &TrackedConnection,
     sql: &str,
     params: turso::Result<Params>,
 ) -> turso::Result<u64> {
     match params {
-        Ok(params) => conn.execute(sql, params).await,
+        Ok(params) => conn.compile(sql).await?.execute(params).await,
         Err(error) => {
-            conn.prepare(sql).await?;
+            conn.conn.prepare(sql).await?;
             Err(error)
         }
     }
@@ -4232,7 +4312,7 @@ fn is_commit(sql: &str) -> bool {
         || sql.eq_ignore_ascii_case("END TRANSACTION")
 }
 
-fn strip_leading_sql_noise(mut sql: &str) -> &str {
+pub(super) fn strip_leading_sql_noise(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
         if let Some(rest) = sql.strip_prefix("--") {

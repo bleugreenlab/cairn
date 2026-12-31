@@ -257,10 +257,12 @@ fn is_auditable(sql: &str) -> bool {
 }
 
 pub(crate) fn is_schema_change(sql: &str) -> bool {
-    let upper = sql.to_ascii_uppercase();
-    ["CREATE ", "DROP ", "ALTER "]
-        .iter()
-        .any(|keyword| upper.contains(keyword))
+    sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| {
+            ["CREATE", "DROP", "ALTER"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
 }
 
 #[cfg(test)]
@@ -425,7 +427,7 @@ fn mix(hash: u64, word: u64) -> u64 {
     (hash.rotate_left(5) ^ word).wrapping_mul(MIX)
 }
 
-fn text_hash(text: &str) -> u64 {
+pub(crate) fn text_hash(text: &str) -> u64 {
     let bytes = text.as_bytes();
     let mut hash = bytes.len() as u64;
     let (words, remainder) = bytes.as_chunks::<8>();

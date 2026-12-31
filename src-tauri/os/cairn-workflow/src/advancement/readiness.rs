@@ -1,6 +1,6 @@
 use super::*;
-use crate::db_records::{load_live_job_by_execution_node, load_live_node_jobs, LiveNodeJob};
-use cairn_db::storage::StatementCache;
+use crate::db_records::{load_live_job_by_execution_node_conn, load_live_node_jobs, LiveNodeJob};
+use cairn_db::storage::{QueryConn, TrackedConnection};
 use std::borrow::Cow;
 
 use cairn_workflow_core::job::job_ready;
@@ -57,30 +57,30 @@ pub async fn is_action_node_ready_with_snapshot_conn(
     all_edges: &[DbRecipeEdge],
     node_map: &HashMap<&str, &DbRecipeNode>,
 ) -> DbResult<bool> {
-    NodeReadiness::point(&StatementCache::new(conn), execution_id)
+    NodeReadiness::point(conn, execution_id)
         .is_ready(node_id, all_edges, node_map)
         .await
 }
 
-pub(super) struct NodeReadiness<'a, 'conn> {
-    pub(super) cache: &'a StatementCache<'conn>,
+pub(super) struct NodeReadiness<'a> {
+    pub(super) conn: &'a TrackedConnection,
     pub(super) execution_id: &'a str,
     jobs: Option<HashMap<String, LiveNodeJob>>,
 }
 
-impl<'a, 'conn> NodeReadiness<'a, 'conn> {
-    pub(super) fn point(cache: &'a StatementCache<'conn>, execution_id: &'a str) -> Self {
+impl<'a> NodeReadiness<'a> {
+    pub(super) fn point(conn: &'a TrackedConnection, execution_id: &'a str) -> Self {
         Self {
-            cache,
+            conn,
             execution_id,
             jobs: None,
         }
     }
 
-    async fn analysis(cache: &'a StatementCache<'conn>, execution_id: &'a str) -> DbResult<Self> {
-        let jobs = load_live_node_jobs(cache.connection(), execution_id).await?;
+    async fn analysis(conn: &'a TrackedConnection, execution_id: &'a str) -> DbResult<Self> {
+        let jobs = load_live_node_jobs(conn, execution_id).await?;
         Ok(Self {
-            cache,
+            conn,
             execution_id,
             jobs: Some(jobs),
         })
@@ -91,7 +91,7 @@ impl<'a, 'conn> NodeReadiness<'a, 'conn> {
             return Ok(jobs.get(node_id).map(Cow::Borrowed));
         }
         Ok(
-            load_live_job_by_execution_node(self.cache, self.execution_id, node_id)
+            load_live_job_by_execution_node_conn(self.conn, self.execution_id, node_id)
                 .await?
                 .map(|job| {
                     Cow::Owned(LiveNodeJob {
@@ -123,12 +123,11 @@ impl<'a, 'conn> NodeReadiness<'a, 'conn> {
     }
 
     async fn requirement_met(&self, requirement: &Requirement<'_>) -> DbResult<bool> {
-        let cache = self.cache;
+        let conn = self.conn;
         let execution_id = self.execution_id;
-        let conn = cache.connection();
         match requirement {
-            Requirement::ActionComplete { source } => Ok(cache
-                .first(
+            Requirement::ActionComplete { source } => Ok(conn
+                .query_first_row(
                     "SELECT 1
                  FROM action_runs
                  WHERE execution_id = ?1
@@ -146,8 +145,8 @@ impl<'a, 'conn> NodeReadiness<'a, 'conn> {
                 let Some(job) = self.job(source).await? else {
                     return Ok(false);
                 };
-                Ok(cache
-                    .first(
+                Ok(conn
+                    .query_first_row(
                         "SELECT 1 FROM artifacts INDEXED BY idx_artifacts_job_review
                      WHERE job_id = ?1 AND output_name = ?2 AND confirmed = 1
                      LIMIT 1",
@@ -160,8 +159,8 @@ impl<'a, 'conn> NodeReadiness<'a, 'conn> {
                 let Some(job) = self.job(producer).await? else {
                     return Ok(false);
                 };
-                Ok(cache
-                    .first(
+                Ok(conn
+                    .query_first_row(
                         "SELECT 1 FROM artifacts WHERE job_id = ?1 AND output_name = ?2 LIMIT 1",
                         params![job.id.as_str(), name.as_str()],
                     )
@@ -185,13 +184,13 @@ pub(super) struct DependencyFailureAnalysis {
 }
 
 pub(super) async fn dependency_impossible_nodes(
-    cache: &StatementCache<'_>,
+    conn: &TrackedConnection,
     execution_id: &str,
     snapshot: &ExecutionSnapshot,
     claimed_job_ids: &HashSet<String>,
 ) -> DbResult<HashSet<String>> {
     Ok(
-        dependency_failure_analysis(cache, execution_id, snapshot, claimed_job_ids)
+        dependency_failure_analysis_conn(conn, execution_id, snapshot, claimed_job_ids)
             .await?
             .impossible_nodes,
     )
@@ -216,29 +215,13 @@ pub(super) async fn dependency_failure_analysis_conn(
     snapshot: &ExecutionSnapshot,
     claimed_job_ids: &HashSet<String>,
 ) -> DbResult<DependencyFailureAnalysis> {
-    dependency_failure_analysis(
-        &StatementCache::new(conn),
-        execution_id,
-        snapshot,
-        claimed_job_ids,
-    )
-    .await
-}
-
-async fn dependency_failure_analysis(
-    cache: &StatementCache<'_>,
-    execution_id: &str,
-    snapshot: &ExecutionSnapshot,
-    claimed_job_ids: &HashSet<String>,
-) -> DbResult<DependencyFailureAnalysis> {
-    let conn = cache.connection();
     let nodes = snapshot_nodes_to_db(snapshot);
     let edges = snapshot_edges_to_db(snapshot);
     let node_map = node_map(&nodes);
     let mut protected = HashSet::new();
     let mut failed = HashSet::new();
     let mut unprojected_failures = HashSet::new();
-    let readiness = NodeReadiness::analysis(cache, execution_id).await?;
+    let readiness = NodeReadiness::analysis(conn, execution_id).await?;
 
     for node in &nodes {
         let Some(job) = readiness.job(&node.id).await? else {
@@ -249,9 +232,9 @@ async fn dependency_failure_analysis(
         if claimed_job_ids.contains(job_id) {
             protected.insert(node_id.clone());
         }
-        let turn = super::recompute::turn_facts_with(cache, job_id).await?;
-        let latest_run = cache
-            .first(
+        let turn = super::recompute::turn_facts(conn, job_id).await?;
+        let latest_run = conn
+            .query_first_row(
                 "SELECT status, exit_reason FROM runs WHERE job_id = ?1
              ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (job_id.as_str(),),
@@ -269,8 +252,8 @@ async fn dependency_failure_analysis(
             .flatten()
             .as_deref()
             == Some("user_stop");
-        let work_stopped = cache
-            .first(
+        let work_stopped = conn
+            .query_first_row(
                 "SELECT COALESCE(t.end_reason, '') = 'user_stop'
                     OR COALESCE(r.exit_reason, '') = 'user_stop'
              FROM turns t LEFT JOIN runs r ON r.id = t.run_id
@@ -283,8 +266,8 @@ async fn dependency_failure_analysis(
             .transpose()?
             .unwrap_or(0)
             != 0;
-        let active_run = cache
-            .first(
+        let active_run = conn
+            .query_first_row(
                 "SELECT 1 FROM runs WHERE job_id = ?1 AND status IN ('starting', 'live') LIMIT 1",
                 (job_id.as_str(),),
             )
@@ -892,7 +875,7 @@ mod tests {
         claimed: &[&str],
     ) -> HashSet<String> {
         let impossible = dependency_impossible_nodes(
-            &StatementCache::new(conn),
+            conn,
             "e-1",
             snapshot,
             &claimed.iter().map(|id| id.to_string()).collect(),

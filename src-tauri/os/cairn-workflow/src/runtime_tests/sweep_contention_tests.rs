@@ -190,18 +190,18 @@ fn tearing_down_a_finished_execution_rewrites_nothing_and_never_retries() {
 }
 
 #[tokio::test]
-async fn one_sweep_prepares_the_same_statements_whatever_the_execution_size() {
-    let mut prepared = Vec::new();
+async fn one_sweep_compiles_the_same_statements_whatever_the_execution_size() {
+    let mut compiled = Vec::new();
     for n in [8, 64] {
         let (_runtime, host, _dir) = fixture(false).await;
         seed_siblings(&host.owning, n, 0, Shape::Teardown).await;
-        let before = host.owning.read_statement_count();
+        let before = host.owning.statement_counts().compiled;
         sweep_once(&host.owning).await;
-        prepared.push(host.owning.read_statement_count() - before);
+        compiled.push(host.owning.statement_counts().compiled - before);
     }
     assert_eq!(
-        prepared[0], prepared[1],
-        "statements prepared by one sweep of 8 jobs and of 64 jobs"
+        compiled[0], compiled[1],
+        "statements compiled by one sweep of 8 jobs and of 64 jobs"
     );
 }
 

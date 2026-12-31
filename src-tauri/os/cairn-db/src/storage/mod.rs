@@ -6,6 +6,8 @@ pub mod check_request_payloads;
 pub mod check_request_writes;
 pub mod check_transports;
 mod commit_watch;
+mod compiled_statements;
+pub use compiled_statements::StatementCounts;
 mod context_tokens;
 mod error;
 mod fact_log;
@@ -35,16 +37,14 @@ mod schema_row_fixture;
 mod search_index;
 #[cfg(test)]
 mod session_last_model_request_tests;
-mod statement_cache;
 #[cfg(test)]
 mod tenet_retirement_migration_tests;
 #[cfg(test)]
 mod tenet_revisions_migration_tests;
-#[cfg(test)]
-mod turso_null_safe_tests;
-pub use statement_cache::StatementCache;
 #[cfg(any(test, feature = "test-utils"))]
 mod test_template;
+#[cfg(test)]
+mod turso_null_safe_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod checkpoint_probe;
