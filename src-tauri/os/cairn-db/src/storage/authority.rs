@@ -694,6 +694,51 @@ pub async fn slot_grant_generations(
     Ok(highest)
 }
 
+const EXTERNAL_STANDING_GRANT: &str = "workspace_id=?1 AND lifetime_kind='standing'
+                   AND json_extract(principal_json, '$.actor.kind')='external'
+                   AND json_extract(principal_json, '$.actor.provider')=?2
+                   AND json_extract(principal_json, '$.actor.namespace')=?3
+                   AND json_extract(principal_json, '$.actor.id')=?4";
+
+pub(super) async fn revoke_external_standing_grants_conn(
+    conn: &super::TrackedConnection,
+    workspace_id: &str,
+    principal: &PrincipalRef,
+    revoked_by: &str,
+    now: i64,
+) -> DbResult<()> {
+    let PrincipalRef::External {
+        provider,
+        namespace,
+        id,
+    } = principal
+    else {
+        return Err(DbError::internal("expected an external grant principal"));
+    };
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT id FROM authority_grants WHERE {EXTERNAL_STANDING_GRANT} AND {LIVE_GRANT}"
+            ),
+            params![
+                workspace_id,
+                provider.as_str(),
+                namespace.as_str(),
+                id.as_str()
+            ],
+        )
+        .await?;
+    let mut grants = Vec::new();
+    while let Some(row) = rows.next().await? {
+        grants.push(row.text(0)?);
+    }
+    drop(rows);
+    for grant in grants {
+        revoke_grant_conn(conn, &grant, Some(revoked_by), now).await?;
+    }
+    Ok(())
+}
+
 pub async fn live_standing_grants_for_external_principal(
     db: &LocalDb,
     workspace_id: &str,
@@ -712,12 +757,8 @@ pub async fn live_standing_grants_for_external_principal(
         .query_all(
             format!(
                 "SELECT {GRANT_COLUMNS} FROM authority_grants
-                 WHERE workspace_id=?1 AND lifetime_kind='standing'
-                   AND json_extract(principal_json, '$.actor.kind')='external'
-                   AND json_extract(principal_json, '$.actor.provider')=?2
-                   AND json_extract(principal_json, '$.actor.namespace')=?3
-                   AND json_extract(principal_json, '$.actor.id')=?4
-                   AND {LIVE_GRANT} AND (expires_at IS NULL OR expires_at>?5)
+                 WHERE {EXTERNAL_STANDING_GRANT} AND {LIVE_GRANT}
+                   AND (expires_at IS NULL OR expires_at>?5)
                  ORDER BY created_at DESC, rowid DESC"
             ),
             (

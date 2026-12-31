@@ -520,6 +520,8 @@ pub struct AuthorityFacts {
     pub lease_operation: Option<LeaseOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_move: Option<QueueMovePreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_revoke: Option<Vec<ClientRevokePreview>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_config: Option<McpConfigFingerprint>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -808,10 +810,31 @@ pub struct QueueMoveImpact {
     pub entries: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientRevokePreview {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_ending: Option<String>,
+    pub remote: bool,
+    pub correspond: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_at: Option<i64>,
+}
+
 impl AuthorityRequest {
     pub fn is_queue_move(&self) -> bool {
         matches!(self.scope.place, AuthorityPlace::ExecutionQueue { .. })
             && self.facts.queue_move.is_some()
+    }
+
+    pub fn is_client_revoke(&self) -> bool {
+        matches!(self.scope.place, AuthorityPlace::WorkspaceSettings { .. })
+            && self.facts.client_revoke.is_some()
+    }
+
+    pub fn approves_once_only(&self) -> bool {
+        self.is_queue_move() || self.is_client_revoke()
     }
 
     pub fn new(scope: AuthorityScope, mutation: AuthorityMutation, summary: String) -> Self {
@@ -950,7 +973,7 @@ impl AuthorityRequest {
     }
 
     pub fn requires_act_binding(&self) -> bool {
-        self.is_queue_move()
+        self.approves_once_only()
             || matches!(
                 (&self.scope.place, self.scope.action),
                 (
@@ -1621,7 +1644,8 @@ impl AuthorityGrant {
         {
             return Err(GrantMismatch::Constraints);
         }
-        if (request.is_queue_move() && !matches!(self.lifetime, AuthorityLifetime::Once { .. }))
+        if (request.approves_once_only()
+            && !matches!(self.lifetime, AuthorityLifetime::Once { .. }))
             || !self.constraints.covers(request)
         {
             return Err(GrantMismatch::Constraints);

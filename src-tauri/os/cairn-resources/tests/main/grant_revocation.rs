@@ -282,22 +282,6 @@ async fn patch_client(
 }
 
 #[tokio::test]
-async fn no_caller_revokes_a_served_api_client_through_the_resource() {
-    let (temp, db) = common::migrated_db().await;
-    let db = Arc::new(db);
-    two_runs(&db).await;
-    let orch = common::orchestrator(&temp, db.clone());
-    let (client, grant) = client_with_remote_use(&db).await;
-
-    for caller in [Some("run-1"), None] {
-        patch_client(&orch, &client.id, caller, json!({"revoke": true})).await;
-    }
-    let after = clients::find(&db, &client.id).await.unwrap().unwrap();
-    assert_eq!(after.revoked_at, None, "the client is still live");
-    assert!(!revoked(&db, &grant).await, "its grant is still active");
-}
-
-#[tokio::test]
 async fn withdrawing_a_clients_remote_use_follows_the_holder_rule() {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);

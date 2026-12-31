@@ -711,14 +711,19 @@ const MODELS_CLIENT_ORIGIN: KeySpec = KeySpec::new(
 const MODELS_CLIENT_REVOKE: KeySpec = KeySpec::new(
     "revoke",
     KeyType::Bool,
-    "the operator's alone, and refused here for every caller: revoking cuts off the key and every grant bound to it, and a write here cannot prove it comes from the operator, who revokes a client at Settings → Grants → API clients in the Cairn desktop app",
+    "true cuts off the key and every grant bound to it, for good. A key minted for your own thread or issue, or for an issue under your thread, is revoked at once; any other asks the operator",
+);
+const MODELS_CLIENTS_REVOKE: KeySpec = KeySpec::new(
+    "revoke",
+    KeyType::Array(&KeyType::Str),
+    "client ids to revoke together, cutting off each key and every grant bound to it, for good. Keys minted for your own thread or issue, or for issues under your thread, are revoked at once; if any other is listed, the operator gets one card for the whole list, and declining it changes nothing. The reply gives each client's result",
 );
 
 pub(crate) const MODELS_CLIENTS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsClients,
     uri_template: "cairn://models/clients",
     name: "Served API clients",
-    description: "Who may call Cairn's served OpenAI-compatible API (/v1/models, chat, completions, responses, embeddings, and the System One decision route /v1/systemone, which takes TypeSafe's request unchanged and reaches Cairn's own deployments that decide over systemone, by the model's real name) from outside: each client's name, where its key came from, the last four characters of a key Cairn minted, whether it is live, whether it may use remote providers (the grant that allows it, or local-only), and when it last made a request. A key hash is never shown. Append {name} to mint a key, shown once; append {import:[...]} to keep existing keys by hash. Minting, importing and granting remote use ask the operator when an agent writes them. Requests are at cairn://models/usage?view=requests; the listener is the servedApi section of cairn://settings.",
+    description: "Who may call Cairn's served OpenAI-compatible API (/v1/models, chat, completions, responses, embeddings, and the System One decision route /v1/systemone, which takes TypeSafe's request unchanged and reaches Cairn's own deployments that decide over systemone, by the model's real name) from outside: each client's name, where its key came from, the last four characters of a key Cairn minted, whether it is live, whether it may use remote providers (the grant that allows it, or local-only), and when it last made a request. A key hash is never shown. Append {name} to mint a key, shown once; append {import:[...]} to keep existing keys by hash. Minting, importing and granting remote use ask the operator when an agent writes them. Patch {revoke:[ids]} to revoke several clients with at most one card. Requests are at cairn://models/usage?view=requests; the listener is the servedApi section of cairn://settings.",
     read_projections: NO_PROJECTIONS,
     related: &[RelatedSpec { label: "each client's requests", kind: ResourceKind::ModelsUsage, actions: false }],
     cross_actions: NO_CROSS_ACTIONS,
@@ -734,6 +739,17 @@ pub(crate) const MODELS_CLIENTS_CONTRACT: ResourceContract = ResourceContract {
             },
             example: r#"write({changes:[{target:"cairn://models/clients",mode:"append",payload:{name:"dig"}}]})"#,
         },
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[MODELS_CLIENTS_REVOKE],
+            optional: &[],
+            label: "revoke several clients at once",
+            authority: Authority::OperatorApproval {
+                when: ", which",
+                after: " (unless every key was minted for your own thread or issue, or an issue under your thread)",
+            },
+            example: r#"write({changes:[{target:"cairn://models/clients",mode:"patch",payload:{revoke:["CLIENT_ID","OTHER_CLIENT_ID"]}}]})"#,
+        },
     ],
 };
 
@@ -741,7 +757,7 @@ pub(crate) const MODELS_CLIENT_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsClient,
     uri_template: "cairn://models/clients/{id}",
     name: "Served API client",
-    description: "One outside client of the served API, by its immutable id: its name, key provenance and hint, whether it is live, its grants, and its recent requests. Patch {remote:true} to grant use of the workspace's OpenRouter account, or {correspond:true} to let it read Cairn and post messages as an enrolled outside agent (each asks the operator when an agent writes it). Its inbox, where replies to it land, is /messages beneath it. Withdrawing remote use revokes grants the client holds, and revoking the client cuts it off, so they are not an agent's to do: the operator revokes a client, and switches its correspondence, at Settings → Grants → API clients in the Cairn desktop app.",
+    description: "One outside client of the served API, by its immutable id: its name, key provenance and hint, whether it is live, its grants, and its recent requests. Patch {remote:true} to grant use of the workspace's OpenRouter account, or {correspond:true} to let it read Cairn and post messages as an enrolled outside agent (each asks the operator when an agent writes it). Its inbox, where replies to it land, is /messages beneath it. Patch {revoke:true} to cut it off: at once for a key minted for your own thread or issue, or an issue under your thread, and with the operator's approval for any other. Withdrawing remote use or correspondence alone revokes grants the client holds, so only the client may write it here; the operator switches them at Settings → Grants → API clients in the Cairn desktop app.",
     read_projections: NO_PROJECTIONS,
     related: &[
         RelatedSpec { label: "every served-API client", kind: ResourceKind::ModelsClients, actions: false },
@@ -752,10 +768,10 @@ pub(crate) const MODELS_CLIENT_CONTRACT: ResourceContract = ResourceContract {
         mode: ChangeMode::Patch,
         required: &[],
         optional: &[MODELS_CLIENT_REMOTE, MODELS_CLIENT_CORRESPOND, MODELS_CLIENT_REVOKE],
-        label: "grant remote use or correspondence",
+        label: "grant remote use or correspondence, or revoke the client",
         authority: Authority::OperatorApproval {
             when: ", which",
-            after: " (withdrawing either, and revoking the key, are refused to all but the client and the operator)",
+            after: " (revoking a key minted for your own thread or issue, or an issue under your thread, does not ask; withdrawing either grant is refused to all but the client and the operator)",
         },
         example: r#"write({changes:[{target:"cairn://models/clients/CLIENT_ID",mode:"patch",payload:{correspond:true}}]})"#,
     }],

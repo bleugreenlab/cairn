@@ -37,6 +37,7 @@ mod authority_protected_document;
 mod batch_relay_reconnect;
 mod call_shapes;
 mod callback_fixtures;
+mod client_revocation;
 mod coordinator_attention;
 #[path = "../../../cairn-core/tests/main/coordinator_attention_fixtures.rs"]
 mod coordinator_attention_fixtures;

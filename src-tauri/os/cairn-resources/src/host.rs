@@ -177,7 +177,7 @@ impl ResourcePort for ResourcesHost {
                 });
             }
             if let Some(request) =
-                crate::mutations::models_clients::models_client_authority(orch, item).await
+                crate::mutations::models_clients::models_client_authority(orch, request, item).await
             {
                 prepared.push(match request {
                     Ok(request) => Prepared::Authority(request),

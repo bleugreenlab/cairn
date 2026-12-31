@@ -14,7 +14,7 @@ use cairn_common::identity::{
     PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
 };
 use cairn_db::storage::authority::NewAuthorizationEvent;
-use cairn_db::storage::served_api::{self as store, ServedApiClient};
+use cairn_db::storage::served_api::{self as store, ClientMinter, ServedApiClient};
 use sha2::{Digest, Sha256};
 
 use crate::authorization::{self, WORKSPACE_ID};
@@ -162,8 +162,16 @@ fn insert_error(error: impl std::fmt::Display) -> String {
 }
 
 pub async fn mint(db: &LocalDb, name: &str) -> Result<(ServedApiClient, String), String> {
+    mint_for(db, name, None).await
+}
+
+async fn mint_for(
+    db: &LocalDb,
+    name: &str,
+    minter: Option<&ClientMinter>,
+) -> Result<(ServedApiClient, String), String> {
     let (client, key) = new_minted_client(validate_name(name)?, "minted");
-    store::insert_served_api_clients(db, vec![client.clone()])
+    store::insert_minted_client(db, &client, minter)
         .await
         .map_err(insert_error)?;
     Ok((client, key))
@@ -201,8 +209,9 @@ pub async fn mint_client(
     remote_account: Option<&str>,
     correspond: bool,
     provenance: AuthorityProvenance,
+    minter: Option<&ClientMinter>,
 ) -> Result<(ServedApiClient, String), String> {
-    let (client, key) = mint(db, name).await?;
+    let (client, key) = mint_for(db, name, minter).await?;
     crate::security::broker::backend::register_injected(API_ISSUER, &client.id, &key);
     if let Some(account) = remote_account {
         grant_remote(
@@ -250,6 +259,7 @@ pub async fn mint_as_operator(
             rationale: Some(format!("minted by {operator} at {OPERATOR_CLIENT_SURFACE}")),
             delegated_from: Vec::new(),
         },
+        None,
     )
     .await?;
     let last = last_requests(db).await?;
@@ -586,14 +596,28 @@ pub async fn import(
 }
 
 pub async fn revoke(db: &LocalDb, client: &ServedApiClient, by: &str) -> Result<bool, String> {
-    let revoked = store::revoke_served_api_client(db, &client.id, now_secs(), by)
-        .await
-        .map_err(|error| format!("could not revoke the client: {error}"))?;
-    if !revoked {
-        return Ok(false);
-    }
-    revoke_client_grants(db, client, by).await?;
-    Ok(true)
+    revoke_requested(db, client, by, None).await
+}
+
+pub async fn revoke_requested(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    by: &str,
+    requested_by: Option<PrincipalRef>,
+) -> Result<bool, String> {
+    store::revoke_served_api_client(
+        db,
+        store::ClientRevocation {
+            client_id: client.id.clone(),
+            workspace_id: WORKSPACE_ID.to_string(),
+            principal: principal(client),
+            revoked_at: now_secs(),
+            revoked_by: by.to_string(),
+            requested_by,
+        },
+    )
+    .await
+    .map_err(|error| format!("could not revoke the client: {error}"))
 }
 
 async fn revoke_client_grants(
@@ -743,7 +767,7 @@ pub async fn set_correspondence_as_operator(
         return Err(ClientRevokeRefusal::AlreadyRevoked);
     }
     if correspond {
-        grant_correspondence(
+        let granted = grant_correspondence(
             db,
             &client,
             AuthorityProvenance {
@@ -759,8 +783,18 @@ pub async fn set_correspondence_as_operator(
                 delegated_from: Vec::new(),
             },
         )
-        .await
-        .map_err(ClientRevokeRefusal::Storage)?;
+        .await;
+        if let Err(error) = granted {
+            let revoked = find(db, id)
+                .await
+                .map_err(ClientRevokeRefusal::Storage)?
+                .is_some_and(|client| client.revoked_at.is_some());
+            return Err(if revoked {
+                ClientRevokeRefusal::AlreadyRevoked
+            } else {
+                ClientRevokeRefusal::Storage(error)
+            });
+        }
     } else {
         withdraw_correspondence(db, &client, operator)
             .await
@@ -912,8 +946,9 @@ async fn grant_standing(
     {
         return Ok(existing);
     }
-    authorization::issue_grant(
+    authorization::issue_client_grant(
         db,
+        &client.id,
         authorization::GrantIssue {
             request: AuthorityRequest::new(scope, AuthorityMutation::Update, summary),
             principal: AuthorityPrincipal {
@@ -930,7 +965,13 @@ async fn grant_standing(
             constraints: AuthorityConstraintSet::default(),
         },
     )
-    .await
+    .await?
+    .ok_or_else(|| {
+        format!(
+            "client {} is revoked, so nothing was granted to it",
+            client.name
+        )
+    })
 }
 
 pub fn actor(db: Arc<LocalDb>, client: &ServedApiClient) -> authorization::AuthorityActor {
@@ -1195,24 +1236,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_revoke_of_a_client_no_longer_live_revokes_nothing() {
+    async fn a_revoked_client_takes_no_new_grant_and_is_revoked_once() {
         let db =
             Arc::new(cairn_core_base::storage::migrated_test_db("served-api-lost-race.db").await);
         let (dig, _) = mint(&db, "dig").await.unwrap();
         let stale = dig.clone();
-        store::revoke_served_api_client(&db, &dig.id, 1, "winner")
+        assert!(revoke(&db, &dig, "winner").await.unwrap());
+        assert!(
+            grant_remote(&db, &stale, "openrouter", "acc_or", provenance())
+                .await
+                .is_err()
+        );
+        assert!(grant_correspondence(&db, &stale, provenance())
             .await
-            .unwrap();
-        let grant = grant_remote(&db, &dig, "openrouter", "acc_or", provenance())
-            .await
-            .unwrap();
-
+            .is_err());
+        assert!(standing_grants(&db, &dig).await.unwrap().is_empty());
         assert!(!revoke(&db, &stale, "loser").await.unwrap());
-        let grant = authorization::get_grant(&db, &grant.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(grant.revoked_at, None, "the loser revoked nothing");
+        let dig = find(&db, &dig.id).await.unwrap().unwrap();
+        assert_eq!(dig.revoked_by.as_deref(), Some("winner"));
+    }
+
+    #[test]
+    fn a_grant_racing_a_revoke_never_outlives_the_client() {
+        let runtime = cairn_core_base::storage::race_runtime();
+        let db = runtime.block_on(cairn_core_base::storage::migrated_test_db(
+            "served-api-grant-race.db",
+        ));
+        for round in 0..20 {
+            let (client, _) = runtime
+                .block_on(mint(&db, &format!("dig-{round}")))
+                .unwrap();
+            let (rt, db, client) = (&runtime, &db, &client);
+            let revoked = cairn_core_base::storage::race_on_threads([true, false].map(|revokes| {
+                move || {
+                    if revokes {
+                        rt.block_on(revoke(db, client, "operator")).unwrap()
+                    } else {
+                        let _ = rt.block_on(grant_remote(
+                            db,
+                            client,
+                            "openrouter",
+                            "acc_or",
+                            provenance(),
+                        ));
+                        false
+                    }
+                }
+            }));
+            assert_eq!(revoked, [true, false], "round {round}");
+            assert!(
+                rt.block_on(standing_grants(db, client)).unwrap().is_empty(),
+                "round {round}"
+            );
+        }
     }
 
     #[tokio::test]

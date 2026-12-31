@@ -3518,7 +3518,7 @@ async fn mint_authority_grant(
     answer: &PermissionAnswer,
     resume: &PermissionResponseResume,
 ) -> Result<(), String> {
-    let lifetime = if detail.queue_move_ask || detail.authority.is_queue_move() {
+    let lifetime = if detail.queue_move_ask || detail.authority.approves_once_only() {
         AuthorityLifetimeKind::Once
     } else {
         answer.grant_lifetime()
@@ -3709,6 +3709,9 @@ pub async fn permission_verification_facts(
     let detail = authority.ok_or("The permission request does not mint an authority grant")?;
     if detail.queue_move_ask || detail.authority.is_queue_move() {
         return Err("A queue move can only be approved once".into());
+    }
+    if detail.authority.is_client_revoke() {
+        return Err("Revoking API clients can only be approved once".into());
     }
     let minted = if detail.minted.is_empty() {
         None

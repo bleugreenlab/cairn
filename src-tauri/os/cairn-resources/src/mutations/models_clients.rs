@@ -1,13 +1,18 @@
 use cairn_common::authorization::{
     ActDigest, AuthorityDecision, AuthorityGrant, AuthorityProvenance, AuthorityRequest,
+    ClientRevokePreview,
 };
+use cairn_common::identity::PrincipalRef;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
 
 use super::build_failure;
-use cairn_core::authorization::revoke::{check_holder, Revoker};
+use cairn_core::authorization::revoke::{check_holder, describe_principal, Revoker};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::orchestrator::served_api::clients::{self, remote_account, ImportedKey};
+use cairn_core::internal::orchestrator::served_api::clients::{
+    self, remote_account, ClientSummary, ImportedKey,
+};
+use cairn_core::internal::orchestrator::served_api::ownership;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 
@@ -31,27 +36,13 @@ pub(crate) enum ClientChange {
         correspond: bool,
     },
     Revoke {
-        id: String,
+        ids: Vec<String>,
     },
 }
 
 impl ClientChange {
     pub(crate) fn authority(&self) -> Option<AuthorityRequest> {
-        let widens = match self {
-            Self::Mint { .. } | Self::Import { .. } => true,
-            Self::SetRemote { remote, .. } => *remote,
-            Self::SetCorrespond { correspond, .. } => *correspond,
-            Self::Revoke { .. } => false,
-        };
-        if !widens {
-            return None;
-        }
-        let mut request = cairn_core::authorization::normalize::workspace_settings_write(
-            cairn_core::authorization::WORKSPACE_ID,
-            "servedApi",
-        )
-        .ok()?;
-        request.summary = match self {
+        let summary = match self {
             Self::Mint {
                 name,
                 remote,
@@ -69,14 +60,31 @@ impl ClientChange {
                 "import {} served-API client key(s) from {origin}",
                 keys.len()
             ),
-            Self::SetRemote { id, .. } => {
+            Self::SetRemote { id, remote: true } => {
                 format!("grant served-API client {id} use of remote providers")
             }
-            Self::SetCorrespond { id, .. } => format!(
+            Self::SetCorrespond {
+                id,
+                correspond: true,
+            } => format!(
                 "let served-API client {id} read Cairn and post messages as an enrolled outside agent"
             ),
-            Self::Revoke { .. } => unreachable!("a revoke crosses no boundary"),
+            Self::SetRemote { remote: false, .. }
+            | Self::SetCorrespond {
+                correspond: false, ..
+            }
+            | Self::Revoke { .. } => return None,
         };
+        self.request(summary)
+    }
+
+    fn request(&self, summary: String) -> Option<AuthorityRequest> {
+        let mut request = cairn_core::authorization::normalize::workspace_settings_write(
+            cairn_core::authorization::WORKSPACE_ID,
+            "servedApi",
+        )
+        .ok()?;
+        request.summary = summary;
         Some(request.with_act(self.act()))
     }
 
@@ -112,9 +120,9 @@ impl ClientChange {
                 encoder.field("id", id);
                 encoder.field("correspond", &correspond.to_string());
             }
-            Self::Revoke { id } => {
+            Self::Revoke { ids } => {
                 encoder.field("change", "revoke");
-                encoder.field("id", id);
+                encoder.sequence("ids", ids);
             }
         })
     }
@@ -142,13 +150,37 @@ pub(crate) fn parse_client_change(item: &ChangeItem) -> Option<Result<ClientChan
     let payload = item.payload.as_ref().unwrap_or(&empty);
     Some(match (resource, item.mode) {
         (CairnResource::ModelsClients, ChangeMode::Append) => parse_append(payload),
+        (CairnResource::ModelsClients, ChangeMode::Patch) => parse_revoke_list(payload),
         (CairnResource::ModelsClient { id }, ChangeMode::Patch) => parse_patch(id, payload),
         (CairnResource::ModelsClients | CairnResource::ModelsClient { .. }, _) => Err(
-            "cairn://models/clients takes append {name} or {import}; a client takes patch {remote}, {correspond} or {revoke}"
+            "cairn://models/clients takes append {name} or {import}, or patch {revoke:[ids]}; a client takes patch {remote}, {correspond} or {revoke:true}"
                 .to_string(),
         ),
         _ => return None,
     })
+}
+
+fn parse_revoke_list(payload: &Value) -> Result<ClientChange, String> {
+    const SHAPE: &str = "payload.revoke must list client ids, as in {revoke:[\"cli_a\",\"cli_b\"]}; ids are at cairn://models/clients";
+    let entries = payload
+        .get("revoke")
+        .and_then(Value::as_array)
+        .filter(|entries| !entries.is_empty())
+        .ok_or(SHAPE)?;
+    let mut ids = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .ok_or(SHAPE)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.sort();
+    ids.dedup();
+    Ok(ClientChange::Revoke { ids })
 }
 
 fn parse_patch(id: String, payload: &Value) -> Result<ClientChange, String> {
@@ -158,7 +190,7 @@ fn parse_patch(id: String, payload: &Value) -> Result<ClientChange, String> {
         flag(payload, "remote")?,
         flag(payload, "correspond")?,
     ) {
-        (true, None, None) => Ok(ClientChange::Revoke { id }),
+        (true, None, None) => Ok(ClientChange::Revoke { ids: vec![id] }),
         (false, Some(remote), None) => Ok(ClientChange::SetRemote { id, remote }),
         (false, None, Some(correspond)) => Ok(ClientChange::SetCorrespond { id, correspond }),
         (false, None, None) => {
@@ -208,14 +240,196 @@ fn parse_append(payload: &Value) -> Result<ClientChange, String> {
 
 pub(crate) async fn models_client_authority(
     orch: &Orchestrator,
+    request: &McpCallbackRequest,
     item: &ChangeItem,
 ) -> Option<Result<AuthorityRequest, String>> {
     let change = match parse_client_change(item)? {
         Ok(change) => change,
         Err(error) => return Some(Err(error)),
     };
+    if let ClientChange::Revoke { ids } = &change {
+        return revoke_authority(orch, request, &change, ids)
+            .await
+            .transpose();
+    }
     let authority = change.authority()?;
     Some(widening_refusal(orch, &change).await.map(|()| authority))
+}
+
+async fn revoke_authority(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    change: &ClientChange,
+    ids: &[String],
+) -> Result<Option<AuthorityRequest>, String> {
+    let live = live_named_clients(orch, ids).await?;
+    if !needs_approval(orch, request, &live).await? {
+        return Ok(None);
+    }
+    revoke_request(change, live).map(Some)
+}
+
+async fn live_named_clients(
+    orch: &Orchestrator,
+    ids: &[String],
+) -> Result<Vec<ClientSummary>, String> {
+    let mut clients = named_clients(orch, ids).await?;
+    clients.retain(|client| client.revoked_at.is_none());
+    Ok(clients)
+}
+
+async fn needs_approval(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    live: &[ClientSummary],
+) -> Result<bool, String> {
+    let ids: Vec<&str> = live.iter().map(|client| client.id.as_str()).collect();
+    Ok(!ids.is_empty() && !ownership::caller_owns_all(orch, request, &ids).await?)
+}
+
+fn revoke_request(
+    change: &ClientChange,
+    live: Vec<ClientSummary>,
+) -> Result<AuthorityRequest, String> {
+    let named = live
+        .iter()
+        .map(|client| match &client.key_hint {
+            Some(ending) => format!("{} (key ending {ending})", client.name),
+            None => format!("{} (imported key)", client.name),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut authority = change
+        .request(format!("revoke the API key of {named}"))
+        .ok_or("the served-API settings boundary could not be named")?;
+    authority.facts.client_revoke = Some(
+        live.into_iter()
+            .map(|client| ClientRevokePreview {
+                id: client.id,
+                name: client.name,
+                key_ending: client.key_hint,
+                remote: !client.remote.is_empty(),
+                correspond: client.correspond,
+                last_request_at: client.last_request_at,
+            })
+            .collect(),
+    );
+    Ok(authority)
+}
+
+async fn named_clients(orch: &Orchestrator, ids: &[String]) -> Result<Vec<ClientSummary>, String> {
+    let clients: Vec<_> = clients::summaries(&orch.db.local)
+        .await?
+        .into_iter()
+        .filter(|client| ids.contains(&client.id))
+        .collect();
+    let unknown: Vec<&str> = ids
+        .iter()
+        .filter(|id| !clients.iter().any(|client| client.id == **id))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "no served-API client {}; clients are listed at cairn://models/clients. Nothing was revoked.",
+            unknown.join(", ")
+        ));
+    }
+    Ok(clients)
+}
+
+async fn authorized_grant(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    authority: &AuthorityRequest,
+) -> Result<Option<AuthorityGrant>, String> {
+    let Some(actor) = cairn_core::authorization::resolve_actor(orch, request).await else {
+        return Err(format!(
+            "Denied: only an authenticated run can be authorized to {}.",
+            authority.summary
+        ));
+    };
+    match cairn_core::authorization::authorize(&actor, authority).await? {
+        AuthorityDecision::ApprovalRequired(reason) | AuthorityDecision::Forbidden(reason) => Err(
+            cairn_core::authorization::refusal_message(authority, reason),
+        ),
+        AuthorityDecision::AllowedByGrant { grant_id, .. } => {
+            cairn_core::authorization::get_grant(&orch.db.local, &grant_id).await
+        }
+        AuthorityDecision::Direct => Ok(None),
+    }
+}
+
+fn approver_label(approver: &PrincipalRef) -> String {
+    match approver {
+        PrincipalRef::Machine { .. } => {
+            format!("the operator at {}", describe_principal(approver))
+        }
+        _ => describe_principal(approver),
+    }
+}
+
+async fn revoke_clients(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    change: &ClientChange,
+    ids: &[String],
+) -> Result<String, String> {
+    let live = live_named_clients(orch, ids).await?;
+    let needs_approval = needs_approval(orch, request, &live).await?;
+    let authority = revoke_request(change, live)?;
+    // WHY: an accepted card is spent even if the clients that needed it were revoked meanwhile,
+    // or the operator's decision would be recorded as the agent's own.
+    let held = match cairn_core::authorization::resolve_actor(orch, request).await {
+        Some(actor) => cairn_core::authorization::spend_held_approval(&actor, &authority).await?,
+        None => None,
+    };
+    let approval = match held {
+        None if needs_approval => authorized_grant(orch, request, &authority).await?,
+        held => held,
+    };
+    let (by, requested_by): (String, Option<PrincipalRef>) = match approval {
+        None if needs_approval => {
+            return Err("no approval covers this revoke, so nothing was revoked".into())
+        }
+        None => (Revoker::resolve(orch, request).await.label(), None),
+        Some(grant) => {
+            let approver = grant
+                .provenance
+                .decision_actor
+                .ok_or("the approval does not name who gave it, so nothing was revoked")?;
+            let requester = cairn_core::authorization::mutation_principal(orch, request).await?;
+            (approver_label(&approver), Some(requester))
+        }
+    };
+    let db = &orch.db.local;
+    let mut lines = Vec::new();
+    let mut settled = 0;
+    for id in ids {
+        let outcome = match clients::find(db, id).await {
+            Ok(Some(client)) => clients::revoke_requested(db, &client, &by, requested_by.clone())
+                .await
+                .map(|revoked| (client.name, revoked)),
+            Ok(None) => Err("no such client".to_string()),
+            Err(error) => Err(error),
+        };
+        lines.push(match outcome {
+            Ok((name, revoked)) => {
+                settled += 1;
+                let state = if revoked {
+                    "revoked; its key and grants no longer work"
+                } else {
+                    "was already revoked"
+                };
+                format!("- {name} ({id}): {state}")
+            }
+            Err(error) => format!("- {id}: not revoked: {error}"),
+        });
+    }
+    let report = lines.join("\n");
+    if settled == 0 {
+        return Err(report);
+    }
+    Ok(report)
 }
 
 async fn widening_refusal(orch: &Orchestrator, change: &ClientChange) -> Result<(), String> {
@@ -277,8 +491,26 @@ pub(super) async fn dispatch(
     };
     let fail = |error: String| build_failure(index, item, error);
     let change = change.map_err(fail)?;
-    if let ClientChange::Revoke { id } = &change {
-        return Err(fail(revoke_refusal(id)));
+    if let ClientChange::Revoke { ids } = &change {
+        if dry_run {
+            return match revoke_authority(orch, request, &change, ids)
+                .await
+                .map_err(fail)?
+            {
+                Some(authority) => Ok(Some(format!(
+                    "Would {} once the operator approves",
+                    authority.summary
+                ))),
+                None => Ok(Some(format!(
+                    "Would revoke {} without a card",
+                    ids.join(", ")
+                ))),
+            };
+        }
+        return revoke_clients(orch, request, &change, ids)
+            .await
+            .map(Some)
+            .map_err(fail);
     }
     if dry_run {
         match &change {
@@ -307,22 +539,9 @@ pub(super) async fn dispatch(
         }));
     }
     if let Some(authority) = change.authority() {
-        let Some(actor) = cairn_core::authorization::resolve_actor(orch, request).await else {
-            return Err(fail(format!(
-                "Denied: only an authenticated run can be authorized to {}.",
-                authority.summary
-            )));
-        };
-        let decision = cairn_core::authorization::authorize(&actor, &authority)
+        authorized_grant(orch, request, &authority)
             .await
             .map_err(fail)?;
-        if let AuthorityDecision::ApprovalRequired(reason) | AuthorityDecision::Forbidden(reason) =
-            decision
-        {
-            return Err(fail(cairn_core::authorization::refusal_message(
-                &authority, reason,
-            )));
-        }
     }
     let db = &orch.db.local;
     let summary = match change {
@@ -336,12 +555,14 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
+            let minter = ownership::minter(orch, request).await.map_err(fail)?;
             let (client, key) = clients::mint_client(
                 db,
                 &name,
                 account.as_deref(),
                 correspond,
                 provenance(request),
+                minter.as_ref(),
             )
             .await
             .map_err(fail)?;
@@ -470,18 +691,11 @@ pub(super) async fn dispatch(
                 grants.len()
             )
         }
-        ClientChange::Revoke { id } => return Err(fail(revoke_refusal(&id))),
+        revoke @ ClientChange::Revoke { .. } => {
+            return Err(fail(format!("{revoke:?} is settled before this point")))
+        }
     };
     Ok(Some(summary))
-}
-
-fn revoke_refusal(id: &str) -> String {
-    format!(
-        "Refused: revoking served-API client '{id}' cuts off its key and revokes the grants it \
-         holds, so only the operator may do it, at {}. A write to cairn://models/clients cannot \
-         prove it comes from the operator.",
-        clients::OPERATOR_CLIENT_SURFACE
-    )
 }
 
 const CONNECT_HINT: &str =
@@ -554,6 +768,17 @@ mod tests {
         }
     }
 
+    async fn authority_of(
+        orch: &Orchestrator,
+        item: &ChangeItem,
+    ) -> Option<Result<AuthorityRequest, String>> {
+        let request = serde_json::from_value(serde_json::json!({
+            "cwd": "/tmp", "tool": "write", "payload": {}
+        }))
+        .unwrap();
+        models_client_authority(orch, &request, item).await
+    }
+
     const HASH: &str = "ab";
 
     fn key_hash() -> String {
@@ -568,10 +793,7 @@ mod tests {
             ChangeMode::Append,
             serde_json::json!({"name": "dig"}),
         );
-        let authority = models_client_authority(&orch, &mint)
-            .await
-            .unwrap()
-            .unwrap();
+        let authority = authority_of(&orch, &mint).await.unwrap().unwrap();
         assert_eq!(
             authority.scope.shorthand(),
             "workspace/default/settings/servedApi:write"
@@ -581,19 +803,13 @@ mod tests {
             ChangeMode::Append,
             serde_json::json!({"import": [{"name": "sitrep", "keyHash": key_hash()}]}),
         );
-        assert!(models_client_authority(&orch, &import)
-            .await
-            .unwrap()
-            .is_ok());
+        assert!(authority_of(&orch, &import).await.unwrap().is_ok());
         let correspond = item(
             "cairn://models/clients",
             ChangeMode::Append,
             serde_json::json!({"name": "dig", "correspond": true}),
         );
-        let authority = models_client_authority(&orch, &correspond)
-            .await
-            .unwrap()
-            .unwrap();
+        let authority = authority_of(&orch, &correspond).await.unwrap().unwrap();
         assert_eq!(
             authority.scope.shorthand(),
             "workspace/default/settings/servedApi:write"
@@ -602,23 +818,22 @@ mod tests {
         for narrowing in [
             serde_json::json!({"remote": false}),
             serde_json::json!({"correspond": false}),
-            serde_json::json!({"revoke": true}),
         ] {
             let change = item("cairn://models/clients/cli_1", ChangeMode::Patch, narrowing);
-            assert!(models_client_authority(&orch, &change).await.is_none());
+            assert!(authority_of(&orch, &change).await.is_none());
         }
         let bad = item(
             "cairn://models/clients",
             ChangeMode::Append,
             serde_json::json!({}),
         );
-        assert!(models_client_authority(&orch, &bad).await.unwrap().is_err());
+        assert!(authority_of(&orch, &bad).await.unwrap().is_err());
         let unrelated = item(
             "cairn://models/sessions/s1",
             ChangeMode::Patch,
             serde_json::json!({"action": "stop"}),
         );
-        assert!(models_client_authority(&orch, &unrelated).await.is_none());
+        assert!(authority_of(&orch, &unrelated).await.is_none());
     }
 
     #[tokio::test]
@@ -670,9 +885,21 @@ mod tests {
                 serde_json::json!({"correspond": true, "remote": true}),
                 "one of revoke, remote or correspond",
             ),
+            (
+                "cairn://models/clients/cli_1",
+                ChangeMode::Patch,
+                serde_json::json!({"revoke": true}),
+                "no served-API client cli_1",
+            ),
+            (
+                "cairn://models/clients",
+                ChangeMode::Patch,
+                serde_json::json!({"revoke": true}),
+                "must list client ids",
+            ),
         ];
         for (target, mode, payload, says) in cases {
-            let error = models_client_authority(&orch, &item(target, mode, payload.clone()))
+            let error = authority_of(&orch, &item(target, mode, payload.clone()))
                 .await
                 .expect("a widening change")
                 .expect_err("refused before any card");

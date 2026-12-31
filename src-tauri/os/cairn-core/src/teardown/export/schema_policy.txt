@@ -339,7 +339,7 @@ security_key_effect_claims ceremony_id:0o act:0o key_id:0o algorithm:0o protocol
 security_key_events id:0v key_id:0v act:0v principal_json:0p appearance_json:0a at_ms:0v
 security_key_proofs ceremony_id:0o attempt_id:0o authorization_event_id:0o key_id:0o algorithm:0o protocol:0o user_verified:0o sign_count:0o coverage_json:0o client_data_hash:0o authenticator_data:0o signature:0o pq_signature:0o verified_at_ms:0o
 security_keys id:0o kind:0o installation_id:0o credential_scope:0o label:0o credential_id:0o public_key_cose:0o public_key_mldsa65:0o algorithm:0o rp_id:0o sign_count:0o attestation_format:0o aaguid:0o attestation_chain_sha256:0o state:0o created_at_ms:0o activated_at_ms:0o revoked_at_ms:0o last_used_at_ms:0o
-served_api_clients id:0o workspace_id:0o name:0o key_hash:0s key_hint:0o source:0o created_at:0o revoked_at:0o revoked_by:0o enrollment_agent:0o enrollment_provenance_json:0o
+served_api_clients id:0o workspace_id:0o name:0o key_hash:0s key_hint:0o source:0o created_at:0o revoked_at:0o revoked_by:0o enrollment_agent:0o enrollment_provenance_json:0o minted_for_thread_id:0o minted_for_issue_id:0o minter_principal_json:0o revoke_requested_by_json:0o
 service_log id:0o project_id:0o service:0o generation:0o kind:0o text:0o detail_json:0o created_at:0o owner_thread:0o
 service_schedules project_id:0o owner_thread:0o service:0o entry_key:0o method:0o args_json:0o every_ms:0o anchor_at:0o last_fired_occurrence_at:0o last_run_at:0o last_status:0o last_error:0o consecutive_failures:0o created_at:0o updated_at:0o notice_window:0o
 session_positions session_id:0o embedding:0o model:0o dims:0o updated_at:0o

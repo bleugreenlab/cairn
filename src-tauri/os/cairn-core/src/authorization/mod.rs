@@ -627,6 +627,19 @@ pub async fn authorize_recorded(
     Ok((decision, event_id))
 }
 
+pub async fn spend_held_approval(
+    actor: &AuthorityActor,
+    request: &AuthorityRequest,
+) -> Result<Option<AuthorityGrant>, String> {
+    let decision = adjudicate(actor, request, true).await?;
+    let AuthorityDecision::AllowedByGrant { grant_id, .. } = &decision else {
+        return Ok(None);
+    };
+    let grant = get_grant(&actor.db, grant_id).await?;
+    journal(actor, request, &decision).await;
+    Ok(grant)
+}
+
 pub async fn spend_one_unused_approval(
     actor: &AuthorityActor,
     scope: &cairn_common::authorization::AuthorityScope,
@@ -779,6 +792,18 @@ pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGra
     let grant = build_grant(issue)?;
     persist_grant(db, &grant).await?;
     Ok(grant)
+}
+
+pub(crate) async fn issue_client_grant(
+    db: &LocalDb,
+    client_id: &str,
+    issue: GrantIssue,
+) -> Result<Option<AuthorityGrant>, String> {
+    let grant = build_grant(issue)?;
+    let issued = cairn_db::storage::served_api::insert_live_client_grant(db, client_id, &grant)
+        .await
+        .map_err(|e| format!("could not record authority grant: {e}"))?;
+    Ok(issued.then_some(grant))
 }
 
 pub(crate) async fn spend_queue_move_approval(

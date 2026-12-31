@@ -158,6 +158,33 @@ fn deny_change(
     .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"))
 }
 
+fn separate_client_revokes(requests: &[(usize, AuthorityRequest)]) -> Option<(usize, String)> {
+    let revokes: Vec<_> = requests
+        .iter()
+        .filter(|(_, request)| request.is_client_revoke())
+        .collect();
+    let [_, (second, _), ..] = revokes.as_slice() else {
+        return None;
+    };
+    let mut ids: Vec<&str> = revokes
+        .iter()
+        .filter_map(|(_, request)| request.facts.client_revoke.as_ref())
+        .flatten()
+        .map(|client| client.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Some((
+        *second,
+        format!(
+            "Not asked: these revokes need the operator's approval, and separate changes would \
+             show him a card each. Send them as one change, which shows one card: \
+             write({{changes:[{{target:\"cairn://models/clients\",mode:\"patch\",payload:{{revoke:{}}}}}]}})",
+            serde_json::json!(ids)
+        ),
+    ))
+}
+
 fn atomic_stop_report(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
     applied: Vec<AppliedChange>,
@@ -1868,6 +1895,9 @@ async fn handle_write_attempt(
             };
             let deny =
                 |index: usize, msg: String| -> String { deny_change(&payload.changes, index, msg) };
+            if let Some((index, message)) = separate_client_revokes(&authority_requests) {
+                return deny(index, message);
+            }
             if let Some(origin) = request.row_write_origin() {
                 let index = authority_requests[0].0;
                 return deny(

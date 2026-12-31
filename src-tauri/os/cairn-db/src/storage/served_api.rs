@@ -1,5 +1,6 @@
-use super::{DbResult, LocalDb, RowExt};
+use super::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::params;
+use cairn_common::identity::PrincipalRef;
 
 pub const MODEL_REQUEST_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
@@ -14,6 +15,36 @@ pub struct ServedApiClient {
     pub created_at: i64,
     pub revoked_at: Option<i64>,
     pub revoked_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MintedFor {
+    Thread(String),
+    Issue(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientMinter {
+    pub minted_for: MintedFor,
+    pub principal: PrincipalRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientRevocation {
+    pub client_id: String,
+    pub workspace_id: String,
+    pub principal: PrincipalRef,
+    pub revoked_at: i64,
+    pub revoked_by: String,
+    pub requested_by: Option<PrincipalRef>,
+}
+
+fn principal_json(principal: &PrincipalRef) -> DbResult<String> {
+    serde_json::to_string(principal).map_err(|error| DbError::Row(error.to_string()))
+}
+
+fn principal_from_json(json: &str) -> DbResult<PrincipalRef> {
+    serde_json::from_str(json).map_err(|error| DbError::Row(error.to_string()))
 }
 
 const CLIENT_COLUMNS: &str =
@@ -63,6 +94,71 @@ pub async fn insert_served_api_clients(
         })
     })
     .await
+}
+
+pub async fn insert_minted_client(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    minter: Option<&ClientMinter>,
+) -> DbResult<()> {
+    let Some(minter) = minter else {
+        return insert_served_api_clients(db, vec![client.clone()]).await;
+    };
+    let (thread, issue) = match &minter.minted_for {
+        MintedFor::Thread(id) => (Some(id.clone()), None),
+        MintedFor::Issue(id) => (None, Some(id.clone())),
+    };
+    db.execute(
+        format!(
+            "INSERT INTO served_api_clients ({CLIENT_COLUMNS},minted_for_thread_id,minted_for_issue_id,minter_principal_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"
+        ),
+        params![
+            client.id.clone(), client.workspace_id.clone(), client.name.clone(),
+            client.key_hash.clone(), client.key_hint.clone(), client.source.clone(),
+            client.created_at, client.revoked_at, client.revoked_by.clone(),
+            thread, issue, principal_json(&minter.principal)?
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn client_minter(db: &LocalDb, id: &str) -> DbResult<Option<ClientMinter>> {
+    let stored = db
+        .query_all(
+            "SELECT minted_for_thread_id,minted_for_issue_id,minter_principal_json
+               FROM served_api_clients WHERE id = ?1",
+            (id.to_string(),),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await?;
+    let Some((thread, issue, Some(principal))) = stored.into_iter().next() else {
+        return Ok(None);
+    };
+    let minted_for = match (thread, issue) {
+        (Some(thread), None) => MintedFor::Thread(thread),
+        (None, Some(issue)) => MintedFor::Issue(issue),
+        _ => return Ok(None),
+    };
+    Ok(Some(ClientMinter {
+        minted_for,
+        principal: principal_from_json(&principal)?,
+    }))
+}
+
+pub async fn client_revoke_requester(db: &LocalDb, id: &str) -> DbResult<Option<PrincipalRef>> {
+    db.query_all(
+        "SELECT revoke_requested_by_json FROM served_api_clients WHERE id = ?1",
+        (id.to_string(),),
+        |row| row.opt_text(0),
+    )
+    .await?
+    .into_iter()
+    .next()
+    .flatten()
+    .map(|json| principal_from_json(&json))
+    .transpose()
 }
 
 pub async fn insert_local_enrollment(
@@ -196,19 +292,71 @@ pub async fn find_served_api_client_by_hash(
         .next())
 }
 
+pub async fn insert_live_client_grant(
+    db: &LocalDb,
+    client_id: &str,
+    grant: &cairn_common::authorization::AuthorityGrant,
+) -> DbResult<bool> {
+    let (client_id, grant) = (client_id.to_string(), grant.clone());
+    db.write(move |conn| {
+        let (client_id, grant) = (client_id.clone(), grant.clone());
+        Box::pin(async move {
+            // WHY: writing the client's row makes this collide with a concurrent revoke; a read would not.
+            let live = conn
+                .execute(
+                    "UPDATE served_api_clients SET name = name WHERE id = ?1 AND revoked_at IS NULL",
+                    params![client_id.as_str()],
+                )
+                .await?
+                > 0;
+            if live {
+                super::authority::insert_grant_conn(conn, &grant).await?;
+            }
+            Ok(live)
+        })
+    })
+    .await
+}
+
 pub async fn revoke_served_api_client(
     db: &LocalDb,
-    id: &str,
-    revoked_at: i64,
-    revoked_by: &str,
+    revocation: ClientRevocation,
 ) -> DbResult<bool> {
-    let changed = db
-        .execute(
-            "UPDATE served_api_clients SET revoked_at = ?2, revoked_by = ?3 WHERE id = ?1 AND revoked_at IS NULL",
-            params![id, revoked_at, revoked_by],
-        )
-        .await?;
-    Ok(changed > 0)
+    let requested_by = revocation
+        .requested_by
+        .as_ref()
+        .map(principal_json)
+        .transpose()?;
+    db.write(move |conn| {
+        let (revocation, requested_by) = (revocation.clone(), requested_by.clone());
+        Box::pin(async move {
+            let changed = conn
+                .execute(
+                    "UPDATE served_api_clients
+                        SET revoked_at = ?2, revoked_by = ?3, revoke_requested_by_json = ?4
+                      WHERE id = ?1 AND revoked_at IS NULL",
+                    params![
+                        revocation.client_id.as_str(),
+                        revocation.revoked_at,
+                        revocation.revoked_by.as_str(),
+                        requested_by
+                    ],
+                )
+                .await?;
+            if changed > 0 {
+                super::authority::revoke_external_standing_grants_conn(
+                    conn,
+                    &revocation.workspace_id,
+                    &revocation.principal,
+                    &revocation.revoked_by,
+                    revocation.revoked_at,
+                )
+                .await?;
+            }
+            Ok(changed > 0)
+        })
+    })
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -372,6 +520,21 @@ mod tests {
         }
     }
 
+    fn revocation(id: &str, revoked_at: i64) -> ClientRevocation {
+        ClientRevocation {
+            client_id: id.into(),
+            workspace_id: "default".into(),
+            principal: PrincipalRef::External {
+                provider: "cairn-api".into(),
+                namespace: "default".into(),
+                id: id.into(),
+            },
+            revoked_at,
+            revoked_by: "operator".into(),
+            requested_by: None,
+        }
+    }
+
     #[tokio::test]
     async fn clients_insert_whole_list_and_revoke() {
         let db = super::super::migrated_test_db("served-api-clients.db").await;
@@ -397,10 +560,10 @@ mod tests {
             listed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             ["cli_a", "cli_b"]
         );
-        assert!(revoke_served_api_client(&db, "cli_a", 5, "operator")
+        assert!(revoke_served_api_client(&db, revocation("cli_a", 5))
             .await
             .unwrap());
-        assert!(!revoke_served_api_client(&db, "cli_a", 6, "operator")
+        assert!(!revoke_served_api_client(&db, revocation("cli_a", 6))
             .await
             .unwrap());
         insert_served_api_clients(&db, vec![client("cli_f", "dig", 'f')])
@@ -439,7 +602,7 @@ mod tests {
                 .unwrap(),
             vec![winner.clone()]
         );
-        assert!(revoke_served_api_client(&db, &winner.id, 4, "operator")
+        assert!(revoke_served_api_client(&db, revocation(&winner.id, 4))
             .await
             .unwrap());
         insert_local_enrollment(&db, &loser, "claude", &provenance)

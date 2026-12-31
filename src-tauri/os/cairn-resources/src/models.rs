@@ -2135,6 +2135,7 @@ pub(crate) async fn render_clients(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     one: Option<&str>,
 ) -> Result<String, String> {
+    use cairn_core::authorization::revoke::describe_principal;
     use cairn_core::internal::orchestrator::served_api::{clients, listener_status};
     let db = &orch.db.local;
     let all = match clients::list(db).await {
@@ -2178,9 +2179,19 @@ pub(crate) async fn render_clients(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let requested = cairn_db::storage::served_api::client_revoke_requester(db, &client.id)
+            .await
+            .map_err(|error| format!("Served-API clients are unavailable: {error}"))?
+            .map(|agent| format!(", requested by {}", describe_principal(&agent)))
+            .unwrap_or_default();
+        let minted_by = cairn_db::storage::served_api::client_minter(db, &client.id)
+            .await
+            .map_err(|error| format!("Served-API clients are unavailable: {error}"))?
+            .map(|minter| format!(" by {}", describe_principal(&minter.principal)))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "{}## {} — `{}`\n\n- state: {}\n- key: {}{}\n- remote: {}\n- last request: {}\n- created: {}\n",
+            "{}## {} — `{}`\n\n- state: {}{}\n- key: {}{}\n- remote: {}\n- last request: {}\n- created: {}{}\n",
             if one.is_some() { "#" } else { "" },
             client.name,
             client.id,
@@ -2188,6 +2199,7 @@ pub(crate) async fn render_clients(
                 Some(at) => format!("revoked {} by {}", when(at), client.revoked_by.as_deref().unwrap_or("?")),
                 None => "live".to_string(),
             },
+            requested,
             client.source,
             client
                 .key_hint
@@ -2200,6 +2212,7 @@ pub(crate) async fn render_clients(
                 .map(|ms| when(ms / 1000))
                 .unwrap_or_else(|| "never".to_string()),
             when(client.created_at),
+            minted_by,
         );
     }
     Ok(out)
