@@ -1316,7 +1316,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-checks -p cairn-fleet -p cairn-mcp -p cairn-pr -p cairn-publications -p cairn-upstream --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-mcp/test-utils,cairn-pr/test-utils,cairn-publications/test-utils,cairn-upstream/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-checks -p cairn-fleet -p cairn-inference-host -p cairn-mcp -p cairn-pr -p cairn-publications -p cairn-upstream --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-inference-host/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils,cairn-publications/test-utils,cairn-upstream/test-utils
     executor:
       os: macos
       requiredToolchains:
@@ -1332,6 +1332,7 @@ checks:
     - rust:cairn-core-base
     - rust:cairn-checks
     - rust:cairn-fleet
+    - rust:cairn-inference-host
     - rust:cairn-mcp
     - rust:cairn-pr
     - rust:cairn-publications

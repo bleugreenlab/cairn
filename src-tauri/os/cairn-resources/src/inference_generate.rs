@@ -1,3 +1,5 @@
+use cairn_core::internal::orchestrator::inference_records;
+use cairn_core::internal::orchestrator::inference_records::StatedHardware;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -11,13 +13,13 @@ use serde::Serialize;
 
 use cairn_core::internal::fleet::{build_presence, BuildPresence};
 use cairn_core::internal::orchestrator::inference::load_inventory;
-use cairn_core::internal::orchestrator::inference_generate::{
-    self as generate, FitAnswer, GenerationView, PoolFacts, StatedHardware,
-};
-use cairn_core::internal::orchestrator::inference_models::Web;
-use cairn_core::internal::orchestrator::inference_wording::startup_phrase;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_inference_host::inference_generate::{
+    self as generate, FitAnswer, GenerationView, PoolFacts,
+};
+use cairn_inference_host::inference_models::Web;
+use cairn_inference_host::inference_wording::startup_phrase;
 
 fn reject(uri: &str, params: &[QueryParam], allowed: &[&str]) -> Option<String> {
     let unknown = params.iter().find(|p| !allowed.contains(&p.key.as_str()))?;
@@ -69,7 +71,7 @@ async fn stated(
 ) -> Result<BTreeMap<String, StatedHardware>, String> {
     match find_query_value(params, "generation") {
         None => Ok(BTreeMap::new()),
-        Some(id) => Ok(generate::get_generation(&orch.db.local, id)
+        Some(id) => Ok(inference_records::get_generation(&orch.db.local, id)
             .await?
             .ok_or_else(|| format!("there is no generation {id}"))?
             .hardware),
@@ -649,7 +651,7 @@ pub(crate) async fn render_generation(
         Ok(as_data) => as_data,
         Err(error) => return Err(error),
     };
-    let row = match generate::get_generation(&orch.db.local, id).await {
+    let row = match inference_records::get_generation(&orch.db.local, id).await {
         Ok(Some(row)) => row,
         Ok(None) => return Err(format!("there is no generation {id}")),
         Err(error) => return Err(error),

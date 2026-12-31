@@ -1,3 +1,4 @@
+use crate::orchestrator::inference_records;
 use cairn_attention::wakes::GateOwner;
 use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityPlace, AuthorityPrincipal, AuthorityScope,
@@ -333,8 +334,7 @@ pub(crate) async fn confirm_artifact(
     vouched: Option<&str>,
     appearance: Option<&AppearanceSnapshot>,
 ) -> Result<crate::models::Artifact, ConfirmError> {
-    use crate::orchestrator::inference_generate::profile;
-    let _turn = profile::profile_turn().await;
+    let _turn = inference_records::profile_turn().await;
     if appearance.is_some()
         && !gated_head(db, job_id)
             .await?
@@ -344,7 +344,7 @@ pub(crate) async fn confirm_artifact(
             "The displayed artifact no longer awaits confirmation".into(),
         ));
     }
-    let saved = profile::before_confirm(orch, db, job_id).await?;
+    let saved = orch.inference().before_confirm(orch, db, job_id).await?;
     let job_id_owned = job_id.to_string();
     let expected = match (saved.as_ref().map(|saved| saved.artifact_id.clone()), vouched) {
         (Some(saved), Some(vouched)) if saved != vouched => {
@@ -420,7 +420,7 @@ pub(crate) async fn confirm_artifact(
         }
     }
     if let Some(saved) = &saved {
-        profile::after_confirm(orch, saved).await;
+        orch.inference().after_confirm(orch, saved).await;
     }
     Ok(artifact)
 }

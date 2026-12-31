@@ -1,9 +1,9 @@
 use cairn_core::internal::fleet::models;
 use cairn_core::internal::fleet::models::requests::RequestState;
 use cairn_core::internal::orchestrator::inference::now_ms;
-use cairn_core::internal::orchestrator::inference_run::*;
 use cairn_fleet::pools::PoolKey;
 use cairn_inference::DeploymentId;
+use cairn_inference_host::inference_run::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {

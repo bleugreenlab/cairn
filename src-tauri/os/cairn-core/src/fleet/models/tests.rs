@@ -16,9 +16,9 @@ pub(crate) async fn seed_catalog_placement(orch: &crate::orchestrator::Orchestra
 fn a_trial_resident_stays_reserved_after_its_admission_is_withdrawn() {
     use super::requests::choose_deployment;
     use super::rules::{catalog as catalog_of, Resident};
-    use crate::orchestrator::inference_generate::promotion::Gate;
-    use crate::orchestrator::inference_generate::promotion::{generation, owned};
-    use crate::orchestrator::inference_generate::trial::verification;
+    use crate::orchestrator::inference_records::testing::verification;
+    use crate::orchestrator::inference_records::testing::{generation, owned};
+    use crate::orchestrator::inference_records::Gate;
     use cairn_inference::{Deployment, InferenceProfile, Inventory};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

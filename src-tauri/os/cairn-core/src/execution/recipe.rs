@@ -140,7 +140,7 @@ pub async fn start_execution_and_advance(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_prepared_execution(
+pub async fn start_prepared_execution(
     orch: &Orchestrator,
     execution_id: String,
     issue_id: &str,
@@ -746,7 +746,7 @@ pub async fn prepare_issue_launch(
     .await
 }
 
-pub(crate) async fn prepare_system_launch(
+pub async fn prepare_system_launch(
     orch: &Orchestrator,
     project_id: &str,
     worker: cairn_domain::SystemWorker,

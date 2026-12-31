@@ -269,7 +269,7 @@ async fn admit_call<'a>(
     }
 
     if let Some(refusal) =
-        cairn_core::internal::orchestrator::inference_generate::scope::refuse(orch, request).await
+        cairn_inference_host::inference_generate::scope::refuse(orch, request).await
     {
         return Err(DispatchOutput::refused(
             refusal,
@@ -1735,7 +1735,7 @@ mod job_process_tests {
 
 #[cfg(test)]
 mod generation_scope_tests {
-    use cairn_core::internal::orchestrator::inference_generate::scope::{self, testing::*};
+    use cairn_inference_host::inference_generate::scope::{self, testing::*};
     use serde_json::{json, Value};
 
     #[tokio::test]

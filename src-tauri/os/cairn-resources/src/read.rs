@@ -3106,7 +3106,7 @@ async fn render_resource_body(
         | CairnResource::InferenceProfile { .. }
         | CairnResource::InferenceVerifications
         | CairnResource::InferenceVerification { .. } => off_frame(|| async move {
-            match cairn_core::internal::orchestrator::inference::load_view(orch).await {
+            match cairn_inference_host::inference_view::load_view(orch).await {
                 Err(error) => Err(format!("cairn://inference is unavailable: {error}")),
                 Ok(view) => match resource {
                     CairnResource::Inference => crate::inference::render_index(&view, &params),

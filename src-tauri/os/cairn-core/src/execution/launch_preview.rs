@@ -23,7 +23,7 @@ pub(crate) struct StepInput {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum StepPick {
+pub enum StepPick {
     Chosen(SelectionRecord),
     Predicted(SelectionRecord),
     PinnedUnplaced,
@@ -32,13 +32,13 @@ pub(crate) enum StepPick {
 #[derive(Debug, Clone)]
 pub struct StepPreview {
     pub node_id: String,
-    pub(crate) agent_id: Option<String>,
+    pub agent_id: Option<String>,
     pub(crate) name: String,
     pub(crate) addons: Vec<String>,
     pub(crate) allotment: Vec<AllotmentEntry>,
-    pub(crate) pin: Option<ModelSelection>,
+    pub pin: Option<ModelSelection>,
     pub(crate) depends_on: Vec<String>,
-    pub(crate) pick: Result<StepPick, String>,
+    pub pick: Result<StepPick, String>,
 }
 
 impl StepPreview {
@@ -382,7 +382,7 @@ pub async fn preview_execution(
     preview_with_jobs(orch, &snapshot, &jobs, &packets, project_id)
 }
 
-pub(crate) fn preview_snapshot(
+pub fn preview_snapshot(
     orch: &Orchestrator,
     snapshot: &ExecutionSnapshot,
     project_id: &str,

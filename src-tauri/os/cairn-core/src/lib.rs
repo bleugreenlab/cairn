@@ -110,6 +110,7 @@ mod dev_instances;
 mod durable_content;
 pub(crate) mod fleet;
 mod gateway;
+mod inference_port;
 mod judgment_host;
 pub mod startup;
 pub use cairn_db::db_records;

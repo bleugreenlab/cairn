@@ -103,7 +103,7 @@ const PAIRED_MAX_AGE_MS: u64 = 180_000;
 async fn paired_deployment_scope(orch: &Orchestrator, host: &str) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let inventory = crate::orchestrator::inference::load_inventory(&orch.db.local).await?;
-    let states = crate::orchestrator::inference_control::load_states(&orch.db.local).await?;
+    let states = crate::orchestrator::inference_records::load_states(&orch.db.local).await?;
     let scope: Vec<_> = inventory
         .deployments
         .values()
@@ -153,7 +153,7 @@ fn reader_floor(
     edge_refused(&machine, EdgeId::KernelTlsAttach)
 }
 
-pub(crate) fn spawn_paired_linux_refresh(orch: Orchestrator) {
+pub fn spawn_paired_linux_refresh(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let mut ticks = tokio::time::interval(PAIRED_REFRESH_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

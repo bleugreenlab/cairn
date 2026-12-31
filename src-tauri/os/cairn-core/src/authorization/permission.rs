@@ -1520,7 +1520,7 @@ fn stored_winner_transport(
     serde_json::from_value(serde_json::Value::String(winner.winner_surface.clone())).ok()
 }
 
-pub(crate) fn is_operator_transport(transport: AppearanceTransport) -> bool {
+pub fn is_operator_transport(transport: AppearanceTransport) -> bool {
     matches!(
         transport,
         AppearanceTransport::AuthenticatedOperator
@@ -1538,7 +1538,7 @@ fn winner_settled_for_a_later_answer(
         })
 }
 
-pub(crate) use crate::authorization::handoff::answerer_label;
+pub use crate::authorization::handoff::answerer_label;
 
 pub(crate) const DENIED_BY_KEY: &str = "deniedBy";
 

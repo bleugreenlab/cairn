@@ -377,12 +377,8 @@ impl LeasesFleetInternal2 for Fleet {
 pub async fn unquiet(orch: &Orchestrator, view: &LeaseView) -> Result<Unquiet, String> {
     Ok(Unquiet {
         batches: orch.fleet.foreign_work(view, unix_time_ms()),
-        inference: super::models::machine_unquiet(
-            &orch.db.local,
-            &orch.fleet,
-            &view.lease.executor_name,
-        )
-        .await?,
+        inference: super::models::machine_unquiet(&orch.db.local, orch, &view.lease.executor_name)
+            .await?,
     })
 }
 
@@ -469,7 +465,7 @@ impl cairn_fleet::leases::LeaseMaintenance for Orchestrator {
     async fn hold_inference(&self, lease: &ExecutorLease, now: i64) -> Result<(), String> {
         super::models::hold_machine(
             &self.db.local,
-            &self.fleet,
+            self,
             &lease.executor_name,
             &lease.id,
             &lease.holder_node_uri,
@@ -479,16 +475,16 @@ impl cairn_fleet::leases::LeaseMaintenance for Orchestrator {
     }
 
     async fn release_inference(&self, lease: &ExecutorLease) {
-        super::models::release_machine(&self.fleet, &lease.executor_name, &lease.id).await;
+        super::models::release_machine(self, &lease.executor_name, &lease.id).await;
     }
 
     async fn inference_unquiet(&self, executor_name: &str) -> Result<Vec<String>, String> {
-        super::models::machine_unquiet(&self.db.local, &self.fleet, executor_name).await
+        super::models::machine_unquiet(&self.db.local, self, executor_name).await
     }
 
     async fn restore_inference_hold(&self, lease: &ExecutorLease) {
         super::models::rehydrate_hold(
-            &self.fleet,
+            self,
             &lease.executor_name,
             &lease.id,
             &lease.holder_node_uri,

@@ -1190,7 +1190,7 @@ async fn cancel_resolved_checks(
 
 async fn end_profile_generations(orch: &Orchestrator, issue_id: &str) -> Result<(), String> {
     settlement_step(issue_id, "profile generations", || {
-        crate::orchestrator::inference_generate::issue_resolved(orch, issue_id)
+        orch.inference().issue_resolved(orch, issue_id)
     })
     .await
     .map(|_| ())

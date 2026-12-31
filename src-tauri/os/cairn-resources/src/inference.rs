@@ -1,18 +1,18 @@
+use cairn_core::internal::orchestrator::inference_records::VerificationRow;
+use cairn_fleet::models::settings::LoadRow;
 use std::fmt::Write as _;
 
 use cairn_common::query::QueryParam;
-use cairn_core::internal::orchestrator::inference_wording::{duration, startup_phrase};
 use cairn_inference::{Engine, InferenceProfile, MachineName, MemoryPerMachine, Requirements};
+use cairn_inference_host::inference_wording::{duration, startup_phrase};
 
 use cairn_core::internal::fleet::models::requests::RequestState;
 use cairn_core::internal::fleet::models::store::ANSWERED_KEPT_MS;
 use cairn_core::internal::fleet::models::{ModelsView, PoolView, ResidentView};
-use cairn_core::internal::orchestrator::inference::InferenceView;
-use cairn_core::internal::orchestrator::inference_control::{self, LoadRow};
-use cairn_core::internal::orchestrator::inference_verify::VerificationRow;
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_inference::control::{gib, Phase as DeploymentPhase};
 use cairn_inference::{unknown_address, Addresses, Deployment, DeploymentId};
+use cairn_inference_host::inference_view::InferenceView;
 
 const INDEX: &[(&str, &str)] = &[
     (
@@ -634,7 +634,7 @@ fn need_line(
     deployment: &Deployment,
     loads: Option<&Vec<LoadRow>>,
 ) -> String {
-    use cairn_core::internal::orchestrator::inference_control::need_of;
+    use cairn_core::internal::orchestrator::inference_records::need_of;
     use cairn_inference::fit::DeploymentNeedBasis;
     const RESERVES: &str = "placement reserves this on each machine, and a start goes once each has this much free, draining only the checks that cover a shortfall";
     let need = need_of(
@@ -832,7 +832,8 @@ pub(crate) fn render_deployment(
                 startup_phrase(load.load_ms.unwrap_or_default(), load.timing.as_ref()),
                 at(view, load.finished_at)
             );
-            let reference = loads.and_then(|loads| inference_control::reference_load(loads));
+            let reference =
+                loads.and_then(|loads| cairn_fleet::models::settings::reference_load(loads));
             match reference {
                 Some(reference) if std::ptr::eq(reference, load) => {
                     let _ = writeln!(
@@ -1202,7 +1203,7 @@ fn latest_per_pool<'a>(view: &'a InferenceView, profile: &str) -> Vec<&'a Verifi
 fn model_line(model: &cairn_inference::Model) -> String {
     format!(
         "{} (revision {}{})",
-        cairn_core::internal::orchestrator::inference_models::describe(model),
+        cairn_inference_host::inference_models::describe(model),
         model
             .revision
             .as_deref()

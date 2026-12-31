@@ -3,18 +3,19 @@ use cairn_common::authorization::AuthorityRequest;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::models::{self, PinTarget};
 use cairn_core::internal::orchestrator::inference::{adopt, write_inventory, Authoring, Removals};
-use cairn_core::internal::orchestrator::inference_generate::{
-    self as generation, detected_pool, executor_snapshots as snapshots, pool_hardware,
-};
-use cairn_core::internal::orchestrator::inference_import::{import, preview};
-use cairn_core::internal::orchestrator::inference_models::{register, Web};
-use cairn_core::internal::orchestrator::inference_verify;
+use cairn_core::internal::orchestrator::inference_records;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::RowExt as _;
 use cairn_fleet::pools::PoolKey;
 use cairn_inference::import::ImportSpec;
 use cairn_inference::RecordSource;
+use cairn_inference_host::inference_generate::{
+    self as generation, detected_pool, executor_snapshots as snapshots, pool_hardware,
+};
+use cairn_inference_host::inference_import::{import, preview};
+use cairn_inference_host::inference_models::{register, Web};
+use cairn_inference_host::inference_verify;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::Value;
 
@@ -585,7 +586,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(fail)?;
             let by = actor(orch, request, None).await.map_err(fail)?;
-            let view = cairn_core::internal::orchestrator::inference_run::start(
+            let view = cairn_inference_host::inference_run::start(
                 orch,
                 model,
                 pool,
@@ -618,7 +619,7 @@ pub(super) async fn dispatch(
                 return Ok(Some(format!("Would cancel run {id}")));
             }
             let by = actor(orch, request, None).await.map_err(fail)?;
-            cairn_core::internal::orchestrator::inference_run::cancel(orch, *id, &by)
+            cairn_inference_host::inference_run::cancel(orch, *id, &by)
                 .await
                 .map(Some)
                 .map_err(fail)
@@ -636,7 +637,7 @@ pub(super) async fn dispatch(
                 return Ok(Some(format!("Would cancel verification {id}")));
             }
             let by = actor(orch, request, None).await.map_err(fail)?;
-            let row = inference_verify::load_verification(&orch.db.local, id)
+            let row = inference_records::load_verification(&orch.db.local, id)
                 .await
                 .map_err(fail)?
                 .ok_or_else(|| {
@@ -886,7 +887,13 @@ pub(super) async fn dispatch(
                 .and_then(Value::as_str)
                 .map(str::to_string)
             {
-                if let Ok(Some(row)) = generation::get_generation(&orch.db.local, &id).await {
+                if let Ok(Some(row)) =
+                    cairn_core::internal::orchestrator::inference_records::get_generation(
+                        &orch.db.local,
+                        &id,
+                    )
+                    .await
+                {
                     let summary =
                         match cairn_core::internal::orchestrator::inference::load_inventory(
                             &orch.db.local,
@@ -906,7 +913,7 @@ pub(super) async fn dispatch(
             }
             refresh_offers(orch);
             orch.notifier.emit_change("inference_generations");
-            cairn_core::internal::orchestrator::inference_run::spawn_reconcile(orch);
+            cairn_inference_host::inference_run::spawn_reconcile(orch);
             *applied_data = Some(data);
             Ok(Some(said))
         }

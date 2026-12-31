@@ -57,20 +57,10 @@ pub mod identity;
 pub mod image;
 pub mod inference;
 pub mod inference_catalog;
-pub mod inference_control;
-pub mod inference_generate;
-pub mod inference_import;
-pub(crate) mod inference_keys;
-pub mod inference_metrics;
-pub mod inference_models;
-pub mod inference_options;
-pub mod inference_overview;
+pub mod inference_keys;
 pub mod inference_pins;
-pub mod inference_reverify;
+pub mod inference_records;
 pub mod inference_route;
-pub mod inference_run;
-pub mod inference_verify;
-pub mod inference_wording;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod integrity_sweep;
@@ -99,11 +89,6 @@ pub mod served_api;
 pub mod session;
 pub(crate) mod settings;
 mod sign_in_notices;
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub mod weight_peers;
-#[cfg(not(any(test, feature = "test-utils")))]
-pub(crate) mod weight_peers;
 pub use sign_in_notices::time_left as sign_in_time_left;
 pub mod host_network;
 mod installation_read;
@@ -2367,6 +2352,10 @@ impl Orchestrator {
         self.surfaces.pr.as_ref()
     }
 
+    pub fn inference(&self) -> &dyn crate::inference_port::InferencePort {
+        self.surfaces.inference.as_ref()
+    }
+
     pub fn publications(&self) -> &dyn crate::publication_port::PublicationPort {
         self.surfaces.publications.as_ref()
     }
@@ -2777,7 +2766,7 @@ impl Orchestrator {
         crate::orchestrator::wakes::conditions::install_evaluator(self.clone());
         crate::orchestrator::host_network::spawn(self);
         crate::orchestrator::runner_storage::spawn(self);
-        crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
+        self.inference().start_control(self);
         crate::fleet::models::spawn(self.clone());
         self.spawn_detached(cairn_judgment::token_forecast::worker::run(
             crate::judgment_host::JudgmentHost::new(self),
@@ -2796,8 +2785,7 @@ impl Orchestrator {
                 }
             }
         });
-        crate::orchestrator::inference_verify::spawn_recovery(self.clone());
-        crate::orchestrator::inference_metrics::spawn_engine_metrics(self.clone());
+        self.inference().start_recovery(self);
         crate::node_scratch::lifecycle::ensure_subscribed(self);
         let (object_plane, config_dir) = (self.object_plane.clone(), self.config_dir.clone());
         self.spawn_detached(async move {

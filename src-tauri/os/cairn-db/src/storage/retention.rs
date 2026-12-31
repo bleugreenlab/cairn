@@ -660,7 +660,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("pipe_floor_releases", "pipe_floor_engagements"),
     owned_by(
         "inference_verifications",
-        "cairn-core orchestrator::inference_verify",
+        "cairn-inference-host inference_verify",
         "the newest verifications per profile and pool, pruned on insert",
     ),
     keep(
@@ -669,7 +669,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned_by(
         "inference_deployment_loads",
-        "cairn-core orchestrator::inference_control",
+        "cairn-inference-host inference_control",
         "the newest loads per deployment, pruned on insert",
     ),
     keep(

@@ -1,0 +1,54 @@
+[package]
+name = "cairn-inference-host"
+version.workspace = true
+edition = "2021"
+description = "Local model deployment control, verification, profile generation and the served model API above the Cairn engine"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+cairn-common = { path = "../cairn-common" }
+cairn-config = { path = "../cairn-config" }
+cairn-core = { path = "../cairn-core", features = ["internal-api"] }
+cairn-core-base = { path = "../cairn-core-base" }
+cairn-db = { path = "../cairn-db" }
+cairn-domain = { path = "../cairn-domain" }
+cairn-fleet = { path = "../cairn-fleet" }
+cairn-inference = { path = "../cairn-inference" }
+cairn-models = { path = "../cairn-models" }
+cairn-tls = { path = "../cairn-tls" }
+cairn-uri = { path = "../cairn-uri" }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+log = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "http2", "macos-system-configuration", "rustls-tls-native-roots"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+uuid = { version = "1.0", features = ["v4"] }
+
+[dev-dependencies]
+cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-config = { path = "../cairn-config", features = ["test-utils"] }
+cairn-core = { path = "../cairn-core", features = ["test-utils"] }
+cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
+cairn-db = { path = "../cairn-db", features = ["test-utils"] }
+cairn-embeddings = { path = "../cairn-embeddings", features = ["test-utils"] }
+cairn-fleet = { path = "../cairn-fleet", features = ["test-utils"] }
+# The integration tests use this crate's own fixtures, and the public mirror
+# builds them without a feature flag.
+cairn-inference-host = { path = ".", features = ["test-utils"] }
+cairn-workflow = { path = "../cairn-workflow" }
+axum = "0.8"
+ctor = { version = "1", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }
+
+[features]
+test-utils = ["cairn-core/test-utils", "cairn-core-base/test-utils", "dep:tempfile"]

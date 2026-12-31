@@ -30,7 +30,7 @@ from `cairn-channels`. Private design references: `docs/mcp-server.md`,
 
 Runtime: `cairn-attention`, `cairn-channels`, `cairn-codec`, `cairn-common`,
 `cairn-config`, `cairn-core`, `cairn-core-base`, `cairn-db`, `cairn-fleet`,
-`cairn-js-cell`, `cairn-models`, `cairn-packs`, `cairn-platform`, `cairn-pr`,
+`cairn-inference-host`, `cairn-js-cell`, `cairn-models`, `cairn-packs`, `cairn-platform`, `cairn-pr`,
 `cairn-sandbox`, `cairn-session`, `cairn-symbols`, `cairn-tls`, `cairn-uri`,
 `cairn-vcs`, and `cairn-web`. Tests add `cairn-checkenv` and enable test helpers
 on other dependencies; see [Cargo.toml](Cargo.toml).

@@ -125,12 +125,12 @@ pub fn admit_probe(orch: &Orchestrator, offer: &SelectedOffer) -> Result<Admitte
 }
 
 #[derive(Debug)]
-pub(crate) enum RelayLaunchError {
+pub enum RelayLaunchError {
     Unserved(NoOffer),
     Refused(super::relay::RelayRefusal),
 }
 
-pub(crate) fn relay_route(
+pub fn relay_route(
     orch: &Orchestrator,
     provider: &str,
     backend: &dyn AgentBackend,

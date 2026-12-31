@@ -1,10 +1,6 @@
 #[doc(hidden)]
 pub mod adapter;
 pub(crate) use adapter::{packer_endpoints, segments_endpoint};
-#[doc(hidden)]
-pub mod playground;
-
-pub(crate) use playground::try_trial;
 
 use std::sync::Mutex;
 use std::time::Duration;

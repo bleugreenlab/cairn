@@ -242,7 +242,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
     ),
     never("Operator messages", Reason::Bookkeeping, &[t("operator_messages", "Historical messages to the operator, retained for export and sender attribution when delivering or replying to old channel sends.").secs()],
     ),
-    never("Inference draft rationale", Reason::Derived, &[t("inference_draft_summaries", "One row per draft revision of an inference profile generation, the snapshot the operator is shown to approve, with the agent's one-line rationale; written by orchestrator/inference_generate/summary.rs when a revision is recorded.").ms()],
+    never("Inference draft rationale", Reason::Derived, &[t("inference_draft_summaries", "One row per draft revision of an inference profile generation, the snapshot the operator is shown to approve, with the agent's one-line rationale; written by cairn-inference-host/src/inference_generate/summary.rs when a revision is recorded.").ms()],
     ),
     never("Attachments and images", Reason::Derived, &[t("attachments", "One row per attachment, a file or image stored for an issue or thread with its media type, size and content hash and any retirement or removal; written by cairn-core-base attachments.rs when a file is stored, retired or removed.").secs(), t("image_refs", "One row per image reference on a project issue, keyed by ordinal and content hash; written by the project import in cairn-core-base projects/migrate.rs, the only writer found under src-tauri.").secs()],
     ),

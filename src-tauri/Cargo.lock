@@ -1711,6 +1711,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-inference-host"
+version = "0.14.16"
+dependencies = [
+ "axum",
+ "cairn-checkenv",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-domain",
+ "cairn-embeddings",
+ "cairn-fleet",
+ "cairn-inference",
+ "cairn-inference-host",
+ "cairn-models",
+ "cairn-tls",
+ "cairn-uri",
+ "cairn-workflow",
+ "chrono",
+ "ctor",
+ "futures-util",
+ "log",
+ "rand 0.8.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-js-cell"
 version = "0.14.16"
 dependencies = [
@@ -1787,6 +1822,7 @@ dependencies = [
  "cairn-embeddings",
  "cairn-fleet",
  "cairn-image-shape",
+ "cairn-inference-host",
  "cairn-js-cell",
  "cairn-models",
  "cairn-packs",
@@ -2080,6 +2116,7 @@ dependencies = [
  "cairn-image-shape",
  "cairn-impact",
  "cairn-inference",
+ "cairn-inference-host",
  "cairn-mcp",
  "cairn-models",
  "cairn-object-serve",
@@ -2566,6 +2603,7 @@ dependencies = [
  "cairn-fleet",
  "cairn-gui-client",
  "cairn-inference",
+ "cairn-inference-host",
  "cairn-judgment",
  "cairn-mcp",
  "cairn-models",

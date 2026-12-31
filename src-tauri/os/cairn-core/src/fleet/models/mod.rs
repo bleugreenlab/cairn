@@ -1,4 +1,9 @@
 use crate::fleet::*;
+use crate::orchestrator::inference_records;
+use crate::orchestrator::inference_records::{
+    deployment_phases, load_history, Gate, Heads, MachineReading,
+};
+use cairn_fleet::models::settings::LoadRow;
 pub use cairn_fleet::models::{requests, room, rules, settings, store};
 #[cfg(test)]
 pub(crate) mod tests;
@@ -29,11 +34,8 @@ pub use self::rules::{
 use self::settings::{pool_settings, EffectiveSettings, Ms};
 use self::store::StoredPin;
 use super::{executor_public_name, Fleet};
+use crate::inference_port::InferencePort;
 use crate::orchestrator::inference::load_inventory;
-use crate::orchestrator::inference_control::{
-    self, deployment_phases, load_history, Heads, LoadRow, MachineReading,
-};
-use crate::orchestrator::inference_generate::promotion::Gate;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 use cairn_fleet::execution_lifetime::Preemption;
@@ -159,34 +161,40 @@ impl ModelsFleetInternal for Fleet {
 
 pub trait Host: Send + Sync {
     fn heads(&self) -> &dyn Heads;
+    fn inference(&self) -> &dyn InferencePort;
     fn models(&self) -> &ModelPlacement;
     fn pools(&self) -> Vec<Pool>;
     fn roles(&self) -> BTreeMap<String, MachineRole>;
     fn publish(&self, by_machine: HashMap<String, Vec<MachineModelResident>>);
 }
 
-impl Host for Fleet {
+impl Host for Orchestrator {
     fn heads(&self) -> &dyn Heads {
-        self
+        &self.fleet
+    }
+
+    fn inference(&self) -> &dyn InferencePort {
+        Orchestrator::inference(self)
     }
 
     fn models(&self) -> &ModelPlacement {
-        &self.models
+        &self.fleet.models
     }
 
     fn pools(&self) -> Vec<Pool> {
-        self.detected_pools()
+        self.fleet.detected_pools()
     }
 
     fn roles(&self) -> BTreeMap<String, MachineRole> {
         let mut roles: BTreeMap<_, _> = self
+            .fleet
             .lock_connections()
             .values()
             .map(|entry| (executor_public_name(entry), entry.machine_role))
             .collect();
-        let enrolled = self.enrolled_remotes.lock().unwrap();
+        let enrolled = self.fleet.enrolled_remotes.lock().unwrap();
         for (id, entry) in enrolled.iter() {
-            if self.machine_role(id) == MachineRole::ExplicitOnly {
+            if self.fleet.machine_role(id) == MachineRole::ExplicitOnly {
                 roles
                     .entry(entry.name.clone())
                     .or_insert(MachineRole::ExplicitOnly);
@@ -196,7 +204,7 @@ impl Host for Fleet {
     }
 
     fn publish(&self, by_machine: HashMap<String, Vec<MachineModelResident>>) {
-        self.set_model_residents(by_machine);
+        self.fleet.set_model_residents(by_machine);
     }
 }
 
@@ -211,7 +219,7 @@ fn need_of(
         .deployments
         .get(id)
         .ok_or_else(|| format!("there is no deployment {id}"))?;
-    inference_control::need_of(inventory, deployment, history.get(id), phase, |machine| {
+    inference_records::need_of(inventory, deployment, history.get(id), phase, |machine| {
         readings.get(machine)?.total_bytes
     })
 }
@@ -361,7 +369,7 @@ async fn drive(
             Some(Ok(need)) => need,
             Some(Err(why)) => {
                 let reason = format!("its memory need is unknown: {why}");
-                if let Err(error) = inference_control::refuse(db, id, reason, now).await {
+                if let Err(error) = host.inference().refuse(db, id, reason, now).await {
                     log::warn!("models: could not refuse {id}'s start: {error}");
                 }
                 continue;
@@ -420,9 +428,9 @@ async fn drive(
         let acted = match on {
             None => {
                 hold_back(&mut held_back, id, false);
-                inference_control::launch(db, heads, id, now).await
+                host.inference().launch(db, heads, id, now).await
             }
-            Some(on) => inference_control::note_waiting(db, id, on, now).await,
+            Some(on) => host.inference().note_waiting(db, id, on, now).await,
         };
         if let Err(error) = acted {
             log::warn!("models: could not drive {id}'s start: {error}");
@@ -458,7 +466,7 @@ fn gate_catalog(
     inventory: &Inventory,
     catalog: &mut BTreeMap<DeploymentId, Acquirable>,
 ) {
-    use crate::orchestrator::inference_generate::trial::requester;
+    use crate::orchestrator::inference_records::requester;
     for (id, acquirable) in catalog.iter_mut() {
         let Some(deployment) = inventory.deployments.get(id) else {
             continue;
@@ -545,7 +553,11 @@ async fn pass_locked(
         .map(|id| (id, Act::Stop))
         .chain(plan.starts.iter().map(|id| (id, Act::Start)))
     {
-        match inference_control::request(db, heads, id.as_str(), action, now).await {
+        match host
+            .inference()
+            .request(db, heads, id.as_str(), action, now)
+            .await
+        {
             Ok(said) => log::info!("models: {said}"),
             Err(why) => log::debug!("models: {why}; asked again on the next pass"),
         }
@@ -640,7 +652,7 @@ pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> 
 
 #[doc(hidden)]
 pub async fn pass_for_orchestrator(orch: &Orchestrator, now: Ms) -> Result<(), String> {
-    pass(&orch.db.local, &orch.fleet, now).await?;
+    pass(&orch.db.local, orch, now).await?;
     crate::orchestrator::inference_catalog::observe_placement(orch).await;
     Ok(())
 }
@@ -715,7 +727,7 @@ pub async fn request(
 ) -> Result<RequestHandle, String> {
     request_selection_with(
         &orch.db.local,
-        &orch.fleet,
+        orch,
         (model, None, verb),
         Some(&orch.config_dir),
         requester,
@@ -734,7 +746,7 @@ pub async fn request_profile(
 ) -> Result<RequestHandle, String> {
     request_selection_with(
         &orch.db.local,
-        &orch.fleet,
+        orch,
         (model, profile, None),
         None,
         requester,
@@ -810,7 +822,7 @@ pub async fn request_selection_with(
 }
 
 pub async fn request_status(orch: &Orchestrator, id: RequestId) -> Result<RequestStatus, String> {
-    status_with(&orch.db.local, &orch.fleet, id).await
+    status_with(&orch.db.local, orch, id).await
 }
 
 pub async fn status_with(
@@ -891,7 +903,7 @@ async fn hold_refusal(
         }
     }
     if let Some(verification) =
-        crate::orchestrator::inference_verify::running_on_machine(db, machine).await?
+        crate::orchestrator::inference_records::running_on_machine(db, machine).await?
     {
         return Ok(Some(held_by_verification(
             &format!("the pool holding {machine}"),
@@ -965,7 +977,7 @@ pub async fn fence_for_workspace_teardown(
     orch: &Orchestrator,
     names: BTreeSet<String>,
 ) -> Result<(), String> {
-    let host = &orch.fleet;
+    let host: &dyn Host = orch;
     let mut book = host.models().book.lock().await;
     book.workspace_fence.extend(names);
     pass_locked(&orch.db.local, host, &mut book, now_ms()).await
@@ -1028,7 +1040,7 @@ fn leased_refusal(what: &str, held: &MachineHold) -> String {
 }
 
 pub async fn pin(orch: &Orchestrator, target: PinTarget, holder: &str) -> Result<String, String> {
-    pin_with(&orch.db.local, &orch.fleet, target, holder, now_ms()).await
+    pin_with(&orch.db.local, orch, target, holder, now_ms()).await
 }
 
 pub async fn pin_outranking(
@@ -1036,7 +1048,7 @@ pub async fn pin_outranking(
     target: PinTarget,
     holder: &str,
 ) -> Result<String, String> {
-    pin_inner(&orch.db.local, &orch.fleet, target, holder, true, now_ms()).await
+    pin_inner(&orch.db.local, orch, target, holder, true, now_ms()).await
 }
 
 pub async fn pin_with(
@@ -1162,15 +1174,7 @@ pub async fn release(
     holder: &str,
     revoke: bool,
 ) -> Result<String, String> {
-    release_with(
-        &orch.db.local,
-        &orch.fleet,
-        target,
-        holder,
-        revoke,
-        now_ms(),
-    )
-    .await
+    release_with(&orch.db.local, orch, target, holder, revoke, now_ms()).await
 }
 
 pub async fn release_with(
@@ -1246,7 +1250,7 @@ pub async fn set_preference(
     warm: Option<Option<String>>,
     idle_secs: Option<Option<u64>>,
 ) -> Result<String, String> {
-    preference_with(&orch.db.local, &orch.fleet, pool, warm, idle_secs, now_ms()).await
+    preference_with(&orch.db.local, orch, pool, warm, idle_secs, now_ms()).await
 }
 
 pub async fn preference_with(
@@ -1327,7 +1331,7 @@ pub async fn unload(
     deployment: &DeploymentId,
     by: &str,
 ) -> Result<String, String> {
-    unload_with(&orch.db.local, &orch.fleet, deployment, by, now_ms()).await
+    unload_with(&orch.db.local, orch, deployment, by, now_ms()).await
 }
 
 pub async fn unload_with(
@@ -1359,11 +1363,11 @@ pub async fn unload_with(
 }
 
 pub async fn start_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
-    by_hand(&orch.db.local, &orch.fleet, id, by, true, now_ms()).await
+    by_hand(&orch.db.local, orch, id, by, true, now_ms()).await
 }
 
 pub async fn stop_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
-    by_hand(&orch.db.local, &orch.fleet, id, by, false, now_ms()).await
+    by_hand(&orch.db.local, orch, id, by, false, now_ms()).await
 }
 
 pub async fn by_hand(
@@ -1516,7 +1520,7 @@ pub struct DeploymentUse {
 pub async fn deployment_use(
     orch: &Orchestrator,
 ) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
-    deployment_use_with(&orch.db.local, &orch.fleet).await
+    deployment_use_with(&orch.db.local, orch).await
 }
 
 pub async fn deployment_use_with(
@@ -1632,7 +1636,7 @@ pub const ANSWERED_SHOWN: usize = 100;
 
 pub async fn view(orch: &Orchestrator) -> Result<ModelsView, String> {
     let settings = crate::config::settings::load_inference(&orch.config_dir);
-    view_with_declarations(&orch.db.local, &orch.fleet, &settings.profiles).await
+    view_with_declarations(&orch.db.local, orch, &settings.profiles).await
 }
 
 #[cfg(feature = "test-utils")]

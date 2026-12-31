@@ -116,7 +116,7 @@ pub use goal_intent::{
 pub use inputs::find_downstream_artifact_schema_conn;
 pub(crate) use inputs::find_downstream_artifact_schema_with_snapshot_conn;
 pub use inputs::is_delivery_node_conn;
-pub(crate) use inputs::is_long_running_node_conn;
+pub use inputs::is_long_running_node_conn;
 pub(crate) use inputs::node_ships_a_pr_conn;
 pub use inputs::resolve_ctx_self_schemas_conn;
 pub(crate) use inputs::resolve_ctx_self_schemas_with_snapshot;
@@ -561,7 +561,7 @@ pub fn start_prepared_job_session(
     let admitted = match prepared.execution_id.as_deref() {
         Some(execution_id) => {
             let backend = ordinary_admission::backend_key_for(&prepared);
-            run_db_borrowed(crate::orchestrator::inference_generate::admit_launch(
+            run_db_borrowed(orch.inference().admit_launch(
                 orch,
                 execution_id,
                 &prepared.job_id,
@@ -727,6 +727,3 @@ where
 fn db_error(context: &str, error: DbError) -> String {
     format!("{context}: {error}")
 }
-
-#[cfg(test)]
-pub(crate) use inputs::is_long_running_node;

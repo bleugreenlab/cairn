@@ -9,7 +9,6 @@ use cairn_inference::{
 };
 use serde::Serialize;
 
-use super::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
 const MODELS: &str = "inference_models";
@@ -459,7 +458,7 @@ pub async fn prepare_inventory_write(
     prepare_inventory_write_for_generation(db, current, authoring, held, None).await
 }
 
-pub(crate) async fn prepare_inventory_write_for_generation(
+pub async fn prepare_inventory_write_for_generation(
     db: &LocalDb,
     current: &Inventory,
     authoring: &Authoring,
@@ -468,7 +467,7 @@ pub(crate) async fn prepare_inventory_write_for_generation(
 ) -> Result<(Vec<RowChange>, String), WriteError> {
     let next = authored(current, authoring).map_err(WriteError::Refused)?;
     let protected =
-        super::inference_generate::promotion::inventory_refusals(db, current, &next, generation)
+        crate::orchestrator::inference_records::inventory_refusals(db, current, &next, generation)
             .await
             .map_err(WriteError::Failed)?;
     if !protected.is_empty() {
@@ -476,7 +475,7 @@ pub(crate) async fn prepare_inventory_write_for_generation(
             protected.into_iter().map(Refusal::Said).collect(),
         ));
     }
-    let phases = super::inference_control::deployment_phases(db)
+    let phases = crate::orchestrator::inference_records::deployment_phases(db)
         .await
         .map_err(WriteError::Failed)?;
     let running = running_refusals(current, &next, &phases);
@@ -570,20 +569,6 @@ pub async fn delete_profile(db: &LocalDb, id: &str) -> Result<String, WriteError
     .await
 }
 
-#[derive(Debug, Clone)]
-pub struct InferenceView {
-    pub inventory: Inventory,
-    pub profile_capabilities:
-        BTreeMap<InferenceProfileId, cairn_inference::served::EffectiveCapabilities>,
-    pub retired_link_setting: bool,
-    pub executors: BTreeMap<String, bool>,
-    pub network: cairn_inference::Network,
-    pub deployment_control: super::inference_control::ControlView,
-    pub models: crate::fleet::models::ModelsView,
-    pub verifications: Vec<super::inference_verify::VerificationRow>,
-    pub now_ms: i64,
-}
-
 pub fn profile_capabilities(
     inventory: &Inventory,
     declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
@@ -600,30 +585,4 @@ pub fn profile_capabilities(
             )
         })
         .collect()
-}
-
-pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
-    let mut executors: BTreeMap<String, bool> = orch
-        .fleet
-        .unattached_enrolled_remotes()
-        .into_iter()
-        .map(|remote| (remote.name, false))
-        .collect();
-    for machine in orch.fleet.attached_machines(cairn_fleet::unix_time_ms()) {
-        executors.insert(machine.name, true);
-    }
-    let inventory = load_inventory(&orch.db.local).await?;
-    let settings = crate::config::settings::load_inference(&orch.config_dir);
-    let profile_capabilities = profile_capabilities(&inventory, &settings.profiles);
-    Ok(InferenceView {
-        inventory,
-        profile_capabilities,
-        retired_link_setting: settings.retired_bginf_link,
-        executors,
-        network: orch.fleet.network(),
-        deployment_control: super::inference_control::load_control_view(orch).await?,
-        models: crate::fleet::models::view(orch).await?,
-        verifications: super::inference_verify::load_verifications(&orch.db.local).await?,
-        now_ms: now_ms(),
-    })
 }

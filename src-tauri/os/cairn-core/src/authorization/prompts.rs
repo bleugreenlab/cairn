@@ -900,7 +900,7 @@ async fn record_question_asked_conn(
     Ok(())
 }
 
-pub(crate) async fn withdraw_prompt_conn(
+pub async fn withdraw_prompt_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
     cause: WithdrawalCause,
@@ -1859,7 +1859,7 @@ impl MootedForwards {
         self.0.is_empty()
     }
 
-    pub(crate) fn extend(&mut self, more: MootedForwards) {
+    pub fn extend(&mut self, more: MootedForwards) {
         self.0.extend(more.0);
     }
 

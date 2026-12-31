@@ -15,10 +15,10 @@ mod host {
         request_with, status_with, store, unload_with, view_with, DeploymentUse, Host,
         ModelPlacement, PinTarget,
     };
-    use cairn_core::internal::orchestrator::inference_control::testing::{
+    use cairn_core::internal::orchestrator::inference_records::testing::{
         phase, profile, sparks_db, FakeHeads, DSV4F, QWEN, SP1, SP2,
     };
-    use cairn_core::internal::orchestrator::inference_control::Heads;
+    use cairn_core::internal::orchestrator::inference_records::Heads;
     use cairn_core_base::storage::LocalDb;
     use cairn_fleet::pools::Pool;
     use cairn_inference::DeploymentId;
@@ -37,6 +37,9 @@ mod host {
     impl Host for FakeHost {
         fn heads(&self) -> &dyn Heads {
             &self.heads
+        }
+        fn inference(&self) -> &dyn cairn_core::internal::inference_port::InferencePort {
+            &cairn_inference_host::InferenceHost
         }
         fn models(&self) -> &ModelPlacement {
             &self.models
@@ -96,7 +99,7 @@ mod host {
             params![
                 DSV4F,
                 serde_json::to_string(
-                    &cairn_core::internal::orchestrator::inference_control::testing::split_timing()
+                    &cairn_core::internal::orchestrator::inference_records::testing::split_timing()
                 )
                 .unwrap()
             ],
@@ -278,7 +281,7 @@ mod host {
     #[tokio::test]
     async fn an_unpromoted_generated_profile_is_not_acquired_until_a_pass_promotes_it() {
         use cairn_core::internal::orchestrator::inference::load_inventory;
-        use cairn_core::internal::orchestrator::inference_verify::digest;
+        use cairn_core::internal::orchestrator::inference_records::digest;
         let db = sparks_db("models-unpromoted-generated").await;
         db.execute("INSERT INTO inference_generations
             (id,project_id,job_id,node_uri,model,pool,state,draft_profile,draft_written_at,started_at)

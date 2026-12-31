@@ -174,6 +174,10 @@ pub mod orchestrator {
     }
 }
 
+pub mod inference_port {
+    pub use crate::inference_port::*;
+}
+
 pub mod publication_port {
     pub use crate::publication_port::*;
 }

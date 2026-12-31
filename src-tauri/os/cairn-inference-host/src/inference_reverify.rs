@@ -1,0 +1,535 @@
+use cairn_core::internal::orchestrator::inference_records::PIN_MOVE_COLUMNS;
+use cairn_core::internal::orchestrator::inference_records::{
+    digest, load_moves, load_verifications, surface_of, Gate, PinMove, VerificationRow, VERIFYING,
+};
+use cairn_db::turso::params;
+use cairn_inference::engine_pins::EnginePins;
+use cairn_inference::{
+    DeploymentId, Engine, InferenceProfile, InferenceProfileId, Inventory, ProfileOrigin,
+};
+
+use crate::inference_verify::{self};
+use cairn_core::internal::orchestrator::inference::{
+    load_inventory, prepare_inventory_write, save_rows_in, Authoring, Removals, INVENTORY,
+};
+use cairn_core_base::storage::LocalDb;
+
+pub const MOVED: &str = "moved";
+pub const FAILED: &str = "failed";
+
+pub async fn approved_candidate(db: &LocalDb, profile: &str) -> Result<bool, String> {
+    Ok(load_moves(db)
+        .await?
+        .iter()
+        .any(|m| m.candidate == profile && m.governed))
+}
+
+pub fn candidate(
+    profile: &InferenceProfile,
+    pins: &EnginePins,
+) -> Option<(InferenceProfile, String, String, String)> {
+    let lag = pins.lag(profile)?;
+    let pin = pins.pin(&lag.template)?;
+    let mut moved = profile.clone();
+    match &mut moved.engine {
+        Engine::Native(native) => {
+            native.artifact = pin.artifact.clone()?;
+            native.program = pin.program.clone()?;
+        }
+        Engine::Container(container) => container.image = pin.image.clone()?,
+        Engine::Command { .. } => return None,
+    }
+    Some((moved, lag.template, lag.runs, lag.pinned))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReverifyOffer {
+    pub from: String,
+    pub to: String,
+    pub surface: String,
+    pub needs_approval: bool,
+    pub refusal: Option<String>,
+    pub last: Option<ReverifyView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReverifyView {
+    pub pool: String,
+    pub to: String,
+    pub state: String,
+    pub reason: Option<String>,
+}
+
+pub fn offer(gate: &Gate, pins: &EnginePins, profile: &InferenceProfile) -> Option<ReverifyOffer> {
+    let (candidate, _, from, to) = candidate(profile, pins)?;
+    Some(ReverifyOffer {
+        from,
+        to,
+        surface: surface_of(&candidate),
+        needs_approval: gate.governs(profile),
+        refusal: gate.reverify_refusal(profile),
+        last: gate
+            .moves_of(profile.id.as_str())
+            .next()
+            .map(|m| ReverifyView {
+                pool: m.pool.clone(),
+                to: m.to.clone(),
+                state: m.state.clone(),
+                reason: m.reason.clone(),
+            }),
+    })
+}
+
+pub async fn start(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    profile_id: &str,
+    pool: &str,
+    surface: &str,
+    requested_by: &str,
+) -> Result<String, String> {
+    let pool = crate::inference_generate::detected_pool(orch, pool)?;
+    let db = &orch.db.local;
+    let pins = cairn_core::internal::orchestrator::inference_pins::current();
+    let now = cairn_fleet::unix_time_ms() as i64;
+    let row = {
+        let held = INVENTORY.lock().await;
+        let inventory = load_inventory(db).await?;
+        let profile = inventory
+            .profiles
+            .get(&InferenceProfileId::from(profile_id))
+            .ok_or_else(|| {
+                format!("there is no profile {profile_id}; cairn://inference/profiles lists them")
+            })?
+            .clone();
+        let Some((mut candidate, template, from, to)) = candidate(&profile, &pins) else {
+            return Err(format!(
+                "profile {profile_id} runs its template's current engine pin, or no pinned engine; there is nothing to re-verify it onto"
+            ));
+        };
+        let gate = Gate::load(db).await?;
+        if let Some(why) = gate.reverify_refusal(&profile) {
+            return Err(format!(
+                "profile {profile_id} cannot be re-verified on {to}: {why}"
+            ));
+        }
+        let candidate_surface = surface_of(&candidate);
+        if candidate_surface != surface {
+            return Err(format!(
+                "the engine pin for template {template} is no longer what the page showed (it is {to} now); nothing was written, so read the page again and re-verify on what it shows"
+            ));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        candidate.id =
+            InferenceProfileId::from(format!("{profile_id}-reverify-{}", &id[..8]).as_str());
+        candidate.origin = ProfileOrigin::Authored;
+        let governed = gate.governs(&profile);
+        let row = PinMove {
+            id,
+            profile: profile_id.to_string(),
+            candidate: candidate.id.to_string(),
+            pool: pool.key.to_string(),
+            template,
+            from,
+            to,
+            profile_digest: digest(&profile),
+            candidate_digest: digest(&candidate),
+            surface_digest: candidate_surface,
+            governed,
+            approved_by: governed.then(|| requested_by.to_string()),
+            approved_at: governed.then_some(now),
+            verification: None,
+            state: VERIFYING.into(),
+            reason: None,
+            started_at: now,
+            finished_at: None,
+        };
+        let mut records = Inventory::default();
+        records.insert_profile(candidate);
+        let (changes, _) = prepare_inventory_write(
+            db,
+            &inventory,
+            &Authoring::Patch {
+                upsert: Some(records.to_yaml()),
+                remove: Removals::default(),
+            },
+            &held,
+        )
+        .await?;
+        let inserted = row.clone();
+        db.write(move |conn| {
+            let (changes, row) = (changes.clone(), inserted.clone());
+            Box::pin(async move {
+                save_rows_in(conn, changes, row.started_at, None).await?;
+                conn.execute(
+                    &format!(
+                        "INSERT INTO inference_pin_moves ({PIN_MOVE_COLUMNS})
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                                 NULL, ?14, NULL, ?15, NULL)"
+                    ),
+                    params![
+                        row.id,
+                        row.profile,
+                        row.candidate,
+                        row.pool,
+                        row.template,
+                        row.from,
+                        row.to,
+                        row.profile_digest,
+                        row.candidate_digest,
+                        row.surface_digest,
+                        i64::from(row.governed),
+                        row.approved_by,
+                        row.approved_at,
+                        row.state,
+                        row.started_at
+                    ],
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|error| format!("write inference_pin_moves: {error}"))?;
+        row
+    };
+    let plan = match inference_verify::begin(
+        db,
+        &row.candidate,
+        &pool,
+        &orch.fleet.network(),
+        requested_by,
+        now,
+    )
+    .await
+    {
+        Ok(plan) => plan,
+        Err(why) => {
+            let said = settle(db, &row.id).await;
+            return Err(match said {
+                Ok(_) => format!("{why}; profile {profile_id} is unchanged"),
+                Err(also) => format!("{why}; and then {also}"),
+            });
+        }
+    };
+    let live = inference_verify::Live::new(orch.clone())?;
+    let (db, requested_by) = (db.clone(), requested_by.to_string());
+    let (move_id, candidate, said_pool) = (
+        row.id.clone(),
+        InferenceProfileId::from(row.candidate.as_str()),
+        pool.key.to_string(),
+    );
+    let first = plan.clone();
+    cairn_common::task::spawn(async move {
+        if let Err(error) = inference_verify::verify_in_order(
+            &db,
+            &live,
+            vec![candidate],
+            &pool,
+            &requested_by,
+            false,
+            None,
+            Some(first),
+        )
+        .await
+        {
+            log::warn!("inference: re-verify {move_id} stopped: {error}");
+        }
+        match settle(&db, &move_id).await {
+            Ok(said) => log::info!("inference: re-verify {move_id}: {said}"),
+            Err(error) => log::warn!("inference: re-verify {move_id} could not settle: {error}"),
+        }
+    });
+    Ok(format!(
+        "Re-verifying {profile_id} on {} ({} → {}) on {said_pool} (verification {}), reaching its head at {}. It moves onto the new engine only if this passes.",
+        row.to, row.from, row.to, plan.id, plan.head
+    ))
+}
+
+fn moved_profile(
+    m: &PinMove,
+    gate: &Gate,
+    inventory: &Inventory,
+    verifications: &[VerificationRow],
+) -> Result<(InferenceProfile, String), String> {
+    let row = m
+        .verification
+        .as_deref()
+        .and_then(|id| verifications.iter().find(|row| row.id == id))
+        .ok_or("its verification never started")?;
+    if row.outcome != "passed" {
+        return Err(format!(
+            "verification {} {}{}",
+            row.id,
+            row.outcome,
+            row.reason
+                .as_deref()
+                .map(|why| format!(": {why}"))
+                .unwrap_or_default()
+        ));
+    }
+    let original = inventory
+        .profiles
+        .get(&InferenceProfileId::from(m.profile.as_str()))
+        .ok_or_else(|| format!("profile {} is gone", m.profile))?;
+    if digest(original) != m.profile_digest {
+        return Err(format!(
+            "profile {} was changed while its candidate was verified; a move lands only on the profile as it was when it began",
+            m.profile
+        ));
+    }
+    let candidate = inventory
+        .profiles
+        .get(&InferenceProfileId::from(m.candidate.as_str()))
+        .ok_or_else(|| format!("its candidate {} is gone", m.candidate))?;
+    if row.profile != m.candidate || row.profile_digest != digest(candidate) {
+        return Err(format!(
+            "its candidate {} is not what verification {} passed",
+            m.candidate, row.id
+        ));
+    }
+    if m.governed {
+        if digest(candidate) != m.candidate_digest || surface_of(candidate) != m.surface_digest {
+            return Err(format!(
+                "its candidate {} is not what the operator approved",
+                m.candidate
+            ));
+        }
+        let promoted = gate.owned(&m.profile).is_some_and(|owned| {
+            owned.promoted.is_some() && owned.profile_digest == m.profile_digest
+        });
+        if !promoted {
+            return Err(format!(
+                "profile {} is no longer promoted as it stood when the re-verify began",
+                m.profile
+            ));
+        }
+    }
+    let mut moved = candidate.clone();
+    moved.id = original.id.clone();
+    moved.origin = original.origin.clone();
+    Ok((moved, row.id.clone()))
+}
+
+pub async fn settle(db: &LocalDb, id: &str) -> Result<String, String> {
+    let held = INVENTORY.lock().await;
+    let m = load_moves(db)
+        .await?
+        .into_iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| format!("there is no re-verify {id}"))?;
+    if m.state != VERIFYING {
+        return Ok(format!("it already {}", m.state));
+    }
+    let inventory = load_inventory(db).await?;
+    let verifications = load_verifications(db).await?;
+    if let Some(running) = m
+        .verification
+        .as_deref()
+        .and_then(|v| verifications.iter().find(|row| row.id == v))
+        .filter(|row| row.outcome == "running")
+    {
+        return Ok(format!("verification {} is still running", running.id));
+    }
+    let gate = Gate::load(db).await?;
+    let candidate = InferenceProfileId::from(m.candidate.as_str());
+    let remove = Removals {
+        profiles: inventory
+            .profiles
+            .contains_key(&candidate)
+            .then(|| candidate.clone())
+            .into_iter()
+            .collect(),
+        deployments: inventory
+            .deployments
+            .values()
+            .filter(|deployment| deployment.profile == candidate)
+            .map(|deployment| deployment.id.clone())
+            .collect::<Vec<DeploymentId>>(),
+        ..Removals::default()
+    };
+    let now = cairn_fleet::unix_time_ms() as i64;
+    let why = match moved_profile(&m, &gate, &inventory, &verifications) {
+        Ok((moved, verification)) => {
+            let mut records = Inventory::default();
+            records.insert_profile(moved.clone());
+            match prepare_inventory_write(
+                db,
+                &inventory,
+                &Authoring::Patch {
+                    upsert: Some(records.to_yaml()),
+                    remove: remove.clone(),
+                },
+                &held,
+            )
+            .await
+            {
+                Ok((changes, _)) => {
+                    let (moved_digest, moved_surface) = (digest(&moved), surface_of(&moved));
+                    let written = m.clone();
+                    let verification_id = verification.clone();
+                    db.write(move |conn| {
+                        let (changes, m) = (changes.clone(), written.clone());
+                        let (verification, moved_digest, moved_surface) = (
+                            verification_id.clone(),
+                            moved_digest.clone(),
+                            moved_surface.clone(),
+                        );
+                        Box::pin(async move {
+                            save_rows_in(conn, changes, now, None).await?;
+                            conn.execute(
+                                "UPDATE inference_verifications SET profile_id = ?2, profile_digest = ?3
+                                  WHERE id = ?1",
+                                params![verification.clone(), m.profile.clone(), moved_digest.clone()],
+                            )
+                            .await?;
+                            if m.governed {
+                                conn.execute(
+                                    "UPDATE inference_generated_profiles
+                                        SET profile_digest = ?2, surface_digest = ?3,
+                                            promoted_verification_id = ?4
+                                      WHERE profile_id = ?1",
+                                    params![
+                                        m.profile.clone(),
+                                        moved_digest,
+                                        moved_surface,
+                                        verification
+                                    ],
+                                )
+                                .await?;
+                            }
+                            conn.execute(
+                                "UPDATE inference_pin_moves SET state = ?2, finished_at = ?3
+                                  WHERE id = ?1 AND state = ?4",
+                                params![m.id, MOVED, now, VERIFYING],
+                            )
+                            .await?;
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .map_err(|error| format!("write the move: {error}"))?;
+                    log::info!(
+                        "inference: re-verify {} moved profile {} from {} onto {}",
+                        m.id,
+                        m.profile,
+                        m.from,
+                        m.to
+                    );
+                    return Ok(format!(
+                        "verification {verification} passed, and profile {} now runs {}",
+                        m.profile, m.to
+                    ));
+                }
+                Err(refused) => format!(
+                    "it passed, but the move could not be written: {}",
+                    String::from(refused)
+                ),
+            }
+        }
+        Err(why) => why,
+    };
+    fail(db, &inventory, &m, remove, why, &held, now).await
+}
+
+async fn fail(
+    db: &LocalDb,
+    inventory: &Inventory,
+    m: &PinMove,
+    remove: Removals,
+    why: String,
+    held: &tokio::sync::MutexGuard<'_, ()>,
+    now: i64,
+) -> Result<String, String> {
+    let (changes, reason) = match prepare_inventory_write(
+        db,
+        inventory,
+        &Authoring::Patch {
+            upsert: None,
+            remove,
+        },
+        held,
+    )
+    .await
+    {
+        Ok((changes, _)) => (changes, why.clone()),
+        Err(refused) => (
+            Vec::new(),
+            format!(
+                "{why}; its candidate {} could not be removed yet ({}), and is removed at the next start",
+                m.candidate,
+                String::from(refused)
+            ),
+        ),
+    };
+    let (id, stored) = (m.id.clone(), reason.clone());
+    db.write(move |conn| {
+        let (changes, id, reason) = (changes.clone(), id.clone(), stored.clone());
+        Box::pin(async move {
+            save_rows_in(conn, changes, now, None).await?;
+            conn.execute(
+                "UPDATE inference_pin_moves SET state = ?2, reason = ?3, finished_at = ?4
+                  WHERE id = ?1 AND state = ?5",
+                params![id, FAILED, reason, now, VERIFYING],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| format!("write inference_pin_moves: {error}"))?;
+    log::info!(
+        "inference: re-verify {} left profile {} on {}: {reason}",
+        m.id,
+        m.profile,
+        m.from
+    );
+    Ok(format!("profile {} is unchanged: {reason}", m.profile))
+}
+
+pub async fn recover(db: &LocalDb) -> Result<(), String> {
+    let booted = cairn_fleet::unix_time_ms() as i64;
+    for m in load_moves(db).await? {
+        if m.started_at >= booted {
+            continue;
+        }
+        if m.state == VERIFYING {
+            settle(db, &m.id).await?;
+            continue;
+        }
+        let held = INVENTORY.lock().await;
+        let inventory = load_inventory(db).await?;
+        let candidate = InferenceProfileId::from(m.candidate.as_str());
+        if !inventory.profiles.contains_key(&candidate) {
+            continue;
+        }
+        let remove = Removals {
+            profiles: vec![candidate.clone()],
+            deployments: inventory
+                .deployments
+                .values()
+                .filter(|deployment| deployment.profile == candidate)
+                .map(|deployment| deployment.id.clone())
+                .collect(),
+            ..Removals::default()
+        };
+        let (changes, _) = prepare_inventory_write(
+            db,
+            &inventory,
+            &Authoring::Patch {
+                upsert: None,
+                remove,
+            },
+            &held,
+        )
+        .await?;
+        cairn_core::internal::orchestrator::inference::save_rows(db, changes, booted).await?;
+        log::info!(
+            "inference: removed candidate {} left by re-verify {}",
+            m.candidate,
+            m.id
+        );
+    }
+    Ok(())
+}

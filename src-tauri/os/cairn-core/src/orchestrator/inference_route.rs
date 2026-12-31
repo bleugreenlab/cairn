@@ -1,3 +1,4 @@
+use crate::orchestrator::inference_records::deployment_phases;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,7 +17,6 @@ use cairn_models::types::catalog::VerbKind;
 use cairn_models::wire::withdrawal::Withdrawal;
 
 use super::inference::load_inventory;
-use super::inference_control::deployment_phases;
 use super::inference_keys::{self, Keyed as _};
 use super::Orchestrator;
 use crate::fleet::models::requests::RequestState;
@@ -153,10 +153,10 @@ async fn healthy_now(orch: &Orchestrator) -> Result<BTreeSet<DeploymentId>, Stri
         .collect())
 }
 
-pub(crate) async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, String> {
+pub async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, String> {
     let mut inventory = served_inventory(orch).await?;
     let records = load_inventory(&orch.db.local).await?;
-    let unpromoted = super::inference_generate::promotion::Gate::load(&orch.db.local)
+    let unpromoted = crate::orchestrator::inference_records::Gate::load(&orch.db.local)
         .await?
         .unpromoted_profiles(&records);
     inventory
@@ -450,13 +450,13 @@ fn withdrawal_of(deployment: &DeploymentId) -> Withdrawal {
     withdrawals().entry(deployment.clone()).or_default().clone()
 }
 
-pub(crate) fn withdraw(deployment: &DeploymentId) -> Withdrawal {
+pub fn withdraw(deployment: &DeploymentId) -> Withdrawal {
     let withdrawal = withdrawal_of(deployment);
     withdrawal.withdraw();
     withdrawal
 }
 
-pub(crate) fn renew(deployment: &DeploymentId) {
+pub fn renew(deployment: &DeploymentId) {
     let mut withdrawals = withdrawals();
     if withdrawals
         .get(deployment)
@@ -490,7 +490,7 @@ pub fn ready_blocking(
     )
 }
 
-pub(crate) fn ready_profile_blocking(
+pub fn ready_profile_blocking(
     orch: &Orchestrator,
     model: &str,
     profile: &str,
@@ -626,7 +626,7 @@ fn measured_table() -> MutexGuard<'static, BTreeMap<DeploymentId, Measured>> {
     MEASURED.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub(crate) fn measures() -> BTreeMap<DeploymentId, EngineMeasure> {
+pub fn measures() -> BTreeMap<DeploymentId, EngineMeasure> {
     measured_table()
         .iter()
         .map(|(id, measured)| (id.clone(), measured.measure))
@@ -710,8 +710,8 @@ async fn probe(
 
 #[cfg(test)]
 mod tests {
-    use super::super::inference_control::testing::{sparks_db, DSV4F};
     use super::*;
+    use crate::orchestrator::inference_records::testing::{sparks_db, DSV4F};
 
     #[tokio::test]
     async fn a_route_is_refused_while_its_key_cannot_be_read() {

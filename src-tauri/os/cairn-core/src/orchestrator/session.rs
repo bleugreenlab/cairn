@@ -3851,7 +3851,7 @@ pub fn start_agent_session(
     let held_at_gate = {
         let issue_ids: Vec<&str> = db_context.run_issue_id.iter().map(String::as_str).collect();
         run_db_blocking(|| {
-            super::inference_generate::scope::mark_run(
+            orch.inference().mark_run(
                 &orch.db.local,
                 run_id,
                 db_context.job_id.as_deref(),

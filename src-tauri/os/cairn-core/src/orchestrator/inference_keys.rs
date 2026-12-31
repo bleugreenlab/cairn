@@ -48,7 +48,7 @@ pub(crate) fn slot(
 
 // WHY: an error is never "no key": a running engine may hold the key that could not be read, and
 // a request without it reads as an engine that has stopped.
-pub(crate) fn key(id: &DeploymentId) -> Result<Option<DeploymentApiKey>, String> {
+pub fn key(id: &DeploymentId) -> Result<Option<DeploymentApiKey>, String> {
     locator(id.as_str())
         .and_then(|at| {
             slots::resolve_at(&at, &source(id), FIELD, "inference request")
@@ -67,7 +67,7 @@ fn mint() -> Zeroizing<String> {
     ))
 }
 
-pub(crate) fn ensure(id: &DeploymentId) -> Result<DeploymentApiKey, String> {
+pub fn ensure(id: &DeploymentId) -> Result<DeploymentApiKey, String> {
     let _changing = changing();
     if let Some(key) = key(id)? {
         return Ok(key);
@@ -80,14 +80,14 @@ pub(crate) fn ensure(id: &DeploymentId) -> Result<DeploymentApiKey, String> {
     Ok(DeploymentApiKey::new(minted.to_string()))
 }
 
-pub(crate) fn forget(id: &DeploymentId) -> Result<(), String> {
+pub fn forget(id: &DeploymentId) -> Result<(), String> {
     let _changing = changing();
     slots::delete(&locator(id.as_str())?, &[])
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
-pub(crate) trait Keyed {
+pub trait Keyed {
     fn keyed(self, key: Option<&DeploymentApiKey>) -> Self;
 }
 

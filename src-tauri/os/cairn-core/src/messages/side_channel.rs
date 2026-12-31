@@ -207,7 +207,7 @@ impl SideChannelNotice {
     }
 }
 
-pub(crate) async fn pending_owed_result_count(db: &LocalDb, job_id: &str) -> usize {
+pub async fn pending_owed_result_count(db: &LocalDb, job_id: &str) -> usize {
     peek_pending_side_channel_for_job_async(db, job_id)
         .await
         .map(|notices| {
@@ -784,42 +784,6 @@ mod tests {
             "[Side-channel] an agent posted a message on this issue cairn://p/proj/42:\nmessage for siblings"
         );
         assert_eq!(claimed[0].channel_type(), "issue_message");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_verification_result_is_queued_once_as_cairns_own_and_is_owed() {
-        let db = migrated_db().await;
-        seed_parent_job(&db, "job-a").await;
-        let content =
-            "Cairn: verification v1 of draft profile d on pool box failed: out of memory.";
-        use crate::orchestrator::inference_generate::settlement::queue;
-        assert!(queue(&db, "job-a", "v1", content, "failed").await.unwrap());
-        assert!(
-            queue(&db, "job-a", "v1", content, "failed").await.unwrap(),
-            "a repeat finds it still owed"
-        );
-        assert_eq!(pending_owed_result_count(&db, "job-a").await, 1);
-        let notice = peek_pending_side_channel_for_job_async(&db, "job-a")
-            .await
-            .unwrap()
-            .remove(0);
-        assert_eq!(
-            notice.origin,
-            SideChannelOrigin::InferenceVerification {
-                verification: "v1".into()
-            }
-        );
-        assert_eq!(notice.render(), content);
-        assert_eq!(notice.channel_type(), "inference_verification");
-        let claimed = claim_pending_side_channel_for_job_async(&db, "job-a")
-            .await
-            .unwrap();
-        assert_eq!(claimed.len(), 1);
-        assert!(
-            !queue(&db, "job-a", "v1", content, "failed").await.unwrap(),
-            "once delivered, a replay neither queues it again nor owes a wake"
-        );
-        assert_eq!(pending_owed_result_count(&db, "job-a").await, 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

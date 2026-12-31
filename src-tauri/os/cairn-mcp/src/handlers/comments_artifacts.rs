@@ -10,12 +10,12 @@ use cairn_core::artifacts::writes::{
     enforce_artifact_schema, load_latest_artifact, store_artifact_version,
 };
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::orchestrator::inference_generate::profile as inference_profile;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::ConfirmPolicy;
 use cairn_core_base::text_edits::text_replacement::{
     FieldNoun, FieldSearch, FieldsEdited, TextReplacement,
 };
+use cairn_inference_host::inference_generate::profile as inference_profile;
 
 fn refuse_thread_session_artifact(
     number: i32,
@@ -217,7 +217,7 @@ pub async fn write_artifact_change(
     // WHY: the profile turn is held from rendering through binding, so the write never
     // lands beside a confirmation.
     let _profile_turn = if output_name == inference_profile::PROFILE_ARTIFACT {
-        Some(inference_profile::profile_turn().await)
+        Some(cairn_core::internal::orchestrator::inference_records::profile_turn().await)
     } else {
         None
     };

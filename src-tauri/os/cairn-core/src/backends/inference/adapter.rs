@@ -27,7 +27,7 @@ fn authorization(route: &Route) -> Option<(String, String)> {
         .map(|key| ("authorization".to_string(), key.bearer()))
 }
 
-pub(super) fn endpoint(route: &Route) -> Endpoint {
+pub fn endpoint(route: &Route) -> Endpoint {
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     headers.extend(authorization(route));
     Endpoint {
@@ -104,7 +104,7 @@ pub fn decision_route(
     }
 }
 
-pub(super) fn embed_route(route: &Route) -> cairn_models::interface::embed::EmbedRoute {
+pub fn embed_route(route: &Route) -> cairn_models::interface::embed::EmbedRoute {
     let mut embed = cairn_models::embed::openai::route_for(
         INFERENCE_BACKEND_KEY,
         INFERENCE_BACKEND_NAME,

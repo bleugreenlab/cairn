@@ -76,6 +76,7 @@ pub fn test_surface_ports() -> cairn_core::internal::SurfacePorts {
     cairn_core::internal::SurfacePorts {
         resources: std::sync::Arc::new(crate::ResourcesHost),
         callbacks: std::sync::Arc::new(cairn_mcp::CallbackHost),
+        inference: std::sync::Arc::new(cairn_inference_host::InferenceHost),
         pr: std::sync::Arc::new(cairn_pr::PrHost),
         publications: std::sync::Arc::new(cairn_publications::PublicationsHost),
         search: std::sync::Arc::new(cairn_search::SearchHost),

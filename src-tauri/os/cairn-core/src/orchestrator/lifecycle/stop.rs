@@ -990,7 +990,7 @@ pub fn operator_stop_run(
     }
     let stopped = stop_session(orch, run_id);
     if let Some(job_id) = &job_id {
-        crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
+        orch.inference().operator_stopped(orch, job_id);
         if stopped.is_ok() && origin.is_operator() {
             crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
             crate::notifications::parent_wakes::operator_stopped(orch, job_id);
@@ -1040,7 +1040,7 @@ pub fn operator_stop_job(
         )?;
     }
     let stopped = stop_job(orch, job_id);
-    crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
+    orch.inference().operator_stopped(orch, job_id);
     if stopped.is_ok() && operator_stop {
         crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
         crate::notifications::parent_wakes::operator_stopped(orch, job_id);

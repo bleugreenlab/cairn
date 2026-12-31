@@ -2018,13 +2018,12 @@ async fn handle_write_attempt(
         let draft_item = payload
             .changes
             .iter()
-            .position(cairn_core::internal::orchestrator::inference_generate::scope::submits_draft);
+            .position(cairn_inference_host::inference_generate::scope::submits_draft);
         if let Some(index) = draft_item.filter(|_| has_file_targets || write_call.is_none()) {
             return deny_change(
                 &payload.changes,
                 index,
-                cairn_core::internal::orchestrator::inference_generate::scope::UNGUARDED_DRAFT
-                    .to_string(),
+                cairn_inference_host::inference_generate::scope::UNGUARDED_DRAFT.to_string(),
             );
         }
 

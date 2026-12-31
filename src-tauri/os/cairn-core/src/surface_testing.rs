@@ -7,12 +7,15 @@ use crate::address_read::SearchSnapshot;
 use crate::callback::{
     dispatch_types::DispatchOutput, port::CallbackPort, types::McpCallbackRequest,
 };
+use crate::execution::checkpoints::ConfirmError;
 use crate::execution::filing::{ExecutionFiling, StartedExecution};
 use crate::execution::recipe::LaunchIntent;
 use crate::execution::terminal_refs::StopOutcome;
+use crate::inference_port::{InferencePort, SavedProfile};
 use crate::merge_requests::port::{PrOpened, PrPort};
 use crate::models::{ActionRun, PrCache};
 use crate::models::{BranchTarget, Continuity};
+use crate::orchestrator::inference_records::Heads;
 use crate::orchestrator::Orchestrator;
 use crate::publication_port::{PublicationPort, StartRequest};
 use crate::resource_support::testing::ResourceTripwire;
@@ -33,6 +36,8 @@ use cairn_config::project_source::ConfigRevision;
 use cairn_core_base::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::requests::SettlementOutcome;
+use cairn_inference::control::Request;
+use cairn_inference::DeploymentId;
 
 static INSTALLED: OnceLock<SurfacePorts> = OnceLock::new();
 
@@ -51,6 +56,7 @@ pub fn tripwires() -> SurfacePorts {
     SurfacePorts {
         resources: Arc::new(ResourceTripwire),
         callbacks: Arc::new(CallbackTripwire),
+        inference: Arc::new(InferenceTripwire),
         pr: Arc::new(PrTripwire),
         publications: Arc::new(PublicationTripwire),
         search: Arc::new(SearchTripwire),
@@ -83,6 +89,7 @@ pub(crate) fn tripped(surface: &str, method: &str) -> ! {
 }
 
 struct CallbackTripwire;
+struct InferenceTripwire;
 struct PrTripwire;
 struct PublicationTripwire;
 struct SearchTripwire;
@@ -210,6 +217,98 @@ impl UpstreamPort for UpstreamTripwire {
         _: Option<&'a ConfigRevision>,
     ) -> BoxFuture<'a, Result<(String, ConfigRevision), String>> {
         tripped("upstream", "requested_check")
+    }
+}
+
+impl InferencePort for InferenceTripwire {
+    fn start_control(&self, _: &Orchestrator) {}
+
+    fn start_recovery(&self, _: &Orchestrator) {}
+
+    fn job_ended(&self, _: &Orchestrator, _: &str) {}
+
+    fn operator_stopped(&self, _: &Orchestrator, _: &str) {}
+
+    fn issue_resolved<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn admit_launch<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn mark_run<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a [&'a str],
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn before_confirm<'a>(
+        &'a self,
+        _: &'a Orchestrator,
+        _: &'a LocalDb,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<SavedProfile>, ConfirmError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn after_confirm<'a>(&'a self, _: &'a Orchestrator, _: &'a SavedProfile) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn request<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a dyn Heads,
+        _: &'a str,
+        _: Request,
+        _: i64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        tripped("inference", "request")
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a dyn Heads,
+        _: &'a DeploymentId,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        tripped("inference", "launch")
+    }
+
+    fn note_waiting<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a DeploymentId,
+        _: String,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        tripped("inference", "note_waiting")
+    }
+
+    fn refuse<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a DeploymentId,
+        _: String,
+        _: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        tripped("inference", "refuse")
     }
 }
 
