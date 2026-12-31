@@ -66,7 +66,7 @@ async fn main() {
         ["offload", db, archive] => offload(db, archive).await,
         ["probe", db, archive, execution] => probe(db, archive, execution).await,
         _ => Err(
-            "usage: archive_offload_clone fold|counts|snapshot|compare|offload|probe ... (see the database-migrations skill)"
+            "usage: archive_offload_clone fold|counts|snapshot|compare|offload|probe ... (see docs/retention.md)"
                 .to_string(),
         ),
     };

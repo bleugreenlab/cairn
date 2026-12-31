@@ -74,7 +74,7 @@ pub fn address_refusal(uri: &str) -> Option<String> {
     }
     Some(format!(
         "`{address}` no longer opens: recipes are retired. {} The settings go in the payload when \
-         you file an issue; cairn://skills/recipe-authoring explains them.",
+         you file an issue; cairn://skills/delegation explains them.",
         guidance(Some(address), SettingsPlace::ExecutionObject)
     ))
 }
@@ -117,7 +117,7 @@ mod tests {
                 hint.contains(r#"`execution: {"addons":[],"review":false}`"#),
                 "{hint}"
             );
-            assert!(hint.contains("cairn://skills/recipe-authoring"), "{hint}");
+            assert!(hint.contains("cairn://skills/delegation"), "{hint}");
         }
         for uri in [
             "cairn://recipes",

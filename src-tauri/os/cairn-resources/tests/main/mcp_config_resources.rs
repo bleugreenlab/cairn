@@ -65,7 +65,7 @@ async fn a_retired_recipe_address_is_answered_with_the_settings_that_replace_it(
             );
             assert!(answer.contains(settings), "{address}: {answer}");
             assert!(
-                answer.contains("cairn://skills/recipe-authoring"),
+                answer.contains("cairn://skills/delegation"),
                 "{address}: {answer}"
             );
         }

@@ -61,7 +61,7 @@ async fn main() {
         ["report", db] => report(db).await,
         ["decode", archive, n] => decode(archive, n).await,
         _ => Err(
-            "usage: history_pack_clone fold|snapshot|compare|pack|identity|report|decode ... (see the database-migrations skill)"
+            "usage: history_pack_clone fold|snapshot|compare|pack|identity|report|decode ... (see docs/retention.md)"
                 .to_string(),
         ),
     };

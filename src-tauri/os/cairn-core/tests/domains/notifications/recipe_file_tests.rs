@@ -162,7 +162,7 @@ async fn an_upgrade_names_each_scopes_recipe_files_once_and_touches_none() {
     );
     assert!(!stored.summary.contains("checkout-only"));
     for entry in [&workspace, &project, &stored] {
-        assert_eq!(entry.source_uri, "cairn://skills/recipe-authoring");
+        assert_eq!(entry.source_uri, "cairn://skills/delegation");
     }
 
     write(home.join("recipes/later.yaml"), PRESET);

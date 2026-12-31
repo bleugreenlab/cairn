@@ -19,17 +19,10 @@ workflow and setup requirements.
 
 ## Configure
 
-First read `cairn://p/<P>/settings` to identify the project's selected configuration
-source and read its write affordance. Configure the detected stack's setup commands
-and useful dev/terminal commands using the project-config skill's canonical keys.
-
-For Workspace, patch that settings resource using camelCase keys, then read it back
-to confirm. Supplied fields replace whole fields, so preserve existing entries you
-intend to keep. Use source-aware project resources for skills and definitions;
-never write checkout `.cairn/` files or direct store paths for this source.
-
-For InTree, edit `.cairn/config.yaml` on your branch and commit the change. Keep the
-existing project trust requirements; agents cannot grant trust.
+Read [project-config](cairn://skills/project-config) and `cairn://p/<P>/settings` first:
+the project's selected source, Workspace or InTree, decides where each change is written.
+Then configure the detected stack's setup commands and useful dev/terminal commands, and
+read the settings back to confirm.
 
 ## Draft contribution policy for a registered fork
 
@@ -45,7 +38,7 @@ upstream, sign an agreement, or write to either repository's remote.
 
 Cite the paths and revisions that support the draft. Distinguish rules not
 found in accessible sources from files or revisions you could not inspect.
-Use the project-config skill for the schema. If a template reserves a
+The schema is in project-config. If a template reserves a
 section for the author's own words (for example, a TLDR), propose a
 `humanFields` entry with its exact heading and `obtain: operator`.
 Record agreement requirements without inferring operator assent. When the
@@ -63,9 +56,8 @@ draft in a new question and wait for explicit confirmation. Decline,
 cancellation, or no confirmation leaves both the policy and skill
 unchanged; the general skill-writing step below must not bypass that decision.
 
-Apply only the confirmed draft, using the selected source. For Workspace,
-patch the contribution field in project settings and read it back before
-creating or updating `contributing` through
+Apply only the confirmed draft, to the selected source. For Workspace, read the
+patched policy back before creating or updating `contributing` through
 `cairn://p/<P>/skills` or `cairn://p/<P>/skills/contributing`, respectively.
 Read the project skill affordance first; never substitute the generic
 `cairn://skills` endpoint. Keep softer conventions such as review etiquette
@@ -79,20 +71,17 @@ Create or update the repo-root `AGENTS.md` — the file Cairn injects as the pro
 layer. Make it the what/where map an agent needs to navigate the codebase:
 structure, the key files and what they're for, the common dev/test/build commands,
 and the conventions that matter. Keep it concise and point to deeper docs where they
-exist. `AGENTS.md` is ordinary repository documentation, distinct from Cairn's
-selected configuration source: Workspace does not forbid code or documentation
-edits. Commit those edits on your branch independently of Workspace configuration.
+exist. `AGENTS.md` is ordinary repository documentation: commit it on your branch
+whichever configuration source the project uses.
 
 ## Propose skills
 
 When you find a pattern worth capturing — a distinctive architecture, an API
-convention, a testing approach — author a project skill. The skill-making skill
-covers how to write one well; read the project skill resource's affordance before
-writing. For Workspace, use the source-aware resource: its definitions are already
-trusted, and shipped checkout declarations are ignored, not awaiting trust.
-For InTree, author under `.cairn/skills/` and commit on your branch. If the project
-is untrusted, explain that the operator must trust it before those definitions
-take effect (the library-definitions skill).
+convention, a testing approach — author a project skill, following
+[skill-making](cairn://skills/skill-making). For Workspace, write it through
+`cairn://p/<P>/skills`; for InTree, author it under `.cairn/skills/` and commit on your
+branch. If an InTree project is untrusted, tell the operator that its skills and commands
+do nothing until they trust it ([library-definitions](cairn://skills/library-definitions)).
 
 ## File discovery issues
 

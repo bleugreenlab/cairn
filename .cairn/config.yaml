@@ -39,11 +39,6 @@ references:
 - name: pi
   git: https://github.com/earendil-works/pi
 mcpServers:
-  turso:
-    type: stdio
-    command: tursodb
-    args:
-    - --mcp
   cairn-bugs:
     type: http
     url: https://api.cairn.computer/bugs/mcp
@@ -2121,7 +2116,6 @@ extraInputs:
   # The Linux setup script installs the executor account's Rust at this pin.
   - rust-toolchain.toml
   - fixtures/executor-protocol-ledger-cases.json
-  - infra/sync-supervisor/**
   - src-tauri/Cargo.lock
   - src-tauri/Cargo.toml
   - src-tauri/tauri.conf.json
@@ -2180,7 +2174,7 @@ extraInputs:
   - fixtures/run-admission/call.json
   ts:@cairn/ui:
   - fixtures/substrate-health-snapshot.json
-  - src-tauri/packs/core/skills/chat-views/SKILL.md
+  - src-tauri/packs/core/skills/diagram-authoring/references/native-reports.md
   # models.test.ts imports the golden file cairn-core's catalog test writes.
   - src-tauri/os/cairn-core/src/orchestrator/fixtures/catalog_listing.json
   rust:cairn-checks:

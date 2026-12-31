@@ -217,9 +217,6 @@ mod tests {
             message.contains(r#"`execution: {"addons":[],"review":false}`"#),
             "{message}"
         );
-        assert!(
-            message.contains("cairn://skills/recipe-authoring"),
-            "{message}"
-        );
+        assert!(message.contains("cairn://skills/delegation"), "{message}");
     }
 }

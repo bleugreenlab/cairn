@@ -8,7 +8,7 @@ use cairn_core_base::project_source_context::ProjectSourceContext;
 
 const MARKER: &str = "recipe-files-noticed";
 const CATEGORY: &str = "recipe-files";
-const RESOURCE: &str = "cairn://skills/recipe-authoring";
+const RESOURCE: &str = "cairn://skills/delegation";
 const SHOWN_SETTINGS: usize = 400;
 
 pub(super) fn migrate(orch: &Orchestrator) -> Result<(), String> {

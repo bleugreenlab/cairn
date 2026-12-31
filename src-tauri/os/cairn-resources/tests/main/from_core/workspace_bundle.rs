@@ -25,7 +25,7 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         "routes/github-mention.yaml",
         "routes/post-relevance.yaml",
         "skills/browser/SKILL.md",
-        "skills/recipe-authoring/SKILL.md",
+        "skills/delegation/SKILL.md",
         "workflows/fan-out/workflow.yaml",
     ] {
         assert!(
@@ -109,4 +109,41 @@ fn the_shipped_packs_install_the_default_set_and_offer_the_rest() {
         &cairn_core::config::machine_services::MachineServiceSnapshot::empty()
     )
     .contains_key("matlab"));
+}
+
+#[tokio::test]
+async fn a_project_without_the_coding_bundle_reads_the_merged_skills() {
+    use crate::callback_fixtures::read_resource_as_run;
+    use crate::common;
+
+    const RUN: &str = "run-knowledge-only";
+    let (temp, db, orch, repo) = common::project_resource_fixture("proj").await;
+    sync_one_pack(
+        &RealGitClient,
+        &RealFileSystem,
+        shipped_resources(),
+        &common::config_dir(&temp),
+        "core",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+    std::fs::write(
+        repo.join(".cairn/config.yaml"),
+        "contextualPackages:\n  bundles: [knowledge]\n",
+    )
+    .unwrap();
+    common::seed_authenticated_thread_run(&db, "project-proj", "reader", RUN).await;
+
+    let coding = read_resource_as_run(&orch, "cairn://skills/git-workflow", Some(RUN)).await;
+    assert!(coding.contains("Skill not found"), "{coding}");
+    for (uri, expected) in [
+        (
+            "cairn://skills/diagram-authoring/references/native-reports.md",
+            "## Rules for a cairn-view",
+        ),
+        ("cairn://skills/delegation", "## Writing the brief"),
+    ] {
+        let body = read_resource_as_run(&orch, uri, Some(RUN)).await;
+        assert!(body.contains(expected), "{uri}: {body}");
+    }
 }

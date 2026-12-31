@@ -1,7 +1,7 @@
 ---
 name: project-config
 bundles: [core]
-description: Use when changing project configuration through settings resources or InTree `.cairn/config.yaml` (setupCommands, checks, contribution, requires, contextualPackages), onboarding a project, or when a config key seems ignored.
+description: Use when changing project settings or `.cairn/config.yaml` (setupCommands, checks, contribution, requires, contextualPackages), or when a config key seems ignored.
 ---
 
 # Project config
@@ -30,12 +30,9 @@ persisted source, not the presence of checkout `.cairn/`, determines what is in 
   `checks` change governs the commits carrying it and reaches new work once
   merged; the settings resource refuses InTree `checks` patches.
 
-**Untrusted InTree commands do not run.** `setupCommands`, `checks`,
-`terminalCommands`, `approvedCommands`, `mcpServers`, `landing.regenerate`,
-`caches` and `.cairn/services/` require operator trust (**Trust project** on the
-project's own page in Settings; the same trust as library definitions). Other keys, including `defaultBranch`,
-apply either way. Agents cannot grant trust. Workspace definitions are trusted by
-construction; shipped checkout configuration is ignored, not waiting for trust.
+**Untrusted InTree commands do not run**, `setupCommands` and `checks` among them.
+Which keys wait for the operator's trust, and how it is given, is in
+[library-definitions](cairn://skills/library-definitions).
 
 A Workspace `checks` patch governs checks that start after it, never ones already queued or
 running. A change to checks, setup or requirements can re-run main's checks without a merge.
@@ -134,10 +131,6 @@ prefix, free commit messages, no issue-link, agreement or disclosure
 requirement, and not draft. Settings distinguishes a declaration from its
 effective defaults and reports invalid configuration rather than falling back.
 
-Workspace patches replace the whole `contribution` field. Use
-`contribution: null` to remove the declaration or omit the field to preserve
-it. For InTree, add, replace, or remove the declaration in
-`.cairn/config.yaml` on a branch and commit; settings patches are refused.
 `contribution.checks` records ordered pre-publish policy. It does not run
 commands, register ordinary project checks, or arm main reconciliation.
 
