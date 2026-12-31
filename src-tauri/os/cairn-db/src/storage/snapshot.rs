@@ -4,12 +4,15 @@ use std::time::{Duration, Instant};
 use cairn_common::cow::{self, CowSupport};
 
 use super::local_db::require_db_path;
-use super::{db_set_paths, DbError, LocalDb, MaintenanceRead};
+use super::{db_set_paths, DbError, FoldDeferral, LocalDb, MaintenanceRead};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct SnapshotReport {
     pub files: Vec<(String, u64)>,
     pub lock_held: Duration,
+    // WHY: hold this until `cow::split_clone` on the clone returns or the clone is deleted;
+    // a fold of the live file before either pays for the split under the closed gate.
+    pub deferral: FoldDeferral,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +100,8 @@ impl LocalDb {
             Err(error) => Err(error.into()),
         };
         let lock_held = started.elapsed();
+        // WHY: taken while the read still refuses folds, so none can land between the two.
+        let deferral = self.defer_folds();
         let _ = conn.execute("ROLLBACK", ()).await;
         drop(conn);
 
@@ -123,7 +128,11 @@ impl LocalDb {
                 Some((to.file_name()?.to_string_lossy().into_owned(), size))
             })
             .collect();
-        Ok(SnapshotReport { files, lock_held })
+        Ok(SnapshotReport {
+            files,
+            lock_held,
+            deferral,
+        })
     }
 }
 
@@ -186,6 +195,9 @@ mod tests {
             return;
         }
         let db = source(temp.path()).await;
+        // WHY: on a loaded machine these writers can outrun the folds past the size that ends a
+        // deferral early, which is not what this test is about.
+        db.set_fold_required_at_for_test(u64::MAX);
         let stop = Arc::new(AtomicBool::new(false));
         let committed = Arc::new(AtomicI64::new(0));
         let numbered = {
@@ -274,6 +286,12 @@ mod tests {
                 .await
                 .unwrap();
             assert!(report.lock_held < DEADLINE);
+            assert_eq!(
+                db.maintenance_read_open(),
+                Some(MaintenanceRead::SnapshotSplit),
+                "folds stay deferred once the capture's own read has ended"
+            );
+            drop(report.deferral);
             if report
                 .files
                 .iter()

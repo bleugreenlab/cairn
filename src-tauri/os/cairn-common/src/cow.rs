@@ -365,6 +365,38 @@ fn native_clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     reflink_copy::reflink(src, dst)
 }
 
+#[cfg(target_os = "macos")]
+const SPLIT_PROBE_BYTES: usize = 4096;
+
+// WHY: after clonefile(2) APFS copies the extent records of the whole file inside the first
+// write to either side, and blocks every access to the file written until that ends: seconds per
+// million extents, however small the write. Paying it on the clone leaves the source fast, but a
+// write to the source before this returns waits for the split and lengthens it. Rewriting
+// identical bytes changes neither content nor size.
+#[cfg(target_os = "macos")]
+pub fn split_clone(clone: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(clone)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut head = [0u8; SPLIT_PROBE_BYTES];
+    let read = file.read_at(&mut head, 0)?;
+    file.write_all_at(&head[..read], 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn split_clone(_clone: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn clone_tree_staged(
     src: &Path,
     dst: &Path,
@@ -1485,6 +1517,80 @@ mod tests {
             clone_file(&src, &dst).unwrap();
             assert_eq!(fs::read(&dst).unwrap(), b"payload");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn splitting_a_clone_changes_no_bytes_and_refuses_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let clone = temp.path().join("clone");
+        let link = temp.path().join("link");
+        for len in [0, 100, SPLIT_PROBE_BYTES, 3 * SPLIT_PROBE_BYTES + 1] {
+            let payload: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+            fs::write(&src, &payload).unwrap();
+            clone_file(&src, &clone).unwrap();
+            split_clone(&clone).unwrap();
+            assert_eq!(fs::read(&clone).unwrap(), payload);
+            assert_eq!(fs::read(&src).unwrap(), payload);
+            fs::remove_file(&clone).unwrap();
+        }
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+        assert!(split_clone(&link).is_err());
+        assert!(split_clone(temp.path()).is_err());
+        assert!(split_clone(&clone).is_err());
+        assert!(!clone.exists(), "a missing clone is never created");
+    }
+
+    // WHY: a measurement, not a verdict: run it by hand with `--ignored --nocapture` and
+    // `CAIRN_SPLIT_MIB` for the file size, on a volume with no live database.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "measures APFS; run by hand"]
+    fn measure_the_first_write_after_a_clone() {
+        use std::os::unix::fs::FileExt;
+        let mib: u64 = std::env::var("CAIRN_SPLIT_MIB")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1024);
+        let pages = mib * 256;
+        let temp = tempfile::tempdir().unwrap();
+        let (src, clone) = (temp.path().join("src"), temp.path().join("clone"));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&src)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1) },
+            0
+        );
+        // WHY: an odd stride visits every page of a power-of-two file once and never writes
+        // two neighbours in a row, so nearly every page becomes its own extent.
+        assert!(
+            pages.is_power_of_two(),
+            "CAIRN_SPLIT_MIB must be a power of two"
+        );
+        let page = |n: u64| n.wrapping_mul(0x9E37_79B1) % pages * 4096;
+        for n in 0..pages {
+            file.write_all_at(&[n as u8; 4096], page(n)).unwrap();
+        }
+        file.sync_all().unwrap();
+        let write = |n: u64| {
+            let started = Instant::now();
+            file.write_all_at(&[1u8; 4096], page(n)).unwrap();
+            started.elapsed()
+        };
+        println!("{mib} MiB, no clone: source write {:?}", write(0));
+        clone_file(&src, &clone).unwrap();
+        println!("clone, unsplit: source write {:?}", write(1));
+        fs::remove_file(&clone).unwrap();
+        clone_file(&src, &clone).unwrap();
+        let started = Instant::now();
+        split_clone(&clone).unwrap();
+        let split = started.elapsed();
+        println!("clone, split in {split:?}: source write {:?}", write(2));
     }
 
     #[cfg(target_os = "macos")]

@@ -14,6 +14,7 @@ mod fact_log;
 mod failed_dependencies;
 mod feed;
 mod fold;
+mod fold_deferral;
 mod fold_health;
 mod local_db;
 mod migration;
@@ -116,6 +117,7 @@ pub use feed::{
     FeedAck, FeedHome, FeedHomeKind, FeedPage, FeedSkip, FEED_PAGE_DEFAULT, FEED_PAGE_MAX,
 };
 pub use fold::{fold_if_due, FoldTally};
+pub use fold_deferral::{FoldDeferral, FOLD_DEFERRAL_CAP};
 pub use fold_health::{
     degraded_reason, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldStreak, FoldsFailingClause,
     HolderTally, FOLDS_FAILING_LOG_BYTES, FOLDS_FAILING_LOG_FOR, FOLDS_FAILING_STREAK,

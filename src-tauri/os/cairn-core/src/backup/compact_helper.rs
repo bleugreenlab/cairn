@@ -3,24 +3,32 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::watch;
 
 use super::db_job::{compact_and_verify, Compacted};
 use cairn_core_base::storage::TURSO_MIGRATIONS;
+use cairn_db::storage::FoldDeferral;
 
 #[doc(hidden)]
 pub const HELPER_FLAG: &str = "--cairn-backup-compact-helper";
 #[doc(hidden)]
 pub const PARENT_GONE_EXIT: i32 = 3;
 const STDERR_TAIL_BYTES: usize = 4096;
+const SPLIT_DONE: &str = "clone-split";
 
 #[doc(hidden)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub build: String,
     pub clone: PathBuf,
+    pub compact: Option<CompactInto>,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CompactInto {
     pub out: PathBuf,
     pub headroom: u64,
 }
@@ -28,10 +36,19 @@ pub struct Request {
 impl Request {
     pub fn new(clone: &Path, out: &Path, headroom: u64) -> Self {
         Self {
+            compact: Some(CompactInto {
+                out: out.to_path_buf(),
+                headroom,
+            }),
+            ..Self::split(clone)
+        }
+    }
+
+    pub fn split(clone: &Path) -> Self {
+        Self {
             build: build(),
             clone: clone.to_path_buf(),
-            out: out.to_path_buf(),
-            headroom,
+            compact: None,
         }
     }
 }
@@ -54,15 +71,19 @@ pub fn dispatch() -> Option<i32> {
 fn serve() -> i32 {
     let outcome = read_request().and_then(|request| {
         watch_parent()?;
+        cairn_common::cow::split_clone(&request.clone)
+            .map_err(|error| format!("split {}: {error}", request.clone.display()))?;
+        writeln!(std::io::stdout(), "\n{SPLIT_DONE}")
+            .map_err(|error| format!("report the split: {error}"))?;
+        let Some(CompactInto { out, headroom }) = request.compact else {
+            return Ok(None);
+        };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("start the compaction runtime: {error}"))?
-            .block_on(compact_and_verify(
-                request.clone,
-                request.out,
-                request.headroom,
-            ))
+            .block_on(compact_and_verify(request.clone, out, headroom))
+            .map(Some)
     });
     let written = serde_json::to_string(&outcome)
         .map_err(std::io::Error::other)
@@ -161,33 +182,74 @@ impl Helper {
     }
 
     pub async fn finish(self, cancel: watch::Receiver<bool>) -> Compaction {
+        self.finish_releasing(cancel, &mut None).await
+    }
+
+    // WHY: a deferral still held on return means the split was never reported, so the caller
+    // deletes the clone before dropping it.
+    pub async fn finish_releasing(
+        self,
+        cancel: watch::Receiver<bool>,
+        deferral: &mut Option<FoldDeferral>,
+    ) -> Compaction {
+        match self.ended(cancel, deferral).await {
+            None => Compaction::Cancelled,
+            Some(Ok(Some(compacted))) => Compaction::Done(compacted),
+            Some(Ok(None)) => {
+                Compaction::Failed("the compaction process split the clone and stopped".into())
+            }
+            Some(Err(error)) => Compaction::Failed(error),
+        }
+    }
+
+    async fn ended(
+        self,
+        cancel: watch::Receiver<bool>,
+        deferral: &mut Option<FoldDeferral>,
+    ) -> Option<Reply> {
         let Self { mut child, stdin } = self;
-        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        let mut output = Vec::new();
         let ended = tokio::select! {
             biased;
             () = cancelled(cancel) => None,
             ended = async {
-                tokio::join!(child.wait(), stdout.read_to_end(&mut output), tail(stderr))
+                tokio::join!(child.wait(), read_output(stdout, deferral), tail(stderr))
             } => Some(ended),
         };
-        let Some((status, _, stderr)) = ended else {
+        let Some((status, output, stderr)) = ended else {
             if let Err(error) = child.kill().await {
                 log::warn!("backup: could not stop the compaction process: {error}");
             }
-            return Compaction::Cancelled;
+            return None;
         };
         drop(stdin);
-        reply(&output).unwrap_or_else(|| Compaction::Failed(no_result(status, &stderr)))
+        Some(reply(&output).unwrap_or_else(|| Err(no_result(status, &stderr))))
     }
 }
 
-fn reply(output: &[u8]) -> Option<Compaction> {
+type Reply = Result<Option<Compacted>, String>;
+
+async fn read_output(
+    stdout: impl AsyncRead + Unpin,
+    deferral: &mut Option<FoldDeferral>,
+) -> Vec<u8> {
+    let mut stdout = BufReader::new(stdout);
+    let mut output = Vec::new();
+    loop {
+        let start = output.len();
+        match stdout.read_until(b'\n', &mut output).await {
+            Ok(0) | Err(_) => return output,
+            Ok(_) if output[start..].trim_ascii() == SPLIT_DONE.as_bytes() => *deferral = None,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn reply(output: &[u8]) -> Option<Reply> {
     let output = String::from_utf8_lossy(output);
     let line = output.lines().rfind(|line| !line.trim().is_empty())?;
-    let outcome: Result<Compacted, String> = serde_json::from_str(line).ok()?;
-    Some(outcome.map_or_else(Compaction::Failed, Compaction::Done))
+    serde_json::from_str(line).ok()
 }
 
 fn no_result(status: std::io::Result<ExitStatus>, stderr: &str) -> String {
@@ -223,9 +285,42 @@ pub(super) async fn compact(
     out: &Path,
     headroom: u64,
     cancel: watch::Receiver<bool>,
+    deferral: &mut Option<FoldDeferral>,
 ) -> Compaction {
     match Helper::spawn(&Request::new(clone, out, headroom)).await {
-        Ok(helper) => helper.finish(cancel).await,
+        Ok(helper) => helper.finish_releasing(cancel, deferral).await,
         Err(error) => Compaction::Failed(error),
     }
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SplitFailed {
+    pub error: String,
+    pub deferral: Option<FoldDeferral>,
+}
+
+// WHY: a process of its own, because the split is one uninterruptible system call and a thread
+// inside it would keep this process from exiting; a task of its own, so a caller that goes away
+// does not release the folds while the split still runs.
+pub fn split_in_background(
+    clone: PathBuf,
+    deferral: FoldDeferral,
+) -> tokio::task::JoinHandle<Result<(), SplitFailed>> {
+    cairn_common::task::spawn(async move {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let mut deferral = Some(deferral);
+        let split = async {
+            let helper = Helper::spawn(&Request::split(&clone)).await?;
+            let (_open, never) = watch::channel(false);
+            match helper.ended(never, &mut deferral).await {
+                Some(reply) => reply.map(drop),
+                None => Err("the split was cancelled".into()),
+            }
+        }
+        .await;
+        split.map_err(|error| SplitFailed { error, deferral })
+    })
 }

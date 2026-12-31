@@ -19,8 +19,16 @@ use crate::security::broker::slot::storage_use::StorageCause;
 use crate::security::secret_store_backup::has_consent;
 use cairn_common::authorization::StorageUsePurpose;
 
-const FIRST_TICK: Duration = Duration::from_secs(10 * 60);
+const FIRST_TICK: Duration = Duration::from_secs(12 * 60 + 30);
 const TICK: Duration = Duration::from_secs(5 * 60);
+
+const _: () = assert!(
+    cairn_db::storage::retention::PASS_INTERVAL
+        .as_secs()
+        .is_multiple_of(TICK.as_secs())
+        && FIRST_TICK.as_secs() % TICK.as_secs() == TICK.as_secs() / 2,
+    "a backup starts midway between retention passes, which fold the database it clones"
+);
 const BACKOFF_BASE: Duration = Duration::from_secs(15 * 60);
 
 const SETTLED: &[BackupOutcome] = &[BackupOutcome::Ok, BackupOutcome::Skipped];

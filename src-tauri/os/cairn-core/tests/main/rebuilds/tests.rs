@@ -542,6 +542,31 @@ fn unexpected_phases_and_non_regular_files_are_refused() {
     );
 }
 
+#[test]
+fn every_complete_snapshot_is_held_and_never_a_link_or_a_partial() {
+    use cairn_core::rebuilds::database_snapshots::held_databases;
+    let home = tempfile::tempdir().unwrap();
+    let backups = home.path().join("backups");
+    assert!(held_databases(&backups).is_empty());
+    let plant = |name: &str| {
+        let dir = backups.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cairn.db"), "x").unwrap();
+        dir
+    };
+    let older = plant("cairn.db.rebuild-req-f.bak");
+    let newer = plant("cairn.db.rebuild-req-a.bak");
+    plant("cairn.db.rebuild-req-c.bak.partial");
+    let aside = plant("cairn.db.replaced-req-d");
+    symlink(&aside, backups.join("cairn.db.rebuild-req-e.bak")).unwrap();
+    let linked = plant("cairn.db.rebuild-req-g.bak");
+    fs::remove_file(linked.join("cairn.db")).unwrap();
+    symlink(aside.join("cairn.db"), linked.join("cairn.db")).unwrap();
+    let mut held = held_databases(&backups);
+    held.sort();
+    assert_eq!(held, [newer.join("cairn.db"), older.join("cairn.db")]);
+}
+
 #[tokio::test]
 async fn the_files_the_actor_snapshots_restore_a_database_a_later_build_migrated() {
     let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/rebuild-lib.ts");

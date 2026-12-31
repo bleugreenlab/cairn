@@ -245,6 +245,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     .await;
     assert_eq!(finish.outcome, BackupOutcome::Ok, "{:?}", finish.detail);
     assert!(finish.lock_held_ms.is_some());
+    assert_eq!(orch.db.local.maintenance_read_open(), None);
     let prefix = format!("team/backups/db/{}/", ctx.instance_id);
     assert!(s3.count(Op::UploadPart, &prefix) >= 2, "multipart was used");
     let written = s3.written_keys();

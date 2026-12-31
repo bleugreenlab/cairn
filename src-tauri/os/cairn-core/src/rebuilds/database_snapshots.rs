@@ -1,8 +1,11 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use cairn_core_base::storage::LocalDb;
 use serde_json::Value;
+
+use crate::backup::compact_helper::{split_in_background, SplitFailed};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 // WHY: scripts/rebuild-lib.ts states both ages in the RESTORE.txt beside each snapshot.
@@ -23,6 +26,54 @@ fn verified(snapshot: &Path) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|record| record["verified"] == true)
+}
+
+#[doc(hidden)]
+pub fn held_databases(backups: &Path) -> Vec<PathBuf> {
+    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|held| held.is_dir());
+    if !is_dir(backups) {
+        return Vec::new();
+    }
+    fs::read_dir(backups)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| update_snapshot(name) && name.ends_with(".bak"))
+        })
+        .filter(|entry| is_dir(&entry.path()))
+        .map(|entry| entry.path().join("cairn.db"))
+        .filter(|database| fs::symlink_metadata(database).is_ok_and(|held| held.is_file()))
+        .collect()
+}
+
+// WHY: the runner does this, not the rebuild, because only the runner can hold back the first
+// fold, and a fold during the split stalls for longer than the split. Every boot splits every
+// snapshot: a person may have restored any of them with `cp -c`, which shares its extents with
+// the live file again and leaves no record, and one already split costs a single small write.
+pub fn split_held(home: &Path, local: &LocalDb) {
+    for database in held_databases(&home.join("backups")) {
+        let started = std::time::Instant::now();
+        let split = split_in_background(database.clone(), local.defer_folds());
+        cairn_common::task::spawn(async move {
+            let path = database.display();
+            match split.await {
+                Ok(Ok(())) => log::info!(
+                    "Update snapshot {path} split from the live database; duration_ms={}",
+                    started.elapsed().as_millis()
+                ),
+                Ok(Err(SplitFailed { error, .. })) => log::warn!(
+                    "Update snapshot {path} was not split, so the next fold may stall: {error}"
+                ),
+                Err(error) => {
+                    log::warn!("Splitting the update snapshot {path} panicked: {error}")
+                }
+            }
+        });
+    }
 }
 
 #[doc(hidden)]

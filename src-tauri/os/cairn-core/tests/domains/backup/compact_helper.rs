@@ -132,11 +132,23 @@ async fn memory_the_parent_takes_does_not_count_against_the_cap() {
     let source = source(LONG_COPY_ROWS).await;
     let (_cancel, cancelled) = watch::channel(false);
     let helper = Helper::spawn(&request(&source, HEADROOM)).await.unwrap();
-    let mut compaction = cairn_common::task::spawn(helper.finish(cancelled));
+    let live = cairn_core_base::storage::migrated_test_db("split-live").await;
+    let mut deferral = Some(live.defer_folds());
+    let mut compaction = cairn_common::task::spawn(async move {
+        helper.finish_releasing(cancelled, &mut deferral).await
+    });
     tokio::select! {
         ended = &mut compaction => panic!("the helper ended before its copy was seen: {ended:?}"),
-        () = until_copying(&source.out) => {}
+        () = async {
+            until_copying(&source.out).await;
+            live.fold_deferrals_settled().await;
+        } => {}
     }
+    assert_eq!(
+        live.maintenance_read_open(),
+        None,
+        "folds resume at the split, not at the end of the copy"
+    );
     let ballast = vec![0xa5_u8; (HEADROOM + 128 * MIB) as usize];
     std::hint::black_box(&ballast);
     // WHY: under `cargo test` other tests free memory in this same process, so growth
@@ -232,6 +244,7 @@ async fn a_pass_cancelled_while_compacting_is_interrupted_and_leaves_no_staging(
         finish.detail
     );
     assert!(finish.lock_held_ms.is_some());
+    assert_eq!(orch.db.local.maintenance_read_open(), None);
     assert!(!staging.exists());
     assert!(s3.written_keys().is_empty());
 }
@@ -270,16 +283,20 @@ async fn a_helper_of_another_build_opens_nothing() {
     let clone = root.path().join("cairn.db");
     let request = Request {
         build: "another build".into(),
-        clone: clone.clone(),
-        out: root.path().join("out.db"),
-        headroom: COMPACT_MEMORY_HEADROOM,
+        ..Request::new(&clone, &root.path().join("out.db"), COMPACT_MEMORY_HEADROOM)
     };
     let (_cancel, cancelled) = watch::channel(false);
+    let live = cairn_core_base::storage::migrated_test_db("unsplit-live").await;
+    let mut deferral = Some(live.defer_folds());
     let helper = Helper::spawn(&request).await.unwrap();
-    let error = match helper.finish(cancelled).await {
+    let error = match helper.finish_releasing(cancelled, &mut deferral).await {
         Compaction::Failed(error) => error,
         other => panic!("{other:?}"),
     };
+    assert!(
+        deferral.is_some(),
+        "a clone that was never split keeps folds deferred until its caller deletes it"
+    );
     assert!(error.contains("restart Cairn"), "{error}");
     assert!(error.contains("running another build"), "{error}");
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);

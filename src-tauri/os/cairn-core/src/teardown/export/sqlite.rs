@@ -8,10 +8,12 @@ use std::{
 use cairn_common::workspace_teardown::export::ExportError;
 use cairn_core_base::threads::store;
 use cairn_db::{
-    storage::{snapshot::SnapshotError, LocalDb, MaintenanceRead, TrackedConnection},
+    storage::{db_set_paths, snapshot::SnapshotError, LocalDb, MaintenanceRead, TrackedConnection},
     turso::{Builder, Connection, Value},
 };
 use tokio::sync::mpsc;
+
+use crate::backup::compact_helper::{split_in_background, SplitFailed};
 
 use super::{
     export_failure,
@@ -77,7 +79,18 @@ async fn tracked(db: &LocalDb, main: bool) -> Result<CapturedDb, ExportError> {
 pub(super) async fn capture_main(db: &LocalDb, raw_dir: &Path) -> Result<CapturedDb, ExportError> {
     let path = raw_dir.join("workspace-source.db");
     match db.clone_snapshot(&path, Duration::from_secs(3)).await {
-        Ok(_) => {
+        Ok(report) => {
+            let split = split_in_background(path.clone(), report.deferral)
+                .await
+                .map_err(|_| export_failure("split_cloned_snapshot", ExportError::Capture))?;
+            if let Err(SplitFailed { error, deferral }) = split {
+                tracing::warn!(stage = "split_cloned_snapshot", %error, "workspace export failed");
+                for member in db_set_paths(&path) {
+                    let _ = std::fs::remove_file(member);
+                }
+                drop(deferral);
+                return Err(ExportError::Capture);
+            }
             let snapshot = LocalDb::open(&path)
                 .await
                 .map_err(|_| export_failure("open_cloned_snapshot", ExportError::Capture))?;

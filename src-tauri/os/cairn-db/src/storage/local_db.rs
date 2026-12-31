@@ -30,6 +30,7 @@ use super::commit_watch::{watch_commit, CommitWatchBounds, ReturnedOn};
 use super::compiled_statements::{
     ConnectionStatements, StatementCaching, StatementCounts, StatementKind,
 };
+use super::fold_deferral::{FoldDeferral, FoldDeferrals, FOLD_DEFERRAL_CAP};
 use super::fold_health::{self, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldStreak};
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
@@ -173,6 +174,7 @@ impl std::fmt::Display for HolderKind {
 pub enum MaintenanceRead {
     IntegritySweep,
     BackupSnapshot,
+    SnapshotSplit,
 }
 
 impl std::fmt::Display for MaintenanceRead {
@@ -180,6 +182,7 @@ impl std::fmt::Display for MaintenanceRead {
         f.write_str(match self {
             Self::IntegritySweep => "integrity sweep",
             Self::BackupSnapshot => "backup snapshot",
+            Self::SnapshotSplit => "snapshot clone split",
         })
     }
 }
@@ -625,6 +628,7 @@ pub struct LocalDb {
     announcements: Arc<crate::stored_status::AnnouncementRoute>,
     fold_streak: Mutex<FoldStreak>,
     fold_required_at: AtomicU64,
+    fold_deferrals: FoldDeferrals,
     schema_change_lock: AsyncMutex<()>,
     unfolded_schema_statements: AtomicUsize,
 }
@@ -718,6 +722,7 @@ impl LocalDb {
             announcements: Arc::default(),
             fold_streak: Mutex::new(FoldStreak::default()),
             fold_required_at: AtomicU64::new(FOLD_AT_LOG_BYTES),
+            fold_deferrals: FoldDeferrals::default(),
             schema_change_lock: AsyncMutex::new(()),
             unfolded_schema_statements: AtomicUsize::new(0),
         };
@@ -869,11 +874,29 @@ impl LocalDb {
     }
 
     pub fn maintenance_read_open(&self) -> Option<MaintenanceRead> {
-        self.gate
+        let read = self
+            .gate
             .lock()
             .live
             .values()
-            .find_map(|live| live.holder.maintenance_read())
+            .find_map(|live| live.holder.maintenance_read());
+        read.or_else(|| {
+            self.folds_deferred()
+                .then_some(MaintenanceRead::SnapshotSplit)
+        })
+    }
+
+    pub fn defer_folds(&self) -> FoldDeferral {
+        self.fold_deferrals.defer(FOLD_DEFERRAL_CAP)
+    }
+
+    // WHY: a log past the required size folds even mid-split; the stall is the price of a bound.
+    fn folds_deferred(&self) -> bool {
+        self.fold_deferrals.active() && !self.fold_required(self.logical_log_bytes())
+    }
+
+    pub async fn fold_deferrals_settled(&self) {
+        self.fold_deferrals.settled().await;
     }
 
     pub fn fold_required(&self, log_bytes: u64) -> bool {
@@ -2441,10 +2464,19 @@ impl LocalDb {
         let mut abandoned = false;
         let mut slow = false;
         let mut folded = false;
+        let mut turned_away = None;
 
         for attempt_number in 1..=max_attempts.max(1) {
             if attempt_number > 1 && !between_attempts.is_zero() {
                 sleep(between_attempts).await;
+            }
+            // WHY: a snapshot admitted before the gate closed can finish during the drain or
+            // between attempts, leaving a clone to split. The gate admits no new one from here
+            // on, so a clear answer holds for the whole attempt.
+            if let Some(read) = self.maintenance_read_open() {
+                error = Some(format!("{read} open"));
+                turned_away = Some(read);
+                break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let Some(attempt_conn) = conn.take().filter(|_| !remaining.is_zero()) else {
@@ -2511,11 +2543,11 @@ impl LocalDb {
         let retired = (idle, conn.take());
         let gate = hold.reopen();
 
-        let maintenance_read = if error.is_some() && !drain.drained {
-            self.maintenance_read_open()
-        } else {
-            None
-        };
+        let maintenance_read = turned_away.or_else(|| {
+            (error.is_some() && !drain.drained)
+                .then(|| self.maintenance_read_open())
+                .flatten()
+        });
         if error.is_some()
             && !drain.drained
             && maintenance_read.is_none()
@@ -6930,6 +6962,115 @@ mod tests {
             .unwrap();
         assert_eq!(report.maintenance_read, None, "{report}");
         assert!(report.succeeded(), "{report}");
+    }
+
+    #[tokio::test]
+    async fn folds_wait_for_a_deferral_until_it_drops_expires_or_the_log_requires_one() {
+        let db = test_db().await.unwrap();
+        let fold = || async {
+            db.execute_batch("CREATE TABLE IF NOT EXISTS deferred(id INTEGER PRIMARY KEY)")
+                .await
+                .unwrap();
+            db.execute("INSERT INTO deferred DEFAULT VALUES", ())
+                .await
+                .unwrap();
+            db.checkpoint(
+                3,
+                Duration::ZERO,
+                DrainBudget::fixed(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap()
+        };
+
+        let first = db.defer_folds();
+        let second = db.defer_folds();
+        let report = fold().await;
+        assert_eq!(
+            report.maintenance_read,
+            Some(MaintenanceRead::SnapshotSplit),
+            "{report}"
+        );
+        assert_eq!(report.attempts, 0, "{report}");
+        assert_eq!(report.fold_streak, 0, "a deferred fold is not a failure");
+        drop(first);
+        assert_eq!(
+            fold().await.maintenance_read,
+            Some(MaintenanceRead::SnapshotSplit),
+            "the second deferral still holds"
+        );
+
+        db.set_fold_required_at_for_test(1);
+        let report = fold().await;
+        assert!(report.succeeded(), "a required fold overrides: {report}");
+        db.set_fold_required_at_for_test(FOLD_AT_LOG_BYTES);
+        assert!(!fold().await.succeeded());
+        drop(second);
+        let report = fold().await;
+        assert!(report.succeeded(), "{report}");
+
+        let expired = db.fold_deferrals.defer(Duration::ZERO);
+        let report = fold().await;
+        assert!(report.succeeded(), "past its cap: {report}");
+        drop(expired);
+    }
+
+    #[tokio::test]
+    async fn a_deferral_taken_while_a_checkpoint_drains_still_turns_it_away() {
+        let db = Arc::new(test_db().await.unwrap());
+        let capture = db.connect().await.unwrap();
+        capture.execute(db.concurrent_begin(), ()).await.unwrap();
+        let pass = {
+            let db = db.clone();
+            cairn_common::task::spawn(async move {
+                db.checkpoint(
+                    3,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_secs(30)),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        timeout(Duration::from_secs(30), async {
+            while db.gate.lock().closed_at.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pass closes the gate");
+        let deferral = db.defer_folds();
+        capture.execute("ROLLBACK", ()).await.unwrap();
+        drop(capture);
+
+        let report = pass.await.unwrap();
+        assert!(report.drain.drained, "{report}");
+        assert_eq!(report.attempts, 0, "the engine was entered: {report}");
+        assert_eq!(
+            report.maintenance_read,
+            Some(MaintenanceRead::SnapshotSplit),
+            "{report}"
+        );
+        drop(deferral);
+    }
+
+    #[tokio::test]
+    async fn waiting_on_deferrals_ends_at_the_last_drop_or_cap() {
+        let db = test_db().await.unwrap();
+        db.fold_deferrals_settled().await;
+        let expired = db.fold_deferrals.defer(Duration::from_millis(1));
+        db.fold_deferrals_settled().await;
+        drop(expired);
+
+        let (first, second) = (db.defer_folds(), db.defer_folds());
+        let mut settled = std::pin::pin!(db.fold_deferrals_settled());
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+        drop(second);
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+        drop(first);
+        timeout(Duration::from_secs(5), settled)
+            .await
+            .expect("the last drop ends the wait");
     }
 
     #[tokio::test]

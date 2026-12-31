@@ -287,32 +287,45 @@ impl DbJob {
             Err(error) => return failed("capture", error),
         };
         let lock_held_ms = report.lock_held.as_millis() as i64;
+        let mut deferral = Some(report.deferral);
+        // WHY: deleting an unsplit clone returns its extents to the live file at once, so every
+        // early return deletes it before `deferral` drops and lets a fold write that file.
+        let discard_clone = || remove_tree(clone.parent().expect("has a parent"));
         if ctx.cancelled() {
+            discard_clone();
             return RunFinish::new(BackupOutcome::Interrupted);
         }
 
         let out = staging.join("out").join(SET_NAME);
         if let Err(error) = std::fs::create_dir_all(out.parent().expect("has a parent")) {
+            discard_clone();
             return failed("staging", error);
         }
-        let compaction =
-            compact_helper::compact(&clone, &out, COMPACT_MEMORY_HEADROOM, ctx.cancel.clone())
-                .await;
+        let compaction = compact_helper::compact(
+            &clone,
+            &out,
+            COMPACT_MEMORY_HEADROOM,
+            ctx.cancel.clone(),
+            &mut deferral,
+        )
+        .await;
         let compacted = match compaction {
             Compaction::Done(compacted) => compacted,
             Compaction::Cancelled => {
+                discard_clone();
                 let mut finish = RunFinish::new(BackupOutcome::Interrupted);
                 finish.lock_held_ms = Some(lock_held_ms);
                 return finish;
             }
             Compaction::Failed(error) => {
+                discard_clone();
                 let mut finish = failed("compact", error);
                 finish.lock_held_ms = Some(lock_held_ms);
                 return finish;
             }
         };
         drop(capture);
-        remove_tree(clone.parent().expect("has a parent"));
+        discard_clone();
         if let Err(detail) = super::destination::room_for(ctx, compacted_estimate(&out)).await {
             let mut finish = failed("insufficient-space", detail);
             finish.lock_held_ms = Some(lock_held_ms);
