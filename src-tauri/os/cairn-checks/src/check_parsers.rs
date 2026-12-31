@@ -6,6 +6,8 @@ use regex::Regex;
 use crate::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS, RERUN_PASS};
 use crate::failure::{RustcDiagnostic, RustcSpan};
 
+mod libtest;
+
 const FAILURE_EXCERPT_CHARS: usize = 1_500;
 
 pub const MAX_FAILURE_NAMES: usize = 5;
@@ -1440,7 +1442,7 @@ fn strip_root(s: &str, root: &str) -> String {
 }
 
 fn parse_rust(clean: &str) -> Option<ParsedCheckResult> {
-    parse_nextest(clean).or_else(|| parse_cargo_test(clean))
+    parse_nextest(clean).or_else(|| libtest::parse_cargo_test(clean))
 }
 
 static NEXTEST_FAIL: LazyLock<Regex> = LazyLock::new(|| {
@@ -1682,122 +1684,6 @@ fn nextest_status_rows(clean: &str) -> Vec<CheckTestResult> {
         }
     }
     rows
-}
-
-static CARGO_RESULT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*test result:\s*\w+\.\s*(\d+) passed;\s*(\d+) failed;\s*(\d+) ignored")
-        .unwrap()
-});
-static CARGO_FAILED_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^test (\S+) \.\.\. FAILED\s*$").unwrap());
-
-static CARGO_TEST_ROW: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:,.*)?$").unwrap());
-
-fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
-    let mut passed = 0;
-    let mut failed = 0;
-    let mut ignored = 0;
-    let mut any = false;
-    for cap in CARGO_RESULT.captures_iter(clean) {
-        any = true;
-        passed += cap[1].parse::<usize>().unwrap_or(0);
-        failed += cap[2].parse::<usize>().unwrap_or(0);
-        ignored += cap[3].parse::<usize>().unwrap_or(0);
-    }
-    if !any {
-        return None;
-    }
-
-    let mut failures = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for cap in CARGO_FAILED_LINE.captures_iter(clean) {
-        let name = cap[1].to_string();
-        if seen.insert(name.clone()) {
-            failures.push(CheckFailure {
-                name,
-                message: None,
-            });
-        }
-    }
-
-    // WHY: inline `... FAILED` lines can be absent or interleaved in captured output, while
-    // libtest's per-binary `failures:` summary before `test result:` is stable.
-    let mut in_failure_summary = false;
-    let mut summary_names: Vec<String> = Vec::new();
-    for line in clean.lines() {
-        if line.trim() == "failures:" {
-            in_failure_summary = true;
-            summary_names.clear();
-            continue;
-        }
-        if !in_failure_summary {
-            continue;
-        }
-        if line.trim_start().starts_with("test result:") {
-            for name in summary_names.drain(..) {
-                if seen.insert(name.clone()) {
-                    failures.push(CheckFailure {
-                        name,
-                        message: None,
-                    });
-                }
-            }
-            in_failure_summary = false;
-            continue;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix("    ").map(str::trim) {
-            if !name.is_empty() {
-                summary_names.push(name.to_string());
-                continue;
-            }
-        }
-        in_failure_summary = false;
-        summary_names.clear();
-    }
-
-    let mut identities = PrintedIdentities::default();
-    let rows: Vec<CheckTestResult> = clean
-        .lines()
-        .filter_map(|line| CARGO_TEST_ROW.captures(line.trim_end()))
-        .map(|cap| {
-            let status = match &cap[2] {
-                "ok" => "passed",
-                "FAILED" => "failed",
-                _ => "skipped",
-            };
-            test_row(identities.claim(cap[1].to_string()), status, None)
-        })
-        .collect();
-    let tallied = passed + failed + ignored;
-    let complete = rows_account_for(&rows, tallied, passed, failed, ignored);
-    let (tests, ingestion) = printed_enumeration(rows, complete, tallied);
-    Some(ParsedCheckResult {
-        schema_version: 1,
-        complete,
-        selection: "unknown".to_string(),
-        tests,
-        undeclared_skips: 0,
-        parser: CARGO_TEST_PARSER.to_string(),
-        passed,
-        failed,
-        skipped: ignored,
-        suite_failures: 0,
-        phases: None,
-        deferred: 0,
-        report: None,
-        failures,
-        unverified: None,
-        lint_findings: None,
-        target_triple: None,
-        compile_diagnostics: Vec::new(),
-        plan_audit: None,
-        accounting: None,
-        ingestion: Some(ingestion),
-    })
 }
 
 pub fn shown_failure_names<S: AsRef<str>>(names: &[S]) -> (Vec<&str>, usize) {
@@ -2215,20 +2101,6 @@ bad.ts(3,24): error TS2322: Type 'number' is not assignable to type 'string'.";
         FAIL [   0.088s] (3/4) fixcrate tests::fails_panic
         FAIL [   0.088s] (4/4) fixcrate tests::fails_math
 error: test run failed";
-
-    const CARGO_TEST_FIXTURE: &str = "\
-running 5 tests
-test tests::ignored_one ... ignored
-test tests::passes_one ... ok
-test tests::fails_panic ... FAILED
-test tests::fails_math ... FAILED
-test tests::passes_two ... ok
-
-failures:
-    tests::fails_math
-    tests::fails_panic
-
-test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s";
 
     #[test]
     fn detects_each_runner_from_the_command() {
@@ -3188,73 +3060,6 @@ real work
         assert!(r.failures[0].message.is_none());
     }
 
-    #[test]
-    fn rust_parser_falls_back_to_cargo_test() {
-        let r = parse_check_output("bun run test:rust:nextest", CARGO_TEST_FIXTURE).unwrap();
-        assert_eq!(r.parser, CARGO_TEST_PARSER);
-        assert!(r.is_test_runner());
-        assert_eq!(r.passed, 2);
-        assert_eq!(r.failed, 2);
-        assert_eq!(r.skipped, 1);
-        let names: Vec<&str> = r.failures.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, vec!["tests::fails_panic", "tests::fails_math"]);
-        assert!(r.complete);
-        let rows: Vec<(&str, &str)> = r
-            .tests
-            .iter()
-            .map(|t| (t.id.as_str(), t.status.as_str()))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                ("tests::ignored_one", "skipped"),
-                ("tests::passes_one", "passed"),
-                ("tests::fails_panic", "failed"),
-                ("tests::fails_math", "failed"),
-                ("tests::passes_two", "passed"),
-            ]
-        );
-    }
-
-    #[test]
-    fn one_test_path_in_two_libtest_binaries_keeps_both_rows() {
-        let output = "\
-running 1 test
-test tests::it_works ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-
-running 3 tests
-test tests::it_works ... ok
-test tests::needs_network ... ignored, needs a network
-test src/lib.rs - item (line 3) ... ok
-
-test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out";
-        let parsed = parse_check_output("cargo test --workspace", output).unwrap();
-        assert!(parsed.complete);
-        let ids: Vec<&str> = parsed.tests.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "tests::it_works",
-                "tests::it_works (#2)",
-                "tests::needs_network",
-                "src/lib.rs - item (line 3)",
-            ]
-        );
-        assert_eq!(parsed.tests[2].status, "skipped");
-    }
-
-    #[test]
-    fn a_cargo_tally_without_its_rows_says_what_it_did_not_enumerate() {
-        let output = "test result: ok. 228 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
-        let parsed = parse_check_output("cargo test", output).unwrap();
-        assert!(!parsed.complete);
-        assert!(parsed.tests.is_empty());
-        let ingestion = parsed.ingestion.unwrap();
-        assert_eq!((ingestion.kept, ingestion.unenumerated), (0, 229));
-    }
-
     const NEXTEST_HUMAN_FIXTURE: &str = "\
     Starting 4 tests across 2 binaries
         PASS [   0.004s] ( 1/4) fixcrate tests::passes
@@ -3334,50 +3139,6 @@ Ran 3 tests across 1 file. [5.00ms]";
             .map(|title| identities.claim(title.to_string()))
             .collect();
         assert_eq!(claimed, ["t", "t (#2)", "t (#3)", "t (#4)"]);
-    }
-
-    #[test]
-    fn cargo_test_collects_failure_summaries_across_binaries_and_dedupes() {
-        let output = "\
-running 1 test
-
-failures:
-
----- alpha::breaks stdout ----
-    panic output that is not a test name
-
-failures:
-    alpha::breaks
-
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
-
-running 2 tests
-test alpha::breaks ... FAILED
-test beta::also_breaks ... FAILED
-
-failures:
-    alpha::breaks
-    beta::also_breaks
-
-test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
-
-running 1 test
-
-failures:
-    src/lib.rs - module::item (line 42)
-
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
-        let parsed = parse_check_output("cargo test --workspace", output).unwrap();
-        let names: Vec<&str> = parsed.failures.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "alpha::breaks",
-                "beta::also_breaks",
-                "src/lib.rs - module::item (line 42)",
-            ]
-        );
-        assert_eq!(parsed.failed, 4);
     }
 
     #[test]
