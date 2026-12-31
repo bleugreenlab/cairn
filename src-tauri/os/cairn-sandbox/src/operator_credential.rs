@@ -12,7 +12,7 @@ use crate::disk_names::case_insensitive_platform;
 use crate::disk_names::{has_prefix_spelling, same_spelling};
 use crate::SandboxPolicy;
 
-pub(crate) const ENROLLED_CLIENT_DIR: &str = "clients";
+pub(crate) use cairn_common::auth::ENROLLED_CLIENT_DIR;
 const DEV_INSTANCE_HOME_PREFIX: &str = ".cairn-dev-";
 const REBUILD_STATE_DIR: &str = "rebuilds";
 const START_STATE_DIR: &str = "state";

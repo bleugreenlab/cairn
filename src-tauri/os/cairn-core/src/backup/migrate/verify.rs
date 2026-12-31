@@ -2,17 +2,14 @@ use std::path::Path;
 
 use cairn_core_base::jj::JjEnv;
 use cairn_core_base::storage::{LocalDb, RowExt};
-use cairn_storage::backup::id::SnapshotId;
 use cairn_storage::backup::manifest::{GitSummary, MoveManifest};
 use cairn_storage::backup::tree::Index;
 
-use super::super::db_job::{open_store, SET_NAME};
-use super::super::jj_job::{
-    committed_manifest, git_ref_lines, read_index, refs_digest, run_git, StoreLayout,
-};
+use super::super::db_job::{migration_head, open_store, SET_NAME};
+use super::super::jj_job::{git_ref_lines, read_index, refs_digest, run_git, StoreLayout};
 use super::super::{backup_error, SnapshotSource};
 use super::paths::{check_rewritten, plan, Plan, PlannedProject, RestoreTarget};
-use super::{blobs, checkout, read_move, MoveReport, RestoredProject};
+use super::{blobs, checkout, read_parts, MoveReport, MovedCopy, Parts, RestoredProject};
 
 pub(super) async fn blob_index(
     source: &SnapshotSource,
@@ -108,7 +105,9 @@ fn check_project(
             !line.is_empty()
                 && !(project.moved.workspace
                     && settings.is_file()
-                    && line.ends_with(" settings.yaml"))
+                    && line
+                        .get(3..)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("settings.yaml")))
         });
         if let Some(line) = unexpected {
             return Err(format!("the new checkout is not clean: {line}"));
@@ -123,16 +122,13 @@ fn check_project(
 }
 
 pub(super) async fn check_repositories(
-    source: &SnapshotSource,
+    parts: &Parts,
     plan: &Plan,
     jj_binary: &str,
 ) -> Result<(), String> {
     let config = tempfile::tempdir().map_err(|error| error.to_string())?;
     for project in plan.carried() {
-        let snapshot = project.moved.snapshot.as_ref().expect("a carried project");
-        let recorded = committed_manifest(source, &project.moved.id, snapshot)
-            .await?
-            .git;
+        let recorded = parts.repositories[&project.moved.id].git.clone();
         let jj = cairn_core_base::jj::environment(jj_binary, config.path());
         let checked = project.clone();
         tokio::task::spawn_blocking(move || check_project(&checked, &recorded, &jj))
@@ -158,8 +154,8 @@ async fn check_blobs(plan: &Plan, index: &Index) -> Result<u64, String> {
 }
 
 pub(super) async fn check_all(
-    source: &SnapshotSource,
     manifest: &MoveManifest,
+    parts: &Parts,
     plan: &Plan,
     index: &Index,
     database: &Path,
@@ -168,8 +164,15 @@ pub(super) async fn check_all(
     let db = open_store(database).await?;
     check_identity(&db, manifest).await?;
     check_rewritten(&db, plan).await?;
+    let head = migration_head(&db).await?;
+    if head != parts.database.migration_head {
+        return Err(format!(
+            "the restored database is at migration {head:?}, not {:?}",
+            parts.database.migration_head
+        ));
+    }
     drop(db);
-    check_repositories(source, plan, jj_binary).await?;
+    check_repositories(parts, plan, jj_binary).await?;
     let blobs = check_blobs(plan, index).await?;
     let mut warnings = Vec::new();
     let copies = cairn_common::cow::probe(&plan.home);
@@ -201,12 +204,13 @@ pub(super) async fn check_all(
 
 pub async fn verify(
     source: &SnapshotSource,
-    move_id: &SnapshotId,
+    copy: &MovedCopy,
     target: &RestoreTarget,
 ) -> Result<MoveReport, String> {
-    let manifest = read_move(source, move_id).await?;
-    let plan = plan(&manifest, target)?;
-    let index = blob_index(source, &manifest).await?;
+    let manifest = &copy.manifest;
+    let parts = read_parts(source, manifest).await?;
+    let plan = plan(manifest, target)?;
+    let index = blob_index(source, manifest).await?;
     let database = plan.home.join(SET_NAME);
     if !database.is_file() {
         return Err(format!(
@@ -215,8 +219,8 @@ pub async fn verify(
         ));
     }
     check_all(
-        source,
-        &manifest,
+        manifest,
+        &parts,
         &plan,
         &index,
         &database,

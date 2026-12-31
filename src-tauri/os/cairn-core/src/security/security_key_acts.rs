@@ -392,7 +392,7 @@ async fn issue_at(
     Ok(challenge)
 }
 
-async fn active_mac_key(
+pub(crate) async fn active_mac_key(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     now: i64,
@@ -624,6 +624,7 @@ pub async fn mint_remote_client_grant(
     template: &AppearanceSnapshot,
     intent: &RemoteClientEnrollmentIntent,
     runner_device_id: &str,
+    replaces_reservations: bool,
 ) -> Result<String, Refusal> {
     let principal = template.principal();
     use base64::Engine;
@@ -668,6 +669,10 @@ pub async fn mint_remote_client_grant(
                     return Ok(false);
                 }
                 ceremonies::consume_operator_act_conn(conn, &scope, &proof, &context).await?;
+                if replaces_reservations {
+                    cairn_core_base::account::device_enrollment::remote_client::retire_reservations_conn(conn, &runner)
+                        .await?;
+                }
                 conn.execute(
                     "INSERT INTO executor_enrollment_grants
                      (token_hash, device_kind, runner_device_id, expires_at, created_at,
@@ -705,7 +710,7 @@ pub async fn mint_remote_client_grant(
     Ok(grant)
 }
 
-async fn verify_operator_act(
+pub(crate) async fn verify_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     command: &str,

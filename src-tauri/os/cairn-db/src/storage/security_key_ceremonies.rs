@@ -666,6 +666,37 @@ pub async fn consume_operator_act_conn(
     Ok(())
 }
 
+pub async fn keep_operator_act_proof_conn(
+    conn: &TrackedConnection,
+    proof: &KeyProof,
+    event_id: &str,
+) -> DbResult<()> {
+    insert_proof_conn(conn, proof, proof.ceremony_id.as_str(), event_id).await
+}
+
+pub async fn settled_operator_act(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    id: &CeremonyId,
+) -> DbResult<Option<(Ceremony, KeyProof)>> {
+    let (scope, id) = (scope.clone(), id.clone());
+    db.read(move |conn| {
+        let (scope, id) = (scope.clone(), id.clone());
+        Box::pin(async move {
+            let Some(ceremony) = get_conn(conn, &scope, &id).await?.filter(|ceremony| {
+                ceremony.state == CeremonyState::Consumed
+                    && ceremony.context.purpose() == CeremonyPurpose::OperatorAct
+            }) else {
+                return Ok(None);
+            };
+            Ok(proof_for_ceremony_conn(conn, id.as_str())
+                .await?
+                .map(|stored| (ceremony, stored.proof)))
+        })
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofKeyAlgorithm {
     Fido2(KeyAlgorithm),

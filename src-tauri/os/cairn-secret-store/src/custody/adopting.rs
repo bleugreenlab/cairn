@@ -64,6 +64,13 @@ impl KeyCustody for AdoptingKeyFile {
         self.file.create(dek)
     }
 
+    // WHY: the keychain goes first. A stop between the two would otherwise let the next load move
+    // the keychain's copy back into the file.
+    fn destroy(&self) -> Result<(), String> {
+        self.keychain.destroy()?;
+        self.file.destroy()
+    }
+
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String> {
         self.file.mint_lock()
     }
@@ -108,6 +115,21 @@ mod tests {
             keychain.key().is_some(),
             "the keychain item is left in place"
         );
+    }
+
+    #[test]
+    fn a_destroyed_key_is_not_adopted_again_from_the_keychain() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cairn/secret-store-dev.key");
+        let keychain = Arc::new(MemoryCustody::holding(Dek::generate()));
+        let custody = AdoptingKeyFile::new(KeyFileCustody::new(&path), keychain.clone());
+        assert!(matches!(custody.load(), KeyRead::Present(_)));
+
+        custody.destroy().unwrap();
+        assert!(keychain.key().is_none());
+        assert!(!path.exists());
+        assert!(matches!(custody.load(), KeyRead::Absent));
+        custody.destroy().unwrap();
     }
 
     #[test]

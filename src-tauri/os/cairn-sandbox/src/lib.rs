@@ -1627,6 +1627,51 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fenced_command_holds_the_started_programs_lock_but_cannot_write_it_live() {
+        use cairn_common::started_programs::{mark, wait_until_ended};
+        use std::io::{BufRead, Read};
+        use std::process::Stdio;
+
+        if crate::skip_without_nested_sandbox(
+            "a_fenced_command_holds_the_started_programs_lock_but_cannot_write_it_live",
+        ) {
+            return;
+        }
+        let short = std::time::Duration::from_millis(200);
+        let (home, worktree) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let lock = home.path().join("state/started-programs.lock");
+        let held = mark(home.path()).unwrap();
+        let script = format!(
+            "for n in $(seq 3 255); do echo x >&$n; echo x >/dev/fd/$n; done 2>/dev/null; \
+             echo x 2>/dev/null >>'{}'; echo tried; read -r wait",
+            lock.display()
+        );
+        let policy = SandboxPolicy::for_run(worktree.path(), &[], vec![]);
+        let (program, args) = wrap_argv("/bin/bash", &["-c".into(), script], &policy);
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        install_pre_exec(&mut command, &policy).unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(held);
+        let mut said = String::new();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        while said.trim() != "tried" {
+            said.clear();
+            assert_ne!(output.read_line(&mut said).unwrap(), 0, "it ended early");
+        }
+        assert!(wait_until_ended(home.path(), short).is_err());
+        drop(child.stdin.take());
+        output.read_to_string(&mut said).unwrap();
+        child.wait().unwrap();
+        wait_until_ended(home.path(), std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0);
+    }
+
     #[test]
     fn for_run_grant_is_writable_and_read_reallowed() {
         let wt = PathBuf::from("/work/wt");

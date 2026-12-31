@@ -35,7 +35,12 @@ fn offer(key: &RecipientKey) -> BoxOffer {
 fn release(store: &SealedFileStore, to: &RecipientKey) -> MovedStore {
     let offer = offer(to);
     store
-        .seal_for_move(&offer, &offer.fingerprint(), &binding())
+        .seal_for_move(
+            &offer,
+            &offer.fingerprint(),
+            &binding(),
+            &store.sealed_store().unwrap(),
+        )
         .unwrap()
 }
 
@@ -46,7 +51,42 @@ fn install(
     packet: &KeyPacket,
     store: &[u8],
 ) -> Result<InstalledStore, HandoffRefusal> {
-    install_moved_store(home, custody, key, &binding(), packet, store)
+    let copied = packet.sealed_store();
+    install_moved_store(home, custody, key, &binding(), &copied, packet, store)
+}
+
+#[test]
+fn a_store_that_is_not_the_copied_one_is_neither_released_nor_installed() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (store, _, _) = source(a.path(), Arc::new(MemoryCustody::new()));
+    let key = RecipientKey::generate();
+    let offer = offer(&key);
+    let copied = store.sealed_store().unwrap();
+    let before = release(&store, &key);
+    assert_eq!(before.packet.sealed_store(), copied);
+
+    assert!(store.delete(&linear(), &[]).unwrap());
+    let changed = store.sealed_store().unwrap();
+    assert!(changed.epoch > copied.epoch);
+    let seal = |copied| store.seal_for_move(&offer, &offer.fingerprint(), &binding(), copied);
+    assert_eq!(seal(&copied).err(), Some(HandoffRefusal::NotTheCopiedStore));
+
+    let after = seal(&changed).unwrap();
+    let custody = MemoryCustody::new();
+    assert_eq!(
+        install_moved_store(
+            b.path(),
+            &custody,
+            &key,
+            &binding(),
+            &copied,
+            &after.packet,
+            &after.store,
+        ),
+        Err(HandoffRefusal::NotTheCopiedStore)
+    );
+    assert!(!b.path().join(SECRET_STORE_FILE).exists());
+    assert!(custody.key().is_none());
 }
 
 #[test]
@@ -116,7 +156,12 @@ fn the_key_is_released_only_to_the_approved_recipient() {
     };
     for offered in [another_key, another_certificate] {
         assert!(matches!(
-            store.seal_for_move(&offered, &approved.fingerprint(), &binding()),
+            store.seal_for_move(
+                &offered,
+                &approved.fingerprint(),
+                &binding(),
+                &store.sealed_store().unwrap()
+            ),
             Err(HandoffRefusal::RecipientNotApproved { .. })
         ));
     }
@@ -192,6 +237,7 @@ fn a_packet_relabelled_for_another_move_does_not_open_there() {
             &MemoryCustody::new(),
             &key,
             &next,
+            &packet.sealed_store(),
             &packet,
             &store
         ),
@@ -300,7 +346,9 @@ fn two_keys_in_one_directory_sweep_only_their_own_staging() {
         assert_eq!(file.leftovers(), std::slice::from_ref(own));
     }
 
-    RecipientKeyFile::new(dir.join(names[2])).create().unwrap();
+    RecipientKeyFile::new(dir.join(names[2]))
+        .place(&RecipientKey::generate())
+        .unwrap();
     assert_eq!(
         staged.map(|path| path.exists()),
         [true, true, false, true],
@@ -314,15 +362,92 @@ fn a_recipient_key_survives_a_restart_and_is_destroyed_once() {
     let root = tempfile::tempdir().unwrap();
     let file = RecipientKeyFile::new(root.path().join("cairn/move-recipient.key"));
     assert!(file.load().unwrap().is_none());
-    let fingerprint = file.create().unwrap().public().fingerprint();
+    let key = RecipientKey::generate();
+    file.place(&key).unwrap();
+    let fingerprint = key.public().fingerprint();
     assert_eq!(
         file.load().unwrap().unwrap().public().fingerprint(),
         fingerprint
     );
-    assert!(file.create().is_err(), "a pending key is never replaced");
+    assert!(
+        file.place(&RecipientKey::generate()).is_err(),
+        "a pending key is never replaced"
+    );
     file.destroy().unwrap();
     assert!(file.load().unwrap().is_none());
     file.destroy().unwrap();
+}
+
+#[test]
+fn only_a_holder_of_the_key_can_say_the_installation_never_started() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = Arc::new(MemoryCustody::new());
+    let (old, _, _) = source(a.path(), laptop.clone());
+    let key = RecipientKey::generate();
+    let MovedStore { packet, store } = release(&old, &key);
+    let claim = NeverStarted::challenge(binding(), packet.key_id.clone());
+    let proves = |claim: &NeverStarted, answer: &str| {
+        never_started_is_proved(laptop.as_ref(), claim, answer).unwrap()
+    };
+
+    let empty = MemoryCustody::new();
+    assert!(matches!(
+        answer_never_started(&empty, None, &claim),
+        Err(HandoffRefusal::Unavailable(_))
+    ));
+    assert!(matches!(
+        answer_never_started(&empty, Some((&RecipientKey::generate(), &packet)), &claim),
+        Err(HandoffRefusal::NotForThisMachine { .. })
+    ));
+    let stranger = MemoryCustody::holding(Dek::generate());
+    assert_eq!(
+        answer_never_started(&stranger, None, &claim),
+        Err(HandoffRefusal::AnotherKeyHeld)
+    );
+    let from_the_packet = answer_never_started(&stranger, Some((&key, &packet)), &claim).unwrap();
+    assert!(proves(&claim, &from_the_packet));
+
+    let before_install = answer_never_started(&empty, Some((&key, &packet)), &claim).unwrap();
+    assert!(proves(&claim, &before_install));
+    assert!(empty.key().is_none(), "answering installs nothing");
+
+    let custody = MemoryCustody::new();
+    install(b.path(), &custody, &key, &packet, &store).unwrap();
+    let after_install = answer_never_started(&custody, None, &claim).unwrap();
+    assert!(proves(&claim, &after_install));
+
+    let mut other_move = claim.clone();
+    other_move.binding.move_id = "move-2".into();
+    let mut other_installation = claim.clone();
+    other_installation.binding.installation_id = "another".into();
+    for changed in [
+        NeverStarted::challenge(binding(), packet.key_id.clone()),
+        other_move,
+        other_installation,
+    ] {
+        assert!(!proves(&changed, &after_install));
+    }
+    assert!(!proves(&claim, ""));
+    assert!(!proves(&claim, &packet.ciphertext));
+}
+
+#[test]
+fn a_moved_key_is_destroyed_only_when_it_is_the_one_named() {
+    let home = tempfile::tempdir().unwrap();
+    let custody = Arc::new(MemoryCustody::new());
+    let (store, _, _) = source(home.path(), custody.clone());
+    let key_id = release(&store, &RecipientKey::generate()).packet.key_id;
+    assert_eq!(
+        destroy_moved_key(custody.as_ref(), "k_other"),
+        Err(HandoffRefusal::AnotherKeyHeld)
+    );
+    assert!(custody.key().is_some());
+    custody.set_unavailable(Some("locked"));
+    assert!(destroy_moved_key(custody.as_ref(), &key_id).is_err());
+    custody.set_unavailable(None);
+    destroy_moved_key(custody.as_ref(), &key_id).unwrap();
+    assert!(custody.key().is_none());
+    destroy_moved_key(custody.as_ref(), &key_id).unwrap();
 }
 
 #[test]

@@ -1,18 +1,20 @@
 use std::path::Path;
 
+use cairn_common::installation_move::SealedStore;
 use cairn_config::settings::get_settings_path;
 use cairn_db::storage::backups::{BackupOutcome, RunFinish};
 use cairn_storage::backend::Payload;
 use cairn_storage::backup::id::SnapshotId;
 use cairn_storage::backup::manifest::{
-    self, IndexObject, MoveManifest, MovedProject, FORMAT_VERSION, MANIFEST_NAME,
+    self, IndexObject, MoveManifest, MovedProject, MovedSecretStore, SnapshotRef, FORMAT_VERSION,
+    MANIFEST_NAME,
 };
 use cairn_storage::backup::sha256_hex;
 use cairn_storage::backup::tree::{self, TreeOptions};
 use chrono::Utc;
 
-use super::super::db_job::DbJob;
-use super::super::jj_job::{generation, JjJob, StoreLayout};
+use super::super::db_job::{self, DbJob};
+use super::super::jj_job::{committed_manifest, generation, JjJob, StoreLayout};
 use super::super::{backup_error, remove_tree, BackupJob, JobContext, Subject, DB_SUBJECT};
 use super::preflight::{preflight, PreflightRequest};
 use super::{blobs, move_keys};
@@ -80,6 +82,7 @@ pub async fn export(
     ctx: &JobContext,
     buckets: Option<&BucketBlobStore>,
     request: &PreflightRequest,
+    secret_store: &SealedStore,
 ) -> Result<MoveManifest, String> {
     let audit = preflight(&ctx.db, &ctx.home, buckets, request).await?;
     let blockers: Vec<String> = audit
@@ -109,7 +112,12 @@ pub async fn export(
             let (snapshot, generation) =
                 committed(JjJob.run(ctx, &subject, None).await, &project.key)?;
             captured.push((project, generation));
-            Some(snapshot)
+            let (_, manifest_sha256) =
+                committed_manifest(&ctx.source(), &project.id, &snapshot).await?;
+            Some(SnapshotRef {
+                snapshot_id: snapshot,
+                manifest_sha256,
+            })
         } else {
             None
         };
@@ -127,7 +135,12 @@ pub async fn export(
         id: DB_SUBJECT.into(),
         label: DB_SUBJECT.into(),
     };
-    let (db_snapshot, _) = committed(DbJob.run(ctx, &database, None).await, DB_SUBJECT)?;
+    let (snapshot_id, _) = committed(DbJob.run(ctx, &database, None).await, DB_SUBJECT)?;
+    let (_, manifest_sha256) = db_job::read_manifest(&ctx.source(), &snapshot_id).await?;
+    let db_snapshot = SnapshotRef {
+        snapshot_id,
+        manifest_sha256,
+    };
 
     let blobs = if audit.storage_backend == "local" {
         let staging = ctx.staging_root().join(format!("move-{move_id}"));
@@ -166,6 +179,11 @@ pub async fn export(
         storage_backend: audit.storage_backend,
         custom_archive: audit.archive_root != ctx.home.join(blobs::ARCHIVE),
         db_snapshot,
+        secret_store: MovedSecretStore {
+            key_id: secret_store.key_id.clone(),
+            epoch: secret_store.epoch,
+            sha256: secret_store.sha256.clone(),
+        },
         projects,
         settings_yaml,
         blobs,

@@ -43,6 +43,10 @@ impl KeyCustody for KeyFileCustody {
         self.file.create(&dek.to_text())
     }
 
+    fn destroy(&self) -> Result<(), String> {
+        self.file.remove()
+    }
+
     fn mint_lock(&self) -> Result<(PathBuf, String), String> {
         Ok((self.file.ensure_dir()?.to_path_buf(), self.lock_scope()))
     }

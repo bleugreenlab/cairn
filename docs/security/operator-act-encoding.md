@@ -64,6 +64,7 @@ string fields are displayed.
 | `storage.backup.destination.reduce` | `destination`, `from`, `to` |
 | `storage.backup.destination.remove` | `destination`, `from`, `to` |
 | `remote_client.enroll` | `device_kind`, `display_name`, optional `key_fingerprint`, `grant_expiry`, `principal`, `key_backing`, optional `host_key_fingerprints`, optional `host_identifiers`, optional `reserved_by_machine` |
+| `installation.move` | `move_id`, `direction` (`outbound` or `return`), `target_name`, `target_home`, `source_machine`, `source_home`, `offer_fingerprint`, `recipient_key_fingerprint`, `gui_certificate_pin`, `ssh_host_key_fingerprints` (comma-separated), `release_by_ms` (integer), `snapshot_id`, `manifest_sha256` |
 
 The runner encodes a `remote_client.enroll` act only when `host_identifiers`
 includes the device's machine id; see
@@ -77,6 +78,17 @@ never vouches for managing security keys, and once a Mac key is active a
 device-owner check no longer can. A `security_key.revoke` `key_id` is the
 key's `security-key:sk_` registry reference. A Mac key signs the act's hash
 inside the [Mac key assertion](mac-key-assertion.md) message.
+
+An `installation.move` act names one export: `snapshot_id` is the snapshot's id and
+`manifest_sha256` is the lowercase hex SHA-256 of its stored manifest. It keeps its signature in `security_key_proofs` and its
+fields in the move journal. `installation_move::approval::verify` in
+`cairn-core` rebuilds the bytes from those fields and checks the signature
+against the key registry again before the data key is released and before it is
+installed, so a revoked key stops counting. The Mac key alone approves a move.
+A security key shows only a touch, so an outbound move it signs also needs
+Touch ID or the password on the Mac. That second check cannot be verified later,
+and a stored security key signature is reported as a touch. A return approved
+from an enrolled Mac needs the Mac key.
 
 ### Storage settings acts
 
@@ -438,3 +450,15 @@ Hex bytes:
 ```
 
 SHA-256: `902e6ac88cca9a28485d5cfb6f1e885eef80eff35b00fb955f28f4cd72c1f804`
+
+### installation.move
+
+Summary: Move this Cairn installation to halo
+
+Hex bytes:
+
+```text
+636169726e2e6f70657261746f725f6163742e763100000100000011696e7374616c6c6174696f6e2e6d6f7665000100000009696e7374616c6c2d3100000018617070726f76616c732e636169726e2e636f6d7075746572303030303030303030303030303030303030303030303030303030303030303000000000000003e8000000000001d8a8000000244d6f7665207468697320436169726e20696e7374616c6c6174696f6e20746f2068616c6f000d000000076d6f76655f696401000000066d6f76652d3100000009646972656374696f6e01000000086f7574626f756e640000000b7461726765745f6e616d65010000000468616c6f0000000b7461726765745f686f6d6501000000172f686f6d652f636169726e2d6f7263682f2e636169726e0000000e736f757263655f6d616368696e6501000000056d61632d310000000b736f757263655f686f6d6501000000102f55736572732f6f702f2e636169726e000000116f666665725f66696e6765727072696e7401000000406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000019726563697069656e745f6b65795f66696e6765727072696e74010000004062626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262000000136775695f63657274696669636174655f70696e010000004063636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363000000197373685f686f73745f6b65795f66696e6765727072696e7473010000000b5348413235363a686f73740000000d72656c656173655f62795f6d730200000000029331e80000000b736e617073686f745f696401000000173230323631323239543132303030305a2d3061316232630000000f6d616e69666573745f736861323536010000004064646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464
+```
+
+SHA-256: `42836bd26ec0db0da4edd1e44fbbdb208c859caf1c86218056b9c768d41d8b8f`

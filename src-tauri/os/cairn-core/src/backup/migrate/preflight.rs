@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cairn_common::home_entries::{LIVE_ENTRIES, PROVIDER_HOMES};
 use cairn_common::home_retention::{self, HomeRule, HOME_RETENTION};
 use cairn_config::settings::{get_settings_path, read_archive_strict};
 use cairn_config::storage::{load_storage_settings, StorageBackendSettings};
@@ -10,7 +11,7 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use serde::Serialize;
 
 use super::super::jj_job::StoreLayout;
-use super::{blobs, checkout};
+use super::{blobs, checkout, home_objects};
 use cairn_buckets::BucketBlobStore;
 
 #[derive(Debug, Clone, Default)]
@@ -33,6 +34,7 @@ pub enum FindingCode {
     LeftBehind,
     IncompleteHistory,
     RemoteCredential,
+    CredentialInHistory,
     LocalRemote,
     UncommittedFiles,
     NotInSnapshot,
@@ -154,6 +156,34 @@ fn has_entries(dir: &Path, counts: impl Fn(&str) -> bool) -> bool {
     })
 }
 
+const CREDENTIAL_REMEDY: &str = "A move carries everything in that repository. Remove the \
+     file from every commit, prune the objects no commit uses any more, and replace the \
+     credentials it held";
+
+fn audit_home_history(project: &ProjectAudit, findings: &mut Findings) {
+    let key = Some(project.key.as_str());
+    let mut block = |detail: String| findings.block(FindingCode::CredentialInHistory, key, detail);
+    match home_objects::held_logins(Path::new(&project.repo_path)) {
+        Ok(held) => {
+            for (name, commit) in held.committed {
+                block(format!(
+                    "commit {commit} in the Cairn home's repository holds {name}. \
+                     {CREDENTIAL_REMEDY}"
+                ));
+            }
+            for name in held.copied {
+                block(format!(
+                    "the Cairn home's repository holds a copy of {name} as it is now. \
+                     {CREDENTIAL_REMEDY}"
+                ));
+            }
+        }
+        Err(reason) => block(format!(
+            "the Cairn home's repository could not be searched for credentials: {reason}"
+        )),
+    }
+}
+
 fn audit_checkout(project: &mut ProjectAudit, findings: &mut Findings) -> Result<(), String> {
     let key = Some(project.key.as_str());
     let repo = Path::new(&project.repo_path);
@@ -255,6 +285,9 @@ fn audit_projects(
         let left = leave_behind.contains(&project.id) || leave_behind.contains(&project.key);
         project.carried = project.store == StoreHealth::Healthy && !left;
         if project.carried {
+            if project.workspace {
+                audit_home_history(project, &mut findings);
+            }
             if let Err(reason) = audit_checkout(project, &mut findings) {
                 findings.block(
                     FindingCode::StoreUnavailable,
@@ -357,20 +390,6 @@ fn host_paths(value: &serde_yaml::Value, at: &str, out: &mut Vec<(String, String
     }
 }
 
-const CARRIED: &[&str] = &[
-    "cairn.db",
-    "cairn.db-wal",
-    "cairn.db-log",
-    "jj-stores",
-    "archive",
-    "bucket-blobs",
-    "settings.yaml",
-    "secrets.sealed",
-    ".git",
-];
-
-const MACHINE_BOUND: &[&str] = &["agy-profiles", "claude-profiles", "claude-api-key", "codex"];
-
 fn audit_home(home: &Path, findings: &mut Findings) {
     let tracked: BTreeSet<String> = checkout::git(home, &["ls-tree", "--name-only", "HEAD"])
         .map(|names| names.lines().map(str::to_string).collect())
@@ -378,13 +397,13 @@ fn audit_home(home: &Path, findings: &mut Findings) {
     let mut stays: BTreeSet<String> = HOME_RETENTION
         .iter()
         .filter(|entry| {
-            matches!(entry.rule, HomeRule::Authored(_)) || MACHINE_BOUND.contains(&entry.name)
+            matches!(entry.rule, HomeRule::Authored(_)) || PROVIDER_HOMES.contains(&entry.name)
         })
         .map(|entry| entry.name.to_string())
         .collect();
     stays.extend(home_retention::unclaimed_entries(home).unwrap_or_default());
     for name in stays {
-        if CARRIED.contains(&name.as_str())
+        if LIVE_ENTRIES.contains(&name.as_str())
             || tracked.contains(&name)
             || std::fs::symlink_metadata(home.join(&name)).is_err()
         {

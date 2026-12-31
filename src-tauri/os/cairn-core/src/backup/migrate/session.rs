@@ -2,9 +2,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use cairn_common::home_retention::HOST_MOVE_DIR;
-use cairn_storage::backup::id::SnapshotId;
+use cairn_common::installation_move::MovedSnapshot;
+use cairn_storage::backup::manifest::GitSummary;
 use serde::{Deserialize, Serialize};
 
+use super::clear::changed_outside;
 use super::paths::occupied;
 
 const RECEIPT: &str = "receipt.json";
@@ -19,11 +21,13 @@ tokio::task_local! {
     pub static PLACE_HOOK: PlaceHook;
 }
 
-#[derive(Serialize, Deserialize)]
-struct Owned {
-    path: PathBuf,
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Owned {
+    pub path: PathBuf,
     device: u64,
     inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<GitSummary>,
 }
 
 impl Owned {
@@ -33,10 +37,11 @@ impl Owned {
             path: path.to_path_buf(),
             device,
             inode,
+            repository: None,
         })
     }
 
-    fn is_ours(&self) -> bool {
+    pub fn is_ours(&self) -> bool {
         identity(&self.path).ok() == Some((self.device, self.inode))
     }
 
@@ -50,9 +55,15 @@ impl Owned {
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
-    move_id: String,
+    copy: MovedSnapshot,
     stages: Vec<Owned>,
     placements: Vec<Owned>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PlacedCopy {
+    pub copy: MovedSnapshot,
+    pub placements: Vec<Owned>,
 }
 
 pub(super) struct Session {
@@ -90,7 +101,36 @@ fn private_dir(path: &Path) -> Result<(), String> {
     private(true).create(path).map_err(at(path))
 }
 
-fn remove(path: &Path) -> Result<(), String> {
+pub(super) fn exists(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(at(path)(error)),
+    }
+}
+
+// WHY: kept after the restore. Clearing a home that never started has to know what was placed outside
+// it, and a restore that stopped before the move's record was written has to know which copy it placed.
+pub(super) fn placed_file(home: &Path) -> PathBuf {
+    home.join("state/move-placed.json")
+}
+
+pub(super) fn placed_copy(home: &Path) -> Result<Option<PlacedCopy>, String> {
+    let path = placed_file(home);
+    cairn_common::owner_only::read(&path)
+        .map_err(at(&path))?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("unreadable {}: {error}", path.display()))
+        })
+        .transpose()
+}
+
+pub fn placed_snapshot(home: &Path) -> Result<Option<MovedSnapshot>, String> {
+    Ok(placed_copy(home)?.map(|placed| placed.copy))
+}
+
+pub(super) fn remove(path: &Path) -> Result<(), String> {
     let removed = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
@@ -109,39 +149,49 @@ pub(super) enum Earlier {
 }
 
 impl Session {
-    pub fn settle_earlier(
-        home: &Path,
-        move_id: &SnapshotId,
-        published: &Path,
-    ) -> Result<Earlier, String> {
+    pub fn left_over(home: &Path) -> Result<Option<Self>, String> {
         let dir = home.join(HOST_MOVE_DIR);
         let bytes = match std::fs::read(dir.join(RECEIPT)) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Earlier::None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(at(&dir)(error)),
         };
         let receipt: Receipt = serde_json::from_slice(&bytes)
             .map_err(|error| format!("unreadable {}: {error}", dir.display()))?;
-        if receipt.move_id != move_id.as_str() {
+        Ok(Some(Session { dir, receipt }))
+    }
+
+    pub fn placements(&self) -> &[Owned] {
+        &self.receipt.placements
+    }
+
+    pub fn settle_earlier(
+        home: &Path,
+        copy: &MovedSnapshot,
+        published: &Path,
+    ) -> Result<Earlier, String> {
+        let Some(mut session) = Self::left_over(home)? else {
+            return Ok(Earlier::None);
+        };
+        if session.receipt.copy != *copy {
             return Err(format!(
-                "{} holds an unfinished restore of another move, {}",
+                "{} holds an unfinished restore of another copy, {}. Abandon this move and clear this home, then start a new move",
                 home.display(),
-                receipt.move_id
+                session.receipt.copy.snapshot_id
             ));
         }
-        let mut session = Session { dir, receipt };
         if session.placed(published) {
-            session.finish()?;
+            session.finish_published(home)?;
             return Ok(Earlier::Published);
         }
-        session.undo()?;
+        session.undo_unchanged(home)?;
         Ok(Earlier::None)
     }
 
     // WHY: the directory gets its real name only once its receipt is inside, so
     // a crash before that cannot leave one a retry must refuse as foreign.
-    pub fn begin(home: &Path, move_id: &SnapshotId) -> Result<Self, String> {
-        let mut session = Self::prepare(home, move_id)?;
+    pub fn begin(home: &Path, copy: &MovedSnapshot) -> Result<Self, String> {
+        let mut session = Self::prepare(home, copy)?;
         let dir = home.join(HOST_MOVE_DIR);
         if let Err(error) = std::fs::rename(&session.dir, &dir) {
             remove(&session.dir)?;
@@ -154,14 +204,14 @@ impl Session {
         Ok(session)
     }
 
-    fn prepare(home: &Path, move_id: &SnapshotId) -> Result<Self, String> {
+    fn prepare(home: &Path, copy: &MovedSnapshot) -> Result<Self, String> {
         private_dir(home)?;
         let dir = home.join(format!("{HOST_MOVE_DIR}.{}", uuid::Uuid::new_v4().simple()));
         private(false).create(&dir).map_err(at(&dir))?;
         let session = Session {
             dir,
             receipt: Receipt {
-                move_id: move_id.to_string(),
+                copy: copy.clone(),
                 stages: Vec::new(),
                 placements: Vec::new(),
             },
@@ -210,13 +260,34 @@ impl Session {
     }
 
     pub fn place(&mut self, staged: &Path, target: &Path) -> Result<(), String> {
+        self.place_holding(staged, target, None)
+    }
+
+    pub fn place_repository(
+        &mut self,
+        staged: &Path,
+        target: &Path,
+        holds: &GitSummary,
+    ) -> Result<(), String> {
+        self.place_holding(staged, target, Some(holds.clone()))
+    }
+
+    fn place_holding(
+        &mut self,
+        staged: &Path,
+        target: &Path,
+        repository: Option<GitSummary>,
+    ) -> Result<(), String> {
         if occupied(target) {
             return Err(format!(
                 "{} already exists; nothing there was changed",
                 target.display()
             ));
         }
-        self.receipt.placements.push(Owned::new(target, staged)?);
+        self.receipt.placements.push(Owned {
+            repository,
+            ..Owned::new(target, staged)?
+        });
         self.save()?;
         std::fs::rename(staged, target).map_err(at(target))?;
         #[cfg(any(test, feature = "test-utils"))]
@@ -226,6 +297,18 @@ impl Session {
         Ok(())
     }
 
+    // WHY: between a stop and the next try, a person may have started to use a checkout that was placed.
+    fn undo_unchanged(&mut self, home: &Path) -> Result<(), String> {
+        let changed = changed_outside(home, &self.receipt.placements)?;
+        if changed.is_empty() {
+            return self.undo();
+        }
+        Err(format!(
+            "Nothing was removed: {}. Move what you want to keep somewhere else, then try again",
+            changed.join("; ")
+        ))
+    }
+
     pub fn undo(&mut self) -> Result<(), String> {
         for placed in self.receipt.placements.iter().rev() {
             placed.remove()?;
@@ -233,7 +316,20 @@ impl Session {
         self.finish()
     }
 
-    pub fn finish(&mut self) -> Result<(), String> {
+    // WHY: the list is durable before the receipt goes, so there is no moment without a record of what
+    // was placed.
+    pub fn finish_published(&mut self, home: &Path) -> Result<(), String> {
+        let path = placed_file(home);
+        let list = serde_json::to_vec(&PlacedCopy {
+            copy: self.receipt.copy.clone(),
+            placements: self.receipt.placements.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+        cairn_common::owner_only::replace(&path, &list).map_err(at(&path))?;
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
         for stage in &self.receipt.stages {
             stage.remove()?;
         }
@@ -249,34 +345,46 @@ mod tests {
     fn recovery_removes_only_directories_the_restore_created() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let move_id = SnapshotId::parse("20261211T070509Z-0a1b2c").unwrap();
+        let copy = MovedSnapshot {
+            snapshot_id: "20261211T070509Z-0a1b2c".into(),
+            manifest_sha256: "a".repeat(64),
+        };
         let database = home.join("cairn.db");
 
         let foreign = home.join(HOST_MOVE_DIR).join("theirs");
         std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
         std::fs::write(&foreign, "keep").unwrap();
         for _ in 0..2 {
-            assert!(Session::settle_earlier(&home, &move_id, &database).is_ok());
-            assert!(Session::begin(&home, &move_id).is_err());
+            assert!(Session::settle_earlier(&home, &copy, &database).is_ok());
+            assert!(Session::begin(&home, &copy).is_err());
             assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "keep");
         }
         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
         std::fs::remove_dir_all(foreign.parent().unwrap()).unwrap();
 
-        let unpublished = Session::prepare(&home, &move_id).unwrap();
+        let unpublished = Session::prepare(&home, &copy).unwrap();
         let receipt = unpublished.dir.join(RECEIPT);
         std::fs::rename(&receipt, unpublished.dir.join("receipt.json.tmp")).unwrap();
         drop(unpublished);
-        assert!(Session::settle_earlier(&home, &move_id, &database).is_ok());
+        assert!(Session::settle_earlier(&home, &copy, &database).is_ok());
 
-        let mut session = Session::begin(&home, &move_id).unwrap();
+        let mut session = Session::begin(&home, &copy).unwrap();
         let ours = session.stage_beside(&temp.path().join("a")).unwrap();
         let swapped = session.stage_beside(&temp.path().join("b")).unwrap();
         std::fs::rename(&swapped, temp.path().join("moved-away")).unwrap();
         std::fs::create_dir(&swapped).unwrap();
         std::fs::write(swapped.join("theirs"), "keep").unwrap();
         drop(session);
-        assert!(Session::settle_earlier(&home, &move_id, &database).is_ok());
+        let changed = MovedSnapshot {
+            manifest_sha256: "b".repeat(64),
+            ..copy.clone()
+        };
+        let refusal = Session::settle_earlier(&home, &changed, &database)
+            .err()
+            .unwrap();
+        assert!(refusal.contains("another copy"), "{refusal}");
+        assert!(ours.exists());
+        assert!(Session::settle_earlier(&home, &copy, &database).is_ok());
         assert!(!ours.exists());
         assert!(!home.join(HOST_MOVE_DIR).exists());
         assert_eq!(

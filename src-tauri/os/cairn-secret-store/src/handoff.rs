@@ -4,20 +4,21 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cairn_common::auth::SECRET_STORE_FILE;
 use cairn_common::installation_move::{
-    BoxOffer, KeyPacket, MoveBinding, PACKET_FORMAT, PACKET_VERSION,
+    BoxOffer, KeyPacket, MoveBinding, SealedStore, PACKET_FORMAT, PACKET_VERSION,
 };
 use cairn_common::pq::xwing_hpke as hpke;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::custody::{KeyCustody, KeyRead};
-use crate::format;
+use crate::format::{self, StoreFile};
 use crate::lease::{acquire_credential_lease, DEFAULT_LEASE_WAIT};
 use crate::restore;
 use crate::seal::{Dek, Keys};
 use crate::store::{install_key, mint_lease, stage_store, sweep_leftovers, LEASE_SCOPE};
-use crate::SealedFileStore;
+use crate::{SealedFileStore, Unavailable};
 
 const INFO: &[u8] = b"cairn.installation-move.data-key.v1";
 
@@ -29,6 +30,7 @@ pub enum HandoffRefusal {
     AnotherMove,
     NotForThisMachine { addressed: String, held: String },
     StoreChanged,
+    NotTheCopiedStore,
     DoesNotOpen,
     StoreInvalid(String),
     StoreExists,
@@ -59,6 +61,9 @@ impl fmt::Display for HandoffRefusal {
             ),
             Self::StoreChanged => f.write_str(
                 "The secret store file is not the one the data key was released with. Nothing was installed.",
+            ),
+            Self::NotTheCopiedStore => f.write_str(
+                "The secret store is not the one the approved copy was made with. Nothing was released or installed. Abandon this move and start a new one.",
             ),
             Self::DoesNotOpen => {
                 f.write_str("The moved data key does not open. Nothing was installed.")
@@ -140,15 +145,13 @@ impl RecipientKeyFile {
         Self(crate::custody::private_file::PrivateFile::new(path.into()))
     }
 
-    pub fn create(&self) -> Result<RecipientKey, String> {
+    pub fn place(&self, key: &RecipientKey) -> Result<(), String> {
         for leftover in self.0.leftovers() {
             std::fs::remove_file(&leftover)
                 .map_err(|error| format!("cannot remove {}: {error}", leftover.display()))?;
         }
-        let key = RecipientKey::generate();
         self.0
-            .create(&Zeroizing::new(STANDARD.encode(key.0.as_ref())))?;
-        Ok(key)
+            .create(&Zeroizing::new(STANDARD.encode(key.0.as_ref())))
     }
 
     pub fn load(&self) -> Result<Option<RecipientKey>, String> {
@@ -173,6 +176,113 @@ impl RecipientKeyFile {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NeverStarted {
+    pub binding: MoveBinding,
+    pub key_id: String,
+    pub challenge: String,
+}
+
+impl NeverStarted {
+    pub fn challenge(binding: MoveBinding, key_id: String) -> Self {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        Self {
+            binding,
+            key_id,
+            challenge: hex::encode(bytes),
+        }
+    }
+
+    fn statement(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for field in [
+            "cairn.installation-move.v1: this installation never started here",
+            &self.binding.move_id,
+            &self.binding.installation_id,
+            &self.binding.instance_id,
+            &self.key_id,
+            &self.challenge,
+        ] {
+            out.extend((field.len() as u64).to_be_bytes());
+            out.extend(field.as_bytes());
+        }
+        out
+    }
+}
+
+// WHY: this proves only that the answer came from a holder of the data key. The caller must have
+// checked, under the owner lock, that the home never started, and must record the answer durably
+// before it leaves. Someone who already holds the key, or a box rolled back from a disk snapshot,
+// can still forge or outlive an answer; both are accepted.
+pub fn answer_never_started(
+    custody: &dyn KeyCustody,
+    pending: Option<(&RecipientKey, &KeyPacket)>,
+    claim: &NeverStarted,
+) -> Result<String, HandoffRefusal> {
+    let held = match custody.load() {
+        KeyRead::Present(dek) => Some(Keys::derive(&dek)),
+        KeyRead::Unavailable(reason) => return Err(HandoffRefusal::Unavailable(reason)),
+        KeyRead::Absent => None,
+    };
+    // WHY: a machine that already held another store's key can never install this one, so the packet
+    // has to be enough for it to answer.
+    let keys = match (held, pending) {
+        (Some(keys), _) if keys.key_id == claim.key_id => keys,
+        (_, Some((recipient, packet))) => open_packet(recipient, &claim.binding, packet)?,
+        (Some(_), None) => return Err(HandoffRefusal::AnotherKeyHeld),
+        (None, None) => {
+            return Err(HandoffRefusal::Unavailable(
+                "this machine holds neither the data key nor a packet it can open".into(),
+            ))
+        }
+    };
+    if keys.key_id != claim.key_id {
+        return Err(HandoffRefusal::AnotherKeyHeld);
+    }
+    Ok(keys.never_started_tag(&claim.statement()))
+}
+
+pub fn never_started_is_proved(
+    custody: &dyn KeyCustody,
+    claim: &NeverStarted,
+    answer: &str,
+) -> Result<bool, HandoffRefusal> {
+    match custody.load() {
+        KeyRead::Present(dek) => {
+            let keys = Keys::derive(&dek);
+            Ok(keys.key_id == claim.key_id
+                && keys.never_started_matches(&claim.statement(), answer))
+        }
+        KeyRead::Absent => Err(HandoffRefusal::Unavailable(
+            "this machine no longer holds the data key".into(),
+        )),
+        KeyRead::Unavailable(reason) => Err(HandoffRefusal::Unavailable(reason)),
+    }
+}
+
+pub fn destroy_moved_key(custody: &dyn KeyCustody, key_id: &str) -> Result<(), HandoffRefusal> {
+    let _mint = mint_lease(custody, DEFAULT_LEASE_WAIT).map_err(HandoffRefusal::Unavailable)?;
+    sweep_leftovers(custody);
+    match custody.load() {
+        KeyRead::Absent => Ok(()),
+        KeyRead::Unavailable(reason) => Err(HandoffRefusal::Unavailable(reason)),
+        KeyRead::Present(dek) if Keys::derive(&dek).key_id != key_id => {
+            Err(HandoffRefusal::AnotherKeyHeld)
+        }
+        KeyRead::Present(_) => {
+            custody.destroy().map_err(HandoffRefusal::Write)?;
+            match custody.load() {
+                KeyRead::Absent => Ok(()),
+                _ => Err(HandoffRefusal::Write(
+                    "the data key is still held after it was destroyed".into(),
+                )),
+            }
+        }
+    }
+}
+
 pub struct MovedStore {
     pub packet: KeyPacket,
     pub store: Vec<u8>,
@@ -184,6 +294,14 @@ pub struct InstalledStore {
     pub epoch: u64,
     pub slots: usize,
     pub key_was_held: bool,
+}
+
+fn describe(bytes: &[u8], file: &StoreFile) -> SealedStore {
+    SealedStore {
+        key_id: file.key_id.clone(),
+        epoch: file.epoch,
+        sha256: hex::encode(Sha256::digest(bytes)),
+    }
 }
 
 fn aad(packet: &KeyPacket) -> Vec<u8> {
@@ -208,11 +326,19 @@ fn aad(packet: &KeyPacket) -> Vec<u8> {
 }
 
 impl SealedFileStore {
+    pub fn sealed_store(&self) -> Result<SealedStore, Unavailable> {
+        self.capture()
+            .map(|(bytes, file, _)| describe(&bytes, &file))
+    }
+
+    // WHY: `copied` is compared with the very bytes captured for the packet, so a write between the
+    // check and the capture cannot slip in.
     pub fn seal_for_move(
         &self,
         offer: &BoxOffer,
         approved_fingerprint: &str,
         binding: &MoveBinding,
+        copied: &SealedStore,
     ) -> Result<MovedStore, HandoffRefusal> {
         let offered = offer.fingerprint();
         if offered != approved_fingerprint {
@@ -225,14 +351,18 @@ impl SealedFileStore {
         let (store, file, keys) = self
             .capture()
             .map_err(|error| HandoffRefusal::Unavailable(error.reason().to_string()))?;
+        let live = describe(&store, &file);
+        if live != *copied {
+            return Err(HandoffRefusal::NotTheCopiedStore);
+        }
         let mut packet = KeyPacket {
             format: PACKET_FORMAT.into(),
             version: PACKET_VERSION,
             binding: binding.clone(),
             recipient_fingerprint: recipient.fingerprint(),
-            key_id: file.key_id.clone(),
-            epoch: file.epoch,
-            store_sha256: hex::encode(Sha256::digest(&store)),
+            key_id: live.key_id,
+            epoch: live.epoch,
+            store_sha256: live.sha256,
             enc: String::new(),
             ciphertext: String::new(),
         };
@@ -300,10 +430,14 @@ pub fn install_moved_store(
     custody: &dyn KeyCustody,
     recipient: &RecipientKey,
     expected: &MoveBinding,
+    copied: &SealedStore,
     packet: &KeyPacket,
     store: &[u8],
 ) -> Result<InstalledStore, HandoffRefusal> {
     let keys = open_packet(recipient, expected, packet)?;
+    if packet.sealed_store() != *copied {
+        return Err(HandoffRefusal::NotTheCopiedStore);
+    }
     if hex::encode(Sha256::digest(store)) != packet.store_sha256 {
         return Err(HandoffRefusal::StoreChanged);
     }

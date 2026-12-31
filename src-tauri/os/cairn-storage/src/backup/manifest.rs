@@ -124,6 +124,14 @@ impl Manifest for JjManifest {
     }
 }
 
+// WHY: an id alone names a place in the copy, not what it holds. The digest is of the snapshot's own
+// manifest, which carries the digests of everything below it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRef {
+    pub snapshot_id: SnapshotId,
+    pub manifest_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MovedProject {
     pub id: String,
@@ -132,8 +140,15 @@ pub struct MovedProject {
     pub repo_path: String,
     pub store_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<SnapshotId>,
+    pub snapshot: Option<SnapshotRef>,
     pub git_config: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedSecretStore {
+    pub key_id: String,
+    pub epoch: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,7 +163,8 @@ pub struct MoveManifest {
     pub source_home: String,
     pub storage_backend: String,
     pub custom_archive: bool,
-    pub db_snapshot: SnapshotId,
+    pub db_snapshot: SnapshotRef,
+    pub secret_store: MovedSecretStore,
     pub projects: Vec<MovedProject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_yaml: Option<String>,
@@ -242,8 +258,16 @@ pub async fn read<M: Manifest>(
     backend: &dyn BlobBackend,
     key: &str,
 ) -> Result<Option<M>, BackupError> {
+    let read = read_with_sha256(backend, key).await?;
+    Ok(read.map(|(manifest, _)| manifest))
+}
+
+pub async fn read_with_sha256<M: Manifest>(
+    backend: &dyn BlobBackend,
+    key: &str,
+) -> Result<Option<(M, String)>, BackupError> {
     match backend.get_bytes(key).await? {
-        Some(bytes) => parse(&bytes).map(Some),
+        Some(bytes) => Ok(Some((parse(&bytes)?, super::sha256_hex(&bytes)))),
         None => Ok(None),
     }
 }

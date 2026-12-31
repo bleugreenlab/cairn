@@ -21,4 +21,4 @@ pub use export::{
 };
 pub use fleet::*;
 pub use inspection::{inspect_remote_stores_and_escrow, TeardownInspectionError};
-pub use quiesce::{InFlight, QuiesceGate, QuiesceGuard, QUIESCE_REFUSAL};
+pub use quiesce::{InFlight, QuiesceGate, QuiesceGuard, MOVE_REFUSAL, QUIESCE_REFUSAL};

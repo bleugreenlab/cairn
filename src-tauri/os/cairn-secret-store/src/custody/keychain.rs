@@ -68,6 +68,13 @@ impl KeyCustody for KeychainCustody {
             .map_err(|error| category(&error))
     }
 
+    fn destroy(&self) -> Result<(), String> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(category(&error)),
+        }
+    }
+
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String> {
         Ok((self.lock_dir.clone(), self.service.clone()))
     }

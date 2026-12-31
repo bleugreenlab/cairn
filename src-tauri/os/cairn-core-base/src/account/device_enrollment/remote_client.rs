@@ -382,27 +382,44 @@ pub async fn release(db: &LocalDb, runner: &str, enrollment_id: &str) -> DbResul
     Ok(released)
 }
 
+pub async fn reservations(db: &LocalDb, runner: &str) -> DbResult<Vec<String>> {
+    db.query_all(
+        "SELECT token_hash FROM executor_enrollment_grants
+         WHERE device_kind='remote_client' AND runner_device_id=?1
+           AND consumed_at IS NULL AND remote_reserved_by_machine IS NOT NULL
+         ORDER BY token_hash",
+        params![runner.to_owned()],
+        |row| cairn_db::storage::RowExt::text(row, 0),
+    )
+    .await
+}
+
 pub async fn retire_reservations(db: &LocalDb, runner: &str) -> DbResult<u64> {
     let runner = runner.to_owned();
     let retired = db
         .write(move |conn| {
             let runner = runner.clone();
-            Box::pin(async move {
-                Ok(conn
-                    .execute(
-                        "DELETE FROM executor_enrollment_grants
-                         WHERE device_kind='remote_client' AND runner_device_id=?1
-                           AND consumed_at IS NULL AND remote_reserved_by_machine IS NOT NULL",
-                        params![runner],
-                    )
-                    .await?)
-            })
+            Box::pin(async move { retire_reservations_conn(conn, &runner).await })
         })
         .await?;
     if retired > 0 {
         db.remote_client_changed();
     }
     Ok(retired)
+}
+
+pub async fn retire_reservations_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    runner: &str,
+) -> DbResult<u64> {
+    Ok(conn
+        .execute(
+            "DELETE FROM executor_enrollment_grants
+             WHERE device_kind='remote_client' AND runner_device_id=?1
+               AND consumed_at IS NULL AND remote_reserved_by_machine IS NOT NULL",
+            params![runner.to_owned()],
+        )
+        .await?)
 }
 
 // WHY: the listener closes when nothing demands it, so a device this check revoked would find the

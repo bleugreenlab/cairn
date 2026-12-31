@@ -231,6 +231,7 @@ pub struct OrchestratorBuilder {
     automatic_compute_budget: std::time::Duration,
     boot_at: i64,
     startup_readiness: startup_readiness::StartupReadiness,
+    quiet: bool,
     host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
     library: crate::library::LibraryContext,
 }
@@ -469,6 +470,7 @@ impl OrchestratorBuilder {
             automatic_compute_budget: cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET,
             boot_at: chrono::Utc::now().timestamp(),
             startup_readiness: startup_readiness::StartupReadiness::ready(),
+            quiet: false,
             host_network: Arc::default(),
             library: crate::library::LibraryContext::configured(),
         }
@@ -497,6 +499,13 @@ impl OrchestratorBuilder {
 
     pub fn startup_recovery_pending(mut self) -> Self {
         self.startup_readiness = startup_readiness::StartupReadiness::pending();
+        self
+    }
+
+    // WHY: for an installation that is moving. Journals, renewals and loads that an ordinary build
+    // starts would write to a database being copied, so none of them is attached.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -742,32 +751,36 @@ impl OrchestratorBuilder {
         .with_facts_observer(crate::fleet::republish_run_request_facts);
         // WHY: the runner-event journal attaches first so its `runner_started` row
         // opens the incarnation, where its connection generations begin.
-        let runner_incarnation = format!("runner-{}", cairn_fleet::unix_time_ms());
-        fleet.attach_runner_event_journal(self.db.local.clone(), runner_incarnation.clone());
-        fleet.attach_queue_journal(self.db.local.clone(), runner_incarnation);
-        fleet.spawn_placement_counter_log();
-        fleet.attach_preparation_store(self.db.local.clone());
-        fleet.attach_learned_requirements_store(self.db.local.clone());
-        // WHY: debts reload before any purpose item is admitted, so nothing
-        // dispatches beside work a machine still runs from before a restart.
-        fleet.attach_purpose_debt_journal(self.db.local.clone());
-        // WHY: until this trust load lands every project reads as untrusted,
-        // which fails closed.
-        let trust_dbs = self.db.clone();
-        spawn_onto(
-            tokio::runtime::Handle::try_current().ok().as_ref(),
-            async move {
-                if let Err(error) = crate::projects::library_trust::refresh(&trust_dbs, None).await
-                {
-                    log::warn!("project library trust did not load: {error}");
-                }
-            },
-            || {
-                log::error!(
-                    "project library trust could not load; every project reads as untrusted"
-                )
-            },
-        );
+        if !self.quiet {
+            let runner_incarnation = format!("runner-{}", cairn_fleet::unix_time_ms());
+            fleet.attach_runner_event_journal(self.db.local.clone(), runner_incarnation.clone());
+            fleet.attach_queue_journal(self.db.local.clone(), runner_incarnation);
+            fleet.spawn_placement_counter_log();
+            fleet.attach_preparation_store(self.db.local.clone());
+            fleet.attach_learned_requirements_store(self.db.local.clone());
+            // WHY: debts reload before any purpose item is admitted, so nothing
+            // dispatches beside work a machine still runs from before a restart.
+            fleet.attach_purpose_debt_journal(self.db.local.clone());
+            // WHY: until this trust load lands every project reads as untrusted,
+            // which fails closed.
+            let trust_dbs = self.db.clone();
+            spawn_onto(
+                tokio::runtime::Handle::try_current().ok().as_ref(),
+                async move {
+                    if let Err(error) =
+                        crate::projects::library_trust::refresh(&trust_dbs, None).await
+                    {
+                        log::warn!("project library trust did not load: {error}");
+                    }
+                },
+                || {
+                    log::error!(
+                        "project library trust could not load; every project reads as untrusted"
+                    )
+                },
+            );
+        }
+        let quiet = self.quiet;
         let managed_tools = self.managed_tools;
         let models_runtime = self.models_runtime.unwrap_or_else(|| {
             models::ModelRuntime::local(
@@ -990,7 +1003,10 @@ impl OrchestratorBuilder {
             ))),
             codex_pool,
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|_| !quiet)
+        {
             orchestrator
                 .provider_admission_cache
                 .bind_runtime(handle.clone());

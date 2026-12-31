@@ -300,7 +300,7 @@ pub(super) async fn check_rewritten(db: &LocalDb, plan: &Plan) -> Result<(), Str
 mod tests {
     use super::*;
     use cairn_storage::backup::id::SnapshotId;
-    use cairn_storage::backup::manifest::FORMAT_VERSION;
+    use cairn_storage::backup::manifest::{MovedSecretStore, SnapshotRef, FORMAT_VERSION};
 
     fn moved(key: &str, repo: &str, workspace: bool) -> MovedProject {
         MovedProject {
@@ -327,7 +327,15 @@ mod tests {
             source_home: "/old/home".into(),
             storage_backend: "local".into(),
             custom_archive: false,
-            db_snapshot: id,
+            db_snapshot: SnapshotRef {
+                snapshot_id: id,
+                manifest_sha256: String::new(),
+            },
+            secret_store: MovedSecretStore {
+                key_id: "key".into(),
+                epoch: 1,
+                sha256: String::new(),
+            },
             projects,
             settings_yaml: None,
             blobs: None,

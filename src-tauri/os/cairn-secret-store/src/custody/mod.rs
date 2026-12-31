@@ -50,6 +50,10 @@ pub trait KeyCustody: Send + Sync {
 
     fn create(&self, dek: &Dek) -> Result<(), String>;
 
+    fn destroy(&self) -> Result<(), String> {
+        Err(format!("{} cannot be destroyed here", self.describe()))
+    }
+
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String>;
 
     fn leftovers(&self) -> Vec<std::path::PathBuf> {

@@ -52,6 +52,7 @@ pub(crate) struct Keys {
     escrow_meta: Zeroizing<[u8; 32]>,
     backup_envelope: Zeroizing<[u8; 32]>,
     box_setup: Zeroizing<[u8; 32]>,
+    never_started: Zeroizing<[u8; 32]>,
     pub key_id: String,
 }
 
@@ -75,6 +76,9 @@ impl Keys {
             escrow_meta: expand(format!("cairn-secret-store/v2/escrow-meta/{key_id}")),
             backup_envelope: expand(format!("cairn-secret-store/backup-envelope/v1/{key_id}")),
             box_setup: expand(format!("cairn-secret-store/box-setup/v1/{key_id}")),
+            never_started: expand(format!(
+                "cairn-secret-store/installation-move-never-started/v1/{key_id}"
+            )),
             key_id,
         }
     }
@@ -113,6 +117,14 @@ impl Keys {
 
     pub fn manifest_matches(&self, aad: &[u8], tag: &str) -> bool {
         open(&self.manifest, aad, tag).is_some_and(|plaintext| plaintext.is_empty())
+    }
+
+    pub fn never_started_tag(&self, statement: &[u8]) -> String {
+        seal(&self.never_started, statement, b"")
+    }
+
+    pub fn never_started_matches(&self, statement: &[u8], tag: &str) -> bool {
+        open(&self.never_started, statement, tag).is_some_and(|plaintext| plaintext.is_empty())
     }
 
     pub fn seal_issuer(&self, kind: EscrowKind, issued_by: &IssuedBy) -> String {

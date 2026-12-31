@@ -56,6 +56,8 @@ pub enum OperatorActType {
     CairnosInstall,
     #[serde(rename = "cairnos.join")]
     CairnosJoin,
+    #[serde(rename = "installation.move")]
+    InstallationMove,
 }
 
 #[derive(Clone, Copy)]
@@ -104,11 +106,27 @@ impl OperatorActType {
             Self::WorkspaceUninstall => "workspace.uninstall",
             Self::CairnosInstall => "cairnos.install",
             Self::CairnosJoin => "cairnos.join",
+            Self::InstallationMove => "installation.move",
         }
     }
 }
 
 pub enum OperatorAct<'a> {
+    InstallationMove {
+        move_id: &'a str,
+        direction: &'a str,
+        target_name: &'a str,
+        target_home: &'a str,
+        source_machine: &'a str,
+        source_home: &'a str,
+        offer_fingerprint: &'a str,
+        recipient_key_fingerprint: &'a str,
+        gui_certificate_pin: &'a str,
+        ssh_host_key_fingerprints: &'a str,
+        release_by_ms: u64,
+        snapshot_id: &'a str,
+        manifest_sha256: &'a str,
+    },
     RemoteClientEnroll {
         display_name: &'a str,
         key_fingerprint: Option<&'a str>,
@@ -210,9 +228,41 @@ enum Field<'a> {
 
 impl<'a> OperatorAct<'a> {
     fn schema(&self) -> (OperatorActType, Vec<(&'static str, Field<'a>)>) {
-        use Field::{Absent, Bool, String as Text};
+        use Field::{Absent, Bool, Integer, String as Text};
         use OperatorActType::*;
         match *self {
+            Self::InstallationMove {
+                move_id,
+                direction,
+                target_name,
+                target_home,
+                source_machine,
+                source_home,
+                offer_fingerprint,
+                recipient_key_fingerprint,
+                gui_certificate_pin,
+                ssh_host_key_fingerprints,
+                release_by_ms,
+                snapshot_id,
+                manifest_sha256,
+            } => (
+                InstallationMove,
+                vec![
+                    ("move_id", Text(move_id)),
+                    ("direction", Text(direction)),
+                    ("target_name", Text(target_name)),
+                    ("target_home", Text(target_home)),
+                    ("source_machine", Text(source_machine)),
+                    ("source_home", Text(source_home)),
+                    ("offer_fingerprint", Text(offer_fingerprint)),
+                    ("recipient_key_fingerprint", Text(recipient_key_fingerprint)),
+                    ("gui_certificate_pin", Text(gui_certificate_pin)),
+                    ("ssh_host_key_fingerprints", Text(ssh_host_key_fingerprints)),
+                    ("release_by_ms", Integer(release_by_ms)),
+                    ("snapshot_id", Text(snapshot_id)),
+                    ("manifest_sha256", Text(manifest_sha256)),
+                ],
+            ),
             Self::RemoteClientEnroll {
                 display_name,
                 key_fingerprint,
@@ -1385,6 +1435,27 @@ mod tests {
                 .unwrap(),
             );
         }
+        assert_vector(
+            fixture(
+                &OperatorAct::InstallationMove {
+                    move_id: "move-1",
+                    direction: "outbound",
+                    target_name: "halo",
+                    target_home: "/home/cairn-orch/.cairn",
+                    source_machine: "mac-1",
+                    source_home: "/Users/op/.cairn",
+                    offer_fingerprint: &"a".repeat(64),
+                    recipient_key_fingerprint: &"b".repeat(64),
+                    gui_certificate_pin: &"c".repeat(64),
+                    ssh_host_key_fingerprints: "SHA256:host",
+                    release_by_ms: 43_201_000,
+                    snapshot_id: "20261229T120000Z-0a1b2c",
+                    manifest_sha256: &"d".repeat(64),
+                },
+                "Move this Cairn installation to halo",
+            )
+            .unwrap(),
+        );
         assert!(vectors.next().is_none(), "extra published vector");
     }
 

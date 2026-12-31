@@ -41,6 +41,7 @@ pub mod git_command;
 pub mod git_credential;
 pub mod git_settings;
 pub mod headlines;
+pub mod home_entries;
 pub mod home_retention;
 pub mod identity;
 pub mod ids;
@@ -116,6 +117,7 @@ pub mod spawn;
 pub mod ssh_provision;
 pub mod stack_sample;
 pub mod standing_grant;
+pub mod started_programs;
 pub mod task;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_seal;

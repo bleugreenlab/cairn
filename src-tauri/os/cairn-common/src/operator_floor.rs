@@ -351,6 +351,36 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Restores a snapshot into an empty directory outside live paths",
     ),
     fixed(
+        "installation_move_export",
+        OperatorCredential,
+        Evidence::Any,
+        "Writes a snapshot of a quiet installation into a private folder in its own Cairn home; nothing leaves the machine, and releasing the data key is approved separately",
+    ),
+    fixed(
+        "installation_move_export_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads the newest export's progress without changing it",
+    ),
+    fixed(
+        "installation_move_approve",
+        LocalUserVerification,
+        Evidence::Signature,
+        "Approves sending this installation's data key to another machine, which checks the signature again, so a timestamp is not enough",
+    ),
+    fixed(
+        "installation_move_abandon",
+        OperatorCredential,
+        Evidence::Any,
+        "Ends a move whose data key was never released; it only withdraws access and approvals, and the installation runs here again",
+    ),
+    fixed(
+        "installation_move_release",
+        OperatorCredential,
+        Evidence::Any,
+        "Releases the data key only under the operator's stored, signed approval of that move, copy and machine, which it verifies again; the answer opens only with the approved machine's key",
+    ),
+    fixed(
         "storage_settings_status",
         OperatorCredential,
         Evidence::Any,
@@ -1444,6 +1474,7 @@ pub const REMOTE_APPROVAL_REFUSALS: &[(&str, &str)] = &[
     ("secret_store_configure_backup", SECRET_CUSTODY),
     ("secret_store_restore", SECRET_CUSTODY),
     ("secret_store_reset", SECRET_CUSTODY),
+    ("installation_move_approve", HOST_ACT),
     ("workspace_export", HOST_ACT),
     ("workspace_reset", HOST_ACT),
     ("workspace_uninstall", HOST_ACT),
@@ -1646,6 +1677,7 @@ pub fn local_verification_refusal(command: &str) -> String {
         "mac_key_request_forced_removal" => "Requesting removal of this Mac's key",
         "mac_key_cancel_forced_removal" => "Cancelling the removal of this Mac's key",
         "remote_client_enroll" => "Enrolling a remote device",
+        "installation_move_approve" => "Moving this installation to another machine",
         "secret_store_issue_recovery_code" | "secret_store_issue_recovery_code_key_prepare" => {
             "Issuing a secret-store recovery code"
         }

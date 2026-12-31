@@ -78,7 +78,7 @@ pub struct Compacted {
     pub migration_head: Option<String>,
 }
 
-async fn migration_head(db: &LocalDb) -> Result<Option<String>, String> {
+pub(super) async fn migration_head(db: &LocalDb) -> Result<Option<String>, String> {
     db.query_opt(
         "SELECT version FROM cairn_schema_migrations ORDER BY version DESC LIMIT 1",
         (),
@@ -447,30 +447,31 @@ pub async fn prune_for_test(
     prune(ctx, now, pinned).await
 }
 
-async fn read_manifest(
+pub(crate) async fn read_manifest(
     source: &SnapshotSource,
     snapshot: &SnapshotId,
-) -> Result<DbManifest, String> {
+) -> Result<(DbManifest, String), String> {
     let key = key_in(
         &source.prefix,
         &source.instance_id,
         snapshot,
         manifest::MANIFEST_NAME,
     )?;
-    let manifest = manifest::read::<DbManifest>(source.backend.as_ref(), &key)
-        .await
-        .map_err(backup_error)?
-        .ok_or_else(|| {
-            format!(
-                "no committed cairn.db snapshot {snapshot} for instance {}; \
+    let (manifest, sha256) =
+        manifest::read_with_sha256::<DbManifest>(source.backend.as_ref(), &key)
+            .await
+            .map_err(backup_error)?
+            .ok_or_else(|| {
+                format!(
+                    "no committed cairn.db snapshot {snapshot} for instance {}; \
                  `cairn storage backup instances` lists the instances in the bucket",
-                source.instance_id
-            )
-        })?;
+                    source.instance_id
+                )
+            })?;
     if manifest.snapshot_id != *snapshot {
         return Err(format!("the manifest at {key} commits another snapshot"));
     }
-    Ok(manifest)
+    Ok((manifest, sha256))
 }
 
 fn expected(manifest: &DbManifest) -> Expected {
@@ -549,23 +550,21 @@ pub(crate) async fn verify_restored(
 }
 
 pub(crate) struct RestoredSet {
-    pub manifest: DbManifest,
     pub downloaded: pipeline::StreamReport,
     pub counts: Vec<(String, i64)>,
 }
 
 pub(crate) async fn restore_set(
     source: &SnapshotSource,
-    snapshot: &SnapshotId,
+    manifest: &DbManifest,
     into: &Path,
     quick: bool,
 ) -> Result<RestoredSet, String> {
-    let manifest = read_manifest(source, snapshot).await?;
     let target = into.to_path_buf();
     let (written, downloaded) = pipeline::download_decompressed(
         source.backend.as_ref(),
         &manifest.object_key,
-        expected(&manifest),
+        expected(manifest),
         move |input| pipeline::unpack_tar(input, &target),
     )
     .await
@@ -579,11 +578,7 @@ pub(crate) async fn restore_set(
         manifest.migration_head.as_deref(),
     )
     .await?;
-    Ok(RestoredSet {
-        manifest,
-        downloaded,
-        counts,
-    })
+    Ok(RestoredSet { downloaded, counts })
 }
 
 fn swap_instructions(into: &Path, live: &Path) -> String {
@@ -636,7 +631,7 @@ impl BackupJob for DbJob {
             .map_err(backup_error)?;
         let mut out = Vec::new();
         for snapshot in snapshots.iter().rev().filter(|snapshot| snapshot.committed) {
-            let Ok(manifest) = read_manifest(&ctx.source(), &snapshot.id).await else {
+            let Ok((manifest, _)) = read_manifest(&ctx.source(), &snapshot.id).await else {
                 continue;
             };
             out.push(SnapshotSummary {
@@ -664,7 +659,7 @@ impl BackupJob for DbJob {
         snapshot: &str,
     ) -> Result<String, String> {
         let snapshot = SnapshotId::parse(snapshot)?;
-        let manifest = read_manifest(&ctx.source(), &snapshot).await?;
+        let (manifest, _) = read_manifest(&ctx.source(), &snapshot).await?;
         let (_, report) = pipeline::download_decompressed(
             ctx.backend.as_ref(),
             &manifest.object_key,
@@ -689,11 +684,11 @@ impl BackupJob for DbJob {
         publish_as: &Path,
         options: &RestoreOptions,
     ) -> Result<String, String> {
+        let (manifest, _) = read_manifest(&ctx.source(), snapshot).await?;
         let RestoredSet {
-            manifest,
             downloaded: report,
             counts,
-        } = restore_set(&ctx.source(), snapshot, work, options.quick).await?;
+        } = restore_set(&ctx.source(), &manifest, work, options.quick).await?;
         let mut forked = None;
         if options.fork_instance {
             let db = LocalDb::open(work.join(SET_NAME))

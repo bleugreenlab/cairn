@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const QUIESCE_REFUSAL: &str = "Cairn is being reset by its operator";
+pub const MOVE_REFUSAL: &str = "This Cairn is quiet while its installation moves to another machine. Finish the move or abandon it to use Cairn here again";
 
 type ReopenHook = Box<dyn FnOnce() + Send>;
 
@@ -10,6 +11,7 @@ type ReopenHook = Box<dyn FnOnce() + Send>;
 pub struct QuiesceGate {
     closed: AtomicBool,
     sealed: AtomicBool,
+    moving: AtomicBool,
     in_flight: AtomicUsize,
     idle: tokio::sync::Notify,
 }
@@ -35,9 +37,21 @@ impl QuiesceGate {
         self.sealed.load(Ordering::Acquire)
     }
 
+    pub fn is_moving(&self) -> bool {
+        self.moving.load(Ordering::Acquire)
+    }
+
+    pub fn refusal(&self) -> &'static str {
+        if self.is_moving() {
+            MOVE_REFUSAL
+        } else {
+            QUIESCE_REFUSAL
+        }
+    }
+
     pub fn refuse(&self) -> Result<(), &'static str> {
         if self.is_closed() {
-            Err(QUIESCE_REFUSAL)
+            Err(self.refusal())
         } else {
             Ok(())
         }
@@ -66,6 +80,11 @@ impl QuiesceGate {
     pub fn seal(&self) {
         self.closed.store(true, Ordering::Release);
         self.sealed.store(true, Ordering::Release);
+    }
+
+    pub fn seal_as_moving(&self) {
+        self.moving.store(true, Ordering::Release);
+        self.seal();
     }
 
     pub async fn drain(&self, bound: Duration) -> bool {
@@ -141,6 +160,15 @@ mod tests {
         assert!(gate.admit().is_some());
         gate.close().unwrap().commit();
         assert!(gate.is_sealed() && gate.admit().is_none());
+    }
+
+    #[test]
+    fn a_gate_sealed_for_a_move_says_so() {
+        let gate = Arc::new(QuiesceGate::default());
+        gate.seal_as_moving();
+        assert!(gate.is_sealed() && gate.is_moving());
+        assert_eq!(gate.refuse(), Err(MOVE_REFUSAL));
+        assert!(gate.admit().is_none());
     }
 
     #[tokio::test]

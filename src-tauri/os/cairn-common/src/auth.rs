@@ -17,6 +17,8 @@ pub const CREDENTIAL_FILES: [&str; 4] = [
     BOX_SETUP_CUSTODY_FILE,
 ];
 
+pub const ENROLLED_CLIENT_DIR: &str = "clients";
+
 pub const HOME_FAMILY_PREFIX: &str = ".cairn";
 
 // WHY: a macOS keychain item admits only the binary that created it, and every

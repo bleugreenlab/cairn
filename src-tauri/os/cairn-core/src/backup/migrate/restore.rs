@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use cairn_core_base::storage::db_set_paths;
-use cairn_storage::backup::id::SnapshotId;
-use cairn_storage::backup::manifest::MoveManifest;
+use cairn_storage::backup::manifest::{JjManifest, MoveManifest};
 use cairn_storage::backup::tree::{self, Index};
 
 use super::super::db_job::{open_store, restore_set, SET_NAME};
@@ -13,7 +12,7 @@ use super::paths::{
 };
 use super::session::{Earlier, Session};
 use super::verify::{blob_index, check_all, check_identity};
-use super::{blobs, checkout, read_move, verify, MoveReport};
+use super::{blobs, checkout, read_parts, verify, MoveReport, MovedCopy, Parts};
 
 const STORES: &str = "jj-stores";
 const SETTINGS: &str = "settings.yaml";
@@ -76,16 +75,15 @@ struct StagedProject {
 async fn stage_project(
     source: &SnapshotSource,
     project: &PlannedProject,
+    repository: &JjManifest,
     stage: &Path,
     jj_binary: &str,
 ) -> Result<StagedProject, String> {
     let config = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let snapshot = project.moved.snapshot.as_ref().expect("a carried project");
     restore_into(
         source,
         cairn_core_base::jj::environment(jj_binary, config.path()),
-        &project.moved.id,
-        snapshot,
+        repository,
         stage,
         &project.repo,
     )
@@ -108,6 +106,23 @@ async fn stage_project(
     .await
     .map_err(|error| error.to_string())??;
     Ok(staged)
+}
+
+// WHY: a snapshot from another build may not have been checked when it was made, and these files would
+// become the new home's own credentials, database or move record.
+fn refuse_home_files(checkout: &Path) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("list {}: {error}", checkout.display());
+    for entry in std::fs::read_dir(checkout).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        let name = name.to_string_lossy();
+        if cairn_common::home_entries::never_in_a_checkout(&name) {
+            return Err(format!(
+                "the moved home's repository holds {name}, which only the new home itself may \
+                 create; leave that repository behind and export again"
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn stage_tree(
@@ -141,6 +156,7 @@ async fn build(
     session: &mut Session,
     source: &SnapshotSource,
     manifest: &MoveManifest,
+    parts: &Parts,
     plan: &Plan,
     jj_binary: &str,
 ) -> Result<MoveReport, String> {
@@ -148,7 +164,7 @@ async fn build(
 
     let set = session.work("db")?;
     let database = set.join(SET_NAME);
-    restore_set(source, &manifest.db_snapshot, &set, false).await?;
+    restore_set(source, &parts.database, &set, false).await?;
     let db = open_store(&database).await?;
     check_identity(&db, manifest).await?;
     rewrite(&db, plan).await?;
@@ -165,9 +181,13 @@ async fn build(
         } else {
             session.stage_beside(&project.repo)?
         };
-        let staged = stage_project(source, project, &stage, jj_binary)
+        let repository = &parts.repositories[&project.moved.id];
+        let staged = stage_project(source, project, repository, &stage, jj_binary)
             .await
             .map_err(|error| format!("{}: {error}", project.moved.key))?;
+        if project.moved.workspace {
+            refuse_home_files(&staged.checkout)?;
+        }
         let name = project
             .store
             .file_name()
@@ -187,14 +207,16 @@ async fn build(
 
     for (project, checkout) in checkouts {
         if !project.moved.workspace {
-            session.place(&checkout, &project.repo)?;
+            let holds = &parts.repositories[&project.moved.id].git;
+            session.place_repository(&checkout, &project.repo, holds)?;
             continue;
         }
         let entries = std::fs::read_dir(&checkout)
             .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
             .map_err(|error| format!("list {}: {error}", checkout.display()))?;
         for entry in entries {
-            if entry.file_name() == SETTINGS && settings.is_some() {
+            // WHY: a macOS home reads `Settings.yaml` as the same file, so it would block this one.
+            if entry.file_name().eq_ignore_ascii_case(SETTINGS) && settings.is_some() {
                 continue;
             }
             session.place(&entry.path(), &plan.home.join(entry.file_name()))?;
@@ -212,7 +234,7 @@ async fn build(
         write_private(&staged, &settings)?;
         session.place(&staged, &plan.home.join(SETTINGS))?;
     }
-    let report = check_all(source, manifest, plan, &index, &database, jj_binary).await?;
+    let report = check_all(manifest, parts, plan, &index, &database, jj_binary).await?;
 
     // WHY: a home without cairn.db reads as unfinished, so the main file goes last.
     let staged = db_set_paths(&database);
@@ -242,22 +264,33 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 
 pub async fn restore(
     source: &SnapshotSource,
-    move_id: &SnapshotId,
+    copy: &MovedCopy,
     target: &RestoreTarget,
 ) -> Result<MoveReport, String> {
-    let manifest = read_move(source, move_id).await?;
-    let plan = plan(&manifest, target)?;
+    let manifest = &copy.manifest;
+    let parts = read_parts(source, manifest).await?;
+    let plan = plan(manifest, target)?;
     let published = plan.home.join(SET_NAME);
-    if Session::settle_earlier(&plan.home, move_id, &published)? == Earlier::Published {
-        return verify(source, move_id, target).await;
+    if Session::settle_earlier(&plan.home, &copy.snapshot, &published)? == Earlier::Published {
+        return verify(source, copy, target).await;
     }
     refuse_live(&plan)?;
-    let mut session = Session::begin(&plan.home, move_id)?;
-    match build(&mut session, source, &manifest, &plan, &target.jj_binary).await {
+    let mut session = Session::begin(&plan.home, &copy.snapshot)?;
+    match build(
+        &mut session,
+        source,
+        manifest,
+        &parts,
+        &plan,
+        &target.jj_binary,
+    )
+    .await
+    {
         Ok(report) => {
-            session.finish()?;
+            session.finish_published(&plan.home)?;
             Ok(report)
         }
+        // WHY: not asked whether a checkout changed. This failure can be that one never came out clean.
         Err(error) => match session.undo() {
             Ok(()) => Err(error),
             Err(left) => Err(format!(

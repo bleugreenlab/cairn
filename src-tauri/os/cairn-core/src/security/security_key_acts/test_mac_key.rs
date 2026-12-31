@@ -5,6 +5,45 @@ use cairn_db::storage::mac_keys::{self, MacEnrollment, NewMacKey};
 use cairn_db::storage::security_keys::{SecurityKeyId, SecurityKeyLabel, SecurityKeyScope};
 use cairn_db::storage::LocalDb;
 
+pub fn desktop_operator(
+    installation: &str,
+    method: cairn_common::identity::VerificationMethod,
+) -> AppearanceSnapshot {
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceTransport, CredentialRef, PrincipalRef,
+        VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+        DEVICE_OWNER_AUTHENTICATION_ISSUER,
+    };
+
+    let device_owner = method == VerificationMethod::DeviceOwnerAuthentication;
+    let record = VerificationRecord::new(
+        method,
+        VerificationStatus::Verified,
+        device_owner.then(|| DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+        None,
+        None,
+        Some(CredentialRef::new(super::DESKTOP_OPERATOR_CREDENTIAL_REF).unwrap()),
+        VerificationStrength::new("local_shared_secret").unwrap(),
+        5,
+        Vec::new(),
+    )
+    .unwrap();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::AuthenticatedDesktop,
+        Address::Desktop {
+            device_id: installation.into(),
+        },
+        record,
+        5,
+        None,
+    )
+    .unwrap();
+    let machine = PrincipalRef::Machine {
+        device_id: installation.into(),
+    };
+    AppearanceSnapshot::new(machine, evidence, vec![], None).unwrap()
+}
+
 pub struct TestMacKey {
     p256: p256::ecdsa::SigningKey,
     mldsa65: SigningKey,

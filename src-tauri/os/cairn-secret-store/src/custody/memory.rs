@@ -113,6 +113,11 @@ impl KeyCustody for MemoryCustody {
         Ok(())
     }
 
+    fn destroy(&self) -> Result<(), String> {
+        self.forget();
+        Ok(())
+    }
+
     fn mint_lock(&self) -> Result<(std::path::PathBuf, String), String> {
         Ok((self.lock_dir.path().to_path_buf(), "memory-key".into()))
     }

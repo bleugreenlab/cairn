@@ -316,16 +316,35 @@ pub fn start(
     Arc::new(Health { _emitter: emitter })
 }
 
+// WHY: a moving installation's store must stay byte for byte what it was, so no older credential
+// place is registered here. Nothing then starts a migration, and `outstanding_migrations` proves
+// nothing in this process: the move checks it before going quiet.
+pub fn open_for_move() {
+    let opened = std::thread::Builder::new()
+        .name("secret-store-open".into())
+        .spawn(|| {
+            STORE.get_or_init(|| Arc::new(open_sealed()));
+        });
+    if let Err(error) = opened {
+        log::error!("the secret store could not be opened: {error}");
+    }
+    cairn_models::accounts::install_account_secrets(Arc::new(
+        super::broker::store::BrokerAccountSecrets,
+    ));
+}
+
 #[cfg(any(test, feature = "test-utils"))]
-pub fn open_for_test() {
-    STORE.get_or_init(|| {
-        let home = tempfile::tempdir().expect("a temporary home").keep();
-        Arc::new(SealedFileStore::open(
-            home,
-            Arc::new(cairn_secret_store::custody::MemoryCustody::new()),
-            DEFAULT_DEADLINE,
-        ))
-    });
+pub fn open_for_test() -> Arc<SealedFileStore> {
+    STORE
+        .get_or_init(|| {
+            let home = tempfile::tempdir().expect("a temporary home").keep();
+            Arc::new(SealedFileStore::open(
+                home,
+                Arc::new(cairn_secret_store::custody::MemoryCustody::new()),
+                DEFAULT_DEADLINE,
+            ))
+        })
+        .clone()
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -350,13 +369,17 @@ pub fn break_for_test() -> BrokenStore {
     BrokenStore { path, bytes }
 }
 
-fn open() -> SealedFileStore {
+fn open_sealed() -> SealedFileStore {
     let custody: Arc<dyn KeyCustody> =
         match cairn_secret_store::custody::for_platform(cairn_common::paths::env_str()) {
             Ok(custody) => custody,
             Err(reason) => Arc::new(NoCustody(reason)),
         };
-    let store = SealedFileStore::open(cairn_common::paths::cairn_home(), custody, DEFAULT_DEADLINE);
+    SealedFileStore::open(cairn_common::paths::cairn_home(), custody, DEFAULT_DEADLINE)
+}
+
+fn open() -> SealedFileStore {
+    let store = open_sealed();
     let sources: Vec<&dyn LegacySource> = migration::sources()
         .iter()
         .map(|source| &**source as &dyn LegacySource)

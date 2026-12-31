@@ -1240,24 +1240,29 @@ pub(crate) async fn committed_manifest(
     source: &SnapshotSource,
     project_id: &str,
     snapshot: &SnapshotId,
-) -> Result<JjManifest, String> {
-    let keys = source_keys(source, project_id);
-    let manifest = read_manifest(source.backend.as_ref(), &keys, snapshot)
-        .await
-        .map_err(backup_error)?
-        .ok_or_else(|| {
-            format!(
-                "no committed jj snapshot {snapshot} of project {project_id} for instance {}; \
+) -> Result<(JjManifest, String), String> {
+    let key = snapshot_key(
+        &source_keys(source, project_id),
+        snapshot,
+        manifest::MANIFEST_NAME,
+    );
+    let (manifest, sha256) =
+        manifest::read_with_sha256::<JjManifest>(source.backend.as_ref(), &key)
+            .await
+            .map_err(backup_error)?
+            .ok_or_else(|| {
+                format!(
+                    "no committed jj snapshot {snapshot} of project {project_id} for instance {}; \
                  `cairn storage backup instances` lists the instances in the bucket",
-                source.instance_id
-            )
-        })?;
+                    source.instance_id
+                )
+            })?;
     if manifest.snapshot_id != *snapshot || manifest.project_id != project_id {
         return Err(format!(
             "the manifest of {snapshot} commits another snapshot"
         ));
     }
-    Ok(manifest)
+    Ok((manifest, sha256))
 }
 
 pub(crate) fn run_git(git: &Path, args: &[&str]) -> Result<String, String> {
@@ -1309,13 +1314,11 @@ pub(crate) fn git_ref_lines(git: &Path) -> Result<Vec<String>, String> {
 pub(crate) async fn restore_into(
     source: &SnapshotSource,
     jj: JjEnv,
-    project_id: &str,
-    snapshot: &SnapshotId,
+    manifest: &JjManifest,
     into: &Path,
     display: &Path,
 ) -> Result<String, String> {
     let backend = source.backend.as_ref();
-    let manifest = committed_manifest(source, project_id, snapshot).await?;
     let index = read_index(backend, &manifest.index)
         .await
         .map_err(backup_error)?;
@@ -1398,11 +1401,13 @@ pub(crate) async fn restore_into(
     .await
     .map_err(|error| error.to_string())??;
     Ok(format!(
-        "Restored jj snapshot {snapshot} of project {} ({project_id}) into {}.\n\
+        "Restored jj snapshot {} of project {} ({}) into {}.\n\
          {} files from the content store and {} from the state tar; every hash matches. \
          git fsck finds every object reachable, the {checked} refs match the snapshot, and jj \
          loads the store (newest operation: {}).\n",
+        manifest.snapshot_id,
         manifest.project_key,
+        manifest.project_id,
         display.display(),
         restored.files,
         state_files.len(),
@@ -1474,19 +1479,13 @@ impl BackupJob for JjJob {
         snapshot: &str,
     ) -> Result<String, String> {
         let snapshot = SnapshotId::parse(snapshot)?;
+        let (manifest, _) = committed_manifest(&ctx.source(), subject, &snapshot).await?;
         let scratch = ctx
             .staging_root()
             .join(format!("verify-jj-{subject}-{snapshot}"));
         remove_tree(&scratch);
-        let restored = restore_into(
-            &ctx.source(),
-            jj_env(ctx),
-            subject,
-            &snapshot,
-            &scratch,
-            &scratch,
-        )
-        .await;
+        let restored =
+            restore_into(&ctx.source(), jj_env(ctx), &manifest, &scratch, &scratch).await;
         remove_tree(&scratch);
         restored.map(|report| format!("Verified (nothing kept): {report}"))
     }
@@ -1500,15 +1499,9 @@ impl BackupJob for JjJob {
         publish_as: &Path,
         _options: &RestoreOptions,
     ) -> Result<String, String> {
-        let mut report = restore_into(
-            &ctx.source(),
-            jj_env(ctx),
-            subject,
-            snapshot,
-            work,
-            publish_as,
-        )
-        .await?;
+        let (manifest, _) = committed_manifest(&ctx.source(), subject, snapshot).await?;
+        let mut report =
+            restore_into(&ctx.source(), jj_env(ctx), &manifest, work, publish_as).await?;
         let into = publish_as;
         let live = project_repo(ctx, subject)
             .await

@@ -602,6 +602,7 @@ pub struct BackupService {
     restores: Mutex<BTreeMap<String, RestoreStatus>>,
     own_writes: std::sync::atomic::AtomicU64,
     db_baseline: Mutex<BTreeMap<String, (u64, u64)>>,
+    pub move_exports: crate::installation_move::export::MoveExports,
 }
 
 impl Default for BackupService {
@@ -622,6 +623,7 @@ impl BackupService {
             restores: Mutex::new(BTreeMap::new()),
             own_writes: std::sync::atomic::AtomicU64::new(0),
             db_baseline: Mutex::new(BTreeMap::new()),
+            move_exports: Default::default(),
         }
     }
 

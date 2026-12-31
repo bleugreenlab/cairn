@@ -1310,6 +1310,8 @@ mod tests {
     fn go_quiet() {
         record_move(MovePhase::Quiet {
             reservation: Reservation::NotOwed,
+            build_id: None,
+            export: None,
         });
     }
 

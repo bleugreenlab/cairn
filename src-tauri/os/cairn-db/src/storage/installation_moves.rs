@@ -2,7 +2,7 @@ use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use serde_json::Value;
 
 use super::secret_store_events::{attribution, from_json, to_json};
-use super::{DbError, DbResult, LocalDb, RowExt};
+use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveAct {
@@ -64,8 +64,17 @@ pub struct MoveEvent {
 }
 
 pub async fn record(db: &LocalDb, event: &MoveEvent) -> DbResult<()> {
+    let event = event.clone();
+    db.write(move |conn| {
+        let event = event.clone();
+        Box::pin(async move { record_conn(conn, &event).await })
+    })
+    .await
+}
+
+pub async fn record_conn(conn: &TrackedConnection, event: &MoveEvent) -> DbResult<()> {
     attribution("installation move", &event.principal, &event.appearance)?;
-    db.execute(
+    conn.execute(
         "INSERT INTO installation_move_events \
          (id,move_id,act,principal_json,appearance_json,detail_json,at) \
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
@@ -108,7 +117,8 @@ pub async fn list(db: &LocalDb, move_id: &str) -> DbResult<Vec<MoveEvent>> {
     .await
 }
 
-// WHY: read before migrations run, so the table may not exist yet.
+// WHY: read before migrations run, so the table may not exist yet. `retired` is written only on the
+// machine an installation went back from, and closes that copy as a release closes the source.
 pub async fn unresolved_release(db: &LocalDb) -> DbResult<Option<String>> {
     let journaled = db
         .query_opt(
@@ -125,7 +135,7 @@ pub async fn unresolved_release(db: &LocalDb) -> DbResult<Option<String>> {
     let steps = db
         .query_all(
             "SELECT move_id, act FROM installation_move_events \
-             WHERE act IN ('released','lifted') ORDER BY rowid",
+             WHERE act IN ('released','retired','lifted') ORDER BY rowid",
             (),
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
@@ -133,7 +143,7 @@ pub async fn unresolved_release(db: &LocalDb) -> DbResult<Option<String>> {
     let mut standing = Vec::new();
     for (move_id, act) in steps {
         standing.retain(|released| *released != move_id);
-        if act == MoveAct::Released.as_str() {
+        if act != MoveAct::Lifted.as_str() {
             standing.push(move_id);
         }
     }
@@ -229,6 +239,7 @@ mod tests {
             ("move-1", MoveAct::Lifted, None),
             ("move-3", MoveAct::Lifted, None),
             ("move-3", MoveAct::Released, Some("move-3")),
+            ("move-4", MoveAct::Retired, Some("move-4")),
         ] {
             record(&db, &fixture_event(move_id, act)).await.unwrap();
             assert_eq!(

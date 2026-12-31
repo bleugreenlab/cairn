@@ -1,9 +1,14 @@
 use std::path::{Path, PathBuf};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::duration::format_timeout_ms;
+use crate::operator_act::{encode, Audience, Challenge, EncodedAct, OperatorAct};
 use crate::owner_only;
+use crate::pq::xwing_hpke::PUBLIC_KEY_BYTES;
+use crate::security_key::RP_ID;
 
 pub const PACKET_FORMAT: &str = "cairn-moved-data-key";
 pub const PACKET_VERSION: u32 = 1;
@@ -35,6 +40,24 @@ pub struct KeyPacket {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SealedStore {
+    pub key_id: String,
+    pub epoch: u64,
+    pub sha256: String,
+}
+
+impl KeyPacket {
+    pub fn sealed_store(&self) -> SealedStore {
+        SealedStore {
+            key_id: self.key_id.clone(),
+            epoch: self.epoch,
+            sha256: self.store_sha256.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BoxOffer {
     pub recipient_key: String,
     pub gui_certificate_pin: String,
@@ -57,6 +80,195 @@ impl BoxOffer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MovedSnapshot {
+    pub snapshot_id: String,
+    pub manifest_sha256: String,
+}
+
+impl MovedSnapshot {
+    fn made_at(&self) -> Option<String> {
+        let (day, time) = self.snapshot_id.split_once('Z')?.0.split_once('T')?;
+        let digits =
+            |text: &str, len| text.len() == len && text.bytes().all(|b| b.is_ascii_digit());
+        (digits(day, 8) && digits(time, 6)).then(|| {
+            format!(
+                "{}-{}-{} {}:{} UTC",
+                &day[..4],
+                &day[4..6],
+                &day[6..],
+                &time[..2],
+                &time[2..4]
+            )
+        })
+    }
+}
+
+// WHY: the snapshot's digest and the store's identity were computed here, from the bytes that were
+// restored. Those bytes are removed afterwards, so the later steps compare with this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoredCopy {
+    pub snapshot: MovedSnapshot,
+    pub secret_store: SealedStore,
+    pub installation_id: String,
+    pub instance_id: String,
+}
+
+// WHY: names what was answered for, so a retire that is run again after a stop destroys those keys and
+// no others, whatever it is told then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetiredCopy {
+    pub answer: String,
+    pub binding: MoveBinding,
+    pub key_id: String,
+    pub challenge: String,
+    pub recipient_fingerprint: String,
+    pub keys_destroyed: bool,
+}
+
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub const RELEASE_WINDOW_MS: i64 = 12 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MoveDirection {
+    Outbound,
+    Return,
+}
+
+impl MoveDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Outbound => "outbound",
+            Self::Return => "return",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveTerms {
+    pub move_id: String,
+    pub direction: MoveDirection,
+    pub target_name: String,
+    pub target_home: String,
+    pub source_machine: String,
+    pub source_home: String,
+    pub offer: BoxOffer,
+    pub ssh_host_key_fingerprints: Vec<String>,
+    pub release_by_ms: i64,
+    pub snapshot: MovedSnapshot,
+}
+
+impl MoveTerms {
+    pub fn encode(
+        &self,
+        installation_id: &str,
+        ceremony_id: &str,
+        issued_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<EncodedAct, String> {
+        for (name, value) in [
+            ("move id", &self.move_id),
+            ("target name", &self.target_name),
+            ("target home", &self.target_home),
+            ("source machine", &self.source_machine),
+            ("source home", &self.source_home),
+            ("snapshot", &self.snapshot.snapshot_id),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("The move names no {name}"));
+            }
+        }
+        let pin = &self.offer.gui_certificate_pin;
+        if !is_sha256(pin) {
+            return Err("The target machine's certificate pin is not a SHA-256 fingerprint".into());
+        }
+        if !is_sha256(&self.snapshot.manifest_sha256) {
+            return Err("The move's snapshot has no SHA-256 digest".into());
+        }
+        let recipient = STANDARD
+            .decode(&self.offer.recipient_key)
+            .ok()
+            .filter(|key| key.len() == PUBLIC_KEY_BYTES)
+            .ok_or("The target machine's key cannot be read")?;
+        if self.ssh_host_key_fingerprints.is_empty()
+            || !self.ssh_host_key_fingerprints.iter().all(|key| {
+                key.strip_prefix("SHA256:")
+                    .is_some_and(|digest| !digest.is_empty() && !digest.contains(','))
+            })
+        {
+            return Err(
+                "The move needs the SHA-256 fingerprints of the box's SSH host keys".into(),
+            );
+        }
+        if self.release_by_ms <= issued_at_ms
+            || self.release_by_ms > issued_at_ms.saturating_add(RELEASE_WINDOW_MS)
+        {
+            return Err("The data key must be released within 12 hours of the approval".into());
+        }
+        let made_at = self
+            .snapshot
+            .made_at()
+            .ok_or("The move's snapshot does not say when it was made")?;
+        let nonce = ceremony_id
+            .strip_prefix("skc_")
+            .and_then(|suffix| suffix.as_bytes().try_into().ok())
+            .ok_or("Invalid ceremony nonce")?;
+        let time = |ms: i64| u64::try_from(ms).map_err(|error| error.to_string());
+        let release_by_ms = time(self.release_by_ms)?;
+        let window =
+            format_timeout_ms(time(self.release_by_ms - issued_at_ms)?.next_multiple_of(60_000));
+        let offer = self.offer.fingerprint();
+        let summary = format!(
+            "{} {}, from the copy made {made_at}. After the release Cairn runs there and no longer here. Approve only if your own SSH or console session on {} shows this fingerprint: {offer}. Do not compare it with a value Cairn shows you. Secrets go to {} and must be released within {window}. From: {} on {}. No other prompt follows.",
+            match self.direction {
+                MoveDirection::Outbound => "Move this Cairn installation to",
+                MoveDirection::Return => "Move this Cairn installation back to",
+            },
+            self.target_name,
+            self.target_name,
+            self.target_home,
+            self.source_home,
+            self.source_machine,
+        );
+        encode(
+            &OperatorAct::InstallationMove {
+                move_id: &self.move_id,
+                direction: self.direction.as_str(),
+                target_name: &self.target_name,
+                target_home: &self.target_home,
+                source_machine: &self.source_machine,
+                source_home: &self.source_home,
+                offer_fingerprint: &offer,
+                recipient_key_fingerprint: &hex::encode(Sha256::digest(&recipient)),
+                gui_certificate_pin: pin,
+                ssh_host_key_fingerprints: &self.ssh_host_key_fingerprints.join(","),
+                release_by_ms,
+                snapshot_id: &self.snapshot.snapshot_id,
+                manifest_sha256: &self.snapshot.manifest_sha256,
+            },
+            Audience {
+                installation_id,
+                rp_id: RP_ID,
+            },
+            Challenge {
+                nonce,
+                issued_at_ms: time(issued_at_ms)?,
+                expires_at_ms: time(expires_at_ms)?,
+            },
+            &summary,
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Reservation {
@@ -72,12 +284,64 @@ pub enum Reservation {
     rename_all_fields = "camelCase"
 )]
 pub enum MovePhase {
-    Incoming,
-    Quiet { reservation: Reservation },
+    Incoming {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<BoxOffer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored: Option<Box<RestoredCopy>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clearing: bool,
+    },
+    Quiet {
+        reservation: Reservation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_id: Option<String>,
+        // WHY: cleared before another export starts, so what is here is the newest finished one, and
+        // an approval of an earlier one stops counting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        export: Option<MovedSnapshot>,
+    },
     Abandoned,
-    Released { packet: Box<KeyPacket> },
+    Released {
+        packet: Box<KeyPacket>,
+        // WHY: the exported copy is the whole database, and nothing else would remove it, because a
+        // released home never starts again. Kept here so that a stop does not lose the debt.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        export_remains: bool,
+        // WHY: the challenge an answer from the other machine has to match, kept so that an answer
+        // that arrives after a restart still does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        way_back: Option<String>,
+    },
+    Installed {
+        offer: BoxOffer,
+        binding: MoveBinding,
+    },
     Arrived,
-    Retired,
+    Retired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copy: Option<Box<RetiredCopy>>,
+    },
+}
+
+impl MovePhase {
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Incoming { .. } => "incoming",
+            Self::Quiet { .. } => "quiet",
+            Self::Abandoned => "abandoned",
+            Self::Released { .. } => "released",
+            Self::Installed { .. } => "installed",
+            Self::Arrived => "arrived",
+            Self::Retired { .. } => "retired",
+        }
+    }
+}
+
+// WHY: until every protection the other machine needs is built, a published Cairn may rehearse a move
+// and never finish one. A debug build has no real secrets to lose and is what the tests run.
+pub const fn can_finish() -> bool {
+    cfg!(debug_assertions)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,10 +385,50 @@ pub fn write_record(home: &Path, record: &MoveRecord) -> std::io::Result<()> {
     owner_only::replace(&record_path(home), &bytes)
 }
 
+// WHY: while it exists this record is what stops a waiting home from starting, so clearing the home
+// removes it last.
+pub fn remove_record(home: &Path) -> std::io::Result<()> {
+    let path = record_path(home);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 pub fn released_refusal(move_id: &str) -> String {
     format!(
         "This installation was moved to another machine (move {move_id}), so it does not start here. Two running copies would act as one installation. To come back, use the move's rollback."
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartMode {
+    Ordinary,
+    Quiet(MoveRecord),
+    Incoming(MoveRecord),
+    First(MoveRecord),
+}
+
+// WHY: only cairn-orch asks this. cairn-server and the app ask ordinary_start_refusal, so a home
+// in any other mode stays closed to them.
+pub fn start_mode(home: &Path) -> Result<StartMode, String> {
+    let Some(refusal) = ordinary_start_refusal(home) else {
+        return Ok(StartMode::Ordinary);
+    };
+    match read_record(home)? {
+        Some(record) => match record.state {
+            MovePhase::Quiet { .. } => Ok(StartMode::Quiet(record)),
+            MovePhase::Incoming { .. } => Ok(StartMode::Incoming(record)),
+            MovePhase::Installed { .. } => Ok(StartMode::First(record)),
+            _ => Err(refusal),
+        },
+        None => Err(refusal),
+    }
 }
 
 pub fn ordinary_start_refusal(home: &Path) -> Option<String> {
@@ -135,8 +439,14 @@ pub fn ordinary_start_refusal(home: &Path) -> Option<String> {
     };
     match record.state {
         MovePhase::Abandoned | MovePhase::Arrived => None,
-        MovePhase::Released { .. } | MovePhase::Retired => Some(released_refusal(&record.move_id)),
-        MovePhase::Incoming => Some(format!(
+        MovePhase::Released { .. } | MovePhase::Retired { .. } => {
+            Some(released_refusal(&record.move_id))
+        }
+        MovePhase::Installed { .. } => Some(format!(
+            "This installation has arrived but not started here yet (move {}). Start it with `cairn-orch start`.",
+            record.move_id
+        )),
+        MovePhase::Incoming { .. } => Some(format!(
             "This home is waiting for an installation to arrive (move {}), so it does not start yet.",
             record.move_id
         )),
@@ -151,12 +461,124 @@ pub fn ordinary_start_refusal(home: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_quiet_incoming_and_installed_homes_have_a_mode_of_their_own() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(start_mode(home.path()), Ok(StartMode::Ordinary));
+        for (state, expected) in [
+            (
+                MovePhase::Quiet {
+                    reservation: Reservation::Owed,
+                    build_id: None,
+                    export: None,
+                },
+                Some(StartMode::Quiet as fn(MoveRecord) -> StartMode),
+            ),
+            (
+                MovePhase::Incoming {
+                    offer: None,
+                    restored: None,
+                    clearing: false,
+                },
+                Some(StartMode::Incoming),
+            ),
+            (installed(), Some(StartMode::First)),
+            (released(), None),
+            (retired(), None),
+        ] {
+            let record = record(state);
+            write_record(home.path(), &record).unwrap();
+            match expected {
+                Some(mode) => assert_eq!(start_mode(home.path()), Ok(mode(record))),
+                None => assert!(start_mode(home.path()).is_err(), "{record:?}"),
+            }
+        }
+        for state in [MovePhase::Abandoned, MovePhase::Arrived] {
+            write_record(home.path(), &record(state)).unwrap();
+            assert_eq!(start_mode(home.path()), Ok(StartMode::Ordinary));
+        }
+        std::fs::write(record_path(home.path()), "{").unwrap();
+        assert!(start_mode(home.path()).is_err());
+    }
+
+    // WHY: these words are inside the signed bytes, so two builds that word them differently refuse
+    // each other's approvals. Change this text only on purpose.
+    #[test]
+    fn the_prompt_words_are_fixed() {
+        let mut terms = MoveTerms {
+            move_id: "move-1".into(),
+            direction: MoveDirection::Outbound,
+            target_name: "halo".into(),
+            target_home: "/home/cairn-orch/.cairn".into(),
+            source_machine: "mac-1".into(),
+            source_home: "/Users/op/.cairn".into(),
+            offer: BoxOffer {
+                recipient_key: STANDARD.encode([7u8; PUBLIC_KEY_BYTES]),
+                gui_certificate_pin: "c".repeat(64),
+            },
+            ssh_host_key_fingerprints: vec!["SHA256:host".into()],
+            release_by_ms: 1_000 + RELEASE_WINDOW_MS,
+            snapshot: MovedSnapshot {
+                snapshot_id: "20261229T120000Z-0a1b2c".into(),
+                manifest_sha256: "d".repeat(64),
+            },
+        };
+        let ceremony = format!("skc_{}", "0".repeat(32));
+        let words = |terms: &MoveTerms| {
+            terms
+                .encode("install-1", &ceremony, 1_000, 121_000)
+                .unwrap()
+                .summary
+        };
+        let offer = terms.offer.fingerprint();
+        assert_eq!(
+            words(&terms),
+            format!("Move this Cairn installation to halo, from the copy made 2026-12-29 12:00 UTC. After the release Cairn runs there and no longer here. Approve only if your own SSH or console session on halo shows this fingerprint: {offer}. Do not compare it with a value Cairn shows you. Secrets go to /home/cairn-orch/.cairn and must be released within 12 h. From: /Users/op/.cairn on mac-1. No other prompt follows.")
+        );
+        terms.direction = MoveDirection::Return;
+        assert_eq!(
+            words(&terms),
+            format!("Move this Cairn installation back to halo, from the copy made 2026-12-29 12:00 UTC. After the release Cairn runs there and no longer here. Approve only if your own SSH or console session on halo shows this fingerprint: {offer}. Do not compare it with a value Cairn shows you. Secrets go to /home/cairn-orch/.cairn and must be released within 12 h. From: /Users/op/.cairn on mac-1. No other prompt follows.")
+        );
+    }
+
+    #[test]
+    fn a_retired_record_without_an_answer_still_reads() {
+        let home = tempfile::tempdir().unwrap();
+        write_record(home.path(), &record(retired())).unwrap();
+        let text = std::fs::read_to_string(record_path(home.path())).unwrap();
+        assert!(!text.contains("answer"));
+        assert_eq!(read_record(home.path()).unwrap().unwrap().state, retired());
+    }
+
     fn record(state: MovePhase) -> MoveRecord {
         MoveRecord {
             version: RECORD_VERSION,
             move_id: "move-1".into(),
             since_ms: 1,
             state,
+        }
+    }
+
+    fn released() -> MovePhase {
+        MovePhase::Released {
+            packet: packet(),
+            export_remains: true,
+            way_back: Some("challenge".into()),
+        }
+    }
+
+    fn retired() -> MovePhase {
+        MovePhase::Retired { copy: None }
+    }
+
+    fn installed() -> MovePhase {
+        MovePhase::Installed {
+            offer: BoxOffer {
+                recipient_key: "key".into(),
+                gui_certificate_pin: "pin".into(),
+            },
+            binding: packet().binding,
         }
     }
 
@@ -206,16 +628,26 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(ordinary_start_refusal(home.path()), None);
         for (state, starts) in [
-            (MovePhase::Incoming, false),
+            (
+                MovePhase::Incoming {
+                    offer: None,
+                    restored: None,
+                    clearing: false,
+                },
+                false,
+            ),
             (
                 MovePhase::Quiet {
                     reservation: Reservation::Owed,
+                    build_id: None,
+                    export: None,
                 },
                 false,
             ),
             (MovePhase::Abandoned, true),
-            (MovePhase::Released { packet: packet() }, false),
-            (MovePhase::Retired, false),
+            (released(), false),
+            (retired(), false),
+            (installed(), false),
             (MovePhase::Arrived, true),
         ] {
             let written = record(state);

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-fn command(dir: &Path, args: &[&str]) -> cairn_common::git_command::GitCommand {
+use cairn_common::git_command::GitCommand;
+
+fn command(dir: &Path, args: &[&str]) -> GitCommand {
     let mut command = cairn_platform::env::git();
     command
         .args([
@@ -27,19 +29,42 @@ fn command(dir: &Path, args: &[&str]) -> cairn_common::git_command::GitCommand {
     command
 }
 
-pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = command(dir, args)
+fn output(mut command: GitCommand, dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let output = command
         .output()
-        .map_err(|error| format!("run git {}: {error}", args[0]))?;
+        .map_err(|error| format!("run git {name}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "git {} in {} failed: {}",
-            args[0],
+            "git {name} in {} failed: {}",
             dir.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
+}
+
+pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    output(command(dir, args), dir, args[0])
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+// WHY: input comes from a file, not a pipe, so git can never wait to write while this waits to feed
+// it. A replacement object could hide what a commit really holds.
+pub(super) fn git_over(dir: &Path, args: &[&str], input: &[String]) -> Result<Vec<u8>, String> {
+    use std::io::{Seek, Write};
+
+    let failed = |error: std::io::Error| format!("prepare git {}: {error}", args[0]);
+    let mut lines = input.join("\n");
+    lines.push('\n');
+    let mut file = tempfile::tempfile().map_err(failed)?;
+    file.write_all(lines.as_bytes()).map_err(failed)?;
+    file.rewind().map_err(failed)?;
+    let mut command = command(dir, args);
+    command
+        .stdin(file)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    output(command, dir, args[0])
 }
 
 pub(super) fn git_dir(repo: &Path) -> Result<PathBuf, String> {
@@ -112,6 +137,21 @@ pub(super) fn uncommitted(repo: &Path, untracked: bool) -> Result<usize, String>
     };
     git(repo, &["status", "--porcelain", untracked])
         .map(|status| status.lines().filter(|line| !line.is_empty()).count())
+}
+
+// WHY: a fresh restore holds nothing but its commit, so even a file that git ignores was put there by
+// someone afterwards.
+pub(super) fn holds_only_its_commit(repo: &Path) -> Result<bool, String> {
+    git(
+        repo,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignored",
+        ],
+    )
+    .map(|status| status.trim().is_empty())
 }
 
 pub(super) fn has_head(repo: &Path) -> bool {

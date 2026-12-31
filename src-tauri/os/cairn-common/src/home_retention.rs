@@ -509,12 +509,14 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         "backup-staging",
-        "cairn-core backup passes: a cairn.db clone and its compacted copy, jj segments",
+        "cairn-core backup passes: a cairn.db clone and its compacted copy, jj segments; and \
+         the snapshot a quiet installation exports for its move",
         "storage",
         Lifecycle {
-            keyed_on: "one backup pass",
-            enforcer: "cairn-core backup removes each pass's directory when it ends and \
-                       wipes the whole entry when its scheduler starts",
+            keyed_on: "one backup pass, or one installation move",
+            enforcer: "cairn-core backup removes each pass's directory when it ends, a new \
+                       export replaces the last one, and the whole entry is wiped when the \
+                       backup scheduler starts",
         },
     ),
     dir(
@@ -571,7 +573,7 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         "state",
-        "whether this home may start (`move.json` for a move to another machine, `teardown-fence.json` for a teardown), and files thread records were copied out of, kept as `.db.imported`, or still waiting to be copied (paths::thread_db_dir)",
+        "whether this home may start (`move.json` for a move to another machine, `teardown-fence.json` for a teardown), the lock that shows whether anything an ordinary start launched is still running (`started-programs.lock`), and files thread records were copied out of, kept as `.db.imported`, or still waiting to be copied (paths::thread_db_dir)",
         "harness",
         Lifecycle {
             keyed_on: "the installation for the start records, the thread for its files",
@@ -815,9 +817,9 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     file(
         ".gitignore",
-        "workspace::repo::ensure_gitignore",
+        "the operator",
         "performance",
-        Singleton("rewritten to the canonical ignore list"),
+        Authored("the workspace config repository's ignore rules"),
     ),
     file(
         "AGENTS.md",
