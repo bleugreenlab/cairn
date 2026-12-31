@@ -258,7 +258,7 @@ async fn settings_setup_commands_edit_misses_cadence_coverage_through_production
             panic!("a setupCommands edit reused the earlier answer {}", row.id)
         }
         LaneAttempt::Deferred => panic!("no operator drain was configured"),
-        LaneAttempt::CoolingDown => panic!("no cooldown was configured"),
+        LaneAttempt::CoolingDown { .. } => panic!("no cooldown was configured"),
         LaneAttempt::Verdict(verdict, attempted) => {
             assert_eq!(attempted.inputs.as_deref(), Some(after.as_str()));
             assert!(!verdict.is_complete() && verdict.row().is_none());
@@ -431,7 +431,7 @@ async fn an_independent_pass_reads_only_main_armed_workspace_coverage() {
     let covering = |attempt: LaneAttempt| match attempt {
         LaneAttempt::Covered(row) => Some(row.id),
         LaneAttempt::Deferred => panic!("no operator drain was configured"),
-        LaneAttempt::CoolingDown => panic!("no cooldown was configured"),
+        LaneAttempt::CoolingDown { .. } => panic!("no cooldown was configured"),
         LaneAttempt::Verdict(verdict, attempted) => {
             assert_eq!(attempted.inputs.as_deref(), Some(key.as_str()));
             assert!(!verdict.is_complete() && verdict.row().is_none());

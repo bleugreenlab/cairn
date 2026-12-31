@@ -12500,6 +12500,11 @@ pub struct LearnedResourceEstimate {
 /// command started without the newer version of.
 /// An older runner ignores them. An older executor sends neither, and still
 /// refuses the next batch over an unreadable path.
+///
+/// The runner withdraws a main-cadence check no machine has claimed when a newer
+/// tip arrives, and spaces healthy main lanes by a default interval. A withdrawn
+/// offer is answered with the `Lost` reply every executor already handles, and
+/// the interval only decides when the runner asks, so no message changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 227;
 
 #[cfg(test)]

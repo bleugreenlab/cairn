@@ -4461,16 +4461,17 @@ checks:
     fn main_cadence_min_interval_must_be_a_positive_duration() {
         let config = "checks:\n  compile:\n    command: cargo check\n    when: main\n    \
                       mainCadence:\n      platforms: [linux]\n      notify: testing\n";
-        for (value, expected) in [("", None), ("      minInterval: 2h\n", Some(7_200_000))] {
+        for (value, expected) in [
+            ("", 1_800_000),
+            ("      minInterval: 1m\n", 60_000),
+            ("      minInterval: 2h\n", 7_200_000),
+        ] {
             let (settings, _) = parse_project_settings(&format!("{config}{value}")).unwrap();
             let cadence = settings.checks.unwrap()["compile"]
                 .main_cadence
                 .clone()
                 .unwrap();
-            assert_eq!(
-                cadence.min_interval.map(|interval| interval.as_millis()),
-                expected
-            );
+            assert_eq!(cadence.min_interval_ms(), expected);
         }
         for value in ["0h", "2", "-2h", "2w", "18446744073709551615d"] {
             assert!(

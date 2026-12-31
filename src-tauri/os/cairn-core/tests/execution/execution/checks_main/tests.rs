@@ -4055,7 +4055,8 @@ async fn another_architectures_pass_neither_cools_nor_covers_a_qualified_lane() 
         async move {
             let cooling = lane_cooling_down(db, context, &lane, chain, 100, 100)
                 .await
-                .unwrap();
+                .unwrap()
+                .is_some();
             let filter = RowFilter {
                 input_hash: Some("inputs"),
                 main_chain: Some(chain),
@@ -4182,9 +4183,22 @@ async fn main_cadence_cooldown_requires_recovery_by_verdict_kind() {
         verdict: LaneVerdict::Exit,
         ..lane.clone()
     };
-    let cooling_down = |at| lane_cooling_down(&db, &context, &lane, &chain, at, 100);
-    let exit_cooling_down = |at| lane_cooling_down(&db, &context, &exit_lane, &chain, at, 100);
-    assert!(cooling_down(109).await.unwrap());
+    let cooling = |lane, at| {
+        let (db, context, chain) = (&db, &context, &chain);
+        async move {
+            lane_cooling_down(db, context, lane, chain, at, 100)
+                .await
+                .map(|until| until.is_some())
+        }
+    };
+    let cooling_down = |at| cooling(&lane, at);
+    let exit_cooling_down = |at| cooling(&exit_lane, at);
+    assert_eq!(
+        lane_cooling_down(&db, &context, &lane, &chain, 109, 100)
+            .await
+            .unwrap(),
+        Some(110)
+    );
     assert!(!cooling_down(110).await.unwrap());
     assert_eq!(
         count_rows(&db, "SELECT COUNT(*) FROM check_result_observations").await,
@@ -4264,9 +4278,10 @@ async fn main_cadence_cooldown_requires_recovery_by_verdict_kind() {
     assert!(cooling_down(119).await.unwrap());
     let unrelated_chain = MainChain::from_log("tip\nunrelated\n");
     assert!(
-        !lane_cooling_down(&db, &context, &lane, &unrelated_chain, 119, 100)
+        lane_cooling_down(&db, &context, &lane, &unrelated_chain, 119, 100)
             .await
             .unwrap()
+            .is_none()
     );
 
     insert_pass("incomplete", 21, 0).await.unwrap();
@@ -4297,6 +4312,110 @@ async fn main_cadence_cooldown_requires_recovery_by_verdict_kind() {
     assert!(exit_cooling_down(1001).await.unwrap());
     insert_pass("second-after-rowless", 1001, 1).await.unwrap();
     assert!(cooling_down(1002).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_red_host_keeps_an_incident_lane_from_cooling_after_another_host_passes() {
+    const DAY: i64 = 24 * HOUR;
+    let root = tempfile::tempdir().unwrap();
+    let db = cadence_db(&root).await;
+    let lane = linux_lane();
+    let tip = tip("p", "tip");
+    let context = tip.context(Trigger::Merge);
+    let chain = MainChain::from_log("tip\nprevious\n");
+    let ran = |id: &'static str, host: &'static str, verdict: &'static str, at: i64| {
+        db.execute(
+            "INSERT INTO check_result_observations
+               (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,public_handle,
+                selection,deferred_count)
+             VALUES(?1,'p','previous','tree','rust-tests','inputs','env',0,?3,1,0,1,1,?4,5,
+                    'main:p','main','',?2,'linux','h-' || ?1,'full',0)",
+            (id, host, verdict, at),
+        )
+    };
+    let cooling = |at| {
+        let (db, context, lane, chain) = (&db, &context, &lane, &chain);
+        async move {
+            lane_cooling_down(db, context, lane, chain, at, HOUR)
+                .await
+                .unwrap()
+                .is_some()
+        }
+    };
+    ran("red", "red-host", "failed", HOUR).await.unwrap();
+    ran("first", "other-host", "passed", HOUR + 1)
+        .await
+        .unwrap();
+    ran("second", "other-host", "passed", HOUR + 2)
+        .await
+        .unwrap();
+    db.execute_script("UPDATE main_incident_sources SET processed_at=1;")
+        .await
+        .unwrap();
+    assert!(
+        cooling(HOUR + 3).await,
+        "without an incident the lane is healthy"
+    );
+
+    db.execute_script(
+        "INSERT INTO issues(id,project_id,number,title,description,status,created_at,updated_at)
+           VALUES('incident','p',1,'incident','','active',1,1);
+         INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+           VALUES('p','lane',1,'rust-tests:linux','signature','lane-failure','incident',1);",
+    )
+    .await
+    .unwrap();
+    assert!(!cooling(HOUR + 3).await, "the red host has not passed");
+    ran("recovered", "red-host", "passed", HOUR + 4)
+        .await
+        .unwrap();
+    assert!(cooling(HOUR + 5).await);
+
+    ran("red-again", "red-host", "failed", HOUR + 6)
+        .await
+        .unwrap();
+    db.execute_script("UPDATE main_incident_sources SET processed_at=1;")
+        .await
+        .unwrap();
+    let later = HOUR + 6 + DAY;
+    ran("third", "other-host", "passed", later - 2)
+        .await
+        .unwrap();
+    ran("fourth", "other-host", "passed", later - 1)
+        .await
+        .unwrap();
+    assert!(!cooling(later - 1).await);
+    assert!(
+        cooling(later).await,
+        "a host silent for a day no longer holds the lane"
+    );
+}
+
+#[test]
+fn only_a_different_tip_supersedes_a_run_and_its_reason_is_carried() {
+    let lane = linux_lane();
+    let mut slots = CadenceSlots::default();
+    let backstop = Reason::from(Trigger::ScheduledBackstop);
+    assert!(slots.offer(&lane, &tip("p", "t1"), Trigger::ConfigChanged, 1));
+    assert!(!slots.superseded("p", &lane));
+    slots.offer(&lane, &tip("p", "t1"), backstop, 2);
+    assert!(!slots.superseded("p", &lane));
+    slots.offer(&lane, &tip("p", "t2"), Trigger::Merge, 3);
+    assert!(slots.superseded("p", &lane));
+    slots.carry_superseded_reason("p", &lane);
+    assert_eq!(
+        slots.lane_finished("p", &lane, 4),
+        Some((
+            Reason {
+                trigger: Trigger::ConfigChanged,
+                independent: true
+            },
+            tip("p", "t2")
+        ))
+    );
+    assert!(!slots.superseded("p", &lane));
 }
 
 #[tokio::test]

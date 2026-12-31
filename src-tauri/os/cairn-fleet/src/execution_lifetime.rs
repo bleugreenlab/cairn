@@ -6483,9 +6483,36 @@ enum QueuedCheckWithdrawalTarget {
         check_name: String,
         line: String,
     },
+    MainCadence(RequestIdentity),
 }
 
 impl<H: Send + 'static> FleetRuntime<H> {
+    pub async fn withdraw_queued_main_cadence(
+        self: &Arc<Self>,
+        purpose: &crate::purpose::PurposeKey,
+        check_name: &str,
+    ) -> Result<bool, String> {
+        // WHY: The withdrawal outlives a caller that stops waiting, so it names the subscriber
+        // pending now; by purpose alone, a late one would withdraw the lane's successor.
+        let subscribers =
+            self.check_subscribers("main_cadence", purpose.as_str(), Some(check_name));
+        let pending = {
+            let registry = self.in_flight.lock().unwrap();
+            let mut pending = subscribers
+                .into_iter()
+                .filter(|subscriber| registry.subscriber_keys.contains_key(subscriber));
+            match (pending.next(), pending.next()) {
+                (Some(subscriber), None) => subscriber,
+                _ => return Ok(false),
+            }
+        };
+        self.settle_queued_check_withdrawal(
+            QueuedCheckWithdrawalTarget::MainCadence(pending),
+            std::future::ready(Ok(true)),
+        )
+        .await
+    }
+
     pub async fn hold_queued_turn_end_check(
         self: &Arc<Self>,
         consumer_ref: &str,
@@ -6542,6 +6569,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
         let gate = self.check_adoption_mutation();
         let _adoption = gate.lock().await;
         use crate::coalescing::CoalescedWaitError;
+        let cadence = matches!(&target, QueuedCheckWithdrawalTarget::MainCadence(_));
         let (subscribers, outcome) = match target {
             QueuedCheckWithdrawalTarget::Request(row_id, cause, allow_unsubmitted) => {
                 let subscribers = self.requested_subscribers(&row_id);
@@ -6557,6 +6585,10 @@ impl<H: Send + 'static> FleetRuntime<H> {
             } => (
                 self.check_subscribers("turn_end", &consumer_ref, Some(&check_name)),
                 CoalescedWaitError::Held(line),
+            ),
+            QueuedCheckWithdrawalTarget::MainCadence(subscriber) => (
+                vec![subscriber],
+                CoalescedWaitError::Cancelled(CancelCause::Superseded),
             ),
         };
         let held = matches!(&outcome, CoalescedWaitError::Held(_));
@@ -6614,6 +6646,11 @@ impl<H: Send + 'static> FleetRuntime<H> {
             _ => "superseded before any machine claimed it",
         };
         self.retire_queued_adoption_consumer(&subscriber, evidence);
+        if cadence {
+            // WHY: The successor's admission retires whatever run still holds the purpose, claimed
+            // or not, so a run other consumers keep must stop holding it before the waiter wakes.
+            self.settle_leader_purpose(&leader, None);
+        }
         let detail = match &outcome {
             CoalescedWaitError::Held(line) => line.clone(),
             _ => "withdrawn before any machine claimed it".into(),

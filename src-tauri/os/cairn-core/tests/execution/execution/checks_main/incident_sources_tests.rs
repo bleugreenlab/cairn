@@ -3,6 +3,7 @@ use cairn_core::checks_host::dispatched;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,13 +100,18 @@ async fn fixture() -> (tempfile::TempDir, Arc<LocalDb>, Orchestrator, PathBuf) {
     fixture_with_notices(true).await
 }
 
-#[tokio::test]
-#[serial_test::serial(jj)]
-async fn main_cadence_cooldown_does_not_dispatch_or_report_at_a_newer_tip() {
-    let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
-        return;
-    };
-    let (_temp, db, mut orch, repo) = fixture().await;
+struct CoolingLane {
+    _temp: tempfile::TempDir,
+    db: Arc<LocalDb>,
+    orch: Orchestrator,
+    tip: Tip,
+    lane: CadenceLane,
+    previous: String,
+}
+
+async fn cooling_lane() -> Option<CoolingLane> {
+    let bin = cairn_core_base::jj::tests::jj_bin()?;
+    let (temp, db, mut orch, repo) = fixture().await;
     orch.jj_binary_path = bin.clone();
     let previous = git(&repo, &["rev-parse", "HEAD"]);
     db.execute(
@@ -157,6 +163,167 @@ async fn main_cadence_cooldown_does_not_dispatch_or_report_at_a_newer_tip() {
         notify: "testing".into(),
         verdict: LaneVerdict::Exit,
     };
+    Some(CoolingLane {
+        _temp: temp,
+        db,
+        orch,
+        tip,
+        lane,
+        previous,
+    })
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_settled_debt_runs_a_cooling_lane_whatever_its_rearm_joined() {
+    let Some(CoolingLane {
+        _temp,
+        db,
+        orch,
+        tip,
+        lane,
+        ..
+    }) = cooling_lane().await
+    else {
+        return;
+    };
+    let host = orch.checks_host();
+    let ran = Arc::default();
+    let context = tip.context(Trigger::Merge);
+    let sealed = CountedLane::seal(&orch, &db, &ran);
+    run_resolved_lane(&host, db.clone(), &context, &lane, Ok(sealed)).await;
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the lane is cooling");
+
+    let other = CadenceLane {
+        platform: "macos".into(),
+        ..lane.clone()
+    };
+    let joined = {
+        let mut slots = orch.main_cadence.lock().unwrap();
+        slots.owe_run("p", &lane);
+        slots.request("p", "main", Trigger::Startup, LaneScope::All, 1);
+        slots.request("p", "main", Trigger::DebtSettled, LaneScope::lane(&lane), 2);
+        slots.request("p", "main", Trigger::Merge, LaneScope::All, 3);
+        let (reason, _) = slots.finish("p", 4).unwrap();
+        assert_eq!(slots.finish("p", 5), None);
+        assert!(!slots.owes_run("p", &other), "only the lane owed runs");
+        reason
+    };
+    assert_eq!(joined, Reason::from(Trigger::Merge));
+    let context = tip.context(joined);
+    let sealed = CountedLane::seal(&orch, &db, &ran);
+    run_resolved_lane(&host, db.clone(), &context, &lane, Ok(sealed)).await;
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(
+        orch.main_cadence.lock().unwrap().owes_run("p", &lane),
+        "a run that recorded nothing leaves it owed"
+    );
+}
+
+struct CountedLane {
+    facts: cairn_checks::host::LaneFacts,
+    ran: Arc<AtomicUsize>,
+}
+
+impl CountedLane {
+    fn seal(
+        orch: &Orchestrator,
+        db: &Arc<LocalDb>,
+        ran: &Arc<AtomicUsize>,
+    ) -> Box<dyn cairn_checks::host::SealedLane> {
+        let snapshot =
+            cairn_checks::run::snapshot::CheckContractSnapshot::for_cadence_test(orch, "linux");
+        let mut facts = cairn_core::checks_host::seal_lane(orch, db.clone(), snapshot)
+            .facts()
+            .clone();
+        facts.min_interval_ms = Some(2 * HOUR);
+        Box::new(CountedLane {
+            facts,
+            ran: ran.clone(),
+        })
+    }
+}
+
+impl cairn_checks::host::SealedLane for CountedLane {
+    fn facts(&self) -> &cairn_checks::host::LaneFacts {
+        &self.facts
+    }
+
+    fn execute(
+        self: Box<Self>,
+        _dispatch: cairn_checks::host::LaneDispatch,
+    ) -> cairn_platform::stack::BoxFuture<'static, Result<cairn_checks::host::LaneResult, String>>
+    {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("no machine".to_string()) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_debt_settled_as_an_identical_tip_cools_runs_before_the_interval_ends() {
+    let Some(CoolingLane {
+        _temp,
+        db,
+        orch,
+        mut tip,
+        lane,
+        ..
+    }) = cooling_lane().await
+    else {
+        return;
+    };
+    tip.governing_revision = ConfigRevision::WorkspaceCommit {
+        project_id: "p".into(),
+        sha: "config".into(),
+    };
+    let host = orch.checks_host();
+    let ran = Arc::default();
+    let sealed = || CountedLane::seal(&orch, &db, &ran);
+    let dispatches = || ran.load(Ordering::SeqCst);
+    let slots = &orch.main_cadence;
+    assert!(slots.lock().unwrap().offer(&lane, &tip, Trigger::Merge, 1));
+    let context = tip.context(Trigger::Merge);
+    run_resolved_lane(&host, db.clone(), &context, &lane, Ok(sealed())).await;
+    assert_eq!(dispatches(), 0);
+
+    let (reason, successor) = {
+        let mut slots = slots.lock().unwrap();
+        assert!(matches!(
+            slots.cooldown_wait("p", &lane, now_ms()),
+            Some(CooldownWait::Remaining(_))
+        ));
+        slots.owe_run("p", &lane);
+        assert!(!slots.offer(&lane, &tip, Trigger::DebtSettled, 2));
+        assert!(!slots.superseded("p", &lane));
+        slots
+            .lane_finished("p", &lane, 3)
+            .expect("the owed run waits as the lane's successor")
+    };
+    assert_eq!(successor, tip);
+    let context = successor.context(reason);
+    run_resolved_lane(&host, db.clone(), &context, &lane, Ok(sealed())).await;
+    assert_eq!(dispatches(), 1);
+    assert!(matches!(
+        slots.lock().unwrap().cooldown_wait("p", &lane, now_ms()),
+        Some(CooldownWait::Remaining(_))
+    ));
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn merges_during_a_cooldown_wait_silently_for_one_rearm() {
+    let Some(CoolingLane {
+        _temp,
+        db,
+        orch,
+        tip,
+        lane,
+        previous,
+    }) = cooling_lane().await
+    else {
+        return;
+    };
     let reason = Trigger::Heartbeat.into();
     let at = now_ms();
     {
@@ -194,6 +361,68 @@ async fn main_cadence_cooldown_does_not_dispatch_or_report_at_a_newer_tip() {
             .unwrap(),
         0
     );
+
+    for trigger in [Trigger::ScheduledBackstop, Trigger::Merge, Trigger::Merge] {
+        run_lane(&orch.checks_host(), &tip, &lane, trigger.into()).await;
+    }
+    assert!(dispatched::take(&orch).is_empty());
+    {
+        let mut slots = orch.main_cadence.lock().unwrap();
+        let Some(CooldownWait::Remaining(remaining)) = slots.cooldown_wait("p", &lane, now_ms())
+        else {
+            panic!("the lane is cooling");
+        };
+        assert!(remaining <= Duration::from_secs(2 * 60 * 60));
+        assert!(
+            !slots.cool("p", &lane, now_ms(), Trigger::Merge.into()),
+            "one timer serves every merge in the interval"
+        );
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    {
+        let mut slots = orch.main_cadence.lock().unwrap();
+        assert_eq!(slots.cooldown_wait("p", &lane, now_ms()), None);
+        assert!(slots.in_flight("p").unwrap().resolving.is_some());
+        assert!(!slots.request("p", "main", Trigger::Startup, LaneScope::lane(&lane), 1));
+    }
+
+    run_lane(
+        &orch.checks_host(),
+        &tip,
+        &lane,
+        Trigger::ConfigChanged.into(),
+    )
+    .await;
+    assert_eq!(
+        dispatched::take(&orch).len(),
+        1,
+        "a config change does not wait for the interval"
+    );
+}
+
+#[test]
+fn a_cooldown_ends_once_with_every_reason_it_held() {
+    let lane = linux_lane();
+    let mut slots = CadenceSlots::default();
+    assert!(slots.cool("p", &lane, 100, Trigger::ScheduledBackstop.into()));
+    assert!(!slots.cool("p", &lane, 100, Trigger::Merge.into()));
+    assert_eq!(
+        slots.cooldown_wait("p", &lane, 40),
+        Some(CooldownWait::Remaining(Duration::from_millis(60)))
+    );
+    assert_eq!(
+        slots.cooldown_wait("p", &lane, 100),
+        Some(CooldownWait::Ended(Reason {
+            trigger: Trigger::Merge,
+            independent: true
+        }))
+    );
+    assert_eq!(slots.cooldown_wait("p", &lane, 100), None);
 }
 
 async fn observed(db: &LocalDb, id: &str, commit: &str, tree: &str, failed: bool, at: i64) {

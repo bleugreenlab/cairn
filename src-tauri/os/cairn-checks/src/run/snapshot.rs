@@ -246,13 +246,9 @@ impl CheckContractSnapshot {
 
 impl CheckContractSnapshot {
     pub fn cadence_min_interval_ms(&self) -> Option<i64> {
-        Some(
-            self.configured_check
-                .main_cadence
-                .as_ref()?
-                .min_interval
-                .as_ref()?
-                .as_millis(),
-        )
+        self.configured_check
+            .main_cadence
+            .as_ref()
+            .map(|cadence| cadence.min_interval_ms())
     }
 }

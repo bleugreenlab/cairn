@@ -1492,6 +1492,193 @@ mod queued_withdrawal {
         queued_check_withdrawal_race(QueuedWithdrawalCase::PersistDeclined, true).await;
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum CadenceRun {
+        Queued,
+        Shared,
+        Claimed,
+    }
+
+    async fn withdraw_cadence(run: CadenceRun) {
+        let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+        let (executor_tx, mut executor_rx) = mpsc::unbounded_channel();
+        let generation = attach_colocated(&pool, executor_tx);
+        while executor_rx.try_recv().is_ok() {}
+        let request = provenance_request();
+        let leader = (request.request_id.clone(), request.attempt_id.clone());
+        let own = ("cadence:check".to_string(), "attempt:check".to_string());
+        let other = ("other:check".to_string(), "other-attempt:check".to_string());
+        let (own_tx, mut own_rx) = oneshot::channel();
+        let (other_tx, mut other_rx) = oneshot::channel();
+        let mut waiting = vec![(own.clone(), own_tx, "cadence")];
+        if run == CadenceRun::Shared {
+            waiting.push((other.clone(), other_tx, "job-b"));
+        }
+        register_coalesced(&pool, &leader, waiting);
+        let purpose = crate::purpose::PurposeKey::main_cadence("p", "suite", "linux");
+        let holds = || {
+            pool.purposes
+                .lock()
+                .unwrap()
+                .is_live_holder(&purpose, &leader)
+        };
+        pool.purposes
+            .lock()
+            .unwrap()
+            .admit(purpose.clone(), leader.clone(), 1);
+        pool.bind_check_subscriber(
+            own,
+            leader.clone(),
+            "suite",
+            "main_cadence",
+            purpose.as_str(),
+        );
+        if run == CadenceRun::Shared {
+            pool.bind_check_subscriber(other, leader.clone(), "suite", "requested", "row");
+        }
+        let (entry_id, _outcome) = crate::testing::enqueue_request(&pool, request);
+        assert!(pool.queue.offer(
+            &entry_id,
+            COLOCATED_EXECUTOR_ID,
+            "local",
+            generation,
+            unix_time_ms()
+        ));
+        if run == CadenceRun::Claimed {
+            assert!(matches!(
+                pool.queue
+                    .claim(&entry_id, COLOCATED_EXECUTOR_ID, generation, unix_time_ms()),
+                queue::ClaimVerdict::Granted
+            ));
+        }
+        assert_eq!(
+            pool.withdraw_queued_main_cadence(&purpose, "another-suite")
+                .await,
+            Ok(false)
+        );
+        assert!(holds());
+
+        let withdrawn = pool.withdraw_queued_main_cadence(&purpose, "suite").await;
+        assert_eq!(withdrawn, Ok(run != CadenceRun::Claimed));
+        if run == CadenceRun::Claimed {
+            assert!(holds());
+            assert!(matches!(
+                own_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                pool.queue.state_of(&entry_id),
+                Some(queue::EntryState::Claimed { .. })
+            ));
+        } else {
+            assert!(!holds());
+            assert_eq!(
+                own_rx.await.unwrap().err(),
+                Some(CoalescedWaitError::Cancelled(CancelCause::Superseded))
+            );
+        }
+        if run == CadenceRun::Shared {
+            assert!(matches!(
+                other_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                pool.purposes.lock().unwrap().admit(
+                    purpose.clone(),
+                    ("successor".into(), "attempt".into()),
+                    2
+                ),
+                crate::purpose::Admission::Admitted
+            ));
+        }
+        if run != CadenceRun::Claimed {
+            assert_eq!(
+                pool.queue.state_of(&entry_id).is_some(),
+                run == CadenceRun::Shared
+            );
+        }
+        while let Ok(message) = executor_rx.try_recv() {
+            assert!(!matches!(message, ExecutorMessage::Cancel { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_withdrawal_leaves_the_lanes_successor_queued() {
+        let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+        let purpose = crate::purpose::PurposeKey::main_cadence("p", "suite", "linux");
+        let queue_run = |id: &str| {
+            let mut request = provenance_request();
+            request.request_id = id.into();
+            let leader = (request.request_id.clone(), request.attempt_id.clone());
+            let subscriber = (format!("{id}:check"), "attempt:check".to_string());
+            let (tx, rx) = oneshot::channel();
+            register_coalesced(&pool, &leader, vec![(subscriber.clone(), tx, "cadence")]);
+            pool.bind_check_subscriber(
+                subscriber.clone(),
+                leader.clone(),
+                "suite",
+                "main_cadence",
+                purpose.as_str(),
+            );
+            let (entry, outcome) = crate::testing::enqueue_request(&pool, request);
+            (leader, subscriber, entry, rx, outcome)
+        };
+        let (old_leader, old, _, _old_rx, _old_outcome) = queue_run("old");
+        let gate = pool.check_adoption_mutation();
+        let held = gate.lock().await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                pool.withdraw_queued_main_cadence(&purpose, "suite"),
+            )
+            .await
+            .is_err(),
+            "the withdrawal is waiting and its caller has left"
+        );
+        pool.detach_coalesced_subscriber(&old, None);
+        pool.queue
+            .withdraw(&old_leader, "the old run ended".into(), unix_time_ms());
+        let (_, successor, entry, mut successor_rx, _outcome) = queue_run("successor");
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(gate.lock().await);
+
+        assert!(matches!(
+            successor_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            pool.queue.state_of(&entry),
+            Some(queue::EntryState::Queued)
+        ));
+        assert!(pool
+            .in_flight
+            .lock()
+            .unwrap()
+            .subscriber_keys
+            .contains_key(&successor));
+        assert_eq!(
+            pool.withdraw_queued_main_cadence(&purpose, "suite").await,
+            Ok(true),
+            "a newer tip can still withdraw the successor itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newer_tip_withdraws_a_queued_main_run() {
+        withdraw_cadence(CadenceRun::Queued).await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_tip_leaves_a_shared_queued_run_to_its_other_consumer() {
+        withdraw_cadence(CadenceRun::Shared).await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_tip_never_withdraws_a_claimed_main_run() {
+        withdraw_cadence(CadenceRun::Claimed).await;
+    }
+
     #[tokio::test]
     async fn queued_check_withdrawal_retires_an_offer_without_granting_it() {
         queued_check_withdrawal_race(QueuedWithdrawalCase::SoleConsumer, false).await;

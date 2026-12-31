@@ -160,6 +160,173 @@ async fn a_deferred_lane_is_silent_releases_its_slot_and_keeps_covered_filing() 
     );
 }
 
+struct QueuedLane {
+    facts: cairn_checks::host::LaneFacts,
+    fleet: cairn_fleet::Fleet<()>,
+    claimed: bool,
+    queued: tokio::sync::oneshot::Sender<String>,
+    finish: Arc<tokio::sync::Notify>,
+}
+
+impl cairn_checks::host::SealedLane for QueuedLane {
+    fn facts(&self) -> &cairn_checks::host::LaneFacts {
+        &self.facts
+    }
+
+    fn execute(
+        self: Box<Self>,
+        dispatch: cairn_checks::host::LaneDispatch,
+    ) -> cairn_platform::stack::BoxFuture<'static, Result<cairn_checks::host::LaneResult, String>>
+    {
+        use cairn_checks::contract::ManualCheckNoVerdict;
+        use cairn_checks::failure::CheckFailureKind;
+        use cairn_fleet::coalescing::CoalescedWaitError;
+        use cairn_fleet::testing::{enqueue_request, provenance_request, register_coalesced};
+        Box::pin(async move {
+            let fleet = self.fleet.clone();
+            let request = provenance_request();
+            let leader = (request.request_id.clone(), request.attempt_id.clone());
+            let subscriber = ("cadence:check".to_string(), "attempt:check".to_string());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            register_coalesced(&fleet, &leader, vec![(subscriber.clone(), tx, "job")]);
+            fleet.bind_check_subscriber(
+                subscriber,
+                leader,
+                "rust-tests",
+                "main_cadence",
+                dispatch.purpose.as_str(),
+            );
+            let (entry, _outcome) = enqueue_request(&fleet, request);
+            if self.claimed {
+                assert!(fleet.queue.offer(&entry, "win", "win", 1, 1));
+                assert!(matches!(
+                    fleet.queue.claim(&entry, "win", 1, 1),
+                    cairn_fleet::queue::ClaimVerdict::Granted
+                ));
+            }
+            self.queued.send(entry).unwrap();
+            let (no_verdict, cancelled) = tokio::select! {
+                delivery = rx => {
+                    let Err(CoalescedWaitError::Cancelled(cause)) = delivery.unwrap() else {
+                        panic!("a queued run can only be withdrawn here");
+                    };
+                    let no_verdict = ManualCheckNoVerdict {
+                        kind: CheckFailureKind::Cancelled.as_str().into(),
+                        after_failures: None,
+                        cause: cause.sentence(),
+                    };
+                    (Some(no_verdict), Some(cause))
+                }
+                () = self.finish.notified() => (None, None),
+            };
+            Ok(cairn_checks::host::LaneResult {
+                observation_id: None,
+                no_verdict,
+                left_running: None,
+                cancelled,
+                consumer_guard: None,
+                exit_code: Some(0),
+                not_recorded: None,
+            })
+        })
+    }
+}
+
+async fn newer_tip_during(claimed: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (orch, db) = notifying_orchestrator(&root).await;
+    let host = orch.checks_host();
+    let lane = CadenceLane {
+        platform: "windows".into(),
+        ..linux_lane()
+    };
+    let mut first = tip("p", "t1");
+    first.repository = root.path().join("absent-repo");
+    let backstop = Reason::from(Trigger::ScheduledBackstop);
+    let slots = &orch.main_cadence;
+    assert!(slots.lock().unwrap().offer(&lane, &first, backstop, 1));
+    let (queued, started) = tokio::sync::oneshot::channel();
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let sealed = seal_lane(
+        &orch,
+        db.clone(),
+        CheckContractSnapshot::for_cadence_test(&orch, "windows"),
+    );
+    let contract = Box::new(QueuedLane {
+        facts: sealed.facts().clone(),
+        fleet: orch.fleet.clone(),
+        claimed,
+        queued,
+        finish: finish.clone(),
+    });
+    let context = first.context(backstop);
+    let attempt = attempt_lane(&host, db.clone(), &context, &lane, Ok(contract));
+    tokio::pin!(attempt);
+    let entry = tokio::select! {
+        _ = &mut attempt => panic!("the run is still pending"),
+        entry = started => entry.unwrap(),
+    };
+    for newer in ["t2", "t3"] {
+        slots
+            .lock()
+            .unwrap()
+            .offer(&lane, &tip("p", newer), Trigger::Merge, 2);
+    }
+    if claimed {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut attempt)
+                .await
+                .is_err(),
+            "a claimed run keeps going"
+        );
+        assert!(orch.fleet.queue.state_of(&entry).is_some());
+        assert_eq!(
+            slots.lock().unwrap().in_flight("p").unwrap().lanes[0].commit,
+            "t1"
+        );
+        finish.notify_one();
+    }
+    let attempt = tokio::time::timeout(Duration::from_secs(30), attempt)
+        .await
+        .expect("the run ends");
+    let LaneAttempt::Verdict(verdict, _) = attempt else {
+        panic!("the run was dispatched");
+    };
+    assert_eq!(
+        matches!(
+            verdict,
+            cairn_checks::main_report::CadenceVerdict::Withdrawn { .. }
+        ),
+        !claimed
+    );
+    assert_eq!(orch.fleet.queue.state_of(&entry).is_some(), claimed);
+    let (reason, successor) = slots
+        .lock()
+        .unwrap()
+        .lane_finished("p", &lane, 3)
+        .expect("one successor");
+    assert_eq!(successor.commit, "t3");
+    assert_eq!(
+        reason,
+        Reason {
+            trigger: Trigger::Merge,
+            independent: !claimed
+        },
+        "a withdrawn run hands on what it owed"
+    );
+    assert_eq!(slots.lock().unwrap().lane_finished("p", &lane, 4), None);
+}
+
+#[tokio::test]
+async fn a_queued_run_is_withdrawn_for_the_newest_tip() {
+    newer_tip_during(false).await;
+}
+
+#[tokio::test]
+async fn a_claimed_run_finishes_before_the_newest_tip_runs() {
+    newer_tip_during(true).await;
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Landing {
     HistoricalQueue,
@@ -217,7 +384,7 @@ async fn decide(orch: &Orchestrator, db: &Arc<LocalDb>, root: &Path, reason: Rea
             assert_eq!(dispatched, Vec::new(), "{reason:?}: covered");
             Decision::Covered(row.id)
         }
-        LaneAttempt::CoolingDown => panic!("fixture has no cooldown"),
+        LaneAttempt::CoolingDown { .. } => panic!("fixture has no cooldown"),
         LaneAttempt::Deferred => {
             assert_eq!(dispatched, Vec::new(), "{reason:?}: deferred");
             Decision::Deferred

@@ -150,6 +150,7 @@ checks:
     mainCadence:                          # also run fullCommand on main after merges
       platforms: [linux]
       notify: general                     # the project thread told of each result
+      minInterval: 30m                    # the default: a green lane waits this long before its next run
   format:
     command: bun run format
     fixes: true                           # rewrites the tree; its changes are committed (write only)

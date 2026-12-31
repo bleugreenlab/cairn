@@ -9,6 +9,8 @@ pub mod incidents;
 pub mod pass_failure;
 #[doc(hidden)]
 pub mod restart_streaks;
+mod spacing;
+mod supersession;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,6 +25,7 @@ use cairn_core_base::storage::{
     LocalDb, RowExt,
 };
 use cairn_fleet::check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
+use cairn_fleet::execution_lifetime::CancelCause;
 use cairn_fleet::purpose::PURPOSE_OWES_DEATH;
 use regex::Regex;
 
@@ -34,10 +37,17 @@ use crate::contract::{
 };
 use crate::corroboration::{plural, stamp, ExecutorNames, PER_TEST_WHOLE_SUITE};
 use crate::failure::CheckFailureKind;
-use crate::host::{CadenceSource, Host, LaneDispatch, LaneFacts, LaneRequest, SealedLane};
+use crate::host::{
+    CadenceSource, Host, LaneDispatch, LaneFacts, LaneRequest, LaneResult, SealedLane,
+};
 use crate::main_ancestry::{first_parent_ancestry, MainChain, BRACKET_SCAN};
 use crate::main_bouts::{self as bouts, short_commit, truncate, Bracket, BracketMerge, LaneKey};
 use crate::main_report::*;
+
+#[doc(hidden)]
+pub use spacing::{lane_cooling_down, CooldownWait};
+use spacing::{rearm_after_cooldown, Cooldown};
+use supersession::{execute_unless_superseded, withdrawn_for_newer_tip};
 
 pub const MAIN_CADENCE_STREAM_PREFIX: &str = "main-cadence:";
 const SETTLE_WINDOW: Duration = Duration::from_secs(10);
@@ -48,7 +58,6 @@ pub const HEARTBEAT: Duration = Duration::from_secs(6 * 60 * 60);
 pub const OVERDUE_MS: i64 = 60 * 60 * 1000;
 const MAIN_CADENCE_YIELD_MS: u64 = 5 * 60_000;
 const MAIN_CADENCE_ROW_FLOOR_MS: u64 = 30 * 60_000;
-
 pub fn cadence_owner(project_id: &str) -> String {
     format!("main:{project_id}")
 }
@@ -183,10 +192,11 @@ pub struct LaneRun {
     adopted: Option<AdoptedLane>,
     governing_revision: Option<ConfigRevision>,
     commit: String,
-    independent: bool,
+    reason: Reason,
     armed_at_unix_ms: i64,
     #[doc(hidden)]
     pub queued: Option<(Reason, Tip)>,
+    newer_tip: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +351,8 @@ pub struct CadenceSlots {
     arming: HashMap<String, Arming>,
     #[doc(hidden)]
     pub lanes: HashMap<(String, LaneKey), LaneRun>,
+    cooldowns: HashMap<(String, LaneKey), Cooldown>,
+    owed_runs: HashSet<(String, LaneKey)>,
     debts: HashSet<cairn_fleet::purpose::PurposeKey>,
     unreadable_contracts: HashMap<String, String>,
     #[doc(hidden)]
@@ -394,9 +406,10 @@ impl CadenceSlots {
                 }),
                 governing_revision,
                 commit: claim.commit_sha.clone(),
-                independent: false,
+                reason: Trigger::Startup.into(),
                 armed_at_unix_ms: claim.granted_at_ms,
                 queued: None,
+                newer_tip: Arc::default(),
             },
         );
         true
@@ -518,6 +531,7 @@ impl CadenceSlots {
         };
         self.outcomes.retain(|key, _| kept(key));
         self.standing.retain(|key, _| kept(key));
+        self.owed_runs.retain(kept);
     }
 
     #[doc(hidden)]
@@ -641,6 +655,7 @@ impl CadenceSlots {
     ) -> bool {
         let reason = reason.into();
         let key = (tip.project_id.clone(), lane.key());
+        let owed = self.owed_runs.contains(&key);
         if matches!(
             tip.governing_revision,
             ConfigRevision::WorkspaceCommit { .. }
@@ -653,9 +668,10 @@ impl CadenceSlots {
                         }
                         return false;
                     }
-                    None if run.commit == tip.commit
+                    None if !owed
+                        && run.commit == tip.commit
                         && run.governing_revision.as_ref() == Some(&tip.governing_revision)
-                        && (run.independent || !reason.independent) =>
+                        && (run.reason.independent || !reason.independent) =>
                     {
                         return false;
                     }
@@ -672,6 +688,9 @@ impl CadenceSlots {
                     .as_ref()
                     .map_or(reason, |(queued, _)| queued.join(reason));
                 run.queued = Some((reason, tip.clone()));
+                if run.superseded() {
+                    run.newer_tip.notify_one();
+                }
                 false
             }
             None => {
@@ -681,9 +700,10 @@ impl CadenceSlots {
                         adopted: None,
                         governing_revision: Some(tip.governing_revision.clone()),
                         commit: tip.commit.clone(),
-                        independent: reason.independent,
+                        reason,
                         armed_at_unix_ms: now,
                         queued: None,
+                        newer_tip: Arc::default(),
                     },
                 );
                 true
@@ -711,8 +731,9 @@ impl CadenceSlots {
                 run.adopted = None;
                 run.commit = tip.commit.clone();
                 run.governing_revision = Some(tip.governing_revision.clone());
-                run.independent = reason.independent;
+                run.reason = reason;
                 run.armed_at_unix_ms = now;
+                run.newer_tip = Arc::default();
                 Some((reason, tip))
             }
             None => {
@@ -2047,7 +2068,7 @@ pub async fn project_key(db: &LocalDb, project_id: &str) -> Result<String, Strin
 #[doc(hidden)]
 pub enum LaneAttempt {
     Deferred,
-    CoolingDown,
+    CoolingDown { until_unix_ms: i64 },
     Covered(CadenceRow),
     Verdict(CadenceVerdict, Attempted),
 }
@@ -2099,8 +2120,21 @@ pub async fn run_resolved_lane(
         }
         return;
     }
+    let answered = match &attempt {
+        LaneAttempt::Covered(_) => true,
+        LaneAttempt::Verdict(verdict, _) => verdict.row().is_some(),
+        LaneAttempt::CoolingDown { .. } | LaneAttempt::Deferred => false,
+    };
+    if answered {
+        host.slots()
+            .lock()
+            .unwrap()
+            .run_answered(context.project_id, lane);
+    }
     match attempt {
-        LaneAttempt::CoolingDown => {}
+        LaneAttempt::CoolingDown { until_unix_ms } => {
+            rearm_after_cooldown(host, context, lane, until_unix_ms);
+        }
         LaneAttempt::Deferred => unreachable!("deferred lanes do not report"),
         LaneAttempt::Covered(row) => {
             restart_streaks::announce_rise(host, &db, context.project_id, lane).await;
@@ -2332,10 +2366,14 @@ fn rearm_on_debt_settlement(host: &Host, context: &PassContext<'_>, lane: &Caden
     let project_id = context.project_id.to_string();
     let repo_path = context.repo_path.to_string();
     let default_branch = context.default_branch.to_string();
-    let scope = LaneScope::lane(lane);
+    let lane = lane.clone();
     cairn_common::task::spawn(async move {
         host.fleet().purpose_debt_cleared(&key).await;
-        host.slots().lock().unwrap().debt_settled(&key);
+        {
+            let mut slots = host.slots().lock().unwrap();
+            slots.debt_settled(&key);
+            slots.owe_run(&project_id, &lane);
+        }
         log::info!(
             "purpose {key} owes nothing now; re-arming its main cadence lane for project {project_id}"
         );
@@ -2345,7 +2383,7 @@ fn rearm_on_debt_settlement(host: &Host, context: &PassContext<'_>, lane: &Caden
             repo_path,
             default_branch,
             Trigger::DebtSettled.into(),
-            scope,
+            LaneScope::lane(&lane),
         );
     });
 }
@@ -2622,87 +2660,6 @@ async fn record_workspace_coverage(
 }
 
 #[doc(hidden)]
-pub async fn lane_cooling_down(
-    db: &LocalDb,
-    context: &PassContext<'_>,
-    lane: &CadenceLane,
-    chain: &MainChain,
-    now: i64,
-    interval: i64,
-) -> cairn_core_base::storage::DbResult<bool> {
-    let (whole_suite, recovery_passes) = match lane.verdict {
-        LaneVerdict::PerTest => (PER_TEST_WHOLE_SUITE, 2i64),
-        LaneVerdict::Exit => (EXIT_WHOLE_SUITE, 1),
-    };
-    let open = crate::incident_evidence::OPEN_INCIDENT_ISSUE_SQL;
-    let arch = cairn_db::sql::verdict_arch_clause("", &lane.platform, &lane.counts);
-    let pass = db
-        .query_opt_text(
-            format!(
-                "WITH latest AS (
-                     SELECT commit_sha, verdict, COALESCE(({whole_suite}), 0) AS whole_suite
-                     FROM check_result_observations INDEXED BY idx_check_observations_main_candidates
-                     WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
-                       AND cadence = 'main' AND complete = 1 AND failure_kind IS NULL
-                       AND ran_at > ?4 AND ran_at <= ?5{arch}
-                     ORDER BY ran_at DESC, (verdict = 'passed') ASC, id DESC LIMIT 1
-                 )
-                 SELECT commit_sha FROM latest WHERE verdict = 'passed' AND whole_suite
-                   AND NOT EXISTS (
-                     SELECT 1 FROM main_incident_sources s INDEXED BY idx_main_incident_sources_lane_pending
-                     LEFT JOIN check_result_observations o ON o.id = s.observation_id
-                     WHERE s.project_id = ?1 AND s.check_name = ?2 AND s.platform = ?3
-                       AND s.processed_at IS NULL
-                       AND (o.verdict IS NOT 'passed' OR o.complete IS NOT 1)
-                   ) AND CASE WHEN EXISTS (
-                     SELECT 1 FROM main_incidents m
-                     JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
-                     WHERE m.project_id = ?1 AND m.class != 'infrastructure' AND {open}
-                       AND (m.identity = (?2 || ':' || ?3) OR EXISTS (
-                           SELECT 1 FROM main_incident_evidence e
-                           CROSS JOIN main_incident_sources s
-                             ON s.project_id = e.project_id
-                            AND s.event_key = CASE WHEN e.observation_id IS NULL THEN e.event_key
-                                                   ELSE 'observation:' || e.observation_id END
-                           WHERE e.project_id = m.project_id AND e.fingerprint = m.fingerprint
-                             AND (e.issue_id = m.issue_id OR e.filed_at IS NULL)
-                             AND s.check_name = ?2 AND s.platform = ?3
-                       ))
-                   ) THEN (
-                     SELECT COUNT(*) FROM (
-                         SELECT ran_at, (verdict = 'passed' AND complete = 1 AND failure_kind IS NULL
-                                        AND COALESCE(({whole_suite}), 0)) AS healthy
-                         FROM check_result_observations INDEXED BY idx_check_observations_main_recovery
-                         WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
-                           AND cadence = 'main' AND ran_at <= ?5{arch}
-                         ORDER BY ran_at DESC, (verdict = 'passed') ASC, id DESC LIMIT ?6
-                     ) recent
-                     WHERE healthy AND ran_at / 1000 > COALESCE((
-                         SELECT created_at
-                         FROM main_incident_sources INDEXED BY idx_main_incident_sources_rowless_failure
-                         WHERE project_id = ?1 AND check_name = ?2 AND platform = ?3
-                           AND observation_id IS NULL AND cause_class = 'no-verdict'
-                         ORDER BY created_at DESC LIMIT 1
-                     ), -1)
-                   ) = ?6 ELSE 1 END"
-            ),
-            (
-                context.project_id.to_string(),
-                lane.check.clone(),
-                lane.platform.clone(),
-                now.saturating_sub(interval),
-                now,
-                recovery_passes,
-            ),
-        )
-        .await?;
-    Ok(pass
-        .as_deref()
-        .and_then(|commit| chain.depth(commit))
-        .is_some_and(|depth| depth > 0))
-}
-
-#[doc(hidden)]
 pub async fn attempt_lane(
     host: &Host,
     db: Arc<LocalDb>,
@@ -2740,7 +2697,14 @@ pub async fn attempt_lane(
     let placement = &facts.placement;
     let unknown_pin =
         unknown_executor_name_warning(host.fleet(), placement.selector.as_ref()).is_some();
-    if let Some(interval) = facts.min_interval_ms.filter(|_| !unknown_pin) {
+    let spaced = !unknown_pin
+        && context.trigger != Trigger::ConfigChanged
+        && !host
+            .slots()
+            .lock()
+            .unwrap()
+            .owes_run(context.project_id, lane);
+    if let Some(interval) = facts.min_interval_ms.filter(|_| spaced) {
         let rearming = host
             .slots()
             .lock()
@@ -2754,8 +2718,8 @@ pub async fn attempt_lane(
             });
         if !rearming {
             match lane_cooling_down(&db, context, lane, &chain, now_ms(), interval).await {
-                Ok(true) => return LaneAttempt::CoolingDown,
-                Ok(false) => {}
+                Ok(Some(until_unix_ms)) => return LaneAttempt::CoolingDown { until_unix_ms },
+                Ok(None) => {}
                 Err(error) => log::warn!(
                     "main cadence {} on {}: cooldown evidence unreadable, running normally: {error}",
                     lane.check,
@@ -2878,7 +2842,16 @@ pub async fn attempt_lane(
         standing_from_unix_ms,
         retry,
     };
-    let result = match contract.execute(dispatch).await {
+    if host
+        .slots()
+        .lock()
+        .unwrap()
+        .superseded(context.project_id, lane)
+    {
+        return withdrawn_for_newer_tip(host, context, lane, attempted);
+    }
+    let execution = execute_unless_superseded(host, context.project_id, lane, contract, dispatch);
+    let result = match execution.await {
         Ok(result) => result,
         Err(error) => {
             return LaneAttempt::Verdict(
@@ -2929,6 +2902,12 @@ pub async fn attempt_lane(
         result.cancelled.as_ref(),
         result.observation_id.is_some(),
     ) {
+        if result.cancelled == Some(CancelCause::Superseded) {
+            host.slots()
+                .lock()
+                .unwrap()
+                .carry_superseded_reason(context.project_id, lane);
+        }
         return attempt(withdrawn, false);
     }
     let death = result.no_verdict.as_ref().map(|no_verdict| {

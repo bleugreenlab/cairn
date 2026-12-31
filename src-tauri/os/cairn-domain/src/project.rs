@@ -388,6 +388,17 @@ pub struct MainCadence {
     pub min_interval: Option<MainCadenceInterval>,
 }
 
+impl MainCadence {
+    pub const DEFAULT_MIN_INTERVAL_MS: i64 = 30 * 60 * 1000;
+
+    pub fn min_interval_ms(&self) -> i64 {
+        self.min_interval.as_ref().map_or(
+            Self::DEFAULT_MIN_INTERVAL_MS,
+            MainCadenceInterval::as_millis,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "String", into = "String")]
 pub struct MainCadenceInterval(i64);
